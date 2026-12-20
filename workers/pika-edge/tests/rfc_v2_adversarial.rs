@@ -17,18 +17,19 @@ use pika_backend::read::{
 };
 use pika_backend::split_rpc::{
     AuthOwnerReq, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp,
-    JobCommitRpcReq, LocalSplitSearchCatalog, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
-    RegisterIntentsReq, SessionReadPlanReq, do_acquire_read_pin, do_auth_owner, do_commit_batch,
-    do_ingest_heads, do_job_begin, do_job_commit, do_read_tail_chunk, do_register_intents,
-    do_session_read_plan, worker_execute_compact_splits, worker_execute_flush_hot,
-    worker_execute_seal, worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
+    JobCommitRpcReq, LocalSplitReadPinMeta, LocalSplitSearchCatalog, NoObjects, ReadPinRpcReq,
+    ReadTailChunkReq, ReadTailChunkResp, RegisterIntentsReq, SessionReadPlanReq,
+    do_acquire_read_pin, do_auth_owner, do_commit_batch, do_ingest_heads, do_job_begin,
+    do_job_commit, do_read_tail_chunk, do_register_intents, do_session_read_plan,
+    worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
+    worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
     worker_stream_session_ndjson,
 };
 use pika_backend::telemetry_api::resolve_req_id;
 use pika_backend::ws_hub::{WS_CLOSE_UNAUTHORIZED, has_pending_hello_sockets, on_alarm_ws};
 use pika_core::ingest::{Batch, PrepareOutcome, StreamBatch};
 use pika_core::mem_cap::{IsolateRole, MemOpClass};
-use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
+use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::SearchRequestParams;
 use pika_core::traits::{Clock, Meta, Objects, SqlVal};
@@ -591,11 +592,16 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         &h.engine_cfg,
         &h.meta,
         &h.clock,
-        &ReadPinRpcReq { stream_key: "session:split-s1".into(), scope: ReadScope::Owner },
+        &ReadPinRpcReq {
+            stream_key: "session:split-s1".into(),
+            scope: ReadScope::Owner,
+            req_start_seq: None,
+            req_end_seq: None,
+        },
     )
     .unwrap()
     .pin;
-    let tail_cache = PreloadedTailChunks::default();
+    let tail_cache = LocalSplitReadPinMeta { meta: &h.meta };
     let mut streamed_bytes = Vec::new();
     worker_stream_session_ndjson(&pin, &tail_cache, &h.objs, &h.codec, &h.clock, &h.sems, None, &mut streamed_bytes)
         .await
@@ -749,13 +755,24 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
         JobBeginRpcResp::Seal { mut plan, .. } => {
             for tc in &mut plan.slice_chunks {
                 if tc.staged_object.is_none() && tc.inline_bytes.is_none() {
-                    tc.inline_bytes = do_read_tail_chunk(
+                    tc.inline_bytes = match do_read_tail_chunk(
                         &h.meta,
-                        &ReadTailChunkReq { stream_id: tc.stream_id, start_off: tc.start_off as u64 },
+                        &ReadTailChunkReq {
+                            stream_id: tc.stream_id,
+                            stream_key: String::new(),
+                            start_off: tc.start_off as u64,
+                            end_off: None,
+                            c_start: None,
+                            c_end: None,
+                        },
                     )
                     .unwrap()
-                    .and_then(|r| r.inline_bytes_b64)
-                    .and_then(|b| pika_core::util::base64_decode(&b));
+                    {
+                        ReadTailChunkResp::Inline { bytes_b64, .. } => {
+                            pika_core::util::base64_decode(&bytes_b64)
+                        }
+                        _ => None,
+                    };
                 }
             }
             let qcaps = IsolateCaps::for_role(IsolateRole::QueueWorker);
@@ -821,12 +838,20 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
         &h.engine_cfg,
         &h.meta,
         &h.clock,
-        &SessionReadPlanReq { session_id: "sess-edge-r2".into(), scope: ReadScope::Owner, include_updates_summary: false },
+        &SessionReadPlanReq {
+            session_id: "sess-edge-r2".into(),
+            scope: ReadScope::Owner,
+            include_updates_summary: false,
+            include_priced_chunks: true,
+            include_children: true,
+            req_start_seq: None,
+            req_end_seq: None,
+        },
     )
     .unwrap();
     assert!(!plan_resp.pin.segments.is_empty(), "ReadPin must point to sealed R2 segment");
     let trace_plan = plan_resp.into_trace_plan().unwrap();
-    let empty_tail_cache = PreloadedTailChunks::default();
+    let empty_tail_cache = LocalSplitReadPinMeta { meta: &h.meta };
 
     let entries = handle_session_entries_with_pin(
         &h.engine_cfg, &trace_plan.pin, &empty_tail_cache, &h.objs, &h.codec, &h.clock, &h.sems,
@@ -1092,29 +1117,22 @@ async fn adversarial_split_rpc_real_object_search_compact_and_preloaded_tail() {
         "stale rules_ver split MUST scrub secret via .pdc sibling-scope at query time: {stale_json}"
     );
 
-    // 6. PreloadedTailChunks inline tail read when `pin.inline_tail` is stripped (previously broken
-    //    with the 1-column TailChunkCacheMeta!)
+    // 6. Lazy async `LocalSplitReadPinMeta` inline tail read when `pin.inline_tail` is stripped
     let mut pin = do_acquire_read_pin(
         &h.engine_cfg,
         &h.meta,
         &h.clock,
-        &ReadPinRpcReq { stream_key: "session:sess-stale".into(), scope: ReadScope::Owner },
+        &ReadPinRpcReq {
+            stream_key: "session:sess-stale".into(),
+            scope: ReadScope::Owner,
+            req_start_seq: None,
+            req_end_seq: None,
+        },
     )
     .unwrap()
     .pin;
     pin.inline_tail = None;
-    let mut preloaded = std::collections::HashMap::new();
-    for tc in &pin.tail_chunks {
-        let resp = do_read_tail_chunk(
-            &h.meta,
-            &ReadTailChunkReq { stream_id: pin.stream_id, start_off: tc.start_off },
-        )
-        .unwrap()
-        .unwrap();
-        let bytes = pika_core::util::base64_decode(resp.inline_bytes_b64.as_deref().unwrap()).unwrap();
-        preloaded.insert((pin.stream_id, tc.start_off), bytes);
-    }
-    let tail_cache = PreloadedTailChunks::new(preloaded);
+    let tail_cache = LocalSplitReadPinMeta { meta: &h.meta };
     let entries = handle_session_entries_with_pin(
         &h.engine_cfg, &pin, &tail_cache, &h.objs, &h.codec, &h.clock, &h.sems,
         ReadScope::Owner, EntriesQuery::default(), None,

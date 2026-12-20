@@ -38,6 +38,7 @@ pub use auth::{
     do_auth_node, do_auth_owner, do_register_intents, is_bulk_ingest_route, is_bulk_read_subpath,
     parse_bulk_read_route, parse_query_map, validate_bulk_auth_config,
 };
+pub(crate) use common::json_serialized_len;
 pub use common::NoObjects;
 pub use ingest::{
     CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, IngestHeadsRpcOutcome, StreamingSha256,
@@ -53,9 +54,18 @@ pub use queue_exec::{
     worker_execute_sweep_gc,
 };
 pub use read::{
-    ReadPinRpcReq, ReadPinRpcResp, ReadTailChunkReq, ReadTailChunkResp, SessionReadPlanReq,
-    SessionReadPlanResp, UpdatesSummaryDto, do_acquire_read_pin, do_read_tail_chunk,
-    do_session_read_plan, session_stream_key, worker_stream_session_ndjson,
+    AssembledHerderRunPlan, DO_MAX_HERDER_DOC_BYTES, EXPORT_OWNER_CHUNK_BYTES,
+    EXPORT_REDACTED_CHUNK_BYTES, HerderDocKind, HerderRunDocReq, HerderRunPageReq,
+    HerderRunPageResp, HerderRunPlanReq, HerderRunPlanResp, LocalSplitReadPinMeta,
+    PaginatedPinMerger, PinnedSessionPullCursor, ReadPinCursors, ReadPinPageOutcome,
+    ReadPinPageReq, ReadPinPageResp, ReadPinRpcReq, ReadPinRpcResp, ReadSealedFallbackReq,
+    ReadSealedFallbackResp, ReadTailChunkReq, ReadTailChunkResp, SessionReadPlanReq,
+    SessionReadPlanResp, StreamDeletedReq, StreamDeletedResp, UpdatesSummaryDto,
+    acquire_export_permit, assemble_paginated_herder_run_plan, assemble_paginated_read_pin,
+    assemble_paginated_session_read_plan, do_acquire_read_pin, do_herder_run_doc,
+    do_herder_run_page, do_herder_run_plan, do_read_pin_page, do_read_sealed_fallback,
+    do_read_tail_chunk, do_session_read_plan, do_stream_deleted, pin_max_uncompressed_span,
+    session_stream_key, worker_stream_session_ndjson,
 };
 pub use search::{
     DO_MAX_SEARCH_PLAN_RPC_BYTES, LocalSplitSearchCatalog, SearchPlanRpcOutcome, SearchPlanRpcReq,

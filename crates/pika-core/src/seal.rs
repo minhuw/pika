@@ -711,7 +711,7 @@ where
                         line_in_chunk += 1;
                         total_sealed_lines += 1;
                     } else {
-                        let Some(frame) = (match cursor.next_frame(objs, codec).await {
+                        let Some(frame) = (match cursor.next_frame(objs, codec, None).await {
                             Ok(f) => f,
                             Err(CoreError::NotFound(_)) => return Ok(true),
                             Err(e) => return Err(e),

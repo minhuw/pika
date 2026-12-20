@@ -170,6 +170,7 @@ impl ui::AssetFetchBackend for WorkerAssetsBackend {
 #[cfg(target_arch = "wasm32")]
 mod entrypoints {
     use std::collections::{BTreeSet, HashMap};
+    use std::rc::Rc;
 
     use futures_util::StreamExt;
     use pika_backend::handlers::{
@@ -182,30 +183,36 @@ mod entrypoints {
         is_gzip_content_encoding,
     };
     use pika_backend::read::{
-        EntriesQuery, ReadError, TurnsQuery, handle_session_entries_with_pin,
-        handle_session_image_with_pin, handle_session_raw_with_pin, handle_session_trace_with_plan,
-        handle_session_turns_with_pin, handle_session_updates_with_pin, map_read_core_error,
-        map_search_core_error,
+        EntriesQuery, HerderDetailQuery, ReadError, STREAM_RAW_THRESHOLD_BYTES, TracePlanSnapshot,
+        TurnsQuery, handle_herder_run_detail_bytes_with_pin, handle_session_entries_bytes_with_pin,
+        handle_session_image_with_pin, handle_session_trace_with_plan, map_read_core_error,
+        map_search_core_error, prepare_session_raw_stream, prepare_session_turns_stream,
+        prepare_session_updates_stream,
     };
     use pika_backend::serde::Serialize;
     use pika_backend::serde::de::DeserializeOwned;
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp, BulkReadRoute, CommitBatchRpc,
-        CommitBatchRpcResp, CompactTombstonesPageReq, CompactTombstonesPageResp, IngestHeadsReq,
-        JobBeginRpcResp, JobCommitRpcReq, ReadPinRpcReq, ReadPinRpcResp, ReadTailChunkReq,
-        ReadTailChunkResp, RegisterIntentsReq, SearchPlanRpcReq, SearchResolveRpcReq,
-        SearchResolveRpcResp, SessionReadPlanReq, SessionReadPlanResp, StreamingSha256,
-        parse_bulk_read_route, parse_query_map, search_params_from_query_map, session_stream_key,
-        worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
-        worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
-        worker_stream_session_ndjson,
+        AssembledHerderRunPlan, AuthNodeReq, AuthNodeResp, AuthOwnerReq, AuthOwnerResp,
+        BulkReadRoute, CommitBatchRpc, CommitBatchRpcResp, CompactTombstonesPageReq,
+        CompactTombstonesPageResp, DO_MAX_HERDER_DOC_BYTES, HerderDocKind, HerderRunDocReq,
+        HerderRunPageReq, HerderRunPageResp, HerderRunPlanReq, HerderRunPlanResp, IngestHeadsReq,
+        JobBeginRpcResp, JobCommitRpcReq, PaginatedPinMerger, PinnedSessionPullCursor,
+        ReadPinPageReq, ReadPinPageResp, ReadPinRpcReq, ReadPinRpcResp, ReadSealedFallbackReq,
+        ReadSealedFallbackResp, ReadTailChunkReq, ReadTailChunkResp, RegisterIntentsReq,
+        SearchPlanRpcReq, SearchResolveRpcReq, SearchResolveRpcResp, SessionReadPlanReq,
+        SessionReadPlanResp, StreamDeletedReq, StreamDeletedResp, StreamingSha256,
+        UpdatesSummaryDto, parse_bulk_read_route, parse_query_map, search_params_from_query_map,
+        session_stream_key, worker_execute_compact_splits, worker_execute_flush_hot,
+        worker_execute_seal, worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
-    use pika_core::catalog::ObjectIntentRow;
+    use pika_core::catalog::{ObjectIntentRow, SegmentRow};
     use pika_core::ingest::{IngestHeadQuery, IngestPlan};
     use pika_core::mem_cap::{IsolateRole, MemOpClass, current_heap_bytes, wasm_memory_mb};
     use pika_core::object_writer::BufferedObjectWriter;
-    use pika_core::read_pin::{PreloadedTailChunks, ReadScope};
+    use pika_core::read_pin::{
+        InlineChunkSnap, PinnedTailChunk, ReadPin, ReadPinMeta, ReadScope, segments_cover_range,
+    };
     use pika_core::seal::SealInlineFetcher;
     use pika_core::search_index::pipeline::{
         ResolveGroupsInput, ResolveGroupsOutput, SearchCatalog, SearchPlan, SearchRequest,
@@ -283,6 +290,42 @@ mod entrypoints {
             };
             ("server-timing".to_owned(), st.format_header(true))
         })
+    }
+
+    fn owner_raw_json_ok(
+        scope: ReadScope,
+        req_id: &str,
+        r2_collect_ms: f64,
+        r2_project_ms: Option<f64>,
+        bytes: Vec<u8>,
+    ) -> Result<Response> {
+        let mut hdrs = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("cache-control".to_owned(), "no-store".to_owned()),
+            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+        ];
+        if let Some(st) = owner_timing_hdr(scope, r2_collect_ms, r2_project_ms) {
+            hdrs.push(st);
+        }
+        streamed_response(200, hdrs, bytes)
+    }
+
+    fn streaming_ok_response<S>(headers: Vec<(String, String)>, stream: S) -> Result<Response>
+    where
+        S: futures_util::TryStream<Ok = Vec<u8>, Error = worker::Error> + 'static,
+    {
+        let mut resp = worker::Response::from_stream(stream)?.with_status(200);
+        {
+            let h = resp.headers_mut();
+            for (k, v) in headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    let _ = h.append(&k, &v);
+                } else {
+                    let _ = h.set(&k, &v);
+                }
+            }
+        }
+        Ok(resp)
     }
 
     fn owner_json_ok(
@@ -417,20 +460,28 @@ mod entrypoints {
                 "/__internal/read-tail-chunk",
                 &ReadTailChunkReq {
                     stream_id,
+                    stream_key: String::new(),
                     start_off,
+                    end_off: None,
+                    c_start: None,
+                    c_end: None,
                 },
                 512 * 1024,
             )
             .await
             {
-                Ok(resp) => match resp.inline_bytes_b64.as_deref() {
-                    Some(b64) => base64_decode(b64).map(Some).ok_or_else(|| {
+                Ok(ReadTailChunkResp::Inline { bytes_b64, .. }) => {
+                    base64_decode(&bytes_b64).map(Some).ok_or_else(|| {
                         CoreError::StorageInconsistency(
                             "invalid base64 inline_bytes from read-tail-chunk".into(),
                         )
-                    }),
-                    None => Ok(None),
-                },
+                    })
+                }
+                Ok(
+                    ReadTailChunkResp::Sealed { .. }
+                    | ReadTailChunkResp::Deleted
+                    | ReadTailChunkResp::MissingStream,
+                ) => Ok(None),
                 Err((404, _)) => Ok(None),
                 Err((status, msg)) => Err(CoreError::ServiceUnavailable(format!(
                     "read-tail-chunk RPC failed (HTTP {status}): {msg}"
@@ -446,24 +497,498 @@ mod entrypoints {
         )
     }
 
-    async fn fetch_inline_tail_chunk(
+    /// Owned `'static` lazy async [`ReadPinMeta`] adapter backed by `PikaDO` internal RPCs
+    /// (`/__internal/stream-deleted`, `/__internal/read-sealed-fallback`, `/__internal/read-tail-chunk`).
+    /// Wraps `worker::Stub` in `Rc<Stub>` so streaming responses (`PreparedTurnsStream`,
+    /// `PreparedRawStream`, `PinnedSessionPullCursor`) can own it inside `try_unfold` (`RFC-009` §6.1 `4A.2` #3).
+    #[derive(Clone)]
+    struct EdgeReadPinMeta {
+        stub: Rc<Stub>,
+        uid: String,
+        req_id: String,
+    }
+
+    impl ReadPinMeta for EdgeReadPinMeta {
+        async fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool> {
+            let resp: StreamDeletedResp = call_do_rpc(
+                &self.stub,
+                &self.uid,
+                &self.req_id,
+                "/__internal/stream-deleted",
+                &StreamDeletedReq {
+                    stream_key: stream_key.to_owned(),
+                },
+                16 * 1024,
+            )
+            .await
+            .map_err(map_rpc_err)?;
+            Ok(resp.deleted)
+        }
+
+        async fn load_sealed_fallback(
+            &self,
+            pin: &ReadPin,
+            c_start: u64,
+            c_end: u64,
+        ) -> CoreResult<Vec<SegmentRow>> {
+            let mut out = Vec::new();
+            let mut after_seg_off: Option<u64> = None;
+            loop {
+                let resp: ReadSealedFallbackResp = call_do_rpc(
+                    &self.stub,
+                    &self.uid,
+                    &self.req_id,
+                    "/__internal/read-sealed-fallback",
+                    &ReadSealedFallbackReq {
+                        stream_id: pin.stream_id,
+                        stream_key: pin.stream_key.clone(),
+                        start_off: c_start,
+                        end_off: c_end,
+                        after_seg_off,
+                    },
+                    256 * 1024,
+                )
+                .await
+                .map_err(map_rpc_err)?;
+                if resp.deleted {
+                    return Err(CoreError::NotFound(format!(
+                        "stream {} deleted",
+                        pin.stream_key
+                    )));
+                }
+                out.extend(resp.segments);
+                match resp.next_seg_after_off {
+                    Some(next) if after_seg_off.is_none_or(|prev| next > prev) => {
+                        after_seg_off = Some(next);
+                    }
+                    _ => break,
+                }
+            }
+            Ok(out)
+        }
+
+        async fn snapshot_inline_chunk(
+            &self,
+            pin: &ReadPin,
+            chunk: &PinnedTailChunk,
+            c_start: u64,
+            c_end: u64,
+        ) -> CoreResult<InlineChunkSnap> {
+            let resp: ReadTailChunkResp = call_do_rpc(
+                &self.stub,
+                &self.uid,
+                &self.req_id,
+                "/__internal/read-tail-chunk",
+                &ReadTailChunkReq {
+                    stream_id: pin.stream_id,
+                    stream_key: pin.stream_key.clone(),
+                    start_off: chunk.start_off,
+                    end_off: Some(chunk.end_off),
+                    c_start: Some(c_start),
+                    c_end: Some(c_end),
+                },
+                512 * 1024,
+            )
+            .await
+            .map_err(map_rpc_err)?;
+            match resp {
+                ReadTailChunkResp::Inline {
+                    bytes_b64,
+                    prior_lines,
+                } => {
+                    let bytes = base64_decode(&bytes_b64).ok_or_else(|| {
+                        CoreError::StorageInconsistency(
+                            "invalid base64 inline_bytes from read-tail-chunk".into(),
+                        )
+                    })?;
+                    Ok(InlineChunkSnap::Inline { bytes, prior_lines })
+                }
+                ReadTailChunkResp::Deleted => Ok(InlineChunkSnap::Deleted),
+                ReadTailChunkResp::MissingStream => Ok(InlineChunkSnap::MissingStream),
+                ReadTailChunkResp::Sealed { segments } => {
+                    if segments.is_empty() || !segments_cover_range(&segments, c_start, c_end) {
+                        let segs = self.load_sealed_fallback(pin, c_start, c_end).await?;
+                        Ok(InlineChunkSnap::Sealed(segs))
+                    } else {
+                        Ok(InlineChunkSnap::Sealed(segments))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn call_do_rpc_text<Req: Serialize>(
         stub: &Stub,
         uid: &str,
         req_id: &str,
-        stream_id: i64,
-        start_off: u64,
-    ) -> Option<Vec<u8>> {
-        let resp = call_do_rpc::<_, ReadTailChunkResp>(
-            stub,
-            uid,
-            req_id,
-            "/__internal/read-tail-chunk",
-            &ReadTailChunkReq { stream_id, start_off },
-            512 * 1024,
-        )
-        .await
-        .ok()?;
-        base64_decode(resp.inline_bytes_b64.as_deref()?)
+        path: &str,
+        payload: &Req,
+        max_resp_bytes: usize,
+    ) -> std::result::Result<String, (u16, String)> {
+        let body_str = serde_json::to_string(payload).map_err(|e| (500, e.to_string()))?;
+        let headers = Headers::new();
+        let _ = headers.set("content-type", "application/json");
+        let _ = headers.set(HEADER_PIKA_UID, uid);
+        let _ = headers.set(HEADER_INTERNAL_JOB, INTERNAL_JOB_HEADER_VALUE);
+        let _ = headers.set(HEADER_REQ_ID, req_id);
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(wasm_bindgen::JsValue::from_str(&body_str)));
+        let url = format!("https://do.internal{path}");
+        let req = Request::new_with_init(&url, &init).map_err(|e| (500, e.to_string()))?;
+        let mut resp = stub
+            .fetch_with_request(req)
+            .await
+            .map_err(|e| (502, e.to_string()))?;
+        let status = resp.status_code();
+        let bytes = read_response_bounded(&mut resp, max_resp_bytes)
+            .await
+            .map_err(|_| (502, "do rpc response exceeded limit".to_owned()))?;
+        if !(200..300).contains(&status) {
+            let msg = String::from_utf8_lossy(&bytes).into_owned();
+            return Err((status, msg));
+        }
+        String::from_utf8(bytes).map_err(|e| (502, e.to_string()))
+    }
+
+    fn is_pin_stale_err(status: u16, msg: &str) -> bool {
+        if status != 409 {
+            return false;
+        }
+        serde_json::from_str::<serde_json::Value>(msg)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s == "pin_stale"))
+            .unwrap_or_else(|| msg.contains("pin_stale"))
+    }
+
+    async fn fetch_read_pin_paginated(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        req: &ReadPinRpcReq,
+    ) -> std::result::Result<ReadPin, (u16, String)> {
+        for _attempt in 0..=2 {
+            let first: ReadPinRpcResp =
+                call_do_rpc(stub, uid, req_id, "/__internal/read-pin", req, 256 * 1024).await?;
+            if !first.cursors.has_more() {
+                return Ok(first.pin);
+            }
+            let snapshot_end_seq = first.snapshot_end_seq;
+            let mut cursors = first.cursors;
+            let mut merger = PaginatedPinMerger::new(first.pin, Vec::new(), Vec::new())
+                .map_err(|e| (e.http_status(), e.to_string()))?;
+            let mut stale = false;
+            while cursors.has_more() {
+                let page_req = ReadPinPageReq {
+                    stream_id: merger.pin.stream_id,
+                    stream_key: merger.pin.stream_key.clone(),
+                    session_id: None,
+                    scope: req.scope,
+                    initial_sealed_len: merger.pin.sealed_len,
+                    snapshot_end_off: merger.pin.snapshot_end_off,
+                    snapshot_end_seq,
+                    include_priced_chunks: false,
+                    initial_price_gen: 0,
+                    include_children: false,
+                    req_start_seq: req.req_start_seq,
+                    req_end_seq: req.req_end_seq,
+                    cursors,
+                };
+                match call_do_rpc::<_, ReadPinPageResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/read-pin-page",
+                    &page_req,
+                    512 * 1024,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        cursors = page.cursors.clone();
+                        merger
+                            .push_page(page)
+                            .map_err(|e| (e.http_status(), e.to_string()))?;
+                    }
+                    Err((status, msg)) if is_pin_stale_err(status, &msg) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if stale {
+                continue;
+            }
+            let (pin, _, _) = merger
+                .finish()
+                .map_err(|e| (e.http_status(), e.to_string()))?;
+            return Ok(pin);
+        }
+        Err((503, "read_unavailable".to_owned()))
+    }
+
+    async fn fetch_session_read_plan_paginated(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        req: &SessionReadPlanReq,
+    ) -> std::result::Result<(TracePlanSnapshot, Option<UpdatesSummaryDto>), (u16, String)> {
+        let page1_cap = if req.include_priced_chunks {
+            512 * 1024
+        } else {
+            256 * 1024
+        };
+        for _attempt in 0..=2 {
+            let first: SessionReadPlanResp = call_do_rpc(
+                stub,
+                uid,
+                req_id,
+                "/__internal/session-read-plan",
+                req,
+                page1_cap,
+            )
+            .await?;
+            if !first.cursors.has_more() {
+                let us = first.updates_summary.clone();
+                let plan = first
+                    .into_trace_plan()
+                    .map_err(|e| (e.http_status(), e.to_string()))?;
+                return Ok((plan, us));
+            }
+            let updates_summary = first.updates_summary;
+            let started_at = first.started_at;
+            let last_at = first.last_at;
+            let entry_count = first.entry_count;
+            let last_at_raw = first.last_at_raw;
+            let catalog_rev = first.catalog_rev;
+            let derived_gen_hex = first.derived_gen_hex;
+            let snapshot_end_seq = first.snapshot_end_seq;
+            let initial_price_gen = first.initial_price_gen;
+            let mut cursors = first.cursors;
+            let mut merger =
+                PaginatedPinMerger::new(first.pin, first.priced_chunks_b64, first.children)
+                    .map_err(|e| (e.http_status(), e.to_string()))?;
+            let mut stale = false;
+            while cursors.has_more() {
+                let page_req = ReadPinPageReq {
+                    stream_id: merger.pin.stream_id,
+                    stream_key: merger.pin.stream_key.clone(),
+                    session_id: Some(req.session_id.clone()),
+                    scope: req.scope,
+                    initial_sealed_len: merger.pin.sealed_len,
+                    snapshot_end_off: merger.pin.snapshot_end_off,
+                    snapshot_end_seq,
+                    include_priced_chunks: req.include_priced_chunks,
+                    initial_price_gen,
+                    include_children: req.include_children,
+                    req_start_seq: req.req_start_seq,
+                    req_end_seq: req.req_end_seq,
+                    cursors,
+                };
+                match call_do_rpc::<_, ReadPinPageResp>(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/read-pin-page",
+                    &page_req,
+                    512 * 1024,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        cursors = page.cursors.clone();
+                        merger
+                            .push_page(page)
+                            .map_err(|e| (e.http_status(), e.to_string()))?;
+                    }
+                    Err((status, msg)) if is_pin_stale_err(status, &msg) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if stale {
+                continue;
+            }
+            let (pin, priced_chunks, children) = merger
+                .finish()
+                .map_err(|e| (e.http_status(), e.to_string()))?;
+            return Ok((
+                TracePlanSnapshot {
+                    pin,
+                    priced_chunks,
+                    started_at,
+                    last_at,
+                    entry_count,
+                    last_at_raw,
+                    children,
+                    catalog_rev,
+                    derived_gen_hex,
+                },
+                updates_summary,
+            ));
+        }
+        Err((503, "read_unavailable".to_owned()))
+    }
+
+    async fn fetch_herder_run_plan_paginated(
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+        req: &HerderRunPlanReq,
+    ) -> std::result::Result<AssembledHerderRunPlan, (u16, String)> {
+        for _attempt in 0..=2 {
+            let first: HerderRunPlanResp = call_do_rpc(
+                stub,
+                uid,
+                req_id,
+                "/__internal/herder-run-plan",
+                req,
+                512 * 1024,
+            )
+            .await?;
+            let mut steps = first.steps;
+            let mut next_step_cursor = first.next_step_cursor;
+            while let Some((after_first_seq, after_key)) = next_step_cursor {
+                let page: HerderRunPageResp = call_do_rpc(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/herder-run-page",
+                    &HerderRunPageReq {
+                        rid: first.rid,
+                        run_id: req.run_id.clone(),
+                        after_first_seq,
+                        after_key,
+                    },
+                    256 * 1024,
+                )
+                .await?;
+                steps.extend(page.steps);
+                next_step_cursor = page.next_step_cursor;
+            }
+
+            let mut stale = false;
+            let pin = if let Some(first_pin) = first.pin {
+                if !first.pin_cursors.has_more() {
+                    Some(first_pin)
+                } else {
+                    let mut cursors = first.pin_cursors;
+                    let mut merger = PaginatedPinMerger::new(first_pin, Vec::new(), Vec::new())
+                        .map_err(|e| (e.http_status(), e.to_string()))?;
+                    while cursors.has_more() {
+                        let page_req = ReadPinPageReq {
+                            stream_id: merger.pin.stream_id,
+                            stream_key: merger.pin.stream_key.clone(),
+                            session_id: None,
+                            scope: req.scope,
+                            initial_sealed_len: merger.pin.sealed_len,
+                            snapshot_end_off: merger.pin.snapshot_end_off,
+                            snapshot_end_seq: first.snapshot_end_seq,
+                            include_priced_chunks: false,
+                            initial_price_gen: 0,
+                            include_children: false,
+                            req_start_seq: req.req_start_seq,
+                            req_end_seq: req.req_end_seq,
+                            cursors,
+                        };
+                        match call_do_rpc::<_, ReadPinPageResp>(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/read-pin-page",
+                            &page_req,
+                            512 * 1024,
+                        )
+                        .await
+                        {
+                            Ok(page) => {
+                                cursors = page.cursors.clone();
+                                merger
+                                    .push_page(page)
+                                    .map_err(|e| (e.http_status(), e.to_string()))?;
+                            }
+                            Err((status, msg)) if is_pin_stale_err(status, &msg) => {
+                                stale = true;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if stale {
+                        None
+                    } else {
+                        let (merged_pin, _, _) = merger
+                            .finish()
+                            .map_err(|e| (e.http_status(), e.to_string()))?;
+                        Some(merged_pin)
+                    }
+                }
+            } else {
+                None
+            };
+            if stale {
+                continue;
+            }
+
+            let goal = if first.has_goal {
+                match call_do_rpc_text(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/herder-run-doc",
+                    &HerderRunDocReq {
+                        run_id: req.run_id.clone(),
+                        scope: req.scope,
+                        kind: HerderDocKind::Goal,
+                    },
+                    DO_MAX_HERDER_DOC_BYTES,
+                )
+                .await
+                {
+                    Ok(s) => Some(s),
+                    Err((404, _)) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let plan = if first.has_plan {
+                match call_do_rpc_text(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/herder-run-doc",
+                    &HerderRunDocReq {
+                        run_id: req.run_id.clone(),
+                        scope: req.scope,
+                        kind: HerderDocKind::Plan,
+                    },
+                    DO_MAX_HERDER_DOC_BYTES,
+                )
+                .await
+                {
+                    Ok(s) => Some(s),
+                    Err((404, _)) => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+
+            return Ok(AssembledHerderRunPlan {
+                run: first.run,
+                goal,
+                plan,
+                steps,
+                total_events: first.total_events,
+                pin,
+            });
+        }
+        Err((503, "read_unavailable".to_owned()))
     }
 
     fn mem_pool_busy_stream_response(req_id: &str) -> Result<Response> {
@@ -968,52 +1493,70 @@ mod entrypoints {
 
     async fn handle_edge_session_export(
         env: &Env,
-        stub: &Stub,
+        stub: Rc<Stub>,
         uid: &str,
         req_id: &str,
         scope: ReadScope,
         session_id: &str,
     ) -> Result<Response> {
-        let pin_resp: ReadPinRpcResp = match call_do_rpc(
-            stub,
+        let pin = match fetch_read_pin_paginated(
+            &stub,
             uid,
             req_id,
-            "/__internal/read-pin",
-            &ReadPinRpcReq { stream_key: session_stream_key(session_id), scope },
-            256 * 1024,
+            &ReadPinRpcReq {
+                stream_key: session_stream_key(session_id),
+                scope,
+                req_start_seq: None,
+                req_end_seq: None,
+            },
         )
         .await
         {
-            Ok(r) => r,
+            Ok(p) => p,
             Err((status, msg)) => return json_err(status, req_id, &msg),
         };
 
-        let pin = pin_resp.pin;
-
-        let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &pin).await;
+        let edge_meta = EdgeReadPinMeta {
+            stub,
+            uid: uid.to_owned(),
+            req_id: req_id.to_owned(),
+        };
         let caps = EDGE_CAPS.with(Clone::clone);
         let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
 
         let t0 = clock.now_ms();
-        let mut out_buf = Vec::new();
-        if let Err(e) = worker_stream_session_ndjson(
-            &pin, &tail_cache, &objs, &codec, &clock, &caps, None, &mut out_buf,
+        // RFC-009 §6.1 4A.5: Pre-reserve uncompressed-span `MemPermit` and complete Pass-1
+        // redaction discovery BEFORE sending HTTP 200; stream chunks lazily holding `MemPermit`
+        // until EOF or error/Drop.
+        let cursor = match PinnedSessionPullCursor::prepare(
+            pin, edge_meta, objs, codec, clock, &caps,
         )
         .await
         {
-            return map_edge_read_err(map_read_core_error(&e), req_id);
-        }
+            Ok(c) => c,
+            Err(e) => return map_edge_read_err(map_read_core_error(&e), req_id),
+        };
         let mut headers = vec![
-            ("content-type".to_owned(), "application/x-ndjson; charset=utf-8".to_owned()),
+            (
+                "content-type".to_owned(),
+                "application/x-ndjson; charset=utf-8".to_owned(),
+            ),
             ("cache-control".to_owned(), "no-store".to_owned()),
             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
         ];
         if let Some(st) = owner_timing_hdr(scope, clock.now_ms().saturating_sub(t0) as f64, None) {
             headers.push(st);
         }
-        streamed_response(200, headers, out_buf)
+        let byte_stream = futures_util::stream::try_unfold(cursor, |mut cur| async move {
+            match cur.next_chunk().await {
+                Ok(Some(chunk)) => Ok(Some((chunk, cur))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(worker::Error::RustError(e.to_string())),
+            }
+        });
+        streaming_ok_response(headers, byte_stream)
     }
 
     fn map_rpc_err((status, msg): (u16, String)) -> CoreError {
@@ -1178,31 +1721,11 @@ mod entrypoints {
         json_stream_response(e.status, hdrs, &body)
     }
 
-    async fn fetch_tail_chunks_for_pin(
-        stub: &Stub,
-        uid: &str,
-        req_id: &str,
-        pin: &pika_core::read_pin::ReadPin,
-    ) -> PreloadedTailChunks {
-        let mut chunks: HashMap<(i64, u64), Vec<u8>> = HashMap::new();
-        if pin.inline_tail.is_none() {
-            for tc in &pin.tail_chunks {
-                if tc.staged_object.is_none()
-                    && let Some(bytes) =
-                        fetch_inline_tail_chunk(stub, uid, req_id, pin.stream_id, tc.start_off).await
-                {
-                    chunks.insert((pin.stream_id, tc.start_off), bytes);
-                }
-            }
-        }
-        PreloadedTailChunks::new(chunks)
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn try_handle_edge_bulk_read(
         req: &Request,
         env: &Env,
-        stub: &Stub,
+        stub: Rc<Stub>,
         cfg: &pika_backend::auth::WorkerConfig,
         uid: &str,
         explicit_user_mount: bool,
@@ -1228,14 +1751,15 @@ mod entrypoints {
                     return Ok(Some(json_err(404, req_id, "not_found")?));
                 }
                 if let Err((status, msg)) =
-                    auth_node_rpc(stub, uid, req_id, req.headers().get("authorization")?, true).await
+                    auth_node_rpc(&stub, uid, req_id, req.headers().get("authorization")?, true)
+                        .await
                 {
                     return Ok(Some(json_err(status, req_id, &msg)?));
                 }
             }
             ReadScope::Owner => {
                 if let Err((status, msg)) = auth_owner_rpc(
-                    stub,
+                    &stub,
                     uid,
                     req_id,
                     req.headers().get("authorization")?,
@@ -1249,7 +1773,79 @@ mod entrypoints {
         }
 
         if matches!(route, BulkReadRoute::Search) {
-            return Ok(Some(handle_edge_search(req, env, stub, uid, req_id, scope, query).await?));
+            return Ok(Some(
+                handle_edge_search(req, env, &stub, uid, req_id, scope, query).await?,
+            ));
+        }
+
+        let qp = parse_query_map(query);
+
+        // RFC-009 §6.1 4A.5: Split Edge Herder Run Detail (`Owner` & `Agent` only; NOT `Public`).
+        if let BulkReadRoute::HerderRun(run_id_raw) = route {
+            let run_id = pct_decode(run_id_raw);
+            let hq = HerderDetailQuery {
+                from: qp.get("from").and_then(|s| s.parse().ok()),
+                limit: qp.get("limit").and_then(|s| s.parse().ok()),
+            };
+            let req_start_seq = hq.from.and_then(|f| u32::try_from(f.max(0)).ok());
+            let req_end_seq = hq.limit.map(|l| {
+                req_start_seq
+                    .unwrap_or(0)
+                    .saturating_add(u32::try_from(l.clamp(1, 10_000)).unwrap_or(10_000).saturating_sub(1))
+            });
+            let plan = match fetch_herder_run_plan_paginated(
+                &stub,
+                uid,
+                req_id,
+                &HerderRunPlanReq {
+                    run_id,
+                    scope,
+                    req_start_seq,
+                    req_end_seq,
+                },
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err((status, msg)) => return Ok(Some(json_err(status, req_id, &msg)?)),
+            };
+            let edge_meta = EdgeReadPinMeta {
+                stub,
+                uid: uid.to_owned(),
+                req_id: req_id.to_owned(),
+            };
+            let caps = EDGE_CAPS.with(Clone::clone);
+            let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
+            let clock = WasmClock;
+            let codec = StructuredZstdCodec;
+            let t0 = clock.now_ms();
+            let resp = match handle_herder_run_detail_bytes_with_pin(
+                plan.run,
+                plan.goal,
+                plan.plan,
+                plan.steps,
+                plan.total_events,
+                plan.pin.as_ref(),
+                &edge_meta,
+                &objs,
+                &codec,
+                &clock,
+                &caps,
+                scope,
+                hq,
+            )
+            .await
+            {
+                Ok(bytes) => owner_raw_json_ok(
+                    scope,
+                    req_id,
+                    clock.now_ms().saturating_sub(t0) as f64,
+                    None,
+                    bytes,
+                )?,
+                Err(e) => map_edge_read_err(e, req_id)?,
+            };
+            return Ok(Some(resp));
         }
 
         let sid_raw = match route {
@@ -1260,26 +1856,54 @@ mod entrypoints {
             | BulkReadRoute::Updates(s)
             | BulkReadRoute::Turns(s)
             | BulkReadRoute::Trace(s) => s,
-            BulkReadRoute::Search => unreachable!(),
+            BulkReadRoute::Search | BulkReadRoute::HerderRun(_) => unreachable!(),
         };
         let sid = pct_decode(sid_raw);
 
         if matches!(route, BulkReadRoute::Export(_)) {
-            return Ok(Some(handle_edge_session_export(env, stub, uid, req_id, scope, &sid).await?));
+            return Ok(Some(
+                handle_edge_session_export(env, stub, uid, req_id, scope, &sid).await?,
+            ));
         }
 
-        // Acquire compact < 128 KiB session read plan from PikaDO (zero R2 access in DO).
-        let plan_resp: SessionReadPlanResp = match call_do_rpc(
-            stub,
+        let (req_start_seq, req_end_seq) = match route {
+            BulkReadRoute::Entries(_) => {
+                let from_opt = qp
+                    .get("from")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| qp.get("after").and_then(|s| s.parse::<i64>().ok()));
+                let to_opt = qp.get("to").and_then(|s| s.parse::<i64>().ok());
+                (
+                    from_opt.and_then(|v| u32::try_from(v.max(0)).ok()),
+                    to_opt.and_then(|v| u32::try_from(v.max(0)).ok()),
+                )
+            }
+            BulkReadRoute::EntryRaw(_, seq) | BulkReadRoute::EntryImage(_, seq, _) => {
+                let Ok(s) = u32::try_from(seq) else {
+                    return Ok(Some(json_err(404, req_id, "not_found")?));
+                };
+                (Some(s), Some(s))
+            }
+            _ => (None, None),
+        };
+
+        // Acquire paginated session read plan from PikaDO (`PinStale` retried <= 2; zero R2 access in DO).
+        let (trace_plan, updates_summary) = match fetch_session_read_plan_paginated(
+            &stub,
             uid,
             req_id,
-            "/__internal/session-read-plan",
             &SessionReadPlanReq {
                 session_id: sid.clone(),
                 scope,
                 include_updates_summary: matches!(route, BulkReadRoute::Updates(_)),
+                include_priced_chunks: matches!(
+                    route,
+                    BulkReadRoute::Turns(_) | BulkReadRoute::Updates(_) | BulkReadRoute::Trace(_)
+                ),
+                include_children: matches!(route, BulkReadRoute::Trace(_)),
+                req_start_seq,
+                req_end_seq,
             },
-            256 * 1024,
         )
         .await
         {
@@ -1287,23 +1911,22 @@ mod entrypoints {
             Err((status, msg)) => return Ok(Some(json_err(status, req_id, &msg)?)),
         };
 
-        let updates_summary = plan_resp.updates_summary.clone();
-        let trace_plan = match plan_resp.into_trace_plan() {
-            Ok(p) => p,
-            Err(e) => return Ok(Some(map_edge_read_err(map_read_core_error(&e), req_id)?)),
+        let edge_meta = EdgeReadPinMeta {
+            stub,
+            uid: uid.to_owned(),
+            req_id: req_id.to_owned(),
         };
-
-        let tail_cache = fetch_tail_chunks_for_pin(stub, uid, req_id, &trace_plan.pin).await;
         let caps = EDGE_CAPS.with(Clone::clone);
         let objs = R2Objects::new(env.bucket("PIKA_OBJECTS")?, caps.r2_fetch.clone());
         let engine_cfg = EngineConfig::default();
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
-        let qp = parse_query_map(query);
         let t0 = clock.now_ms();
         let elapsed_ms = || clock.now_ms().saturating_sub(t0) as f64;
         let omit_memory = scope != ReadScope::Owner
-            || qp.get("omit_memory").is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+            || qp
+                .get("omit_memory")
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
 
         let resp = match route {
             BulkReadRoute::Entries(_) => {
@@ -1314,45 +1937,107 @@ mod entrypoints {
                     limit: qp.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200),
                     omit_memory,
                 };
-                let mount_base = crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
+                let mount_base =
+                    crate::ui::user_mount_base(&cfg.base_path, uid, explicit_user_mount);
                 let img_prefix = match scope {
-                    ReadScope::Owner => Some(format!("{mount_base}/api/v1/sessions/{sid_raw}/entries")),
-                    ReadScope::Public => Some(format!("{mount_base}/api/public/sessions/{sid_raw}/entries")),
+                    ReadScope::Owner => {
+                        Some(format!("{mount_base}/api/v1/sessions/{sid_raw}/entries"))
+                    }
+                    ReadScope::Public => {
+                        Some(format!("{mount_base}/api/public/sessions/{sid_raw}/entries"))
+                    }
                     ReadScope::Agent => None,
                 };
-                match handle_session_entries_with_pin(
-                    &engine_cfg, &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, q, img_prefix.as_deref(),
+                match handle_session_entries_bytes_with_pin(
+                    &engine_cfg,
+                    &trace_plan.pin,
+                    &edge_meta,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    q,
+                    img_prefix.as_deref(),
                 )
                 .await
                 {
-                    Ok(val) => owner_json_ok(scope, req_id, elapsed_ms(), None, &val)?,
+                    Ok(bytes) => owner_raw_json_ok(scope, req_id, elapsed_ms(), None, bytes)?,
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
             BulkReadRoute::EntryRaw(_, seq) => {
-                match handle_session_raw_with_pin(
-                    &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, seq, omit_memory,
+                match prepare_session_raw_stream(
+                    &trace_plan.pin,
+                    &edge_meta,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    seq,
+                    omit_memory,
                 )
                 .await
                 {
-                    Ok(line) => {
+                    Ok(mut raw_stream) => {
                         let mut hdrs = vec![
-                            ("content-type".to_owned(), "application/json; charset=utf-8".to_owned()),
+                            (
+                                "content-type".to_owned(),
+                                "application/json; charset=utf-8".to_owned(),
+                            ),
                             ("x-content-type-options".to_owned(), "nosniff".to_owned()),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ];
                         if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) {
                             hdrs.push(st);
                         }
-                        streamed_response(200, hdrs, line.into_bytes())?
+                        if raw_stream.raw_len() == 0 {
+                            streamed_response(200, hdrs, Vec::new())?
+                        } else if raw_stream.raw_len() > STREAM_RAW_THRESHOLD_BYTES
+                            || !raw_stream.is_direct()
+                        {
+                            let pull_bytes = if raw_stream.is_direct() {
+                                256 * 1024
+                            } else {
+                                64 * 1024
+                            };
+                            let byte_stream =
+                                futures_util::stream::try_unfold(raw_stream, move |mut s| async move {
+                                    match s.next_chunk(pull_bytes) {
+                                        Ok(Some(chunk)) => Ok(Some((chunk, s))),
+                                        Ok(None) => Ok(None),
+                                        Err(e) => Err(worker::Error::RustError(e.error.to_owned())),
+                                    }
+                                });
+                            streaming_ok_response(hdrs, byte_stream)?
+                        } else {
+                            let body = raw_stream
+                                .next_chunk(raw_stream.raw_len())
+                                .unwrap_or(None)
+                                .unwrap_or_default();
+                            streamed_response(200, hdrs, body)?
+                        }
                     }
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
             BulkReadRoute::EntryImage(_, seq, idx) => {
-                let cache_ctl = if scope == ReadScope::Owner { "private, max-age=86400" } else { "public, max-age=86400" };
+                let cache_ctl = if scope == ReadScope::Owner {
+                    "private, max-age=86400"
+                } else {
+                    "public, max-age=86400"
+                };
                 match handle_session_image_with_pin(
-                    &trace_plan.pin, &tail_cache, &objs, &codec, &clock, &caps, scope, Some(seq), idx,
+                    &trace_plan.pin,
+                    &edge_meta,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    scope,
+                    seq,
+                    idx,
                 )
                 .await
                 {
@@ -1362,7 +2047,10 @@ mod entrypoints {
                             ("content-type".to_owned(), mime),
                             ("cache-control".to_owned(), cache_ctl.to_owned()),
                             ("x-content-type-options".to_owned(), "nosniff".to_owned()),
-                            ("content-security-policy".to_owned(), "default-src 'none'; sandbox".to_owned()),
+                            (
+                                "content-security-policy".to_owned(),
+                                "default-src 'none'; sandbox".to_owned(),
+                            ),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ],
                         bytes,
@@ -1378,13 +2066,42 @@ mod entrypoints {
                 let Some(us) = updates_summary else {
                     return Ok(Some(json_err(404, req_id, "not_found")?));
                 };
-                match handle_session_updates_with_pin(
-                    &engine_cfg, trace_plan.pin, &trace_plan.priced_chunks, &tail_cache, &objs,
-                    &codec, &clock, &caps, scope, since_seq, us.last_seq, us.last_at, us.summary,
+                match prepare_session_updates_stream(
+                    &engine_cfg,
+                    trace_plan.pin,
+                    &trace_plan.priced_chunks,
+                    edge_meta,
+                    objs,
+                    codec,
+                    clock,
+                    &caps,
+                    scope,
+                    since_seq,
+                    us.last_seq,
+                    us.last_at,
+                    us.summary,
                 )
                 .await
                 {
-                    Ok(val) => owner_json_ok(scope, req_id, elapsed_ms(), None, &val)?,
+                    Ok(turns_stream) => {
+                        let mut hdrs = vec![
+                            ("content-type".to_owned(), "application/json".to_owned()),
+                            ("cache-control".to_owned(), "no-store".to_owned()),
+                            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                        ];
+                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) {
+                            hdrs.push(st);
+                        }
+                        let byte_stream =
+                            futures_util::stream::try_unfold(turns_stream, |mut s| async move {
+                                match s.next_chunk(64 * 1024).await {
+                                    Ok(Some(chunk)) => Ok(Some((chunk, s))),
+                                    Ok(None) => Ok(None),
+                                    Err(e) => Err(worker::Error::RustError(e.error.to_owned())),
+                                }
+                            });
+                        streaming_ok_response(hdrs, byte_stream)?
+                    }
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
@@ -1392,14 +2109,41 @@ mod entrypoints {
                 let q = TurnsQuery {
                     limit: qp.get("limit").and_then(|s| s.parse().ok()),
                     cursor: qp.get("cursor").cloned(),
+                    from: qp.get("from").and_then(|s| s.parse().ok()),
                 };
-                match handle_session_turns_with_pin(
-                    &engine_cfg, trace_plan.pin, &trace_plan.priced_chunks, &tail_cache, &objs,
-                    &codec, &clock, &caps, scope, q,
+                match prepare_session_turns_stream(
+                    &engine_cfg,
+                    trace_plan.pin,
+                    &trace_plan.priced_chunks,
+                    edge_meta,
+                    objs,
+                    codec,
+                    clock,
+                    &caps,
+                    scope,
+                    q,
                 )
                 .await
                 {
-                    Ok(page) => owner_json_ok(scope, req_id, elapsed_ms(), None, &page)?,
+                    Ok(turns_stream) => {
+                        let mut hdrs = vec![
+                            ("content-type".to_owned(), "application/json".to_owned()),
+                            ("cache-control".to_owned(), "no-store".to_owned()),
+                            (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                        ];
+                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) {
+                            hdrs.push(st);
+                        }
+                        let byte_stream =
+                            futures_util::stream::try_unfold(turns_stream, |mut s| async move {
+                                match s.next_chunk(64 * 1024).await {
+                                    Ok(Some(chunk)) => Ok(Some((chunk, s))),
+                                    Ok(None) => Ok(None),
+                                    Err(e) => Err(worker::Error::RustError(e.error.to_owned())),
+                                }
+                            });
+                        streaming_ok_response(hdrs, byte_stream)?
+                    }
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
@@ -1407,8 +2151,17 @@ mod entrypoints {
                 let inm = req.headers().get("if-none-match")?;
                 let ae = req.headers().get("accept-encoding")?;
                 match handle_session_trace_with_plan(
-                    &engine_cfg, trace_plan, &tail_cache, &objs, &codec, &clock, &caps, &sid,
-                    scope, inm.as_deref(), ae.as_deref(),
+                    &engine_cfg,
+                    trace_plan,
+                    &edge_meta,
+                    &objs,
+                    &codec,
+                    &clock,
+                    &caps,
+                    &sid,
+                    scope,
+                    inm.as_deref(),
+                    ae.as_deref(),
                 )
                 .await
                 {
@@ -1417,17 +2170,29 @@ mod entrypoints {
                             ("content-type".to_owned(), "application/json".to_owned()),
                             (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
                         ];
-                        if let Some(et) = tr.etag { hdrs.push(("etag".to_owned(), et)); }
-                        if let Some(cc) = tr.cache_control { hdrs.push(("cache-control".to_owned(), cc.to_owned())); }
-                        if tr.vary_accept_encoding { hdrs.push(("vary".to_owned(), "Accept-Encoding".to_owned())); }
-                        if tr.gzip_encoded { hdrs.push(("content-encoding".to_owned(), "gzip".to_owned())); }
-                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) { hdrs.push(st); }
+                        if let Some(et) = tr.etag {
+                            hdrs.push(("etag".to_owned(), et));
+                        }
+                        if let Some(cc) = tr.cache_control {
+                            hdrs.push(("cache-control".to_owned(), cc.to_owned()));
+                        }
+                        if tr.vary_accept_encoding {
+                            hdrs.push(("vary".to_owned(), "Accept-Encoding".to_owned()));
+                        }
+                        if tr.gzip_encoded {
+                            hdrs.push(("content-encoding".to_owned(), "gzip".to_owned()));
+                        }
+                        if let Some(st) = owner_timing_hdr(scope, elapsed_ms(), None) {
+                            hdrs.push(st);
+                        }
                         streamed_response(tr.status, hdrs, tr.body)?
                     }
                     Err(e) => map_edge_read_err(e, req_id)?,
                 }
             }
-            BulkReadRoute::Search | BulkReadRoute::Export(_) => unreachable!(),
+            BulkReadRoute::Search | BulkReadRoute::Export(_) | BulkReadRoute::HerderRun(_) => {
+                unreachable!()
+            }
         };
 
         Ok(Some(resp))
@@ -1644,7 +2409,7 @@ mod entrypoints {
             return handle_edge_model_catalog(&req, &env, &ctx, &cfg, &resolved.uid, &req_id).await;
         }
 
-        let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
+        let stub = Rc::new(env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?);
 
         // RFC-007 Phase 2 / RFC-009 4A.3: Bulk R2 ingest pipelines run in EdgeWorker, NEVER inside PikaDO!
         if req.method() == Method::Put
@@ -1659,12 +2424,12 @@ mod entrypoints {
         }
 
         // RFC-007 Phase 2: ALL Owner, Public, and Agent bulk R2 reads run directly in EdgeWorker
-        // against R2 after auth + compact < 128 KiB ReadPin/SearchPlan RPC to PikaDO!
+        // against R2 after auth + compact paginated ReadPin/SearchPlan RPC to PikaDO!
         if req.method() == Method::Get
             && let Some(resp) = try_handle_edge_bulk_read(
                 &req,
                 &env,
-                &stub,
+                Rc::clone(&stub),
                 &cfg,
                 &resolved.uid,
                 resolved.explicit_user_mount,

@@ -20,6 +20,7 @@ pub struct UserHandle {
     pub meta: Arc<RusqliteMeta>,
     pub ws: Arc<NativeWsTransport>,
     pub caps: IsolateCaps,
+    pub job_caps: IsolateCaps,
     pub telemetry: TelemetryState,
 }
 
@@ -81,6 +82,7 @@ impl UserRegistry {
             meta,
             ws: Arc::new(NativeWsTransport::new()),
             caps: IsolateCaps::for_role(IsolateRole::EdgeWorker),
+            job_caps: IsolateCaps::for_role(IsolateRole::QueueWorker),
             telemetry: TelemetryState::new(),
         });
         self.users

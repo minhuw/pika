@@ -438,7 +438,7 @@ async fn jobs_seal_flush_hot_and_search_roundtrip() {
         })
         .unwrap();
     let expected_end: u64 = lines.iter().map(|l| l.len() as u64 + 1).sum();
-    let got = read_pinned_lines(&pin, &env.meta, &env.objs, &env.codec, &env.clock, 0, expected_end)
+    let got = read_pinned_lines(&pin, &env.meta, &env.objs, &env.codec, &env.clock, 0, expected_end, None)
         .await
         .unwrap();
     assert_eq!(got.len(), lines.len());

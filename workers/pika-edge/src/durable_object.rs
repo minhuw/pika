@@ -15,13 +15,16 @@ mod wasm_do {
         IsolateCaps,
     };
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, IngestHeadsReq,
-        IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects, ReadPinRpcReq, ReadTailChunkReq,
-        RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq, SearchResolveRpcReq,
-        SessionReadPlanReq, do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
-        do_compact_tombstones_page, do_ingest_heads_budgeted, do_job_begin, do_job_commit,
-        do_read_tail_chunk, do_register_intents, do_search_plan_budgeted, do_search_resolve,
-        do_session_read_plan,
+        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, HerderRunDocReq,
+        HerderRunPageReq, HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome,
+        JobCommitRpcReq, NoObjects, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq,
+        ReadSealedFallbackReq, ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome,
+        SearchPlanRpcReq, SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq,
+        do_acquire_read_pin, do_auth_node, do_auth_owner, do_commit_batch,
+        do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
+        do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_read_pin_page,
+        do_read_sealed_fallback, do_read_tail_chunk, do_register_intents,
+        do_search_plan_budgeted, do_search_resolve, do_session_read_plan, do_stream_deleted,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -341,12 +344,44 @@ mod wasm_do {
                     let parsed: ReadPinRpcReq = parse_rpc!(&body);
                     core_rpc(do_acquire_read_pin(&engine_cfg, meta, &clock, &parsed))
                 }
+                "/__internal/read-pin-page" => {
+                    let parsed: ReadPinPageReq = parse_rpc!(&body);
+                    match do_read_pin_page(&engine_cfg, meta, &parsed) {
+                        Ok(ReadPinPageOutcome::Page(page)) => json_response(200, &page),
+                        Ok(ReadPinPageOutcome::PinStale) => json_err(409, "pin_stale"),
+                        Err(e) => json_err(e.http_status(), e.to_string()),
+                    }
+                }
                 "/__internal/read-tail-chunk" => {
                     let parsed: ReadTailChunkReq = parse_rpc!(&body);
-                    match do_read_tail_chunk(meta, &parsed) {
-                        Ok(Some(resp)) => json_response(200, &resp),
+                    core_rpc(do_read_tail_chunk(meta, &parsed))
+                }
+                "/__internal/read-sealed-fallback" => {
+                    let parsed: ReadSealedFallbackReq = parse_rpc!(&body);
+                    core_rpc(do_read_sealed_fallback(meta, &parsed))
+                }
+                "/__internal/stream-deleted" => {
+                    let parsed: StreamDeletedReq = parse_rpc!(&body);
+                    core_rpc(do_stream_deleted(meta, &parsed))
+                }
+                "/__internal/herder-run-plan" => {
+                    let parsed: HerderRunPlanReq = parse_rpc!(&body);
+                    status_rpc!(do_herder_run_plan(&engine_cfg, meta, &clock, &parsed))
+                }
+                "/__internal/herder-run-page" => {
+                    let parsed: HerderRunPageReq = parse_rpc!(&body);
+                    status_rpc!(do_herder_run_page(meta, &parsed))
+                }
+                "/__internal/herder-run-doc" => {
+                    let parsed: HerderRunDocReq = parse_rpc!(&body);
+                    match do_herder_run_doc(meta, &parsed) {
+                        Ok(Some(doc)) => streamed_response(
+                            200,
+                            vec![("content-type".to_owned(), "text/plain; charset=utf-8".to_owned())],
+                            doc.into_bytes(),
+                        ),
                         Ok(None) => json_err(404, "not_found"),
-                        Err(e) => json_err(e.http_status(), e.to_string()),
+                        Err(e) => json_err(e.status, e.error),
                     }
                 }
                 "/__internal/search-plan" => {

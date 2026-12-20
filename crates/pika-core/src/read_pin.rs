@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
@@ -10,10 +11,10 @@ use crate::fold::{
     CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, SUMMARY_CHARS, TITLE_CHARS,
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
+use crate::mem_cap::MemPermit;
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
 use crate::redact::PikaScope;
-use crate::fold::tool_summary_from_value;
-use crate::traits::{Clock, MaybeSend, MaybeSync, Meta, MetaRead, Objects, ZstdCodec};
+use crate::traits::{Clock, MaybeSend, MaybeSync, Meta, MetaRead, MetaReadExt, Objects, ZstdCodec};
 use crate::util::{cut_chars, parse_json_lenient, serde_b64};
 use crate::{CoreError, CoreResult, EngineConfig, sql_params};
 
@@ -58,30 +59,65 @@ pub struct ReadPin {
     pub memory_calls: BTreeSet<String>,
 }
 
-fn spans_cover_range(spans: impl IntoIterator<Item = (i64, i64)>, start: u64, end: u64) -> bool {
+/// Incremental span-coverage tracker for verifying contiguous `[start, end)` coverage across
+/// paginated `read-pin-page` responses (`RFC-009` §6.1 `4A.2` #3).
+#[derive(Clone, Debug)]
+pub struct SpanCoverage {
+    covered: u64,
+    end: u64,
+    ok: bool,
+}
+
+impl SpanCoverage {
+    pub fn new(start: u64, end: u64) -> Self {
+        Self {
+            covered: start,
+            end,
+            ok: true,
+        }
+    }
+
+    pub fn push(&mut self, s_i64: i64, e_i64: i64) -> bool {
+        if !self.ok || self.covered >= self.end {
+            return self.ok;
+        }
+        let (Ok(s), Ok(e)) = (u64::try_from(s_i64), u64::try_from(e_i64)) else {
+            self.ok = false;
+            return false;
+        };
+        if e <= self.covered {
+            return true;
+        }
+        if s > self.covered {
+            self.ok = false;
+            return false;
+        }
+        self.covered = self.covered.max(e);
+        true
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.ok && self.covered >= self.end
+    }
+}
+
+pub fn spans_cover_range(spans: impl IntoIterator<Item = (i64, i64)>, start: u64, end: u64) -> bool {
     if end <= start {
         return true;
     }
-    let mut covered = start;
+    let mut tracker = SpanCoverage::new(start, end);
     for (s_i64, e_i64) in spans {
-        let (Ok(s), Ok(e)) = (u64::try_from(s_i64), u64::try_from(e_i64)) else {
-            return false;
-        };
-        if e <= covered {
-            continue;
-        }
-        if s > covered {
+        if !tracker.push(s_i64, e_i64) {
             return false;
         }
-        covered = covered.max(e);
-        if covered >= end {
+        if tracker.is_complete() {
             return true;
         }
     }
-    covered >= end
+    tracker.is_complete()
 }
 
-fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
+pub fn segments_cover_range(segs: &[SegmentRow], start: u64, end: u64) -> bool {
     spans_cover_range(segs.iter().map(|s| (s.start_off, s.end_off)), start, end)
 }
 
@@ -149,8 +185,37 @@ pub fn acquire_read_pin(
         Vec::new()
     };
 
-    let tail_rows = if snapshot_end_off > sealed_len {
-        let rows = catalog::list_tail_chunks_range(r, sr.id, sr.sealed_len, sr.length)?;
+    // Project ONLY metadata + `length(inline_bytes)` + `length(line_index) / 20` on `tail_chunks`
+    // so `acquire_read_pin` never loads multi-MiB inline BLOBs into SQLite/PikaDO RAM when the
+    // unsealed tail exceeds `cfg.max_inline_tail_bytes` or contains staged chunks (`RFC-009` 4A.2).
+    struct TailChunkMetaProj {
+        start_off: i64,
+        end_off: i64,
+        staged_object: Option<String>,
+        inline_len: Option<usize>,
+        line_count: u32,
+    }
+    let tail_meta = if snapshot_end_off > sealed_len {
+        let rows = r.query_map(
+            "SELECT start_off, end_off, staged_object, length(inline_bytes), length(line_index) / 20
+             FROM tail_chunks
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
+             ORDER BY chunk_seq ASC",
+            sql_params!(sr.id, sr.sealed_len, sr.length),
+            |row| {
+                let inline_len = row
+                    .get_opt_i64(3)?
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+                let line_count = u32::try_from(row.get_i64(4)?.max(0)).unwrap_or(0);
+                Ok(TailChunkMetaProj {
+                    start_off: row.get_i64(0)?,
+                    end_off: row.get_i64(1)?,
+                    staged_object: row.get_opt_str(2)?.map(str::to_owned),
+                    inline_len,
+                    line_count,
+                })
+            },
+        )?;
         if !spans_cover_range(
             rows.iter().map(|tc| (tc.start_off, tc.end_off)),
             sealed_len,
@@ -165,14 +230,14 @@ pub fn acquire_read_pin(
         Vec::new()
     };
 
-    let all_inline = !tail_rows.is_empty()
-        && tail_rows
+    let all_inline = !tail_meta.is_empty()
+        && tail_meta
             .iter()
-            .all(|tc| tc.staged_object.is_none() && tc.inline_bytes.is_some());
-    let total_inline_bytes: usize = tail_rows
+            .all(|tc| tc.staged_object.is_none() && tc.inline_len.is_some());
+    let total_inline_bytes: usize = tail_meta
         .iter()
-        .filter_map(|tc| tc.inline_bytes.as_ref().map(Vec::len))
-        .sum();
+        .filter_map(|tc| tc.inline_len)
+        .fold(0usize, usize::saturating_add);
 
     let expected_tail_len = snapshot_end_off.saturating_sub(sealed_len);
     let inline_tail = if snapshot_end_off > sealed_len
@@ -181,10 +246,16 @@ pub fn acquire_read_pin(
         && u64::try_from(total_inline_bytes).ok() == Some(expected_tail_len)
     {
         let mut buf = Vec::with_capacity(total_inline_bytes);
-        for tc in &tail_rows {
-            if let Some(bytes) = &tc.inline_bytes {
-                buf.extend_from_slice(bytes);
-            }
+        let blobs = r.query_map(
+            "SELECT inline_bytes
+             FROM tail_chunks
+             WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
+             ORDER BY chunk_seq ASC",
+            sql_params!(sr.id, sr.sealed_len, sr.length),
+            |row| Ok(row.get_opt_blob(0)?.map(<[u8]>::to_vec)),
+        )?;
+        for bytes in blobs.into_iter().flatten() {
+            buf.extend_from_slice(&bytes);
         }
         Some(buf)
     } else {
@@ -192,11 +263,11 @@ pub fn acquire_read_pin(
     };
 
     let mut cur_seq = sealed_seq;
-    let tail_chunks = tail_rows
+    let tail_chunks = tail_meta
         .into_iter()
         .map(|tc| {
             let chunk_start_seq = cur_seq;
-            cur_seq = cur_seq.saturating_add(u32::try_from(tc.line_index.len() / 20).unwrap_or(0));
+            cur_seq = cur_seq.saturating_add(tc.line_count);
             Ok(PinnedTailChunk {
                 start_off: u64::try_from(tc.start_off)?,
                 end_off: u64::try_from(tc.end_off)?,
@@ -261,32 +332,89 @@ pub enum InlineChunkSnap {
     Sealed(Vec<SegmentRow>),
 }
 
-/// Narrow read-side metadata seam required while streaming a [`ReadPin`] over `Objects`.
-/// Implemented automatically for every [`Meta`] (native) and for [`PreloadedTailChunks`]
-/// (split-RPC `EdgeWorker`, with zero SQLite/SQL-sniffing).
+/// O(1)-RAM SQLite snapshot of a single unsealed inline tail chunk (`RFC-009` §6.1 `4A.2` #3):
+/// loads ONLY `inline_bytes` for the exact `(stream_id, start_off, end_off)` row and computes
+/// `prior_lines` via `COALESCE(SUM(length(line_index) / 20), 0)` without reading any other BLOBs.
+/// Falls through cleanly to `InlineChunkSnap::Sealed(segs)` when concurrently sealed or staged.
+pub fn snapshot_inline_chunk_meta(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    stream_key: &str,
+    chunk_start_off: u64,
+    chunk_end_off: u64,
+    c_start: u64,
+    c_end: u64,
+) -> CoreResult<InlineChunkSnap> {
+    if catalog::is_stream_deleted(r, stream_key)? {
+        return Ok(InlineChunkSnap::Deleted);
+    }
+    let chunk_start_i64 = i64::try_from(chunk_start_off)?;
+    let chunk_end_i64 = i64::try_from(chunk_end_off)?;
+    let inline_opt: Option<Vec<u8>> = r.query_opt_map(
+        "SELECT inline_bytes
+         FROM tail_chunks
+         WHERE stream_id = ?1 AND start_off = ?2 AND end_off = ?3 AND inline_bytes IS NOT NULL
+         LIMIT 1",
+        sql_params!(stream_id, chunk_start_i64, chunk_end_i64),
+        |row| Ok(row.get_blob(0)?.to_vec()),
+    )?;
+    if let Some(bytes) = inline_opt {
+        let Some(sr) = catalog::get_stream_by_id(r, stream_id)? else {
+            return Ok(InlineChunkSnap::MissingStream);
+        };
+        let earlier_lines = r
+            .query_scalar::<i64>(
+                "SELECT COALESCE(SUM(length(line_index) / 20), 0)
+                 FROM tail_chunks
+                 WHERE stream_id = ?1 AND start_off >= ?2 AND start_off < ?3",
+                sql_params!(stream_id, sr.sealed_len, chunk_start_i64),
+            )?
+            .unwrap_or(0);
+        let prior_lines = u32::try_from(sr.sealed_seq)
+            .unwrap_or(0)
+            .saturating_add(u32::try_from(earlier_lines.max(0)).unwrap_or(0));
+        Ok(InlineChunkSnap::Inline { bytes, prior_lines })
+    } else {
+        let segs = catalog::list_segments_covering(
+            r,
+            stream_id,
+            i64::try_from(c_start)?,
+            i64::try_from(c_end)?,
+            None,
+        )?;
+        Ok(InlineChunkSnap::Sealed(segs))
+    }
+}
+
+/// Async read-side metadata seam required while streaming a [`ReadPin`] over `Objects`
+/// (`RFC-009` §6.1 `4A.2` #3). Implemented automatically for every [`Meta`] (native) and for
+/// split-RPC `EdgeReadPinMeta` on Cloudflare Workers.
 pub trait ReadPinMeta: MaybeSend + MaybeSync {
-    fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool>;
+    fn is_stream_deleted(
+        &self,
+        stream_key: &str,
+    ) -> impl Future<Output = CoreResult<bool>> + MaybeSend;
     fn load_sealed_fallback(
         &self,
         pin: &ReadPin,
         c_start: u64,
         c_end: u64,
-    ) -> CoreResult<Vec<SegmentRow>>;
+    ) -> impl Future<Output = CoreResult<Vec<SegmentRow>>> + MaybeSend;
     fn snapshot_inline_chunk(
         &self,
         pin: &ReadPin,
         chunk: &PinnedTailChunk,
         c_start: u64,
         c_end: u64,
-    ) -> CoreResult<InlineChunkSnap>;
+    ) -> impl Future<Output = CoreResult<InlineChunkSnap>> + MaybeSend;
 }
 
 impl<M: Meta> ReadPinMeta for M {
-    fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool> {
+    async fn is_stream_deleted(&self, stream_key: &str) -> CoreResult<bool> {
         Ok(self.read(|r| catalog::is_stream_deleted(r, stream_key))?)
     }
 
-    fn load_sealed_fallback(
+    async fn load_sealed_fallback(
         &self,
         pin: &ReadPin,
         c_start: u64,
@@ -310,99 +438,24 @@ impl<M: Meta> ReadPinMeta for M {
         })?
     }
 
-    fn snapshot_inline_chunk(
+    async fn snapshot_inline_chunk(
         &self,
         pin: &ReadPin,
         chunk: &PinnedTailChunk,
         c_start: u64,
         c_end: u64,
     ) -> CoreResult<InlineChunkSnap> {
-        Ok(self.read(|r| {
-            if catalog::is_stream_deleted(r, &pin.stream_key)? {
-                return Ok(InlineChunkSnap::Deleted);
-            }
-            let rows = catalog::list_tail_chunks_range(
+        self.read(|r| {
+            Ok(snapshot_inline_chunk_meta(
                 r,
                 pin.stream_id,
-                i64::try_from(chunk.start_off)?,
-                i64::try_from(chunk.end_off)?,
-            )?;
-            let tc_opt = rows.into_iter().find(|tc| {
-                u64::try_from(tc.start_off).ok() == Some(chunk.start_off)
-                    && u64::try_from(tc.end_off).ok() == Some(chunk.end_off)
-                    && tc.inline_bytes.is_some()
-            });
-            if let Some(tc) = tc_opt {
-                let Some(sr) = catalog::get_stream_by_id(r, pin.stream_id)? else {
-                    return Ok(InlineChunkSnap::MissingStream);
-                };
-                let earlier =
-                    catalog::list_tail_chunks_range(r, pin.stream_id, sr.sealed_len, tc.start_off)?;
-                let mut count = u32::try_from(sr.sealed_seq).unwrap_or(0);
-                for e in earlier {
-                    count =
-                        count.saturating_add(u32::try_from(e.line_index.len() / 20).unwrap_or(0));
-                }
-                Ok(InlineChunkSnap::Inline {
-                    bytes: tc.inline_bytes.unwrap(),
-                    prior_lines: count,
-                })
-            } else {
-                let segs = catalog::list_segments_covering(
-                    r,
-                    pin.stream_id,
-                    i64::try_from(c_start)?,
-                    i64::try_from(c_end)?,
-                    None,
-                )?;
-                Ok(InlineChunkSnap::Sealed(segs))
-            }
-        })?)
-    }
-}
-
-/// Pure in-memory [`ReadPinMeta`] backed by pre-fetched inline tail chunks keyed by
-/// `(stream_id, start_off)` — used by split-RPC `EdgeWorker` reads with zero SQL.
-#[derive(Clone, Debug, Default)]
-pub struct PreloadedTailChunks {
-    pub chunks: HashMap<(i64, u64), Vec<u8>>,
-}
-
-impl PreloadedTailChunks {
-    pub fn new(chunks: HashMap<(i64, u64), Vec<u8>>) -> Self {
-        Self { chunks }
-    }
-}
-
-impl ReadPinMeta for PreloadedTailChunks {
-    fn is_stream_deleted(&self, _stream_key: &str) -> CoreResult<bool> {
-        Ok(false)
-    }
-
-    fn load_sealed_fallback(
-        &self,
-        _pin: &ReadPin,
-        _c_start: u64,
-        _c_end: u64,
-    ) -> CoreResult<Vec<SegmentRow>> {
-        Ok(Vec::new())
-    }
-
-    fn snapshot_inline_chunk(
-        &self,
-        pin: &ReadPin,
-        chunk: &PinnedTailChunk,
-        _c_start: u64,
-        _c_end: u64,
-    ) -> CoreResult<InlineChunkSnap> {
-        if let Some(bytes) = self.chunks.get(&(pin.stream_id, chunk.start_off)) {
-            Ok(InlineChunkSnap::Inline {
-                bytes: bytes.clone(),
-                prior_lines: chunk.start_seq,
-            })
-        } else {
-            Ok(InlineChunkSnap::Sealed(Vec::new()))
-        }
+                &pin.stream_key,
+                chunk.start_off,
+                chunk.end_off,
+                c_start,
+                c_end,
+            ))
+        })?
     }
 }
 
@@ -411,7 +464,7 @@ pub(crate) async fn map_object_miss(
     stream_key: &str,
     msg: String,
 ) -> CoreError {
-    match meta.is_stream_deleted(stream_key) {
+    match meta.is_stream_deleted(stream_key).await {
         Ok(true) => CoreError::NotFound(format!("stream {stream_key} deleted")),
         Ok(false) => CoreError::ServiceUnavailable(format!("object missing: {msg}")),
         Err(e) => e,
@@ -440,23 +493,23 @@ pub(crate) async fn load_segment_footer<'a>(
     }
 }
 
-pub(crate) fn load_sealed_fallback(
+pub(crate) async fn load_sealed_fallback(
     meta: &impl ReadPinMeta,
     pin: &ReadPin,
     c_start: u64,
     c_end: u64,
 ) -> CoreResult<Vec<SegmentRow>> {
-    meta.load_sealed_fallback(pin, c_start, c_end)
+    meta.load_sealed_fallback(pin, c_start, c_end).await
 }
 
-pub(crate) fn snapshot_inline_chunk(
+pub(crate) async fn snapshot_inline_chunk(
     meta: &impl ReadPinMeta,
     pin: &ReadPin,
     chunk: &PinnedTailChunk,
     c_start: u64,
     c_end: u64,
 ) -> CoreResult<InlineChunkSnap> {
-    meta.snapshot_inline_chunk(pin, chunk, c_start, c_end)
+    meta.snapshot_inline_chunk(pin, chunk, c_start, c_end).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -471,6 +524,7 @@ async fn read_from_segments(
     req_start: u64,
     req_end: u64,
     footers: Option<&HashMap<String, PjlFooter>>,
+    mut permit: Option<&mut MemPermit>,
 ) -> CoreResult<Vec<PjlLine>> {
     if !segments_cover_range(segments, req_start, req_end) {
         return Err(map_object_miss(
@@ -489,9 +543,17 @@ async fn read_from_segments(
         }
         check_pin_deadline(clock, pin_deadline_ms)?;
         let footer = load_segment_footer(meta, objs, stream_key, &seg.object, footers).await?;
-        let lines = match read_pjl_range(codec, objs, &seg.object, &footer, req_start, req_end)
-            .await
-            .map_err(CoreError::from)
+        let lines = match read_pjl_range(
+            codec,
+            objs,
+            &seg.object,
+            &footer,
+            req_start,
+            req_end,
+            permit.as_deref_mut(),
+        )
+        .await
+        .map_err(CoreError::from)
         {
             Ok(l) => l,
             Err(CoreError::NotFound(m)) => {
@@ -509,6 +571,7 @@ async fn read_from_segments(
 /// - Enforces `clock.now_ms() <= pin.pin_deadline_ms` (`503`).
 /// - Falls back to newly sealed `.pjl` segments if `tail_chunks` were concurrently sealed.
 /// - Maps any object `NotFound` via `deleted_streams`: `404` if tombstoned, else `503` (never truncated).
+#[allow(clippy::too_many_arguments)]
 pub async fn read_pinned_lines(
     pin: &ReadPin,
     meta: &impl ReadPinMeta,
@@ -517,6 +580,7 @@ pub async fn read_pinned_lines(
     clock: &dyn Clock,
     req_start_off: u64,
     req_end_off: u64,
+    permit: Option<&mut MemPermit>,
 ) -> CoreResult<Vec<PjlLine>> {
     read_pinned_lines_with_footers(
         pin,
@@ -527,6 +591,7 @@ pub async fn read_pinned_lines(
         req_start_off,
         req_end_off,
         None,
+        permit,
     )
     .await
 }
@@ -541,6 +606,7 @@ pub async fn read_pinned_lines_with_footers(
     req_start_off: u64,
     req_end_off: u64,
     footers: Option<&HashMap<String, PjlFooter>>,
+    mut permit: Option<&mut MemPermit>,
 ) -> CoreResult<Vec<PjlLine>> {
     check_pin_deadline(clock, pin.pin_deadline_ms)?;
 
@@ -565,6 +631,7 @@ pub async fn read_pinned_lines_with_footers(
             req_start_off,
             sealed_req_end,
             footers,
+            permit.as_deref_mut(),
         )
         .await?;
         out.extend(sealed_lines);
@@ -600,7 +667,16 @@ pub async fn read_pinned_lines_with_footers(
             let staged_res: CoreResult<Vec<PjlLine>> = async {
                 let size = objs.head_size(stg_key).await?;
                 let footer = fetch_pjl_footer(objs, stg_key, size).await?;
-                Ok(read_pjl_range(codec, objs, stg_key, &footer, c_start, c_end).await?)
+                Ok(read_pjl_range(
+                    codec,
+                    objs,
+                    stg_key,
+                    &footer,
+                    c_start,
+                    c_end,
+                    permit.as_deref_mut(),
+                )
+                .await?)
             }
             .await;
 
@@ -610,7 +686,7 @@ pub async fn read_pinned_lines_with_footers(
                     None
                 }
                 Err(CoreError::NotFound(_)) => Some((
-                    load_sealed_fallback(meta, pin, c_start, c_end)?,
+                    load_sealed_fallback(meta, pin, c_start, c_end).await?,
                     format!("staged object {stg_key}"),
                 )),
                 Err(e) => return Err(e),
@@ -619,7 +695,7 @@ pub async fn read_pinned_lines_with_footers(
             // Inline chunk when total tail >= 512 KiB: fetch chunk + prior_lines (or sealed
             // fallback segments) in a single MetaRead snapshot so concurrent `seal_stream`
             // cannot skew `sealed_seq` relative to `tail_chunks`.
-            match snapshot_inline_chunk(meta, pin, chunk, c_start, c_end)? {
+            match snapshot_inline_chunk(meta, pin, chunk, c_start, c_end).await? {
                 InlineChunkSnap::Inline { bytes, prior_lines } => {
                     out.extend(parse_inline_tail_lines(
                         &bytes,
@@ -650,9 +726,9 @@ pub async fn read_pinned_lines_with_footers(
         };
 
         if let Some((segs, what)) = sealed_fallback {
-            if !segments_cover_range(&segs, c_start, c_end) {
+            if segs.is_empty() || !segments_cover_range(&segs, c_start, c_end) {
                 return Err(CoreError::ServiceUnavailable(format!(
-                    "{what} missing and sealed segments do not cover [{c_start}, {c_end})"
+                    "sealed fallback coverage gap: {what} missing and sealed segments do not cover [{c_start}, {c_end})"
                 )));
             }
             out.extend(
@@ -667,6 +743,7 @@ pub async fn read_pinned_lines_with_footers(
                     c_start,
                     c_end,
                     footers,
+                    permit.as_deref_mut(),
                 )
                 .await?,
             );
@@ -986,6 +1063,7 @@ pub async fn stream_two_pass_redacted_session<W, F>(
     clock: &dyn Clock,
     seq_bounds: Option<(u32, u32)>,
     footers: Option<&HashMap<String, PjlFooter>>,
+    mut permit: Option<&mut MemPermit>,
     out: &mut W,
     mut on_line_done: F,
 ) -> CoreResult<usize>
@@ -1004,6 +1082,7 @@ where
         seq_bounds,
         None,
         footers,
+        permit.as_deref_mut(),
         |_seq, _off, bytes| {
             let line = std::str::from_utf8(bytes)
                 .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
@@ -1023,6 +1102,7 @@ where
         seq_bounds,
         None,
         footers,
+        permit,
         |seq, _off, bytes| {
             let line = std::str::from_utf8(bytes)
                 .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
@@ -1051,7 +1131,6 @@ pub enum PublicTraceRecord {
     Tool {
         name: Option<String>,
         call_id: String,
-        arguments: Option<Value>,
         summary: String,
     },
     Other,
@@ -1077,9 +1156,8 @@ fn cut_to_trace(s: &mut String, max: usize) {
     s.truncate(len);
 }
 
-/// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool arguments so
-/// their summary stays empty), then runs `finish_public` (`one_line`, `tool_summary`,
-/// `200`-char `user_text`, and `160`-char summaries).
+/// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool summaries),
+/// then runs `finish_public` (`one_line`, `200`-char `user_text`, and `160`-char summaries).
 ///
 /// Session-scoped and fail-closed (`RFC-009` §3.3): returns [`CoreError::ScopeLimitExceeded`]
 /// without touching any string when the learned secret set overflows.
@@ -1104,16 +1182,14 @@ pub fn redact_and_finish_public_trace(
             PublicTraceRecord::Tool {
                 name,
                 call_id,
-                arguments,
                 summary,
             } => {
                 let is_mem = name.as_deref().is_some_and(is_memory_tool)
                     || memory_calls.contains(call_id);
                 if is_mem {
-                    *arguments = None;
                     summary.clear();
-                } else if let Some(args) = arguments {
-                    scope.content(args);
+                } else if !summary.is_empty() {
+                    scope.text(summary);
                 }
             }
             PublicTraceRecord::Other => {}
@@ -1121,7 +1197,7 @@ pub fn redact_and_finish_public_trace(
     }
     for child in &mut trace.children {
         if let Some(d) = &mut child.description {
-            scope.text(d);
+            scope.cut_text(d, 2048);
         }
         scope.cut_text(&mut child.title, TITLE_CHARS);
     }
@@ -1136,15 +1212,7 @@ pub fn redact_and_finish_public_trace(
                 *text = one_line_trace(text);
                 cut_to_trace(text, PUBLIC_SUMMARY_CHARS);
             }
-            PublicTraceRecord::Tool {
-                name,
-                arguments,
-                summary,
-                ..
-            } => {
-                if let Some(args) = arguments.take() {
-                    *summary = tool_summary_from_value(name.as_deref().unwrap_or(""), &args);
-                }
+            PublicTraceRecord::Tool { summary, .. } => {
                 cut_to_trace(summary, PUBLIC_SUMMARY_CHARS);
             }
             _ => {}
@@ -1253,7 +1321,7 @@ mod tests {
         })
         .unwrap();
 
-        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total)
+        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total, None)
             .await
             .unwrap_err();
         assert_eq!(err.http_status(), 503, "partial fallback must return 503, got {err:?}");
@@ -1330,7 +1398,7 @@ mod tests {
             step_after_first_call: cfg.pin_ttl_ms + 1,
             calls: AtomicUsize::new(0),
         };
-        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total)
+        let err = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, total, None)
             .await
             .unwrap_err();
         assert_eq!(err.http_status(), 503);

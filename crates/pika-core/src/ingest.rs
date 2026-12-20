@@ -2276,7 +2276,7 @@ mod tests {
         let pin = meta
             .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-ov", ReadScope::Owner, clock.now_ms())?))
             .unwrap();
-        let read_lines = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, pin.snapshot_end_off)
+        let read_lines = read_pinned_lines(&pin, &meta, &objs, &codec, &clock, 0, pin.snapshot_end_off, None)
             .await
             .unwrap();
         assert_eq!(read_lines.len(), 3);
@@ -2301,7 +2301,7 @@ mod tests {
             .read(|r| Ok(acquire_read_pin(r, &cfg, "session:s-ov", ReadScope::Owner, clock.now_ms())?))
             .unwrap();
         let sealed_lines =
-            read_pinned_lines(&pin2, &meta, &objs, &codec, &clock, 0, pin2.snapshot_end_off)
+            read_pinned_lines(&pin2, &meta, &objs, &codec, &clock, 0, pin2.snapshot_end_off, None)
                 .await
                 .unwrap();
         assert_eq!(sealed_lines, read_lines);

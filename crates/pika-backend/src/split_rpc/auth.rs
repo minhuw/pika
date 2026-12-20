@@ -112,6 +112,7 @@ pub enum BulkReadRoute<'a> {
     Updates(&'a str),
     Turns(&'a str),
     Trace(&'a str),
+    HerderRun(&'a str),
 }
 
 /// Classifies a bulk read path (`/api/v1`, `/api/public`, `/api/node/agent`).
@@ -134,6 +135,13 @@ pub fn parse_bulk_read_route(
 
     if sub == "/search" {
         return Ok(Some((scope, BulkReadRoute::Search)));
+    }
+    if scope != ReadScope::Public
+        && let Some(run_id) = sub.strip_prefix("/herder/runs/")
+        && !run_id.is_empty()
+        && !run_id.contains('/')
+    {
+        return Ok(Some((scope, BulkReadRoute::HerderRun(run_id))));
     }
     let Some(rest) = sub.strip_prefix("/sessions/") else {
         return Ok(None);
@@ -260,6 +268,15 @@ mod tests {
             parse_bulk_read_route("/api/public/sessions/s1/trace"),
             Ok(Some((ReadScope::Public, BulkReadRoute::Trace("s1"))))
         );
+        assert_eq!(
+            parse_bulk_read_route("/api/node/agent/herder/runs/run-1"),
+            Ok(Some((ReadScope::Agent, BulkReadRoute::HerderRun("run-1"))))
+        );
+        assert_eq!(
+            parse_bulk_read_route("/api/v1/herder/runs/run-1"),
+            Ok(Some((ReadScope::Owner, BulkReadRoute::HerderRun("run-1"))))
+        );
+        assert_eq!(parse_bulk_read_route("/api/public/herder/runs/run-1"), Ok(None));
         assert_eq!(parse_bulk_read_route("/api/public/webhooks/h1"), Ok(None));
     }
 }

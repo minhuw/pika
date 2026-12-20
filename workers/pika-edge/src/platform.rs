@@ -52,6 +52,9 @@ pub(crate) async fn read_response_bounded(
 }
 
 #[cfg(target_arch = "wasm32")]
+const STREAMED_RESPONSE_CHUNK_BYTES: usize = 256 * 1024;
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn streamed_response(
     status: u16,
     headers: Vec<(String, String)>,
@@ -59,9 +62,23 @@ pub(crate) fn streamed_response(
 ) -> worker::Result<worker::Response> {
     let mut resp = if crate::is_null_body_response(status, body.len()) {
         worker::Response::empty()?.with_status(status)
-    } else {
+    } else if body.len() <= STREAMED_RESPONSE_CHUNK_BYTES {
         let stream =
             futures_util::stream::once(async move { Ok::<Vec<u8>, worker::Error>(body) });
+        worker::Response::from_stream(stream)?.with_status(status)
+    } else {
+        // RFC-009 §6.1 4A.5: Chunk > 256 KiB buffers into <= 256 KiB slices so the
+        // WASM -> V8 JS `Uint8Array` bridge never allocates a contiguous multi-MiB copy.
+        let stream = futures_util::stream::unfold((body, 0usize), |(body, pos)| async move {
+            if pos >= body.len() {
+                return None;
+            }
+            let end = pos
+                .saturating_add(STREAMED_RESPONSE_CHUNK_BYTES)
+                .min(body.len());
+            let chunk = body[pos..end].to_vec();
+            Some((Ok::<Vec<u8>, worker::Error>(chunk), (body, end)))
+        });
         worker::Response::from_stream(stream)?.with_status(status)
     };
     {

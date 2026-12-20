@@ -72,12 +72,19 @@ impl SealInlineFetcher for LocalDoInlineFetcher<'_> {
             &self.h.meta,
             &ReadTailChunkReq {
                 stream_id,
+                stream_key: String::new(),
                 start_off,
+                end_off: None,
+                c_start: None,
+                c_end: None,
             },
         )?;
-        Ok(resp
-            .and_then(|r| r.inline_bytes_b64)
-            .and_then(|b| base64_decode(&b)))
+        match resp {
+            pika_backend::split_rpc::ReadTailChunkResp::Inline { bytes_b64, .. } => {
+                Ok(base64_decode(&bytes_b64))
+            }
+            _ => Ok(None),
+        }
     }
 }
 
@@ -1906,7 +1913,7 @@ async fn step4a4_two_step_execute_seal_pdx_caps_and_step2_not_found() {
     let mut sealed_line_count = 0usize;
     let mut max_line_len = 0usize;
     cursor
-        .for_each_line(&h.objs, &h.codec, |_seq, _off, bytes| {
+        .for_each_line(&h.objs, &h.codec, None, |_seq, _off, bytes| {
             sealed_line_count += 1;
             max_line_len = max_line_len.max(bytes.len());
             Ok(())

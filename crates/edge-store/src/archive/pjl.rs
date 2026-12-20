@@ -916,6 +916,22 @@ impl PjlDecodedFrame {
         Some((s.seq, s.offset, &self.raw[s.start..s.end]))
     }
 
+    /// Moves the single decoded line out of this frame without copying when `spans.len() == 1`
+    /// and the line starts at byte 0 (`RFC-009` §6.1 `4A.5`: zero `32 MiB` double-copy on single-line
+    /// `/raw`, `/image`, and spill-hydration frames).
+    pub fn into_single_line(mut self) -> Option<(u32, u64, Vec<u8>)> {
+        if self.spans.len() != 1 {
+            return None;
+        }
+        let s = self.spans[0];
+        if s.start == 0 {
+            self.raw.truncate(s.end);
+            Some((s.seq, s.offset, self.raw))
+        } else {
+            Some((s.seq, s.offset, self.raw[s.start..s.end].to_vec()))
+        }
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (u32, u64, &[u8])> + '_ {
         self.spans
             .iter()
@@ -1077,6 +1093,27 @@ pub fn decode_pjl_frame_range(
     Ok(out)
 }
 
+/// Frame raw-length threshold above which `.pjl` frame readers upgrade their held `MemPermit`
+/// to [`LARGE_FRAME_PERMIT_BYTES`] (`48 MiB`) before allocating the decoded frame buffer
+/// (`RFC-009` §6.1 `4A.5`).
+pub const LARGE_FRAME_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+/// Upgraded `MemPermit` reservation for `> 4 MiB` `.pjl` frames (`48 MiB`).
+pub const LARGE_FRAME_PERMIT_BYTES: usize = 48 * 1024 * 1024;
+
+#[inline]
+pub fn upgrade_permit_for_frame(
+    permit: Option<&mut crate::mem_cap::MemPermit>,
+    raw_len: usize,
+) -> StoreResult<()> {
+    if raw_len > LARGE_FRAME_THRESHOLD_BYTES
+        && let Some(p) = permit
+    {
+        p.try_upgrade_to(LARGE_FRAME_PERMIT_BYTES)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn read_pjl_range(
     codec: &dyn ZstdCodec,
     objs: &impl Objects,
@@ -1084,10 +1121,22 @@ pub async fn read_pjl_range(
     footer: &PjlFooter,
     req_start_abs: u64,
     req_end_abs: u64,
+    permit: Option<&mut crate::mem_cap::MemPermit>,
 ) -> StoreResult<Vec<PjlLine>> {
     let Some((f_lo, f_hi)) = plan_pjl_frames(footer, req_start_abs, req_end_abs) else {
         return Ok(Vec::new());
     };
+    let max_raw = footer.frames[f_lo..=f_hi]
+        .iter()
+        .map(|f| usize::try_from(f.raw_len).unwrap_or(usize::MAX))
+        .max()
+        .unwrap_or(0);
+    let total_raw = footer.frames[f_lo..=f_hi]
+        .iter()
+        .fold(0usize, |acc, f| {
+            acc.saturating_add(usize::try_from(f.raw_len).unwrap_or(usize::MAX))
+        });
+    upgrade_permit_for_frame(permit, max_raw.max(total_raw))?;
     let comp_start = footer.frames[f_lo].comp_off;
     let last = &footer.frames[f_hi];
     let comp_end = last
@@ -1494,6 +1543,7 @@ mod tests {
             &fetched_footer,
             line_b_start,
             footer.end_off,
+            None,
         )
         .await
         .unwrap();
@@ -1784,7 +1834,7 @@ mod tests {
         assert_eq!(dst_footer.frames[2].start_line_idx, 3);
         assert_eq!(dst_footer.frames[2].line_count, 1);
 
-        let decoded = read_pjl_range(&z, &objs, "dst.pjl", &dst_footer, 500, end_off)
+        let decoded = read_pjl_range(&z, &objs, "dst.pjl", &dst_footer, 500, end_off, None)
             .await
             .unwrap();
         assert_eq!(decoded.len(), 4);

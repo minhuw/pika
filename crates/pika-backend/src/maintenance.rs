@@ -839,6 +839,7 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             None,
             Some((0, pin.snapshot_end_off)),
             None,
+            None,
             |_seq, _off, bytes| {
                 let s = String::from_utf8(bytes.to_vec())
                     .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;

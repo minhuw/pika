@@ -36,7 +36,7 @@ async fn assert_pjl_roundtrip<E: ZstdCodec, D: ZstdCodec>(
     let pjl_len = pjl.len() as u64;
     objs.put(key, pjl).await.unwrap();
     let footer = fetch_pjl_footer(objs, key, pjl_len).await.unwrap();
-    let decoded = read_pjl_range(dec, objs, key, &footer, 0, total_raw).await.unwrap();
+    let decoded = read_pjl_range(dec, objs, key, &footer, 0, total_raw, None).await.unwrap();
     assert_eq!(decoded.len(), lines.len());
     for (got, expected) in decoded.iter().zip(lines) {
         assert_eq!(got.bytes.as_slice(), *expected);
@@ -478,10 +478,10 @@ async fn pjl_cursor_32mib_frame_and_corrupt_checksum_maps_to_storage_inconsisten
     // Stream-decode the 32 MiB frame via PjlFrameCursor -> strictly 1 get_range_stream subrequest!
     let mut cursor = PjlFrameCursor::open(&spy, "big32m.pjl").await.unwrap();
     assert_eq!(spy.range_stream_calls.load(Ordering::SeqCst), 0);
-    let frame = cursor.next_frame(&spy, &structured).await.unwrap().unwrap();
+    let frame = cursor.next_frame(&spy, &structured, None).await.unwrap().unwrap();
     assert_eq!(spy.range_stream_calls.load(Ordering::SeqCst), 1);
     assert_eq!(frame.line_bytes(0).unwrap().2.len(), big_len);
-    assert!(cursor.next_frame(&spy, &structured).await.unwrap().is_none());
+    assert!(cursor.next_frame(&spy, &structured, None).await.unwrap().is_none());
 
     // Passthrough that 32 MiB frame after a pending normal line and verify round-trip.
     let src_footer = cursor.footer().clone();
@@ -506,9 +506,9 @@ async fn pjl_cursor_32mib_frame_and_corrupt_checksum_maps_to_storage_inconsisten
         .unwrap();
     assert_eq!(count2, 2);
     let mut c2 = PjlFrameCursor::open(&spy, "pass32m.pjl").await.unwrap();
-    let f0 = c2.next_frame(&spy, &structured).await.unwrap().unwrap();
+    let f0 = c2.next_frame(&spy, &structured, None).await.unwrap().unwrap();
     assert_eq!(f0.line_bytes(0).unwrap().2, b"{\"pre\":1}");
-    let f1 = c2.next_frame(&spy, &structured).await.unwrap().unwrap();
+    let f1 = c2.next_frame(&spy, &structured, None).await.unwrap().unwrap();
     assert_eq!(f1.line_bytes(0).unwrap().2.len(), big_len);
     assert_eq!(LineIndexEntry::from_line(f1.line_bytes(0).unwrap().2).unwrap(), big_entry);
 
@@ -529,7 +529,7 @@ async fn pjl_cursor_32mib_frame_and_corrupt_checksum_maps_to_storage_inconsisten
     valid_footer.frames[0].comp_len = comp_frame.len() as u32;
     spy.put("bad_cksum.pjl", comp_frame).await.unwrap();
     let mut bad_cur = PjlFrameCursor::from_footer("bad_cksum.pjl", valid_footer);
-    let err = bad_cur.next_frame(&spy, &structured).await.unwrap_err();
+    let err = bad_cur.next_frame(&spy, &structured, None).await.unwrap_err();
     assert!(
         matches!(err, CoreError::StorageInconsistency(_)),
         "expected StorageInconsistency on corrupt checksum, got {err:?}"

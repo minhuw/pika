@@ -7,7 +7,7 @@ use pika_core::redact::PikaScope;
 use pika_core::sql_params;
 use pika_core::traits::{Meta, MetaRead, MetaReadExt, SqlRow, SqlVal};
 use pika_core::util::{self, bare_model, format_iso_ms};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
@@ -24,7 +24,7 @@ pub(super) const SUMMARY_COLUMNS: &str = "s.id, s.node_id, s.project, s.cwd, s.t
      s.herder_run_id, s.repository, s.kind, s.project_key, s.is_child_link";
 pub(super) const SUMMARY_AFTER_IDX: usize = 22;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub id: String,

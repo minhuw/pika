@@ -197,7 +197,7 @@ async fn run_job_loop(
             &RealZstd,
             &SystemClock,
             &UlidIdGen,
-            &user.caps,
+            &user.job_caps,
             prices.as_ref(),
             &msg,
         )
@@ -282,7 +282,7 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
                 &RealZstd,
                 &SystemClock,
                 &UlidIdGen,
-                &user.caps,
+                &user.job_caps,
                 prices.as_ref(),
                 &uid,
             )

@@ -698,7 +698,7 @@ async fn step4a1_mixed_and_staged_only_overlap_across_sealed_segments() {
         .meta
         .read(|r| Ok(acquire_read_pin(r, &h.engine_cfg, key, ReadScope::Owner, h.clock.now_ms())?))
         .unwrap();
-    let got = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, sr_end.length as u64)
+    let got = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, sr_end.length as u64, None)
         .await
         .unwrap();
     let expected_lines = vec![l0, l1, l2, l3, l4, l5, l6];
@@ -1577,7 +1577,7 @@ async fn step4a3_pre_upload_intent_fail_closed_delayed_seal_ttl_and_tail_orphan_
         .meta
         .read(|r| Ok(acquire_read_pin(r, &h.engine_cfg, key, ReadScope::Owner, h.clock.now_ms())?))
         .unwrap();
-    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, sr.length as u64)
+    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, sr.length as u64, None)
         .await
         .unwrap();
     assert_eq!(lines.len(), 2);

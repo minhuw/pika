@@ -554,6 +554,7 @@ async fn step1_all_non_owner_http_and_split_rpc_sites_return_503_scope_limit_exc
             &h.clock,
             None,
             None,
+            None,
             &mut out,
             |_seq, w| {
                 std::io::Write::write_all(w, b"\n")
@@ -1019,6 +1020,7 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
         None,
         None,
         None,
+        None,
         |_, _, _| Ok(()),
     )
     .await
@@ -1101,6 +1103,7 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
         &h.sems,
         ReadScope::Owner,
         "run-err",
+        pika_backend::read::HerderDetailQuery::default(),
     )
     .await
     .unwrap_err();

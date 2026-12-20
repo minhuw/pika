@@ -347,7 +347,7 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
     let staged_key = pin.tail_chunks[0].staged_object.clone().unwrap();
     h.objs.delete_batch(&[staged_key]).await.unwrap();
     h.clock.advance(300_000);
-    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, total_len)
+    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, total_len, None)
         .await
         .unwrap();
     assert_eq!(lines.len(), 3);
@@ -378,7 +378,6 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
             PublicTraceRecord::Tool {
                 name: Some("memory_save".into()),
                 call_id: "cm".into(),
-                arguments: Some(json!({"secret": "val"})),
                 summary: "old".into(),
             },
         ],
@@ -389,16 +388,15 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
     };
     redact_and_finish_public_trace(&mut trace, &BTreeSet::new()).unwrap();
     assert!(trace.turns[0].user_text.chars().count() <= 200);
-    let PublicTraceRecord::Tool { arguments, summary, .. } = &trace.records[1] else {
+    let PublicTraceRecord::Tool { summary, .. } = &trace.records[1] else {
         panic!();
     };
-    assert!(arguments.is_none());
     assert!(summary.is_empty());
     assert!(!format!("{trace:?}").contains(&secret_tok));
 
     // Deadline expiry -> 503 ServiceUnavailable!
     h.clock.set(pin.pin_deadline_ms + 1);
-    let err = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, total_len)
+    let err = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, total_len, None)
         .await
         .unwrap_err();
     assert_eq!(err.http_status(), 503);
@@ -779,7 +777,7 @@ async fn test_staged_overlap_append_read_pin_seq_alignment() {
         .meta
         .read(|r| Ok(acquire_read_pin(r, &h.cfg, "session:s-ov-seq", ReadScope::Owner, h.clock.now_ms())?))
         .unwrap();
-    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off)
+    let lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off, None)
         .await
         .unwrap();
     let seqs: Vec<u32> = lines.iter().map(|l| l.seq).collect();
@@ -863,7 +861,7 @@ async fn test_read_pin_inline_gt512k_concurrent_seal_preserves_seq() {
         sealed_once: std::sync::atomic::AtomicBool::new(false),
         read_calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let lines = read_pinned_lines(&pin, &wrapped_meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off)
+    let lines = read_pinned_lines(&pin, &wrapped_meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off, None)
         .await
         .unwrap();
     let seqs: Vec<u32> = lines.iter().map(|l| l.seq).collect();
@@ -948,7 +946,7 @@ async fn test_details_nested_calls_memory_detection_and_omit_memory() {
         .meta
         .read(|r| Ok(acquire_read_pin(r, &h.cfg, "session:s-det", ReadScope::Agent, h.clock.now_ms())?))
         .unwrap();
-    let raw_lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off)
+    let raw_lines = read_pinned_lines(&pin, &h.meta, &h.objs, &h.codec, &h.clock, 0, pin.snapshot_end_off, None)
         .await
         .unwrap();
     let mem_calls: BTreeSet<String> = ["call-cm".to_owned()].into_iter().collect();

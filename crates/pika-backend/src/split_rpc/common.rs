@@ -15,8 +15,32 @@ pub(super) fn downcast_core_err(err: anyhow::Error) -> CoreError {
     err.downcast::<CoreError>().unwrap_or_else(CoreError::Internal)
 }
 
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Computes exact serialized JSON byte length in O(1) RAM without allocating a buffer.
+pub(crate) fn json_serialized_len<T: Serialize>(val: &T) -> usize {
+    let mut cw = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut cw, val);
+    cw.0
+}
+
+#[allow(dead_code)]
 pub(super) fn exceeds_plan_rpc_cap<T: Serialize>(resp: &T) -> bool {
-    serde_json::to_vec(resp).map(|v| v.len()).unwrap_or(0) > DO_MAX_PLAN_RPC_BYTES
+    json_serialized_len(resp) > DO_MAX_PLAN_RPC_BYTES
 }
 
 /// Zero-I/O `Objects` implementation held by `PikaDO` so the Durable Object can NEVER perform R2 I/O.

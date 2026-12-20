@@ -654,6 +654,125 @@ pub fn list_segments_covering(
     }
 }
 
+/// Paginated sealed-segment query pinned to `end_off <= initial_sealed_len` with optional
+/// `[req_start_seq, req_end_seq]` filtering (`RFC-009` §6.1 `4A.2` #3).
+pub fn list_segments_pinned_page(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    after_start_off: i64,
+    initial_sealed_len: i64,
+    req_start_seq: Option<u32>,
+    req_end_seq: Option<u32>,
+    limit: usize,
+) -> Result<Vec<SegmentRow>> {
+    let lim_i64 = i64::try_from(limit.max(1)).unwrap_or(500);
+    match (req_start_seq, req_end_seq) {
+        (Some(s_lo), Some(s_hi)) => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND start_off >= ?2 AND end_off <= ?3
+                   AND end_seq > ?4 AND start_seq <= ?5
+                 ORDER BY start_off ASC LIMIT ?6",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(
+                stream_id,
+                after_start_off,
+                initial_sealed_len,
+                i64::from(s_lo),
+                i64::from(s_hi),
+                lim_i64
+            ),
+            SegmentRow::from_row,
+        ),
+        (Some(s_lo), None) => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND start_off >= ?2 AND end_off <= ?3
+                   AND end_seq > ?4
+                 ORDER BY start_off ASC LIMIT ?5",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(
+                stream_id,
+                after_start_off,
+                initial_sealed_len,
+                i64::from(s_lo),
+                lim_i64
+            ),
+            SegmentRow::from_row,
+        ),
+        (None, Some(s_hi)) => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND start_off >= ?2 AND end_off <= ?3
+                   AND start_seq <= ?4
+                 ORDER BY start_off ASC LIMIT ?5",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(
+                stream_id,
+                after_start_off,
+                initial_sealed_len,
+                i64::from(s_hi),
+                lim_i64
+            ),
+            SegmentRow::from_row,
+        ),
+        (None, None) => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND start_off >= ?2 AND end_off <= ?3
+                 ORDER BY start_off ASC LIMIT ?4",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(stream_id, after_start_off, initial_sealed_len, lim_i64),
+            SegmentRow::from_row,
+        ),
+    }
+}
+
+/// Paginated sealed-segment fallback query covering `[start_off, end_off)` strictly after
+/// `after_seg_off` when `Some` (`RFC-009` §6.1 `4A.2` #3).
+pub fn list_segments_fallback_page(
+    r: &dyn MetaRead,
+    stream_id: i64,
+    start_off: i64,
+    end_off: i64,
+    after_seg_off: Option<i64>,
+    limit: usize,
+) -> Result<Vec<SegmentRow>> {
+    let lim_i64 = i64::try_from(limit.max(1)).unwrap_or(500);
+    match after_seg_off {
+        None => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3
+                 ORDER BY start_off ASC LIMIT ?4",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(stream_id, start_off, end_off, lim_i64),
+            SegmentRow::from_row,
+        ),
+        Some(after) => r.query_map(
+            &format!(
+                "SELECT {} FROM {}
+                 WHERE stream_id = ?1 AND end_off > ?2 AND start_off < ?3 AND start_off > ?4
+                 ORDER BY start_off ASC LIMIT ?5",
+                SegmentRow::COLS,
+                SegmentRow::TABLE,
+            ),
+            sql_params!(stream_id, start_off, end_off, after, lim_i64),
+            SegmentRow::from_row,
+        ),
+    }
+}
+
 /// Lightweight projection of a `tail_chunks` row containing only `(chunk_seq, start_off, end_off, line_index)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailChunkIndexProj {

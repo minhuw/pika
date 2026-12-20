@@ -216,6 +216,12 @@ impl<'a> Scope<'a> {
         self.known.total_bytes
     }
 
+    /// Fails closed with [`StoreError::ScopeLimitExceeded`] if learned secret bytes exceeded
+    /// [`MAX_SCOPE_BYTES`].
+    pub fn check_limit(&self) -> StoreResult<()> {
+        self.known.check_limit()
+    }
+
     /// Streaming Pass-1 discovery over plain text with fail-closed [`MAX_SCOPE_BYTES`] enforcement.
     /// Processes strings `> 256 KiB` in `64 KiB` overlapping windows so peak scanner RAM stays flat.
     pub fn discover_text(&mut self, s: &str) -> StoreResult<()> {

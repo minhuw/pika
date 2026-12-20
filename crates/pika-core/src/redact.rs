@@ -309,6 +309,58 @@ impl<'a> PikaOmitMemoryHook<'a> {
     }
 }
 
+/// Owned `'static` variant of [`PikaOmitMemoryHook`] for `try_unfold` pull-based streaming
+/// (`RFC-009` §6.1 `4A.5`: zero borrowed lifetimes in `JsonScrubCursor<OwnedPikaOmitMemoryHook>`).
+#[derive(Clone, Debug, Default)]
+pub struct OwnedPikaOmitMemoryHook {
+    memory_calls: std::sync::Arc<BTreeSet<String>>,
+}
+
+impl OwnedPikaOmitMemoryHook {
+    pub fn new(memory_calls: std::sync::Arc<BTreeSet<String>>) -> Self {
+        Self { memory_calls }
+    }
+}
+
+impl JsonStreamHook for OwnedPikaOmitMemoryHook {
+    type ObjState = PikaObjState;
+
+    fn root_state(&self, s: &str, obj_start: usize) -> Self::ObjState {
+        PikaOmitMemoryHook::new(&self.memory_calls).root_state(s, obj_start)
+    }
+
+    fn on_object_start(&self, state: &Self::ObjState) -> Option<Cow<'static, [u8]>> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_object_start(state)
+    }
+
+    fn on_array_element(
+        &self,
+        state: &Self::ObjState,
+        s: &str,
+        elem_start: usize,
+    ) -> ArrayElementAction<Self::ObjState> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_array_element(state, s, elem_start)
+    }
+
+    fn on_field(
+        &self,
+        state: &mut Self::ObjState,
+        key: &str,
+        s: &str,
+        val_start: usize,
+    ) -> FieldAction<Self::ObjState> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_field(state, key, s, val_start)
+    }
+
+    fn on_object_end(
+        &self,
+        state: &Self::ObjState,
+        first_field: bool,
+    ) -> Option<Cow<'static, [u8]>> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_object_end(state, first_field)
+    }
+}
+
 impl JsonStreamHook for PikaOmitMemoryHook<'_> {
     type ObjState = PikaObjState;
 
@@ -577,6 +629,84 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
     }
 }
 
+/// Per-container state machine for [`HerderEventHook`] (`RFC-009` §6.1 `4A.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HerderObjState {
+    /// Top-level Herder event JSON object: `"data"` and `"args"` enter `InContent` (`content_mode: true`),
+    /// all other fields enter `InStrings` (`content_mode: false`).
+    Root,
+    /// Inside top-level `"data"` or `"args"`: full content mode (`content_mode: true`).
+    InContent,
+    /// Non-object roots and all non-`"data"`/`"args"` fields & their descendants: strings-only mode
+    /// (`content_mode: false`, so `>= 16`-char alphanumeric `"key"` values are neither learned nor redacted).
+    #[default]
+    InStrings,
+}
+
+/// Pure zero-`Write` [`JsonStreamHook`] for Herder run journal events (`RFC-009` §6.1 `4A.5`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HerderEventHook;
+
+impl JsonStreamHook for HerderEventHook {
+    type ObjState = HerderObjState;
+
+    fn root_content_mode(&self) -> bool {
+        false
+    }
+
+    fn root_state(&self, _s: &str, _obj_start: usize) -> Self::ObjState {
+        HerderObjState::Root
+    }
+
+    fn on_array_element(
+        &self,
+        state: &Self::ObjState,
+        _s: &str,
+        _elem_start: usize,
+    ) -> ArrayElementAction<Self::ObjState> {
+        match state {
+            HerderObjState::InContent => ArrayElementAction::Recurse(HerderObjState::InContent),
+            HerderObjState::Root | HerderObjState::InStrings => {
+                ArrayElementAction::Recurse(HerderObjState::InStrings)
+            }
+        }
+    }
+
+    fn on_field(
+        &self,
+        state: &mut Self::ObjState,
+        key: &str,
+        _s: &str,
+        _val_start: usize,
+    ) -> FieldAction<Self::ObjState> {
+        match state {
+            HerderObjState::Root if key == "data" || key == "args" => FieldAction::Recurse {
+                replace_sub: None,
+                content_mode: true,
+                child_state: HerderObjState::InContent,
+            },
+            HerderObjState::InContent => FieldAction::Recurse {
+                replace_sub: None,
+                content_mode: true,
+                child_state: HerderObjState::InContent,
+            },
+            _ => FieldAction::Recurse {
+                replace_sub: None,
+                content_mode: false,
+                child_state: HerderObjState::InStrings,
+            },
+        }
+    }
+
+    fn on_object_end(
+        &self,
+        _state: &Self::ObjState,
+        _first_field: bool,
+    ) -> Option<Cow<'static, [u8]>> {
+        None
+    }
+}
+
 /// Applies ONLY [`PikaOmitMemoryHook`] + lone-surrogate normalization to `line` without scrubbing
 /// secrets (used by Owner `?omit_memory=1` so Owner credentials are never silently redacted).
 pub fn omit_memory_line_streaming<W: Write>(
@@ -647,6 +777,11 @@ impl<'a> PikaScope<'a> {
     /// See [`Scope::known_bytes`].
     pub fn known_bytes(&self) -> usize {
         self.0.known_bytes()
+    }
+
+    /// See [`Scope::check_limit`].
+    pub fn check_limit(&self) -> CoreResult<()> {
+        self.0.check_limit().map_err(CoreError::from)
     }
 
     /// See [`Scope::discover_text`].

@@ -8,11 +8,12 @@ use crate::auth::TurnHttpClient;
 use crate::jobs::JobMessage;
 use crate::maintenance::request_search_busy_flush;
 use crate::read::{
-    EntriesQuery, HerderListQuery, SearchQuery, SessionListQuery, StatisticsQuery, TurnsQuery,
-    UsageQuery, VisitorViewRequest, handle_facets, handle_get_session, handle_herder_run_detail,
-    handle_herder_runs, handle_list_sessions, handle_record_visitor_view, handle_search,
-    handle_session_entries, handle_session_export, handle_session_image, handle_session_raw,
-    handle_session_trace, handle_session_turns, handle_session_updates, handle_statistics,
+    EntriesQuery, HerderDetailQuery, HerderListQuery, SearchQuery, SessionListQuery,
+    StatisticsQuery, TurnsQuery, UsageQuery, VisitorViewRequest, handle_facets,
+    handle_get_session, handle_herder_run_detail_bytes, handle_herder_runs, handle_list_sessions, handle_record_visitor_view, handle_search,
+    handle_session_entries_bytes, handle_session_export, handle_session_image, handle_session_raw,
+    handle_session_trace, handle_session_turns_bytes, handle_session_updates_bytes,
+    handle_statistics,
     handle_tree, handle_usage, parse_bool_param, parse_time_str,
 };
 
@@ -140,8 +141,8 @@ where
                     encode_path_segment(&sid)
                 )
             });
-            Some(resp_read(
-                handle_session_entries(
+            Some(
+                match handle_session_entries_bytes(
                     env.engine_cfg,
                     env.meta,
                     env.objs,
@@ -153,8 +154,17 @@ where
                     q,
                     image_prefix.as_deref(),
                 )
-                .await,
-            ))
+                .await
+                {
+                    Ok(body) => HttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body,
+                        ws_accept: None,
+                    },
+                    Err(e) => map_read_err(e),
+                },
+            )
         }
         Some(entry_sub) if entry_sub.starts_with("entries/") && scope != ReadScope::Agent => {
             let parts: Vec<&str> = entry_sub
@@ -218,7 +228,7 @@ where
                         env.caps,
                         &sid,
                         scope,
-                        Some(seq),
+                        seq,
                         idx,
                     )
                     .await
@@ -249,8 +259,8 @@ where
                 .get("since")
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(-1);
-            Some(resp_read(
-                handle_session_updates(
+            Some(
+                match handle_session_updates_bytes(
                     env.engine_cfg,
                     env.meta,
                     env.objs,
@@ -261,17 +271,27 @@ where
                     scope,
                     since_seq,
                 )
-                .await,
-            ))
+                .await
+                {
+                    Ok(body) => HttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body,
+                        ws_accept: None,
+                    },
+                    Err(e) => map_read_err(e),
+                },
+            )
         }
         Some("turns") => {
             let qp = req.query_params();
             let tq = TurnsQuery {
                 limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
                 cursor: qp.get("cursor").cloned(),
+                from: or_ret_some!(parse_opt_any(&qp, &["from"])),
             };
-            Some(resp_read(
-                handle_session_turns(
+            Some(
+                match handle_session_turns_bytes(
                     env.engine_cfg,
                     env.meta,
                     env.objs,
@@ -282,8 +302,17 @@ where
                     scope,
                     tq,
                 )
-                .await,
-            ))
+                .await
+                {
+                    Ok(body) => HttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body,
+                        ws_accept: None,
+                    },
+                    Err(e) => map_read_err(e),
+                },
+            )
         }
         Some("trace") => Some(
             match handle_session_trace(
@@ -461,8 +490,13 @@ where
         && is_single_segment(run_id_raw)
     {
         let run_id = pct_decode(run_id_raw);
-        return Some(resp_read(
-            handle_herder_run_detail(
+        let qp = req.query_params();
+        let q = HerderDetailQuery {
+            from: or_ret_some!(parse_opt_any(&qp, &["from"])),
+            limit: or_ret_some!(parse_opt_any(&qp, &["limit"])),
+        };
+        return Some(
+            match handle_herder_run_detail_bytes(
                 env.engine_cfg,
                 env.meta,
                 env.objs,
@@ -471,9 +505,19 @@ where
                 env.caps,
                 scope,
                 &run_id,
+                q,
             )
-            .await,
-        ));
+            .await
+            {
+                Ok(body) => HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body,
+                    ws_accept: None,
+                },
+                Err(e) => map_read_err(e),
+            },
+        );
     }
 
     if let Some(rest) = subpath.strip_prefix("/sessions/") {

@@ -498,6 +498,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
             None,
             None,
             None,
+            None,
             |_seq, _off, line| {
                 count += 1;
                 bytes += line.len() as u64;
@@ -523,7 +524,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
             .unwrap()
             .with_seq_range(5_000, 5_010);
         let mut got = 0u32;
-        while let Some(line) = cursor.next_line(&objs, &codec).await.unwrap() {
+        while let Some(line) = cursor.next_line(&objs, &codec, None).await.unwrap() {
             assert!((5_000..=5_010).contains(&line.seq));
             got += 1;
         }
@@ -545,6 +546,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
                 &objs,
                 &codec,
                 &clock,
+                None,
                 None,
                 None,
                 &mut line_buf,

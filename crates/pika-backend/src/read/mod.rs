@@ -20,18 +20,24 @@ use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, parse_iso_ms};
 use pika_core::{CoreError, EngineConfig, ObjectsError};
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::platform::{IsolateCaps, MemOpClass, MemPermit};
 
 pub use entries::{
-    EntriesQuery, handle_session_entries, handle_session_entries_with_pin, handle_session_export,
+    EntriesQuery, MAX_BUFFERED_RAW_RESPONSE_BYTES, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRY_DOM_NODES,
+    MAX_ENTRY_DOM_RAW_BYTES, MAX_ENTRY_PREVIEW_BYTES, PreparedRawStream,
+    STREAM_RAW_THRESHOLD_BYTES, handle_session_entries, handle_session_entries_bytes,
+    handle_session_entries_bytes_with_pin, handle_session_entries_with_pin, handle_session_export,
     handle_session_image, handle_session_image_with_pin, handle_session_raw,
-    handle_session_raw_with_pin, stream_session_export,
+    handle_session_raw_with_pin, prepare_session_raw_stream, stream_session_export,
 };
+pub(crate) use herder::{herder_step_from_row, run_summary_from_row};
 pub use herder::{
-    HerderEvent, HerderListQuery, HerderStep, RunDetail, RunSummary, handle_herder_run_detail,
+    HerderDetailQuery, HerderEvent, HerderListQuery, HerderStep, MAX_HERDER_EVENTS_BYTES,
+    RunDetail, RunSummary, handle_herder_run_detail, handle_herder_run_detail_bytes,
+    handle_herder_run_detail_bytes_with_pin, handle_herder_run_detail_with_pin,
     handle_herder_runs,
 };
 pub use publishing::{
@@ -53,8 +59,10 @@ pub use trace::{
 };
 pub use tree::handle_tree;
 pub use turns::{
-    SpokesmanResponse, Turn, TurnsQuery, Updates, handle_session_turns,
-    handle_session_turns_with_pin, handle_session_updates, handle_session_updates_with_pin,
+    MAX_TURNS_PAGE_BYTES, PreparedTurnsStream, SpokesmanResponse, Turn, TurnsQuery, Updates,
+    handle_session_turns, handle_session_turns_bytes, handle_session_turns_with_pin,
+    handle_session_updates, handle_session_updates_bytes, handle_session_updates_with_pin,
+    prepare_session_turns_stream, prepare_session_updates_stream,
 };
 pub use visitors::{VisitorViewRequest, handle_record_visitor_view, handle_visitor_origins};
 
@@ -114,7 +122,7 @@ impl ReadError {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tokens {
     pub input: i64,
@@ -123,17 +131,11 @@ pub struct Tokens {
     pub cache_write: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
-}
-
-fn set_opt<T: Serialize>(obj: &mut Value, key: &str, val: Option<T>) {
-    if let Some(v) = val {
-        obj[key] = json!(v);
-    }
 }
 
 fn bad_read(msg: impl Into<String>) -> ReadError {
@@ -270,11 +272,11 @@ pub fn is_session_visible_in_scope(
     catalog::is_session_published(published, project_key)
 }
 
-fn is_session_hidden_tx(tx: &dyn MetaRead, _sid: i64, ext_id: &str) -> anyhow::Result<bool> {
+pub(crate) fn is_session_hidden_tx(tx: &dyn MetaRead, _sid: i64, ext_id: &str) -> anyhow::Result<bool> {
     catalog::is_session_hidden(tx, ext_id)
 }
 
-fn is_row_visible_in_scope(
+pub(crate) fn is_row_visible_in_scope(
     tx: &dyn MetaRead,
     published: &BTreeSet<String>,
     sid: i64,
@@ -375,7 +377,7 @@ fn acquire_session_pin_with_priced_tx(
     Ok(Ok(PinnedSessionWithPriced { pin, priced_chunks }))
 }
 
-fn load_device_names_tx(tx: &dyn MetaRead) -> anyhow::Result<HashMap<String, String>> {
+pub(crate) fn load_device_names_tx(tx: &dyn MetaRead) -> anyhow::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     for r in tx.query("SELECT id, name FROM nodes LIMIT 500", &[])? {
         let id = r.get_str(0)?.to_owned();

@@ -2163,6 +2163,7 @@ impl StorageSim {
                 &clock_for_fut,
                 req_start,
                 req_end,
+                None,
             )
             .await
         });
@@ -2831,6 +2832,7 @@ impl StorageSim {
                     &check_clock,
                     0,
                     u64::MAX,
+                    None,
                 ))
                 .unwrap_or_else(|e| {
                     self.trace
