@@ -70,11 +70,12 @@ echo "perf: type-checking e2e/perf"
 step pnpm --dir "$repo" --filter @pika/e2e exec tsc --noEmit -p perf/tsconfig.json
 
 mkdir -p "$work/data"
-token_laptop="$("$pika" --data-dir "$work/data" token create laptop 2>/dev/null)"
-token_desktop="$("$pika" --data-dir "$work/data" token create desktop 2>/dev/null)"
-token_workstation="$("$pika" --data-dir "$work/data" token create workstation 2>/dev/null)"
-token_homelab="$("$pika" --data-dir "$work/data" token create homelab 2>/dev/null)"
-token_travel="$("$pika" --data-dir "$work/data" token create travel 2>/dev/null)"
+token_laptop="$("$pika" --data-dir "$work/data" node create laptop 2>/dev/null)"
+"$pika" --data-dir "$work/data" node read-access laptop on 2>/dev/null
+token_desktop="$("$pika" --data-dir "$work/data" node create desktop 2>/dev/null)"
+token_workstation="$("$pika" --data-dir "$work/data" node create workstation 2>/dev/null)"
+token_homelab="$("$pika" --data-dir "$work/data" node create homelab 2>/dev/null)"
+token_travel="$("$pika" --data-dir "$work/data" node create travel 2>/dev/null)"
 
 node -e '
 const fs = require("fs");

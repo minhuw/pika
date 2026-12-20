@@ -107,6 +107,11 @@ export function resolveDeviceTokens(opts: {
 			if (!/^pkn_[A-Za-z0-9_-]{43}$/.test(token)) {
 				throw new Error(`unexpected node credential for ${dev}: ${token}`);
 			}
+			if (dev === "laptop") {
+				execFileSync(opts.bin, ["--data-dir", opts.dataDir, "node", "read-access", dev, "on"], {
+					encoding: "utf8",
+				});
+			}
 			out[dev] = token;
 		}
 		return out;
