@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { FilterChip, MenuOption, optionLabel, plainOptions } from "../components/FilterChip";
 import { Icon, type IconName } from "../components/icons";
+import { Keycap } from "../components/Keycap";
 import { PikaLink as Link } from "../components/PikaLink";
 import { BUTTON, cx, EmptyState, ErrorState, Page, PageTitle, Segmented, SkeletonLines } from "../components/ui";
 import { useApi, type SearchSort } from "../lib/api";
@@ -254,7 +255,7 @@ export function SearchPage() {
 					aria-label="Search"
 					className="min-w-0 flex-1 bg-transparent text-[13.5px] text-ink outline-none placeholder:text-subtle"
 				/>
-				<kbd className="rounded-[3px] border border-line bg-soft px-1.5 py-0.5 font-sans text-[11px] leading-none text-subtle">/</kbd>
+				<Keycap token="/" tone="subtle" />
 			</label>
 			<div className="mt-3">
 				<SearchFilters />

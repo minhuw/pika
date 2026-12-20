@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
+import { KeycapGroup } from "../../components/Keycap";
 import { Markdown, MarkdownFileResolverContext } from "../../components/Markdown";
 import { StreamingMarkdown } from "../../components/StreamingMarkdown";
 import { BUTTON, Callout, cx, Pill } from "../../components/ui";
@@ -200,10 +201,17 @@ interface ApprovalChoiceSpec {
 
 function approvalHeaderLabel(req: PendingAgentUIRequest): string {
 	if (req.method === "diff_review") return "Diff Review";
-	if (req.method === "findings_picker") return "Findings Picker";
-	if (req.method === "herder_review") return `Herder Review${req.payload.kind ? ` · ${req.payload.kind}` : ""}`;
+	if (req.method === "findings_picker") return "Findings";
+	if (req.method === "herder_review") return `Herder${req.payload.kind ? ` · ${req.payload.kind}` : ""}`;
 	if (req.method === "ask_user") return "Question";
-	return `Approval required (${req.method})`;
+	if (req.method === "confirm") return "Approval";
+	if (req.method === "select") return "Select";
+	if (req.method === "input") return "Input";
+	return "Editor";
+}
+
+function isSafetyApprovalMethod(method: PendingAgentUIRequest["method"]): boolean {
+	return method === "confirm" || method === "diff_review" || method === "herder_review";
 }
 
 export function ApprovalCard({ agentId, request, resolved, entryId, persisted = false, rollbackError, onRespond }: ApprovalCardProps) {
@@ -281,9 +289,23 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 		switch (req.method) {
 			case "diff_review":
 				return (
-					<div className="mt-2.5 space-y-2.5" data-card-diff-review="">
-						{req.payload.lintError && <div className="rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red">{req.payload.lintError}</div>}
+					<div
+						className="flex flex-col"
+						data-card-diff-review=""
+						onKeyDown={(event) => {
+							if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === "Enter") {
+								event.preventDefault();
+								void submit({ choice: "apply", ...notePayload });
+							}
+						}}
+					>
+						{req.payload.lintError && (
+							<div className="border-b border-red/25 bg-red-soft px-3.5 py-2 text-[12px] text-red">
+								{req.payload.lintError}
+							</div>
+						)}
 						<CodeDiffViewer
+							seamless
 							path={req.payload.path}
 							before={req.payload.before}
 							after={req.payload.after}
@@ -295,47 +317,118 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 									{req.payload.existed === false && <Pill tone="green">new file</Pill>}
 								</>
 							}
-							maxHeight="28rem"
+							maxHeight="26rem"
 						/>
-						{renderNoteInput("Optional review note…", "Diff review note", "data-diff-review-note")}
-						{renderActions([
-							{ label: "Apply", dataAttr: "data-diff-apply", response: { choice: "apply", ...notePayload }, variant: "primary" },
-							{ label: "Approve", dataAttr: "data-diff-approve", response: { choice: "approve", ...notePayload } },
-							{ label: "Reject", dataAttr: "data-diff-reject", response: { choice: "reject", ...notePayload }, danger: true },
-						])}
+						{displayError && (
+							<div role="alert" className="border-t border-red/25 bg-red-soft px-3.5 py-2 text-[12px] text-red" data-approval-error="">
+								{displayError}
+							</div>
+						)}
+						<div className="space-y-2 border-t border-line bg-sidebar/45 px-3.5 py-2.5">
+							<input
+								type="text"
+								value={note}
+								onChange={(e) => setNote(e.target.value)}
+								placeholder="Optional review note…"
+								disabled={busy}
+								aria-label="Diff review note"
+								data-diff-review-note=""
+								className="h-8 w-full rounded-[6px] border border-line bg-page px-2.5 text-[12px] text-ink outline-none transition-colors placeholder:text-subtle focus:border-blue disabled:opacity-50"
+							/>
+							<div className="flex flex-wrap items-center justify-between gap-2">
+								<button
+									type="button"
+									disabled={busy}
+									onClick={() => void submit({ cancelled: true })}
+									data-approval-cancel=""
+									className={cx("inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2 text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink disabled:opacity-45", APPROVAL_BTN_PRESS)}
+								>
+									Cancel
+								</button>
+								<div className="flex flex-wrap items-center gap-1.5">
+									<button
+										type="button"
+										disabled={busy}
+										onClick={() => void submit({ choice: "reject", ...notePayload })}
+										data-diff-reject=""
+										className={cx("inline-flex h-7 cursor-pointer items-center rounded-[6px] px-2.5 text-[12px] font-medium text-red transition-colors hover:bg-red-soft disabled:opacity-45", APPROVAL_BTN_PRESS)}
+									>
+										Reject
+									</button>
+									<button
+										type="button"
+										disabled={busy}
+										onClick={() => void submit({ choice: "approve", ...notePayload })}
+										data-diff-approve=""
+										className={cx("inline-flex h-7 cursor-pointer items-center rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45", APPROVAL_BTN_PRESS)}
+									>
+										Approve
+									</button>
+									<button
+										type="button"
+										disabled={busy}
+										onClick={() => void submit({ choice: "apply", ...notePayload })}
+										data-diff-apply=""
+										className={cx("inline-flex h-7 cursor-pointer items-center gap-2 rounded-[6px] bg-ink pl-3 pr-2 text-[12px] font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40", APPROVAL_BTN_PRESS)}
+									>
+										<span>Apply</span>
+										<span className="hidden sm:inline-flex" data-diff-apply-keys="">
+											<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
+										</span>
+									</button>
+								</div>
+							</div>
+						</div>
 					</div>
 				);
 
 			case "findings_picker":
 				return (
-					<div className="mt-2.5 space-y-2.5" data-card-findings-picker="">
-						{req.payload.title && <p className="text-[12px] text-muted">{req.payload.title}</p>}
-						<ul className="max-h-64 space-y-1.5 overflow-y-auto">
-							{req.payload.findings.map((finding) => (
-								<li key={finding.id} className="rounded-[4px] border border-line bg-page px-2.5 py-2">
-									<label className="flex cursor-pointer items-start gap-2">
-										<input
-											type="checkbox"
-											checked={selectedFindings.includes(finding.id)}
-											disabled={busy}
-											onChange={() => setSelectedFindings((prev) => (prev.includes(finding.id) ? prev.filter((id) => id !== finding.id) : [...prev, finding.id]))}
-											className="mt-0.5 size-3.5 accent-accent"
-											data-finding-checkbox={finding.id}
-										/>
-										<span className="min-w-0 flex-1">
-											<span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-ink">
-												<span>{finding.title}</span>
-												{finding.kind && <Pill>{finding.kind}</Pill>}
-												{finding.effort && <Pill>effort: {finding.effort}</Pill>}
-												{finding.risk && <Pill tone={finding.risk === "high" ? "red" : "neutral"}>risk: {finding.risk}</Pill>}
-												{finding.recommended && <Pill tone="green">recommended</Pill>}
+					<div className="space-y-2.5" data-card-findings-picker="">
+						{req.payload.title && req.payload.title !== req.title && <p className="text-[12px] text-muted">{req.payload.title}</p>}
+						<ul className="max-h-72 space-y-1.5 overflow-y-auto">
+							{req.payload.findings.map((finding) => {
+								const checked = selectedFindings.includes(finding.id);
+								return (
+									<li
+										key={finding.id}
+										className={cx(
+											"rounded-[6px] border px-3 py-2 transition-colors",
+											checked ? "border-blue/60 bg-blue/5" : "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
+										)}
+									>
+										<label className="flex cursor-pointer items-start gap-2.5">
+											<input
+												type="checkbox"
+												checked={checked}
+												disabled={busy}
+												onChange={() => setSelectedFindings((prev) => (prev.includes(finding.id) ? prev.filter((id) => id !== finding.id) : [...prev, finding.id]))}
+												className="mt-0.5 size-3.5 accent-blue"
+												data-finding-checkbox={finding.id}
+											/>
+											<span className="min-w-0 flex-1">
+												<span className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-ink">
+													<span>{finding.title}</span>
+													{finding.recommended && (
+														<span className="rounded-[4px] bg-green-soft px-1.5 py-px font-sans text-[11px] font-medium text-green">
+															Recommended
+														</span>
+													)}
+													{finding.kind && <span className="rounded-[4px] bg-code px-1.5 py-px font-mono text-[11px] text-muted">{finding.kind}</span>}
+													{finding.effort && <span className="rounded-[4px] bg-code px-1.5 py-px font-mono text-[11px] text-muted">effort: {finding.effort}</span>}
+													{finding.risk && (
+														<span className={cx("rounded-[4px] px-1.5 py-px font-mono text-[11px]", finding.risk === "high" ? "bg-red-soft text-red" : "bg-code text-muted")}>
+															risk: {finding.risk}
+														</span>
+													)}
+												</span>
+												<p className="mt-0.5 text-[12px] leading-[1.45] text-muted">{finding.summary}</p>
+												{finding.evidence && <p className="mt-0.5 font-mono text-[11px] text-subtle">{finding.evidence}</p>}
 											</span>
-											<p className="mt-0.5 text-[12px] text-muted">{finding.summary}</p>
-											{finding.evidence && <p className="mt-0.5 font-mono text-[11px] text-subtle">{finding.evidence}</p>}
-										</span>
-									</label>
-								</li>
-							))}
+										</label>
+									</li>
+								);
+							})}
 						</ul>
 						{renderNoteInput("Optional instructions for selected findings…", "Findings picker note", "data-findings-note")}
 						{renderActions([
@@ -346,7 +439,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 
 			case "herder_review":
 				return (
-					<div className="mt-2.5 space-y-2.5" data-card-herder-review="">
+					<div className="space-y-2.5" data-card-herder-review="">
 						{(req.payload.markdown || req.payload.body || req.payload.summary) && (
 							<div className="max-h-72 overflow-y-auto rounded-[4px] border border-line bg-page p-3 text-[13px]">
 								<Markdown text={req.payload.markdown ?? req.payload.body ?? req.payload.summary ?? ""} />
@@ -364,23 +457,23 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 			case "confirm":
 				return (
 					<>
-						{req.message && <p className="mt-1.5 whitespace-pre-wrap text-[13px] text-muted">{req.message}</p>}
+						{req.message && <p className="whitespace-pre-wrap text-[13px] text-muted">{req.message}</p>}
 						{renderActions([
 							{ label: "Approve", dataAttr: "data-approval-approve", response: { confirmed: true }, variant: "primary" },
 							{ label: "Deny", dataAttr: "data-approval-deny", response: { confirmed: false } },
-						], "mt-3 flex flex-wrap gap-2")}
+						], req.message ? "mt-2.5 flex flex-wrap gap-2" : "flex flex-wrap gap-2")}
 					</>
 				);
 
 			case "select":
 				return renderActions(
 					req.options.map((opt) => ({ label: opt, dataAttr: "data-approval-option", dataValue: opt, response: { value: opt } })),
-					"mt-2.5 flex flex-wrap gap-1.5",
+					"flex flex-wrap gap-1.5",
 				);
 
 			case "input":
 				return (
-					<form className="mt-2.5 flex items-center gap-2" onSubmit={handleValueSubmit}>
+					<form className="flex items-center gap-2" onSubmit={handleValueSubmit}>
 						<input
 							type="text"
 							value={inputValue}
@@ -397,7 +490,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 
 			case "editor":
 				return (
-					<form className="mt-2.5 space-y-2" onSubmit={handleValueSubmit}>
+					<form className="space-y-2" onSubmit={handleValueSubmit}>
 						<textarea
 							value={inputValue}
 							disabled={busy}
@@ -415,7 +508,7 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 		}
 	};
 
-	const isAskUser = method === "ask_user";
+	const isSafetyApproval = isSafetyApprovalMethod(method);
 
 	return (
 		<div
@@ -423,9 +516,9 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 				"relative overflow-hidden transition-[background-color,border-color,border-radius] duration-(--dur-panel) ease-(--ease-out-quint) motion-reduce:transition-none",
 				isResolved
 					? "rounded-[4px] border border-line bg-soft"
-					: isAskUser
-						? "rounded-[6px] border border-line-strong bg-page"
-						: "rounded-[6px] border border-yellow-glyph/45 bg-sidebar shadow-sm",
+					: isSafetyApproval
+						? "rounded-[6px] border border-yellow-glyph/50 bg-page"
+						: "rounded-[6px] border border-line-strong bg-page",
 				!isResolved && rollbackNudge && displayError && "pika-rollback-nudge",
 			)}
 			data-agent-approval={requestId}
@@ -467,18 +560,37 @@ export function ApprovalCard({ agentId, request, resolved, entryId, persisted = 
 								onDismiss={() => void submit({ cancelled: true })}
 							/>
 						) : (
-							<div className="p-3.5">
-								<div className="flex items-start justify-between gap-2">
-									<div>
-										<div className="text-[11px] font-semibold uppercase tracking-wide text-yellow">{approvalHeaderLabel(effectiveRequest)}</div>
-										<h3 className="mt-0.5 text-[14px] font-semibold text-ink">{effectiveRequest.title || "Agent request"}</h3>
+							<div className="flex flex-col">
+								<div className="flex min-h-[34px] items-center justify-between gap-2 border-b border-line bg-sidebar/70 px-3.5 py-1.5">
+									<div className="flex min-w-0 items-center gap-2">
+										<span
+											className={cx("size-1.5 shrink-0 rounded-full", isSafetyApproval ? "bg-yellow-glyph" : "bg-blue")}
+											aria-hidden="true"
+										/>
+										<h3 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-ink">
+											{effectiveRequest.title || "Agent request"}
+										</h3>
+										<span
+											className={cx(
+												"shrink-0 rounded-[4px] px-1.5 py-px font-sans text-[11px] font-medium",
+												isSafetyApproval ? "bg-yellow/15 text-yellow" : "bg-code text-muted",
+											)}
+										>
+											{approvalHeaderLabel(effectiveRequest)}
+										</span>
 									</div>
-									<span className="font-mono text-[11px] text-subtle">{effectiveRequest.id}</span>
+									<span className="shrink-0 font-mono text-[11px] text-subtle/80">{effectiveRequest.id}</span>
 								</div>
-								{renderBody(effectiveRequest)}
-								{displayError && (
-									<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
-										{displayError}
+								{effectiveRequest.method === "diff_review" ? (
+									renderBody(effectiveRequest)
+								) : (
+									<div className="bg-page px-3.5 py-3">
+										{renderBody(effectiveRequest)}
+										{displayError && (
+											<div role="alert" className="mt-2.5 rounded-[4px] border border-red/30 bg-red-soft px-2.5 py-1.5 text-[12px] text-red" data-approval-error="">
+												{displayError}
+											</div>
+										)}
 									</div>
 								)}
 							</div>

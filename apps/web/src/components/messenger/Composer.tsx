@@ -2,6 +2,7 @@ import { useId, useLayoutEffect } from "react";
 import { formatBytes, sessionLabel, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
+import { KeycapGroup } from "../Keycap";
 import { BUTTON, cx } from "../ui";
 import { memberDevice } from "./helpers";
 import { RepBadge } from "./primitives";
@@ -207,8 +208,9 @@ export function Composer({
 							<Icon name="alert" size={13} />
 							Urgent
 						</button>
-						<span className="text-[12px] text-muted max-sm:hidden">
-							<kbd className="mono !text-[11px]">Cmd/Ctrl+Enter</kbd> to send
+						<span className="inline-flex items-center gap-1.5 text-[12px] text-muted max-sm:hidden">
+							<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
+							<span>to send</span>
 						</span>
 						<span
 							data-imessage-bytes=""

@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon } from "../../components/icons";
+import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
 import { cx } from "../../components/ui";
 import { getDesktopBridge } from "../../lib/desktop";
 import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
@@ -137,12 +138,12 @@ export function AskUserCard({
 	const [drafts, setDrafts] = useState<Record<string, QuestionDraft>>({});
 	const [noteOpen, setNoteOpen] = useState(false);
 	const [note, setNote] = useState("");
+	const [heldModifier, setHeldModifier] = useState<"cmd" | "opt" | null>(null);
 	const cardRef = useRef<HTMLDivElement>(null);
 	const otherInputRef = useRef<HTMLInputElement>(null);
 
 	const isDesktop = Boolean(getDesktopBridge());
-	const optionModLabel = isDesktop ? (IS_MAC ? "⌘" : "Ctrl+") : IS_MAC ? "⌥" : "Alt+";
-	const submitModLabel = IS_MAC ? "⌘↵" : "Ctrl+↵";
+	const optionShortcutHint = isDesktop ? (IS_MAC ? "⌘" : "Ctrl+") : IS_MAC ? "⌥" : "Alt+";
 
 	const clampedIndex = Math.min(Math.max(0, activeIndex), Math.max(0, questions.length - 1));
 	const activeQuestion = questions[clampedIndex]!;
@@ -277,15 +278,49 @@ export function AskUserCard({
 		}
 	});
 
+	const syncHeldModifier = useEffectEvent((event: KeyboardEvent) => {
+		if (busy) {
+			setHeldModifier(null);
+			return;
+		}
+		const cardEl = cardRef.current;
+		const targetEl = event.target instanceof Element ? event.target : document.activeElement;
+		const insideThisCard = Boolean(cardEl && targetEl && cardEl.contains(targetEl));
+		const isTopActiveCard = activeAskCardIds[activeAskCardIds.length - 1] === requestId;
+		if (!insideThisCard && !isTopActiveCard) {
+			setHeldModifier(null);
+			return;
+		}
+		if ((event.metaKey || event.ctrlKey) && !event.altKey) {
+			setHeldModifier("cmd");
+		} else if (event.altKey && !event.metaKey && !event.ctrlKey) {
+			setHeldModifier("opt");
+		} else {
+			setHeldModifier(null);
+		}
+	});
+
 	useEffect(() => {
 		const unregister = registerActiveAskCard(requestId);
-		const listener = (event: KeyboardEvent) => onWindowKeyDown(event);
-		window.addEventListener("keydown", listener);
+		const onKeyDown = (event: KeyboardEvent) => {
+			syncHeldModifier(event);
+			onWindowKeyDown(event);
+		};
+		const onKeyUp = (event: KeyboardEvent) => syncHeldModifier(event);
+		const onBlur = () => setHeldModifier(null);
+		window.addEventListener("keydown", onKeyDown);
+		window.addEventListener("keyup", onKeyUp);
+		window.addEventListener("blur", onBlur);
 		return () => {
-			window.removeEventListener("keydown", listener);
+			window.removeEventListener("keydown", onKeyDown);
+			window.removeEventListener("keyup", onKeyUp);
+			window.removeEventListener("blur", onBlur);
 			unregister();
 		};
 	}, [requestId]);
+
+	const optionKeysFor = (digit: number): KeycapToken[] =>
+		heldModifier ? [heldModifier, String(digit)] : [String(digit)];
 
 	return (
 		<div
@@ -307,14 +342,6 @@ export function AskUserCard({
 							{answeredCount}/{questions.length}
 						</span>
 					)}
-				</div>
-				<div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-subtle/80" data-ask-user-shortcuts="">
-					{activeKind !== "text" && (
-						<span className="hidden sm:inline">
-							{optionModLabel}1–{Math.min(9, options.length + (allowOther ? 1 : 0))}
-						</span>
-					)}
-					<span className="hidden sm:inline">{submitModLabel}</span>
 				</div>
 			</div>
 
@@ -444,8 +471,18 @@ export function AskUserCard({
 										)}
 									</span>
 									{idx < 9 && (
-										<span className="ml-auto mt-0.5 shrink-0 font-mono text-[11px] text-subtle/60 transition-colors group-hover/opt:text-subtle tnum">
-											{optionModLabel}{idx + 1}
+										<span className="ml-auto mt-px shrink-0" data-ask-user-keycap={String(idx + 1)}>
+											<KeycapGroup
+												keys={optionKeysFor(idx + 1)}
+												active={checked}
+												elevated={heldModifier !== null}
+												title={`Press ${idx + 1} or ${optionShortcutHint}${idx + 1}`}
+												keycapClassName={
+													checked || heldModifier !== null
+														? undefined
+														: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
+												}
+											/>
 										</span>
 									)}
 								</button>
@@ -455,7 +492,7 @@ export function AskUserCard({
 						{allowOther && (
 							<div
 								className={cx(
-									"flex items-start gap-2.5 rounded-[6px] border px-3 py-2 transition-colors",
+									"group/opt flex items-start gap-2.5 rounded-[6px] border px-3 py-2 transition-colors",
 									activeDraft.otherActive
 										? "border-blue/60 bg-blue/5"
 										: "border-line bg-page hover:border-line-strong hover:bg-sidebar/55",
@@ -491,8 +528,18 @@ export function AskUserCard({
 									/>
 								</div>
 								{options.length < 9 && (
-									<span className="mt-0.5 shrink-0 font-mono text-[11px] text-subtle/60 tnum">
-										{optionModLabel}{options.length + 1}
+									<span className="mt-px shrink-0" data-ask-user-keycap={String(options.length + 1)}>
+										<KeycapGroup
+											keys={optionKeysFor(options.length + 1)}
+											active={activeDraft.otherActive}
+											elevated={heldModifier !== null}
+											title={`Press ${options.length + 1} or ${optionShortcutHint}${options.length + 1}`}
+											keycapClassName={
+												activeDraft.otherActive || heldModifier !== null
+													? undefined
+													: "group-hover/opt:border-line-strong group-hover/opt:bg-soft group-hover/opt:text-muted"
+											}
+										/>
 									</span>
 								)}
 							</div>
@@ -563,9 +610,10 @@ export function AskUserCard({
 							disabled={busy}
 							onClick={() => setActiveIndex((idx) => Math.min(questions.length - 1, idx + 1))}
 							data-ask-user-next=""
-							className="inline-flex h-7 cursor-pointer items-center rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
+							className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[6px] bg-soft px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-45"
 						>
-							Next →
+							<span>Next</span>
+							<Icon name="arrowRight" size={12} />
 						</button>
 					)}
 					<button
@@ -573,7 +621,10 @@ export function AskUserCard({
 						disabled={!canSubmit}
 						onClick={handleSubmit}
 						data-ask-user-submit=""
-						className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[6px] bg-ink px-3 text-[12px] font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+						className={cx(
+							"inline-flex h-7 cursor-pointer items-center gap-2 rounded-[6px] bg-ink text-[12px] font-medium text-page transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40",
+							isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? "px-3" : "pl-3 pr-2",
+						)}
 					>
 						<span>{payload.submitLabel?.trim() || "Submit"}</span>
 						{isMultiQuestion && !canSubmit && requiredQuestions.length > 0 ? (
@@ -581,7 +632,9 @@ export function AskUserCard({
 								({requiredAnsweredCount}/{requiredQuestions.length})
 							</span>
 						) : (
-							<span className="hidden font-mono text-[11px] opacity-65 sm:inline">{submitModLabel}</span>
+							<span className="hidden sm:inline-flex" data-ask-user-submit-keys="">
+								<KeycapGroup tone="solid" keys={["cmd", "enter"]} />
+							</span>
 						)}
 					</button>
 				</div>

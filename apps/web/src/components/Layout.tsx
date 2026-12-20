@@ -10,6 +10,7 @@ import { useTheme, type Theme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
 import { Icon, PikaLogo, type IconName } from "./icons";
+import { Keycap } from "./Keycap";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./ui-shadcn/dropdown-menu";
 import { cx } from "./ui";
 
@@ -206,12 +207,7 @@ export function BandSearch({ path, label, inputRef }: { path: string; label: str
 					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
 				/>
 				{/* The shortcut while the field waits, on screens wide enough to have a keyboard; typing hides it. */}
-				<kbd
-					aria-hidden="true"
-					className="hidden h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-[3px] border border-line bg-soft px-1 font-sans text-[11px] leading-none text-subtle group-focus-within:hidden lg:inline-flex"
-				>
-					/
-				</kbd>
+				<Keycap token="/" tone="subtle" className="hidden group-focus-within:hidden lg:inline-flex" />
 			</form>
 			{tab}
 		</>

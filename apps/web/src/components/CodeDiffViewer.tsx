@@ -222,6 +222,8 @@ export interface CodeDiffViewerProps {
 	badges?: ReactNode;
 	/** Compact mode omits filename text in the header when the parent already shows `PathLine`. */
 	compactHeader?: boolean;
+	/** Seamless mode drops the outer rounded border when embedded full-bleed inside a Graphite card. */
+	seamless?: boolean;
 	defaultDiffStyle?: "unified" | "split";
 	defaultWrap?: boolean;
 	maxHeight?: string;
@@ -243,6 +245,7 @@ export function CodeDiffViewer({
 	isNewFile = false,
 	badges,
 	compactHeader = false,
+	seamless = false,
 	defaultDiffStyle = "unified",
 	defaultWrap,
 	maxHeight = "26rem",
@@ -273,13 +276,22 @@ export function CodeDiffViewer({
 
 	return (
 		<div
-			className={cx("overflow-hidden rounded-[6px] border border-line bg-page", className)}
+			className={cx(
+				"overflow-hidden bg-page",
+				!seamless && "rounded-[6px] border border-line",
+				className,
+			)}
 			style={hostThemeVars}
 			data-diff=""
 			data-diff-style={diffStyle}
 			data-diff-wrap={wrap ? "true" : "false"}
 		>
-			<div className="flex min-h-8 flex-wrap items-center justify-between gap-2 border-b border-line/80 bg-sidebar/75 px-2.5 py-1 text-[11px]">
+			<div
+				className={cx(
+					"flex min-h-8 flex-wrap items-center justify-between gap-2 border-b text-[11px]",
+					seamless ? "border-line bg-sidebar/35 px-3.5 py-1.5" : "border-line/80 bg-sidebar/75 px-2.5 py-1",
+				)}
+			>
 				<div className="flex min-w-0 items-center gap-1.5">
 					{!compactHeader && (
 						<>
@@ -300,13 +312,13 @@ export function CodeDiffViewer({
 
 				{hasChanges && (
 					<div className="ml-auto flex shrink-0 items-center gap-1">
-						<div className="inline-flex items-center rounded-[4px] bg-page/70 p-0.5" role="group" aria-label="Diff layout">
+						<div className="inline-flex items-center gap-0.5 rounded-[4px] bg-sidebar p-0.5" role="group" aria-label="Diff layout">
 							<button
 								type="button"
 								onClick={() => setDiffStyle("unified")}
 								aria-pressed={diffStyle === "unified"}
 								data-diff-toggle="unified"
-								className={cx(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-hover text-ink" : "text-subtle hover:text-ink")}
+								className={cx(TOGGLE_BTN_BASE, diffStyle === "unified" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Unified
 							</button>
@@ -315,7 +327,7 @@ export function CodeDiffViewer({
 								onClick={() => setDiffStyle("split")}
 								aria-pressed={diffStyle === "split"}
 								data-diff-toggle="split"
-								className={cx(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-hover text-ink" : "text-subtle hover:text-ink")}
+								className={cx(TOGGLE_BTN_BASE, diffStyle === "split" ? "bg-page text-ink" : "text-subtle hover:text-ink")}
 							>
 								Split
 							</button>
@@ -325,7 +337,7 @@ export function CodeDiffViewer({
 							onClick={() => setWrap((prev) => !prev)}
 							aria-pressed={wrap}
 							data-diff-toggle="wrap"
-							className={cx(TOGGLE_BTN_BASE, wrap ? "bg-hover text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
+							className={cx(TOGGLE_BTN_BASE, wrap ? "bg-soft text-ink" : "text-subtle hover:bg-hover/60 hover:text-ink")}
 						>
 							Wrap
 						</button>

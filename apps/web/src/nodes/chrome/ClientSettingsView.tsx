@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMe } from "../../components/AuthGate";
 import { Icon, type IconName } from "../../components/icons";
+import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext } from "../../components/Layout";
 import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
@@ -756,7 +757,7 @@ export function ClientSettingsView({
 						<Icon name="arrowLeft" size={13} />
 						<span>{backLabel}</span>
 					</button>
-					<kbd className="inline-flex h-5 items-center rounded-[3px] border border-line bg-page/60 px-1.5 font-mono text-[11px] text-subtle">Esc</kbd>
+					<Keycap token="Esc" tone="ghost" />
 				</div>
 
 				<div className="px-2.5 pb-2.5">
@@ -773,12 +774,11 @@ export function ClientSettingsView({
 							className="h-8 pl-7 pr-7 font-sans text-[12px]"
 						/>
 						{!searchQuery && (
-							<kbd
-								aria-hidden="true"
-								className="pointer-events-none absolute right-2 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[3px] border border-line bg-soft px-1 font-mono text-[11px] leading-none text-subtle"
-							>
-								/
-							</kbd>
+							<Keycap
+								token="/"
+								tone="ghost"
+								className="pointer-events-none absolute right-2"
+							/>
 						)}
 					</div>
 				</div>

@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodeDiffViewer, computeDiffSummary, normalizeUnifiedPatch } from "../src/components/CodeDiffViewer";
 import { ApprovalCard } from "../src/nodes/workspace/AgentThreadView";
 
@@ -58,7 +58,8 @@ describe("CodeDiffViewer & Diff Review card", () => {
 		expect(emptyView.container.querySelector("[data-diff-toggle='split']")).toBeNull();
 	});
 
-	it("upgrades ApprovalCard diff_review from raw Before/After pre boxes to unified CodeDiffViewer with FileTypeIcon", () => {
+	it("upgrades ApprovalCard diff_review to a seamless Graphite CodeDiffViewer with Apply Cmd+Enter shortcut", () => {
+		const onRespond = vi.fn(async () => {});
 		const { container } = render(
 			<ApprovalCard
 				agentId="ag-1"
@@ -74,6 +75,7 @@ describe("CodeDiffViewer & Diff Review card", () => {
 						after: "## Favicon\n\n- Updated bullet\n",
 					},
 				}}
+				onRespond={onRespond}
 			/>,
 		);
 		const card = container.querySelector<HTMLElement>("[data-card-diff-review]")!;
@@ -81,7 +83,14 @@ describe("CodeDiffViewer & Diff Review card", () => {
 		expect(card.querySelector("[data-file-icon='markdown']")).not.toBeNull();
 		expect(card.querySelector("[data-diff-toggle='unified']")).not.toBeNull();
 		expect(card.querySelector("[data-diff-toggle='split']")).not.toBeNull();
+		expect(card.querySelector("[data-diff-apply-keys] [data-keycap='cmd']")).not.toBeNull();
+		expect(card.querySelector("[data-diff-apply-keys] [data-keycap='enter']")).not.toBeNull();
 		expect(card.textContent).not.toContain("Before");
 		expect(card.textContent).not.toContain("After");
+
+		const noteInput = card.querySelector<HTMLInputElement>("[data-diff-review-note]")!;
+		fireEvent.change(noteInput, { target: { value: "Looks crisp" } });
+		fireEvent.keyDown(noteInput, { key: "Enter", metaKey: true });
+		expect(onRespond).toHaveBeenCalledWith("ui-diff-1", { choice: "apply", note: "Looks crisp" });
 	});
 });

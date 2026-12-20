@@ -9,6 +9,7 @@
  */
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import type { ComponentProps } from "react";
+import { ShortcutKeys } from "../Keycap";
 import { usePortalContainer } from "./portal";
 import { cn } from "./utils";
 
@@ -91,13 +92,18 @@ function DropdownMenuHint({ className, ...props }: ComponentProps<"span">) {
 	);
 }
 
-function DropdownMenuShortcut({ className, ...props }: ComponentProps<"kbd">) {
+function DropdownMenuShortcut({ className, children, ...props }: ComponentProps<"kbd">) {
 	return (
 		<kbd
 			data-slot="dropdown-menu-shortcut"
-			className={cn("ml-auto shrink-0 pl-3 font-[inherit] text-[12px] tracking-[0.04em] text-subtle tabular-nums group-data-highlighted/menu-item:text-muted", className)}
+			className={cn(
+				"ml-auto inline-flex shrink-0 items-center pl-3 font-sans text-[11px] text-subtle tabular-nums group-data-highlighted/menu-item:text-muted",
+				className,
+			)}
 			{...props}
-		/>
+		>
+			{typeof children === "string" ? <ShortcutKeys chord={children} tone="plain" size="xs" as="span" decorative={false} /> : children}
+		</kbd>
 	);
 }
 

@@ -4,6 +4,7 @@ import { FilterChip, MenuCheck } from "../components/FilterChip";
 import { ModelMark } from "../components/ModelName";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Icon } from "../components/icons";
+import { Keycap } from "../components/Keycap";
 import { cx, Skeleton } from "../components/ui";
 import { costStep, formatCount, formatCost, plural, totalTokens } from "../lib/format";
 import type { TraceChild, TraceRecord, TraceTurn } from "../lib/types";
@@ -705,7 +706,7 @@ function FilterBar({
 					aria-label="Filter records"
 					className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
 				/>
-				<kbd className="mono rounded-[3px] border border-line px-1 text-[10.5px] leading-4 text-subtle">/</kbd>
+				<Keycap token="/" tone="subtle" />
 			</label>
 			<div className="ml-1 flex shrink-0 items-center gap-1">
 				{/* One menu for the kinds, so each gets a full row with its name and count instead of a squeezed chip. */}

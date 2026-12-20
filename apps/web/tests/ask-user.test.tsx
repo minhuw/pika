@@ -88,6 +88,16 @@ describe("ask_user interactive UI card, normalization, and Worklog renderer", ()
 		const submitBtn = card.querySelector<HTMLButtonElement>("[data-ask-user-submit]")!;
 		expect(submitBtn.disabled).toBe(true);
 
+		// Resting option keycap renders a single minimalist numeral; holding Alt/Meta expands the modifier keycap.
+		const firstKeycap = card.querySelector<HTMLElement>("[data-ask-user-keycap='1']")!;
+		expect(firstKeycap.querySelectorAll("[data-keycap]").length).toBe(1);
+		expect(firstKeycap.querySelector("[data-keycap='1']")).not.toBeNull();
+		fireEvent.keyDown(window, { key: "Alt", altKey: true });
+		expect(firstKeycap.querySelector("[data-keycap='opt']")).not.toBeNull();
+		expect(firstKeycap.querySelector("[data-keycap='1']")).not.toBeNull();
+		fireEvent.keyUp(window, { key: "Alt", altKey: false });
+		expect(firstKeycap.querySelectorAll("[data-keycap]").length).toBe(1);
+
 		// Global Alt+1 / Cmd+1 selects SQLite even without clicking the card first.
 		fireEvent.keyDown(window, { code: "Digit1", key: "¡", altKey: true });
 		expect(card.querySelector("[data-ask-user-option='sqlite']")?.getAttribute("data-selected")).toBe("true");

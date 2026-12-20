@@ -6,6 +6,7 @@ import { deviceLabel } from "../lib/devices";
 import { MAX_TEXT_BYTES, reasonMessage, RELAY_EVENTS_KEY, sessionLabel, targetLabel, utf8Length } from "../lib/relay";
 import type { OnlineSession } from "../lib/types";
 import { Icon } from "./icons";
+import { KeycapGroup } from "./Keycap";
 import { BUTTON, Callout, cx, Dialog } from "./ui";
 
 type Result = { status: "delivered" | "queued" | "rejected"; text: string };
@@ -150,8 +151,9 @@ export function MessageDialog({ session, onClose }: { session: OnlineSession; on
 						Urgent
 						<span className="text-[12.5px] text-muted">(interrupts a busy session)</span>
 					</label>
-					<span className="ml-auto text-[12px] text-muted">
-						<kbd className="mono !text-[12px]">⌘/Ctrl+Enter</kbd> to send
+					<span className="ml-auto inline-flex items-center gap-1.5 text-[12px] text-muted">
+						<KeycapGroup keys={["cmd", "enter"]} tone="subtle" />
+						<span>to send</span>
 					</span>
 					<button type="button" onClick={onClose} disabled={busy} className={BUTTON.secondary}>
 						Close

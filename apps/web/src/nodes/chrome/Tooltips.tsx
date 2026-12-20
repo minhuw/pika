@@ -11,6 +11,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { ShortcutKeys } from "../../components/Keycap";
 import { Tooltip, TooltipContent } from "../../components/ui-shadcn/tooltip";
 import { actionShortcut, type ActionId } from "../keys";
 
@@ -89,8 +90,8 @@ export function WorkspaceTooltips({ root }: { root: HTMLElement | null }) {
 	return (
 		<Tooltip open>
 			<TooltipContent anchor={shown.element} aria-hidden="true" data-tooltip={shown.text}>
-				{shown.text}
-				{shown.keys && <kbd className="font-[inherit] tracking-[0.04em] whitespace-nowrap opacity-70">{shown.keys}</kbd>}
+				<span>{shown.text}</span>
+				{shown.keys && <ShortcutKeys chord={shown.keys} tone="inverted" size="xs" />}
 			</TooltipContent>
 		</Tooltip>
 	);

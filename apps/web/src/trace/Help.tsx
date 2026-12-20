@@ -1,3 +1,4 @@
+import { ShortcutKeys } from "../components/Keycap";
 import { FAMILIES, FAMILY_LABELS } from "./kinds";
 import { KindBullet } from "./parts";
 
@@ -40,8 +41,8 @@ export function LedgerHelp() {
 					<dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
 						{KEYS.map(([key, what]) => (
 							<div key={key} className="contents">
-								<dt>
-									<kbd className="mono rounded-sm border border-line px-1.5 py-px text-[11px] text-ink">{key}</kbd>
+								<dt className="flex items-center">
+									<ShortcutKeys chord={key} tone="subtle" decorative={false} />
 								</dt>
 								<dd className="text-muted">{what}</dd>
 							</div>

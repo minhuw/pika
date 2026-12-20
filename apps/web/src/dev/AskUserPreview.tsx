@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Icon } from "../components/icons";
+import { Keycap, KeycapGroup } from "../components/Keycap";
 import type { AgentUIResponse, PendingAgentUIRequest } from "../nodes/contract";
 import { buildResolvedApprovalRecord, type ResolvedApprovalRecord, settleApprovalRecord } from "../nodes/optimistic-ledger";
 import { ApprovalCard } from "../nodes/workspace/AgentThreadView";
@@ -184,9 +185,90 @@ function buildSampleAskWorklog(): WorklogBlock {
 
 const SAMPLE_ASK_WORKLOG = buildSampleAskWorklog();
 
+const FINDINGS_REQUEST: Extract<PendingAgentUIRequest, { method: "findings_picker" }> = {
+	id: "ui-find-1",
+	method: "findings_picker",
+	title: "Audit findings to apply",
+	createdAt: 1_796_650_020_000,
+	payload: {
+		title: "Audit findings to apply",
+		findings: [
+			{
+				id: "f1",
+				title: "Memoize frozen Markdown blocks during streaming",
+				summary: "Avoids re-parsing settled paragraphs and tables while the tail grows.",
+				kind: "perf",
+				effort: "low",
+				risk: "low",
+				recommended: true,
+			},
+			{
+				id: "f2",
+				title: "Gate destructive worktree prune behind confirmation",
+				summary: "Protects dirty user branches from accidental cleanup on reconnect.",
+				kind: "safety",
+				effort: "medium",
+				risk: "high",
+				recommended: true,
+			},
+		],
+	},
+};
+
+const DIFF_REVIEW_REQUEST: Extract<PendingAgentUIRequest, { method: "diff_review" }> = {
+	id: "ui-diff-1",
+	method: "diff_review",
+	title: "Review AGENTS.md",
+	createdAt: 1_796_650_025_000,
+	payload: {
+		path: "AGENTS.md",
+		tool: "edit",
+		before: `${[
+			"## Favicon",
+			"",
+			"- `public/favicon.png` is the canonical generated raster icon.",
+			"- On an explicit favicon redesign request, delete or regenerate all sizes.",
+			"",
+			"## Papers / R2",
+			"",
+			"- Canonical PDFs live in `papers/*.pdf` (stable slugs).",
+			"- Local/dev: `pnpm sync-papers` (also `predev` / `prebuild`).",
+			"- Production: GitHub Actions (`.github/workflows/deploy.yml`).",
+			"- Production builds set `SKIP_LOCAL_PAPERS=1`; this keeps the image slim.",
+			"- Downloads are linked as `/papers/<file>.pdf` on the site.",
+		].join("\n")}\n`,
+		after: `${[
+			"## Favicon",
+			"",
+			"- `public/favicon.png` is the canonical generated raster icon.",
+			"- `public/favicon.svg` is kept in sync for crisp vector tabs.",
+			"- On an explicit favicon redesign request, delete or regenerate all sizes.",
+			"",
+			"## Papers / R2",
+			"",
+			"- Canonical PDFs live in `papers/*.pdf` (stable slugs).",
+			"- Local/dev: `pnpm sync-papers` (also `predev` / `prebuild`).",
+			"- Production: GitHub Actions (`.github/workflows/deploy.yml`) syncs diffs to R2.",
+			"- Production builds set `SKIP_LOCAL_PAPERS=1` so CI stays deterministic.",
+			"- Downloads are linked as `/papers/<file>.pdf` on the site.",
+		].join("\n")}\n`,
+	},
+};
+
+const CONFIRM_REQUEST: Extract<PendingAgentUIRequest, { method: "confirm" }> = {
+	id: "ui-conf-1",
+	method: "confirm",
+	title: "Deploy updated Cloudflare Worker?",
+	message: "This will publish workers/pika-edge to production with zero-downtime DO rollover.",
+	createdAt: 1_796_650_030_000,
+};
+
 export function AskUserPreview() {
 	const [resolvedMulti, setResolvedMulti] = useState<ResolvedApprovalRecord | undefined>(undefined);
 	const [resolvedSingle, setResolvedSingle] = useState<ResolvedApprovalRecord | undefined>(undefined);
+	const [resolvedDiff, setResolvedDiff] = useState<ResolvedApprovalRecord | undefined>(undefined);
+	const [resolvedFindings, setResolvedFindings] = useState<ResolvedApprovalRecord | undefined>(undefined);
+	const [resolvedConfirm, setResolvedConfirm] = useState<ResolvedApprovalRecord | undefined>(undefined);
 	const [lastPayload, setLastPayload] = useState<{ requestId: string; response: AgentUIResponse } | null>(null);
 	const [resetSeq, setResetSeq] = useState(0);
 
@@ -211,6 +293,9 @@ export function AskUserPreview() {
 	const resetAll = () => {
 		setResolvedMulti(undefined);
 		setResolvedSingle(undefined);
+		setResolvedDiff(undefined);
+		setResolvedFindings(undefined);
+		setResolvedConfirm(undefined);
 		setLastPayload(null);
 		setResetSeq((n) => n + 1);
 	};
@@ -222,8 +307,28 @@ export function AskUserPreview() {
 					<h1 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
 						Interactive Agent Questions <span className="font-mono text-[12px] font-normal text-muted">ask_user</span>
 					</h1>
-					<span className="hidden font-mono text-[11px] text-subtle sm:inline">
-						Desktop ⌘1–9 · Web ⌥1–9 / 1–9 · ←/→ tabs · ⌘↵ submit
+					<span className="hidden items-center gap-2 text-[11px] text-subtle md:inline-flex">
+						<span className="inline-flex items-center gap-1">
+							<Keycap token="1–9" tone="ghost" />
+							<span>select</span>
+						</span>
+						<span className="text-line-strong">·</span>
+						<span className="inline-flex items-center gap-1">
+							<KeycapGroup keys={["left", "right"]} tone="ghost" />
+							<span>tabs</span>
+						</span>
+						<span className="text-line-strong">·</span>
+						<span className="inline-flex items-center gap-1">
+							<KeycapGroup keys={["cmd", "enter"]} tone="ghost" />
+							<span>submit</span>
+						</span>
+						<span className="text-line-strong">·</span>
+						<span className="inline-flex items-center gap-1">
+							<span>hold</span>
+							<Keycap token="opt" tone="ghost" />
+							<span>/</span>
+							<Keycap token="cmd" tone="ghost" />
+						</span>
 					</span>
 				</div>
 				<button
@@ -289,6 +394,34 @@ export function AskUserPreview() {
 						<div className="rounded-[6px] border border-line bg-page px-4 py-3">
 							<WorklogGroupView block={SAMPLE_ASK_WORKLOG} layout="grouped" defaultExpanded />
 						</div>
+					</section>
+
+					<section className="space-y-3">
+						<div className="flex items-baseline justify-between gap-2">
+							<h2 className="text-[13px] font-semibold text-ink">4 · Unified Graphite Diff Review, Findings & Approval Cards</h2>
+							<span className="text-[11px] text-subtle">Same 3-surface Graphite card chrome + seamless @pierre/diffs</span>
+						</div>
+						<ApprovalCard
+							key={`diff-${resetSeq}`}
+							agentId="ag-preview"
+							request={resolvedDiff ? undefined : DIFF_REVIEW_REQUEST}
+							resolved={resolvedDiff}
+							onRespond={handleRespond(DIFF_REVIEW_REQUEST, setResolvedDiff)}
+						/>
+						<ApprovalCard
+							key={`findings-${resetSeq}`}
+							agentId="ag-preview"
+							request={resolvedFindings ? undefined : FINDINGS_REQUEST}
+							resolved={resolvedFindings}
+							onRespond={handleRespond(FINDINGS_REQUEST, setResolvedFindings)}
+						/>
+						<ApprovalCard
+							key={`confirm-${resetSeq}`}
+							agentId="ag-preview"
+							request={resolvedConfirm ? undefined : CONFIRM_REQUEST}
+							resolved={resolvedConfirm}
+							onRespond={handleRespond(CONFIRM_REQUEST, setResolvedConfirm)}
+						/>
 					</section>
 				</div>
 			</div>

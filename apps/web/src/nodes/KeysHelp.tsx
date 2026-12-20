@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Icon } from "../components/icons";
+import { ShortcutKeys } from "../components/Keycap";
 import { Callout, cx } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
 import { Input } from "../components/ui-shadcn/input";
@@ -306,7 +307,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 														title={isRecording ? "Press a key combination (Esc to cancel)" : "Click to record a new shortcut"}
 														data-record-key={spec.id}
 														className={cx(
-															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-[4px] border px-2 font-mono text-[12px] transition-colors duration-[120ms]",
+															"inline-flex h-7 min-w-[72px] items-center justify-center gap-1 rounded-[4px] border px-2 font-sans text-[12px] transition-colors duration-[120ms]",
 															isRecording
 																? "border-accent bg-page font-medium text-ink outline-2 outline-offset-[-1px] outline-accent"
 																: "border-line bg-code text-ink hover:border-line-strong",
@@ -320,7 +321,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 															chords.map((chord, index) => (
 																<span key={index} className="inline-flex items-center">
 																	{index > 0 && <span className="mx-1 text-subtle">/</span>}
-																	<kbd>{formatChord(chord, preview.mac)}</kbd>
+																	<ShortcutKeys chord={formatChord(chord, preview.mac)} mac={preview.mac} tone="plain" decorative={false} />
 																</span>
 															))
 														)}
@@ -340,9 +341,7 @@ export function KeysHelpContent({ className, onFeedback }: KeysHelpContentProps 
 									{filteredBuiltIn.map((item) => (
 										<div key={item.label} className="flex items-center justify-between gap-3 border-b border-line py-2">
 											<span className="text-[13px] text-ink">{item.label}</span>
-											<kbd className="inline-flex h-6 items-center rounded-[3px] border border-line bg-code px-1.5 font-mono text-[12px] text-muted">
-												{keymap.mac ? item.mac : item.other}
-											</kbd>
+											<ShortcutKeys chord={keymap.mac ? item.mac : item.other} mac={keymap.mac} tone="subtle" decorative={false} />
 										</div>
 									))}
 								</div>

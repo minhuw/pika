@@ -7,6 +7,7 @@ import {
 	type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode,
 } from "react";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
+import { ShortcutKeys } from "../../components/Keycap";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuIcon, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { copyText } from "../../lib/clipboard";
@@ -761,7 +762,7 @@ export function AgentRail(props: AgentRailProps) {
 						{!newAgentEnabled ? (
 							<span className="shrink-0 text-[11px] text-subtle">Offline</span>
 						) : newThreadShortcut ? (
-							<span className="shrink-0 font-mono text-[11px] text-subtle">{newThreadShortcut}</span>
+							<ShortcutKeys chord={newThreadShortcut} tone="ghost" size="xs" />
 						) : null}
 					</button>
 				</div>
