@@ -28,6 +28,7 @@ import {
 } from "./policy.ts";
 import {
 	assertScratchQuota,
+	computeDirectorySizeBytes,
 	heldScratchNames,
 	inspectScratchSafety,
 	markSessionScratchClosed,
@@ -82,36 +83,71 @@ export async function settleScratchSweeps(host?: AgentHostContext): Promise<void
 	await Promise.all([...getScratchState(host).sweeps.values()]);
 }
 
+interface SessionLinkCacheEntry {
+	sessionId: string | undefined;
+	headerParent: string | undefined;
+	hasSessionLink: boolean;
+	parentIds: string[];
+	parentFiles: string[];
+}
+
+const sessionLinkCache = new WeakMap<object, SessionLinkCacheEntry>();
+
+function getSessionLinkInfo(ctx: ExtensionContext): SessionLinkCacheEntry {
+	const sm = ctx.sessionManager;
+	if (!sm) {
+		return { sessionId: undefined, headerParent: undefined, hasSessionLink: false, parentIds: [], parentFiles: [] };
+	}
+	const sessionId = sm.getSessionId?.();
+	const headerParent = sm.getHeader?.()?.parentSession;
+	const cached = sessionLinkCache.get(sm);
+	if (cached && cached.sessionId === sessionId && cached.headerParent === headerParent) {
+		return cached;
+	}
+	let hasSessionLink = false;
+	const parentIds = new Set<string>();
+	const parentFiles = new Set<string>();
+	for (const entry of sm.getEntries?.() ?? []) {
+		if (entry.type !== "custom" || entry.customType !== SESSION_LINK_TYPE) continue;
+		hasSessionLink = true;
+		const data = entry.data as { parentSessionId?: unknown; parentSessionFile?: unknown } | undefined;
+		if (typeof data?.parentSessionId === "string" && data.parentSessionId) parentIds.add(data.parentSessionId);
+		if (typeof data?.parentSessionFile === "string" && data.parentSessionFile) parentFiles.add(data.parentSessionFile);
+	}
+	if (typeof headerParent === "string" && headerParent) {
+		parentIds.add(headerParent);
+		parentFiles.add(headerParent);
+	}
+	const info: SessionLinkCacheEntry = {
+		sessionId,
+		headerParent,
+		hasSessionLink,
+		parentIds: [...parentIds],
+		parentFiles: [...parentFiles],
+	};
+	sessionLinkCache.set(sm, info);
+	return info;
+}
+
 export function isChildSession(ctx: ExtensionContext): boolean {
 	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return true;
-	const entries = ctx.sessionManager?.getEntries?.() ?? [];
-	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+	return getSessionLinkInfo(ctx).hasSessionLink;
 }
 
 function resolveParentSessionIds(ctx: ExtensionContext, state: ScratchSharedState): string[] {
-	const parents = new Set<string>();
-	const addMapped = (file: unknown) => {
-		if (typeof file === "string" && file) {
-			const mapped = state.sessionByFile.get(file);
-			if (mapped) parents.add(mapped);
-		}
-	};
-	for (const entry of ctx.sessionManager?.getEntries?.() ?? []) {
-		if (entry.type !== "custom" || entry.customType !== SESSION_LINK_TYPE) continue;
-		const data = entry.data as { parentSessionId?: unknown; parentSessionFile?: unknown } | undefined;
-		if (typeof data?.parentSessionId === "string" && data.parentSessionId) parents.add(data.parentSessionId);
-		addMapped(data?.parentSessionFile);
-	}
-	const headerParent = ctx.sessionManager?.getHeader?.()?.parentSession;
-	if (typeof headerParent === "string" && headerParent) {
-		parents.add(headerParent);
-		addMapped(headerParent);
+	const info = getSessionLinkInfo(ctx);
+	if (info.parentIds.length === 0 && info.parentFiles.length === 0) return [];
+	const parents = new Set<string>(info.parentIds);
+	for (const file of info.parentFiles) {
+		const mapped = state.sessionByFile.get(file);
+		if (mapped) parents.add(mapped);
 	}
 	return [...parents];
 }
 
 function getEffectiveSessionAllowedPaths(ctx: ExtensionContext, state: ScratchSharedState): Set<string> {
 	const allowed = new Set<string>();
+	if (state.sessionAllowedPaths.size === 0) return allowed;
 	const visited = new Set<string>();
 	const collect = (id: string) => {
 		if (visited.has(id)) return;
@@ -266,9 +302,17 @@ function extractToolTargets(
 	return {};
 }
 
-async function listScratchReports(cwd: string, state: ScratchSharedState): Promise<ScratchSafetyReport[]> {
+async function listScratchReports(
+	cwd: string,
+	state: ScratchSharedState,
+	options?: { includeSize?: boolean },
+): Promise<ScratchSafetyReport[]> {
 	const entries = await syncScratchDirs(cwd);
-	return Promise.all(entries.map((entry) => inspectScratchSafety(entry, { activeSessionIds: state.activeSessionIds })));
+	return Promise.all(
+		entries.map((entry) =>
+			inspectScratchSafety(entry, { activeSessionIds: state.activeSessionIds, includeSize: options?.includeSize }),
+		),
+	);
 }
 
 const textToolResult = (text: string, details: Record<string, unknown>) => ({
@@ -316,8 +360,14 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 					});
 					if (!outcome) return;
 					emitTelemetry(sweepTelemetry("session_start", outcome.result, outcome.durationMs));
-					const { counts, reviewBytes } = summarizeGc(outcome.result);
+					const { counts } = summarizeGc(outcome.result);
 					if (counts.REVIEW >= SCRATCH_LIMITS.reviewNoticeThreshold && bound) {
+						let reviewBytes = 0;
+						for (const report of outcome.result.kept) {
+							if (report.status === "REVIEW") {
+								reviewBytes += report.sizeBytes > 0 ? report.sizeBytes : await computeDirectorySizeBytes(report.entry.path);
+							}
+						}
 						ctx.ui?.notify?.(
 							`${counts.REVIEW} scratch directories in ${scratchDir(projectCwd)} need review (${formatBytes(reviewBytes)}); run /scratch gc to review them.`,
 							"info",
@@ -336,6 +386,7 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 
 		pi.on("session_start", async (_event, ctx) => {
 			bound = true;
+			if (ctx.sessionManager) sessionLinkCache.delete(ctx.sessionManager);
 			const sessionId = ctx.sessionManager?.getSessionId?.();
 			if (sessionId) {
 				state.activeSessionIds.add(sessionId);
@@ -352,6 +403,7 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 		});
 
 		pi.on("session_shutdown", async (event, ctx) => {
+			if (ctx.sessionManager) sessionLinkCache.delete(ctx.sessionManager);
 			const sessionId = ctx.sessionManager?.getSessionId?.();
 			if (sessionId && fs.existsSync(registryFilePath(ctx.cwd))) {
 				emitTelemetry({ event: "session_end", reason: event.reason, held: heldScratchNames(await readRegistry(ctx.cwd), sessionId) });
@@ -560,7 +612,7 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 				});
 			}
 
-			const reports = await listScratchReports(ctx.cwd, state);
+			const reports = await listScratchReports(ctx.cwd, state, { includeSize: false });
 			if (reports.length === 0) {
 				return textToolResult(`No scratch directories in ${scratchDir(ctx.cwd)}.`, { action: "list", scratchDirs: [] });
 			}
@@ -583,17 +635,17 @@ export function createModule(host: AgentHostContext = defaultHost): ExtensionFac
 		const rest = tokens.slice(1);
 
 		if (!trimmed || subcommand === "list") {
-			const reports = await listScratchReports(ctx.cwd, state);
+			const reports = await listScratchReports(ctx.cwd, state, { includeSize: true });
 			const policy = await readProjectPolicy(ctx.cwd);
 			const lines =
 				reports.length === 0
 					? [`No scratch directories in ${scratchDir(ctx.cwd)}.`]
 					: [
 							`Scratch directories in ${scratchDir(ctx.cwd)}:`,
-							...reports.map(
-								(r) =>
-									`  ${r.entry.name}: ${r.status} (${r.reasons.join(", ")}, ${formatBytes(r.sizeBytes)})${r.entry.purpose ? ` — ${r.entry.purpose}` : ""} [${r.entry.path}]`,
-							),
+							...reports.map((r) => {
+								const sizeSuffix = r.status === "PINNED" || r.status === "ACTIVE" ? "" : `, ${formatBytes(r.sizeBytes)}`;
+								return `  ${r.entry.name}: ${r.status} (${r.reasons.join(", ")}${sizeSuffix})${r.entry.purpose ? ` — ${r.entry.purpose}` : ""} [${r.entry.path}]`;
+							}),
 						];
 			const allowedCombined = [...new Set([...policy.allowedPaths, ...getEffectiveSessionAllowedPaths(ctx, state)])];
 			if (allowedCombined.length > 0) lines.push(`Allowed external paths: ${allowedCombined.join(", ")}`);

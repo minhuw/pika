@@ -25,8 +25,10 @@ import {
 	formatBrowserStatus,
 	INSTALL_HINT,
 	MAX_RESULT_LINES,
+	MAX_SCREENSHOT_BYTES,
 	parseAgentBrowserArgv,
 	runAgentBrowser,
+	type AgentBrowserToolDetails,
 	type ParsedAgentBrowserArgv,
 } from "../index.ts";
 
@@ -299,6 +301,18 @@ describe("AC-2 & AC-3 — Direct argv execution, session isolation, and inline s
 		expect(customShot.ok).toBe(true);
 		expect(customShot.image).toEqual({ mimeType: "image/png", data: ONE_BY_ONE_PNG_BASE64, path: customFullPath });
 		expect(fs.existsSync(customFullPath)).toBe(true);
+
+		expect(MAX_SCREENSHOT_BYTES).toBeGreaterThan(0);
+		const oversizedShot = await runAgentBrowser({
+			argv: ["screenshot", "artifacts/too-big.png"],
+			session: "pi-shot-test",
+			cwd: projectCwd,
+			maxScreenshotBytes: 16,
+		});
+		expect(oversizedShot.ok).toBe(true);
+		expect(oversizedShot.image).toBeUndefined();
+		expect(oversizedShot.message).toContain("Inline screenshot omitted");
+		expect(oversizedShot.message).toContain("16-byte limit");
 	});
 
 	it("AC-16 respects -- end-of-flags and --help/-h without misclassifying subcommands or targets", async () => {
@@ -497,7 +511,13 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 					.getBranch()
 					.flatMap((entry) =>
 						entry.type === "message" && entry.message.role === "toolResult"
-							? [entry.message as { isError?: boolean; content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }]
+							? [
+									entry.message as {
+										isError?: boolean;
+										content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+										details?: AgentBrowserToolDetails;
+									},
+								]
 							: [],
 					),
 			dispose: () => runtime.dispose(),
@@ -528,6 +548,14 @@ describe("AC-2, AC-3, AC-4 — Real Pi session integration, UI status, daemon cl
 				data: ONE_BY_ONE_PNG_BASE64,
 				mimeType: "image/png",
 			});
+			expect(screenshotMsg?.details?.image).toEqual({
+				mimeType: "image/png",
+				path: expect.stringMatching(/\.png$/),
+				bytes: Buffer.byteLength(ONE_BY_ONE_PNG_BASE64, "base64"),
+				width: 1,
+				height: 1,
+			});
+			expect("data" in (screenshotMsg?.details?.image ?? {})).toBe(false);
 
 			// 2. /agent-browser status & doctor
 			await h.session.prompt("/agent-browser status");

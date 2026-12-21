@@ -22,6 +22,7 @@ const EXIT_STDIO_GRACE_MS = 100;
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES = 50 * 1024;
 export const MAX_RESULT_LINES = 2000;
+export const MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024;
 
 export const INSTALL_HINT =
 	"agent-browser CLI is not installed or not in PATH. Install it with: npm install -g agent-browser && agent-browser install";
@@ -42,6 +43,18 @@ export interface AgentBrowserImage {
 	mimeType: string;
 	path: string;
 }
+
+export interface AgentBrowserImageDetails {
+	mimeType: string;
+	path: string;
+	bytes: number;
+	width?: number;
+	height?: number;
+}
+
+export type AgentBrowserToolDetails = Omit<AgentBrowserRunResult, "image"> & {
+	image?: AgentBrowserImageDetails;
+};
 
 export interface AgentBrowserRunResult {
 	ok: boolean;
@@ -69,6 +82,7 @@ export interface RunAgentBrowserOptions {
 	binary?: string;
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
+	maxScreenshotBytes?: number;
 }
 
 export interface ParsedAgentBrowserArgv {
@@ -229,6 +243,41 @@ function truncateText(
 
 const detectImageMimeType = (filePath: string): string =>
 	IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "image/png";
+
+function extractPngDimensionsFromBase64(base64: string): { width: number; height: number } | undefined {
+	if (base64.length < 32) return undefined;
+	const head = Buffer.from(base64.slice(0, 32), "base64");
+	if (
+		head.length < 24 ||
+		head[0] !== 0x89 ||
+		head[1] !== 0x50 ||
+		head[2] !== 0x4e ||
+		head[3] !== 0x47 ||
+		head[4] !== 0x0d ||
+		head[5] !== 0x0a ||
+		head[6] !== 0x1a ||
+		head[7] !== 0x0a ||
+		head[12] !== 0x49 ||
+		head[13] !== 0x48 ||
+		head[14] !== 0x44 ||
+		head[15] !== 0x52
+	) {
+		return undefined;
+	}
+	const width = head.readUInt32BE(16);
+	const height = head.readUInt32BE(20);
+	return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+function toBrowserImageDetails(image: AgentBrowserImage): AgentBrowserImageDetails {
+	const dims = image.mimeType === "image/png" ? extractPngDimensionsFromBase64(image.data) : undefined;
+	return {
+		mimeType: image.mimeType,
+		path: image.path,
+		bytes: Buffer.byteLength(image.data, "base64"),
+		...(dims ? { width: dims.width, height: dims.height } : {}),
+	};
+}
 
 export function formatBrowserStatus(activeSessions: ReadonlySet<string>): string | undefined {
 	if (activeSessions.size === 0) return undefined;
@@ -519,18 +568,25 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 			});
 		}
 
+		const maxScreenshotBytes = options.maxScreenshotBytes ?? MAX_SCREENSHOT_BYTES;
 		let image: AgentBrowserImage | undefined;
+		let imageOmittedReason: string | undefined;
 		if (parsed.subcommand === "screenshot" && exit.code === 0 && !parsed.screenshotBase64) {
 			const targetShotPath =
 				tempScreenshotPath ?? (parsed.screenshotPath ? path.resolve(cwd, parsed.screenshotPath) : undefined);
 			if (targetShotPath) {
 				try {
-					if ((await stat(targetShotPath)).isFile()) {
-						image = {
-							data: (await readFile(targetShotPath)).toString("base64"),
-							mimeType: detectImageMimeType(targetShotPath),
-							path: targetShotPath,
-						};
+					const st = await stat(targetShotPath);
+					if (st.isFile()) {
+						if (st.size > maxScreenshotBytes) {
+							imageOmittedReason = `Inline screenshot omitted: file size (${st.size} bytes) exceeds ${maxScreenshotBytes}-byte limit.`;
+						} else {
+							image = {
+								data: (await readFile(targetShotPath)).toString("base64"),
+								mimeType: detectImageMimeType(targetShotPath),
+								path: targetShotPath,
+							};
+						}
 					}
 				} catch {
 					// If the command did not write a file, proceed with text output only.
@@ -544,13 +600,18 @@ export async function runAgentBrowser(options: RunAgentBrowserOptions): Promise<
 				? "truncated"
 				: "success"
 			: "error";
-		const message = ok
+		const baseMessage = ok
 			? status === "truncated"
 				? `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`
 				: undefined
 			: exit.signal
 				? `agent-browser terminated by signal ${exit.signal}.`
 				: `agent-browser exited with code ${exit.code ?? "null"}.`;
+		const message = imageOmittedReason
+			? baseMessage
+				? `${baseMessage} ${imageOmittedReason}`
+				: imageOmittedReason
+			: baseMessage;
 
 		return makeResult({
 			ok,
@@ -578,7 +639,7 @@ function renderAgentBrowserResult(result: AgentBrowserRunResult): string {
 	if (result.stdoutTruncated || result.stderrTruncated) {
 		parts.push(`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`);
 	}
-	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
+	if (result.message && (!result.ok || result.status !== "truncated") && !parts.some((p) => p.includes(result.message!))) {
 		parts.push(result.message);
 	}
 	if (parts.length === 0) {
@@ -812,7 +873,9 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 			if (result.image) {
 				content.push({ type: "image", data: result.image.data, mimeType: result.image.mimeType });
 			}
-			return { content, details: result };
+			const { image, ...rest } = result;
+			const details: AgentBrowserToolDetails = image ? { ...rest, image: toBrowserImageDetails(image) } : rest;
+			return { content, details };
 		},
 	});
 

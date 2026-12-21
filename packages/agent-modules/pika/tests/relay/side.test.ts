@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
@@ -8,8 +8,9 @@ import { loadRelaySettings } from "../../config.ts";
 import type { RelayConnection } from "../../relay/connection.ts";
 import { createMessaging } from "../../relay/messaging.ts";
 import { MESSAGE_TYPE, type MessageFrame, type SentFrame, timing } from "../../relay/protocol.ts";
-import { parseSide, SIDE_TYPE } from "../../relay/side.ts";
-import { createRelayState } from "../../relay/state.ts";
+import { parseSide, SIDE_TYPE, Transcript } from "../../relay/side.ts";
+import { BoundedSet, createRelayState, NOTIFIED_KEPT, SEEN_KEPT } from "../../relay/state.ts";
+import relayExtension from "../../relay/index.ts";
 import { busyTurn, FOLLOW_UP, gate, PEER, relaySuite, sentOf, sleep, STEER, textOf, texts, waitFor, waitOnline, waitReply, type Harness, type ReplySpec } from "./support/runtime.ts";
 
 let requests: { messages: Message[]; options: Record<string, unknown> | undefined }[];
@@ -237,4 +238,73 @@ it("loadRelaySettings defaults to side answers after 60 s, and reads valid value
 	}
 	const bigHost = createAgentHostContext({ config: { relay: { sideAnswerSeconds: 1e12 } } });
 	expect(loadRelaySettings(bigHost).sideAnswerSeconds * 1000).toBeLessThanOrEqual(2 ** 31 - 1);
+});
+
+describe("relay memory bounds (BoundedSet & transcript cleanup)", () => {
+	it("bounds seen and notified Sets with FIFO/recency eviction", () => {
+		const bounded = new BoundedSet<string>(3);
+		bounded.add("a").add("b").add("c");
+		expect([...bounded]).toEqual(["a", "b", "c"]);
+		// Re-adding "a" refreshes its recency so "b" is evicted next.
+		bounded.add("a").add("d");
+		expect([...bounded]).toEqual(["c", "a", "d"]);
+
+		const state = createRelayState(createAgentHostContext());
+		for (let i = 0; i < SEEN_KEPT + 25; i++) state.seen.add(`seen-${i}`);
+		expect(state.seen.size).toBe(SEEN_KEPT);
+		expect(state.seen.has("seen-0")).toBe(false);
+		expect(state.seen.has(`seen-${SEEN_KEPT + 24}`)).toBe(true);
+
+		for (let i = 0; i < NOTIFIED_KEPT + 25; i++) state.notified.add(`notif-${i}`);
+		expect(state.notified.size).toBe(NOTIFIED_KEPT);
+		expect(state.notified.has("notif-0")).toBe(false);
+		expect(state.notified.has(`notif-${NOTIFIED_KEPT + 24}`)).toBe(true);
+	});
+
+	it("clears transcript on agent_settled and session_compact and clears seen/notified on session reset", () => {
+		const handlers = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
+		const pi = {
+			on: (event: string, fn: (event: unknown, ctx?: unknown) => unknown) => {
+				const list = handlers.get(event) ?? [];
+				list.push(fn);
+				handlers.set(event, list);
+			},
+			registerTool: () => undefined,
+			registerCommand: () => undefined,
+			getSessionName: () => undefined,
+			getThinkingLevel: () => "off",
+			sendMessage: () => undefined,
+			appendEntry: () => undefined,
+		} as unknown as ExtensionAPI;
+
+		const clearTranscriptSpy = vi.spyOn(Transcript.prototype, "clear");
+		const clearSetSpy = vi.spyOn(BoundedSet.prototype, "clear");
+		try {
+			const host = createAgentHostContext();
+			relayExtension(pi, host);
+			const emit = (event: string, payload: unknown = {}, ctx?: unknown) => {
+				for (const fn of handlers.get(event) ?? []) fn(payload, ctx);
+			};
+
+			const messages = [{ role: "user", content: "heavy payload", timestamp: Date.now() }];
+			emit("context_with_system", { messages });
+			emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }] } });
+			expect(clearTranscriptSpy).toHaveBeenCalledTimes(0);
+
+			emit("agent_settled", {});
+			expect(clearTranscriptSpy).toHaveBeenCalledTimes(1);
+
+			emit("context_with_system", { messages });
+			emit("session_compact", {});
+			expect(clearTranscriptSpy).toHaveBeenCalledTimes(2);
+
+			emit("session_shutdown", {});
+			// resetSessionState clears both seen and notified BoundedSets and clears transcript.
+			expect(clearSetSpy).toHaveBeenCalledTimes(2);
+			expect(clearTranscriptSpy).toHaveBeenCalledTimes(3);
+		} finally {
+			clearTranscriptSpy.mockRestore();
+			clearSetSpy.mockRestore();
+		}
+	});
 });

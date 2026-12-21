@@ -25,7 +25,7 @@ function rewritePayload(raw: unknown, input: nc.ResponseItem[]): Record<string, 
 
 export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: ExtensionContext) => MagpieCompactionConfig): void {
 	const activeModel = (ctx: ExtensionContext): Model<any> | undefined => (ctx.model ? resolveMagpieAlias(ctx.model) : undefined);
-	const inScope = (ctx: ExtensionContext, cp: nc.CheckpointLookup): boolean => {
+	const inScope = (ctx: ExtensionContext, cp: nc.CheckpointLookupReadOnly): boolean => {
 		const m = activeModel(ctx);
 		return (
 			cp.status === "invalid" ||
@@ -44,20 +44,23 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 		}
 	};
 	pi.on("context", (event, ctx) => {
-		const cp = nc.findNativeCheckpoint(ctx.sessionManager.getBranch());
+		const cp = nc.inspectNativeCheckpoint(ctx.sessionManager.getBranch());
 		return cp.status === "none" || !inScope(ctx, cp)
 			? undefined
 			: { messages: event.messages.filter((m) => m.role !== "compactionSummary") };
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const branch = ctx.sessionManager.getBranch();
-		const cp = nc.findNativeCheckpoint(branch);
+		const cp = nc.inspectNativeCheckpoint(branch);
 		if (cp.status === "none") return undefined;
 		const model = activeModel(ctx);
 		try {
 			if (!inScope(ctx, cp)) return undefined;
 			if (!model) throw new Error("No active model is selected.");
-			const payload = rewritePayload(event.payload, nc.effectiveInputForBranch({ branch, model, tools: pi.getAllTools() }));
+			const payload = rewritePayload(
+				event.payload,
+				nc.effectiveInputForBranch({ branch, model, tools: pi.getAllTools(), checkpoint: cp }),
+			);
 			if (!payload) throw new Error("The provider request payload is not an object.");
 			return payload;
 		} catch (error) {
@@ -70,7 +73,7 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 		const config = tryLoad(ctx);
 		if (!config) return { cancel: true };
 		const model = activeModel(ctx);
-		const checkpoint = nc.findNativeCheckpoint(event.branchEntries);
+		const checkpoint = nc.inspectNativeCheckpoint(event.branchEntries);
 		if (!inScope(ctx, checkpoint)) return undefined;
 		if (!model || !isEligibleModel(model, config)) {
 			if (checkpoint.status === "none") return undefined;
@@ -85,7 +88,13 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 			if (event.customInstructions?.trim())
 				notify(ctx, "Custom summary instructions are ignored by the native Responses compaction protocol.", "warning");
 			const excludeLastAssistantError = event.reason === "overflow" && event.willRetry;
-			const input = nc.effectiveInputForBranch({ branch: event.branchEntries, model, tools: pi.getAllTools(), excludeLastAssistantError });
+			const input = nc.effectiveInputForBranch({
+				branch: event.branchEntries,
+				model,
+				tools: pi.getAllTools(),
+				excludeLastAssistantError,
+				...(excludeLastAssistantError ? {} : { checkpoint }),
+			});
 			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 			if (!auth.ok || !auth.apiKey) throw new Error(auth.ok ? "Magpie authentication is unavailable." : auth.error);
 			const url = nc.resolveCompactUrl(auth.baseUrl ?? model.baseUrl);

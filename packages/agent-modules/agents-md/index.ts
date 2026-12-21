@@ -1,11 +1,18 @@
 // agents-md: AGENTS.md (and CLAUDE.md, ...) is the repository's reviewed, versioned rule store. The review gate
 // (gate.ts) shows the user every edit/write of one before it applies; `agents_md_lint` checks them offline (lint.ts).
-import { readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createAgentHostContext, type AgentHostContext } from "../host-context.ts";
 import { displayPath, registerGate, resolveToolPath, rootFor } from "./gate.ts";
-import { formatFinding, lintContextFile, repositoryContextFiles, type LintFinding } from "./lint.ts";
+import {
+	buildPathIndex,
+	discoverRepositoryContextFiles,
+	formatFinding,
+	lintContextFile,
+	type LintFinding,
+	type PathIndex,
+} from "./lint.ts";
 
 export interface FileReport {
 	/** Relative to the repository root when inside it, else absolute. */
@@ -22,33 +29,37 @@ export interface LintDetails {
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 /** Lints `path` (resolved against `cwd`), or every context file of the repository holding `cwd`. */
-function lintReport(cwd: string, path?: string): LintDetails {
+async function lintReport(cwd: string, path?: string): Promise<LintDetails> {
 	let root: string;
 	let files: string[];
+	let index: PathIndex | undefined;
 	const raw = path?.trim();
 	if (raw) {
 		const file = resolveToolPath(raw, cwd);
 		let isFile = false;
-		try { isFile = file !== undefined && statSync(file).isFile(); } catch {}
+		try {
+			isFile = file !== undefined && (await stat(file)).isFile();
+		} catch {}
 		if (!file || !isFile) throw new Error(`${raw} is not a file.`);
-		root = rootFor(file);
+		root = await rootFor(file);
+		index = await buildPathIndex(root);
 		files = [file];
 	} else {
-		({ root, files } = repositoryContextFiles(cwd));
+		({ root, files, index } = await discoverRepositoryContextFiles(cwd));
 	}
-	return {
-		root,
-		files: files.map((file): FileReport => {
+	const reports = await Promise.all(
+		files.map(async (file): Promise<FileReport> => {
 			const shown = displayPath(root, file);
 			let text: string;
 			try {
-				text = readFileSync(file, "utf8");
+				text = await readFile(file, "utf8");
 			} catch (error) {
 				return { path: shown, findings: [], error: error instanceof Error ? error.message : String(error) };
 			}
-			return { path: shown, findings: lintContextFile(text, { file, root }) };
+			return { path: shown, findings: await lintContextFile(text, { file, root, index }) };
 		}),
-	};
+	);
+	return { root, files: reports };
 }
 
 /** The tool's text: per file, its path and findings with line numbers, or "no findings". */
@@ -75,7 +86,7 @@ function registerLintTool(pi: ExtensionAPI): void {
 			path: Type.Optional(Type.String({ description: "A context file to lint, relative to the working directory; leave out to lint every one in the repository" })),
 		}),
 		async execute(_id, params, _signal, _update, ctx) {
-			const details = lintReport(ctx.cwd, params.path);
+			const details = await lintReport(ctx.cwd, params.path);
 			return { content: [{ type: "text" as const, text: formatReport(details) }], details };
 		},
 	});

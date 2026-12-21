@@ -11,9 +11,32 @@ export { cwdOf, errorText, isTopLevelMode as supportedMode } from "../util.ts";
 
 export const SENT_KEPT = 200;
 export const SENT_SHOWN = 50;
+export const SEEN_KEPT = 2000;
+export const NOTIFIED_KEPT = 1000;
 export const ROLE_STATUS = "representative";
 export const ROOMS_STATUS = "relay-rooms";
 export const SWARM = "swarm";
+
+/** Insertion-ordered Set with a bounded FIFO/recency cap to prevent unbounded memory growth. */
+export class BoundedSet<T> extends Set<T> {
+	private readonly maxSize: number;
+
+	constructor(maxSize: number) {
+		super();
+		this.maxSize = Math.max(1, maxSize);
+	}
+
+	override add(value: T): this {
+		if (this.has(value)) super.delete(value);
+		super.add(value);
+		while (this.size > this.maxSize) {
+			const oldest = this.values().next();
+			if (oldest.done) break;
+			this.delete(oldest.value);
+		}
+		return this;
+	}
+}
 
 export type SentStatus = "queued" | "delivered" | "expired" | "rejected" | "failed" | "unknown";
 export interface SentRecord { id?: string; to: string; label: string; status: SentStatus; reason?: string; at: number; text: string }
@@ -57,7 +80,7 @@ export function createRelayState(host: AgentHostContext = createAgentHostContext
 	return {
 		self: {}, host, started: false, decided: false, child: false, off: false, leaving: false, summarizing: false, missed: false,
 		busy: false, toolsRegistered: false, runHops: 0, ttlSeconds: 300, maxTextBytes: 32 * 1024, reported: {},
-		seen: new Set(), notified: new Set(), sent: [], exchanged: new Map(), unread: new Map(), transcript: new Transcript(),
+		seen: new BoundedSet(SEEN_KEPT), notified: new BoundedSet(NOTIFIED_KEPT), sent: [], exchanged: new Map(), unread: new Map(), transcript: new Transcript(),
 		running: new Map(), sideAnswers: [], sideGeneration: 0, roomsGeneration: 0,
 	};
 }

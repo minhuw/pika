@@ -11,12 +11,16 @@ import {
 	type ExtensionContext, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 
-const hooks = vi.hoisted(() => ({ throwLint: false }));
+const hooks = vi.hoisted(() => ({ throwLint: false, buildPathIndexCalls: 0 }));
 
 vi.mock("../lint.ts", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../lint.ts")>();
 	return {
 		...real,
+		buildPathIndex: (...args: Parameters<typeof real.buildPathIndex>) => {
+			hooks.buildPathIndexCalls++;
+			return real.buildPathIndex(...args);
+		},
 		lintContextFile: (...args: Parameters<typeof real.lintContextFile>) => {
 			if (hooks.throwLint) throw new Error("lint exploded");
 			return real.lintContextFile(...args);
@@ -59,6 +63,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	hooks.throwLint = false;
+	hooks.buildPathIndexCalls = 0;
 	rmSync(join(repo, "extensions"), { recursive: true, force: true });
 });
 
@@ -155,6 +160,29 @@ describe("sessions and the away state", () => {
 
 		host.sessionModes.set("s2", "propose-only", false);
 		expect(userAway(host)).toBe(false);
+	});
+
+	it("caches isChildSession per sessionManager and invalidates when sessionId changes", () => {
+		let sid = "s-1";
+		let isChildEntry = false;
+		const getEntries = vi.fn(() =>
+			isChildEntry ? [{ type: "custom", customType: "pi-extensions.session-link", data: { parentSessionId: "p" } }] : [],
+		);
+		const sm = {
+			getSessionId: () => sid,
+			getSessionFile: () => undefined,
+			getEntries,
+		} as unknown as ExtensionContext["sessionManager"];
+
+		expect(isChildSession({ mode: "tui", sessionManager: sm })).toBe(false);
+		expect(isChildSession({ mode: "tui", sessionManager: sm })).toBe(false);
+		expect(getEntries).toHaveBeenCalledTimes(1);
+
+		sid = "s-2";
+		isChildEntry = true;
+		expect(isChildSession({ mode: "tui", sessionManager: sm })).toBe(true);
+		expect(isChildSession({ mode: "tui", sessionManager: sm })).toBe(true);
+		expect(getEntries).toHaveBeenCalledTimes(2);
 	});
 });
 
@@ -438,6 +466,30 @@ describe("reviewToolCall", () => {
 			}
 			expect(c.ui.select).not.toHaveBeenCalled();
 		}
+	});
+
+	it("short-circuits non-context files before scanning session history and builds PathIndex once per review", async () => {
+		const getEntries = vi.fn(() => []);
+		const ui = { select: vi.fn(async () => CHOICES.apply), input: vi.fn(async () => undefined) };
+		const ctx = {
+			cwd: repo,
+			hasUI: true,
+			mode: "tui",
+			signal: undefined,
+			sessionManager: { getSessionId: () => "fast-path", getEntries },
+			ui,
+		} as unknown as ExtensionContext;
+
+		expect(await reviewToolCall("write", { path: "src/a.ts", content: "export const a = 2;\n" }, ctx)).toBeUndefined();
+		expect(await reviewToolCall("edit", edit("a = 1", "a = 2", "src/a.ts"), ctx)).toBeUndefined();
+		expect(await reviewToolCall("write", { path: "src/new-file.ts", content: "export {};\n" }, ctx)).toBeUndefined();
+		expect(getEntries).not.toHaveBeenCalled();
+		expect(hooks.buildPathIndexCalls).toBe(0);
+
+		// Reviewing an actual AGENTS.md edit builds PathIndex once for both before and after lint passes.
+		expect(await reviewToolCall("edit", edit("Run the tests.", "Run `npm test`."), ctx)).toBeUndefined();
+		expect(hooks.buildPathIndexCalls).toBe(1);
+		expect(getEntries).toHaveBeenCalledTimes(1);
 	});
 });
 

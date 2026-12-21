@@ -29,16 +29,34 @@ export type NativeCompactionDetails = {
 	replacementHistory: ResponseItem[];
 };
 type NativeCheckpoint = { entryIndex: number; entryId: string; details: NativeCompactionDetails };
+export type NativeCompactionDetailsReadOnly = {
+	readonly kind: typeof NATIVE_COMPACTION_KIND;
+	readonly version: typeof NATIVE_COMPACTION_VERSION;
+	readonly endpoint: "responses";
+	readonly modelKey: string;
+	readonly replacementHistory: readonly ResponseItem[];
+};
+export type NativeCheckpointRef = { entryIndex: number; entryId: string; details: NativeCompactionDetailsReadOnly };
 export type CheckpointLookup =
 	| { status: "none" }
 	| { status: "invalid"; entryIndex: number; entryId: string }
 	| { status: "valid"; checkpoint: NativeCheckpoint };
+export type CheckpointLookupReadOnly =
+	| { status: "none" }
+	| { status: "invalid"; entryIndex: number; entryId: string }
+	| { status: "valid"; checkpoint: NativeCheckpointRef };
 type CompactResponse = { output: ResponseItem[]; usage?: unknown };
 type RemoteCompactionResult = { replacementHistory: ResponseItem[]; usage?: Usage };
 type HeaderMap = Record<string, string | null | undefined>;
 type RemoteCompactionOpts = { signal?: AbortSignal; fetchImpl?: typeof fetch; timeoutMs?: number };
 type RemoteCompactionParams = { url: string; headers: Headers; body: JsonObject; model: Model<any> } & RemoteCompactionOpts;
-type BranchInput = { branch: SessionEntry[]; model: Model<any>; tools: ToolInfo[]; excludeLastAssistantError?: boolean };
+type BranchInput = {
+	branch: SessionEntry[];
+	model: Model<any>;
+	tools: ToolInfo[];
+	excludeLastAssistantError?: boolean;
+	checkpoint?: CheckpointLookupReadOnly;
+};
 
 const HTTP_STATUS_CODES = {
 	400: "bad_request",
@@ -109,12 +127,18 @@ const isResponseItem = (v: unknown): v is ResponseItem =>
 const isOpaqueCompactionItem = (v: unknown): v is ResponseItem =>
 	isJsonObject(v) && OPAQUE_TYPES.has(v.type as string) && typeof v.encrypted_content === "string" && v.encrypted_content.length > 0;
 
-function validateReplacementHistory(value: unknown): ResponseItem[] {
+function assertValidReplacementHistory(value: unknown): readonly ResponseItem[] {
 	if (!Array.isArray(value) || !value.length || !value.every(isResponseItem))
 		throw new Error("Native Responses returned an invalid or empty compacted output window.");
-	const opaque = value.filter(isOpaqueCompactionItem);
-	if (opaque.length !== 1) throw new Error(`Native Responses returned ${opaque.length} opaque compaction items; expected exactly one.`);
-	return value.map(clone);
+	let opaqueCount = 0;
+	for (const item of value) {
+		if (isOpaqueCompactionItem(item)) opaqueCount++;
+	}
+	if (opaqueCount !== 1) throw new Error(`Native Responses returned ${opaqueCount} opaque compaction items; expected exactly one.`);
+	return value;
+}
+function validateReplacementHistory(value: unknown): ResponseItem[] {
+	return assertValidReplacementHistory(value).map(clone);
 }
 export function parseCompactResponse(value: unknown): CompactResponse {
 	if (!isJsonObject(value)) throw new Error("Native Responses returned a non-object compact response.");
@@ -158,7 +182,7 @@ function truncateUserItem(item: ResponseItem, maxTokens: number): ResponseItem |
 	return content.length ? ((copy.content = content), copy) : undefined;
 }
 export function buildRemoteCompactionV2ReplacementHistory(input: ResponseItem[], output: ResponseItem[]): ResponseItem[] {
-	const compactionItem = validateReplacementHistory(output).find(isOpaqueCompactionItem)!;
+	const compactionItem = assertValidReplacementHistory(output).find(isOpaqueCompactionItem)!;
 	const retained: ResponseItem[] = [];
 	let remaining = RETAINED_TOKEN_BUDGET;
 	for (let i = input.length - 1; i >= 0 && remaining > 0; i--) {
@@ -182,7 +206,7 @@ export function buildRemoteCompactionV2ReplacementHistory(input: ResponseItem[],
 	}
 	return [...retained.reverse(), clone(compactionItem)];
 }
-function parseDetails(value: unknown): NativeCompactionDetails | undefined {
+function parseDetailsReadOnly(value: unknown): NativeCompactionDetailsReadOnly | undefined {
 	if (
 		!isJsonObject(value) ||
 		value.kind !== NATIVE_COMPACTION_KIND ||
@@ -198,25 +222,41 @@ function parseDetails(value: unknown): NativeCompactionDetails | undefined {
 			version: NATIVE_COMPACTION_VERSION,
 			endpoint: "responses",
 			modelKey: value.modelKey,
-			replacementHistory: validateReplacementHistory(value.replacementHistory),
+			replacementHistory: assertValidReplacementHistory(value.replacementHistory),
 		};
 	} catch {
 		return undefined;
 	}
 }
-export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
+/** Read-only checkpoint lookup: validates structure without defensively cloning `replacementHistory`. */
+export function inspectNativeCheckpoint(branch: SessionEntry[]): CheckpointLookupReadOnly {
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const e = branch[i];
 		if (!e) continue;
 		if (e.type === "compaction" && (!isJsonObject(e.details) || e.details.kind !== NATIVE_COMPACTION_KIND)) return { status: "none" };
 		const raw = e.type === "compaction" ? e.details : e.type === "custom" && e.customType === NATIVE_COMPACTION_KIND ? e.data : undefined;
 		if (raw === undefined) continue;
-		const details = parseDetails(raw);
+		const details = parseDetailsReadOnly(raw);
 		return details
 			? { status: "valid", checkpoint: { entryIndex: i, entryId: e.id, details } }
 			: { status: "invalid", entryIndex: i, entryId: e.id };
 	}
 	return { status: "none" };
+}
+export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
+	const found = inspectNativeCheckpoint(branch);
+	if (found.status !== "valid") return found;
+	return {
+		status: "valid",
+		checkpoint: {
+			entryIndex: found.checkpoint.entryIndex,
+			entryId: found.checkpoint.entryId,
+			details: {
+				...found.checkpoint.details,
+				replacementHistory: found.checkpoint.details.replacementHistory.map(clone),
+			},
+		},
+	};
 }
 function normalizedItemId(value: string | undefined): string | undefined {
 	if (!value) return undefined;
@@ -322,16 +362,18 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 	flushOrphaned();
 	return items;
 }
-export function effectiveInputForBranch({ branch: raw, model, tools, excludeLastAssistantError }: BranchInput): ResponseItem[] {
+export function effectiveInputForBranch({ branch: raw, model, tools, excludeLastAssistantError, checkpoint }: BranchInput): ResponseItem[] {
 	let branch = raw;
+	let excluded = false;
 	if (excludeLastAssistantError) {
 		const idx = branch.findLastIndex((e) => e.type === "message" && e.message.role === "assistant");
 		if (idx >= 0) {
 			const ex = branch[idx]!;
 			branch = branch.filter((_, i) => i !== idx).map((e) => (e.parentId === ex.id ? { ...e, parentId: ex.parentId } : e));
+			excluded = true;
 		}
 	}
-	const cp = findNativeCheckpoint(branch);
+	const cp = !excluded && checkpoint !== undefined ? checkpoint : inspectNativeCheckpoint(branch);
 	if (cp.status === "invalid") throw new Error("The latest native Responses compaction checkpoint is malformed.");
 	if (cp.status === "valid" && cp.checkpoint.details.modelKey !== modelKey(model))
 		throw new Error("The latest native compaction checkpoint belongs to a different model.");
@@ -371,8 +413,10 @@ export const buildCompactRequestBody = (model: Model<any>, input: ResponseItem[]
 	instructions: "",
 	input: [...input.map(normalizeItem), { type: "compaction_trigger" }],
 });
-export const shouldFallbackToBuiltinCompaction = (p: { checkpoint: CheckpointLookup; fallbackToBuiltin: boolean }): boolean =>
-	p.fallbackToBuiltin && p.checkpoint.status === "none";
+export const shouldFallbackToBuiltinCompaction = (p: {
+	checkpoint: CheckpointLookup | CheckpointLookupReadOnly;
+	fallbackToBuiltin: boolean;
+}): boolean => p.fallbackToBuiltin && p.checkpoint.status === "none";
 
 function parseRetryDelay(response: Response): number | undefined {
 	const cap = (ms: number) => Math.min(Math.max(0, ms), MAX_RETRY_DELAY_MS);
@@ -451,7 +495,10 @@ async function readCompactResponse(response: Response, signal?: AbortSignal): Pr
 		return parseCompactResponse(parseJson(text, "Native Responses returned invalid JSON."));
 	}
 	const decoder = new TextDecoder();
-	let [buffer, event] = ["", ""];
+	let buffer = "";
+	let lineStart = 0;
+	let scanOffset = 0;
+	let event = "";
 	let data: string[] = [];
 	const onMissingBody = () => new Error("Native Responses returned an empty event stream.");
 	const baseOpts = { maxBytes: MAX_COMPACT_RESPONSE_BYTES, signal, awaitCancel: true, onTooLarge: responseTooLargeError };
@@ -459,15 +506,23 @@ async function readCompactResponse(response: Response, signal?: AbortSignal): Pr
 		response,
 		{ ...baseOpts, onMissingBody, makeAbortError: abortError },
 		(value, done) => {
-			buffer += decoder.decode(value, { stream: !done });
-			let nl: number;
-			while ((nl = buffer.search(/[\r\n]/)) !== -1) {
-				if (!done && buffer[nl] === "\r" && nl === buffer.length - 1) break;
-				const line = buffer.slice(0, nl);
-				buffer = buffer.slice(nl + (buffer.slice(nl, nl + 2) === "\r\n" ? 2 : 1));
+			const chunk = decoder.decode(value, { stream: !done });
+			if (chunk) buffer += chunk;
+			const len = buffer.length;
+			while (scanOffset < len) {
+				const ch = buffer.charCodeAt(scanOffset);
+				if (ch !== 10 && ch !== 13) {
+					scanOffset++;
+					continue;
+				}
+				if (!done && ch === 13 && scanOffset === len - 1) break;
+				const line = buffer.slice(lineStart, scanOffset);
+				scanOffset += ch === 13 && scanOffset + 1 < len && buffer.charCodeAt(scanOffset + 1) === 10 ? 2 : 1;
+				lineStart = scanOffset;
 				if (line === "") {
 					const parsed = parseSseFrame(event, data.join("\n"));
-					[event, data] = ["", []];
+					event = "";
+					data = [];
 					if (parsed) return { stop: true, value: parsed };
 					continue;
 				}
@@ -476,6 +531,11 @@ async function readCompactResponse(response: Response, signal?: AbortSignal): Pr
 				const content = colon === -1 ? "" : line.slice(colon + 1).replace(/^ /, "");
 				if (field === "data") data.push(content);
 				else if (field === "event") event = content;
+			}
+			if (lineStart > 0) {
+				buffer = lineStart >= len ? "" : buffer.slice(lineStart);
+				scanOffset -= lineStart;
+				lineStart = 0;
 			}
 			return undefined;
 		},

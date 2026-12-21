@@ -2,10 +2,18 @@ import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { releaseAndCollectScratch, runScheduledSweep } from "../gc.ts";
-import { getScratchState, settleScratchSweeps } from "../index.ts";
-import { inspectBashCommand, resolveCanonicalPath, scratchDir } from "../policy.ts";
+import { getScratchState, isChildSession, settleScratchSweeps } from "../index.ts";
+import {
+	allowProjectPath,
+	denyProjectPath,
+	inspectBashCommand,
+	policyFilePath,
+	readProjectPolicy,
+	resolveCanonicalPath,
+	scratchDir,
+} from "../policy.ts";
 import {
 	assertScratchQuota,
 	hasLiveOtherOwner,
@@ -567,5 +575,110 @@ describe("registry concurrency and locking", () => {
 		expect([fs.existsSync(lockPath), fs.readFileSync(lockPath, "utf8")]).toEqual([true, replacement]);
 		fs.unlinkSync(lockPath);
 		expect(leftoverLocks()).toEqual([]);
+	});
+});
+
+describe("performance optimizations", () => {
+	it("skips recursive directory size walks for PINNED, ACTIVE, and includeSize: false inspections", async () => {
+		const { entry: pinned } = await sb.touch({ name: "pinned-big", pinned: true });
+		await writeFile(path.join(pinned.path, "blob.bin"), "x".repeat(4096), "utf8");
+		const pinnedReport = await inspectScratchSafety(pinned);
+		expect(pinnedReport).toMatchObject({ status: "PINNED", sizeBytes: 0, isGitRepo: false, isWorktree: false });
+
+		const { entry: active } = await sb.touch({ name: "active-big", sessionId: "live-sess" });
+		await writeFile(path.join(active.path, "blob.bin"), "y".repeat(4096), "utf8");
+		const activeReport = await inspectScratchSafety(active, { activeSessionIds: new Set(["live-sess"]) });
+		expect(activeReport).toMatchObject({ status: "ACTIVE", sizeBytes: 0, isGitRepo: false, isWorktree: false });
+
+		const { entry: review } = await sb.touch({ name: "review-big" });
+		await writeFile(path.join(review.path, "draft.txt"), "hello world", "utf8");
+		expect(await inspectScratchSafety(review, { includeSize: false })).toMatchObject({ status: "REVIEW", sizeBytes: 0 });
+		expect(await inspectScratchSafety(review, { includeSize: true })).toMatchObject({ status: "REVIEW", sizeBytes: 11 });
+	});
+
+	it("pipes worktree refs over stdin to git rev-list --max-count=1 and handles many refs without argv explosion", async () => {
+		initGitRepo(sb.projectCwd);
+		commitFile(sb.projectCwd, "base.txt", "base\n", "init");
+		for (let i = 0; i < 60; i++) {
+			git(sb.projectCwd, ["branch", `ref-branch-${i}`]);
+		}
+		const cleanWt = sb.ws("many-refs-clean");
+		const unmergedWt = sb.ws("many-refs-unmerged");
+		git(sb.projectCwd, ["worktree", "add", "-b", "wt-clean-many", cleanWt, "HEAD"]);
+		git(sb.projectCwd, ["worktree", "add", "-b", "wt-unmerged-many", unmergedWt, "HEAD"]);
+		git(unmergedWt, ["config", "user.email", "test@example.com"]);
+		git(unmergedWt, ["config", "user.name", "Test User"]);
+		commitFile(unmergedWt, "one.txt", "1\n", "unmerged 1");
+		commitFile(unmergedWt, "two.txt", "2\n", "unmerged 2");
+
+		const synced = await syncScratchDirs(sb.projectCwd, undefined, sb.agentDir);
+		expect(await inspectScratchSafety(synced.find((e) => e.name === "many-refs-clean")!, { includeSize: false })).toMatchObject({
+			status: "SAFE",
+			isWorktree: true,
+			sizeBytes: 0,
+		});
+		expect(await inspectScratchSafety(synced.find((e) => e.name === "many-refs-unmerged")!, { includeSize: false })).toMatchObject({
+			status: "REVIEW",
+			isWorktree: true,
+			reasons: expect.arrayContaining(["unmerged or unpushed commits in worktree"]),
+		});
+	});
+
+	it("mtime-caches readProjectPolicy with defensive copies and invalidates on updates or removal", async () => {
+		const outside = path.join(sb.sandboxRoot, "cached-outside");
+		await mkdir(outside, { recursive: true });
+		const canonical = await allowProjectPath(sb.projectCwd, outside);
+
+		const first = await readProjectPolicy(sb.projectCwd);
+		expect(first.allowedPaths).toEqual([canonical]);
+		// Mutating returned allowedPaths must not corrupt the cache.
+		first.allowedPaths.push("/mutated/path");
+		const second = await readProjectPolicy(sb.projectCwd);
+		expect(second.allowedPaths).toEqual([canonical]);
+
+		await denyProjectPath(sb.projectCwd, outside);
+		expect((await readProjectPolicy(sb.projectCwd)).allowedPaths).toEqual([]);
+
+		// External write & deletion invalidate via stat metadata.
+		await writeFile(policyFilePath(sb.projectCwd), JSON.stringify({ allowedPaths: [outside], defaultTtlMs: 5000 }), "utf8");
+		expect(await readProjectPolicy(sb.projectCwd)).toEqual({ allowedPaths: [canonical], defaultTtlMs: 5000 });
+		await rm(policyFilePath(sb.projectCwd), { force: true });
+		expect(await readProjectPolicy(sb.projectCwd)).toEqual({ allowedPaths: [], defaultTtlMs: 0 });
+	});
+
+	it("prefilters bash words cheaply while preserving managed state-file detection", async () => {
+		const stateFiles = [policyFilePath(sb.projectCwd)];
+		await mkdir(sb.ws(), { recursive: true });
+		const clean = inspectBashCommand("pnpm --filter @pika/agent-modules run test:scratch --reporter=verbose", sb.projectCwd, sb.projectCwd, stateFiles);
+		expect(clean.namedStateFile).toBeUndefined();
+
+		const flagged = inspectBashCommand("python3 script.py --out=.pi/scratch/POLICY.JSON", sb.projectCwd, sb.projectCwd, stateFiles);
+		expect(flagged.namedStateFile).toBe(policyFilePath(sb.projectCwd));
+	});
+
+	it("caches isChildSession per sessionManager and invalidates on sessionId change", () => {
+		let sid = "s-parent";
+		let linked = false;
+		const getEntries = vi.fn(() =>
+			linked ? [{ type: "custom", customType: "pi-extensions.session-link", data: { parentSessionId: "root" } }] : [],
+		);
+		const ctx = {
+			mode: "rpc",
+			sessionManager: {
+				getSessionId: () => sid,
+				getHeader: () => undefined,
+				getEntries,
+			},
+		} as unknown as Parameters<typeof isChildSession>[0];
+
+		expect(isChildSession(ctx)).toBe(false);
+		expect(isChildSession(ctx)).toBe(false);
+		expect(getEntries).toHaveBeenCalledTimes(1);
+
+		sid = "s-child";
+		linked = true;
+		expect(isChildSession(ctx)).toBe(true);
+		expect(isChildSession(ctx)).toBe(true);
+		expect(getEntries).toHaveBeenCalledTimes(2);
 	});
 });

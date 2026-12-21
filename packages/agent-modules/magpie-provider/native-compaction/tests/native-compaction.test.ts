@@ -457,3 +457,71 @@ it("runs Magpie-owned lifecycle: replay, alias, optouts, fail-closed, config/aut
 	);
 	expectClosed(over);
 });
+
+it("avoids redundant structuredClone calls across context and before_provider_request and scans chunked SSE in O(N)", async () => {
+	const lm = fx.magpieModel({
+		provider: "magpie",
+		id: "test-model",
+		name: "Test",
+		baseUrl: "https://gateway.example/v1",
+		contextWindow: 100000,
+		maxTokens: 1000,
+	});
+	const history = [uIn("msg-1"), uIn("msg-2"), op("sealed-opaque")];
+	const session = SessionManager.inMemory();
+	const fid = session.appendMessage({ role: "user", content: "task", timestamp: 0 });
+	session.appendCompaction("marker", fid, 100, detailsOf(lm, history));
+	session.appendMessage({ role: "user", content: "next", timestamp: 1 });
+	const branch = session.getBranch();
+
+	const cloneSpy = vi.spyOn(globalThis, "structuredClone");
+	try {
+		// Read-only checkpoint inspection performs zero structuredClone calls.
+		const ref = nc.inspectNativeCheckpoint(branch);
+		expect(ref.status).toBe("valid");
+		expect(cloneSpy).toHaveBeenCalledTimes(0);
+
+		// A full turn (context + before_provider_request) clones each checkpoint item only once (inside normalizeItem).
+		const { pi, emit } = fx.createMockPi();
+		registerNativeCompaction(pi, () => ({ enabled: true, models: [lm.id], fallbackToBuiltin: true }));
+		const ctx = {
+			model: lm,
+			sessionManager: session,
+			abort: vi.fn(),
+			hasUI: false,
+			ui: { notify: vi.fn() },
+			modelRegistry: { getApiKeyAndHeaders: vi.fn() },
+		} as unknown as ExtensionContext;
+
+		await emit("context", { messages: [{ role: "compactionSummary" }, { role: "user" }] }, ctx);
+		expect(cloneSpy).toHaveBeenCalledTimes(0);
+
+		const rewritten = (await emit("before_provider_request", { payload: { model: lm.id, input: [] } }, ctx)) as {
+			input: nc.ResponseItem[];
+		};
+		expect(rewritten.input).toEqual([...history, uIn("next")]);
+		expect(cloneSpy).toHaveBeenCalledTimes(history.length);
+	} finally {
+		cloneSpy.mockRestore();
+	}
+
+	// Large single-line SSE payload delivered across many small chunks plus split CRLF boundaries parses accurately and fast.
+	const bigOpaque = op("a".repeat(200_000));
+	const doneEvt = { type: "response.completed", response: { status: "completed", output: [bigOpaque] } };
+	const rawSse = `: keepalive\r\nevent: response.completed\r\ndata: ${JSON.stringify(doneEvt)}\r\n\r\n`;
+	const encoded = new TextEncoder().encode(rawSse);
+	const body = new ReadableStream<Uint8Array>({
+		start(controller) {
+			// Intentionally split right inside the CRLF after keepalive and in 1 KiB chunks across the 200 KiB line.
+			const firstCr = rawSse.indexOf("\r\n");
+			controller.enqueue(encoded.subarray(0, firstCr + 1));
+			controller.enqueue(encoded.subarray(firstCr + 1, firstCr + 2));
+			for (let offset = firstCr + 2; offset < encoded.length; offset += 1024) {
+				controller.enqueue(encoded.subarray(offset, Math.min(encoded.length, offset + 1024)));
+			}
+			controller.close();
+		},
+	});
+	const res = await compact({ fetchImpl: async () => new Response(body, { headers: sseHdr }) });
+	expect(res.replacementHistory).toEqual([bigOpaque]);
+});

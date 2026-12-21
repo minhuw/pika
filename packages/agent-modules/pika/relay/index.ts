@@ -13,7 +13,7 @@ import { cut, type HelloSession, MESSAGE_TYPE, RECEIVED_TYPE, RELAY_VERSION, tim
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
-import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, supportedMode } from "./state.ts";
+import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, SEEN_KEPT, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
 export type { RelayMessageDetails, RelayNoticeDetails } from "./state.ts";
@@ -46,11 +46,15 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 
 	function hello(): HelloSession {
 		const context = state.ctx!;
-		for (const entry of context.sessionManager.getEntries()) {
+		const entries = context.sessionManager.getEntries();
+		const recentIds: string[] = [];
+		for (let i = entries.length - 1; i >= 0 && recentIds.length < SEEN_KEPT; i--) {
+			const entry = entries[i]!;
 			if (entry.type !== "custom" || entry.customType !== RECEIVED_TYPE) continue;
 			const id = (entry.data as { id?: unknown } | undefined)?.id;
-			if (typeof id === "string") state.seen.add(id);
+			if (typeof id === "string") recentIds.push(id);
 		}
+		for (let i = recentIds.length - 1; i >= 0; i--) state.seen.add(recentIds[i]!);
 		const cwd = cwdOf(context);
 		const info = describe(pi, state);
 		state.reported = info;
@@ -139,6 +143,7 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 		state.unread.clear();
 		messaging.scheduler.clear();
 		state.sideAnswers.length = 0;
+		state.transcript.clear();
 	}
 
 	function resetSessionState(): void {
@@ -148,8 +153,9 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 		state.roomsGeneration++;
 		state.device = undefined;
 		state.peers = undefined;
+		state.seen.clear();
+		state.notified.clear();
 		clearSideState();
-		state.transcript.clear();
 		state.running.clear();
 		rooms.showRoomStatuses();
 	}
@@ -185,7 +191,7 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 	pi.on("session_before_switch", () => { guard(depart); return undefined; });
 	pi.on("session_before_fork", () => { guard(depart); return undefined; });
 	pi.on("session_before_compact", () => { state.summarizing = true; return undefined; });
-	pi.on("session_compact", () => { state.summarizing = false; });
+	pi.on("session_compact", () => { state.summarizing = false; state.transcript.clear(); });
 	pi.on("session_compact_failed", () => { state.summarizing = false; });
 	pi.on("session_before_tree", () => { state.summarizing = true; return undefined; });
 	pi.on("session_tree", () => { state.summarizing = false; });

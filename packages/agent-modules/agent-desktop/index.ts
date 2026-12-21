@@ -24,6 +24,7 @@ const EXIT_STDIO_GRACE_MS = 100;
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 const MAX_RESULT_BYTES = 50 * 1024;
 export const MAX_RESULT_LINES = 2000;
+export const MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024;
 
 export const INSTALL_HINT =
 	"agent-desktop binary is unavailable. Run pnpm install in the workspace or set AGENT_DESKTOP_BIN.";
@@ -55,6 +56,18 @@ export interface AgentDesktopImage {
 	path: string;
 }
 
+export interface AgentDesktopImageDetails {
+	mimeType: string;
+	path: string;
+	bytes: number;
+	width?: number;
+	height?: number;
+}
+
+export type AgentDesktopToolDetails = Omit<AgentDesktopRunResult, "image"> & {
+	image?: AgentDesktopImageDetails;
+};
+
 export interface AgentDesktopRunResult {
 	ok: boolean;
 	status: AgentDesktopRunStatus;
@@ -84,6 +97,7 @@ export interface RunAgentDesktopOptions {
 	binary?: string;
 	env?: NodeJS.ProcessEnv;
 	signal?: AbortSignal;
+	maxScreenshotBytes?: number;
 }
 
 export interface ParsedAgentDesktopArgv {
@@ -290,6 +304,53 @@ function truncateText(
 
 const detectImageMimeType = (filePath: string): string =>
 	IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()] ?? "image/png";
+
+function extractPngDimensionsFromBase64(base64: string): { width: number; height: number } | undefined {
+	if (base64.length < 32) return undefined;
+	const head = Buffer.from(base64.slice(0, 32), "base64");
+	if (
+		head.length < 24 ||
+		head[0] !== 0x89 ||
+		head[1] !== 0x50 ||
+		head[2] !== 0x4e ||
+		head[3] !== 0x47 ||
+		head[4] !== 0x0d ||
+		head[5] !== 0x0a ||
+		head[6] !== 0x1a ||
+		head[7] !== 0x0a ||
+		head[12] !== 0x49 ||
+		head[13] !== 0x48 ||
+		head[14] !== 0x44 ||
+		head[15] !== 0x52
+	) {
+		return undefined;
+	}
+	const width = head.readUInt32BE(16);
+	const height = head.readUInt32BE(20);
+	return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
+function extractStdoutImageDimensions(stdout: string): { width: number; height: number } | undefined {
+	const record = parseJsonObject(stdout);
+	const data = record?.data;
+	if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
+	const { width, height } = data as { width?: unknown; height?: unknown };
+	return typeof width === "number" && Number.isInteger(width) && width > 0 && typeof height === "number" && Number.isInteger(height) && height > 0
+		? { width, height }
+		: undefined;
+}
+
+function toDesktopImageDetails(image: AgentDesktopImage, stdout: string): AgentDesktopImageDetails {
+	const dims =
+		(image.mimeType === "image/png" ? extractPngDimensionsFromBase64(image.data) : undefined) ??
+		extractStdoutImageDimensions(stdout);
+	return {
+		mimeType: image.mimeType,
+		path: image.path,
+		bytes: Buffer.byteLength(image.data, "base64"),
+		...(dims ? { width: dims.width, height: dims.height } : {}),
+	};
+}
 
 export function formatDesktopStatus(activeSessions: ReadonlySet<string>): string | undefined {
 	if (activeSessions.size === 0) return undefined;
@@ -648,7 +709,9 @@ export async function runAgentDesktop(options: RunAgentDesktopOptions): Promise<
 		const envelope = inspectJsonEnvelopeFailure(rawStdout);
 		const ok = exit.code === 0 && !envelope.failed;
 
+		const maxScreenshotBytes = options.maxScreenshotBytes ?? MAX_SCREENSHOT_BYTES;
 		let image: AgentDesktopImage | undefined;
+		let imageOmittedReason: string | undefined;
 		if (parsed.subcommand === "screenshot" && ok) {
 			const candidatePaths: string[] = [];
 			if (tempScreenshotPath) {
@@ -662,11 +725,15 @@ export async function runAgentDesktop(options: RunAgentDesktopOptions): Promise<
 				try {
 					const st = await stat(targetShotPath);
 					if (st.isFile() && st.size > 0) {
-						image = {
-							data: (await readFile(targetShotPath)).toString("base64"),
-							mimeType: detectImageMimeType(targetShotPath),
-							path: targetShotPath,
-						};
+						if (st.size > maxScreenshotBytes) {
+							imageOmittedReason = `Inline screenshot omitted: file size (${st.size} bytes) exceeds ${maxScreenshotBytes}-byte limit.`;
+						} else {
+							image = {
+								data: (await readFile(targetShotPath)).toString("base64"),
+								mimeType: detectImageMimeType(targetShotPath),
+								path: targetShotPath,
+							};
+						}
 						break;
 					}
 				} catch {
@@ -680,7 +747,7 @@ export async function runAgentDesktop(options: RunAgentDesktopOptions): Promise<
 				? "truncated"
 				: "success"
 			: "error";
-		const message = ok
+		const baseMessage = ok
 			? status === "truncated"
 				? `Output exceeded ${MAX_RESULT_LINES} lines or ${Math.round(MAX_RESULT_BYTES / 1024)} KiB and was truncated.`
 				: undefined
@@ -688,6 +755,11 @@ export async function runAgentDesktop(options: RunAgentDesktopOptions): Promise<
 				(exit.signal
 					? `agent-desktop terminated by signal ${exit.signal}.`
 					: `agent-desktop exited with code ${exit.code ?? "null"}.`));
+		const message = imageOmittedReason
+			? baseMessage
+				? `${baseMessage} ${imageOmittedReason}`
+				: imageOmittedReason
+			: baseMessage;
 
 		return makeResult({
 			ok,
@@ -715,7 +787,7 @@ function renderAgentDesktopResult(result: AgentDesktopRunResult): string {
 	if (result.stdoutTruncated || result.stderrTruncated) {
 		parts.push(`[Output truncated to ${MAX_RESULT_LINES} lines / ${Math.round(MAX_RESULT_BYTES / 1024)} KiB]`);
 	}
-	if (!result.ok && result.message && !parts.some((p) => p.includes(result.message!))) {
+	if (result.message && (!result.ok || result.status !== "truncated") && !parts.some((p) => p.includes(result.message!))) {
 		parts.push(result.message);
 	}
 	if (parts.length === 0) {
@@ -945,7 +1017,11 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 			if (result.image) {
 				content.push({ type: "image", data: result.image.data, mimeType: result.image.mimeType });
 			}
-			return { content, details: result };
+			const { image, ...rest } = result;
+			const details: AgentDesktopToolDetails = image
+				? { ...rest, image: toDesktopImageDetails(image, result.stdout) }
+				: rest;
+			return { content, details };
 		},
 	});
 

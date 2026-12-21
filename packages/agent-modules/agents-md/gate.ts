@@ -3,12 +3,12 @@
 // on their Apply. Children (subagents, Herder steps, dreams) and sessions without a UI pass; when a propose-only
 // policy or propose-only session mode is active, the change is refused so it waits for user review in a report or
 // proposal. `bash` is not gated.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import type { AgentHostContext } from "../host-context.ts";
 import { canonicalPath, normalizeFileToolPath, resolveToolPath } from "../shared/path-policy.ts";
-import { CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
+import { buildPathIndex, CONTEXT_FILE_NAMES, formatFinding, lintContextFile, newFindings, repositoryRoot, type LintFinding } from "./lint.ts";
 import { CHOICES, DEFAULT_CONTEXT, diffPatch, hasStructuredUiBridge, hunkHeader, MAX_FINDINGS, NO_NEWLINE_MARKER, promptReviewDialog, REVIEW_CHOICES, reviewAction } from "./review-ui.ts";
 
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
@@ -31,14 +31,29 @@ export const reasons = {
 
 // ---- Sessions ----
 
+const childSessionCache = new WeakMap<
+	object,
+	{ sessionId: string | undefined; sessionFile: string | undefined; isChild: boolean }
+>();
+
 /**
  * A child session: subagents, Herder steps, and dreams. Live children bind extensions with no mode (Pi runs them as
  * print), and persisted children carry a `pi-extensions.session-link` entry; `parentSession` cannot tell, forks set it.
  */
 export function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionManager">): boolean {
 	if (ctx.mode !== "tui" && ctx.mode !== "rpc") return true;
-	const entries = ctx.sessionManager?.getEntries?.() ?? [];
-	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+	const sm = ctx.sessionManager;
+	if (!sm) return false;
+	const sessionId = sm.getSessionId?.();
+	const sessionFile = sm.getSessionFile?.();
+	const cached = childSessionCache.get(sm);
+	if (cached && cached.sessionId === sessionId && cached.sessionFile === sessionFile) {
+		return cached.isChild;
+	}
+	const entries = sm.getEntries?.() ?? [];
+	const isChild = entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
+	childSessionCache.set(sm, { sessionId, sessionFile, isChild });
+	return isChild;
 }
 
 /** Whether direct context-file edits should be deferred: some session holds a propose-only policy or propose-only mode. */
@@ -70,11 +85,11 @@ export function displayPath(root: string, file: string): string {
 }
 
 /** The repository root lint resolves against for `file`: from its nearest existing directory. */
-export function rootFor(file: string): string {
+export async function rootFor(file: string): Promise<string> {
 	let dir = dirname(file);
 	while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
 	try {
-		return repositoryRoot(dir);
+		return await repositoryRoot(dir);
 	} catch {
 		return dirname(file);
 	}
@@ -154,16 +169,33 @@ export function truncateDiff(lines: string[], max = MAX_DIFF_LINES): string[] {
 // ---- Review ----
 
 /** The findings `after` adds to `before`, or the error lint threw. */
-function addedFindings(before: string, after: string, file: string, root: string): { findings: LintFinding[] } | { error: string } {
+async function addedFindings(
+	before: string,
+	after: string,
+	file: string,
+	root: string,
+): Promise<{ findings: LintFinding[] } | { error: string }> {
 	try {
-		return { findings: newFindings(lintContextFile(before, { file, root }), lintContextFile(after, { file, root })) };
+		const index = await buildPathIndex(root);
+		const [beforeFindings, afterFindings] = await Promise.all([
+			lintContextFile(before, { file, root, index }),
+			lintContextFile(after, { file, root, index }),
+		]);
+		return { findings: newFindings(beforeFindings, afterFindings) };
 	} catch (error) {
 		return { error: error instanceof Error ? error.message : String(error) };
 	}
 }
 
 /** The dialog's text: what changes, its diff, and the lint findings it adds. */
-function reviewText(path: string, tool: "edit" | "write", before: string, after: string, added: ReturnType<typeof addedFindings>, existed: boolean): string {
+function reviewText(
+	path: string,
+	tool: "edit" | "write",
+	before: string,
+	after: string,
+	added: Awaited<ReturnType<typeof addedFindings>>,
+	existed: boolean,
+): string {
 	const action = reviewAction(tool, existed);
 	const diff = unifiedDiff(before, after);
 	const lines = [`Review this change to ${path}: the agent's ${tool} ${action} it.`, ""];
@@ -213,15 +245,36 @@ export async function reviewToolCall(
 	host?: AgentHostContext,
 ): Promise<ToolCallEventResult | undefined> {
 	if (toolName !== "edit" && toolName !== "write") return undefined;
-	if (isChildSession(ctx)) return undefined;
 	const args = (input ?? {}) as Record<string, unknown>;
 	const raw = typeof args.path === "string" ? args.path : undefined;
-	const normalized = raw?.trim() ? normalizeToolPath(raw, ctx.cwd) : undefined;
+	const rawTrimmed = raw?.trim();
+	if (!raw || !rawTrimmed) return undefined;
+
+	// Short-circuit cheaply for non-context files before scanning session history or canonicalizing cwd/path.
+	let rawNormalized: string;
+	try {
+		rawNormalized = normalizeFileToolPath(raw);
+	} catch {
+		return undefined;
+	}
+	if (!rawNormalized) return undefined;
+	const rawResolved = resolve(ctx.cwd, rawNormalized);
+	const maybeContextFile =
+		isGatedContextFile(rawTrimmed.replace(/^@/, "")) ||
+		isGatedContextFile(rawNormalized) ||
+		isGatedContextFile(rawResolved);
+	if (!maybeContextFile) {
+		const st = lstatSync(rawResolved, { throwIfNoEntry: false });
+		if (!st?.isSymbolicLink()) return undefined;
+	}
+
+	if (isChildSession(ctx)) return undefined;
+	const normalized = normalizeToolPath(raw, ctx.cwd);
 	const file = normalized ? canonicalPath(normalized) : undefined;
 	// The written file, or the name the agent wrote through: an AGENTS.md symlink makes its target a context file.
-	if (!file || !(isGatedContextFile(file) || isGatedContextFile(normalized!) || isGatedContextFile(raw!.trim().replace(/^@/, "")))) return undefined;
+	if (!file || !(isGatedContextFile(file) || isGatedContextFile(normalized!) || isGatedContextFile(rawTrimmed.replace(/^@/, "")))) return undefined;
 
-	const root = rootFor(file);
+	const root = await rootFor(file);
 	const path = displayPath(root, file);
 	if (userAway(host)) return { block: true, reason: reasons.away(path) };
 	if (!ctx.hasUI && !hasStructuredUiBridge(host)) return undefined;
@@ -230,7 +283,7 @@ export async function reviewToolCall(
 	if (proposal.kind === "allow") return undefined;
 	if (proposal.kind === "block") return { block: true, reason: proposal.reason };
 
-	const added = addedFindings(proposal.before, proposal.after, file, root);
+	const added = await addedFindings(proposal.before, proposal.after, file, root);
 	const options = { signal: ctx.signal };
 	let choice: string | undefined;
 	let note: string | undefined;

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import { resolveCanonicalPath, scratchDir } from "./policy.ts";
 import {
+	computeDirectorySizeBytes,
 	hasScratchRoot,
 	inspectScratchSafety,
 	pruneProjectsIndex,
@@ -31,6 +32,8 @@ export interface GcOptions {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
+	/** Whether to compute directory byte sizes during GC inspection (default: lazy only for non-empty removed dirs). */
+	includeSize?: boolean;
 	confirmReview?: (report: ScratchSafetyReport) => Promise<"remove" | "pin" | "skip">;
 }
 
@@ -104,6 +107,7 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 				activeSessionIds: options.activeSessionIds,
 				now: options.now,
 				checkPid: options.checkPid,
+				includeSize: options.includeSize === true,
 			});
 
 			if (!isRemovableScratchPath(projectCwd, entry.path)) {
@@ -112,6 +116,9 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 			}
 			if (report.status === "SAFE") {
 				if (!dryRun) {
+					if (options.includeSize !== false && report.sizeBytes === 0 && report.reasons[0] !== "empty scratch directory") {
+						report.sizeBytes = await computeDirectorySizeBytes(entry.path);
+					}
 					await removeScratchDirectory(projectCwd, report);
 					removedPaths.add(entry.path);
 				}
@@ -121,6 +128,9 @@ export async function runScratchGc(options: GcOptions): Promise<GcResult> {
 			if (report.status === "REVIEW" && !dryRun && options.confirmReview) {
 				const decision = await options.confirmReview(report);
 				if (decision === "remove") {
+					if (options.includeSize !== false && report.sizeBytes === 0) {
+						report.sizeBytes = await computeDirectorySizeBytes(entry.path);
+					}
 					await removeScratchDirectory(projectCwd, report);
 					removedPaths.add(entry.path);
 					removed.push(report);

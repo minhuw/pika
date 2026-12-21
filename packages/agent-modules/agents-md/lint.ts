@@ -5,7 +5,7 @@
  * `check-ignore`); no network, no model. Nothing is cached across calls: each call lists the repository afresh.
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 
@@ -38,14 +38,19 @@ export function isContextFile(path: string): boolean {
 
 /**
  * Findings for one context file's `text`. `file` is the file's absolute path; `root` is the repository root that
- * paths, links, and `npm run` scripts are resolved against.
+ * paths, links, and `npm run` scripts are resolved against. Pass a prebuilt `index` (from `buildPathIndex` or
+ * `discoverRepositoryContextFiles`) to avoid re-listing the repository per file.
  */
-export function lintContextFile(text: string, options: { file: string; root: string }): LintFinding[] {
+export async function lintContextFile(
+	text: string,
+	options: { file: string; root: string; index?: PathIndex },
+): Promise<LintFinding[]> {
 	const root = resolve(options.root);
+	const index = "index" in options ? options.index : await buildPathIndex(root);
 	const context: LintContext = {
 		root,
 		fileDir: dirname(resolve(root, options.file)),
-		index: indexPaths(listRepositoryPaths(root)),
+		index,
 		scripts: new Map(),
 	};
 	const findings: LintFinding[] = [];
@@ -80,7 +85,7 @@ export function lintContextFile(text: string, options: { file: string; root: str
 		checkDuplicate(content, line, seenLines, findings);
 	});
 
-	const dead = deadPaths([...new Set(pathTokens.map((entry) => entry.token))], context);
+	const dead = await deadPaths([...new Set(pathTokens.map((entry) => entry.token))], context);
 	for (const { token, line } of pathTokens) {
 		if (dead.has(token)) findings.push({ kind: "dead-path", line, message: `\`${token}\` names no file in the repository.` });
 	}
@@ -101,9 +106,39 @@ export function newFindings(before: LintFinding[], after: LintFinding[]): LintFi
 }
 
 /** The root of the git repository holding `cwd`, or the resolved `cwd` outside git. */
-export function repositoryRoot(cwd: string): string {
+export async function repositoryRoot(cwd: string): Promise<string> {
 	const start = resolve(cwd);
-	return git(start, ["rev-parse", "--show-toplevel"])?.trim() || start;
+	return (await git(start, ["rev-parse", "--show-toplevel"]))?.trim() || start;
+}
+
+/** Builds a reusable repository `PathIndex` for `root` (`undefined` outside git). */
+export async function buildPathIndex(root: string): Promise<PathIndex | undefined> {
+	return indexPaths(await listRepositoryPaths(resolve(root)));
+}
+
+/**
+ * Discovers the repository's context files and builds its `PathIndex` in a single `git ls-files` invocation.
+ */
+export async function discoverRepositoryContextFiles(
+	cwd: string,
+): Promise<{ root: string; files: string[]; index: PathIndex | undefined }> {
+	const root = await repositoryRoot(cwd);
+	const listed = await listRepositoryPaths(root);
+	if (listed !== undefined) {
+		const files = listed
+			.filter((path) => isContextFile(path))
+			.sort(compareContextPaths)
+			.map((path) => join(root, ...path.split("/")))
+			.filter(isFile);
+		return { root, files, index: indexPaths(listed) };
+	}
+	const files: string[] = [];
+	for (let directory = root; ; directory = dirname(directory)) {
+		const found = CONTEXT_FILE_NAMES.map((name) => join(directory, name)).find(isFile);
+		if (found) files.push(found);
+		if (dirname(directory) === directory) break;
+	}
+	return { root, files: files.reverse(), index: undefined };
 }
 
 /**
@@ -113,29 +148,14 @@ export function repositoryRoot(cwd: string): string {
  * Inside git, untracked files git does not ignore count as well (a context file added but not committed yet).
  * Outside git the root is `cwd`.
  */
-export function repositoryContextFiles(cwd: string): { root: string; files: string[] } {
-	const root = repositoryRoot(cwd);
-	const listed = listRepositoryPaths(root);
-	if (listed !== undefined) {
-		const files = listed
-			.filter((path) => isContextFile(path))
-			.sort(compareContextPaths)
-			.map((path) => join(root, ...path.split("/")))
-			.filter(isFile);
-		return { root, files };
-	}
-	const files: string[] = [];
-	for (let directory = root; ; directory = dirname(directory)) {
-		const found = CONTEXT_FILE_NAMES.map((name) => join(directory, name)).find(isFile);
-		if (found) files.push(found);
-		if (dirname(directory) === directory) break;
-	}
-	return { root, files: files.reverse() };
+export async function repositoryContextFiles(cwd: string): Promise<{ root: string; files: string[] }> {
+	const { root, files } = await discoverRepositoryContextFiles(cwd);
+	return { root, files };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
 
-interface PathIndex {
+export interface PathIndex {
 	/** Every listed file and each of its parent directories, `/`-separated and relative to the root. */
 	paths: Set<string>;
 	directories: Set<string>;
@@ -185,25 +205,67 @@ function budgetFinding(text: string): LintFinding | undefined {
 
 // --- git ---------------------------------------------------------------------------------------------------------
 
-function git(cwd: string, args: string[], input?: string): string | undefined {
-	const result = spawnSync("git", args, {
-		cwd,
-		encoding: "utf8",
-		input,
-		maxBuffer: 256 * 1024 * 1024,
-		timeout: 30_000,
-		stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
+function git(cwd: string, args: string[], input?: string): Promise<string | undefined> {
+	return new Promise((resolvePromise) => {
+		const child = spawn("git", args, {
+			cwd,
+			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
+		});
+		const chunks: Buffer[] = [];
+		let storedBytes = 0;
+		const maxBytes = 256 * 1024 * 1024;
+		let overflowed = false;
+		let settled = false;
+		const finish = (value: string | undefined) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolvePromise(value);
+		};
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// Ignore already exited.
+			}
+			finish(undefined);
+		}, 30_000);
+		timer.unref?.();
+		child.stdout?.on("data", (chunk: Buffer) => {
+			storedBytes += chunk.length;
+			if (storedBytes > maxBytes) {
+				overflowed = true;
+				try {
+					child.kill("SIGTERM");
+				} catch {
+					// Ignore already exited.
+				}
+				finish(undefined);
+				return;
+			}
+			chunks.push(chunk);
+		});
+		child.stdin?.on("error", () => {});
+		child.on("error", () => finish(undefined));
+		child.on("close", (status) => {
+			if (overflowed) return finish(undefined);
+			// `git check-ignore` exits 1 when no path is ignored: a valid, empty answer.
+			if (status === 0 || (status === 1 && args[0] === "check-ignore")) {
+				finish(Buffer.concat(chunks).toString("utf8"));
+			} else {
+				finish(undefined);
+			}
+		});
+		if (input !== undefined && child.stdin) {
+			child.stdin.end(input, "utf8");
+		}
 	});
-	if (result.error) return undefined;
-	// `git check-ignore` exits 1 when no path is ignored: a valid, empty answer.
-	if (result.status === 0 || (result.status === 1 && args[0] === "check-ignore")) return result.stdout;
-	return undefined;
 }
 
 /** Tracked files plus untracked files git does not ignore, relative to `root`; `undefined` outside git. */
-function listRepositoryPaths(root: string): string[] | undefined {
+async function listRepositoryPaths(root: string): Promise<string[] | undefined> {
 	if (!existsSync(root)) return undefined;
-	const output = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
+	const output = await git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]);
 	return output === undefined ? undefined : output.split("\0").filter(Boolean);
 }
 
@@ -332,13 +394,13 @@ function pathCandidate(content: string): string | undefined {
 }
 
 /** The tokens of `tokens` that name nothing in the repository. */
-function deadPaths(tokens: string[], context: LintContext): Set<string> {
+async function deadPaths(tokens: string[], context: LintContext): Promise<Set<string>> {
 	const unresolved = tokens.filter((token) => !pathResolves(token, context));
 	const { index } = context;
 	if (!index || unresolved.length === 0) return new Set(unresolved);
 	const remaining = unresolved.filter((token) => !inUnlistedNamespace(token, index));
 	const candidates = new Map(remaining.map((token) => [token, ignoreCandidates(token, context, index)]));
-	const ignored = ignoredPaths([...new Set([...candidates.values()].flat())], context.root);
+	const ignored = await ignoredPaths([...new Set([...candidates.values()].flat())], context.root);
 	return new Set(remaining.filter((token) => !candidates.get(token)!.some((candidate) => ignored.has(candidate))));
 }
 
@@ -393,12 +455,18 @@ function ignoreCandidates(token: string, context: LintContext, index: PathIndex)
 	return [...new Set(bases)].filter((base) => base.split("/")[0] !== ".git").flatMap((base) => [base, `${base}/`]);
 }
 
-function ignoredPaths(paths: string[], root: string): Set<string> {
+async function ignoredPaths(paths: string[], root: string): Promise<Set<string>> {
 	if (paths.length === 0) return new Set();
 	const query = (batch: string[]) => git(root, ["check-ignore", "-z", "--stdin"], `${batch.join("\0")}\0`);
-	const batch = query(paths);
+	const batch = await query(paths);
 	// One bad path (outside the repository, beyond a symlink) fails the whole batch; then ask path by path.
-	const outputs = batch !== undefined ? [batch] : paths.map((path) => query([path]) ?? "");
+	let outputs: string[];
+	if (batch !== undefined) {
+		outputs = [batch];
+	} else {
+		outputs = [];
+		for (const p of paths) outputs.push((await query([p])) ?? "");
+	}
 	return new Set(outputs.flatMap((output) => output.split("\0")).filter(Boolean));
 }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type Command, forEachChild, parse, type SyntaxNode } from "unbash";
@@ -43,6 +43,21 @@ export interface PathAccessEvaluation {
 }
 
 const EMPTY_POLICY: ProjectPolicy = { allowedPaths: [], defaultTtlMs: 0 };
+const MAX_POLICY_CACHE_ENTRIES = 128;
+
+interface CachedProjectPolicy {
+	mtimeMs: number;
+	size: number;
+	ino: number;
+	ctimeMs: number;
+	policy: ProjectPolicy;
+}
+
+const projectPolicyCache = new Map<string, CachedProjectPolicy>();
+
+function clonePolicy(policy: ProjectPolicy): ProjectPolicy {
+	return { allowedPaths: [...policy.allowedPaths], defaultTtlMs: policy.defaultTtlMs };
+}
 
 export function scratchDir(cwd: string): string {
 	return path.join(resolveCanonicalPath(cwd), ".pi", "scratch");
@@ -101,13 +116,44 @@ async function parsePolicyFile(file: string, cwd: string): Promise<ProjectPolicy
 	return { allowedPaths, defaultTtlMs };
 }
 
-/** Reads `<cwd>/.pi/scratch/policy.json`. */
+/** Reads `<cwd>/.pi/scratch/policy.json`, mtime/stat-cached per canonical policy path. */
 export async function readProjectPolicy(cwd: string): Promise<ProjectPolicy> {
 	const file = policyFilePath(cwd);
-	if (!fs.existsSync(file)) return { ...EMPTY_POLICY, allowedPaths: [] };
+	let st: fs.Stats;
 	try {
-		return await parsePolicyFile(file, cwd);
+		st = await stat(file);
 	} catch {
+		projectPolicyCache.delete(file);
+		return { ...EMPTY_POLICY, allowedPaths: [] };
+	}
+	const cached = projectPolicyCache.get(file);
+	if (
+		cached &&
+		cached.mtimeMs === st.mtimeMs &&
+		cached.size === st.size &&
+		cached.ino === st.ino &&
+		cached.ctimeMs === st.ctimeMs
+	) {
+		return clonePolicy(cached.policy);
+	}
+	try {
+		const policy = await parsePolicyFile(file, cwd);
+		if (projectPolicyCache.has(file)) projectPolicyCache.delete(file);
+		projectPolicyCache.set(file, {
+			mtimeMs: st.mtimeMs,
+			size: st.size,
+			ino: st.ino,
+			ctimeMs: st.ctimeMs,
+			policy,
+		});
+		while (projectPolicyCache.size > MAX_POLICY_CACHE_ENTRIES) {
+			const oldest = projectPolicyCache.keys().next();
+			if (oldest.done) break;
+			projectPolicyCache.delete(oldest.value);
+		}
+		return clonePolicy(policy);
+	} catch {
+		projectPolicyCache.delete(file);
 		return { ...EMPTY_POLICY, allowedPaths: [] };
 	}
 }
@@ -121,10 +167,12 @@ async function updateProjectPolicy(
 	const canonical = literal ? resolveLiteralPath(targetPath, cwd) : resolveCanonicalPath(targetPath, cwd);
 	const policy = await readProjectPolicy(cwd);
 	await ensureScratchClosure(cwd);
-	writeJsonAtomicSync(policyFilePath(cwd), {
+	const file = policyFilePath(cwd);
+	writeJsonAtomicSync(file, {
 		allowedPaths: update(policy.allowedPaths, canonical),
 		...(policy.defaultTtlMs > 0 ? { defaultTtlMs: policy.defaultTtlMs } : {}),
 	});
+	projectPolicyCache.delete(file);
 	return canonical;
 }
 
@@ -673,28 +721,94 @@ function wordPathForms(word: string): string[] {
 }
 
 function createBashStateFileFinder(stateFiles: readonly string[]): { visitor: BashWalkVisitor; result: () => string | undefined } {
-	const states = stateFiles.map((file) => ({
-		file,
-		resolved: resolveCanonicalPath(file).toLowerCase(),
-		dir: resolveCanonicalPath(path.dirname(file)).toLowerCase(),
-		name: path.basename(file).toLowerCase(),
-	}));
+	const states = stateFiles.map((file) => {
+		const resolved = resolveCanonicalPath(file).toLowerCase();
+		const dir = resolveCanonicalPath(path.dirname(file)).toLowerCase();
+		return {
+			file,
+			resolved,
+			dir,
+			dirName: path.basename(dir).toLowerCase(),
+			name: path.basename(file).toLowerCase(),
+		};
+	});
+	const stateByResolved = new Map(states.map((state) => [state.resolved, state.file]));
+	const stateNames = new Set(states.map((state) => state.name));
+	const stateDirNames = new Set(states.map((state) => state.dirName));
 	let named: string | undefined;
 
 	return {
 		visitor: {
 			command: (words, effectiveCwd) => {
 				if (named || states.length === 0 || READ_ONLY_VERBS.has(words[0]!)) return;
-				const resolved = words.map((word) => wordPathForms(word).map((form) => resolveBashWord(form, effectiveCwd).toLowerCase()));
-				named = states.find(
-					(state) =>
-						resolved.some((forms) => forms.includes(state.resolved)) ||
-						resolved.some(
-							(forms, index) =>
-								forms.includes(state.dir) &&
-								words.some((other, otherIndex) => otherIndex !== index && path.basename(other).toLowerCase() === state.name),
-						),
-				)?.file;
+				const nameIndices = new Map<string, number[]>();
+				for (let i = 0; i < words.length; i++) {
+					const base = path.basename(words[i]!).toLowerCase();
+					if (!stateNames.has(base)) continue;
+					let list = nameIndices.get(base);
+					if (!list) {
+						list = [];
+						nameIndices.set(base, list);
+					}
+					list.push(i);
+				}
+				const needDirCheck = nameIndices.size > 0;
+				let afterDoubleDash = false;
+
+				const matchesOtherStateName = (stateName: string, selfIndex: number): boolean => {
+					const indices = nameIndices.get(stateName);
+					return indices !== undefined && (indices.length > 1 || (indices.length === 1 && indices[0] !== selfIndex));
+				};
+
+				const checkResolvedLower = (resolvedLower: string, wordIndex: number): string | undefined => {
+					const direct = stateByResolved.get(resolvedLower);
+					if (direct) return direct;
+					if (needDirCheck) {
+						for (const state of states) {
+							if (resolvedLower === state.dir && matchesOtherStateName(state.name, wordIndex)) {
+								return state.file;
+							}
+						}
+					}
+					return undefined;
+				};
+
+				for (let i = 0; i < words.length; i++) {
+					const word = words[i]!;
+					if (word === "--") {
+						afterDoubleDash = true;
+						continue;
+					}
+					if (i === 0 && !word.includes("/") && !word.includes("\\") && !stateNames.has(word.toLowerCase())) {
+						continue;
+					}
+					if (!afterDoubleDash && word.startsWith("-") && !word.includes("=") && !word.includes("/") && !word.includes("\\")) {
+						continue;
+					}
+					for (const form of wordPathForms(word)) {
+						if (form.includes("\0")) continue;
+						const rawResolved = path.resolve(effectiveCwd, form);
+						const rawLower = rawResolved.toLowerCase();
+						const fastHit = checkResolvedLower(rawLower, i);
+						if (fastHit) {
+							named = fastHit;
+							return;
+						}
+						const rawBase = path.basename(rawLower);
+						let needsSymlinkResolve = stateNames.has(rawBase) || (needDirCheck && stateDirNames.has(rawBase));
+						if (!needsSymlinkResolve && rawResolved.length <= 4096) {
+							const st = fs.lstatSync(rawResolved, { throwIfNoEntry: false });
+							if (st?.isSymbolicLink()) needsSymlinkResolve = true;
+						}
+						if (!needsSymlinkResolve) continue;
+						const canonicalLower = resolveBashWord(form, effectiveCwd).toLowerCase();
+						const hit = checkResolvedLower(canonicalLower, i);
+						if (hit) {
+							named = hit;
+							return;
+						}
+					}
+				}
 			},
 			writeRedirect: () => {},
 		},

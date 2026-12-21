@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
@@ -75,6 +75,8 @@ export interface InspectScratchSafetyOptions {
 	activeSessionIds?: ReadonlySet<string>;
 	now?: number;
 	checkPid?: boolean;
+	/** Whether to recursively walk the directory to compute `sizeBytes` (default: `true`). Skipped for PINNED/ACTIVE/empty entries. */
+	includeSize?: boolean;
 }
 
 export interface ReleaseScratchOptions {
@@ -695,7 +697,7 @@ export function isPidAlive(pid: number): boolean {
 	}
 }
 
-async function computeDirectorySizeBytes(dirPath: string): Promise<number> {
+export async function computeDirectorySizeBytes(dirPath: string): Promise<number> {
 	let total = 0;
 	for (const entry of await safeReaddir(dirPath)) {
 		const full = path.join(dirPath, entry.name);
@@ -772,54 +774,125 @@ async function hasFilesOutsideGitRoots(dirPath: string, gitRoots: DetectedGitRoo
 	return false;
 }
 
-async function runGit(cwd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-	try {
-		const { stdout, stderr } = await execFileAsync("git", ["-C", cwd, ...args], {
-			encoding: "utf8",
-			maxBuffer: 4 * 1024 * 1024,
-		});
-		return { code: 0, stdout, stderr };
-	} catch (error) {
-		const err = error as { code?: number; stdout?: string; stderr?: string };
-		return {
-			code: typeof err.code === "number" ? err.code : 1,
-			stdout: typeof err.stdout === "string" ? err.stdout : "",
-			stderr: typeof err.stderr === "string" ? err.stderr : "",
-		};
+async function runGit(cwd: string, args: string[], stdin?: string): Promise<{ code: number; stdout: string; stderr: string }> {
+	if (stdin === undefined) {
+		try {
+			const { stdout, stderr } = await execFileAsync("git", ["-C", cwd, ...args], {
+				encoding: "utf8",
+				maxBuffer: 4 * 1024 * 1024,
+			});
+			return { code: 0, stdout, stderr };
+		} catch (error) {
+			const err = error as { code?: number; stdout?: string; stderr?: string };
+			return {
+				code: typeof err.code === "number" ? err.code : 1,
+				stdout: typeof err.stdout === "string" ? err.stdout : "",
+				stderr: typeof err.stderr === "string" ? err.stderr : "",
+			};
+		}
 	}
+	return new Promise((resolve) => {
+		const child = spawn("git", ["-C", cwd, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+		const stdoutChunks: Buffer[] = [];
+		const stderrChunks: Buffer[] = [];
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		const maxBytes = 4 * 1024 * 1024;
+		let settled = false;
+		const finish = (code: number) => {
+			if (settled) return;
+			settled = true;
+			resolve({
+				code,
+				stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+				stderr: Buffer.concat(stderrChunks).toString("utf8"),
+			});
+		};
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (stdoutBytes < maxBytes) {
+				const slice = chunk.length <= maxBytes - stdoutBytes ? chunk : chunk.subarray(0, maxBytes - stdoutBytes);
+				stdoutChunks.push(slice);
+				stdoutBytes += slice.length;
+			}
+		});
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (stderrBytes < maxBytes) {
+				const slice = chunk.length <= maxBytes - stderrBytes ? chunk : chunk.subarray(0, maxBytes - stderrBytes);
+				stderrChunks.push(slice);
+				stderrBytes += slice.length;
+			}
+		});
+		child.stdin.on("error", () => {});
+		child.on("error", () => finish(1));
+		child.on("close", (code) => finish(code ?? 1));
+		child.stdin.end(stdin, "utf8");
+	});
 }
 
 export async function inspectScratchSafety(entry: ScratchEntry, options?: InspectScratchSafetyOptions): Promise<ScratchSafetyReport> {
+	if (entry.pinned) {
+		return { entry, isGitRepo: false, isWorktree: false, sizeBytes: 0, status: "PINNED", reasons: ["pinned"] };
+	}
+
+	if (!entry.releasedAt) {
+		if (entry.sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
+			return {
+				entry,
+				isGitRepo: false,
+				isWorktree: false,
+				sizeBytes: 0,
+				status: "ACTIVE",
+				reasons: ["used by an active session"],
+			};
+		}
+		if (hasLiveForeignPid(entry, options?.checkPid !== false)) {
+			return {
+				entry,
+				isGitRepo: false,
+				isWorktree: false,
+				sizeBytes: 0,
+				status: "ACTIVE",
+				reasons: [`owning process (pid ${entry.pid}) is still running`],
+			};
+		}
+		const refTime = Date.parse(entry.closedAt ?? entry.lastAccessedAt);
+		if (entry.ttlMs > 0 && Number.isFinite(refTime) && (options?.now ?? Date.now()) - refTime < entry.ttlMs) {
+			return {
+				entry,
+				isGitRepo: false,
+				isWorktree: false,
+				sizeBytes: 0,
+				status: "ACTIVE",
+				reasons: ["within retention TTL"],
+			};
+		}
+	}
+
 	const exists = fs.existsSync(entry.path);
-	const sizeBytes = exists ? await computeDirectorySizeBytes(entry.path) : 0;
-	const gitRoots = exists ? await findGitRoots(entry.path, 2) : [];
+	if (!exists || (await safeReaddir(entry.path)).length === 0) {
+		return {
+			entry,
+			isGitRepo: false,
+			isWorktree: false,
+			sizeBytes: 0,
+			status: "SAFE",
+			reasons: ["empty scratch directory"],
+		};
+	}
+
+	const gitRoots = await findGitRoots(entry.path, 2);
 	const worktreeMainRepo = gitRoots.find((g) => g.worktreeMainRepo)?.worktreeMainRepo;
-	const makeReport = (status: ScratchSafetyStatus, reasons: string[]): ScratchSafetyReport => ({
+	const includeSize = options?.includeSize !== false;
+	const makeReport = async (status: ScratchSafetyStatus, reasons: string[]): Promise<ScratchSafetyReport> => ({
 		entry,
 		isGitRepo: gitRoots.length > 0,
 		isWorktree: gitRoots.some((g) => g.isWorktree),
 		...(worktreeMainRepo ? { worktreeMainRepo } : {}),
-		sizeBytes,
+		sizeBytes: includeSize ? await computeDirectorySizeBytes(entry.path) : 0,
 		status,
 		reasons,
 	});
 
-	if (entry.pinned) return makeReport("PINNED", ["pinned"]);
-
-	if (!entry.releasedAt) {
-		if (entry.sessionId && options?.activeSessionIds?.has(entry.sessionId)) {
-			return makeReport("ACTIVE", ["used by an active session"]);
-		}
-		if (hasLiveForeignPid(entry, options?.checkPid !== false)) {
-			return makeReport("ACTIVE", [`owning process (pid ${entry.pid}) is still running`]);
-		}
-		const refTime = Date.parse(entry.closedAt ?? entry.lastAccessedAt);
-		if (entry.ttlMs > 0 && Number.isFinite(refTime) && (options?.now ?? Date.now()) - refTime < entry.ttlMs) {
-			return makeReport("ACTIVE", ["within retention TTL"]);
-		}
-	}
-
-	if (!exists || (await safeReaddir(entry.path)).length === 0) return makeReport("SAFE", ["empty scratch directory"]);
 	if (gitRoots.length === 0) return makeReport("REVIEW", ["contains non-git files"]);
 
 	const reviewReasons = new Set<string>();
@@ -852,13 +925,17 @@ export async function inspectScratchSafety(entry: ScratchEntry, options?: Inspec
 			if (otherRefs.length === 0) {
 				reviewReasons.add("unmerged or unpushed commits in worktree");
 			} else {
-				const unmergedRes = await runGit(gitRoot.root, ["rev-list", "HEAD", "--not", ...otherRefs]);
+				const unmergedRes = await runGit(
+					gitRoot.root,
+					["rev-list", "--max-count=1", "HEAD", "--stdin"],
+					`${otherRefs.map((ref) => `^${ref}`).join("\n")}\n`,
+				);
 				if (unmergedRes.code !== 0 || unmergedRes.stdout.trim()) reviewReasons.add("unmerged or unpushed commits in worktree");
 			}
 		} else if (!(await runGit(gitRoot.root, ["remote"])).stdout.trim()) {
 			reviewReasons.add("local git repository with no remote");
 		} else {
-			const unpushedRes = await runGit(gitRoot.root, ["rev-list", "--all", "--not", "--remotes"]);
+			const unpushedRes = await runGit(gitRoot.root, ["rev-list", "--max-count=1", "--all", "--not", "--remotes"]);
 			if (unpushedRes.code !== 0 || unpushedRes.stdout.trim()) reviewReasons.add("unpushed local commits");
 		}
 	}

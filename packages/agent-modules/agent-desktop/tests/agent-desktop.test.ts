@@ -25,11 +25,13 @@ import {
 	formatDesktopStatus,
 	INSTALL_HINT,
 	MAX_RESULT_LINES,
+	MAX_SCREENSHOT_BYTES,
 	META_SUBCOMMANDS,
 	parseAgentDesktopArgv,
 	PHYSICAL_SUBCOMMANDS,
 	resolveBundledAgentDesktop,
 	runAgentDesktop,
+	type AgentDesktopToolDetails,
 	type ParsedAgentDesktopArgv,
 } from "../index.ts";
 
@@ -383,6 +385,18 @@ describe("3 — Direct execution (runAgentDesktop)", () => {
 		expect(customShot.image).toEqual({ data: ONE_BY_ONE_PNG_BASE64, mimeType: "image/png", path: customFullPath });
 		expect(fs.existsSync(customFullPath)).toBe(true);
 
+		expect(MAX_SCREENSHOT_BYTES).toBeGreaterThan(0);
+		const oversizedShot = await runAgentDesktop({
+			argv: ["screenshot", "shots/too-big.png", "--app", "Finder"],
+			session: "pi-shot-test",
+			cwd: projectCwd,
+			maxScreenshotBytes: 16,
+		});
+		expect(oversizedShot.ok).toBe(true);
+		expect(oversizedShot.image).toBeUndefined();
+		expect(oversizedShot.message).toContain("Inline screenshot omitted");
+		expect(oversizedShot.message).toContain("16-byte limit");
+
 		for (const marker of ["ScreenDeniedExit0", "ScreenDeniedExit1"]) {
 			const denied = await runAgentDesktop({
 				argv: ["screenshot", customRelPath, "--app", marker],
@@ -647,7 +661,13 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 					.getBranch()
 					.flatMap((entry) =>
 						entry.type === "message" && entry.message.role === "toolResult"
-							? [entry.message as { isError?: boolean; content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }]
+							? [
+									entry.message as {
+										isError?: boolean;
+										content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+										details?: AgentDesktopToolDetails;
+									},
+								]
 							: [],
 					),
 			commandEntries: () =>
@@ -698,6 +718,14 @@ describe("4 — Real Pi session integration, UI status, session lifecycle, and /
 				data: ONE_BY_ONE_PNG_BASE64,
 				mimeType: "image/png",
 			});
+			expect(screenshotMsg?.details?.image).toEqual({
+				mimeType: "image/png",
+				path: expect.stringMatching(/\.png$/),
+				bytes: Buffer.byteLength(ONE_BY_ONE_PNG_BASE64, "base64"),
+				width: 1,
+				height: 1,
+			});
+			expect("data" in (screenshotMsg?.details?.image ?? {})).toBe(false);
 
 			let invocations = await readInvocations();
 			expect(
