@@ -1,8 +1,9 @@
-use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::Write;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use regex::Regex;
 
 use super::guards::{
@@ -218,10 +219,28 @@ pub type CutGuard = fn(all: &str, value: &str) -> bool;
 const STANDARD_CUT_PREFIXES: &str =
     r"sk-|[a-z]{2,4}_sk_|gh[pousr]_|github_pat_|glpat-|AIza|xox[abposr]-|[sr]k_live_|AKIA|ASIA|hf_|gsk_|xai-|npm_|pypi-|dop_v1_|SG\.";
 
+/// Dedicated bit in `exact_pat_masks` indicating `"PRIVATE KEY"` appeared (for `open_keys`).
+const PRIVATE_KEY_BIT: u128 = 1u128 << 127;
+/// Maximum rules tracked in the inline `u128` bitmask (`0..127`); any excess runs unconditionally.
+const MAX_MASK_RULES: usize = 127;
+/// Maximum prefix length indexed in a scope's Pass-2 `Known` Aho-Corasick automaton so very large
+/// learned secrets (e.g. multi-KiB PEM blocks) stay tiny in trie RAM while still scanning in `O(|text|)`.
+const KNOWN_AC_PREFIX_BYTES: usize = 64;
+
 /// One compiled set of credential rules. Every pattern is compiled once, when the set is built; build a set once per
 /// process (a `static LazyLock<RuleSet>`) and hand `&'static` references to scopes.
 pub struct RuleSet {
     pub(super) rules: Vec<Rule>,
+    exact_ac: Option<AhoCorasick>,
+    exact_pat_masks: Vec<u128>,
+    exact_required_mask: u128,
+    all_exact_mask: u128,
+    fold_ac: Option<AhoCorasick>,
+    fold_pat_masks: Vec<u128>,
+    fold_required_mask: u128,
+    all_fold_mask: u128,
+    valid_rules_mask: u128,
+    unfiltered_rules: Vec<usize>,
     /// A token's marker, as the rules have them, and its first characters through the text's end.
     cut_token: Regex,
     cut_guard: Option<CutGuard>,
@@ -259,7 +278,104 @@ impl RuleSet {
             prefixes.push_str(&regex::escape(p));
         }
         let cut_token = Regex::new(&format!(r"(?:{prefixes}|eyJ)([A-Za-z0-9_.\-]+)$")).unwrap();
-        Self { rules: build_rules(extra), cut_token, cut_guard }
+        let rules = build_rules(extra);
+
+        let mut exact_map: HashMap<String, usize> = HashMap::new();
+        let mut exact_patterns: Vec<String> = Vec::new();
+        let mut exact_pat_masks: Vec<u128> = Vec::new();
+        let mut exact_required_mask = 0u128;
+
+        let mut fold_map: HashMap<String, usize> = HashMap::new();
+        let mut fold_patterns: Vec<String> = Vec::new();
+        let mut fold_pat_masks: Vec<u128> = Vec::new();
+        let mut fold_required_mask = 0u128;
+
+        let mut valid_rules_mask = 0u128;
+        let mut unfiltered_rules = Vec::new();
+
+        let mut add_exact = |marker: &str, bit: u128| {
+            let pat_idx = *exact_map.entry(marker.to_owned()).or_insert_with(|| {
+                let idx = exact_patterns.len();
+                exact_patterns.push(marker.to_owned());
+                exact_pat_masks.push(0);
+                idx
+            });
+            exact_pat_masks[pat_idx] |= bit;
+        };
+
+        // Always track `"PRIVATE KEY"` for `open_keys` in the single case-sensitive pass.
+        add_exact("PRIVATE KEY", PRIVATE_KEY_BIT);
+
+        for (idx, r) in rules.iter().enumerate() {
+            if idx >= MAX_MASK_RULES || (r.markers.is_empty() && r.fold.is_empty()) {
+                unfiltered_rules.push(idx);
+                continue;
+            }
+            let bit = 1u128 << idx;
+            valid_rules_mask |= bit;
+            if !r.markers.is_empty() {
+                exact_required_mask |= bit;
+                for m in &r.markers {
+                    add_exact(m, bit);
+                }
+            }
+            if !r.fold.is_empty() {
+                fold_required_mask |= bit;
+                for m in &r.fold {
+                    let lower_m = m.to_ascii_lowercase();
+                    let pat_idx = *fold_map.entry(lower_m.clone()).or_insert_with(|| {
+                        let p = fold_patterns.len();
+                        fold_patterns.push(lower_m);
+                        fold_pat_masks.push(0);
+                        p
+                    });
+                    fold_pat_masks[pat_idx] |= bit;
+                }
+            }
+        }
+
+        let all_exact_mask = exact_pat_masks.iter().fold(0u128, |acc, &m| acc | m);
+        let all_fold_mask = fold_pat_masks.iter().fold(0u128, |acc, &m| acc | m);
+        let exact_ac = (!exact_patterns.is_empty()).then(|| {
+            AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::DFA))
+                .build(&exact_patterns)
+                .unwrap()
+        });
+        let fold_ac = (!fold_patterns.is_empty()).then(|| {
+            AhoCorasickBuilder::new()
+                .match_kind(MatchKind::Standard)
+                .ascii_case_insensitive(true)
+                .kind(Some(AhoCorasickKind::DFA))
+                .build(&fold_patterns)
+                .unwrap()
+        });
+
+        Self {
+            rules,
+            exact_ac,
+            exact_pat_masks,
+            exact_required_mask,
+            all_exact_mask,
+            fold_ac,
+            fold_pat_masks,
+            fold_required_mask,
+            all_fold_mask,
+            valid_rules_mask,
+            unfiltered_rules,
+            cut_token,
+            cut_guard,
+        }
+    }
+
+    #[inline]
+    fn may_match_any_rule(&self, s: &str) -> bool {
+        if !self.unfiltered_rules.is_empty() {
+            return true;
+        }
+        self.exact_ac.as_ref().is_some_and(|ac| ac.is_match(s))
+            || self.fold_ac.as_ref().is_some_and(|ac| ac.is_match(s))
     }
 }
 
@@ -454,29 +570,62 @@ fn find_rules(s: &str, set: &RuleSet) -> Vec<Span> {
     if s.len() < 3 {
         return found;
     }
-    let mut lower: Option<Cow<'_, str>> = None;
-    for rule in set.rules.iter() {
+    let mut exact_hit = 0u128;
+    if let Some(ac) = &set.exact_ac {
+        for m in ac.find_overlapping_iter(s) {
+            exact_hit |= set.exact_pat_masks[m.pattern().as_usize()];
+            if exact_hit == set.all_exact_mask {
+                break;
+            }
+        }
+    }
+    let mut fold_hit = 0u128;
+    if let Some(ac) = &set.fold_ac {
+        for m in ac.find_overlapping_iter(s) {
+            fold_hit |= set.fold_pat_masks[m.pattern().as_usize()];
+            if fold_hit == set.all_fold_mask {
+                break;
+            }
+        }
+    }
+    let mut candidates = (!set.exact_required_mask | exact_hit)
+        & (!set.fold_required_mask | fold_hit)
+        & set.valid_rules_mask;
+    let has_private_key = (exact_hit & PRIVATE_KEY_BIT) != 0;
+    if candidates == 0 && set.unfiltered_rules.is_empty() && !has_private_key {
+        return found;
+    }
+    let run_rule = |rule: &Rule, found: &mut Vec<Span>| {
+        if rule.re.captures_len() > 1 {
+            for caps in rule.re.captures_iter(s) {
+                let m = caps.get(1).or_else(|| caps.get(0)).unwrap();
+                rule.take(s, m.start(), m.end(), found);
+            }
+        } else {
+            for m in rule.re.find_iter(s) {
+                rule.take(s, m.start(), m.end(), found);
+            }
+        }
+    };
+    while candidates != 0 {
+        let idx = candidates.trailing_zeros() as usize;
+        candidates &= candidates - 1;
+        run_rule(&set.rules[idx], &mut found);
+    }
+    for &idx in &set.unfiltered_rules {
+        let rule = &set.rules[idx];
         if !rule.markers.is_empty() && !rule.markers.iter().any(|m| s.contains(m.as_str())) {
             continue;
         }
         if !rule.fold.is_empty() {
-            let lower = lower.get_or_insert_with(|| ascii_lower(s));
+            let lower = ascii_lower(s);
             if !rule.fold.iter().any(|m| lower.contains(m.as_str())) {
                 continue;
             }
         }
-        if rule.re.captures_len() > 1 {
-            for caps in rule.re.captures_iter(s) {
-                let m = caps.get(1).or_else(|| caps.get(0)).unwrap();
-                rule.take(s, m.start(), m.end(), &mut found);
-            }
-        } else {
-            for m in rule.re.find_iter(s) {
-                rule.take(s, m.start(), m.end(), &mut found);
-            }
-        }
+        run_rule(rule, &mut found);
     }
-    if s.contains("PRIVATE KEY") {
+    if has_private_key {
         open_keys(s, &mut found);
     }
     if found.is_empty() {
@@ -951,12 +1100,36 @@ pub(super) fn first_and_longest(mut found: Vec<Span>) -> Vec<Span> {
 
 // ---- values found in a scope ----------------------------------------------------------------------------------
 
+enum HashBucket {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl HashBucket {
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(prev) => {
+                let p = *prev;
+                *self = Self::Many(vec![p, idx]);
+            }
+            Self::Many(list) => list.push(idx),
+        }
+    }
+}
+
+struct KnownEchoMatcher {
+    ac: AhoCorasick,
+    pat_entries: Vec<HashBucket>,
+}
+
 /// The values of [`MIN_KNOWN`] characters or more found in a scope, each with the kind it was first found as.
 pub(super) struct Known {
     /// The rules this scope finds credentials with.
     pub(super) rules: &'static RuleSet,
     entries: Vec<(String, &'static str)>,
-    hashes: HashSet<u64>,
+    by_hash: HashMap<u64, HashBucket>,
+    echo_matcher: OnceLock<Option<KnownEchoMatcher>>,
     pub(super) total_bytes: usize,
     pub(super) max_entry_len: usize,
     limit_exceeded: bool,
@@ -967,7 +1140,8 @@ impl Known {
         Self {
             rules,
             entries: Vec::new(),
-            hashes: HashSet::new(),
+            by_hash: HashMap::new(),
+            echo_matcher: OnceLock::new(),
             total_bytes: 0,
             max_entry_len: 0,
             limit_exceeded: false,
@@ -987,6 +1161,39 @@ impl Known {
         &self.entries
     }
 
+    fn echo_matcher(&self) -> Option<&KnownEchoMatcher> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.echo_matcher
+            .get_or_init(|| {
+                let mut prefix_map: HashMap<&[u8], usize> =
+                    HashMap::with_capacity(self.entries.len());
+                let mut patterns: Vec<&[u8]> = Vec::with_capacity(self.entries.len());
+                let mut pat_entries: Vec<HashBucket> = Vec::with_capacity(self.entries.len());
+                for (entry_idx, (v, _)) in self.entries.iter().enumerate() {
+                    let prefix = &v.as_bytes()[..v.len().min(KNOWN_AC_PREFIX_BYTES)];
+                    match prefix_map.entry(prefix) {
+                        Entry::Vacant(e) => {
+                            let pat_idx = patterns.len();
+                            e.insert(pat_idx);
+                            patterns.push(prefix);
+                            pat_entries.push(HashBucket::One(entry_idx));
+                        }
+                        Entry::Occupied(e) => {
+                            pat_entries[*e.get()].push(entry_idx);
+                        }
+                    }
+                }
+                let ac = AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::Standard)
+                    .build(&patterns)
+                    .ok()?;
+                Some(KnownEchoMatcher { ac, pat_entries })
+            })
+            .as_ref()
+    }
+
     /// Conservative cheap pre-filter returning `false` only when `apply(s, &find(s, &mut self.scratch()), self)`
     /// is guaranteed to return `None`.
     #[allow(dead_code)]
@@ -994,25 +1201,11 @@ impl Known {
         if s.contains('"') {
             return true;
         }
-        if s.len() >= 3 {
-            if s.contains("PRIVATE KEY") {
-                return true;
-            }
-            let mut lower: Option<Cow<'_, str>> = None;
-            for rule in &self.rules.rules {
-                if !rule.markers.is_empty() && !rule.markers.iter().any(|m| s.contains(m.as_str())) {
-                    continue;
-                }
-                if !rule.fold.is_empty() {
-                    let lower = lower.get_or_insert_with(|| ascii_lower(s));
-                    if !rule.fold.iter().any(|m| lower.contains(m.as_str())) {
-                        continue;
-                    }
-                }
-                return true;
-            }
+        if s.len() >= 3 && self.rules.may_match_any_rule(s) {
+            return true;
         }
-        self.entries.iter().any(|(v, _)| s.contains(v.as_str()))
+        self.echo_matcher()
+            .is_some_and(|m| m.ac.is_match(s.as_bytes()))
     }
 
     pub(super) fn learn(&mut self, v: &str, kind: &'static str) {
@@ -1020,8 +1213,14 @@ impl Known {
             return;
         }
         let h = xxh3_64(v.as_bytes());
-        if self.hashes.contains(&h) && self.entries.iter().any(|(k, _)| k == v) {
-            return;
+        if let Some(bucket) = self.by_hash.get(&h) {
+            let exists = match bucket {
+                HashBucket::One(idx) => self.entries[*idx].0 == v,
+                HashBucket::Many(idxs) => idxs.iter().any(|&idx| self.entries[idx].0 == v),
+            };
+            if exists {
+                return;
+            }
         }
         let entry_bytes = v.len().saturating_add(32);
         let projected = self.total_bytes.saturating_add(entry_bytes);
@@ -1033,8 +1232,17 @@ impl Known {
         if v.len() > self.max_entry_len {
             self.max_entry_len = v.len();
         }
-        self.hashes.insert(h);
+        let new_idx = self.entries.len();
         self.entries.push((v.to_owned(), kind));
+        match self.by_hash.entry(h) {
+            Entry::Vacant(e) => {
+                e.insert(HashBucket::One(new_idx));
+            }
+            Entry::Occupied(mut e) => {
+                e.get_mut().push(new_idx);
+            }
+        }
+        self.echo_matcher.take();
     }
 
     pub(super) fn check_limit(&self) -> StoreResult<()> {
@@ -1074,16 +1282,39 @@ pub(super) fn append_known_echoes(
     max_entry_len: Option<usize>,
     found: &mut Vec<Span>,
 ) {
+    let Some(matcher) = known.echo_matcher() else {
+        return;
+    };
     let prev = if offsets.is_none() { last_committed_byte } else { None };
-    for (v, kind) in &known.entries {
-        if max_entry_len.is_some_and(|cap| v.len() > cap) {
-            continue;
-        }
-        for (i, _) in text.match_indices(v.as_str()) {
-            let end = i + v.len();
-            let (a, b) = offsets.map_or((i, end), |map| (map[i], map[end]));
-            if stands_alone(text.as_bytes(), i, end, prev) && !is_protected(rule_spans, a, b) {
+    let text_bytes = text.as_bytes();
+    for m in matcher.ac.find_overlapping_iter(text_bytes) {
+        let start = m.start();
+        let mut emit_if_match = |entry_idx: usize| {
+            let (v, kind) = &known.entries[entry_idx];
+            if max_entry_len.is_some_and(|cap| v.len() > cap) {
+                return;
+            }
+            let end = start + v.len();
+            if end > text_bytes.len() {
+                return;
+            }
+            if v.len() > KNOWN_AC_PREFIX_BYTES
+                && text_bytes[start + KNOWN_AC_PREFIX_BYTES..end]
+                    != v.as_bytes()[KNOWN_AC_PREFIX_BYTES..]
+            {
+                return;
+            }
+            let (a, b) = offsets.map_or((start, end), |map| (map[start], map[end]));
+            if stands_alone(text_bytes, start, end, prev) && !is_protected(rule_spans, a, b) {
                 found.push(Span::new(a, b, kind));
+            }
+        };
+        match &matcher.pat_entries[m.pattern().as_usize()] {
+            HashBucket::One(idx) => emit_if_match(*idx),
+            HashBucket::Many(idxs) => {
+                for &idx in idxs {
+                    emit_if_match(idx);
+                }
             }
         }
     }

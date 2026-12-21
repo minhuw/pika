@@ -616,6 +616,41 @@ pub struct HerderStepCatalogRow {
     pub first_seq: i64,
 }
 
+pub fn get_herder_step(
+    r: &dyn MetaRead,
+    rid: i64,
+    key: &str,
+) -> Result<Option<HerderStepCatalogRow>> {
+    r.query_opt_map(
+        "SELECT rid, key, id, task, role, label, phase, status, attempts, launch,
+                session_id, session_file, commit_sha, error, started_at, ended_at, first_seq
+         FROM herder_steps WHERE rid = ?1 AND key = ?2",
+        sql_params!(rid, key),
+        |row| {
+            let mut c = row.cursor();
+            Ok(HerderStepCatalogRow {
+                rid: c.take()?,
+                key: c.take()?,
+                id: c.take()?,
+                task: c.take()?,
+                role: c.take()?,
+                label: c.take()?,
+                phase: c.take()?,
+                status: c.take()?,
+                attempts: c.take()?,
+                launch: c.take()?,
+                session_id: c.take()?,
+                session_file: c.take()?,
+                commit_sha: c.take()?,
+                error: c.take()?,
+                started_at: c.take()?,
+                ended_at: c.take()?,
+                first_seq: c.take()?,
+            })
+        },
+    )
+}
+
 pub fn upsert_herder_step(tx: &mut dyn MetaTx, s: &HerderStepCatalogRow) -> Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO herder_steps (

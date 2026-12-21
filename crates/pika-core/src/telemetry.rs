@@ -735,10 +735,12 @@ pub fn flush_hourly_bucket_tx(
     hour_utc_val: i64,
     delta: &HourlyBucket,
 ) -> CoreResult<()> {
-    let mut merged = match tx.query_scalar::<Vec<u8>>(
+    let existing = tx.query_scalar::<Vec<u8>>(
         "SELECT payload FROM telemetry_hourly WHERE hour_utc = ?1",
         sql_params![hour_utc_val],
-    )? {
+    )?;
+    let is_new_hour = existing.is_none();
+    let mut merged = match existing {
         Some(blob) => HourlyBucket::decode_zstd(codec, &blob)?,
         None => HourlyBucket::default(),
     };
@@ -749,7 +751,9 @@ pub fn flush_hourly_bucket_tx(
          ON CONFLICT(hour_utc) DO UPDATE SET payload = excluded.payload",
         sql_params![hour_utc_val, payload],
     )?;
-    prune_telemetry_hourly(tx, TELEMETRY_HOURLY_RETENTION_ROWS)?;
+    if is_new_hour {
+        prune_telemetry_hourly(tx, TELEMETRY_HOURLY_RETENTION_ROWS)?;
+    }
     Ok(())
 }
 
@@ -773,14 +777,21 @@ pub fn load_hourly_buckets(
         .collect()
 }
 
-/// Retains at most `keep_rows` (default `2,160` = 90 days) most recent rows in `telemetry_hourly`.
+/// Retains at most `keep_rows` (default `2,160` = 90 days) most recent rows in `telemetry_hourly`
+/// using a PK reverse offset lookup + range delete (zero `NOT IN` full-table scans).
 pub fn prune_telemetry_hourly(tx: &mut dyn MetaTx, keep_rows: usize) -> CoreResult<usize> {
-    Ok(tx.execute(
-        "DELETE FROM telemetry_hourly
-         WHERE hour_utc NOT IN (
-             SELECT hour_utc FROM telemetry_hourly ORDER BY hour_utc DESC LIMIT ?1
-         )",
+    if keep_rows == 0 {
+        return Ok(tx.execute("DELETE FROM telemetry_hourly", &[])?);
+    }
+    let Some(cutoff_hour) = tx.query_scalar::<i64>(
+        "SELECT hour_utc FROM telemetry_hourly ORDER BY hour_utc DESC LIMIT 1 OFFSET ?1",
         sql_params![keep_rows as i64],
+    )? else {
+        return Ok(0);
+    };
+    Ok(tx.execute(
+        "DELETE FROM telemetry_hourly WHERE hour_utc <= ?1",
+        sql_params![cutoff_hour],
     )?)
 }
 
@@ -822,14 +833,21 @@ pub fn record_rate_limited_anomaly(
     Ok(true)
 }
 
-/// Retains at most `keep_rows` (default `200`) most recent rows in `telemetry_anomalies`.
+/// Retains at most `keep_rows` (default `200`) most recent rows in `telemetry_anomalies`
+/// using a PK reverse offset lookup + range delete (zero `NOT IN` full-table scans).
 pub fn prune_telemetry_anomalies(tx: &mut dyn MetaTx, keep_rows: usize) -> CoreResult<usize> {
-    Ok(tx.execute(
-        "DELETE FROM telemetry_anomalies
-         WHERE seq NOT IN (
-             SELECT seq FROM telemetry_anomalies ORDER BY seq DESC LIMIT ?1
-         )",
+    if keep_rows == 0 {
+        return Ok(tx.execute("DELETE FROM telemetry_anomalies", &[])?);
+    }
+    let Some(cutoff_seq) = tx.query_scalar::<i64>(
+        "SELECT seq FROM telemetry_anomalies ORDER BY seq DESC LIMIT 1 OFFSET ?1",
         sql_params![keep_rows as i64],
+    )? else {
+        return Ok(0);
+    };
+    Ok(tx.execute(
+        "DELETE FROM telemetry_anomalies WHERE seq <= ?1",
+        sql_params![cutoff_seq],
     )?)
 }
 
@@ -1071,6 +1089,104 @@ mod tests {
                 .unwrap()
                 .get_i64(0)?;
             assert_eq!(total, TELEMETRY_ANOMALIES_MAX_ROWS as i64);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn flush_hourly_skips_prune_on_same_hour_and_prunes_on_new_hour_and_zero_keep() {
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let codec = RealZstd;
+
+        // Pre-populate TELEMETRY_HOURLY_RETENTION_ROWS + 5 rows directly (bypassing flush prune).
+        let base_rows = TELEMETRY_HOURLY_RETENTION_ROWS + 5;
+        meta.tx(|tx| {
+            let empty_payload = HourlyBucket::default().encode_zstd(&codec)?;
+            for h in 0..base_rows as i64 {
+                tx.execute(
+                    "INSERT INTO telemetry_hourly (hour_utc, payload) VALUES (?1, ?2)",
+                    sql_params![h, empty_payload.as_slice()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Updating an existing hour must NOT trigger retention pruning, while merging counters.
+        let existing_hour = (base_rows - 1) as i64;
+        let delta = HourlyBucket {
+            do_wakes_http_ingest: 7,
+            ..Default::default()
+        };
+        meta.tx(|tx| Ok(flush_hourly_bucket_tx(tx, &codec, existing_hour, &delta)?))
+            .unwrap();
+        let (count_after_update, merged_wakes) = meta
+            .read(|r| {
+                let c = r
+                    .query_opt("SELECT COUNT(*) FROM telemetry_hourly", &[])?
+                    .unwrap()
+                    .get_i64(0)?;
+                let raw = r
+                    .query_opt(
+                        "SELECT payload FROM telemetry_hourly WHERE hour_utc = ?1",
+                        sql_params![existing_hour],
+                    )?
+                    .unwrap()
+                    .get_blob(0)?
+                    .to_vec();
+                let b = HourlyBucket::decode_zstd(&codec, &raw)?;
+                Ok((c, b.do_wakes_http_ingest))
+            })
+            .unwrap();
+        assert_eq!(
+            count_after_update, base_rows as i64,
+            "same-hour update must skip pruning"
+        );
+        assert_eq!(merged_wakes, 7);
+
+        // 2. Inserting a brand-new hour triggers PK-range prune down to TELEMETRY_HOURLY_RETENTION_ROWS.
+        let new_hour = base_rows as i64;
+        meta.tx(|tx| Ok(flush_hourly_bucket_tx(tx, &codec, new_hour, &delta)?))
+            .unwrap();
+        let (count_after_insert, min_hour, max_hour) = meta
+            .read(|r| {
+                let row = r
+                    .query_opt(
+                        "SELECT COUNT(*), MIN(hour_utc), MAX(hour_utc) FROM telemetry_hourly",
+                        &[],
+                    )?
+                    .unwrap();
+                Ok((row.get_i64(0)?, row.get_i64(1)?, row.get_i64(2)?))
+            })
+            .unwrap();
+        assert_eq!(count_after_insert, TELEMETRY_HOURLY_RETENTION_ROWS as i64);
+        assert_eq!(max_hour, new_hour);
+        assert_eq!(min_hour, new_hour - TELEMETRY_HOURLY_RETENTION_ROWS as i64 + 1);
+
+        // 3. keep_rows == 0 deletes all rows cleanly for both hourly and anomalies tables.
+        meta.tx(|tx| {
+            insert_telemetry_anomaly(
+                tx,
+                1_000,
+                AnomalyKind::Http5xx,
+                "/api/v1/health",
+                &AnomalyDetail::default(),
+            )?;
+            let deleted_h = prune_telemetry_hourly(tx, 0)?;
+            let deleted_a = prune_telemetry_anomalies(tx, 0)?;
+            assert_eq!(deleted_h, TELEMETRY_HOURLY_RETENTION_ROWS);
+            assert_eq!(deleted_a, 1);
+            let rem_h = tx
+                .query_opt("SELECT COUNT(*) FROM telemetry_hourly", &[])?
+                .unwrap()
+                .get_i64(0)?;
+            let rem_a = tx
+                .query_opt("SELECT COUNT(*) FROM telemetry_anomalies", &[])?
+                .unwrap()
+                .get_i64(0)?;
+            assert_eq!((rem_h, rem_a), (0, 0));
             Ok(())
         })
         .unwrap();

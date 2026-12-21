@@ -10,7 +10,7 @@ description = "Zero-SQL, domain-blind storage primitives (objects I/O, memory ca
 default = []
 archive = ["dep:sha2", "dep:base64ct"]
 search = ["dep:roaring", "dep:tantivy-bitpacker", "dep:tantivy-common", "dep:tantivy-sstable"]
-redact = ["dep:regex", "dep:xxhash-rust", "dep:serde_json", "dep:base64ct"]
+redact = ["dep:aho-corasick", "dep:regex", "dep:xxhash-rust", "dep:serde_json", "dep:base64ct"]
 test-support = []
 
 [dependencies]
@@ -18,6 +18,7 @@ anyhow = "1.0.104"
 serde = { version = "1.0.229", features = ["derive"] }
 ulid = { version = "1.2", default-features = false }
 # Strictly feature-scoped optional dependencies (zero optional deps active under --no-default-features):
+aho-corasick = { version = "1", optional = true }
 base64ct = { version = "1.8.3", features = ["alloc"], optional = true }
 regex = { version = "1", optional = true }
 roaring = { version = "0.11", optional = true }

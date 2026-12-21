@@ -18,6 +18,26 @@ pub struct RepriceChunkResult {
     pub has_more: bool,
 }
 
+/// Prices a single assistant call against `table`, leaving `RECORDED` calls untouched.
+pub(crate) fn price_assistant_call(
+    table: &PriceTable,
+    model: Option<&str>,
+    tokens: [i64; 4],
+    recorded_cost: f64,
+    pricing_state: u8,
+) -> (f64, u8) {
+    if pricing_state == RECORDED as u8 {
+        return (recorded_cost, pricing_state);
+    }
+    match model.and_then(|m| table.get(m)) {
+        Some(price) => (
+            price.cost(tokens[0], tokens[1], tokens[2], tokens[3]),
+            ESTIMATED as u8,
+        ),
+        None => (0.0, UNPRICED as u8),
+    }
+}
+
 fn eval_reprice_tuple(
     t: &PricedCallTuple,
     table: &PriceTable,
@@ -25,13 +45,13 @@ fn eval_reprice_tuple(
     if t.pricing_state == RECORDED as u8 {
         return None;
     }
-    let (new_cost, new_state) = match t.model.as_deref().and_then(|m| table.get(m)) {
-        Some(price) => (
-            price.cost(t.tokens[0], t.tokens[1], t.tokens[2], t.tokens[3]),
-            ESTIMATED as u8,
-        ),
-        None => (0.0, UNPRICED as u8),
-    };
+    let (new_cost, new_state) = price_assistant_call(
+        table,
+        t.model.as_deref(),
+        t.tokens,
+        t.prev_cost,
+        t.pricing_state,
+    );
     if new_cost == t.prev_cost && new_state == t.pricing_state {
         return None;
     }

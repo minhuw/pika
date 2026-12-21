@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use crate::catalog::{self, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
 use crate::fold::{
     self, ExtractedLine, FoldState, TailLineFacts, encode_tail_facts, extract_line,
-    fold_herder_lines, fold_session_lines,
+    fold_herder_lines, fold_session_lines_with_prices,
 };
 use crate::gc;
 use crate::mem_cap::MemPermit;
@@ -22,13 +22,13 @@ use crate::pjl::{
 use crate::pricing::PriceTable;
 use crate::reprice;
 use crate::traits::{
-    Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaTx, Objects,
-    ObjectsError, ZstdCodec,
+    Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaReadExt,
+    MetaTx, Objects, ObjectsError, ZstdCodec,
 };
 use crate::util::serde_b64;
 use crate::{
     CoreError, CoreResult, EngineConfig, MAX_COMMIT_BATCH_RPC_BYTES, MAX_INGEST_BATCH_STREAMS,
-    MAX_STAGED_LINES_PER_BATCH, tail_key, validate_uid,
+    MAX_STAGED_LINES_PER_BATCH, sql_params, tail_key, validate_uid,
 };
 
 const COMMIT_BATCH_ENVELOPE_MARGIN_BYTES: usize = 4 * 1024;
@@ -1675,7 +1675,7 @@ pub fn commit_batch(
                 // Create initial catalog row (`sessions` or `herder_runs`)
                 match &mut fold {
                     FoldState::Session(sf) => {
-                        fold_session_lines(
+                        fold_session_lines_with_prices(
                             tx,
                             codec,
                             row.id,
@@ -1683,6 +1683,7 @@ pub fn commit_batch(
                             sf,
                             &[],
                             now_ms,
+                            Some(prices),
                         )?;
                     }
                     FoldState::Herder(hf) => {
@@ -1741,7 +1742,15 @@ pub fn commit_batch(
 
             match &mut fold {
                 FoldState::Session(sf) => {
-                    fold_session_lines(
+                    let prev_price_gen: Option<i64> = tx.query_scalar(
+                        "SELECT price_gen FROM sessions WHERE sid = ?1",
+                        sql_params!(sr.id),
+                    )?;
+                    let current_price_gen = i64::try_from(
+                        catalog::get_u64_setting(tx, catalog::SETTING_PRICE_GEN)?.unwrap_or(0),
+                    )
+                    .unwrap_or(0);
+                    fold_session_lines_with_prices(
                         tx,
                         codec,
                         sr.id,
@@ -1749,10 +1758,14 @@ pub fn commit_batch(
                         sf,
                         &line_refs,
                         now_ms,
+                        Some(prices),
                     )?;
-                    let sid_u32 = u32::try_from(sr.id)
-                        .map_err(|_| CoreError::Internal(anyhow!("sid {} exceeds u32", sr.id)))?;
-                    reprice::reprice_session(tx, codec, prices, sid_u32)?;
+                    if prev_price_gen.is_some_and(|old| old != current_price_gen) {
+                        let sid_u32 = u32::try_from(sr.id).map_err(|_| {
+                            CoreError::Internal(anyhow!("sid {} exceeds u32", sr.id))
+                        })?;
+                        reprice::reprice_session(tx, codec, prices, sid_u32)?;
+                    }
                 }
                 FoldState::Herder(hf) => {
                     fold_herder_lines(tx, sr.id, effective_meta, hf, &line_refs)?;

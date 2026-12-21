@@ -2,9 +2,12 @@
 //! `project`, `finalize_search`, and `run_search`), layout-invariant BM25, `group=session` +
 //! visibility-stopped `exclude`, and all-caller `.pdc` sibling-scope query-time scrubbing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::{Future, poll_fn};
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -14,16 +17,20 @@ use crate::fold::{MARK_END, MARK_START, TITLE_CHARS};
 use crate::redact::{self, PikaScope};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::tokenizer::{ParsedQuery, QueryToken, Token, parsed_query_matches_tokens, tokenize};
-use crate::traits::{Clock, MetaRead, Objects, SqlVal, ZstdCodec, assert_bind_limit};
-use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms, serde_b64};
+use crate::traits::{Clock, MetaRead, MetaReadExt, Objects, SqlVal, ZstdCodec, assert_bind_limit};
+use crate::util::{base64_decode, base64url_encode, escape_html, format_iso_ms};
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
 use super::ValidatedPdcReader;
 use super::codec::{
-    DocMeta, PdcDoc, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
+    DocMeta, MAX_PHRASE_PREFIX_TERMS, MAX_PREFIX_DICT_RANGE_BYTES, MAX_PREFIX_POSTINGS_RANGE_BYTES,
+    MAX_PREFIX_TERMS, PdcDoc, PixReader, PostingBlock, SkipEntry, TermMeta, decode_all_postings,
     decode_ppos_block, decode_posting_block, decode_skip_table, is_doc_dead,
 };
 use super::ops::IndexSegmentInfo;
+
+const PDC_FETCH_CONCURRENCY: usize = 6;
+const PDC_COALESCE_MAX_FRAMES: u32 = 4;
 
 pub const SEARCH_LIMIT: usize = 50;
 pub const MAX_SEARCH_LIMIT: usize = 200;
@@ -279,6 +286,77 @@ pub struct HotDocEntry {
     pub text: String,
 }
 
+/// Allowed session-ID filter carried inside [`SearchPlan`].
+/// Unfiltered Owner searches use [`AllowedSids::All`] to avoid full `sessions` table scans and
+/// bitmap serialization across DO RPC boundaries.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AllowedSids {
+    All,
+    Bitmap(RoaringBitmap),
+}
+
+impl Default for AllowedSids {
+    fn default() -> Self {
+        Self::Bitmap(RoaringBitmap::new())
+    }
+}
+
+impl AllowedSids {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Bitmap(bm) if bm.is_empty())
+    }
+
+    #[inline]
+    pub fn contains(&self, sid: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Bitmap(bm) => bm.contains(sid),
+        }
+    }
+
+    #[inline]
+    pub fn is_disjoint_with(&self, seg_bm: &RoaringBitmap) -> bool {
+        match self {
+            Self::All => seg_bm.is_empty(),
+            Self::Bitmap(bm) => seg_bm.is_disjoint(bm),
+        }
+    }
+
+    #[inline]
+    pub fn is_superset_of(&self, seg_bm: &RoaringBitmap) -> bool {
+        match self {
+            Self::All => true,
+            Self::Bitmap(bm) => seg_bm.is_subset(bm),
+        }
+    }
+}
+
+impl Serialize for AllowedSids {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => serializer.serialize_str("*"),
+            Self::Bitmap(bm) => crate::util::serde_b64::roaring_bitmap::serialize(bm, serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AllowedSids {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt.as_deref() {
+            None | Some("*") => Ok(Self::All),
+            Some(b64) => {
+                let bytes = base64_decode(b64)
+                    .ok_or_else(|| serde::de::Error::custom("invalid base64 roaring bitmap"))?;
+                let bm = RoaringBitmap::deserialize_from(&bytes[..])
+                    .map_err(|e| serde::de::Error::custom(format!("invalid roaring bitmap: {e}")))?;
+                Ok(Self::Bitmap(bm))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchPlan {
@@ -286,8 +364,7 @@ pub struct SearchPlan {
     pub req: SearchRequest,
     pub now_ms: i64,
     pub catalog_rev: u64,
-    #[serde(with = "serde_b64::roaring_bitmap")]
-    pub allowed_sids: RoaringBitmap,
+    pub allowed_sids: AllowedSids,
     #[serde(default, with = "serde_kv_map")]
     pub dead_upto: HashMap<u32, u32>,
     pub dead_docs: BTreeSet<(u32, u32, u16)>,
@@ -612,11 +689,28 @@ pub fn begin_search(
         None
     };
 
-    let mut allowed_sids = RoaringBitmap::new();
     let short_circuit_empty = q.is_none_or(ParsedQuery::has_unsatisfiable)
         || published.as_ref().is_some_and(BTreeSet::is_empty);
 
-    if !short_circuit_empty {
+    let unfiltered_owner = !short_circuit_empty
+        && req.scope == ReadScope::Owner
+        && !req.exclude_hidden
+        && req.device.is_none()
+        && req.project.is_none()
+        && req.project_key.is_none();
+
+    let allowed_sids = if short_circuit_empty {
+        AllowedSids::default()
+    } else if unfiltered_owner {
+        // Skip scanning the full `sessions` table & serializing a huge RoaringBitmap for
+        // unfiltered Owner searches; a single O(1) existence check preserves empty-DB semantics.
+        if r.exists("SELECT 1 FROM sessions LIMIT 1", &[])? {
+            AllowedSids::All
+        } else {
+            AllowedSids::default()
+        }
+    } else {
+        let mut bm = RoaringBitmap::new();
         let mut sql =
             String::from("SELECT s.sid, s.project, s.project_key FROM sessions s WHERE 1=1");
         let mut params: Vec<SqlVal> = Vec::new();
@@ -642,9 +736,10 @@ pub fn begin_search(
             {
                 continue;
             }
-            allowed_sids.insert(sid);
+            bm.insert(sid);
         }
-    }
+        AllowedSids::Bitmap(bm)
+    };
 
     if allowed_sids.is_empty() {
         return Ok(SearchPlan {
@@ -684,7 +779,7 @@ pub fn begin_search(
         let seg = IndexSegmentInfo::from_row(row)?;
         total_seg_docs = total_seg_docs.saturating_add(u64::from(seg.docs));
         total_seg_tokens = total_seg_tokens.saturating_add(seg.tokens);
-        if seg.sid_bitmap.is_disjoint(&allowed_sids) {
+        if allowed_sids.is_disjoint_with(&seg.sid_bitmap) {
             continue;
         }
         if req.group == GroupMode::Entry
@@ -712,13 +807,14 @@ pub fn begin_search(
 
     // Scan search_hot within hot_scan_budget_bytes, hot_scan_budget_ms, and the 2 MiB JSON-escaped
     // text cap using `<= 16`-row SQL pages (`RFC-009` §6.1 `4A.2`).
-    let need_ranking_stats =
-        req.sort == SortOrder::Relevance || req.group == GroupMode::Session;
+    // Avoid synchronous tokenization inside `begin_search` (which runs on `PikaDO`): Stage 2
+    // (`collect`) already tokenizes every `plan.hot_docs` row and adds exact hot token counts.
+    let need_ranking_stats = req.sort == SortOrder::Relevance;
     let mut hot_docs = Vec::new();
     let mut skipped_for_cursor: Vec<HotDocEntry> = Vec::new();
     let mut seen_hot_keys: BTreeSet<[u8; 18]> = BTreeSet::new();
     let mut hot_corpus_docs = 0u64;
-    let mut hot_corpus_tokens = 0u64;
+    let mut hot_excluded_tokens_est = 0u64;
     let mut scanned_bytes = 0usize;
     let mut hot_json_bytes = 0usize;
     let mut before_hot_seq: Option<i64> = None;
@@ -754,15 +850,12 @@ pub fn begin_search(
                 continue;
             }
             hot_corpus_docs = hot_corpus_docs.saturating_add(1);
-            if need_ranking_stats {
-                let mut dl = 0u64;
-                crate::tokenizer::tokenize_for_each(&row.text, |_, _, _| {
-                    dl += 1;
-                });
-                hot_corpus_tokens = hot_corpus_tokens.saturating_add(dl);
-            }
 
             if !allowed_sids.contains(row.sid) {
+                if need_ranking_stats && !row.text.is_empty() {
+                    hot_excluded_tokens_est =
+                        hot_excluded_tokens_est.saturating_add((row.text.len() as u64 / 5).max(1));
+                }
                 continue;
             }
             let kind = SearchKind::from_u8(row.kind)
@@ -851,7 +944,7 @@ pub fn begin_search(
     let (total_corpus_docs, total_corpus_tokens) = if need_ranking_stats {
         (
             total_seg_docs.saturating_add(hot_corpus_docs),
-            total_seg_tokens.saturating_add(hot_corpus_tokens),
+            total_seg_tokens.saturating_add(hot_excluded_tokens_est),
         )
     } else {
         (0, 0)
@@ -995,18 +1088,34 @@ async fn eval_split_query_token<O: Objects>(
         }));
     }
 
-    let term_list = pix.lookup_prefix(objs, &qt.term).await?;
-    if term_list.is_empty() {
+    let max_terms = if keep_raw {
+        MAX_PHRASE_PREFIX_TERMS
+    } else {
+        MAX_PREFIX_TERMS
+    };
+    let raw_term_list = pix
+        .lookup_prefix_bounded(objs, &qt.term, max_terms, MAX_PREFIX_DICT_RANGE_BYTES)
+        .await?;
+    if raw_term_list.is_empty() {
         return Ok(None);
     }
-    // Coalesced Range GET across post_ranges of all matching prefix terms, guarding
-    // against disordered, overlapping, or out-of-bounds TermMeta.post_range entries.
+    // Coalesced Range GET across post_ranges of matching prefix terms, capped to
+    // `MAX_PREFIX_POSTINGS_RANGE_BYTES` (2 MiB) so wide 1-2 char prefixes never OOM a Worker.
     let mut min_start = u64::MAX;
     let mut max_end = 0u64;
-    for (_, tm) in &term_list {
-        validate_term_meta(tm, pix.footer.post_end, "corrupt prefix TermMeta range")?;
-        min_start = min_start.min(tm.post_range.start);
-        max_end = max_end.max(tm.post_range.end);
+    let mut term_list = Vec::with_capacity(raw_term_list.len());
+    for (term, tm) in raw_term_list {
+        validate_term_meta(&tm, pix.footer.post_end, "corrupt prefix TermMeta range")?;
+        let next_min = min_start.min(tm.post_range.start);
+        let next_max = max_end.max(tm.post_range.end);
+        if !term_list.is_empty()
+            && next_max.saturating_sub(next_min) > MAX_PREFIX_POSTINGS_RANGE_BYTES
+        {
+            break;
+        }
+        min_start = next_min;
+        max_end = next_max;
+        term_list.push((term, tm));
     }
     let coalesced = Arc::new(objs.get_range(&pix.pix_key, min_start, max_end).await?);
 
@@ -1253,8 +1362,11 @@ fn intersect_sorted_ords(mut lists: Vec<Vec<u32>>) -> Vec<u32> {
     if lists.len() == 1 {
         return lists.pop().unwrap();
     }
-    let mut common = lists.swap_remove(0);
-    for other in &lists {
+    // Intersect shortest-first to collapse candidate sets immediately.
+    lists.sort_by_key(Vec::len);
+    let mut iter = lists.into_iter();
+    let mut common = iter.next().unwrap();
+    for other in iter {
         let mut next = Vec::with_capacity(common.len().min(other.len()));
         let (mut i, mut j) = (0usize, 0usize);
         while i < common.len() && j < other.len() {
@@ -1303,7 +1415,7 @@ async fn load_phrase_clause_states<O: Objects>(
 }
 
 struct SplitLiveFilter<'a> {
-    allowed_sids: &'a RoaringBitmap,
+    allowed_sids: &'a AllowedSids,
     dead_upto: &'a HashMap<u32, u32>,
     dead_docs: &'a BTreeSet<(u32, u32, u16)>,
     all_sids_allowed: bool,
@@ -1314,12 +1426,35 @@ struct SplitLiveFilter<'a> {
 impl<'a> SplitLiveFilter<'a> {
     fn new(
         seg: &IndexSegmentInfo,
-        allowed_sids: &'a RoaringBitmap,
+        allowed_sids: &'a AllowedSids,
         dead_upto: &'a HashMap<u32, u32>,
         dead_docs: &'a BTreeSet<(u32, u32, u16)>,
     ) -> Self {
-        let all_sids_allowed = seg.sid_bitmap.is_subset(allowed_sids);
-        let no_tombstones = dead_upto.is_empty() && dead_docs.is_empty();
+        let all_sids_allowed = allowed_sids.is_superset_of(&seg.sid_bitmap);
+        // Scope tombstones strictly to this segment's `sid_bitmap` so unrelated session deletions
+        // never disable fast-path live filtering on untouched segments.
+        let has_upto = if dead_upto.is_empty() {
+            false
+        } else if seg.sid_bitmap.len() < dead_upto.len() as u64 {
+            seg.sid_bitmap.iter().any(|sid| dead_upto.contains_key(&sid))
+        } else {
+            dead_upto.keys().any(|&sid| seg.sid_bitmap.contains(sid))
+        };
+        let has_docs = if has_upto || dead_docs.is_empty() {
+            false
+        } else if seg.sid_bitmap.len() < dead_docs.len() as u64 {
+            seg.sid_bitmap.iter().any(|sid| {
+                dead_docs
+                    .range((sid, 0, 0)..=(sid, u32::MAX, u16::MAX))
+                    .next()
+                    .is_some()
+            })
+        } else {
+            dead_docs
+                .iter()
+                .any(|&(sid, _, _)| seg.sid_bitmap.contains(sid))
+        };
+        let no_tombstones = !has_upto && !has_docs;
         Self {
             allowed_sids,
             dead_upto,
@@ -1337,35 +1472,12 @@ impl<'a> SplitLiveFilter<'a> {
                 || !is_doc_dead(m.sid, m.seq, m.part, self.dead_upto, self.dead_docs))
     }
 
-    async fn check_live<O: Objects>(
-        &self,
-        objs: &O,
-        pix: &mut PixReader,
-        cache: &mut HashMap<u32, Option<DocMeta>>,
-        use_cache: bool,
-        ord: u32,
-    ) -> CoreResult<bool> {
-        if use_cache && let Some(cached) = cache.get(&ord) {
-            return Ok(cached.is_some());
-        }
-        let m = pix.get_doc_meta(objs, ord).await?;
-        let ok = self.is_live(&m);
-        if use_cache {
-            cache.insert(ord, ok.then_some(m));
-        }
-        Ok(ok)
-    }
-
     async fn fetch_live_meta<O: Objects>(
         &self,
         objs: &O,
         pix: &mut PixReader,
-        cache: &HashMap<u32, Option<DocMeta>>,
         ord: u32,
     ) -> CoreResult<Option<DocMeta>> {
-        if let Some(cached) = cache.get(&ord) {
-            return Ok(*cached);
-        }
         let m = pix.get_doc_meta(objs, ord).await?;
         if !self.all_live_fast && !self.is_live(&m) {
             return Ok(None);
@@ -1386,7 +1498,7 @@ async fn eval_split_all_clauses_newest<O: Objects>(
     uid: &str,
     seg: &IndexSegmentInfo,
     q: &ParsedQuery,
-    allowed_sids: &RoaringBitmap,
+    allowed_sids: &AllowedSids,
     dead_upto: &HashMap<u32, u32>,
     dead_docs: &BTreeSet<(u32, u32, u16)>,
     cursor_cutoff: Option<DocKey>,
@@ -1483,140 +1595,149 @@ async fn eval_split_all_clauses_newest<O: Objects>(
 }
 
 /// Evaluates all clauses of `q` on a single split for `SortOrder::Relevance` or `GroupMode::Session`.
-/// Returns `(per_clause_live_df, matches)` in ascending `local_ord` (= descending `DocKey`) order.
+/// Uses approximate segment `df` (avoiding full-segment meta-page / `.ppos` scans), intersects
+/// clauses shortest-first, and verifies phrase `.ppos` blocks only on surviving live candidates.
+/// Returns `(per_clause_df, matches)` in ascending `local_ord` (= descending `DocKey`) order.
 #[allow(clippy::too_many_arguments)]
 async fn eval_split_all_clauses<O: Objects>(
     objs: &O,
     uid: &str,
     seg: &IndexSegmentInfo,
     q: &ParsedQuery,
-    allowed_sids: &RoaringBitmap,
+    allowed_sids: &AllowedSids,
     dead_upto: &HashMap<u32, u32>,
     dead_docs: &BTreeSet<(u32, u32, u16)>,
     need_idf: bool,
     min_kept_key: Option<DocKey>,
 ) -> CoreResult<(Vec<u64>, Vec<(u32, DocMeta, Vec<u32>)>)> {
+    let n_clauses = q.clauses.len();
+    let mut per_clause_df = vec![0u64; n_clauses];
+    if let Some(mk) = min_kept_key
+        && seg.max_key < mk
+    {
+        return Ok((per_clause_df, Vec::new()));
+    }
     let (pix_key, ppos_key, _) = index_triplet_keys(uid, &seg.id);
     let mut pix = PixReader::open(objs, &pix_key).await?;
     let live = SplitLiveFilter::new(seg, allowed_sids, dead_upto, dead_docs);
 
-    let mut per_clause_postings: Vec<Vec<(u32, u32)>> = Vec::with_capacity(q.clauses.len());
-    let mut per_clause_live_df = vec![0u64; q.clauses.len()];
-    let mut live_cache: HashMap<u32, Option<DocMeta>> = HashMap::new();
-    let use_live_cache = q.clauses.len() > 1 && !live.all_live_fast;
+    enum ClausePostings {
+        Single(Vec<(u32, u32)>),
+        Phrase {
+            cand_ords: Vec<u32>,
+            states: Vec<Vec<PhraseTermState>>,
+        },
+    }
+    impl ClausePostings {
+        fn len(&self) -> usize {
+            match self {
+                Self::Single(v) => v.len(),
+                Self::Phrase { cand_ords, .. } => cand_ords.len(),
+            }
+        }
+    }
 
+    let mut clauses_data: Vec<ClausePostings> = Vec::with_capacity(n_clauses);
     for (ci, clause) in q.clauses.iter().enumerate() {
         if clause.is_unsatisfiable || clause.tokens.is_empty() {
-            per_clause_postings.push(Vec::new());
-            continue;
+            return Ok((per_clause_df, Vec::new()));
         }
         if clause.tokens.len() == 1 {
-            let postings = match eval_split_query_token(objs, &pix, &clause.tokens[0], false).await?
-            {
-                Some(m) => m.postings,
-                None => Vec::new(),
+            let Some(m) = eval_split_query_token(objs, &pix, &clause.tokens[0], false).await?
+            else {
+                return Ok((per_clause_df, Vec::new()));
             };
             if need_idf {
-                per_clause_live_df[ci] = if live.all_live_fast {
-                    postings.len() as u64
-                } else {
-                    let mut df = 0u64;
-                    for &(ord, _) in &postings {
-                        if live
-                            .check_live(objs, &mut pix, &mut live_cache, use_live_cache, ord)
-                            .await?
-                        {
-                            df += 1;
+                per_clause_df[ci] = m.postings.len() as u64;
+            }
+            clauses_data.push(ClausePostings::Single(m.postings));
+        } else {
+            let Some((cand_ords, states)) = load_phrase_clause_states(objs, &pix, clause).await?
+            else {
+                return Ok((per_clause_df, Vec::new()));
+            };
+            if need_idf {
+                per_clause_df[ci] = cand_ords.len() as u64;
+            }
+            clauses_data.push(ClausePostings::Phrase { cand_ords, states });
+        }
+    }
+
+    // Intersect `clauses_data` shortest-first while preserving original clause indices for `tfs`.
+    let mut order: Vec<usize> = (0..n_clauses).collect();
+    order.sort_by_key(|&ci| clauses_data[ci].len());
+
+    let first_ci = order[0];
+    let mut common: Vec<(u32, Vec<u32>)> = match &clauses_data[first_ci] {
+        ClausePostings::Single(v) => v
+            .iter()
+            .map(|&(ord, tf)| {
+                let mut tfs = vec![0u32; n_clauses];
+                tfs[first_ci] = tf;
+                (ord, tfs)
+            })
+            .collect(),
+        ClausePostings::Phrase { cand_ords, .. } => cand_ords
+            .iter()
+            .map(|&ord| (ord, vec![0u32; n_clauses]))
+            .collect(),
+    };
+
+    for &ci in &order[1..] {
+        match &clauses_data[ci] {
+            ClausePostings::Single(plist) => {
+                let mut next = Vec::with_capacity(common.len().min(plist.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < common.len() && j < plist.len() {
+                    match common[i].0.cmp(&plist[j].0) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let mut tfs = std::mem::take(&mut common[i].1);
+                            tfs[ci] = plist[j].1;
+                            next.push((common[i].0, tfs));
+                            i += 1;
+                            j += 1;
                         }
                     }
-                    df
-                };
-            }
-            per_clause_postings.push(postings);
-        } else {
-            let Some((cand_ords, mut phrase_states)) =
-                load_phrase_clause_states(objs, &pix, clause).await?
-            else {
-                per_clause_postings.push(Vec::new());
-                continue;
-            };
-            let mut results = Vec::new();
-            for ord in cand_ords {
-                if !live.all_live_fast
-                    && !live
-                        .check_live(objs, &mut pix, &mut live_cache, use_live_cache, ord)
-                        .await?
-                {
-                    continue;
                 }
-                let tf = phrase_clause_tf_for_ord(objs, &ppos_key, &mut phrase_states, ord).await?;
-                if tf > 0 {
-                    results.push((ord, tf));
+                common = next;
+            }
+            ClausePostings::Phrase { cand_ords, .. } => {
+                let mut next = Vec::with_capacity(common.len().min(cand_ords.len()));
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < common.len() && j < cand_ords.len() {
+                    match common[i].0.cmp(&cand_ords[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            let tfs = std::mem::take(&mut common[i].1);
+                            next.push((common[i].0, tfs));
+                            i += 1;
+                            j += 1;
+                        }
+                    }
                 }
+                common = next;
             }
-            if need_idf {
-                per_clause_live_df[ci] = results.len() as u64;
-            }
-            per_clause_postings.push(results);
+        }
+        if common.is_empty() {
+            return Ok((per_clause_df, Vec::new()));
         }
     }
 
-    if per_clause_postings.iter().any(Vec::is_empty) {
-        return Ok((per_clause_live_df, Vec::new()));
-    }
-    if let Some(mk) = min_kept_key
-        && seg.max_key < mk
-    {
-        return Ok((per_clause_live_df, Vec::new()));
-    }
-
-    let mut matches = Vec::new();
-    if per_clause_postings.len() == 1 {
-        for &(ord, tf) in &per_clause_postings[0] {
-            let Some(meta) = live.fetch_live_meta(objs, &mut pix, &live_cache, ord).await? else {
-                continue;
-            };
-            if let Some(mk) = min_kept_key
-                && meta.doc_key() < mk
-            {
-                break;
-            }
-            matches.push((ord, meta, vec![tf]));
-        }
-        return Ok((per_clause_live_df, matches));
-    }
-
-    // Intersect surviving local_ords across all clauses.
-    let mut common: Vec<(u32, Vec<u32>)> = per_clause_postings[0]
-        .iter()
-        .map(|&(ord, tf)| (ord, vec![tf]))
+    let mut phrase_clauses: Vec<(usize, Vec<Vec<PhraseTermState>>)> = clauses_data
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ci, data)| match data {
+            ClausePostings::Phrase { states, .. } => Some((ci, states)),
+            ClausePostings::Single(_) => None,
+        })
         .collect();
 
-    for plist in &per_clause_postings[1..] {
-        let mut next = Vec::with_capacity(common.len().min(plist.len()));
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < common.len() && j < plist.len() {
-            match common[i].0.cmp(&plist[j].0) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    let mut tfs = std::mem::take(&mut common[i].1);
-                    tfs.push(plist[j].1);
-                    next.push((common[i].0, tfs));
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        common = next;
-        if common.is_empty() {
-            break;
-        }
-    }
-
-    matches.reserve(common.len().min(RELEVANCE_WINDOW));
-    for (ord, tfs) in common {
-        let Some(meta) = live.fetch_live_meta(objs, &mut pix, &live_cache, ord).await? else {
+    let mut matches = Vec::with_capacity(common.len().min(RELEVANCE_WINDOW));
+    'cands: for (ord, mut tfs) in common {
+        let Some(meta) = live.fetch_live_meta(objs, &mut pix, ord).await? else {
             continue;
         };
         if let Some(mk) = min_kept_key
@@ -1624,9 +1745,19 @@ async fn eval_split_all_clauses<O: Objects>(
         {
             break;
         }
+        for (ci, states) in &mut phrase_clauses {
+            let tf = phrase_clause_tf_for_ord(objs, &ppos_key, states, ord).await?;
+            if tf == 0 {
+                continue 'cands;
+            }
+            tfs[*ci] = tf;
+        }
         matches.push((ord, meta, tfs));
     }
-    Ok((per_clause_live_df, matches))
+    if need_idf && n_clauses == 1 && !phrase_clauses.is_empty() && min_kept_key.is_none() {
+        per_clause_df[0] = matches.len() as u64;
+    }
+    Ok((per_clause_df, matches))
 }
 
 impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
@@ -1777,9 +1908,11 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
             inline_text: Option<String>,
         }
         let mut all_matches: Vec<RawMatch> = Vec::new();
+        let mut hot_tokens = 0u64;
 
         for h in &plan.hot_docs {
             let toks = tokenize(&h.text);
+            hot_tokens = hot_tokens.saturating_add(toks.len() as u64);
             let mut tfs = Vec::with_capacity(q.clauses.len());
             let mut all_matched = true;
             for (ci, clause) in q.clauses.iter().enumerate() {
@@ -1809,14 +1942,18 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         segs_sorted.sort_by_key(|a| std::cmp::Reverse(a.max_key.to_be_bytes()));
 
         let trim_to_window = |matches: &mut Vec<RawMatch>| -> Option<DocKey> {
-            if matches.len() > RELEVANCE_WINDOW {
-                matches.select_nth_unstable_by(RELEVANCE_WINDOW, |a, b| {
-                    b.key.to_be_bytes().cmp(&a.key.to_be_bytes())
+            if matches.len() >= RELEVANCE_WINDOW {
+                matches.sort_by(|a, b| {
+                    b.key
+                        .to_be_bytes()
+                        .cmp(&a.key.to_be_bytes())
+                        .then_with(|| source_recency_cmp(&a.source, &b.source))
                 });
+                matches.dedup_by(|a, b| a.key == b.key);
                 matches.truncate(RELEVANCE_WINDOW);
             }
             if matches.len() == RELEVANCE_WINDOW {
-                matches.iter().map(|m| m.key).min()
+                matches.last().map(|m| m.key)
             } else {
                 None
             }
@@ -1825,8 +1962,7 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         let mut min_kept_key = trim_to_window(&mut all_matches);
 
         for seg in &segs_sorted {
-            if !need_idf
-                && let Some(mk) = min_kept_key
+            if let Some(mk) = min_kept_key
                 && seg.max_key < mk
             {
                 break;
@@ -1903,10 +2039,11 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
         }
 
         let n_docs = plan.total_corpus_docs.max(1) as f64;
-        let avgdl = if plan.total_corpus_tokens == 0 {
+        let total_corpus_tokens = plan.total_corpus_tokens.saturating_add(hot_tokens);
+        let avgdl = if total_corpus_tokens == 0 {
             1.0
         } else {
-            plan.total_corpus_tokens as f64 / n_docs
+            total_corpus_tokens as f64 / n_docs
         };
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
@@ -1960,6 +2097,155 @@ impl<'a, O: Objects, Z: ZstdCodec> SearchIndex for ObjectSearchIndex<'a, O, Z> {
     }
 }
 
+/// Zero-dependency bounded-concurrency future joiner (`wasm32`-clean and `Send` on native).
+async fn try_join_bounded<T, E, F>(futs: Vec<F>, concurrency: usize) -> Result<Vec<T>, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let total = futs.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = concurrency.max(1).min(total);
+    let mut pending = futs.into_iter().enumerate();
+    let mut in_flight: Vec<(usize, Pin<Box<F>>)> = Vec::with_capacity(cap);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    poll_fn(|cx| {
+        loop {
+            while in_flight.len() < cap {
+                if let Some((idx, f)) = pending.next() {
+                    in_flight.push((idx, Box::pin(f)));
+                } else {
+                    break;
+                }
+            }
+            if in_flight.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let mut progressed = false;
+            let mut i = 0usize;
+            while i < in_flight.len() {
+                match in_flight[i].1.as_mut().poll(cx) {
+                    Poll::Ready(Ok(val)) => {
+                        let (idx, _) = in_flight.swap_remove(i);
+                        results[idx] = Some(val);
+                        progressed = true;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await?;
+
+    Ok(results.into_iter().map(Option::unwrap).collect())
+}
+
+type PdcFrameCache = HashMap<(String, u32), Vec<PdcDoc<SearchKind>>>;
+type StaleScrubCache = HashMap<(i64, u32, u32), BTreeMap<u16, (SearchKind, Option<String>, String)>>;
+
+/// Deduplicates and batch-prefetches `.pdc` readers and frames for current-version Split
+/// candidates with bounded concurrency (`PDC_FETCH_CONCURRENCY`), coalescing adjacent blocks.
+async fn prefetch_current_pdc_frames<O: Objects, Z: ZstdCodec>(
+    objs: &O,
+    codec: &Z,
+    uid: &str,
+    candidates: &[&Candidate],
+    pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
+    frame_cache: &mut PdcFrameCache,
+) -> CoreResult<()> {
+    let mut blocks_by_seg: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for cand in candidates {
+        if cand.rules_ver < redact::RULES_VERSION {
+            continue;
+        }
+        if let CandidateSource::Split {
+            seg_id, pdc_block, ..
+        } = &cand.source
+            && !frame_cache.contains_key(&(seg_id.clone(), *pdc_block))
+        {
+            blocks_by_seg
+                .entry(seg_id.clone())
+                .or_default()
+                .insert(*pdc_block);
+        }
+    }
+    if blocks_by_seg.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Open missing `.pdc` readers concurrently.
+    let missing_segs: Vec<String> = blocks_by_seg
+        .keys()
+        .filter(|s| !pdc_cache.contains_key(*s))
+        .cloned()
+        .collect();
+    if !missing_segs.is_empty() {
+        let open_futs: Vec<_> = missing_segs
+            .into_iter()
+            .map(|seg_id| async move {
+                let (_, _, pdc_key) = index_triplet_keys(uid, &seg_id);
+                let reader = ValidatedPdcReader::open(objs, &pdc_key)
+                    .await
+                    .map_err(map_index_object_err)?;
+                Ok::<_, CoreError>((seg_id, reader))
+            })
+            .collect();
+        for (seg_id, reader) in try_join_bounded(open_futs, PDC_FETCH_CONCURRENCY).await? {
+            pdc_cache.insert(seg_id, reader);
+        }
+    }
+
+    // 2. Coalesce contiguous block runs (up to `PDC_COALESCE_MAX_FRAMES`) per segment and fetch
+    //    unique frame runs concurrently.
+    let mut runs: Vec<(String, u32, u32)> = Vec::new();
+    for (seg_id, blocks) in blocks_by_seg {
+        let mut iter = blocks.into_iter();
+        let Some(mut run_start) = iter.next() else {
+            continue;
+        };
+        let mut run_end = run_start;
+        for b in iter {
+            if b == run_end + 1 && (b - run_start + 1) <= PDC_COALESCE_MAX_FRAMES {
+                run_end = b;
+            } else {
+                runs.push((seg_id.clone(), run_start, run_end));
+                run_start = b;
+                run_end = b;
+            }
+        }
+        runs.push((seg_id, run_start, run_end));
+    }
+
+    let pdc_ref: &HashMap<String, ValidatedPdcReader> = pdc_cache;
+    let fetch_futs: Vec<_> = runs
+        .into_iter()
+        .map(|(seg_id, b_start, b_end)| async move {
+            let pdc = pdc_ref
+                .get(&seg_id)
+                .expect("pdc reader opened in phase 1");
+            let frames = pdc
+                .read_frames(objs, codec, b_start, b_end)
+                .await
+                .map_err(map_index_object_err)?;
+            Ok::<_, CoreError>((seg_id, frames))
+        })
+        .collect();
+    for (seg_id, frames) in try_join_bounded(fetch_futs, PDC_FETCH_CONCURRENCY).await? {
+        for (blk, docs) in frames {
+            frame_cache.insert((seg_id.clone(), blk), docs);
+        }
+    }
+    Ok(())
+}
+
 impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
     async fn project_with_fetches(
         &self,
@@ -1970,6 +2256,8 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
         let mut pdc_fetches = 0usize;
         let mut pix_cache: HashMap<String, PixReader> = HashMap::new();
         let mut pdc_cache: HashMap<String, ValidatedPdcReader> = HashMap::new();
+        let mut frame_cache: PdcFrameCache = HashMap::new();
+        let mut stale_scrub_cache: StaleScrubCache = HashMap::new();
 
         match picks {
             ProjectionPlan::Entries {
@@ -1983,6 +2271,20 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
                 } else {
                     limit + 1
                 };
+                let prefetch_slice: Vec<&Candidate> = candidates
+                    .iter()
+                    .take(target_with_more)
+                    .collect();
+                prefetch_current_pdc_frames(
+                    self.objs,
+                    self.codec,
+                    &plan.uid,
+                    &prefetch_slice,
+                    &mut pdc_cache,
+                    &mut frame_cache,
+                )
+                .await?;
+
                 let mut surviving = Vec::with_capacity(target_with_more.min(candidates.len()));
                 let mut last_dropped_key = None;
 
@@ -1999,6 +2301,8 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
                         &mut pdc_fetches,
                         &mut pix_cache,
                         &mut pdc_cache,
+                        &mut frame_cache,
+                        &mut stale_scrub_cache,
                     )
                     .await
                     .map_err(map_index_object_err)?
@@ -2029,6 +2333,22 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
                 ))
             }
             ProjectionPlan::Sessions { limit, groups } => {
+                let mut prefetch_refs: Vec<&Candidate> = Vec::new();
+                for group in groups.iter().take(*limit) {
+                    for member in group.members.iter().take(GROUP_HITS) {
+                        prefetch_refs.push(member);
+                    }
+                }
+                prefetch_current_pdc_frames(
+                    self.objs,
+                    self.codec,
+                    &plan.uid,
+                    &prefetch_refs,
+                    &mut pdc_cache,
+                    &mut frame_cache,
+                )
+                .await?;
+
                 let mut out_groups = Vec::with_capacity((*limit).min(groups.len()));
                 for group in groups {
                     if out_groups.len() >= *limit {
@@ -2049,6 +2369,8 @@ impl<'a, O: Objects, Z: ZstdCodec> ObjectSearchIndex<'a, O, Z> {
                             &mut pdc_fetches,
                             &mut pix_cache,
                             &mut pdc_cache,
+                            &mut frame_cache,
+                            &mut stale_scrub_cache,
                         )
                         .await
                         .map_err(map_index_object_err)?
@@ -2116,6 +2438,7 @@ async fn load_split_siblings_for_ord<O: Objects, Z: ZstdCodec>(
     pdc_fetches: &mut usize,
     pix_cache: &mut HashMap<String, PixReader>,
     pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
+    frame_cache: &mut PdcFrameCache,
 ) -> CoreResult<Vec<PdcDoc<SearchKind>>> {
     *pdc_fetches += 1;
     if *pdc_fetches > plan.max_pdc_fetches {
@@ -2155,14 +2478,28 @@ async fn load_split_siblings_for_ord<O: Objects, Z: ZstdCodec>(
         }
         (min_b, max_b, metas)
     };
-    let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
-    let frames = pdc.read_frames(objs, codec, min_block, max_block).await?;
-    let frame_map: HashMap<u32, Vec<PdcDoc<SearchKind>>> = frames.into_iter().collect();
+    let mut miss_min = u32::MAX;
+    let mut miss_max = 0u32;
+    let mut any_miss = false;
+    for b in min_block..=max_block {
+        if !frame_cache.contains_key(&(seg_id.to_owned(), b)) {
+            miss_min = miss_min.min(b);
+            miss_max = miss_max.max(b);
+            any_miss = true;
+        }
+    }
+    if any_miss {
+        let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
+        let frames = pdc.read_frames(objs, codec, miss_min, miss_max).await?;
+        for (blk, docs) in frames {
+            frame_cache.insert((seg_id.to_owned(), blk), docs);
+        }
+    }
 
     let mut out = Vec::with_capacity(metas_for_seq.len());
     for m in metas_for_seq {
-        let doc = frame_map
-            .get(&m.pdc_block)
+        let doc = frame_cache
+            .get(&(seg_id.to_owned(), m.pdc_block))
             .and_then(|docs| docs.get(m.pdc_slot as usize))
             .ok_or_else(|| {
                 CoreError::BadRequest(format!(
@@ -2212,150 +2549,166 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
     pdc_fetches: &mut usize,
     pix_cache: &mut HashMap<String, PixReader>,
     pdc_cache: &mut HashMap<String, ValidatedPdcReader>,
+    frame_cache: &mut PdcFrameCache,
+    stale_scrub_cache: &mut StaleScrubCache,
 ) -> CoreResult<Option<ProjectedEntry>> {
     if cand.rules_ver < redact::RULES_VERSION {
-        // All-caller sibling-scope scrubbing (Owner, Public, Agent) across BOTH `hot_docs` +
-        // `hot_siblings` AND every matching split in `plan.active_segments` (`RFC-009` §6.1 `4A.2`).
-        let mut parts_by_part: BTreeMap<u16, (SearchKind, String)> = BTreeMap::new();
-        let mut entry_id = cand.entry_id.clone();
-        let mut cand_kind = cand.kind.unwrap_or(SearchKind::Assistant);
+        let cache_key = (cand.key.at_ms, cand.key.sid, cand.key.seq);
+        if let std::collections::hash_map::Entry::Vacant(e) = stale_scrub_cache.entry(cache_key) {
+            // All-caller sibling-scope scrubbing (Owner, Public, Agent) across BOTH `hot_docs` +
+            // `hot_siblings` AND every matching split in `plan.active_segments` (`RFC-009` §6.1 `4A.2`).
+            let mut parts_by_part: BTreeMap<u16, (SearchKind, Option<String>, String)> =
+                BTreeMap::new();
 
-        // 1. Gather any sibling parts present in `hot_docs` + `hot_siblings` (newest first).
-        for h in plan
-            .hot_docs
-            .iter()
-            .filter(|h| h.key.sid == cand.key.sid && h.key.seq == cand.key.seq)
-        {
-            parts_by_part
-                .entry(h.key.part)
-                .or_insert_with(|| (h.kind, h.text.clone()));
-        }
-        if let Some(siblings) = plan.hot_siblings.get(&(cand.key.sid, cand.key.seq)) {
-            for h in siblings {
+            // 1. Gather any sibling parts present in `hot_docs` + `hot_siblings` (newest first).
+            for h in plan
+                .hot_docs
+                .iter()
+                .filter(|h| h.key.sid == cand.key.sid && h.key.seq == cand.key.seq)
+            {
                 parts_by_part
                     .entry(h.key.part)
-                    .or_insert_with(|| (h.kind, h.text.clone()));
+                    .or_insert_with(|| (h.kind, h.entry_id.clone(), h.text.clone()));
             }
-        }
-        if matches!(cand.source, CandidateSource::Hot)
-            && !parts_by_part.contains_key(&cand.key.part)
-            && let Some(txt) = &cand.inline_text
-        {
-            parts_by_part.insert(cand.key.part, (cand_kind, txt.clone()));
-        }
-
-        // 2. If candidate comes from a specific Split, load its segment directly around `local_ord`.
-        let mut scanned_seg_id: Option<&str> = None;
-        if let CandidateSource::Split {
-            seg_id, local_ord, ..
-        } = &cand.source
-        {
-            scanned_seg_id = Some(seg_id.as_str());
-            let docs = load_split_siblings_for_ord(
-                objs,
-                codec,
-                plan,
-                seg_id,
-                *local_ord,
-                cand.key.sid,
-                cand.key.seq,
-                pdc_fetches,
-                pix_cache,
-                pdc_cache,
-            )
-            .await?;
-            for doc in docs {
-                if doc.part == cand.key.part {
-                    entry_id = doc.entry_id.clone();
-                    cand_kind = doc.kind;
+            if let Some(siblings) = plan.hot_siblings.get(&(cand.key.sid, cand.key.seq)) {
+                for h in siblings {
+                    parts_by_part
+                        .entry(h.key.part)
+                        .or_insert_with(|| (h.kind, h.entry_id.clone(), h.text.clone()));
                 }
-                parts_by_part
-                    .entry(doc.part)
-                    .or_insert((doc.kind, doc.text));
             }
-        }
-
-        // 3. Cross-source sibling gathering across all other active segments whose `sid_bitmap`
-        //    and `[min_key, max_key]` cover `(cand.key.at_ms, cand.key.sid, cand.key.seq)`.
-        let target_triple = (cand.key.at_ms, cand.key.sid, cand.key.seq);
-        for seg in &plan.active_segments {
-            if scanned_seg_id == Some(seg.id.as_str()) {
-                continue;
-            }
-            if !seg.sid_bitmap.contains(cand.key.sid) {
-                continue;
-            }
-            let seg_min = (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq);
-            let seg_max = (seg.max_key.at_ms, seg.max_key.sid, seg.max_key.seq);
-            if target_triple < seg_min || target_triple > seg_max {
-                continue;
-            }
-            if let Some(anchor_ord) =
-                find_split_sibling_anchor(objs, plan, &seg.id, target_triple, pix_cache).await?
+            if matches!(cand.source, CandidateSource::Hot)
+                && !parts_by_part.contains_key(&cand.key.part)
+                && let Some(txt) = &cand.inline_text
             {
+                parts_by_part.insert(
+                    cand.key.part,
+                    (
+                        cand.kind.unwrap_or(SearchKind::Assistant),
+                        cand.entry_id.clone(),
+                        txt.clone(),
+                    ),
+                );
+            }
+
+            // 2. If candidate comes from a specific Split, load its segment directly around `local_ord`.
+            let mut scanned_seg_id: Option<&str> = None;
+            if let CandidateSource::Split {
+                seg_id, local_ord, ..
+            } = &cand.source
+            {
+                scanned_seg_id = Some(seg_id.as_str());
                 let docs = load_split_siblings_for_ord(
                     objs,
                     codec,
                     plan,
-                    &seg.id,
-                    anchor_ord,
+                    seg_id,
+                    *local_ord,
                     cand.key.sid,
                     cand.key.seq,
                     pdc_fetches,
                     pix_cache,
                     pdc_cache,
+                    frame_cache,
                 )
                 .await?;
                 for doc in docs {
                     parts_by_part
                         .entry(doc.part)
-                        .or_insert((doc.kind, doc.text));
+                        .or_insert((doc.kind, doc.entry_id, doc.text));
                 }
             }
-        }
 
-        let mut parts: Vec<(u16, SearchKind, String)> = parts_by_part
-            .into_iter()
-            .map(|(part, (kind, text))| (part, kind, text))
-            .collect();
-
-        // Scrub all sibling parts together in ONE Scope using byte-cap `maybe_cut_text`.
-        let flags: Vec<bool> = parts
-            .iter()
-            .map(|(_, kind, text)| text.len() + 3 >= kind.cap())
-            .collect();
-        {
-            let mut scope = PikaScope::new();
-            for ((_, _, text), &cut) in parts.iter_mut().zip(&flags) {
-                scope.maybe_cut_text(text, cut);
+            // 3. Cross-source sibling gathering across all other active segments whose `sid_bitmap`
+            //    and `[min_key, max_key]` cover `(cand.key.at_ms, cand.key.sid, cand.key.seq)`.
+            let target_triple = (cand.key.at_ms, cand.key.sid, cand.key.seq);
+            for seg in &plan.active_segments {
+                if scanned_seg_id == Some(seg.id.as_str()) {
+                    continue;
+                }
+                if !seg.sid_bitmap.contains(cand.key.sid) {
+                    continue;
+                }
+                let seg_min = (seg.min_key.at_ms, seg.min_key.sid, seg.min_key.seq);
+                let seg_max = (seg.max_key.at_ms, seg.max_key.sid, seg.max_key.seq);
+                if target_triple < seg_min || target_triple > seg_max {
+                    continue;
+                }
+                if let Some(anchor_ord) =
+                    find_split_sibling_anchor(objs, plan, &seg.id, target_triple, pix_cache).await?
+                {
+                    let docs = load_split_siblings_for_ord(
+                        objs,
+                        codec,
+                        plan,
+                        &seg.id,
+                        anchor_ord,
+                        cand.key.sid,
+                        cand.key.seq,
+                        pdc_fetches,
+                        pix_cache,
+                        pdc_cache,
+                        frame_cache,
+                    )
+                    .await?;
+                    for doc in docs {
+                        parts_by_part
+                            .entry(doc.part)
+                            .or_insert((doc.kind, doc.entry_id, doc.text));
+                    }
+                }
             }
-            // Hit-scoped, fail-closed (`RFC-009` §3.3): stale-rules sibling re-redaction never
-            // projects partially scrubbed `.pdc` text; overflow is `503 scope_limit_exceeded`.
-            scope.finish()?;
+
+            let mut parts: Vec<(u16, SearchKind, Option<String>, String)> = parts_by_part
+                .into_iter()
+                .map(|(part, (kind, eid, text))| (part, kind, eid, text))
+                .collect();
+
+            // Scrub all sibling parts together in ONE Scope using byte-cap `maybe_cut_text`.
+            let flags: Vec<bool> = parts
+                .iter()
+                .map(|(_, kind, _, text)| text.len() + 3 >= kind.cap())
+                .collect();
+            {
+                let mut scope = PikaScope::new();
+                for ((_, _, _, text), &cut) in parts.iter_mut().zip(&flags) {
+                    scope.maybe_cut_text(text, cut);
+                }
+                // Hit-scoped, fail-closed (`RFC-009` §3.3): stale-rules sibling re-redaction never
+                // projects partially scrubbed `.pdc` text; overflow is `503 scope_limit_exceeded`.
+                scope.finish()?;
+            }
+
+            let scrubbed_map: BTreeMap<u16, (SearchKind, Option<String>, String)> = parts
+                .into_iter()
+                .map(|(part, kind, eid, text)| {
+                    (part, (kind, eid, text.replace([MARK_START, MARK_END], " ")))
+                })
+                .collect();
+            e.insert(scrubbed_map);
         }
 
-        let Some((_, _, scrubbed_text)) = parts
-            .into_iter()
-            .find(|(part, _, _)| *part == cand.key.part)
+        let Some((cand_kind, entry_id, scrubbed_text)) = stale_scrub_cache
+            .get(&cache_key)
+            .and_then(|m| m.get(&cand.key.part))
         else {
             return Ok(None);
         };
-        let scrubbed_text = scrubbed_text.replace([MARK_START, MARK_END], " ");
-        let tokens = tokenize(&scrubbed_text);
+        let tokens = tokenize(scrubbed_text);
         if !parsed_query_matches_tokens(q, &tokens) {
             return Ok(None);
         }
-        let marked_snippet = build_snippet(&scrubbed_text, &tokens, q, SNIPPET_TOKENS);
+        let marked_snippet = build_snippet(scrubbed_text, &tokens, q, SNIPPET_TOKENS);
         return Ok(Some(ProjectedEntry {
             key: cand.key,
             sid: cand.key.sid,
-            kind: cand_kind,
-            entry_id,
+            kind: *cand_kind,
+            entry_id: entry_id.clone(),
             marked_snippet,
         }));
     }
 
-    // Current rules_ver: fetch only the candidate's own doc.
+    // Current rules_ver: read directly from deduplicated `frame_cache` (or fetch once on miss).
     let (kind, entry_id, text) = match &cand.source {
         CandidateSource::Hot => (
             cand.kind.unwrap_or(SearchKind::Assistant),
@@ -2368,18 +2721,21 @@ async fn project_single_candidate<O: Objects, Z: ZstdCodec>(
             pdc_block,
             pdc_slot,
         } => {
-            let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
-            let mut frames = pdc.read_frames(objs, codec, *pdc_block, *pdc_block).await?;
-            let doc = frames
-                .pop()
-                .and_then(|(_, mut docs)| {
-                    let slot = *pdc_slot as usize;
-                    (slot < docs.len()).then(|| docs.swap_remove(slot))
-                })
+            let fkey = (seg_id.clone(), *pdc_block);
+            if !frame_cache.contains_key(&fkey) {
+                let pdc = get_or_open_pdc(objs, &plan.uid, seg_id, pdc_cache).await?;
+                let frames = pdc.read_frames(objs, codec, *pdc_block, *pdc_block).await?;
+                for (blk, docs) in frames {
+                    frame_cache.insert((seg_id.clone(), blk), docs);
+                }
+            }
+            let doc = frame_cache
+                .get(&fkey)
+                .and_then(|docs| docs.get(*pdc_slot as usize))
                 .ok_or_else(|| {
                     CoreError::BadRequest(format!("missing pdc slot ({pdc_block}, {pdc_slot})"))
                 })?;
-            (doc.kind, doc.entry_id, doc.text)
+            (doc.kind, doc.entry_id.clone(), doc.text.clone())
         }
     };
 
@@ -2781,34 +3137,93 @@ pub fn build_snippet(
         }
     }
 
+    // Sort matched phrase instances by `(start_pos, end_pos, phrase_idx)` so window scoring
+    // runs in strictly `O(H log H)` via monotonic two-pointer sliding windows + hoisted
+    // `sentence_starts` cursor (never `O(H^2)` on dense documents).
+    instances.sort_unstable_by_key(|&(pi, sp, ep)| (sp, ep, pi));
+
     let mut best_start = 0usize;
     let mut best_score = -1i64;
     let n_phrase = q.clauses.len().max(1);
-    let mut seen = vec![false; n_phrase];
 
-    let score_window = |start_pos: usize, seen: &mut [bool]| -> (i64, Option<(usize, usize)>) {
-        seen.fill(false);
-        let end_pos = start_pos + n_tok;
-        let mut score = 0i64;
-        let mut first = None::<usize>;
-        let mut last = 0usize;
-        for &(pi, sp, ep) in &instances {
-            let sp_u = sp as usize;
-            if sp_u >= start_pos && sp_u < end_pos {
-                score += if seen[pi] { 1 } else { 1000 };
-                seen[pi] = true;
-                if first.is_none() {
-                    first = Some(sp_u);
-                }
-                last = ep as usize + 1;
+    struct SnippetWindow {
+        left: usize,
+        right: usize,
+        counts: Vec<u32>,
+        score: i64,
+        /// Monotonic decreasing deque of `(instance_idx, ep_inclusive + 1)` inside `[left..right)`.
+        max_ep: VecDeque<(usize, usize)>,
+    }
+
+    impl SnippetWindow {
+        fn new(n_phrase: usize) -> Self {
+            Self {
+                left: 0,
+                right: 0,
+                counts: vec![0u32; n_phrase],
+                score: 0,
+                max_ep: VecDeque::new(),
             }
         }
-        (score, first.map(|f| (f, last)))
-    };
+
+        fn advance_to(
+            &mut self,
+            instances: &[(usize, u32, u32)],
+            start_pos: usize,
+            n_tok: usize,
+        ) -> (i64, Option<(usize, usize)>) {
+            let end_pos = start_pos.saturating_add(n_tok);
+            while self.right < instances.len() && (instances[self.right].1 as usize) < end_pos {
+                let (pi, _, ep) = instances[self.right];
+                if self.counts[pi] == 0 {
+                    self.score += 1000;
+                } else {
+                    self.score += 1;
+                }
+                self.counts[pi] += 1;
+                let ep_excl = ep as usize + 1;
+                while self.max_ep.back().is_some_and(|&(_, v)| v <= ep_excl) {
+                    self.max_ep.pop_back();
+                }
+                self.max_ep.push_back((self.right, ep_excl));
+                self.right += 1;
+            }
+            while self.left < self.right && (instances[self.left].1 as usize) < start_pos {
+                let (pi, _, _) = instances[self.left];
+                self.counts[pi] -= 1;
+                if self.counts[pi] == 0 {
+                    self.score -= 1000;
+                } else {
+                    self.score -= 1;
+                }
+                if self.max_ep.front().is_some_and(|&(idx, _)| idx == self.left) {
+                    self.max_ep.pop_front();
+                }
+                self.left += 1;
+            }
+            let span = (self.left < self.right).then(|| {
+                let first = instances[self.left].1 as usize;
+                let last = self.max_ep.front().map_or(first, |&(_, v)| v);
+                (first, last)
+            });
+            (self.score, span)
+        }
+    }
+
+    let mut hit_win = SnippetWindow::new(n_phrase);
+    let mut sent_win = SnippetWindow::new(n_phrase);
+    let mut sent_idx = 0usize;
+    let mut prev_sp = None::<usize>;
+    let mut prev_sent = None::<usize>;
 
     for &(_, sp, _) in &instances {
         let sp_u = sp as usize;
-        let (sc, span) = score_window(sp_u, &mut seen);
+        if prev_sp == Some(sp_u) {
+            continue;
+        }
+        prev_sp = Some(sp_u);
+
+        let (sc, span) = hit_win.advance_to(&instances, sp_u, n_tok);
         let adj = if let Some((first, last)) = span {
             let span_len = last.saturating_sub(first);
             let mut a = first as isize - ((n_tok as isize - span_len as isize) / 2);
@@ -2825,13 +3240,13 @@ pub fn build_snippet(
         }
 
         if n_doc > n_tok {
-            let mut jj = 0usize;
-            while jj + 1 < sentence_starts.len() && sentence_starts[jj + 1] <= sp_u {
-                jj += 1;
+            while sent_idx + 1 < sentence_starts.len() && sentence_starts[sent_idx + 1] <= sp_u {
+                sent_idx += 1;
             }
-            let sent_start = sentence_starts[jj];
-            if sent_start < sp_u {
-                let (mut ssc, _) = score_window(sent_start, &mut seen);
+            let sent_start = sentence_starts[sent_idx];
+            if sent_start < sp_u && prev_sent != Some(sent_start) {
+                prev_sent = Some(sent_start);
+                let (mut ssc, _) = sent_win.advance_to(&instances, sent_start, n_tok);
                 ssc += if sent_start == 0 { 120 } else { 100 };
                 if ssc > best_score {
                     best_score = ssc;

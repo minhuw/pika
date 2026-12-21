@@ -16,8 +16,9 @@ use super::rollup::{
 use super::state::recompute_session_meta_fields;
 use crate::catalog::{self, SessionCatalogRow, SessionLinkRow, StreamToolCallRow};
 use crate::pdx::{LastLlmTiming, SessionFoldCheckpoint};
-use crate::pricing::{ESTIMATED, UNPRICED};
+use crate::pricing::{ESTIMATED, PriceTable, UNPRICED};
 use crate::redact;
+use crate::reprice::price_assistant_call;
 use crate::search_seam::{self, DocDraft, Retraction, SearchDoc, SearchKind};
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, ZstdCodec};
@@ -134,7 +135,7 @@ fn push_search_doc(
     });
 }
 
-/// Folds newly appended session lines inside `Meta::tx`.
+/// Folds newly appended session lines inside `Meta::tx` without inline price estimation.
 pub fn fold_session_lines(
     tx: &mut dyn MetaTx,
     codec: &dyn ZstdCodec,
@@ -144,10 +145,28 @@ pub fn fold_session_lines(
     lines: &[&ExtractedLine],
     now_ms: i64,
 ) -> CoreResult<()> {
+    fold_session_lines_with_prices(tx, codec, stream_id, meta_json, fold, lines, now_ms, None)
+}
+
+/// Folds newly appended session lines inside `Meta::tx`, optionally pricing newly folded
+/// non-`RECORDED` assistant calls inline against `prices` so steady-state ingest skips
+/// full-session `reprice_session` rewrites.
+#[allow(clippy::too_many_arguments)]
+pub fn fold_session_lines_with_prices(
+    tx: &mut dyn MetaTx,
+    codec: &dyn ZstdCodec,
+    stream_id: i64,
+    meta_json: Option<&str>,
+    fold: &mut SessionFoldCheckpoint,
+    lines: &[&ExtractedLine],
+    now_ms: i64,
+    prices: Option<&PriceTable>,
+) -> CoreResult<()> {
     let sid_u32 = u32::try_from(stream_id)
         .map_err(|_| CoreError::Internal(anyhow!("stream_id {stream_id} exceeds u32")))?;
     let prev_parent = fold.parent_session_id.clone();
     let prev_recorded_cost = fold.recorded_cost;
+    let mut inline_estimated_delta = 0.0f64;
     let was_dream_link = dream_link_json(fold.link.as_deref());
     let mut in_dream = catalog::is_session_dream(tx, stream_id)?;
 
@@ -292,19 +311,30 @@ pub fn fold_session_lines(
                     let day = utc_day_ms(at_val);
                     activity_days.insert(day);
                     let model_key = model.as_deref().unwrap_or("");
+                    let (eff_cost, eff_pricing_state) = match prices {
+                        Some(table) => price_assistant_call(
+                            table,
+                            model.as_deref(),
+                            *tokens,
+                            *recorded_cost,
+                            *pricing_state,
+                        ),
+                        None => (*recorded_cost, *pricing_state),
+                    };
+                    inline_estimated_delta += eff_cost - *recorded_cost;
                     let delta = SessionDayAgg {
                         requests: 1,
                         input: tokens[0],
                         output: tokens[1],
                         cache_read: tokens[2],
                         cache_write: tokens[3],
-                        cost: *recorded_cost,
-                        estimated_cost: if *pricing_state == ESTIMATED as u8 {
-                            *recorded_cost
+                        cost: eff_cost,
+                        estimated_cost: if eff_pricing_state == ESTIMATED as u8 {
+                            eff_cost
                         } else {
                             0.0
                         },
-                        unpriced_requests: i64::from(*pricing_state == UNPRICED as u8),
+                        unpriced_requests: i64::from(eff_pricing_state == UNPRICED as u8),
                         completed: i64::from(outcome == OUTCOME_COMPLETED),
                         failed: i64::from(outcome == OUTCOME_FAILED),
                         aborted: i64::from(outcome == OUTCOME_ABORTED),
@@ -322,8 +352,8 @@ pub fn fold_session_lines(
                         day,
                         model: model.clone(),
                         tokens: *tokens,
-                        prev_cost: *recorded_cost,
-                        pricing_state: *pricing_state,
+                        prev_cost: eff_cost,
+                        pricing_state: eff_pricing_state,
                     });
                 }
 
@@ -687,7 +717,7 @@ pub fn fold_session_lines(
     .unwrap_or(0);
     let is_new_session =
         !tx.exists("SELECT 1 FROM sessions WHERE sid = ?1", sql_params!(stream_id))?;
-    let recorded_cost_delta = fold.recorded_cost - prev_recorded_cost;
+    let cost_delta = (fold.recorded_cost - prev_recorded_cost) + inline_estimated_delta;
     catalog::upsert_session_with_cost_delta(
         tx,
         &SessionCatalogRow {
@@ -712,7 +742,7 @@ pub fn fold_session_lines(
             output: fold.tokens[1],
             cache_read: fold.tokens[2],
             cache_write: fold.tokens[3],
-            cost: fold.recorded_cost,
+            cost: (fold.recorded_cost + inline_estimated_delta).max(0.0),
             parent_session_id: fold.parent_session_id.clone(),
             link: fold.link.clone(),
             is_child_link: fold.is_child_link,
@@ -721,7 +751,7 @@ pub fn fold_session_lines(
             repository: fold.repository.clone(),
             price_gen,
         },
-        recorded_cost_delta,
+        cost_delta,
     )?;
 
     if !new_models.is_empty() {

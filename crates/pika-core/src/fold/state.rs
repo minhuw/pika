@@ -126,23 +126,54 @@ impl FoldState {
         }
         let mut encoded = crate::pdx::encode_fold_checkpoint(&self.to_checkpoint())?;
         if encoded.len() >= FOLD_MAX_BYTES {
-            // Emergency trim of spillable inline turn text and link JSON if needed.
-            if let Self::Session(s) = self {
-                if let Some(turn) = &mut s.open_turn {
-                    if turn.user_text_spill.is_some() {
-                        turn.user_text.clear();
-                    } else {
-                        turn.user_text = cut_chars(&turn.user_text, 200).to_owned();
+            // Emergency trim of spillable inline turn text / link JSON or Herder open_steps.
+            match self {
+                Self::Session(s) => {
+                    if let Some(turn) = &mut s.open_turn {
+                        if turn.user_text_spill.is_some() {
+                            turn.user_text.clear();
+                        } else {
+                            turn.user_text = cut_chars(&turn.user_text, 200).to_owned();
+                        }
+                        turn.final_text = None;
                     }
-                    turn.final_text = None;
-                }
-                encoded =
-                    crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(s.clone()))?;
-                if encoded.len() >= FOLD_MAX_BYTES {
-                    s.link = None;
                     encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(
                         s.clone(),
                     ))?;
+                    if encoded.len() >= FOLD_MAX_BYTES {
+                        s.link = None;
+                        encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Session(
+                            s.clone(),
+                        ))?;
+                    }
+                }
+                Self::Herder(h) => {
+                    // 1. Evict any non-running (completed/failed/stopped) steps first.
+                    h.open_steps.retain(|st| st.status == "running");
+                    encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Herder(
+                        h.clone(),
+                    ))?;
+                    // 2. If concurrent running steps still exceed 16 KiB, evict oldest open_steps
+                    //    (complete step state remains authoritative in `herder_steps` SQLite table).
+                    while encoded.len() >= FOLD_MAX_BYTES && !h.open_steps.is_empty() {
+                        let drop_n = (h.open_steps.len() / 2).max(1);
+                        h.open_steps.drain(..drop_n);
+                        encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Herder(
+                            h.clone(),
+                        ))?;
+                    }
+                    // 3. Final defensive bound on run-level strings if open_steps is already empty.
+                    if encoded.len() >= FOLD_MAX_BYTES {
+                        if let Some(t) = &mut h.title {
+                            *t = cut_chars(t, 200).to_owned();
+                        }
+                        if let Some(rp) = &mut h.repo_path {
+                            *rp = cut_chars(rp, 200).to_owned();
+                        }
+                        encoded = crate::pdx::encode_fold_checkpoint(&PdxFoldCheckpoint::Herder(
+                            h.clone(),
+                        ))?;
+                    }
                 }
             }
         }

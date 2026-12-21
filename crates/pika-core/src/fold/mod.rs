@@ -46,7 +46,7 @@ pub use rollup::{
     pack_priced_calls_chunks, peek_priced_calls_count, plausible_timing_val,
     priced_call_tuple_raw_len,
 };
-pub use session::{fold_session_lines, retract_dream_subtree};
+pub use session::{fold_session_lines, fold_session_lines_with_prices, retract_dream_subtree};
 pub use state::{
     FoldState, compute_herder_project_key, compute_herder_repo, compute_session_kind,
     compute_session_project, compute_session_project_for_kind, compute_session_project_key,

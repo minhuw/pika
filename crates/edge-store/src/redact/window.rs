@@ -2503,4 +2503,87 @@ mod tests {
         assert!(known.may_change("look at super_custom_echo_val here"));
         assert!(!known.may_change("totally unrelated benign line"));
     }
+
+    #[test]
+    fn aho_corasick_rules_and_known_echoes_equivalence_and_scaling() {
+        // 1. Mixed-case fold markers, exact markers, CJK markers, PEM blocks, and KEEP_SPAN images.
+        let mut scope = crate::redact::Scope::with_rules(&STD_RULES);
+        let mut mixed = String::from(
+            "AuThOrIzAtIoN: bEaReR AbCdEfGh12345678\n\
+             密码：MySecretPwd99\n\
+             img=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\n\
+             key=sk-ant-api03-abcdef1234567890ABCDEF1234567890\n",
+        );
+        scope.text(&mut mixed);
+        scope.finish().unwrap();
+        assert!(mixed.contains("[REDACTED:TOKEN]"));
+        assert!(mixed.contains("[REDACTED:PASSWORD]"));
+        assert!(mixed.contains("[REDACTED:API_KEY]"));
+        assert!(mixed.contains("data:image/png;base64,iVBORw0KGgo"));
+        assert!(!mixed.contains("AbCdEfGh12345678"));
+        assert!(!mixed.contains("MySecretPwd99"));
+        assert!(!mixed.contains("sk-ant-api03-abcdef1234567890ABCDEF1234567890"));
+
+        // 2. Shared >64-byte prefix bucket verification, overlapping echo precedence, and stands_alone.
+        let shared_64 = "P".repeat(64);
+        let secret_a = format!("{shared_64}_suffix_alpha_9999");
+        let secret_b = format!("{shared_64}_suffix_bravo_8888");
+        let decoy = format!("{shared_64}_not_a_secret_0000");
+        let short_ov = "tok_overlap_1234";
+        let long_ov = "tok_overlap_1234_extended";
+
+        let mut known = Known::new(&STD_RULES);
+        known.learn(&secret_a, "SECRET");
+        known.learn(&secret_a, "API_KEY"); // duplicate O(1) dedup preserves first kind
+        known.learn(&secret_b, "TOKEN");
+        known.learn(short_ov, "SECRET");
+        known.learn(long_ov, "API_KEY");
+        assert_eq!(known.entries().len(), 4);
+
+        let echo_text = format!(
+            "first={secret_a} second={secret_b} decoy={decoy} \
+             embedded=x{short_ov}y standalone={short_ov} longer={long_ov}"
+        );
+        let mut found = Vec::new();
+        append_known_echoes(&echo_text, &[], &known, None, None, None, &mut found);
+        let merged = first_and_longest(found);
+        assert_eq!(merged.len(), 4);
+        assert_eq!((&echo_text[merged[0].start..merged[0].end], merged[0].kind), (secret_a.as_str(), "SECRET"));
+        assert_eq!((&echo_text[merged[1].start..merged[1].end], merged[1].kind), (secret_b.as_str(), "TOKEN"));
+        assert_eq!((&echo_text[merged[2].start..merged[2].end], merged[2].kind), (short_ov, "SECRET"));
+        assert_eq!((&echo_text[merged[3].start..merged[3].end], merged[3].kind), (long_ov, "API_KEY"));
+
+        // 3. Scaling: 400 learned secrets across a 128 KiB document via Pass-2 Aho-Corasick.
+        let mut big_known = Known::new(&STD_RULES);
+        let secrets: Vec<String> = (0..400)
+            .map(|i| format!("echo_secret_val_{i:04}_xyz987"))
+            .collect();
+        for s in &secrets {
+            big_known.learn(s, "SECRET");
+        }
+        let filler = "ordinary log line without credentials or markers 0123456789\n";
+        let mut doc = String::with_capacity(131_072);
+        let mut inserted = 0usize;
+        while doc.len() < 128 * 1024 {
+            doc.push_str(filler);
+            if inserted < secrets.len() && doc.len() / 320 > inserted {
+                doc.push_str(" seen=");
+                doc.push_str(&secrets[inserted]);
+                doc.push('\n');
+                inserted += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(doc.len());
+        let t0 = std::time::Instant::now();
+        super::super::rules::scrub_large_plain_text_into(&doc, &big_known, &mut out).unwrap();
+        let elapsed = t0.elapsed();
+        let scrubbed = String::from_utf8(out).unwrap();
+        for s in &secrets[..inserted] {
+            assert!(!scrubbed.contains(s.as_str()), "echo {s} leaked");
+        }
+        assert!(
+            elapsed.as_secs_f64() < 5.0,
+            "Aho-Corasick 400-secret x 128 KiB scrub unexpectedly slow: {elapsed:?}"
+        );
+    }
 }

@@ -493,6 +493,7 @@ dependencies = [
 name = "edge-store"
 version = "0.4.1"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64ct",
  "regex",

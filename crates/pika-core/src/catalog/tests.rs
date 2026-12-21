@@ -187,6 +187,20 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_bot_webhook_deliveries_node",
         "idx_bot_runs_bot",
         "idx_bot_needs_bot",
+        "idx_session_models_sid",
+        "idx_session_day_sid",
+        "idx_session_activity_day_sid",
+        "idx_tool_day_sid",
+        "idx_session_commands_sid",
+        "idx_stream_tool_calls_memory",
+        "idx_relay_mailbox_session_seq",
+        "idx_relay_mailbox_sent_at",
+        "idx_relay_mailbox_room",
+        "idx_bot_webhook_deliveries_expires",
+        "idx_segments_object",
+        "idx_segments_sidecar",
+        "idx_tail_chunks_staged_object",
+        "idx_retired_objects_prefix_key",
     ] {
         assert!(indexes.contains(idx), "missing index {idx}");
     }

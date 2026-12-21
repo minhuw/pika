@@ -126,27 +126,47 @@ pub fn fold_herder_lines(
                     let pos = fold.open_steps.iter().position(|s| s.key == st.key);
                     let mut step = match pos {
                         Some(idx) => fold.open_steps[idx].clone(),
-                        None => {
-                            fold.step_count = fold.step_count.saturating_add(1);
-                            HerderStepCheckpoint {
-                                key: st.key.clone(),
-                                id: None,
-                                task: None,
-                                role: None,
-                                label: None,
-                                phase: None,
-                                status: String::new(),
-                                attempts: 0,
-                                launch: None,
-                                session_id: None,
-                                session_file: None,
-                                commit_sha: None,
-                                error: None,
-                                started_at: None,
-                                ended_at: None,
-                                first_seq: f.seq,
+                        None => match catalog::get_herder_step(tx, stream_id, &st.key)? {
+                            Some(existing) => HerderStepCheckpoint {
+                                key: existing.key,
+                                id: existing.id,
+                                task: existing.task,
+                                role: existing.role,
+                                label: existing.label,
+                                phase: existing.phase,
+                                status: existing.status,
+                                attempts: existing.attempts,
+                                launch: existing.launch,
+                                session_id: existing.session_id,
+                                session_file: existing.session_file,
+                                commit_sha: existing.commit_sha,
+                                error: existing.error,
+                                started_at: existing.started_at,
+                                ended_at: existing.ended_at,
+                                first_seq: u32::try_from(existing.first_seq).unwrap_or(f.seq),
+                            },
+                            None => {
+                                fold.step_count = fold.step_count.saturating_add(1);
+                                HerderStepCheckpoint {
+                                    key: st.key.clone(),
+                                    id: None,
+                                    task: None,
+                                    role: None,
+                                    label: None,
+                                    phase: None,
+                                    status: String::new(),
+                                    attempts: 0,
+                                    launch: None,
+                                    session_id: None,
+                                    session_file: None,
+                                    commit_sha: None,
+                                    error: None,
+                                    started_at: None,
+                                    ended_at: None,
+                                    first_seq: f.seq,
+                                }
                             }
-                        }
+                        },
                     };
                     if st.session_id.is_some() {
                         step.session_id = st.session_id.clone();
@@ -203,9 +223,15 @@ pub fn fold_herder_lines(
                             first_seq: i64::from(step.first_seq),
                         },
                     )?;
-                    match pos {
-                        Some(idx) => fold.open_steps[idx] = step,
-                        None => fold.open_steps.push(step),
+                    if st.kind == "step.started" {
+                        match pos {
+                            Some(idx) => fold.open_steps[idx] = step,
+                            None => fold.open_steps.push(step),
+                        }
+                    } else if let Some(idx) = pos {
+                        // Terminal step (`step.completed` / `step.failed`) is persisted in
+                        // `herder_steps`; evict from checkpoint so `streams.fold` stays < 16 KiB.
+                        fold.open_steps.remove(idx);
                     }
                 }
             }

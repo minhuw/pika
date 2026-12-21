@@ -3,6 +3,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -16,17 +18,18 @@ use crate::object_writer::{BufferedObjectWriter, SlabPool};
 use crate::search_seam::{DocKey, SearchKind};
 use crate::traits::{
     Clock, IdGen, IntentSink, IntentUploadSink, Meta, MetaIntentSink, MetaRead, MetaReadExt,
-    MetaTx, Objects, ZstdCodec, put_object_bytes,
+    MetaTx, Objects, ZstdCodec,
 };
 use crate::util::serde_b64;
 use crate::{CoreError, CoreResult, EngineConfig, index_triplet_keys, sql_params};
 
 use super::ValidatedPdcReader;
 use super::codec::{
-    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PixReader, SplitInputDoc,
-    StreamingPdcWriter, StreamingTermPostingWriter, TermMeta, TermMetaSSTable, decode_ppos_block,
-    decode_posting_block, decode_skip_table, finalize_pix_streaming, is_doc_dead,
-    write_split_triplet,
+    DictStreamCursor, DocMeta, META_PAGE_DOCS, PdcDoc, PixReader, SKIP_ENTRY_BYTES, SkipEntry,
+    SplitInputDoc, SplitInputDocRef, StreamedDictSource, StreamingPdcWriter,
+    StreamingTermPostingWriter, TermMeta, TermMetaSSTable, decode_ppos_block,
+    decode_posting_block, decode_skip_table, finalize_pix_streaming_dict, is_doc_dead,
+    stream_write_split_triplet,
 };
 
 fn downcast_core_err(err: anyhow::Error) -> CoreError {
@@ -345,7 +348,7 @@ pub async fn plan_tombstone_rewrites(
             continue;
         }
         let (pix_key, _, _) = index_triplet_keys(uid, &seg.id);
-        let mut pix = match PixReader::open(objs, &pix_key).await.map_err(CoreError::from) {
+        let pix = match PixReader::open(objs, &pix_key).await.map_err(CoreError::from) {
             Ok(p) => p,
             Err(CoreError::NotFound(_)) => continue,
             Err(e) => return Err(e),
@@ -355,7 +358,11 @@ pub async fn plan_tombstone_rewrites(
         let mut needs_rewrite = false;
 
         'pages: for page_idx in 0..page_count {
-            let page = match pix.get_meta_page(objs, page_idx).await.map_err(CoreError::from) {
+            let page = match pix
+                .read_meta_page_uncached(objs, page_idx)
+                .await
+                .map_err(CoreError::from)
+            {
                 Ok(p) => p,
                 Err(CoreError::NotFound(_)) => {
                     needs_rewrite = false;
@@ -363,7 +370,7 @@ pub async fn plan_tombstone_rewrites(
                 }
                 Err(e) => return Err(e),
             };
-            for m in page {
+            for m in &page {
                 let dead_by_upto = dead_upto_map
                     .get(&m.sid)
                     .is_some_and(|&(upto_seq, dead_gen)| {
@@ -503,11 +510,10 @@ pub fn plan_flush_hot_tx(
     let start_hot_seq =
         i64::try_from(catalog::get_u64_setting(tx, SETTING_FLUSHED_HOT_SEQ)?.unwrap_or(0))?;
     let lease_gen = catalog::get_u64_setting(tx, SETTING_TOMBSTONE_GEN)?.unwrap_or(0);
-    let budget = byte_budget_override.unwrap_or(if force_all {
-        usize::MAX
-    } else {
-        cfg.flush_hot_bytes
-    });
+    // Never bypass `cfg.flush_hot_bytes` with `usize::MAX` even when `force_all = true`, so
+    // poison-job half-splitting and bounded flush loops stay effective under large backlogs.
+    let _ = force_all;
+    let budget = byte_budget_override.unwrap_or(cfg.flush_hot_bytes).max(1);
     let max_docs = max_docs_override.unwrap_or(cfg.max_split_docs).max(1);
     let rows = catalog::list_search_hot_after(tx, start_hot_seq, budget, max_docs)?;
     finish_plan_flush_hot_tx(tx, cfg, now_ms, id_gen, start_hot_seq, lease_gen, rows)
@@ -577,14 +583,33 @@ fn finish_plan_flush_hot_tx(
     }))
 }
 
-/// Stage 2 (`execute_flush_hot`, pure `Objects` + CPU, zero `Meta`):
-/// deduplicates `plan.rows` by `DocKey`, builds `.pix`/`.ppos`/`.pdc`, emits 3 `ObjectIntentRow`s
-/// via `on_intent` BEFORE uploading objects, and returns [`FlushHotOutcome`].
+fn search_hot_to_input_doc_ref(row: &SearchHotRow) -> CoreResult<SplitInputDocRef<'_, SearchKind>> {
+    let kind = SearchKind::from_u8(row.kind)
+        .map_err(|e| CoreError::BadRequest(format!("invalid search_hot kind: {e}")))?;
+    Ok(SplitInputDocRef {
+        key: DocKey {
+            at_ms: row.at_ms,
+            sid: row.sid,
+            seq: row.seq,
+            part: row.part,
+        },
+        kind,
+        entry_id: row.entry_id.as_deref(),
+        rules_ver: row.rules_ver,
+        text: &row.text,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_flush_hot<O, I>(
+async fn execute_flush_hot_docs<O, I, D>(
     cfg: &EngineConfig,
     uid: &str,
-    plan: &FlushHotPlan,
+    lease_id: String,
+    start_hot_seq: i64,
+    max_hot_seq: i64,
+    lease_gen: u64,
+    has_more: bool,
+    docs: Vec<D>,
     objs: &O,
     codec: &dyn ZstdCodec,
     clock: &dyn Clock,
@@ -594,15 +619,9 @@ pub async fn execute_flush_hot<O, I>(
 where
     O: Objects,
     I: IntentSink,
+    D: super::codec::SplitDocInput,
 {
     let split_ulid = id_gen.next_ulid(clock.now_ms());
-    let mut by_key: BTreeMap<[u8; 18], SplitInputDoc<SearchKind>> = BTreeMap::new();
-    for row in &plan.rows {
-        let doc = search_hot_to_input_doc(row.clone())?;
-        by_key.insert(doc.key.to_be_bytes(), doc);
-    }
-    let docs: Vec<SplitInputDoc<SearchKind>> = by_key.into_values().collect();
-    let built = write_split_triplet(codec, docs)?;
     let (pix_key, ppos_key, pdc_key) = index_triplet_keys(uid, &split_ulid);
     let intent_exp = clock.now_ms() + cfg.intent_ttl_ms;
 
@@ -627,35 +646,123 @@ where
         .await?;
 
     let upload_sink = IntentUploadSink::new(on_intents, intent_exp);
+    let pool = SlabPool::global();
+    let streamed = stream_write_split_triplet(
+        objs,
+        codec,
+        pool,
+        pix_key,
+        ppos_key,
+        pdc_key,
+        &upload_sink,
+        docs,
+    )
+    .await?;
 
-    let pix_bytes = u64::try_from(built.pix_bytes.len())?;
-    let ppos_bytes = u64::try_from(built.ppos_bytes.len())?;
-    let pdc_bytes = u64::try_from(built.pdc_bytes.len())?;
-    let total_bytes = pix_bytes + ppos_bytes + pdc_bytes;
-    put_object_bytes(objs, &pix_key, built.pix_bytes, &upload_sink).await?;
-    put_object_bytes(objs, &ppos_key, built.ppos_bytes, &upload_sink).await?;
-    put_object_bytes(objs, &pdc_key, built.pdc_bytes, &upload_sink).await?;
-
+    let total_bytes = streamed.pix_bytes + streamed.ppos_bytes + streamed.pdc_bytes;
     Ok(FlushHotOutcome {
-        lease_id: plan.lease_id.clone(),
-        start_hot_seq: plan.start_hot_seq,
-        max_hot_seq: plan.max_hot_seq,
+        lease_id,
+        start_hot_seq,
+        max_hot_seq,
         segment: IndexSegmentRow {
             id: split_ulid,
             byte_size: total_bytes,
-            pix_bytes,
-            ppos_bytes,
-            pdc_bytes,
-            min_key: built.min_key,
-            max_key: built.max_key,
-            docs: built.doc_count,
-            tokens: built.total_tokens,
-            sid_bitmap: built.sid_bitmap_bytes,
-            rules_ver: built.min_rules_ver,
-            built_gen: plan.lease_gen,
+            pix_bytes: streamed.pix_bytes,
+            ppos_bytes: streamed.ppos_bytes,
+            pdc_bytes: streamed.pdc_bytes,
+            min_key: streamed.min_key,
+            max_key: streamed.max_key,
+            docs: streamed.doc_count,
+            tokens: streamed.total_tokens,
+            sid_bitmap: streamed.sid_bitmap_bytes,
+            rules_ver: streamed.min_rules_ver,
+            built_gen: lease_gen,
         },
-        has_more: plan.has_more,
+        has_more,
     })
+}
+
+/// Stage 2 (`execute_flush_hot`, pure `Objects` + CPU, zero `Meta`):
+/// deduplicates `plan.rows` by `DocKey` without cloning row text, streams `.pdc`/`.ppos`/`.pix`
+/// directly into `Objects` after registering 3 `ObjectIntentRow`s, and returns [`FlushHotOutcome`].
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_flush_hot<O, I>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: &FlushHotPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    on_intents: &I,
+) -> CoreResult<FlushHotOutcome>
+where
+    O: Objects,
+    I: IntentSink,
+{
+    let mut by_key: BTreeMap<[u8; 18], SplitInputDocRef<'_, SearchKind>> = BTreeMap::new();
+    for row in &plan.rows {
+        let doc = search_hot_to_input_doc_ref(row)?;
+        by_key.insert(doc.key.to_be_bytes(), doc);
+    }
+    let docs: Vec<SplitInputDocRef<'_, SearchKind>> = by_key.into_values().collect();
+    execute_flush_hot_docs(
+        cfg,
+        uid,
+        plan.lease_id.clone(),
+        plan.start_hot_seq,
+        plan.max_hot_seq,
+        plan.lease_gen,
+        plan.has_more,
+        docs,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        on_intents,
+    )
+    .await
+}
+
+/// Owned Stage-2 variant consuming `plan.rows` by value so row text buffers are freed as `.pdc`
+/// frames stream out.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_flush_hot_owned<O, I>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: FlushHotPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    on_intents: &I,
+) -> CoreResult<FlushHotOutcome>
+where
+    O: Objects,
+    I: IntentSink,
+{
+    let mut by_key: BTreeMap<[u8; 18], SplitInputDoc<SearchKind>> = BTreeMap::new();
+    for row in plan.rows {
+        let doc = search_hot_to_input_doc(row)?;
+        by_key.insert(doc.key.to_be_bytes(), doc);
+    }
+    let docs: Vec<SplitInputDoc<SearchKind>> = by_key.into_values().collect();
+    execute_flush_hot_docs(
+        cfg,
+        uid,
+        plan.lease_id,
+        plan.start_hot_seq,
+        plan.max_hot_seq,
+        plan.lease_gen,
+        plan.has_more,
+        docs,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        on_intents,
+    )
+    .await
 }
 
 /// Stage 3 (`commit_flush_hot_tx`, pure `MetaTx`, zero `Objects`):
@@ -717,7 +824,8 @@ pub async fn flush_search_hot(
     let result = async {
         let intent_sink = MetaIntentSink(meta);
         let outcome =
-            execute_flush_hot(cfg, uid, &plan, objs, codec, clock, id_gen, &intent_sink).await?;
+            execute_flush_hot_owned(cfg, uid, plan, objs, codec, clock, id_gen, &intent_sink)
+                .await?;
         let commit_now = clock.now_ms();
         let info = meta
             .tx(|tx| Ok(commit_flush_hot_tx(tx, uid, &outcome, commit_now)?))
@@ -737,6 +845,358 @@ pub async fn flush_search_hot(
 
 const MERGE_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const MERGE_PDC_BATCH_FRAMES: u32 = 8;
+/// Spill compaction SSTable dictionary bytes to a temporary intent-protected object once in-RAM
+/// buffered bytes cross `2 MiB` so large merges stay safely within 128 MiB Worker RAM.
+const COMPACT_DICT_SPILL_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+const COMPACT_DICT_SPILL_CHUNK_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn index_dict_spill_key(uid: &str, out_ulid: &str) -> String {
+    format!("u/{uid}/idx/{out_ulid}.dict.tmp")
+}
+
+#[derive(Clone, Default)]
+struct SharedDictBuf {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Write for SharedDictBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf
+            .lock()
+            .expect("compact dict buffer mutex poisoned")
+            .extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DictSpillState {
+    spill_key: String,
+    threshold_bytes: usize,
+    writer: Option<BufferedObjectWriter>,
+    tail_20: Vec<u8>,
+}
+
+impl DictSpillState {
+    fn new(spill_key: String, threshold_bytes: usize) -> Self {
+        Self {
+            spill_key,
+            threshold_bytes,
+            writer: None,
+            tail_20: Vec::with_capacity(20),
+        }
+    }
+
+    fn update_tail(&mut self, chunk: &[u8]) {
+        if chunk.len() >= 20 {
+            self.tail_20.clear();
+            self.tail_20.extend_from_slice(&chunk[chunk.len() - 20..]);
+        } else if !chunk.is_empty() {
+            let keep = 20usize.saturating_sub(chunk.len());
+            if self.tail_20.len() > keep {
+                let drop_n = self.tail_20.len() - keep;
+                self.tail_20.drain(..drop_n);
+            }
+            self.tail_20.extend_from_slice(chunk);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_spill<O, I>(
+        &mut self,
+        shared: &SharedDictBuf,
+        objs: &O,
+        pool: &SlabPool,
+        on_intents: &I,
+        intent_exp: i64,
+        upload_sink: &IntentUploadSink<'_, I>,
+    ) -> CoreResult<()>
+    where
+        O: Objects,
+        I: IntentSink,
+    {
+        let chunk = {
+            let mut guard = shared.buf.lock().expect("compact dict buffer mutex poisoned");
+            let len = guard.len();
+            let should_flush = match self.writer {
+                None => len > self.threshold_bytes,
+                Some(_) => len >= COMPACT_DICT_SPILL_CHUNK_BYTES,
+            };
+            if !should_flush {
+                return Ok(());
+            }
+            std::mem::take(&mut *guard)
+        };
+        if self.writer.is_none() {
+            on_intents
+                .register_intents(&[ObjectIntentRow {
+                    key: self.spill_key.clone(),
+                    upload_id: None,
+                    expires_at: intent_exp,
+                }])
+                .await?;
+            self.writer = Some(BufferedObjectWriter::new(self.spill_key.clone(), pool));
+        }
+        self.update_tail(&chunk);
+        self.writer
+            .as_mut()
+            .expect("spill writer initialized")
+            .write(objs, &chunk, upload_sink)
+            .await?;
+        Ok(())
+    }
+
+    async fn finish<O, I>(
+        mut self,
+        shared: SharedDictBuf,
+        objs: &O,
+        upload_sink: &IntentUploadSink<'_, I>,
+    ) -> CoreResult<(StreamedDictSource, Option<String>)>
+    where
+        O: Objects,
+        I: IntentSink,
+    {
+        let rem = std::mem::take(&mut *shared.buf.lock().expect("compact dict buffer mutex poisoned"));
+        if let Some(mut writer) = self.writer.take() {
+            if !rem.is_empty() {
+                self.update_tail(&rem);
+                writer.write(objs, &rem, upload_sink).await?;
+            }
+            let byte_len = writer.finish(objs).await?;
+            if self.tail_20.len() < 20 {
+                return Err(CoreError::Internal(anyhow::anyhow!(
+                    "spilled sstable shorter than 20-byte trailer"
+                )));
+            }
+            let index_rel_off = u64::from_le_bytes(self.tail_20[0..8].try_into().unwrap());
+            let spill_key = self.spill_key;
+            Ok((
+                StreamedDictSource::SpilledObject {
+                    key: spill_key.clone(),
+                    byte_len,
+                    index_rel_off,
+                },
+                Some(spill_key),
+            ))
+        } else {
+            Ok((StreamedDictSource::InMemory(rem), None))
+        }
+    }
+}
+
+/// Block-by-block streaming cursor for one input segment's postings & positions for a single term.
+/// Exploits the Phase-A invariant that surviving `new_ord` values within any single input segment
+/// are strictly monotonic, enabling `O(128)`-doc K-way streaming merge without buffering positions.
+struct TermSourceStream {
+    input_idx: usize,
+    tmeta: TermMeta,
+    skips: Vec<SkipEntry>,
+    blocks_base: u64,
+    next_block_idx: usize,
+    prev_last_ord: Option<u32>,
+    cur_docs: Vec<(u32, Vec<u32>)>,
+    cur_pos: usize,
+}
+
+impl TermSourceStream {
+    async fn open(
+        input_idx: usize,
+        tmeta: TermMeta,
+        objs: &impl Objects,
+        pix_reader: &mut SequentialRangeReader,
+        ppos_reader: &mut SequentialRangeReader,
+        ord_map: &[u32],
+    ) -> CoreResult<Option<Self>> {
+        if tmeta.post_range.start > tmeta.post_range.end
+            || tmeta.ppos_range.start > tmeta.ppos_range.end
+            || tmeta.ppos_range.end > ppos_reader.total_end
+        {
+            return Err(CoreError::BadRequest(
+                "merge term posting/ppos range out of bounds".into(),
+            ));
+        }
+        let header_end = tmeta
+            .post_range
+            .start
+            .checked_add(4)
+            .ok_or_else(|| CoreError::BadRequest("merge skip header overflow".into()))?;
+        if header_end > tmeta.post_range.end {
+            return Err(CoreError::BadRequest("truncated merge posting skip_count".into()));
+        }
+        let hdr = pix_reader
+            .read_range(objs, tmeta.post_range.start, header_end)
+            .await?;
+        let skip_count = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as u64;
+        let table_bytes = skip_count
+            .checked_mul(SKIP_ENTRY_BYTES as u64)
+            .and_then(|n| n.checked_add(4))
+            .ok_or_else(|| CoreError::BadRequest("merge skip table overflow".into()))?;
+        let table_end = tmeta
+            .post_range
+            .start
+            .checked_add(table_bytes)
+            .ok_or_else(|| CoreError::BadRequest("merge skip table end overflow".into()))?;
+        if table_end > tmeta.post_range.end {
+            return Err(CoreError::BadRequest("truncated merge skip table".into()));
+        }
+        let skip_bytes = pix_reader
+            .read_range(objs, tmeta.post_range.start, table_end)
+            .await?;
+        let (skips, _) = decode_skip_table(skip_bytes)?;
+        let mut stream = Self {
+            input_idx,
+            tmeta,
+            skips,
+            blocks_base: table_end,
+            next_block_idx: 0,
+            prev_last_ord: None,
+            cur_docs: Vec::new(),
+            cur_pos: 0,
+        };
+        if stream
+            .load_next_live_block(objs, pix_reader, ppos_reader, ord_map)
+            .await?
+        {
+            Ok(Some(stream))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[inline]
+    fn current_ord(&self) -> Option<u32> {
+        self.cur_docs.get(self.cur_pos).map(|(ord, _)| *ord)
+    }
+
+    fn take_current_positions(&mut self) -> Vec<u32> {
+        let positions = std::mem::take(&mut self.cur_docs[self.cur_pos].1);
+        self.cur_pos += 1;
+        positions
+    }
+
+    async fn advance_after_take(
+        &mut self,
+        objs: &impl Objects,
+        pix_reader: &mut SequentialRangeReader,
+        ppos_reader: &mut SequentialRangeReader,
+        ord_map: &[u32],
+    ) -> CoreResult<Option<u32>> {
+        if self.cur_pos < self.cur_docs.len() {
+            return Ok(Some(self.cur_docs[self.cur_pos].0));
+        }
+        if self
+            .load_next_live_block(objs, pix_reader, ppos_reader, ord_map)
+            .await?
+        {
+            Ok(self.current_ord())
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn load_next_live_block(
+        &mut self,
+        objs: &impl Objects,
+        pix_reader: &mut SequentialRangeReader,
+        ppos_reader: &mut SequentialRangeReader,
+        ord_map: &[u32],
+    ) -> CoreResult<bool> {
+        self.cur_docs.clear();
+        self.cur_pos = 0;
+        while self.next_block_idx < self.skips.len() {
+            let b_idx = self.next_block_idx;
+            self.next_block_idx += 1;
+            let skip = self.skips[b_idx];
+            if let Some(prev) = self.prev_last_ord
+                && prev >= skip.last_ord
+            {
+                return Err(CoreError::BadRequest(
+                    "non-monotonic skip last_ord in merge".into(),
+                ));
+            }
+            let expected_min = match self.prev_last_ord {
+                None => 0,
+                Some(p) => p
+                    .checked_add(1)
+                    .ok_or_else(|| CoreError::BadRequest("skip last_ord overflow".into()))?,
+            };
+            let b_start = self
+                .blocks_base
+                .checked_add(u64::from(skip.post_block_rel_off))
+                .ok_or_else(|| CoreError::BadRequest("merge posting block start overflow".into()))?;
+            let b_end = match self.skips.get(b_idx + 1) {
+                Some(s) => self
+                    .blocks_base
+                    .checked_add(u64::from(s.post_block_rel_off))
+                    .ok_or_else(|| {
+                        CoreError::BadRequest("merge posting block end overflow".into())
+                    })?,
+                None => self.tmeta.post_range.end,
+            };
+            if b_start > b_end || b_end > self.tmeta.post_range.end {
+                return Err(CoreError::BadRequest(
+                    "corrupt merge posting block offset".into(),
+                ));
+            }
+            let blk_bytes = pix_reader.read_range(objs, b_start, b_end).await?;
+            let blk = decode_posting_block(blk_bytes, expected_min)?;
+            self.prev_last_ord = Some(skip.last_ord);
+
+            let mut any_live = false;
+            for &old_ord in &blk.ords {
+                let mapped = ord_map
+                    .get(old_ord as usize)
+                    .copied()
+                    .ok_or_else(|| {
+                        CoreError::BadRequest("merge posting old_ord out of bounds".into())
+                    })?;
+                if mapped != u32::MAX {
+                    any_live = true;
+                }
+            }
+            if !any_live {
+                continue;
+            }
+
+            let ppos_start = self
+                .tmeta
+                .ppos_range
+                .start
+                .checked_add(skip.ppos_block_rel_off)
+                .ok_or_else(|| CoreError::BadRequest("merge ppos_start overflow".into()))?;
+            let ppos_end = match self.skips.get(b_idx + 1) {
+                Some(s) => self
+                    .tmeta
+                    .ppos_range
+                    .start
+                    .checked_add(s.ppos_block_rel_off)
+                    .ok_or_else(|| CoreError::BadRequest("merge ppos_end overflow".into()))?,
+                None => self.tmeta.ppos_range.end,
+            };
+            if ppos_start > ppos_end || ppos_end > self.tmeta.ppos_range.end {
+                return Err(CoreError::BadRequest(
+                    "corrupt merge ppos_block_rel_off".into(),
+                ));
+            }
+            let ppos_blk_bytes = ppos_reader.read_range(objs, ppos_start, ppos_end).await?;
+            let doc_positions = decode_ppos_block(ppos_blk_bytes, &blk.tfs)?;
+            for (old_ord, positions) in blk.ords.into_iter().zip(doc_positions) {
+                let new_ord = ord_map[old_ord as usize];
+                if new_ord != u32::MAX {
+                    self.cur_docs.push((new_ord, positions));
+                }
+            }
+            if !self.cur_docs.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
 
 /// Sequential read-ahead buffer for monotonic ascending `get_range` scans (`.pix` postings & `.ppos`).
 struct SequentialRangeReader {
@@ -1091,6 +1551,67 @@ where
     O: Objects,
     I: IntentSink,
 {
+    execute_compact_splits_inner(
+        cfg,
+        uid,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        on_intents,
+        COMPACT_DICT_SPILL_THRESHOLD_BYTES,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_compact_splits_with_dict_spill_threshold<O, I>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: &CompactSplitsPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    on_intents: &I,
+    dict_spill_threshold_bytes: usize,
+) -> CoreResult<CompactSplitsOutcome>
+where
+    O: Objects,
+    I: IntentSink,
+{
+    execute_compact_splits_inner(
+        cfg,
+        uid,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        on_intents,
+        dict_spill_threshold_bytes,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_compact_splits_inner<O, I>(
+    cfg: &EngineConfig,
+    uid: &str,
+    plan: &CompactSplitsPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    on_intents: &I,
+    dict_spill_threshold_bytes: usize,
+) -> CoreResult<CompactSplitsOutcome>
+where
+    O: Objects,
+    I: IntentSink,
+{
     let input_segs = &plan.inputs;
     let dead_upto: HashMap<u32, u32> = plan.dead_upto.iter().copied().collect();
     let dead_docs: BTreeSet<(u32, u32, u16)> = plan.dead_docs.iter().copied().collect();
@@ -1181,15 +1702,14 @@ where
 
     async fn load_ord(
         cur: &mut InputCursor,
-        pix: &mut PixReader,
+        pix: &PixReader,
         objs: &impl Objects,
         ord: u32,
     ) -> CoreResult<DocMeta> {
         let page_idx = (ord as usize) / META_PAGE_DOCS;
         let slot = (ord as usize) % META_PAGE_DOCS;
         if cur.cached_page_idx != Some(page_idx) {
-            let page = pix.get_meta_page(objs, page_idx).await?.to_vec();
-            cur.cached_page = page;
+            cur.cached_page = pix.read_meta_page_uncached(objs, page_idx).await?;
             cur.cached_page_idx = Some(page_idx);
         }
         cur.cached_page
@@ -1203,7 +1723,7 @@ where
         if cur.next_ord < cur.doc_count {
             let ord = cur.next_ord;
             cur.next_ord += 1;
-            let meta = load_ord(cur, &mut pix_readers[idx], objs, ord).await?;
+            let meta = load_ord(cur, &pix_readers[idx], objs, ord).await?;
             heap.push(HeapDoc {
                 key_be: meta.doc_key().to_be_bytes(),
                 input_idx: Reverse(idx),
@@ -1252,7 +1772,7 @@ where
         if cursors[idx].next_ord < cursors[idx].doc_count {
             let ord = cursors[idx].next_ord;
             cursors[idx].next_ord += 1;
-            let meta = load_ord(&mut cursors[idx], &mut pix_readers[idx], objs, ord).await?;
+            let meta = load_ord(&mut cursors[idx], &pix_readers[idx], objs, ord).await?;
             heap.push(HeapDoc {
                 key_be: meta.doc_key().to_be_bytes(),
                 input_idx: Reverse(idx),
@@ -1404,12 +1924,17 @@ where
     let mut pix_writer = BufferedObjectWriter::new(out_pix.clone(), pool);
     let mut ppos_writer = BufferedObjectWriter::new(out_ppos.clone(), pool);
 
-    let mut dict_builder = Dictionary::<TermMetaSSTable>::builder(Vec::new())
+    let shared_dict_buf = SharedDictBuf::default();
+    let mut dict_builder = Dictionary::<TermMetaSSTable>::builder(shared_dict_buf.clone())
         .map_err(|e| CoreError::Internal(e.into()))?;
-    let mut term_pix_scratch: Vec<u8> = Vec::new();
+    let mut dict_spill = DictSpillState::new(
+        index_dict_spill_key(uid, &out_ulid),
+        dict_spill_threshold_bytes,
+    );
+    let mut term_pix_blocks_scratch: Vec<u8> = Vec::new();
+    let mut term_skips_scratch: Vec<SkipEntry> = Vec::new();
     let mut term_ppos_blk_scratch: Vec<u8> = Vec::new();
-    let mut merged_entries: Vec<(u32, u32, u32)> = Vec::new();
-    let mut merged_positions: Vec<u32> = Vec::new();
+    let mut ord_heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
 
     while let Some(first) = term_heap.pop() {
         let cur_term = first.term.clone();
@@ -1434,143 +1959,76 @@ where
             }
         }
 
-        merged_entries.clear();
-        merged_positions.clear();
-
+        // Open block-streaming K-way posting cursors across all input segments containing `cur_term`.
+        let mut streams: Vec<TermSourceStream> = Vec::with_capacity(term_sources.len());
+        ord_heap.clear();
         for (idx, tmeta) in term_sources {
-            if tmeta.ppos_range.start > tmeta.ppos_range.end
-                || tmeta.ppos_range.end > ppos_seq_readers[idx].total_end
+            if let Some(stream) = TermSourceStream::open(
+                idx,
+                tmeta,
+                objs,
+                &mut pix_seq_readers[idx],
+                &mut ppos_seq_readers[idx],
+                &ord_maps[idx],
+            )
+            .await?
             {
-                return Err(CoreError::BadRequest(
-                    "merge term ppos_range out of bounds".into(),
-                ));
-            }
-            let post_bytes = pix_seq_readers[idx]
-                .read_range(objs, tmeta.post_range.start, tmeta.post_range.end)
-                .await?;
-            let (skips, blocks_base) = decode_skip_table(post_bytes)?;
-            let mut prev_last_ord = None::<u32>;
-            for (b_idx, skip) in skips.iter().enumerate() {
-                if let Some(prev) = prev_last_ord
-                    && prev >= skip.last_ord
-                {
-                    return Err(CoreError::BadRequest(
-                        "non-monotonic skip last_ord in merge".into(),
-                    ));
-                }
-                let expected_min = match prev_last_ord {
-                    None => 0,
-                    Some(p) => p
-                        .checked_add(1)
-                        .ok_or_else(|| CoreError::BadRequest("skip last_ord overflow".into()))?,
-                };
-                let b_start = blocks_base
-                    .checked_add(usize::try_from(skip.post_block_rel_off)?)
-                    .ok_or_else(|| {
-                        CoreError::BadRequest("merge posting block start overflow".into())
-                    })?;
-                let b_end = match skips.get(b_idx + 1) {
-                    Some(s) => blocks_base
-                        .checked_add(usize::try_from(s.post_block_rel_off)?)
-                        .ok_or_else(|| {
-                            CoreError::BadRequest("merge posting block end overflow".into())
-                        })?,
-                    None => post_bytes.len(),
-                };
-                if b_start > b_end || b_end > post_bytes.len() {
-                    return Err(CoreError::BadRequest(
-                        "corrupt merge posting block offset".into(),
-                    ));
-                }
-                let blk = decode_posting_block(&post_bytes[b_start..b_end], expected_min)?;
-                prev_last_ord = Some(skip.last_ord);
-
-                let mut any_live = false;
-                for &old_ord in &blk.ords {
-                    let mapped = ord_maps[idx]
-                        .get(old_ord as usize)
-                        .copied()
-                        .ok_or_else(|| {
-                            CoreError::BadRequest("merge posting old_ord out of bounds".into())
-                        })?;
-                    if mapped != u32::MAX {
-                        any_live = true;
-                    }
-                }
-                if !any_live {
-                    continue;
-                }
-
-                let ppos_start = tmeta
-                    .ppos_range
-                    .start
-                    .checked_add(skip.ppos_block_rel_off)
-                    .ok_or_else(|| CoreError::BadRequest("merge ppos_start overflow".into()))?;
-                let ppos_end = match skips.get(b_idx + 1) {
-                    Some(s) => tmeta
-                        .ppos_range
-                        .start
-                        .checked_add(s.ppos_block_rel_off)
-                        .ok_or_else(|| CoreError::BadRequest("merge ppos_end overflow".into()))?,
-                    None => tmeta.ppos_range.end,
-                };
-                if ppos_start > ppos_end || ppos_end > tmeta.ppos_range.end {
-                    return Err(CoreError::BadRequest(
-                        "corrupt merge ppos_block_rel_off".into(),
-                    ));
-                }
-                let ppos_blk_bytes = ppos_seq_readers[idx]
-                    .read_range(objs, ppos_start, ppos_end)
-                    .await?;
-                let doc_positions = decode_ppos_block(ppos_blk_bytes, &blk.tfs)?;
-                for (old_ord, positions) in blk.ords.into_iter().zip(doc_positions) {
-                    let new_ord = *ord_maps[idx]
-                        .get(old_ord as usize)
-                        .ok_or_else(|| {
-                            CoreError::BadRequest("merge posting old_ord out of bounds".into())
-                        })?;
-                    if new_ord != u32::MAX {
-                        let pos_off = u32::try_from(merged_positions.len())?;
-                        let pos_len = u32::try_from(positions.len())?;
-                        merged_positions.extend_from_slice(&positions);
-                        merged_entries.push((new_ord, pos_off, pos_len));
-                    }
-                }
+                let first_ord = stream.current_ord().expect("non-empty TermSourceStream");
+                let slot = streams.len();
+                streams.push(stream);
+                ord_heap.push(Reverse((first_ord, slot)));
             }
         }
-
-        if merged_entries.is_empty() {
+        if ord_heap.is_empty() {
             continue;
         }
-        merged_entries.sort_by_key(|(ord, _, _)| *ord);
-        merged_entries.dedup_by_key(|(ord, _, _)| *ord);
 
-        let df = u32::try_from(merged_entries.len())?;
         let mut pw = StreamingTermPostingWriter::begin(
-            &mut term_pix_scratch,
+            &mut term_pix_blocks_scratch,
+            &mut term_skips_scratch,
             &mut term_ppos_blk_scratch,
             pix_writer.bytes_written(),
             ppos_writer.bytes_written(),
-            df,
-        )?;
-        for &(ord, pos_off, pos_len) in &merged_entries {
-            let s = pos_off as usize;
-            let e = s + pos_len as usize;
-            pw.push_doc(
-                objs,
-                &mut ppos_writer,
-                &upload_sink,
-                ord,
-                &merged_positions[s..e],
-            )
-            .await?;
+        );
+        let mut last_pushed_ord: Option<u32> = None;
+        while let Some(Reverse((new_ord, slot))) = ord_heap.pop() {
+            let idx = streams[slot].input_idx;
+            let positions = streams[slot].take_current_positions();
+            if last_pushed_ord != Some(new_ord) {
+                pw.push_doc(objs, &mut ppos_writer, &upload_sink, new_ord, &positions)
+                    .await?;
+                last_pushed_ord = Some(new_ord);
+            }
+            if let Some(next_ord) = streams[slot]
+                .advance_after_take(
+                    objs,
+                    &mut pix_seq_readers[idx],
+                    &mut ppos_seq_readers[idx],
+                    &ord_maps[idx],
+                )
+                .await?
+            {
+                ord_heap.push(Reverse((next_ord, slot)));
+            }
         }
-        let out_tm = pw
+        if let Some(out_tm) = pw
             .finish(objs, &mut pix_writer, &mut ppos_writer, &upload_sink)
-            .await?;
-        dict_builder
-            .insert(&cur_term, &out_tm)
-            .map_err(|e| CoreError::Internal(e.into()))?;
+            .await?
+        {
+            dict_builder
+                .insert(&cur_term, &out_tm)
+                .map_err(|e| CoreError::Internal(e.into()))?;
+            dict_spill
+                .maybe_spill(
+                    &shared_dict_buf,
+                    objs,
+                    pool,
+                    on_intents,
+                    intent_exp,
+                    &upload_sink,
+                )
+                .await?;
+        }
     }
 
     drop(term_heap);
@@ -1578,25 +2036,28 @@ where
     drop(pix_seq_readers);
     drop(ppos_seq_readers);
     drop(ord_maps);
-    drop(term_pix_scratch);
+    drop(ord_heap);
+    drop(term_pix_blocks_scratch);
+    drop(term_skips_scratch);
     drop(term_ppos_blk_scratch);
-    drop(merged_entries);
-    drop(merged_positions);
 
     let ppos_bytes = ppos_writer.finish(objs).await?;
-    let dict_buf = dict_builder
+    let _ = dict_builder
         .finish()
         .map_err(|e| CoreError::Internal(e.into()))?;
+    let (dict_source, spilled_dict_key) = dict_spill
+        .finish(shared_dict_buf, objs, &upload_sink)
+        .await?;
 
     let doc_count = u32::try_from(new_metas.len())?;
     let min_key = min_key.unwrap();
     let max_key = max_key.unwrap();
-    let pix_bytes = finalize_pix_streaming(
+    let pix_bytes = finalize_pix_streaming_dict(
         objs,
         pix_writer,
         &upload_sink,
         &new_metas,
-        dict_buf,
+        dict_source,
         doc_count,
         new_total_tokens,
         min_key,
@@ -1604,6 +2065,9 @@ where
     )
     .await?;
     drop(new_metas);
+    if let Some(spill_key) = spilled_dict_key {
+        let _ = objs.delete_batch(&[spill_key]).await;
+    }
 
     let mut sid_bitmap_bytes = Vec::with_capacity(new_bitmap.serialized_size());
     new_bitmap
@@ -1648,10 +2112,15 @@ pub fn commit_compact_splits_tx(
     verify_merge_fence(tx, &outcome.lease_id, &outcome.unique_ids, commit_now)
         .map_err(downcast_core_err)?;
     let (out_pix, out_ppos, out_pdc) = index_triplet_keys(uid, &outcome.out_segment_id);
+    let spill_key = index_dict_spill_key(uid, &outcome.out_segment_id);
     let delete_after = commit_now + cfg.grace_delete_ms;
     match &outcome.merged_segment {
         None => {
             let _ = catalog::consume_unexpired_intents(tx, &[out_pix, out_ppos, out_pdc], commit_now);
+            if tx.execute("DELETE FROM object_intents WHERE key = ?1", sql_params!(&spill_key))? > 0
+            {
+                catalog::insert_retired_object(tx, &spill_key, None, false, commit_now)?;
+            }
             catalog::delete_index_segments(tx, &outcome.unique_ids)?;
             retire_segment_triplets(tx, uid, &outcome.unique_ids, delete_after)?;
             catalog::delete_flush_lease(tx, &outcome.lease_id)?;
@@ -1667,6 +2136,10 @@ pub fn commit_compact_splits_tx(
             )?;
             if !intents_ok {
                 return Err(CoreError::Conflict("merge object_intents expired".into()));
+            }
+            if tx.execute("DELETE FROM object_intents WHERE key = ?1", sql_params!(&spill_key))? > 0
+            {
+                catalog::insert_retired_object(tx, &spill_key, None, false, commit_now)?;
             }
             catalog::delete_index_segments(tx, &outcome.unique_ids)?;
             catalog::insert_index_segment(tx, out_row)?;

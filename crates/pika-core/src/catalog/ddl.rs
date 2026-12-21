@@ -844,4 +844,18 @@ CREATE INDEX IF NOT EXISTS sessions_project_key ON sessions(project_key, last_at
 CREATE INDEX IF NOT EXISTS sessions_kind_last ON sessions(kind, last_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS sessions_parent_child_link ON sessions(parent_session_id) WHERE is_child_link = 1;
 CREATE INDEX IF NOT EXISTS herder_runs_project_key ON herder_runs(project_key, last_at DESC, run_id DESC) WHERE project_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_session_models_sid ON session_models(sid);
+CREATE INDEX IF NOT EXISTS idx_session_day_sid ON session_day(sid);
+CREATE INDEX IF NOT EXISTS idx_session_activity_day_sid ON session_activity_day(sid);
+CREATE INDEX IF NOT EXISTS idx_tool_day_sid ON tool_day(sid);
+CREATE INDEX IF NOT EXISTS idx_session_commands_sid ON session_commands(sid);
+CREATE INDEX IF NOT EXISTS idx_stream_tool_calls_memory ON stream_tool_calls(sid, call_id) WHERE is_memory = 1;
+CREATE INDEX IF NOT EXISTS idx_relay_mailbox_session_seq ON relay_mailbox(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_relay_mailbox_sent_at ON relay_mailbox(sent_at);
+CREATE INDEX IF NOT EXISTS idx_relay_mailbox_room ON relay_mailbox(room);
+CREATE INDEX IF NOT EXISTS idx_bot_webhook_deliveries_expires ON bot_webhook_deliveries(expires_at) WHERE status IN ('buffered', 'dispatched');
+CREATE INDEX IF NOT EXISTS idx_segments_object ON segments(object);
+CREATE INDEX IF NOT EXISTS idx_segments_sidecar ON segments(sidecar);
+CREATE INDEX IF NOT EXISTS idx_tail_chunks_staged_object ON tail_chunks(staged_object) WHERE staged_object IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_retired_objects_prefix_key ON retired_objects(is_prefix, key_or_prefix);
 "#;

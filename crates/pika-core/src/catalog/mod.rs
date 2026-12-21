@@ -73,7 +73,7 @@ pub use search::{
 pub use sessions::{
     HIDDEN_SESSION_IDS_SQL, HerderRunCatalogRow, HerderStepCatalogRow, SessionCatalogRow,
     SessionLinkRow, StreamToolCallRow, adjust_session_child_count, count_children_of_session,
-    get_last_session_priced_calls_chunk, get_next_session_priced_calls_chunk,
+    get_herder_step, get_last_session_priced_calls_chunk, get_next_session_priced_calls_chunk,
     get_session_assistant_id, get_session_day_agg, get_stream_tool_call,
     insert_session_activity_day, insert_session_command, insert_session_models, is_session_dream,
     is_session_dream_by_id, is_session_hidden, list_memory_call_ids, list_session_priced_calls,

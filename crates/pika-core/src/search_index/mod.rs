@@ -626,4 +626,537 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
     }
+
+    #[test]
+    fn build_snippet_matches_reference_oracle_and_scales_linearly_on_dense_hits() {
+        use crate::tokenizer::{ParsedQuery, parse_search_query, tokenize};
+
+        // Reference O(H^2) oracle operating on sorted hit instances.
+        let oracle_snippet = |text: &str, tokens: &[crate::tokenizer::Token], q: &ParsedQuery, max_tokens: usize| -> String {
+            let mut instances: Vec<(usize, u32, u32)> = Vec::new();
+            for (pi, clause) in q.clauses.iter().enumerate() {
+                if clause.is_unsatisfiable || clause.tokens.is_empty() {
+                    continue;
+                }
+                let m = clause.tokens.len();
+                if tokens.len() < m {
+                    continue;
+                }
+                for i in 0..=(tokens.len() - m) {
+                    let ok = clause.tokens.iter().enumerate().all(|(j, qt)| {
+                        let t = &tokens[i + j].term;
+                        if qt.is_prefix { t.starts_with(&qt.term) } else { t == &qt.term }
+                    });
+                    if ok {
+                        let base = tokens[i].pos;
+                        instances.push((pi, base, base + (m as u32) - 1));
+                    }
+                }
+            }
+            instances.sort_unstable_by_key(|&(pi, sp, ep)| (sp, ep, pi));
+            let n_doc = tokens.len();
+            let n_tok = max_tokens.clamp(1, 64);
+            let bytes = text.as_bytes();
+            let mut sentence_starts = vec![0usize];
+            for (pos_idx, tok) in tokens.iter().enumerate().skip(1) {
+                let s = tok.byte_range.start as usize;
+                let mut i = s;
+                while i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') {
+                    i -= 1;
+                }
+                if i < s && i > 0 && matches!(bytes[i - 1], b'.' | b':') {
+                    sentence_starts.push(pos_idx);
+                }
+            }
+            let n_phrase = q.clauses.len().max(1);
+            let mut seen = vec![false; n_phrase];
+            let mut score_window = |start_pos: usize| -> (i64, Option<(usize, usize)>) {
+                seen.fill(false);
+                let end_pos = start_pos + n_tok;
+                let mut score = 0i64;
+                let mut first = None;
+                let mut last = 0usize;
+                for &(pi, sp, ep) in &instances {
+                    let sp_u = sp as usize;
+                    if sp_u >= start_pos && sp_u < end_pos {
+                        score += if seen[pi] { 1 } else { 1000 };
+                        seen[pi] = true;
+                        if first.is_none() {
+                            first = Some(sp_u);
+                        }
+                        last = last.max(ep as usize + 1);
+                    }
+                }
+                (score, first.map(|f| (f, last)))
+            };
+            let mut best_start = 0usize;
+            let mut best_score = -1i64;
+            for &(_, sp, _) in &instances {
+                let sp_u = sp as usize;
+                let (sc, span) = score_window(sp_u);
+                let adj = if let Some((first, last)) = span {
+                    let span_len = last.saturating_sub(first);
+                    let mut a = first as isize - ((n_tok as isize - span_len as isize) / 2);
+                    if a + n_tok as isize > n_doc as isize {
+                        a = n_doc as isize - n_tok as isize;
+                    }
+                    a.max(0) as usize
+                } else {
+                    sp_u
+                };
+                if sc > best_score {
+                    best_score = sc;
+                    best_start = adj;
+                }
+                if n_doc > n_tok {
+                    let mut jj = 0usize;
+                    while jj + 1 < sentence_starts.len() && sentence_starts[jj + 1] <= sp_u {
+                        jj += 1;
+                    }
+                    let sent_start = sentence_starts[jj];
+                    if sent_start < sp_u {
+                        let (mut ssc, _) = score_window(sent_start);
+                        ssc += if sent_start == 0 { 120 } else { 100 };
+                        if ssc > best_score {
+                            best_score = ssc;
+                            best_start = sent_start;
+                        }
+                    }
+                }
+            }
+            let win_end = (best_start + n_tok).min(n_doc);
+            let win_byte_start = if best_start == 0 { 0 } else { tokens[best_start].byte_range.start as usize };
+            let win_byte_end = if win_end >= n_doc { text.len() } else { tokens[win_end - 1].byte_range.end as usize };
+            let mut mark_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            for &(_, sp, ep) in &instances {
+                let sp_u = sp as usize;
+                let ep_u = ep as usize;
+                if ep_u < best_start || sp_u >= win_end {
+                    continue;
+                }
+                let cs = sp_u.max(best_start);
+                let ce = ep_u.min(win_end - 1);
+                mark_ranges.push(tokens[cs].byte_range.start as usize..tokens[ce].byte_range.end as usize);
+            }
+            mark_ranges.sort_by_key(|r| (r.start, r.end));
+            let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+            for r in mark_ranges {
+                if let Some(last) = merged.last_mut()
+                    && r.start <= last.end
+                {
+                    last.end = last.end.max(r.end);
+                } else {
+                    merged.push(r);
+                }
+            }
+            let mut out = String::new();
+            if best_start > 0 {
+                out.push('…');
+            }
+            let mut cur = win_byte_start;
+            for r in merged {
+                let rs = r.start.max(cur).min(win_byte_end);
+                let re = r.end.max(rs).min(win_byte_end);
+                if rs > cur {
+                    out.push_str(&text[cur..rs]);
+                }
+                if re > rs {
+                    out.push(crate::fold::MARK_START);
+                    out.push_str(&text[rs..re]);
+                    out.push(crate::fold::MARK_END);
+                }
+                cur = re;
+            }
+            if cur < win_byte_end {
+                out.push_str(&text[cur..win_byte_end]);
+            }
+            if win_end < n_doc {
+                out.push('…');
+            }
+            out
+        };
+
+        let cases = [
+            (
+                "Intro sentence without hits here. Second sentence: alpha appears once then filler words one two three four five six seven eight nine ten. Third sentence: alpha beta gamma alpha beta near each other.",
+                "alpha beta",
+            ),
+            (
+                "alpha alpha alpha. word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12. Context: beta gamma delta alpha beta.",
+                "alpha \"beta gamma\"",
+            ),
+            (
+                "prefix0 one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour. target hit at end alpha",
+                "alpha",
+            ),
+        ];
+        for (text, query) in cases {
+            let tokens = tokenize(text);
+            let q = parse_search_query(query, false).unwrap();
+            for max_toks in [1usize, 8, 24] {
+                assert_eq!(
+                    build_snippet(text, &tokens, &q, max_toks),
+                    oracle_snippet(text, &tokens, &q, max_toks),
+                    "snippet mismatch on query={query:?} max_toks={max_toks}"
+                );
+            }
+        }
+
+        // Dense 20,000-hit document: O(H log H) completes cleanly well under 1s even in debug mode.
+        let mut dense = String::with_capacity(140_000);
+        for i in 0..10_000usize {
+            if i % 25 == 0 {
+                dense.push_str("Section: ");
+            }
+            dense.push_str("alpha beta ");
+        }
+        let tokens = tokenize(&dense);
+        let q = parse_search_query("alpha beta", false).unwrap();
+        let t0 = std::time::Instant::now();
+        let snippet = build_snippet(&dense, &tokens, &q, SNIPPET_TOKENS);
+        let elapsed = t0.elapsed();
+        assert!(snippet.contains(crate::fold::MARK_START));
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "20k-hit build_snippet unexpectedly slow (quadratic regression?): {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefix_lookup_caps_terms_range_bytes_and_allowed_sids_all() {
+        use crate::search_index::codec::{MAX_PHRASE_PREFIX_TERMS, MAX_PREFIX_TERMS};
+        use crate::search_index::pipeline::AllowedSids;
+
+        let cfg = EngineConfig::default();
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+        let id_gen = SeqIdGen::new();
+
+        meta.tx(|tx| {
+            catalog::upsert_session(tx, &test_session_row("s-pfx", "mac", Some("pfx"), 320))?;
+            let docs: Vec<SearchDoc> = (0..320u32)
+                .map(|i| SearchDoc {
+                    key: DocKey {
+                        at_ms: 1_000 + i64::from(i),
+                        sid: 1,
+                        seq: i,
+                        part: 0,
+                    },
+                    kind: SearchKind::User,
+                    entry_id: None,
+                    rules_ver: RULES_VERSION,
+                    text_xxh3: u64::from(i) + 1,
+                    scrubbed_text: format!("anchor pfx{i:03} extra"),
+                })
+                .collect();
+            add_search_docs(tx, &docs)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let seg = flush_search_hot(&cfg, &meta, &objs, &codec, &clock, &id_gen, "default", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let (pix_key, _, _) = crate::index_triplet_keys("default", &seg.id);
+        let pix = PixReader::open(&objs, &pix_key).await.unwrap();
+
+        let default_terms = pix.lookup_prefix(&objs, b"pfx").await.unwrap();
+        assert_eq!(default_terms.len(), MAX_PREFIX_TERMS);
+        assert!(default_terms.iter().all(|(t, _)| t.starts_with(b"pfx")));
+
+        let tighter = pix
+            .lookup_prefix_bounded(&objs, b"pfx", MAX_PHRASE_PREFIX_TERMS, 1024)
+            .await
+            .unwrap();
+        assert!(tighter.len() <= MAX_PHRASE_PREFIX_TERMS);
+        assert!(!tighter.is_empty());
+
+        // Phrase + prefix query (unclosed quote + prefix=true) succeeds cleanly under the tighter
+        // MAX_PHRASE_PREFIX_TERMS (32) cap.
+        let phrase_res = run_search(
+            &cfg,
+            &meta,
+            &objs,
+            &codec,
+            &clock,
+            "default",
+            &SearchRequestParams {
+                q: Some("\"anchor pfx"),
+                prefix: Some("1"),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match phrase_res {
+            SearchResults::Entries(page) => {
+                assert_eq!(
+                    page.items.len(),
+                    MAX_PHRASE_PREFIX_TERMS,
+                    "phrase+prefix must be capped at MAX_PHRASE_PREFIX_TERMS ({MAX_PHRASE_PREFIX_TERMS})"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Unfiltered Owner search uses AllowedSids::All (serde round-trips as "*"), while
+        // filtered/exclude_hidden/Public searches materialize a Bitmap.
+        let q = crate::tokenizer::parse_search_query("anchor", false).unwrap();
+        let unfiltered_req = parse_search_request(&SearchRequestParams {
+            q: Some("anchor"),
+            ..Default::default()
+        })
+        .unwrap();
+        let plan_all = meta
+            .read(|r| Ok(begin_search(r, &cfg, &clock, "default", &unfiltered_req, Some(&q))?))
+            .unwrap();
+        assert_eq!(plan_all.allowed_sids, AllowedSids::All);
+        let rt_plan: SearchPlan =
+            serde_json::from_str(&serde_json::to_string(&plan_all).unwrap()).unwrap();
+        assert_eq!(rt_plan.allowed_sids, AllowedSids::All);
+
+        let filtered_req = parse_search_request(&SearchRequestParams {
+            q: Some("anchor"),
+            device: Some("mac"),
+            ..Default::default()
+        })
+        .unwrap();
+        let plan_bm = meta
+            .read(|r| Ok(begin_search(r, &cfg, &clock, "default", &filtered_req, Some(&q))?))
+            .unwrap();
+        assert!(matches!(plan_bm.allowed_sids, AllowedSids::Bitmap(_)));
+    }
+
+    #[tokio::test]
+    async fn flush_hot_force_all_respects_budget_and_compaction_kway_merge_with_dict_spill() {
+        use crate::search_index::ops::{
+            commit_compact_splits_tx, execute_compact_splits_with_dict_spill_threshold,
+            plan_compact_splits_tx, plan_flush_hot_tx,
+        };
+        use crate::traits::MetaIntentSink;
+
+        let cfg = EngineConfig {
+            flush_hot_bytes: 12_000,
+            ..Default::default()
+        };
+        let meta = RusqliteMeta::in_memory().unwrap();
+        meta.tx(init_schema).unwrap();
+        let objs = MemoryObjects::default();
+        let codec = RealZstd;
+        let clock = FixedClock(10_000);
+        let id_gen = SeqIdGen::new();
+
+        // 1. Verify force_all=true strictly respects cfg.flush_hot_bytes (never usize::MAX) and
+        //    poison-job byte_budget_override halving shrinks the batch further.
+        let pad = "w".repeat(3_500);
+        meta.tx(|tx| {
+            catalog::upsert_session(tx, &test_session_row("s-budget", "mac", None, 20))?;
+            let docs: Vec<SearchDoc> = (0..20u32)
+                .map(|i| SearchDoc {
+                    key: DocKey {
+                        at_ms: 1_000 + i64::from(i),
+                        sid: 1,
+                        seq: i,
+                        part: 0,
+                    },
+                    kind: SearchKind::User,
+                    entry_id: None,
+                    rules_ver: RULES_VERSION,
+                    text_xxh3: u64::from(i) + 1,
+                    scrubbed_text: format!("budgetdoc{i:02} {pad}"),
+                })
+                .collect();
+            add_search_docs(tx, &docs)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let plan_default = meta
+            .tx(|tx| Ok(plan_flush_hot_tx(tx, &cfg, 10_000, &id_gen, true, None, None)?))
+            .unwrap()
+            .unwrap();
+        assert!(plan_default.has_more, "force_all must remain bounded by cfg.flush_hot_bytes");
+        assert!(plan_default.rows.len() < 20);
+        // Release the lease and verify halved override yields an even smaller plan.
+        meta.tx(|tx| catalog::delete_flush_lease(tx, &plan_default.lease_id))
+            .unwrap();
+        let plan_halved = meta
+            .tx(|tx| Ok(plan_flush_hot_tx(tx, &cfg, 10_000, &id_gen, true, None, Some(6_000))?))
+            .unwrap()
+            .unwrap();
+        assert!(plan_halved.rows.len() < plan_default.rows.len());
+        meta.tx(|tx| catalog::delete_flush_lease(tx, &plan_halved.lease_id))
+            .unwrap();
+
+        // Drain all 20 docs through repeated bounded flushes.
+        let mut flushes = 0usize;
+        while flush_search_hot(&cfg, &meta, &objs, &codec, &clock, &id_gen, "default", true)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            flushes += 1;
+            assert!(flushes <= 20, "bounded flush loop failed to drain");
+        }
+        assert!(flushes >= 3, "expected multiple bounded flushes, got {flushes}");
+
+        // 2. Build 4 overlapping splits with 180 docs sharing `"commonterm"` (crossing 128-doc
+        //    posting/.ppos blocks) + unique vocabulary, then compact with a tiny dict-spill
+        //    threshold (256 B) to force DictSpillState spill + streaming copy into `.pix`.
+        let cfg_merge = EngineConfig::default();
+        let meta2 = RusqliteMeta::in_memory().unwrap();
+        meta2.tx(init_schema).unwrap();
+        let objs2 = MemoryObjects::default();
+        let id_gen2 = SeqIdGen::new();
+
+        meta2
+            .tx(|tx| {
+                catalog::upsert_session(tx, &test_session_row("s-merge", "mac", None, 200))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut seg_ids = Vec::new();
+        for batch in 0..4u32 {
+            meta2
+                .tx(|tx| {
+                    let docs: Vec<SearchDoc> = (0..45u32)
+                        .map(|j| {
+                            let seq = j * 4 + batch;
+                            SearchDoc {
+                                key: DocKey {
+                                    at_ms: 5_000 + i64::from(seq) * 10,
+                                    sid: 1,
+                                    seq,
+                                    part: 0,
+                                },
+                                kind: SearchKind::Assistant,
+                                entry_id: None,
+                                rules_ver: RULES_VERSION,
+                                text_xxh3: u64::from(seq) + 1,
+                                scrubbed_text: format!(
+                                    "commonterm phrasehit uniq_{seq:04} batch_{batch} commonterm"
+                                ),
+                            }
+                        })
+                        .collect();
+                    add_search_docs(tx, &docs)?;
+                    Ok(())
+                })
+                .unwrap();
+            let seg = flush_search_hot(
+                &cfg_merge,
+                &meta2,
+                &objs2,
+                &codec,
+                &FixedClock(20_000 + i64::from(batch) * 1_000),
+                &id_gen2,
+                "default",
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            seg_ids.push(seg.id);
+        }
+
+        let compact_plan = meta2
+            .tx(|tx| {
+                Ok(plan_compact_splits_tx(
+                    tx,
+                    &cfg_merge,
+                    30_000,
+                    &id_gen2,
+                    &seg_ids,
+                    false,
+                    usize::MAX,
+                    usize::MAX,
+                )?)
+            })
+            .unwrap()
+            .unwrap();
+        let sink = MetaIntentSink(&meta2);
+        let outcome = execute_compact_splits_with_dict_spill_threshold(
+            &cfg_merge,
+            "default",
+            &compact_plan,
+            &objs2,
+            &codec,
+            &FixedClock(30_000),
+            &id_gen2,
+            &sink,
+            256,
+        )
+        .await
+        .unwrap();
+        let (merged_seg, _) = meta2
+            .tx(|tx| Ok(commit_compact_splits_tx(tx, &cfg_merge, "default", &outcome, 30_000)?))
+            .unwrap();
+        let merged_seg = merged_seg.expect("merged segment expected");
+        assert_eq!(merged_seg.docs, 180);
+
+        // Verify zero leftover object_intents and zero leftover `.dict.tmp` objects.
+        meta2
+            .read(|r| {
+                let remaining_intents = r
+                    .query_opt("SELECT COUNT(*) FROM object_intents", &[])?
+                    .unwrap()
+                    .get_i64(0)?;
+                assert_eq!(remaining_intents, 0);
+                Ok(())
+            })
+            .unwrap();
+        let keys = objs2.list_page("u/default/idx/", None, 100).await.unwrap().keys;
+        assert!(
+            !keys.iter().any(|k| k.ends_with(".dict.tmp")),
+            "spilled dict temp object must be deleted: {keys:?}"
+        );
+
+        // Verify merged split serves exact multi-block phrase queries & unique terms.
+        let phrase = run_search(
+            &cfg_merge,
+            &meta2,
+            &objs2,
+            &codec,
+            &FixedClock(31_000),
+            "default",
+            &SearchRequestParams {
+                q: Some("\"commonterm phrasehit\""),
+                limit: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match phrase {
+            SearchResults::Entries(page) => {
+                assert_eq!(page.items.len(), 50);
+                assert!(page.next_cursor.is_some());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let uniq = run_search(
+            &cfg_merge,
+            &meta2,
+            &objs2,
+            &codec,
+            &FixedClock(31_000),
+            "default",
+            &SearchRequestParams {
+                q: Some("uniq_0179"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        match uniq {
+            SearchResults::Entries(page) => assert_eq!(page.items.len(), 1),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

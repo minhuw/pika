@@ -1271,3 +1271,146 @@ fn pack_priced_calls_chunks_10k_and_multi_chunk_round_trip() {
         .collect();
     check_roundtrip(&multi_chunk_tuples, 0, 2000, 2);
 }
+
+#[tokio::test]
+async fn test_commit_batch_prices_inline_without_rewriting_prior_chunks_until_price_gen_changes() {
+    use pika_core::pricing::{ESTIMATED, Price, PriceTable, Rates};
+
+    let h = CoreHarness::new();
+    let prices_v1 = full_prices(); // gpt-test: 1000 in @ 1/1M + 500 out @ 2/1M = $0.002/call
+
+    // Batch 1: UNPRICED assistant call priced inline inside fold_session_lines_with_prices.
+    // Because price_gen did not change, reprice_session must NOT run (chunk_idx stays 0).
+    h.ingest_session(
+        &prices_v1,
+        "session:s-inline",
+        0,
+        vec![
+            hdr("s-inline", "/work/proj", None),
+            user_line("u1", "first", TS1),
+            assistant_line("a1", "gpt-test", "stop", "ok1", vec![], None, TS2),
+        ],
+        proj_meta("proj"),
+    )
+    .await;
+
+    let sr1 = h.meta.stream("session:s-inline");
+    let cost1 = h.meta.query_f64("SELECT cost FROM sessions WHERE sid = ?1", &[SqlVal::Int(sr1.id)]);
+    assert!((cost1 - 0.002).abs() < 1e-9, "batch 1 inline cost={cost1}");
+    let max_idx1 = h.meta.query_i64(
+        "SELECT MAX(chunk_idx) FROM session_priced_calls WHERE sid = ?1",
+        &[SqlVal::Int(sr1.id)],
+    );
+    assert_eq!(max_idx1, 0, "inline pricing must not trigger reprice_session chunk rewrite");
+
+    // Verify session_day recorded ESTIMATED cost and 0 unpriced_requests inline.
+    let day_agg1 = h
+        .meta
+        .read(|r| {
+            let row = r
+                .query_opt(
+                    "SELECT agg FROM session_day WHERE sid = ?1 AND bucket_kind = 1 AND model = 'gpt-test'",
+                    &[SqlVal::Int(sr1.id)],
+                )?
+                .unwrap();
+            Ok(SessionDayAgg::decode(row.get_blob(0)?)?)
+        })
+        .unwrap();
+    assert!((day_agg1.cost - 0.002).abs() < 1e-9);
+    assert!((day_agg1.estimated_cost - 0.002).abs() < 1e-9);
+    assert_eq!(day_agg1.unpriced_requests, 0);
+
+    // Batch 2: append another UNPRICED call with unchanged price_gen -> still priced inline,
+    // still appended into chunk_idx = 0 (zero full-session reprice rewrite).
+    h.ingest_session(
+        &prices_v1,
+        "session:s-inline",
+        sr1.length as u64,
+        vec![assistant_line(
+            "a2",
+            "gpt-test",
+            "stop",
+            "ok2",
+            vec![],
+            None,
+            "2024-01-01T00:00:04Z",
+        )],
+        None,
+    )
+    .await;
+
+    let sr2 = h.meta.stream("session:s-inline");
+    let cost2 = h.meta.query_f64("SELECT cost FROM sessions WHERE sid = ?1", &[SqlVal::Int(sr2.id)]);
+    assert!((cost2 - 0.004).abs() < 1e-9, "batch 2 inline cost={cost2}");
+    let max_idx2 = h.meta.query_i64(
+        "SELECT MAX(chunk_idx) FROM session_priced_calls WHERE sid = ?1",
+        &[SqlVal::Int(sr2.id)],
+    );
+    assert_eq!(max_idx2, 0, "steady-state append must not rewrite chunk_idx via reprice_session");
+
+    // Batch 3: price table changes (10x -> $0.02/call) and SETTING_PRICE_GEN bumps.
+    // commit_batch must detect prev_price_gen != current_price_gen, price a3 inline, AND reprice a1+a2.
+    let prices_v2 = PriceTable::new([(
+        "gpt-test".to_owned(),
+        Price {
+            rates: Rates {
+                input: 10.0,
+                output: 20.0,
+                cache_read: 1.0,
+                cache_write: 2.0,
+            },
+            tiers: vec![],
+        },
+    )]);
+    let new_gen = h
+        .meta
+        .tx(|tx| catalog::bump_u64_setting(tx, catalog::SETTING_PRICE_GEN))
+        .unwrap();
+
+    h.ingest_session(
+        &prices_v2,
+        "session:s-inline",
+        sr2.length as u64,
+        vec![assistant_line(
+            "a3",
+            "gpt-test",
+            "stop",
+            "ok3",
+            vec![],
+            None,
+            "2024-01-01T00:00:06Z",
+        )],
+        None,
+    )
+    .await;
+
+    let cost3 = h.meta.query_f64("SELECT cost FROM sessions WHERE sid = ?1", &[SqlVal::Int(sr2.id)]);
+    assert!((cost3 - 0.06).abs() < 1e-9, "expected 3 * $0.02 = $0.06 after gen bump, got {cost3}");
+    let gen3 = h.meta.query_i64("SELECT price_gen FROM sessions WHERE sid = ?1", &[SqlVal::Int(sr2.id)]);
+    assert_eq!(gen3, new_gen as i64);
+    let min_idx3 = h.meta.query_i64(
+        "SELECT MIN(chunk_idx) FROM session_priced_calls WHERE sid = ?1",
+        &[SqlVal::Int(sr2.id)],
+    );
+    assert!(
+        min_idx3 > 0,
+        "price_gen bump must trigger reprice_session writing disjoint chunk_idx > 0 (got {min_idx3})"
+    );
+    let tuples = h
+        .meta
+        .read(|r| {
+            let row = r
+                .query_opt(
+                    "SELECT calls_zst FROM session_priced_calls WHERE sid = ?1 ORDER BY chunk_idx ASC LIMIT 1",
+                    &[SqlVal::Int(sr2.id)],
+                )?
+                .unwrap();
+            Ok(pika_core::fold::decode_priced_calls_chunk(&h.codec, row.get_blob(0)?)?)
+        })
+        .unwrap();
+    assert_eq!(tuples.len(), 3);
+    for t in &tuples {
+        assert_eq!(t.pricing_state, ESTIMATED as u8);
+        assert!((t.prev_cost - 0.02).abs() < 1e-9);
+    }
+}
