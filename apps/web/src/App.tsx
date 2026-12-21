@@ -1,9 +1,8 @@
 import { QueryClient, QueryClientContext, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { AuthGate } from "./components/AuthGate";
 import { DesktopPairing } from "./components/DesktopPairing";
-import { WORKSPACE_ROOT } from "./nodes/chrome/tokens";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
 import { Skeleton, SkeletonLines } from "./components/ui";
@@ -12,27 +11,39 @@ import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
 import { useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
-import { ActiveSessionsPage } from "./pages/ActiveSessions";
-import { ChatroomsPage } from "./pages/Chatrooms";
-import { ExtensionsPage } from "./pages/Extensions";
-import { NotFoundPage } from "./pages/NotFound";
-import { HerderRunPage, HerderRunsPage } from "./pages/HerderRuns";
 import { LoginPage } from "./pages/Login";
-import { MemoryPage } from "./pages/Memory";
-import { SearchPage } from "./pages/Search";
-import { SessionListPage } from "./pages/SessionList";
-import { SettingsPage } from "./pages/Settings";
+import { NotFoundPage } from "./pages/NotFound";
 
-// The session page, with its trajectory, transcript renderers, and context viewer, loads on demand in its own chunk.
+// Route-level code splitting: every primary page loads on demand so the initial `index.js` entry stays lean.
+const ActiveSessionsPage = lazy(() => import("./pages/ActiveSessions").then((module) => ({ default: module.ActiveSessionsPage })));
+const ChatroomsPage = lazy(() => import("./pages/Chatrooms").then((module) => ({ default: module.ChatroomsPage })));
 const DocsPage = lazy(() => import("./pages/Docs").then((module) => ({ default: module.DocsPage })));
-const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
+const ExtensionsPage = lazy(() => import("./pages/Extensions").then((module) => ({ default: module.ExtensionsPage })));
+const HerderRunPage = lazy(() => import("./pages/HerderRuns").then((module) => ({ default: module.HerderRunPage })));
+const HerderRunsPage = lazy(() => import("./pages/HerderRuns").then((module) => ({ default: module.HerderRunsPage })));
+const MemoryPage = lazy(() => import("./pages/Memory").then((module) => ({ default: module.MemoryPage })));
+const SearchPage = lazy(() => import("./pages/Search").then((module) => ({ default: module.SearchPage })));
+const SessionListPage = lazy(() => import("./pages/SessionList").then((module) => ({ default: module.SessionListPage })));
 const SessionViewPage = lazy(() => import("./pages/SessionView").then((module) => ({ default: module.SessionViewPage })));
+const SettingsPage = lazy(() => import("./pages/Settings").then((module) => ({ default: module.SettingsPage })));
+const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
 // Workspace bundles Ghostty VT and its renderers; it loads on demand too.
 const WorkspacePage = lazy(() => import("./pages/Workspace").then((module) => ({ default: module.WorkspacePage })));
-// Dev-only Live Design Studio (`/ __design`); strictly dead-code eliminated in production builds.
+// Dev-only Live Design Studio (`/__design`); strictly dead-code eliminated in production builds.
 const DevDesignPlayground = import.meta.env.DEV
 	? lazy(() => import("./dev/DesignPlayground").then((module) => ({ default: module.DesignPlayground })))
 	: null;
+
+function PageLoading() {
+	return (
+		<div className="mx-auto w-full max-w-[1280px] px-6 pt-6" aria-busy="true" aria-label="Loading page">
+			<Skeleton className="h-6 w-44" />
+			<div className="mt-6">
+				<SkeletonLines lines={4} />
+			</div>
+		</div>
+	);
+}
 
 function SessionPageLoading() {
 	return (
@@ -51,7 +62,7 @@ function SessionPageLoading() {
 /** Workspace's frame while its chunk loads: the bar's height on the chrome, so nothing jumps when it arrives. */
 function WorkspaceLoading() {
 	return (
-		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading Workspace" {...WORKSPACE_ROOT}>
+		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading Workspace" data-workspace="">
 			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
 		</div>
 	);
@@ -94,19 +105,27 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 	const isDesktop = Boolean(desktop.bridge);
 	const mode = isWorkspacePath(location.pathname) ? "workspace" : "dashboard";
 	const defaultDashboard = isDesktop ? "/sessions" : "/";
+	const [lastDashboardRoute, setLastDashboardRoute] = useState(defaultDashboard);
+	const [lastWorkspaceRoute, setLastWorkspaceRoute] = useState("/workspace");
 	const lastDashboardRef = useRef(defaultDashboard);
 	const lastWorkspaceRef = useRef("/workspace");
 
-	if (isWorkspacePath(location.pathname)) {
-		lastWorkspaceRef.current = location.pathname + location.search;
-	} else if (
+	const fullRoute = location.pathname + location.search;
+	const isTrackableDashboard =
 		isDashboardPath(location.pathname) &&
 		!(isDesktop && location.pathname === "/") &&
 		location.pathname !== "/settings" &&
-		!location.pathname.startsWith("/settings/")
-	) {
-		lastDashboardRef.current = location.pathname + location.search;
-	}
+		!location.pathname.startsWith("/settings/");
+
+	useLayoutEffect(() => {
+		if (isWorkspacePath(location.pathname)) {
+			lastWorkspaceRef.current = fullRoute;
+			setLastWorkspaceRoute(fullRoute);
+		} else if (isTrackableDashboard) {
+			lastDashboardRef.current = fullRoute;
+			setLastDashboardRoute(fullRoute);
+		}
+	}, [fullRoute, isTrackableDashboard, location.pathname]);
 
 	const canSwitch = !isPublicOrDocs && (isDesktop || mode === "workspace" || nodesFeature);
 
@@ -133,11 +152,13 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 	}, [location.pathname, switchToDashboard, switchToWorkspace]);
 
 	const toggleRef = useRef(toggleWorkspace);
-	toggleRef.current = toggleWorkspace;
 	const canSwitchRef = useRef(canSwitch);
-	canSwitchRef.current = canSwitch;
 	const pathnameRef = useRef(location.pathname);
-	pathnameRef.current = location.pathname;
+	useLayoutEffect(() => {
+		toggleRef.current = toggleWorkspace;
+		canSwitchRef.current = canSwitch;
+		pathnameRef.current = location.pathname;
+	}, [canSwitch, location.pathname, toggleWorkspace]);
 
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
@@ -180,13 +201,13 @@ function WorkspaceModeBridge({ children }: { children: ReactNode }) {
 		() => ({
 			mode,
 			canSwitch,
-			lastDashboardRoute: lastDashboardRef.current,
-			lastWorkspaceRoute: lastWorkspaceRef.current,
+			lastDashboardRoute,
+			lastWorkspaceRoute,
 			toggleWorkspace,
 			switchToWorkspace,
 			switchToDashboard,
 		}),
-		[canSwitch, mode, switchToDashboard, switchToWorkspace, toggleWorkspace],
+		[canSwitch, lastDashboardRoute, lastWorkspaceRoute, mode, switchToDashboard, switchToWorkspace, toggleWorkspace],
 	);
 
 	return (
@@ -224,10 +245,10 @@ export function AppRoutes() {
 				<Route path="docs/*" element={<Suspense fallback={<main className="p-8" role="status">Loading documentation…</main>}><DocsPage /></Suspense>} />
 				<Route path="login" element={isDesktop ? <Navigate to="/workspace" replace /> : <LoginPage />} />
 				<Route path="public" element={<PublicLayout />}>
-					<Route index element={<SessionListPage />} />
+					<Route index element={<Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
 					<Route path="s/:id" element={<Suspense fallback={<SessionPageLoading />}><SessionViewPage /></Suspense>} />
 					<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
-					<Route path="search" element={<SearchPage />} />
+					<Route path="search" element={<Suspense fallback={<PageLoading />}><SearchPage /></Suspense>} />
 					<Route path="*" element={<NotFoundPage />} />
 				</Route>
 				<Route element={<AuthGate />}>
@@ -240,12 +261,12 @@ export function AppRoutes() {
 					<Route path="workspace/chatrooms/:room" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
 					<Route path="workspace/:node?/:terminal?" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
-					<Route path="settings" element={<SettingsPage />} />
-					<Route path="settings/nodes/:nodeId" element={<SettingsPage initialTab="nodes" />} />
-					<Route path="settings/:section" element={<SettingsPage />} />
+					<Route path="settings" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
+					<Route path="settings/nodes/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage initialTab="nodes" /></Suspense>} />
+					<Route path="settings/:section" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
 					<Route element={<Layout />}>
-						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <SessionListPage />} />
-						<Route path="sessions" element={<SessionListPage />} />
+						<Route index element={isDesktop ? <Navigate to="/workspace" replace /> : <Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
+						<Route path="sessions" element={<Suspense fallback={<PageLoading />}><SessionListPage /></Suspense>} />
 						<Route
 							path="s/:id"
 							element={
@@ -255,14 +276,14 @@ export function AppRoutes() {
 							}
 						/>
 						<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
-						<Route path="extensions" element={<ExtensionsPage />} />
-						<Route path="runs" element={<HerderRunsPage />} />
-						<Route path="runs/:id" element={<HerderRunPage />} />
-						<Route path="active" element={<ActiveSessionsPage />} />
-						<Route path="chatrooms" element={<ChatroomsPage />} />
-						<Route path="chatrooms/:room" element={<ChatroomsPage />} />
-						<Route path="memory" element={<MemoryPage />} />
-						<Route path="search" element={<SearchPage />} />
+						<Route path="extensions" element={<Suspense fallback={<PageLoading />}><ExtensionsPage /></Suspense>} />
+						<Route path="runs" element={<Suspense fallback={<PageLoading />}><HerderRunsPage /></Suspense>} />
+						<Route path="runs/:id" element={<Suspense fallback={<PageLoading />}><HerderRunPage /></Suspense>} />
+						<Route path="active" element={<Suspense fallback={<PageLoading />}><ActiveSessionsPage /></Suspense>} />
+						<Route path="chatrooms" element={<Suspense fallback={<PageLoading />}><ChatroomsPage /></Suspense>} />
+						<Route path="chatrooms/:room" element={<Suspense fallback={<PageLoading />}><ChatroomsPage /></Suspense>} />
+						<Route path="memory" element={<Suspense fallback={<PageLoading />}><MemoryPage /></Suspense>} />
+						<Route path="search" element={<Suspense fallback={<PageLoading />}><SearchPage /></Suspense>} />
 						<Route path="*" element={<NotFoundPage />} />
 					</Route>
 				</Route>

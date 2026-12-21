@@ -17,7 +17,7 @@ import type { SessionSummary, Tokens } from "../lib/types";
 import { useScrollMargin } from "../lib/virtual";
 import { useFamily } from "../tree/data";
 import { continuesAt, defaultExpanded, visibleRows, type FamilyNode } from "../tree/model";
-import { CostDot } from "../trace/parts";
+import { CostDot } from "../components/CostDot";
 import { HiddenBadge } from "../session/manage";
 import { Caret, KindIcon, KindPill, lineTones, sessionLabel, TreeLines, TreeStub, type LineTone } from "../tree/parts";
 

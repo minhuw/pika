@@ -1,16 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { useNavigate } from "react-router";
+import { CostDot } from "../components/CostDot";
 import { Icon } from "../components/icons";
+import { useScrollRoot } from "../components/Layout";
 import { PikaLink as Link } from "../components/PikaLink";
 import { Callout, cx, ErrorState, Pill } from "../components/ui";
 import { useApi } from "../lib/api";
 import { costStep, formatCost, formatCount, formatDateTime, formatDuration, plural, totalTokens } from "../lib/format";
 import { useViewState } from "../lib/viewState";
+import { useScrollMargin } from "../lib/virtual";
 import { useFamily } from "./data";
 import { continuesAt, defaultExpanded, expandAll, familyTotals, visibleRows, type FamilyNode, type FamilyTree } from "./model";
-import { CostDot, KindBullet } from "../trace/parts";
+import { KindBullet } from "../trace/parts";
 import { Caret, KIND_CLASSES, KindPill, lineTones, rowLabel, TreeLines, TreeStub, type Kind } from "./parts";
 import { AgentTreeSkeleton } from "./Skeleton";
+
+/** Fixed row height matching `h-8` (32px) so `@tanstack/react-virtual` needs no per-row DOM measurement. */
+const TREE_ROW_HEIGHT = 32;
 
 /** Narrower pages drop the tokens column, then the timeline and subtree columns; see `WIDE` and `WIDEST`. */
 const GRID =
@@ -60,12 +67,14 @@ interface RowProps {
 	current: boolean;
 	open: boolean;
 	focused: boolean;
+	style?: CSSProperties;
+	virtualIndex?: number;
 	register: (id: string, element: HTMLElement | null) => void;
 	onToggle: (id: string) => void;
 	onFocus: (id: string) => void;
 }
 
-function TreeRow({ node, lines, family, current, open, focused, register, onToggle, onFocus }: RowProps) {
+function TreeRow({ node, lines, family, current, open, focused, style, virtualIndex, register, onToggle, onFocus }: RowProps) {
 	const { kind, type, description } = rowLabel(node);
 	const expandable = node.children.length > 0;
 	const tokens = totalTokens(node.session.tokens);
@@ -80,11 +89,14 @@ function TreeRow({ node, lines, family, current, open, focused, register, onTogg
 			aria-label={`${type}: ${description}`}
 			tabIndex={focused ? 0 : -1}
 			onFocus={() => onFocus(node.id)}
+			style={style}
 			className={cx(
 				GRID,
+				style && "absolute top-0 left-0 w-full",
 				"group h-8 border-b border-line px-2 text-[13px] outline-none focus-visible:ring-1 focus-visible:ring-accent",
 				current ? "bg-hover font-medium" : "hover:bg-hover",
 			)}
+			data-index={virtualIndex}
 			data-tree-node={node.id}
 			data-depth={node.depth}
 			data-current={current ? "" : undefined}
@@ -171,28 +183,54 @@ export function AgentTree({ sessionId }: { sessionId: string }) {
 }
 
 function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree }) {
+	"use no memo";
 	const navigate = useNavigate();
 	const api = useApi();
 	// Unset until the reader expands or collapses something, so the default follows the data.
 	const [stored, setExpanded] = useViewState<string[] | null>("agent-tree:expanded", null);
 	const expanded = useMemo(() => (stored ? new Set(stored) : defaultExpanded(family, sessionId)), [stored, family, sessionId]);
 	const rows = useMemo(() => visibleRows(family, expanded), [family, expanded]);
-	const totals = familyTotals(family);
+	const rowIndexById = useMemo(() => new Map(rows.map((row, index) => [row.id, index])), [rows]);
+	const totals = useMemo(() => familyTotals(family), [family]);
 	const rowElements = useRef(new Map<string, HTMLElement>());
+	const pendingFocus = useRef<string | null>(null);
 	const register = (id: string, element: HTMLElement | null) => {
-		if (element) rowElements.current.set(id, element);
-		else rowElements.current.delete(id);
+		if (element) {
+			rowElements.current.set(id, element);
+			if (pendingFocus.current === id) {
+				pendingFocus.current = null;
+				element.focus();
+			}
+		} else {
+			rowElements.current.delete(id);
+		}
 	};
 	const [focusedId, setFocusedId] = useState(sessionId);
-	const focused = rows.some((row) => row.id === focusedId) ? focusedId : (rows.find((row) => row.id === sessionId)?.id ?? rows[0]?.id);
+	const focused = rowIndexById.has(focusedId) ? focusedId : (rowIndexById.has(sessionId) ? sessionId : rows[0]?.id);
+
+	const scrollRoot = useScrollRoot();
+	const listRef = useRef<HTMLDivElement>(null);
+	const scrollMargin = useScrollMargin(listRef, scrollRoot);
+	const virtualizer = useVirtualizer({
+		count: rows.length,
+		getScrollElement: () => scrollRoot,
+		estimateSize: () => TREE_ROW_HEIGHT,
+		overscan: 12,
+		scrollMargin,
+		useFlushSync: false,
+		getItemKey: (index) => rows[index]?.id ?? index,
+	});
+	const virtualItems = virtualizer.getVirtualItems();
 
 	const scrolled = useRef(false);
 	useEffect(() => {
 		if (scrolled.current) return;
 		scrolled.current = true;
+		const index = rowIndexById.get(sessionId);
+		if (index !== undefined) virtualizer.scrollToIndex(index, { align: "auto" });
 		const element = rowElements.current.get(sessionId);
 		if (element && typeof element.scrollIntoView === "function") element.scrollIntoView({ block: "nearest" });
-	}, [sessionId]);
+	}, [sessionId, rowIndexById, virtualizer]);
 
 	const setOpen = (id: string, open: boolean) => {
 		const next = new Set(expanded);
@@ -204,11 +242,19 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 	const focusRow = (id: string | undefined) => {
 		if (!id) return;
 		setFocusedId(id);
-		rowElements.current.get(id)?.focus();
+		const index = rowIndexById.get(id);
+		if (index !== undefined) virtualizer.scrollToIndex(index, { align: "auto" });
+		const element = rowElements.current.get(id);
+		if (element) {
+			pendingFocus.current = null;
+			element.focus();
+		} else {
+			pendingFocus.current = id;
+		}
 	};
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-		const index = rows.findIndex((row) => row.id === focused);
+		const index = focused !== undefined ? (rowIndexById.get(focused) ?? -1) : -1;
 		const node = rows[index];
 		if (!node) return;
 		const open = expanded.has(node.id);
@@ -277,21 +323,35 @@ function TreeView({ sessionId, family }: { sessionId: string; family: FamilyTree
 					<span className="text-right">Cost</span>
 					<span className={cx("text-right", WIDE)}>Subtree</span>
 				</div>
-				<div role="tree" aria-label="Agent tree" onKeyDown={onKeyDown}>
-					{rows.map((node) => (
-						<TreeRow
-							key={node.id}
-							node={node}
-							lines={continuesAt(family, node)}
-							family={family}
-							current={node.id === sessionId}
-							open={expanded.has(node.id)}
-							focused={node.id === focused}
-							register={register}
-							onToggle={toggle}
-							onFocus={setFocusedId}
-						/>
-					))}
+				<div
+					ref={listRef}
+					role="tree"
+					aria-label="Agent tree"
+					onKeyDown={onKeyDown}
+					className="relative"
+					style={{ height: virtualizer.getTotalSize() }}
+					data-virtual-list=""
+				>
+					{virtualItems.map((item) => {
+						const node = rows[item.index];
+						if (!node) return null;
+						return (
+							<TreeRow
+								key={item.key}
+								node={node}
+								lines={continuesAt(family, node)}
+								family={family}
+								current={node.id === sessionId}
+								open={expanded.has(node.id)}
+								focused={node.id === focused}
+								virtualIndex={item.index}
+								style={{ transform: `translateY(${item.start - scrollMargin}px)` }}
+								register={register}
+								onToggle={toggle}
+								onFocus={setFocusedId}
+							/>
+						);
+					})}
 				</div>
 			</div>
 		</div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, NavLink, useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import docsData from "virtual:pi-docs";
 import { Icon, PikaLogo } from "../components/icons";
@@ -199,11 +199,11 @@ export function DocsPage() {
 	const [active, setActive] = useState("");
 	const titleBeforeDocs = useRef<string | undefined>(undefined);
 
-	useEffect(() => {
+	useLayoutEffect(() => {
 		titleBeforeDocs.current = document.title;
 		return () => { if (titleBeforeDocs.current !== undefined) document.title = titleBeforeDocs.current; };
 	}, []);
-	useEffect(() => { document.title = `${title} · Pi extensions`; }, [title]);
+	useLayoutEffect(() => { document.title = `${title} · Pi extensions`; }, [title]);
 	useEffect(() => {
 		setHeaderQuery(new URLSearchParams(location.search).get("q")?.slice(0, 256) ?? "");
 	}, [location.search]);

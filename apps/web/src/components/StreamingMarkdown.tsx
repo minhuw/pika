@@ -1,11 +1,14 @@
 import type { RootContent } from "mdast";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
+import { useCopyFeedback } from "../lib/clipboard";
+import { normalizeLanguage } from "../lib/highlight";
 import { parseInlineFileRef } from "./FileTypeIcon";
-import { markdownComponents, markdownUrlTransform, REHYPE_MENTIONS, REMARK_PLUGINS, streamingMarkdownComponents } from "./Markdown";
+import { Icon } from "./icons";
+import { Markdown, markdownComponents, markdownUrlTransform, REHYPE_MENTIONS, REMARK_PLUGINS, streamingMarkdownComponents } from "./Markdown";
 import { cx } from "./ui";
 
 export type MarkdownBlockKind = "fence" | "table" | "list" | "heading" | "blockquote" | "thematic_break" | "paragraph";
@@ -121,21 +124,62 @@ interface SplitCacheEntry {
 const SPLIT_CACHE_MAX = 4;
 const splitCache: SplitCacheEntry[] = [];
 
+const LIST_PREFIX_CANDIDATE_RE = /^(?:\d{1,9}[.)]?|[-*+])$/;
+const LARGE_OPEN_FENCE_CHARS = 4_096;
+
+function isPotentialListMarkerPrefix(raw: string): boolean {
+	return !raw.includes("\n") && LIST_PREFIX_CANDIDATE_RE.test(raw);
+}
+
 /**
  * Returns the largest prefix length `k` of `blocks` whose boundaries cannot be retroactively altered
- * by appending arbitrary text after `text`: any non-list block separated from the following block by
- * a blank line is permanently closed under CommonMark + GFM rules.
+ * by appending arbitrary text after `text`:
+ * - Closed headings, thematic breaks, and closed fences are permanently finalized as soon as a
+ *   subsequent block starts (even without an intervening blank line, e.g. `## Heading\n- item`).
+ * - Lists followed by a blank line and a non-indented non-list block that cannot grow into a list
+ *   marker (`3.` / `- `) are permanently finalized.
+ * - Any other non-list block separated from the following block by a blank line is permanently finalized.
  */
 function findSafeFreezeCount(text: string, blocks: readonly MarkdownBlock[]): number {
 	for (let i = blocks.length - 1; i >= 1; i--) {
 		const prev = blocks[i - 1]!;
 		const curr = blocks[i]!;
-		if (prev.kind === "list") continue;
-		if (BLANK_LINE_RE.test(text.slice(prev.endOffset, curr.startOffset))) {
+		if (prev.kind === "heading" || prev.kind === "thematic_break" || (prev.kind === "fence" && prev.closed)) {
 			return i;
 		}
+		if (!BLANK_LINE_RE.test(text.slice(prev.endOffset, curr.startOffset))) {
+			continue;
+		}
+		if (prev.kind === "list") {
+			const firstCode = curr.raw.charCodeAt(0);
+			const indented = firstCode === 32 || firstCode === 9;
+			if (!indented && curr.kind !== "list" && !isPotentialListMarkerPrefix(curr.raw)) {
+				return i;
+			}
+			continue;
+		}
+		return i;
 	}
 	return 0;
+}
+
+/** Checks whether the newly appended suffix after an open fence contains a matching closing fence line. */
+function appendedDeltaClosesFence(prevText: string, nextText: string, openFence: { char: "`" | "~"; length: number }): boolean {
+	// Start scanning from the start of the line that `prevText` ended on.
+	const lineStart = prevText.lastIndexOf("\n") + 1;
+	const region = nextText.slice(lineStart);
+	let pos = 0;
+	while (pos <= region.length) {
+		const nl = region.indexOf("\n", pos);
+		const line = (nl === -1 ? region.slice(pos) : region.slice(pos, nl)).replace(/\r$/, "");
+		const closeMatch = FENCE_CLOSE_RE.exec(line);
+		if (closeMatch && closeMatch[1]![0] === openFence.char && closeMatch[1]!.length >= openFence.length) {
+			return true;
+		}
+		if (nl === -1) break;
+		pos = nl + 1;
+	}
+	return false;
 }
 
 /**
@@ -162,12 +206,33 @@ export function splitMarkdownBlocks(text: string): MarkdownBlock[] {
 	let blocks: MarkdownBlock[];
 	if (prefixIdx !== -1) {
 		const cached = splitCache[prefixIdx]!;
-		const freezeCount = findSafeFreezeCount(cached.text, cached.blocks);
-		if (freezeCount > 0) {
-			const tailStart = cached.blocks[freezeCount]!.startOffset;
-			blocks = [...cached.blocks.slice(0, freezeCount), ...parseMarkdownBlocks(text.slice(tailStart), tailStart)];
+		const lastCached = cached.blocks[cached.blocks.length - 1];
+		// Fast O(delta) path when appending inside an already-open fenced code block that stays unclosed.
+		const openFence =
+			lastCached && lastCached.kind === "fence" && !lastCached.closed && cached.text.includes("\n", lastCached.startOffset)
+				? parseFenceOpening(lastCached.raw)
+				: null;
+		if (openFence && !appendedDeltaClosesFence(cached.text, text, openFence)) {
+			let end = text.length;
+			while (end > lastCached!.startOffset && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13)) {
+				end--;
+			}
+			const updatedTail: MarkdownBlock = {
+				kind: "fence",
+				raw: text.slice(lastCached!.startOffset, end),
+				startOffset: lastCached!.startOffset,
+				endOffset: end,
+				closed: false,
+			};
+			blocks = [...cached.blocks.slice(0, -1), updatedTail];
 		} else {
-			blocks = parseMarkdownBlocks(text, 0);
+			const freezeCount = findSafeFreezeCount(cached.text, cached.blocks);
+			if (freezeCount > 0) {
+				const tailStart = cached.blocks[freezeCount]!.startOffset;
+				blocks = [...cached.blocks.slice(0, freezeCount), ...parseMarkdownBlocks(text.slice(tailStart), tailStart)];
+			} else {
+				blocks = parseMarkdownBlocks(text, 0);
+			}
 		}
 		splitCache.splice(prefixIdx, 1);
 	} else {
@@ -595,6 +660,64 @@ function readDocumentHidden(): boolean {
 	return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
+// Single module-level listeners shared across all mounted streaming Markdown blocks.
+const reducedMotionListeners = new Set<() => void>();
+let reducedMotionMedia: MediaQueryList | null = null;
+const onReducedMotionChange = () => {
+	for (const listener of [...reducedMotionListeners]) listener();
+};
+
+function subscribeReducedMotion(listener: () => void): () => void {
+	reducedMotionListeners.add(listener);
+	if (reducedMotionMedia === null && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+		reducedMotionMedia = window.matchMedia("(prefers-reduced-motion: reduce)");
+		reducedMotionMedia.addEventListener?.("change", onReducedMotionChange);
+	}
+	return () => {
+		reducedMotionListeners.delete(listener);
+		if (reducedMotionListeners.size === 0 && reducedMotionMedia !== null) {
+			reducedMotionMedia.removeEventListener?.("change", onReducedMotionChange);
+			reducedMotionMedia = null;
+		}
+	};
+}
+
+const visibilityListeners = new Set<() => void>();
+let visibilityListening = false;
+const onVisibilityChange = () => {
+	for (const listener of [...visibilityListeners]) listener();
+};
+
+function subscribeDocumentHidden(listener: () => void): () => void {
+	visibilityListeners.add(listener);
+	if (!visibilityListening && typeof document !== "undefined") {
+		visibilityListening = true;
+		document.addEventListener("visibilitychange", onVisibilityChange);
+	}
+	return () => {
+		visibilityListeners.delete(listener);
+		if (visibilityListeners.size === 0 && visibilityListening && typeof document !== "undefined") {
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+			visibilityListening = false;
+		}
+	};
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+const FALSE_SNAPSHOT = () => false;
+
+function useSystemReducedMotion(disabled: boolean): boolean {
+	return useSyncExternalStore(
+		disabled ? NOOP_SUBSCRIBE : subscribeReducedMotion,
+		disabled ? FALSE_SNAPSHOT : readReducedMotion,
+		FALSE_SNAPSHOT,
+	);
+}
+
+function useDocumentHidden(): boolean {
+	return useSyncExternalStore(subscribeDocumentHidden, readDocumentHidden, FALSE_SNAPSHOT);
+}
+
 interface SmoothRevealState {
 	readonly len: number;
 	readonly sample: string;
@@ -615,8 +738,8 @@ function prefixSample(text: string, len: number): string {
  */
 export function useSmoothStreamText(targetText: string, options: SmoothStreamOptions = {}): string {
 	const streaming = options.streaming ?? false;
-	const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(readReducedMotion);
-	const [tabHidden, setTabHidden] = useState<boolean>(readDocumentHidden);
+	const systemReducedMotion = useSystemReducedMotion(options.reducedMotion !== undefined);
+	const tabHidden = useDocumentHidden();
 	const reducedMotion = options.reducedMotion ?? systemReducedMotion;
 	const bypass = reducedMotion || tabHidden || typeof requestAnimationFrame !== "function";
 
@@ -633,22 +756,6 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 	const rafRef = useRef<number | null>(null);
 	const lastTimeRef = useRef<number | null>(null);
 	const drainStartRef = useRef<number | null>(null);
-
-	useEffect(() => {
-		if (options.reducedMotion !== undefined) return;
-		if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-		const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-		const onChange = () => setSystemReducedMotion(mq.matches);
-		mq.addEventListener?.("change", onChange);
-		return () => mq.removeEventListener?.("change", onChange);
-	}, [options.reducedMotion]);
-
-	useEffect(() => {
-		if (typeof document === "undefined") return;
-		const onVisibility = () => setTabHidden(document.visibilityState === "hidden");
-		document.addEventListener("visibilitychange", onVisibility);
-		return () => document.removeEventListener("visibilitychange", onVisibility);
-	}, []);
 
 	useEffect(() => {
 		const prevTarget = targetRef.current;
@@ -821,12 +928,42 @@ export interface StreamingMarkdownProps {
 	reducedMotion?: boolean;
 }
 
-/**
- * Incremental block-memoized Markdown renderer with velocity-smoothed rAF pacing and incomplete-syntax healing.
- * Completed blocks `[0..k-2]` render via `FrozenMarkdownBlock` with 0 re-parses; only the active
- * tail block `[k-1]` updates per frame, healing open Markdown delimiters/links/tables/fences cleanly.
- */
-export const StreamingMarkdown = memo(function StreamingMarkdown({
+/** Plain-text code frame for large (>4 KB) unclosed streaming fences: skips Remark + highlight.js until the fence closes. */
+const StreamingPlainFenceBlock = memo(function StreamingPlainFenceBlock({ raw }: { raw: string }) {
+	const { copied, copy } = useCopyFeedback();
+	const firstNl = raw.indexOf("\n");
+	const infoLine = firstNl === -1 ? raw : raw.slice(0, firstNl);
+	const openMatch = FENCE_OPEN_RE.exec(infoLine);
+	const rawLang = openMatch?.[2]?.trim().split(/\s+/)[0];
+	const lang = normalizeLanguage(rawLang);
+	const body = firstNl === -1 ? "" : raw.slice(firstNl + 1);
+
+	return (
+		<div className="overflow-hidden rounded-sm border border-line bg-code" data-code-block="" data-streaming-large-fence="true">
+			<div className="flex h-[26px] items-center justify-between border-b border-line/80 bg-sidebar/70 px-2.5 text-[11px] text-muted">
+				<span className="mono">{lang || "text"}</span>
+				<button
+					type="button"
+					onClick={() => void copy(body)}
+					aria-label="Copy code"
+					title={copied ? "Copied" : "Copy code"}
+					data-code-copy=""
+					className={cx(
+						"inline-flex size-5 cursor-pointer items-center justify-center rounded-[4px] transition-colors hover:bg-hover",
+						copied ? "text-green" : "text-subtle hover:text-ink",
+					)}
+				>
+					<Icon name={copied ? "check" : "copy"} size={12} />
+				</button>
+			</div>
+			<pre className="code-block !rounded-none !border-0" style={{ maxHeight: "28rem" }} data-language={lang}>
+				<code>{body}</code>
+			</pre>
+		</div>
+	);
+});
+
+const LiveStreamingMarkdown = memo(function LiveStreamingMarkdown({
 	text,
 	streaming = false,
 	className,
@@ -841,6 +978,9 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 	const blocks = useMemo(() => splitMarkdownBlocks(displayedText), [displayedText]);
 	const lastIdx = blocks.length - 1;
 	const tailBlock = lastIdx >= 0 ? blocks[lastIdx] : undefined;
+	const plainLargeOpenFence = Boolean(
+		streaming && tailBlock && tailBlock.kind === "fence" && !tailBlock.closed && tailBlock.raw.length > LARGE_OPEN_FENCE_CHARS,
+	);
 	const healedTailSource = useMemo(
 		() => (streaming && tailBlock ? healStreamingMarkdownTail(tailBlock.raw, tailBlock.kind) : (tailBlock?.raw ?? "")),
 		[streaming, tailBlock],
@@ -855,6 +995,9 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 		>
 			{blocks.map((block, idx) => {
 				const isTail = idx === lastIdx;
+				if (isTail && plainLargeOpenFence) {
+					return <StreamingPlainFenceBlock key={idx} raw={healedTailSource} />;
+				}
 				return (
 					<FrozenMarkdownBlock
 						key={idx}
@@ -866,4 +1009,27 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 			})}
 		</div>
 	);
+});
+
+/**
+ * Incremental block-memoized Markdown renderer with velocity-smoothed rAF pacing and incomplete-syntax healing.
+ * Settled messages (`!streaming` from mount) short-circuit directly to `<Markdown>` with zero block splitting,
+ * zero smooth-stream hooks, and zero listeners; active streams preserve block DOM identity through completion.
+ */
+export const StreamingMarkdown = memo(function StreamingMarkdown(props: StreamingMarkdownProps) {
+	const [everStreamed, setEverStreamed] = useState(Boolean(props.streaming));
+	if (props.streaming && !everStreamed) {
+		setEverStreamed(true);
+	}
+	if (!props.streaming && !everStreamed) {
+		return (
+			<Markdown
+				text={props.text}
+				className={props.className}
+				highlightMentions={props.highlightMentions}
+				streamingState="settled"
+			/>
+		);
+	}
+	return <LiveStreamingMarkdown {...props} />;
 });

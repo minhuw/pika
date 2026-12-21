@@ -1,8 +1,9 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { memo, useCallback, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
 import { Icon } from "../components/icons";
 import { ModelMark } from "../components/ModelName";
-import { useSigningOut } from "../components/Layout";
+import { useScrollRoot, useSigningOut } from "../components/Layout";
 import { MessageDialog } from "../components/MessageDialog";
 import { BUTTON, Callout, cx, EmptyState, ErrorState, Page, PageTitle, Pill, SkeletonLines } from "../components/ui";
 import { formatDateTime, formatRelative, plural } from "../lib/format";
@@ -20,9 +21,23 @@ import {
 	type RelayAvailability,
 } from "../lib/relay";
 import type { OnlineSession, RelayEvent, RelaySessionState } from "../lib/types";
+import { useScrollMargin } from "../lib/virtual";
 
-/** Text longer than this, or than three lines, gets a Show more toggle even where nothing can be measured. */
+/** Text longer than this, or more than three lines, gets a Show more toggle without forced DOM layout reads. */
 const LONG_TEXT = 280;
+/** Virtualize recent relay events once the list exceeds this size (pika retains up to 500). */
+export const EVENT_VIRTUALIZE_THRESHOLD = 40;
+
+function isLongEventText(text: string): boolean {
+	if (text.length > LONG_TEXT) return true;
+	let breaks = 0;
+	let pos = -1;
+	while ((pos = text.indexOf("\n", pos + 1)) !== -1) {
+		breaks += 1;
+		if (breaks >= 3) return true;
+	}
+	return false;
+}
 
 function H2({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
 	return (
@@ -174,13 +189,17 @@ function StatusBadge({ event }: { event: RelayEvent }) {
 	}
 }
 
-function EventItem({
+const EventItem = memo(function EventItem({
 	event,
 	now,
 	expanded,
 	settling,
 	chatroomsPath,
 	onToggle,
+	measureRef,
+	virtualIndex,
+	isLast,
+	style,
 }: {
 	event: RelayEvent;
 	now: number;
@@ -188,22 +207,31 @@ function EventItem({
 	settling: boolean;
 	chatroomsPath: string;
 	onToggle: (id: string) => void;
+	measureRef?: (node: HTMLElement | null) => void;
+	virtualIndex?: number;
+	isLast?: boolean;
+	style?: CSSProperties;
 }) {
 	const textId = useId();
-	const textRef = useRef<HTMLDivElement>(null);
-	const [overflowing, setOverflowing] = useState(false);
-	useLayoutEffect(() => {
-		const node = textRef.current;
-		if (node && !expanded) setOverflowing(node.scrollHeight > node.clientHeight + 1);
-	}, [event.text, expanded]);
-	const long = overflowing || event.text.length > LONG_TEXT || event.text.split("\n").length > 3;
+	const long = isLongEventText(event.text);
 	const from = event.from;
 	// A bare id has no spaces to wrap at, so a long one ends in an ellipsis; names and titles wrap.
 	const bareSender = from.kind === "session" && !from.name && !from.title;
 	const bareTarget = !event.to.name && !event.to.title;
 	const roomName = event.room || (event.to.sessionId.startsWith("#") ? event.to.sessionId.slice(1) : undefined);
 	return (
-		<li className="border-b border-line px-1.5 py-2 last:border-b-0" data-relay-event={event.id} data-status={event.status}>
+		<li
+			ref={measureRef}
+			data-index={virtualIndex}
+			style={style}
+			className={cx(
+				"px-1.5 py-2",
+				style ? "absolute top-0 left-0 w-full" : "last:border-b-0",
+				!isLast && "border-b border-line",
+			)}
+			data-relay-event={event.id}
+			data-status={event.status}
+		>
 			<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
 				<span
 					className="flex max-w-full min-w-0 items-center gap-1.5 font-medium"
@@ -249,7 +277,6 @@ function EventItem({
 				</span>
 			</div>
 			<div
-				ref={textRef}
 				id={textId}
 				className={cx("mt-0.5 text-[13.5px] break-words whitespace-pre-wrap", !expanded && "line-clamp-3")}
 				data-event-text=""
@@ -270,6 +297,66 @@ function EventItem({
 				</button>
 			)}
 		</li>
+	);
+});
+
+function VirtualizedRelayEvents({
+	events,
+	now,
+	expanded,
+	settling,
+	chatroomsPath,
+	onToggle,
+}: {
+	events: readonly RelayEvent[];
+	now: number;
+	expanded: ReadonlySet<string>;
+	settling: boolean;
+	chatroomsPath: string;
+	onToggle: (id: string) => void;
+}) {
+	"use no memo";
+	const scrollRoot = useScrollRoot();
+	const listRef = useRef<HTMLUListElement>(null);
+	const scrollMargin = useScrollMargin(listRef, scrollRoot);
+	const virtualizer = useVirtualizer({
+		count: events.length,
+		getScrollElement: () => scrollRoot,
+		estimateSize: () => 72,
+		overscan: 8,
+		scrollMargin,
+		useFlushSync: false,
+		getItemKey: (index) => events[index]?.id ?? index,
+	});
+	const virtualItems = virtualizer.getVirtualItems();
+	return (
+		<ul
+			ref={listRef}
+			className="relative border-t border-line-strong border-b border-b-line"
+			style={{ height: virtualizer.getTotalSize() }}
+			data-relay-events=""
+			data-virtual-list=""
+		>
+			{virtualItems.map((row) => {
+				const event = events[row.index];
+				if (!event) return null;
+				return (
+					<EventItem
+						key={row.key}
+						event={event}
+						now={now}
+						expanded={expanded.has(event.id)}
+						settling={settling}
+						chatroomsPath={chatroomsPath}
+						onToggle={onToggle}
+						measureRef={virtualizer.measureElement}
+						virtualIndex={row.index}
+						isLast={row.index === events.length - 1}
+						style={{ transform: `translateY(${row.start - scrollMargin}px)` }}
+					/>
+				);
+			})}
+		</ul>
 	);
 }
 
@@ -296,14 +383,17 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 	const eventsSettling = useSettling(idsKey(events.data?.items), LAYOUT_GUARD_MS);
 
 	const items = sessions.data?.items ?? [];
-	const groups = groupByDevice(items);
+	const groups = useMemo(() => groupByDevice(items), [items]);
 	const eventItems = events.data?.items ?? [];
-	const toggle = (id: string) =>
-		setExpanded((current) => {
-			const next = new Set(current);
-			if (!next.delete(id)) next.add(id);
-			return next;
-		});
+	const toggle = useCallback(
+		(id: string) =>
+			setExpanded((current) => {
+				const next = new Set(current);
+				if (!next.delete(id)) next.add(id);
+				return next;
+			}),
+		[],
+	);
 
 	let body: ReactNode;
 	if (availability === "loading") body = <div className="mt-8"><SkeletonLines lines={3} /></div>;
@@ -342,9 +432,18 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 					<p className="text-[13px] text-muted">
 						No messages yet. Messages between sessions, and the ones you send from here, show up here; pika keeps the last 500.
 					</p>
+				) : eventItems.length > EVENT_VIRTUALIZE_THRESHOLD ? (
+					<VirtualizedRelayEvents
+						events={eventItems}
+						now={now}
+						expanded={expanded}
+						settling={sessionsSettling || eventsSettling}
+						chatroomsPath={chatroomsPath}
+						onToggle={toggle}
+					/>
 				) : (
 					<ul className="border-t border-line-strong border-b border-b-line" data-relay-events="">
-						{eventItems.map((event) => (
+						{eventItems.map((event, index) => (
 							<EventItem
 								key={event.id}
 								event={event}
@@ -353,6 +452,7 @@ export function ActiveSessionsPage({ chatroomsPath = "/chatrooms", embedded = fa
 								settling={sessionsSettling || eventsSettling}
 								chatroomsPath={chatroomsPath}
 								onToggle={toggle}
+								isLast={index === eventItems.length - 1}
 							/>
 						))}
 					</ul>

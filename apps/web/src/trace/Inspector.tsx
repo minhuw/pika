@@ -1,6 +1,7 @@
-import { forwardRef, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { forwardRef, memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { PikaLink as Link } from "../components/PikaLink";
 import { CodeBlock, OutputBlock } from "../components/code";
+import { CostDot } from "../components/CostDot";
 import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { Markdown } from "../components/Markdown";
@@ -39,7 +40,7 @@ import {
 } from "./kinds";
 import { useLoadedEntry } from "./data";
 import { Ladder } from "./Ladder";
-import { callIn, Chip, CostDot, DiffStat, diffStatOf, failedShellExitLabel, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
+import { callIn, Chip, DiffStat, diffStatOf, failedShellExitLabel, Gauge, KindBullet, PathChip, RunningDot, Tag } from "./parts";
 
 export type InspectorTab = "rendered" | "input" | "output" | "context" | "raw";
 
@@ -186,6 +187,13 @@ function LlmRendered({ record, entry, onSelectCall }: { record: Extract<TraceRec
 	);
 }
 
+const EMPTY_SLOTS = {};
+const EMPTY_EXIT_TARGET: InspectorTarget = {
+	kind: "turn",
+	turn: { index: 0, startSeq: 0, endSeq: 0, durationMs: 0, userText: "", modelCalls: 0, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+	records: [],
+};
+
 function ToolRendered({
 	call,
 	result,
@@ -204,7 +212,7 @@ function ToolRendered({
 	const renderer = findToolRenderer(call.name);
 	return (
 		<div data-tool={renderer.id} data-tool-name={call.name}>
-			<SessionSlotsContext.Provider value={{}}>
+			<SessionSlotsContext.Provider value={EMPTY_SLOTS}>
 				<SessionViewContext.Provider value={quiet}>
 					<TranscriptToolBody call={call} result={result} resultEntry={resultEntry} renderer={renderer} />
 				</SessionViewContext.Provider>
@@ -269,28 +277,30 @@ function OutputTab({ result }: { result: ToolResultMessage | undefined }) {
 	);
 }
 
-function RawTab({ sessionId, entries }: { sessionId: string; entries: (Entry | null | undefined)[] }) {
+const RawEntrySection = memo(function RawEntrySection({ sessionId, entry, index }: { sessionId: string; entry: Entry; index: number }) {
 	const api = useApi();
+	const formatted = useMemo(() => JSON.stringify(entry.raw, null, 2), [entry.raw]);
+	return (
+		<Section
+			title={index === 0 ? `Entry #${entry.seq}` : `Result entry #${entry.seq}`}
+			right={
+				<a className="text-[12px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
+					{entry.truncated ? "View the verbatim entry" : "Open raw"}
+				</a>
+			}
+		>
+			<CodeBlock code={formatted} language="json" maxHeight="none" />
+		</Section>
+	);
+});
+
+const RawTab = memo(function RawTab({ sessionId, entries }: { sessionId: string; entries: readonly (Entry | null | undefined)[] }) {
 	return (
 		<div className="space-y-4">
-			{entries.map((entry, i) =>
-				entry ? (
-					<Section
-						key={entry.seq}
-						title={i === 0 ? `Entry #${entry.seq}` : `Result entry #${entry.seq}`}
-						right={
-							<a className="text-[12px] text-ink underline decoration-ink/30 underline-offset-[3px] hover:decoration-ink" href={api.rawEntryUrl(sessionId, entry.seq)} target="_blank" rel="noreferrer">
-								{entry.truncated ? "View the verbatim entry" : "Open raw"}
-							</a>
-						}
-					>
-						<CodeBlock code={JSON.stringify(entry.raw, null, 2)} language="json" maxHeight="none" />
-					</Section>
-				) : null,
-			)}
+			{entries.map((entry, i) => (entry ? <RawEntrySection key={entry.seq} sessionId={sessionId} entry={entry} index={i} /> : null))}
 		</div>
 	);
-}
+});
 
 /** A failed shell command's exit status, once its result entry is loaded. */
 function useExitLabel(target: InspectorTarget): string | undefined {
@@ -521,10 +531,10 @@ export interface InspectorProps {
 	onSelectCall?: (callId: string) => void;
 }
 
-export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Inspector({ target, trace, tab, onTab, preview, live, filterEmpty = false, onClose, onSelectCall }, ref) {
+export const Inspector = memo(forwardRef<HTMLDivElement, InspectorProps>(function Inspector({ target, trace, tab, onTab, preview, live, filterEmpty = false, onClose, onSelectCall }, ref) {
 	const [pane, setPane] = useState<HTMLDivElement | null>(null);
 	const api = useApi();
-	const tabs = tabsFor(target).filter((tab) => !api.publicView || tab !== "context");
+	const tabs = useMemo(() => tabsFor(target).filter((item) => !api.publicView || item !== "context"), [target, api.publicView]);
 	const current: InspectorTab = tabs.includes(tab) ? tab : (tabs[0] ?? "rendered");
 	const record = target?.kind === "record" ? target.record : undefined;
 	const sessionId = target?.kind === "record" ? target.sessionId : "";
@@ -532,11 +542,20 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 	const entry = useEntry(sessionId, record?.seq, load);
 	const resultSeq = record?.kind === "tool" ? record.resultSeq : undefined;
 	const resultEntry = useEntry(sessionId, resultSeq, load && resultSeq !== undefined);
-	const call = record?.kind === "tool" ? callIn(entry.data, record.callId) : undefined;
+	const call = useMemo(() => (record?.kind === "tool" ? callIn(entry.data, record.callId) : undefined), [entry.data, record]);
 	const result = resultEntry.data?.raw.message as ToolResultMessage | undefined;
-	const stat = call ? diffStatOf(call) : undefined;
+	const stat = useMemo(() => (call ? diffStatOf(call) : undefined), [call]);
+	const rawEntries = useMemo(
+		() => (record?.kind === "tool" ? [entry.data, resultEntry.data] : [entry.data]),
+		[entry.data, record?.kind, resultEntry.data],
+	);
+	const llmBlocks = useMemo(() => blocksOf(entry.data), [entry.data]);
+	const llmInputValue = useMemo(() => {
+		const message = entry.data?.raw.message as AssistantMessage | undefined;
+		return { model: bareModelOf(message?.model), api: message?.api, thinkingLevel: message?.thinkingLevel, usage: message?.usage };
+	}, [entry.data]);
 	const accent = target ? accentOf(target) : undefined;
-	const exitLabel = useExitLabel(target ?? { kind: "turn", turn: { index: 0, startSeq: 0, endSeq: 0, durationMs: 0, userText: "", modelCalls: 0, toolCalls: 0, toolErrors: 0, cost: 0, tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }, records: [] });
+	const exitLabel = useExitLabel(target ?? EMPTY_EXIT_TARGET);
 	const hideTextSummary = Boolean(target?.kind === "record" && current === "rendered" && !preview);
 	const headerParts = target
 		? buildHeaderParts({ target, live, stat, hideTextSummary, exitLabel: target.kind === "record" ? exitLabel : undefined, accent, onClose })
@@ -586,7 +605,7 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 		);
 	} else if (record) {
 		let content: ReactNode = null;
-		if (current === "raw") content = <RawTab sessionId={sessionId} entries={record.kind === "tool" ? [entry.data, resultEntry.data] : [entry.data]} />;
+		if (current === "raw") content = <RawTab sessionId={sessionId} entries={rawEntries} />;
 		else if (current === "context" && record.kind === "llm") {
 			content = (
 				<div data-context-panel={String(record.seq)}>
@@ -595,12 +614,8 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 			);
 		} else if (record.kind === "llm") {
 			if (current === "rendered") content = <LlmRendered record={record} entry={entry.data} onSelectCall={onSelectCall} />;
-			else if (current === "input") {
-				const message = entry.data?.raw.message as AssistantMessage | undefined;
-				content = (
-					<JsonTree value={{ model: bareModelOf(message?.model), api: message?.api, thinkingLevel: message?.thinkingLevel, usage: message?.usage }} />
-				);
-			} else content = <JsonTree value={blocksOf(entry.data)} />;
+			else if (current === "input") content = <JsonTree value={llmInputValue} />;
+			else content = <JsonTree value={llmBlocks} />;
 		} else if (record.kind === "tool") {
 			if (current === "rendered") {
 				content = (
@@ -657,4 +672,4 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 			</div>
 		</div>
 	);
-});
+}));

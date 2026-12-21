@@ -23,6 +23,8 @@ function extractSearchText(node: unknown): string {
 	return mdastToString(node).replace(/\s+/g, " ").trim();
 }
 
+const normalizeSearchText = (value: string) => value.toLowerCase().replace(/\s+/g, " ").trim();
+
 export async function loadDocsData(): Promise<DocsData> {
 	const root = await realpath(repositoryRoot);
 	const processor = unified().use(remarkParse).use(remarkGfm).use(remarkDocHeadings);
@@ -34,11 +36,13 @@ export async function loadDocsData(): Promise<DocsData> {
 		}
 		const markdown = await readFile(path, "utf8");
 		const tree = processor.runSync(processor.parse(markdown));
+		const searchText = `${source.title}\n${source.description}\n${extractSearchText(tree)}`;
 		return {
 			...source,
 			markdown,
 			headings: extractDocHeadings(tree),
-			searchText: `${source.title}\n${source.description}\n${extractSearchText(tree)}`,
+			searchText,
+			normalizedSearchText: normalizeSearchText(`${source.title} ${source.description} ${searchText}`),
 		};
 	}));
 	return {

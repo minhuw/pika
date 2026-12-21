@@ -330,13 +330,16 @@ export const Markdown = memo(function Markdown({
 	text,
 	className,
 	highlightMentions = false,
+	streamingState,
 }: {
 	text: string;
 	className?: string;
 	highlightMentions?: boolean;
+	/** Optional `data-streaming-markdown` marker when `StreamingMarkdown` short-circuits directly to `Markdown`. */
+	streamingState?: "settled";
 }) {
 	return (
-		<div className={cx("prose-pika", className)}>
+		<div className={cx("prose-pika", className)} data-streaming-markdown={streamingState}>
 			<ReactMarkdown
 				remarkPlugins={REMARK_PLUGINS}
 				rehypePlugins={highlightMentions ? REHYPE_MENTIONS : undefined}

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react";
 import { drawGlyph, type GlyphName } from "../components/glyphs";
 import { cx } from "../components/ui";
 import { COST_DIAMETERS, costStep, formatCost, formatCount, plural } from "../lib/format";
@@ -238,18 +238,32 @@ export function createHoverChannel(): HoverChannel {
 	return createValueStore<string | undefined>(undefined);
 }
 
-interface HoverState {
-	item: OverviewItem;
+/** Ref-backed viewport channel so Ledger scroll updates never re-render Trajectory, Overview, or Inspector. */
+export type ViewportChannel = ValueStore<Interval | undefined>;
+
+export function createViewportChannel(): ViewportChannel {
+	return createValueStore<Interval | undefined>(
+		undefined,
+		(a, b) => a === b || Boolean(a && b && a.start === b.start && a.end === b.end),
+	);
+}
+
+interface HoverPos {
 	x: number;
 	y: number;
 }
 
-type HoverStore = ValueStore<HoverState | undefined>;
+type HoverItemStore = ValueStore<OverviewItem | undefined>;
+type HoverPosStore = ValueStore<HoverPos | undefined>;
 
-function createHoverStore(): HoverStore {
-	return createValueStore<HoverState | undefined>(
+function createHoverItemStore(): HoverItemStore {
+	return createValueStore<OverviewItem | undefined>(undefined);
+}
+
+function createHoverPosStore(): HoverPosStore {
+	return createValueStore<HoverPos | undefined>(
 		undefined,
-		(a, b) => a === b || Boolean(a && b && a.item === b.item && a.x === b.x && a.y === b.y),
+		(a, b) => a === b || Boolean(a && b && a.x === b.x && a.y === b.y),
 	);
 }
 
@@ -630,6 +644,21 @@ function drawBase(
 		}
 	}
 
+	// Precompute the next branch's x0 on each row in O(B) (branches is already sorted by row desc, x0 asc).
+	const nextBranchX = new Float64Array(branches.length);
+	for (let i = branches.length - 1; i >= 0; i--) {
+		const item = branches[i]!;
+		const row = item.agentRow ?? 0;
+		const right = i + 1 < branches.length ? branches[i + 1]! : undefined;
+		if (!right || (right.agentRow ?? 0) !== row) {
+			nextBranchX[i] = scale.width;
+		} else if (right.x0 > item.x0) {
+			nextBranchX[i] = right.x0;
+		} else {
+			nextBranchX[i] = nextBranchX[i + 1]!;
+		}
+	}
+
 	// Branch bullets and names, drawn last so the lines run under them.
 	for (let i = 0; i < branches.length; i++) {
 		const item = branches[i];
@@ -649,8 +678,7 @@ function drawBase(
 		if (!item.childId) continue;
 		const child = children.get(item.childId);
 		// The label runs to the next branch on the same row.
-		const next = branches.find((other) => other !== item && (other.agentRow ?? 0) === (item.agentRow ?? 0) && other.x0 > item.x0);
-		const room = (next ? next.x0 : scale.width) - item.x0 - r - 12;
+		const room = nextBranchX[i]! - item.x0 - r - 12;
 		if (room < 36) continue;
 		const type = step ? `${child?.agentType || "Herder"} step` : child?.agentType || "Subagent";
 		const name = [type, child?.description].filter(Boolean).join(" · ");
@@ -780,6 +808,8 @@ export interface OverviewProps {
 	onRange?: (range: Interval | undefined) => void;
 	/** The time range the ledger shows right now. */
 	viewport?: Interval;
+	/** Optional ref-backed viewport subscription so ledger scrolling updates only the indicator leaf. */
+	viewportChannel?: ViewportChannel;
 	/** Replay playhead, in active ms, and a scrub handler. */
 	playhead?: number;
 	onScrub?: (position: number) => void;
@@ -794,6 +824,7 @@ export function Overview({
 	range,
 	onRange,
 	viewport,
+	viewportChannel,
 	playhead,
 	onScrub,
 }: OverviewProps) {
@@ -819,7 +850,9 @@ export function Overview({
 	// The whole session's scale maps replay positions, the playhead, and the navigator; `scale` is what is drawn.
 	const fullScale = useMemo(() => makeScale(axis, Math.max(1, width)), [axis, width]);
 	const scale = useMemo(() => (view ? makeScale(windowAxis(axis, view), Math.max(1, width)) : fullScale), [axis, view, width, fullScale]);
-	const items = useMemo(() => layoutOverview(trace, scale, lanes), [trace, scale, lanes]);
+	const items = useMemo(() => layoutOverview(trace, scale, lanes, trace.sessionId, packing), [trace, scale, lanes, packing]);
+	const turnsByIndex = useMemo(() => new Map(trace.turns.map((turn) => [turn.index, turn])), [trace.turns]);
+	const childrenById = useMemo(() => new Map(trace.children.map((child) => [child.sessionId, child])), [trace.children]);
 	const hitIndex = useMemo(() => buildHitIndex(items), [items]);
 	// A provider bar shares its model call's key; the key means the model-call bar.
 	const byKey = useMemo(() => new Map(items.filter((item) => item.lane !== "provider").map((item) => [item.key, item])), [items]);
@@ -860,7 +893,8 @@ export function Overview({
 		}
 		return chosen.sort((a, b) => a.center - b.center);
 	}, [breaks, ticks, width]);
-	const hoverStore = useMemo(() => createHoverStore(), []);
+	const hoverItemStore = useMemo(() => createHoverItemStore(), []);
+	const hoverPosStore = useMemo(() => createHoverPosStore(), []);
 	const [brush, setBrush] = useState<{ x0: number; x1: number } | undefined>();
 	const drag = useRef<{ x0: number; moved: boolean; scrub: boolean } | null>(null);
 	const rafId = useRef<number | null>(null);
@@ -868,16 +902,18 @@ export function Overview({
 
 	const selected = selectedKey ? byKey.get(selectedKey) : undefined;
 	const overlayState = useRef({ width, height, palette, selected, lanes, byKey, hoverChannel });
-	overlayState.current = { width, height, palette, selected, lanes, byKey, hoverChannel };
+	useLayoutEffect(() => {
+		overlayState.current = { width, height, palette, selected, lanes, byKey, hoverChannel };
+	}, [width, height, palette, selected, lanes, byKey, hoverChannel]);
 
 	const paintOverlay = useCallback(() => {
 		const { width, height, palette, selected, lanes, byKey, hoverChannel } = overlayState.current;
 		const ctx = prepareCanvas(overlayRef.current, width, height);
 		if (!ctx) return;
 		const externalKey = hoverChannel?.get();
-		const hovered = hoverStore.get()?.item ?? (externalKey ? byKey.get(externalKey) : undefined);
+		const hovered = hoverItemStore.get() ?? (externalKey ? byKey.get(externalKey) : undefined);
 		drawOverlay(ctx, width, height, palette, hovered, selected, lanes);
-	}, [hoverStore]);
+	}, [hoverItemStore]);
 
 	const cancelHoverFrame = useCallback(() => {
 		if (rafId.current !== null) {
@@ -889,10 +925,11 @@ export function Overview({
 
 	const clearLocalHover = useCallback(() => {
 		cancelHoverFrame();
-		const hadHover = hoverStore.get() !== undefined;
-		hoverStore.set(undefined);
+		const hadHover = hoverItemStore.get() !== undefined;
+		hoverItemStore.set(undefined);
+		hoverPosStore.set(undefined);
 		if (hadHover) paintOverlay();
-	}, [cancelHoverFrame, hoverStore, paintOverlay]);
+	}, [cancelHoverFrame, hoverItemStore, hoverPosStore, paintOverlay]);
 
 	useEffect(() => cancelHoverFrame, [cancelHoverFrame]);
 	useEffect(() => {
@@ -916,34 +953,55 @@ export function Overview({
 		},
 		[axis, view, scale, fullScale, setWindow],
 	);
-	const latest = useRef({ axis, view, scale, zoomAt, setWindow });
-	latest.current = { axis, view, scale, zoomAt, setWindow };
+	const latest = useRef({ axis, view, scale, fullScale, zoomAt, setWindow });
+	useLayoutEffect(() => {
+		latest.current = { axis, view, scale, fullScale, zoomAt, setWindow };
+	}, [axis, view, scale, fullScale, zoomAt, setWindow]);
 
 	// Wheel: ⌘/Ctrl (and a trackpad pinch, which arrives with ctrlKey) zooms around the pointer; while zoomed, Shift or a
-	// sideways swipe pans. A plain vertical wheel is left to the page, and only handled events are prevented.
+	// sideways swipe pans. Batched to at most 1 zoom/pan commit per rAF while preserving synchronous preventDefault().
 	useEffect(() => {
 		const area = areaRef.current;
 		if (!area) return;
+		let wheelRaf: number | null = null;
+		let pendingWindow: Interval | undefined;
+		const scheduleWindow = (next: Interval) => {
+			pendingWindow = next;
+			if (wheelRaf !== null) return;
+			wheelRaf = requestAnimationFrame(() => {
+				wheelRaf = null;
+				const commit = pendingWindow;
+				pendingWindow = undefined;
+				if (commit) latest.current.setWindow(commit);
+			});
+		};
 		const onWheel = (event: WheelEvent) => {
-			const { axis, view, scale, zoomAt, setWindow } = latest.current;
-			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scale.width : 1;
+			const { axis, view, scale, fullScale } = latest.current;
+			const activeView = pendingWindow ?? view;
+			const activeScale = pendingWindow ? makeScale(windowAxis(axis, pendingWindow), scale.width) : scale;
+			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? activeScale.width : 1;
 			if (event.ctrlKey || event.metaKey) {
 				event.preventDefault();
 				const rect = area.getBoundingClientRect();
-				const x = Math.max(0, Math.min(scale.width, event.clientX - rect.left));
-				zoomAt(Math.max(0.25, Math.min(4, 2 ** (-event.deltaY * unit * 0.01))), x);
+				const x = Math.max(0, Math.min(activeScale.width, event.clientX - rect.left));
+				const factor = Math.max(0.25, Math.min(4, 2 ** (-event.deltaY * unit * 0.01)));
+				const anchor = fullScale.position(activeScale.time(x));
+				scheduleWindow(zoomWindow(axis, activeView ?? { start: 0, end: axis.activeMs }, factor, anchor, activeScale.width, x));
 				return;
 			}
-			if (!view) return;
+			if (!activeView) return;
 			const sideways = Math.abs(event.deltaX) > Math.abs(event.deltaY);
 			if (!event.shiftKey && !sideways) return;
 			const delta = (sideways ? event.deltaX : event.deltaY) * unit;
 			if (!delta) return;
 			event.preventDefault();
-			setWindow(panWindow(axis, view, delta / scale.pxPerMs));
+			scheduleWindow(panWindow(axis, activeView, delta / activeScale.pxPerMs));
 		};
 		area.addEventListener("wheel", onWheel, { passive: false });
-		return () => area.removeEventListener("wheel", onWheel);
+		return () => {
+			area.removeEventListener("wheel", onWheel);
+			if (wheelRaf !== null) cancelAnimationFrame(wheelRaf);
+		};
 	}, []);
 
 	// Follow: a selection outside the window brings the window to it, at the same zoom. Only a new selection moves the
@@ -958,7 +1016,9 @@ export function Overview({
 		return map;
 	}, [trace]);
 	const follow = useRef({ spans, fullScale });
-	follow.current = { spans, fullScale };
+	useLayoutEffect(() => {
+		follow.current = { spans, fullScale };
+	}, [spans, fullScale]);
 	useEffect(() => {
 		const { axis, view, setWindow } = latest.current;
 		const span = selectedKey ? follow.current.spans.get(selectedKey) : undefined;
@@ -998,18 +1058,21 @@ export function Overview({
 	}, [hoverChannel, paintOverlay]);
 
 	const pointerState = useRef({ hitIndex, onHover });
-	pointerState.current = { hitIndex, onHover };
+	useLayoutEffect(() => {
+		pointerState.current = { hitIndex, onHover };
+	}, [hitIndex, onHover]);
 
 	const applyHoverAt = useCallback(
 		(x: number, y: number) => {
 			const { hitIndex, onHover } = pointerState.current;
 			const item = hitTestIndex(hitIndex, x, y);
-			const prevItem = hoverStore.get()?.item;
-			hoverStore.set(item ? { item, x, y } : undefined);
+			const prevItem = hoverItemStore.get();
+			hoverPosStore.set(item ? { x, y } : undefined);
+			hoverItemStore.set(item);
 			if (item !== prevItem) paintOverlay();
 			if (item?.key !== prevItem?.key) onHover?.(item?.key);
 		},
-		[hoverStore, paintOverlay],
+		[hoverItemStore, hoverPosStore, paintOverlay],
 	);
 
 	const scheduleHoverFrame = useCallback(() => {
@@ -1103,8 +1166,6 @@ export function Overview({
 		span && span.end >= scale.axis.segments[0].start && span.start <= scale.axis.segments[scale.axis.segments.length - 1].end ? span : undefined;
 	const rangeShown = shown(range);
 	const rangeBox = rangeShown ? { x0: scale.x(rangeShown.start), x1: scale.x(rangeShown.end) } : undefined;
-	const viewShown = shown(viewport);
-	const viewBox = viewShown ? { x0: scale.x(viewShown.start), x1: Math.max(scale.x(viewShown.start) + 2, scale.x(viewShown.end)) } : undefined;
 
 	const zoomToRange = () => {
 		if (!range) return;
@@ -1182,17 +1243,7 @@ export function Overview({
 				>
 					<canvas ref={baseRef} className="absolute inset-0" aria-hidden="true" />
 					<canvas ref={overlayRef} className="pointer-events-none absolute inset-0" aria-hidden="true" />
-					{viewBox && (
-						<div
-							aria-hidden="true"
-							className="pointer-events-none absolute inset-y-0"
-							style={{ left: viewBox.x0, width: Math.max(3, viewBox.x1 - viewBox.x0) }}
-							data-viewport=""
-						>
-							<div className="absolute inset-0 bg-ink/[0.04]" />
-							<div className="absolute inset-x-0 bottom-0 h-[2px] bg-ink/45" />
-						</div>
-					)}
+					<OverviewViewportIndicator viewport={viewport} viewportChannel={viewportChannel} scale={scale} />
 					{rangeBox && (
 						<div
 							aria-hidden="true"
@@ -1217,7 +1268,15 @@ export function Overview({
 							<div className="absolute -top-[2px] -ml-[6px] size-[12px] rounded-full border-2 border-page bg-ink" />
 						</div>
 					)}
-					<OverviewHoverTooltip store={hoverStore} width={width} origin={axis.origin} trace={trace} />
+					<OverviewHoverTooltip
+						itemStore={hoverItemStore}
+						posStore={hoverPosStore}
+						width={width}
+						origin={axis.origin}
+						trace={trace}
+						turnsByIndex={turnsByIndex}
+						childrenById={childrenById}
+					/>
 				</div>
 				{/* Elapsed time under the line, as a timetable's clock row; folded idle gaps say how long they were. */}
 				<div className="relative overflow-hidden" style={{ height: clockHeight }} aria-hidden="true">
@@ -1263,6 +1322,17 @@ function Navigator({
 	onWindow: (window: Interval) => void;
 }) {
 	const drag = useRef<{ x0: number; window: Interval } | null>(null);
+	const panRafRef = useRef<number | null>(null);
+	const pendingPanRef = useRef<Interval | null>(null);
+	const onWindowRef = useRef(onWindow);
+	useLayoutEffect(() => {
+		onWindowRef.current = onWindow;
+	}, [onWindow]);
+	useEffect(() => {
+		return () => {
+			if (panRafRef.current !== null) cancelAnimationFrame(panRafRef.current);
+		};
+	}, []);
 	const x0 = scale.x(scale.timeAt(view.start));
 	const x1 = Math.max(x0 + 4, scale.x(scale.timeAt(view.end)));
 	const at = (event: ReactPointerEvent<HTMLElement>) => {
@@ -1284,10 +1354,25 @@ function Navigator({
 	const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
 		const current = drag.current;
 		if (!current) return;
-		onWindow(panWindow(axis, current.window, position(at(event)) - position(current.x0)));
+		pendingPanRef.current = panWindow(axis, current.window, position(at(event)) - position(current.x0));
+		if (panRafRef.current === null) {
+			panRafRef.current = requestAnimationFrame(() => {
+				panRafRef.current = null;
+				const next = pendingPanRef.current;
+				pendingPanRef.current = null;
+				if (next) onWindowRef.current(next);
+			});
+		}
 	};
 	const onPointerUp = () => {
 		drag.current = null;
+		if (panRafRef.current !== null) {
+			cancelAnimationFrame(panRafRef.current);
+			panRafRef.current = null;
+		}
+		const next = pendingPanRef.current;
+		pendingPanRef.current = null;
+		if (next) onWindow(next);
 	};
 	return (
 		<div
@@ -1306,33 +1391,118 @@ function Navigator({
 	);
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+const UNDEFINED_SNAPSHOT = () => undefined;
+
+const OverviewViewportIndicator = memo(function OverviewViewportIndicator({
+	viewport,
+	viewportChannel,
+	scale,
+}: {
+	viewport?: Interval;
+	viewportChannel?: ViewportChannel;
+	scale: Scale;
+}) {
+	const channelViewport = useSyncExternalStore(
+		viewportChannel ? viewportChannel.subscribe : NOOP_SUBSCRIBE,
+		viewportChannel ? viewportChannel.get : UNDEFINED_SNAPSHOT,
+		UNDEFINED_SNAPSHOT,
+	);
+	const active = viewportChannel ? channelViewport : viewport;
+	const shown =
+		active && active.end >= scale.axis.segments[0].start && active.start <= scale.axis.segments[scale.axis.segments.length - 1].end
+			? active
+			: undefined;
+	if (!shown) return null;
+	const x0 = scale.x(shown.start);
+	const x1 = Math.max(x0 + 2, scale.x(shown.end));
+	return (
+		<div
+			aria-hidden="true"
+			className="pointer-events-none absolute inset-y-0"
+			style={{ left: x0, width: Math.max(3, x1 - x0) }}
+			data-viewport=""
+		>
+			<div className="absolute inset-0 bg-ink/[0.04]" />
+			<div className="absolute inset-x-0 bottom-0 h-[2px] bg-ink/45" />
+		</div>
+	);
+});
+
 const OverviewHoverTooltip = memo(function OverviewHoverTooltip({
-	store,
+	itemStore,
+	posStore,
 	width,
 	origin,
 	trace,
+	turnsByIndex,
+	childrenById,
 }: {
-	store: HoverStore;
+	itemStore: HoverItemStore;
+	posStore: HoverPosStore;
 	width: number;
 	origin: number;
 	trace: SessionTrace;
+	turnsByIndex: ReadonlyMap<number, SessionTrace["turns"][number]>;
+	childrenById: ReadonlyMap<string, SessionTrace["children"][number]>;
 }) {
-	const hover = useSyncExternalStore(store.subscribe, store.get, store.get);
-	if (!hover) return null;
-	return <OverviewTooltip item={hover.item} x={hover.x} y={hover.y} width={width} origin={origin} trace={trace} />;
+	const item = useSyncExternalStore(itemStore.subscribe, itemStore.get, itemStore.get);
+	if (!item) return null;
+	return (
+		<OverviewTooltip
+			item={item}
+			posStore={posStore}
+			width={width}
+			origin={origin}
+			trace={trace}
+			turnsByIndex={turnsByIndex}
+			childrenById={childrenById}
+		/>
+	);
 });
 
-function OverviewTooltip({ item, x, y, width, origin, trace }: { item: OverviewItem; x: number; y: number; width: number; origin: number; trace: SessionTrace }) {
-	const left = Math.min(Math.max(0, x + 12), Math.max(0, width - 280));
+function OverviewTooltip({
+	item,
+	posStore,
+	width,
+	origin,
+	trace,
+	turnsByIndex,
+	childrenById,
+}: {
+	item: OverviewItem;
+	posStore: HoverPosStore;
+	width: number;
+	origin: number;
+	trace: SessionTrace;
+	turnsByIndex: ReadonlyMap<number, SessionTrace["turns"][number]>;
+	childrenById: ReadonlyMap<string, SessionTrace["children"][number]>;
+}) {
+	const tooltipRef = useRef<HTMLDivElement>(null);
+	const applyPosition = useCallback(
+		(pos: HoverPos | undefined) => {
+			const el = tooltipRef.current;
+			if (!el || !pos) return;
+			const left = Math.min(Math.max(0, pos.x + 12), Math.max(0, width - 280));
+			el.style.transform = `translate3d(${left}px, ${pos.y + 14}px, 0)`;
+		},
+		[width],
+	);
+
+	useLayoutEffect(() => {
+		applyPosition(posStore.get());
+		return posStore.subscribe(() => applyPosition(posStore.get()));
+	}, [applyPosition, posStore, item]);
+
 	const record = item.record;
-	const turn = item.turnIndex !== undefined ? trace.turns.find((candidate) => candidate.index === item.turnIndex) : undefined;
-	const child = item.childId ? trace.children.find((candidate) => candidate.sessionId === item.childId) : undefined;
+	const turn = item.turnIndex !== undefined ? turnsByIndex.get(item.turnIndex) : undefined;
+	const child = item.childId ? childrenById.get(item.childId) : undefined;
 	const ranPast = child ? childRanPast(spawningCall(trace, child), child) : undefined;
 	return (
 		<div
+			ref={tooltipRef}
 			role="tooltip"
-			className="pointer-events-none absolute z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] text-ink shadow-float"
-			style={{ left, top: y + 14 }}
+			className="pointer-events-none absolute top-0 left-0 z-20 w-[268px] rounded-md border border-line-strong bg-raised px-3 py-2 text-[12px] leading-[1.45] text-ink shadow-float will-change-transform"
 			data-overview-tooltip=""
 		>
 			{record ? (

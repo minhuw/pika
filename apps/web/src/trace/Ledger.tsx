@@ -1,5 +1,6 @@
 import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { CostDot } from "../components/CostDot";
 import { FilterChip, MenuCheck } from "../components/FilterChip";
 import { ModelMark } from "../components/ModelName";
 import { PikaLink as Link } from "../components/PikaLink";
@@ -35,7 +36,7 @@ import {
 } from "./kinds";
 import { filterActive, type LedgerFilter, type LedgerRow } from "./rows";
 import { callPerformance, formatTokenRate } from "./performance";
-import { callIn, Chip, CostDot, diffStatOf, DiffStat, failedShellExitLabel, KindBadge, KindBullet, PathChip, RunningDot, useElementWidth, WaterfallBar } from "./parts";
+import { callIn, Chip, diffStatOf, DiffStat, failedShellExitLabel, KindBadge, KindBullet, PathChip, RunningDot, useElementWidth, WaterfallBar } from "./parts";
 
 export const ROW_HEIGHT = 30;
 
@@ -767,7 +768,7 @@ function ColumnHeader({ columns }: { columns: Columns }) {
 	const cell = "truncate text-[11.5px] font-medium text-muted";
 	return (
 		<div
-			className="sticky top-0 z-[3] grid h-7 items-center gap-x-2 border-b border-line bg-sidebar/60 pr-4 backdrop-blur-[2px]"
+			className="sticky top-0 z-[3] grid h-7 items-center gap-x-2 border-b border-line bg-sidebar pr-4"
 			style={{ gridTemplateColumns: columns.template }}
 			aria-hidden="true"
 		>
@@ -881,7 +882,9 @@ export const Ledger = memo(forwardRef<LedgerHandle, LedgerProps>(function Ledger
 		});
 	}, [pane, rows.length, startAtTail, virtualizer, measureBottom]);
 	const followed = useRef({ rows, live });
-	followed.current = { rows, live };
+	useLayoutEffect(() => {
+		followed.current = { rows, live };
+	}, [rows, live]);
 	const previousCount = useRef(recordCount);
 	useLayoutEffect(() => {
 		// Rows that changed without new records (a turn expanded, a filter cleared) may have moved the tail out of view.

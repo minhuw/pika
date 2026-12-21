@@ -319,6 +319,10 @@
 	--scale-press: 0.975;
 }
 
+:root {
+	--scrollbar-thumb: rgb(31 31 29 / 0.22);
+}
+
 [data-theme="dark"] {
 	--color-page: #181817;
 	--color-sidebar: #121211;
@@ -438,6 +442,8 @@
 	--color-model-mistral: #ff5a33;
 	--color-model-zai: #2cc3cf;
 
+	--scrollbar-thumb: rgb(236 235 229 / 0.22);
+
 	color-scheme: dark;
 }
 
@@ -457,9 +463,15 @@
 		font-size: 13px;
 		line-height: 1.45;
 		letter-spacing: -0.006em;
-		text-rendering: optimizeLegibility;
 		/* Native macOS light-mode stem darkening for crisp SF Pro ink-on-paper legibility. */
 		-webkit-font-smoothing: auto;
+	}
+
+	h1,
+	h2,
+	h3,
+	h4 {
+		text-rendering: optimizeLegibility;
 	}
 
 	/* Dark mode switches to grayscale antialiasing so light glyphs on warm charcoal never bloom. */
@@ -476,7 +488,7 @@
 
 	* {
 		scrollbar-width: thin;
-		scrollbar-color: color-mix(in srgb, var(--color-ink) 22%, transparent) transparent;
+		scrollbar-color: var(--scrollbar-thumb) transparent;
 	}
 
 	a {

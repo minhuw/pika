@@ -30,7 +30,7 @@ describe("login", () => {
 		submitPassword(input, "wrong");
 		expect([Boolean(await screen.findByText("Wrong password")), server.state.authenticated]).toEqual([true, false]);
 		submitPassword(input, "hunter2");
-		expect([Boolean(await findHeading("Protected session")), server.state.authenticated, Boolean(await screen.findByRole("button", { name: "Sign out" }))]).toEqual([true, true, true]);
+		expect([Boolean(await findHeading("Protected session", firstRender)), server.state.authenticated, Boolean(await screen.findByRole("button", { name: "Sign out" }))]).toEqual([true, true, true]);
 	});
 	it("queries nothing of the owner's read API but `me` before a signed-out browser reaches the login page", async () => {
 		const server = createFakeServer({ sessions: [session()], password: "hunter2" });

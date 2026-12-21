@@ -479,7 +479,13 @@ export const TOOL_ROWS = 3;
  * Places every record, turn, and child session on the overview. Pure; the canvas only paints it. On a zoomed scale,
  * whatever lies outside its window is left out and whatever crosses an edge is cut there by the scale.
  */
-export function layoutOverview(trace: SessionTrace, scale: Scale, lanes: LaneBox[], sessionId = trace.sessionId): OverviewItem[] {
+export function layoutOverview(
+	trace: SessionTrace,
+	scale: Scale,
+	lanes: LaneBox[],
+	sessionId = trace.sessionId,
+	precomputedPacking?: AgentRows,
+): OverviewItem[] {
 	const box = Object.fromEntries(lanes.map((lane) => [lane.lane, lane])) as Record<OverviewLane, LaneBox>;
 	const items: OverviewItem[] = [];
 	const first = scale.axis.segments[0].start;
@@ -541,7 +547,7 @@ export function layoutOverview(trace: SessionTrace, scale: Scale, lanes: LaneBox
 	}
 	const needsSpawning = trace.children.some((child) => child.startedAt === undefined || child.lastAt === undefined);
 	const spawning = needsSpawning ? indexSpawningCalls(trace.records) : undefined;
-	const packing = packChildrenIndexed(trace, spawning);
+	const packing = precomputedPacking ?? packChildrenIndexed(trace, spawning);
 	for (const child of trace.children) {
 		const span = childSpan(trace, child, spawning);
 		if (span.start === undefined) continue;

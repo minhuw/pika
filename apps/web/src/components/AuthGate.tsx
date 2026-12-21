@@ -1,11 +1,27 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { matchPath, Navigate, Outlet, useLocation, useNavigate } from "react-router";
 import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { storageKey } from "../lib/storage";
 import type { Me } from "../lib/types";
-import { WorkspaceRuntimeProvider } from "../nodes/runtime";
+import { isWorkspacePath } from "../lib/workspaceMode";
+
+const LazyWorkspaceRuntimeProvider = lazy(() =>
+	import("../nodes/runtime").then((module) => ({ default: module.WorkspaceRuntimeProvider })),
+);
+
+function needsWorkspaceRuntime(pathname: string): boolean {
+	return isWorkspacePath(pathname) || pathname === "/settings" || pathname.startsWith("/settings/");
+}
+
+function WorkspaceRuntimeLoading() {
+	return (
+		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading workspace runtime" data-workspace="">
+			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
+		</div>
+	);
+}
 
 export const ME_KEY = ["me"] as const;
 
@@ -104,9 +120,20 @@ export function AuthGate() {
 	const navigate = useNavigate();
 	const location = useLocation();
 	const locationRef = useRef(location);
-	locationRef.current = location;
+	useLayoutEffect(() => {
+		locationRef.current = location;
+	}, [location]);
 	const isDesktop = Boolean(desktop.bridge) || api.desktopMode;
 	const me = useMe();
+
+	// Defer loading the 669 KB `nodes/` runtime chunk until a Workspace or Settings route is actually opened,
+	// then keep it mounted for the rest of the session so Dashboard <-> Workspace switches preserve live channels.
+	const routeNeedsRuntime = needsWorkspaceRuntime(location.pathname);
+	const [runtimeMounted, setRuntimeMounted] = useState(routeNeedsRuntime);
+	useEffect(() => {
+		if (routeNeedsRuntime && !runtimeMounted) setRuntimeMounted(true);
+	}, [routeNeedsRuntime, runtimeMounted]);
+	const mountRuntime = runtimeMounted || routeNeedsRuntime;
 
 	useEffect(
 		() =>
@@ -135,9 +162,12 @@ export function AuthGate() {
 	// Pages query the read API as they mount; before `me` first answers, a signed-out browser would get 401s.
 	if (!me.isFetched) return null;
 	if (needsLogin(me.data)) return isDesktop ? null : <GuestRedirect />;
+	if (!mountRuntime) return <Outlet />;
 	return (
-		<WorkspaceRuntimeProvider>
-			<Outlet />
-		</WorkspaceRuntimeProvider>
+		<Suspense fallback={<WorkspaceRuntimeLoading />}>
+			<LazyWorkspaceRuntimeProvider>
+				<Outlet />
+			</LazyWorkspaceRuntimeProvider>
+		</Suspense>
 	);
 }

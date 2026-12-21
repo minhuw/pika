@@ -495,8 +495,10 @@ export function BandNav({ label, children }: { label: string; children: ReactNod
 	const ref = useRef<HTMLElement>(null);
 	const [fit, setFit] = useState<BandFit>("full");
 	const [round, setRound] = useState(0);
+	const fitRef = useRef<BandFit>(fit);
 
 	useLayoutEffect(() => {
+		fitRef.current = fit;
 		const nav = ref.current;
 		if (!nav) return;
 		const next = FITS[FITS.indexOf(fit) + 1];
@@ -507,24 +509,44 @@ export function BandNav({ label, children }: { label: string; children: ReactNod
 		const nav = ref.current;
 		if (!nav || typeof ResizeObserver === "undefined") return;
 		const again = () => {
+			if (fitRef.current === "full" && !bandCrowded(nav)) return;
 			setFit("full");
 			setRound((value) => value + 1);
 		};
-		// The band's width, and each tab's: a tab changes size when Aileron replaces the fallback font or a badge
-		// appears. A fit runs before the browser paints, so the observer sees only its result, which it saw before.
-		const resize = new ResizeObserver(again);
-		const observe = () => {
-			resize.disconnect();
-			resize.observe(nav);
-			for (const child of nav.querySelectorAll(":scope > *, :scope > [data-band-end] > *")) resize.observe(child);
-		};
-		observe();
-		// Tabs that appear once the server's health or relay answers; a fit changes classes, never children.
-		const mutation = new MutationObserver(() => {
-			observe();
-			again();
+		// Track observed element widths so re-observing unchanged tabs after childList mutations does not
+		// fire a redundant fit pass, and skip work while already at `full` and uncrowded.
+		const widths = new WeakMap<Element, number>();
+		let observed: Element[] = [];
+		const resize = new ResizeObserver((entries) => {
+			let changed = false;
+			for (const entry of entries) {
+				const width = Math.round(entry.contentRect.width);
+				if (widths.get(entry.target) !== width) {
+					widths.set(entry.target, width);
+					changed = true;
+				}
+			}
+			if (changed) again();
 		});
-		mutation.observe(nav, { childList: true, subtree: true });
+		// Tabs that appear once the server's health or relay answers; direct childList observation only
+		// (never `subtree: true`, which would trigger on search input edits or dropdown portals).
+		const mutation = new MutationObserver(() => {
+			if (syncObserved()) again();
+		});
+		const syncObserved = (): boolean => {
+			const end = nav.querySelector<HTMLElement>(":scope > [data-band-end]");
+			const next: Element[] = [nav, ...nav.children, ...(end ? [...end.children] : [])];
+			const same = next.length === observed.length && next.every((element, index) => element === observed[index]);
+			if (same) return false;
+			observed = next;
+			resize.disconnect();
+			for (const element of next) resize.observe(element);
+			mutation.disconnect();
+			mutation.observe(nav, { childList: true });
+			if (end) mutation.observe(end, { childList: true });
+			return true;
+		};
+		syncObserved();
 		return () => {
 			resize.disconnect();
 			mutation.disconnect();

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { readLocal, removeLocal, writeLocal } from "./storage";
 
 export type Theme = "light" | "dark";
@@ -25,9 +25,39 @@ export function readThemePreference(): ThemePreference {
 }
 
 const themeListeners = new Set<() => void>();
+const appliedThemeListeners = new Set<() => void>();
+let appliedThemeObserver: MutationObserver | null = null;
+
+function readAppliedTheme(): Theme {
+	if (typeof document === "undefined") return "light";
+	const attr = document.documentElement.dataset.theme;
+	if (attr === "dark") return "dark";
+	if (attr === "light") return "light";
+	return initialTheme();
+}
+
+function notifyAppliedThemeListeners(): void {
+	for (const listener of [...appliedThemeListeners]) listener();
+}
 
 function notifyThemeListeners(): void {
 	for (const listener of [...themeListeners]) listener();
+	notifyAppliedThemeListeners();
+}
+
+function subscribeAppliedTheme(listener: () => void): () => void {
+	appliedThemeListeners.add(listener);
+	if (appliedThemeObserver === null && typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+		appliedThemeObserver = new MutationObserver(notifyAppliedThemeListeners);
+		appliedThemeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+	}
+	return () => {
+		appliedThemeListeners.delete(listener);
+		if (appliedThemeListeners.size === 0 && appliedThemeObserver !== null) {
+			appliedThemeObserver.disconnect();
+			appliedThemeObserver = null;
+		}
+	};
 }
 
 export function subscribeThemePreference(listener: () => void): () => void {
@@ -82,17 +112,9 @@ export function useTheme(): { theme: Theme; toggle: () => void } {
 }
 
 /**
- * The theme on `<html data-theme>`, followed as it changes: for views that only read it (Workspace's terminals
- * and editors). Each `useTheme` keeps its own state, so a second `useTheme` would not hear the header's toggle.
+ * The theme on `<html data-theme>`, followed via a single shared module-level `MutationObserver`
+ * and `useSyncExternalStore` so N diff/terminal/editor views never allocate N observers.
  */
 export function useAppliedTheme(): Theme {
-	const read = (): Theme => (document.documentElement.dataset.theme === "dark" ? "dark" : document.documentElement.dataset.theme === "light" ? "light" : initialTheme());
-	const [theme, setTheme] = useState<Theme>(read);
-	useEffect(() => {
-		const observer = new MutationObserver(() => setTheme(read()));
-		observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-		setTheme(read());
-		return () => observer.disconnect();
-	}, []);
-	return theme;
+	return useSyncExternalStore(subscribeAppliedTheme, readAppliedTheme, () => "light");
 }

@@ -12,16 +12,27 @@ import {
 	tableFeatures,
 	useTable,
 } from "@tanstack/react-table";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
-import { Children, isValidElement, type ReactElement, type ReactNode, useMemo, useRef, useState } from "react";
+import { Children, isValidElement, type ReactElement, type ReactNode, useDeferredValue, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount } from "../lib/format";
 import { Icon, UI_ICON_STROKE } from "./icons";
 import { cx } from "./ui";
 
+/** Virtualize `<tbody>` via `@tanstack/react-virtual` once rendered rows exceed this threshold. */
+export const TABLE_VIRTUALIZE_THRESHOLD = 100;
+const TABLE_ROW_ESTIMATE_PX = 40;
+
+const TABLE_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
 interface ParsedCell {
 	readonly node: ReactNode;
 	readonly text: string;
+	readonly lower: string;
+	readonly numKey: number | null;
+	readonly dateKey: number | null;
 	readonly align?: "left" | "center" | "right";
 }
 
@@ -55,6 +66,33 @@ function readAlignment(props: Record<string, unknown>): "left" | "center" | "rig
 	return undefined;
 }
 
+/** Parses smart numeric/duration/percentage/currency cells so `910ms < 6.0s`, `9% < 42%`, `$0.2 < $1.5`. */
+function parseSortableNumber(raw: string): number | null {
+	if (!raw) return null;
+	const duration = /^(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)$/i.exec(raw);
+	if (duration) {
+		const n = Number(duration[1]);
+		const unit = duration[2]!.toLowerCase();
+		const mult = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000;
+		return Number.isFinite(n) ? n * mult : null;
+	}
+	const cleaned = raw
+		.replace(/^[$€£¥+]/, "")
+		.replace(/[%x,]$/g, "")
+		.replace(/,/g, "");
+	if (/^-?\d+(?:\.\d+)?$/.test(cleaned)) {
+		const n = Number(cleaned);
+		return Number.isFinite(n) ? n : null;
+	}
+	return null;
+}
+
+function parseSortableDate(raw: string): number | null {
+	if (raw.length < 10 || !ISO_DATE_RE.test(raw)) return null;
+	const ts = Date.parse(raw);
+	return Number.isFinite(ts) ? ts : null;
+}
+
 function extractCellsFromTr(tr: ReactElement<{ children?: ReactNode }>): ParsedCell[] {
 	const cells: ParsedCell[] = [];
 	Children.forEach(tr.props.children, (child) => {
@@ -62,9 +100,15 @@ function extractCellsFromTr(tr: ReactElement<{ children?: ReactNode }>): ParsedC
 		if (child.type !== "th" && child.type !== "td") return;
 		const content = child.props.children as ReactNode;
 		const align = readAlignment(child.props);
+		const text = extractPlainText(content).replace(/\s+/g, " ").trim();
+		const numKey = parseSortableNumber(text);
+		const dateKey = numKey === null ? parseSortableDate(text) : null;
 		cells.push({
 			node: content,
-			text: extractPlainText(content).replace(/\s+/g, " ").trim(),
+			text,
+			lower: text.toLowerCase(),
+			numKey,
+			dateKey,
 			...(align ? { align } : {}),
 		});
 	});
@@ -98,38 +142,17 @@ function parseReactTableChildren(children: ReactNode): ParsedTable | null {
 	return { headers, rows };
 }
 
-/** Parses smart numeric/duration/percentage/currency cells so `910ms < 6.0s`, `9% < 42%`, `$0.2 < $1.5`. */
-function parseSortableNumber(raw: string): number | null {
-	const trimmed = raw.trim();
-	if (!trimmed) return null;
-	const duration = /^(-?\d+(?:\.\d+)?)\s*(ms|s|m|h)$/i.exec(trimmed);
-	if (duration) {
-		const n = Number(duration[1]);
-		const unit = duration[2]!.toLowerCase();
-		const mult = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000;
-		return Number.isFinite(n) ? n * mult : null;
-	}
-	const cleaned = trimmed
-		.replace(/^[$€£¥+]/, "")
-		.replace(/[%x,]$/g, "")
-		.replace(/,/g, "");
-	if (/^-?\d+(?:\.\d+)?$/.test(cleaned)) {
-		const n = Number(cleaned);
-		return Number.isFinite(n) ? n : null;
-	}
-	return null;
-}
-
-function compareMarkdownCells(a: string, b: string): number {
-	const aEmpty = a.length === 0;
-	const bEmpty = b.length === 0;
+function compareParsedCells(a: ParsedCell | undefined, b: ParsedCell | undefined): number {
+	const aText = a?.text ?? "";
+	const bText = b?.text ?? "";
+	const aEmpty = aText.length === 0;
+	const bEmpty = bText.length === 0;
 	if (aEmpty && bEmpty) return 0;
 	if (aEmpty) return 1;
 	if (bEmpty) return -1;
-	const na = parseSortableNumber(a);
-	const nb = parseSortableNumber(b);
-	if (na !== null && nb !== null) return na - nb;
-	return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+	if (a!.numKey !== null && b!.numKey !== null) return a!.numKey - b!.numKey;
+	if (a!.dateKey !== null && b!.dateKey !== null) return a!.dateKey - b!.dateKey;
+	return TABLE_COLLATOR.compare(aText, bText);
 }
 
 function escapeCsvCell(value: string): string {
@@ -168,17 +191,16 @@ const markdownTableFeatures = tableFeatures({
 	columnMeta: metaHelper<MarkdownColumnMeta>(),
 });
 
-const markdownCellSortFn: SortFn<typeof markdownTableFeatures, ParsedRow> = (rowA, rowB, columnId) =>
-	compareMarkdownCells(String(rowA.getValue(columnId) ?? ""), String(rowB.getValue(columnId) ?? ""));
+const markdownCellSortFn: SortFn<typeof markdownTableFeatures, ParsedRow> = (rowA, rowB, columnId) => {
+	const colIdx = Number(columnId);
+	return compareParsedCells(rowA.original.cells[colIdx], rowB.original.cells[colIdx]);
+};
 
 const markdownGlobalFilterFn: FilterFn<typeof markdownTableFeatures, ParsedRow> = (row, columnId, filterValue) => {
-	const needle = String(filterValue ?? "")
-		.trim()
-		.toLowerCase();
+	const needle = String(filterValue ?? "");
 	if (!needle) return true;
-	return String(row.getValue(columnId) ?? "")
-		.toLowerCase()
-		.includes(needle);
+	const colIdx = Number(columnId);
+	return (row.original.cells[colIdx]?.lower ?? "").includes(needle);
 };
 
 const markdownColumnHelper = createColumnHelper<typeof markdownTableFeatures, ParsedRow>();
@@ -188,7 +210,10 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 	const [sorting, setSorting] = useState<SortingState>([]);
 	const [filterOpen, setFilterOpen] = useState(false);
 	const [query, setQuery] = useState("");
+	const deferredQuery = useDeferredValue(query);
+	const normalizedFilter = useMemo(() => deferredQuery.trim().toLowerCase(), [deferredQuery]);
 	const filterInputRef = useRef<HTMLInputElement>(null);
+	const [scrollContainer, setScrollContainer] = useState<HTMLDivElement | null>(null);
 	const { copied: copiedCsv, copy: copyCsv } = useCopyFeedback();
 	const { copied: copiedMd, copy: copyMd } = useCopyFeedback();
 
@@ -224,7 +249,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 		getColumnCanGlobalFilter: () => true,
 		state: {
 			sorting,
-			globalFilter: query,
+			globalFilter: normalizedFilter,
 		},
 		onSortingChange: setSorting,
 		onGlobalFilterChange: (updater) => {
@@ -233,10 +258,40 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 	});
 
 	const tableRows = table.getRowModel().rows;
-	const displayRows = tableRows.map((row) => row.original);
+	const shouldVirtualize = tableRows.length > TABLE_VIRTUALIZE_THRESHOLD;
+	const rowVirtualizer = useVirtualizer({
+		count: shouldVirtualize ? tableRows.length : 0,
+		getScrollElement: () => (shouldVirtualize ? scrollContainer : null),
+		estimateSize: () => TABLE_ROW_ESTIMATE_PX,
+		overscan: 12,
+		useFlushSync: false,
+		initialRect: { width: 800, height: 480 },
+		observeElementRect: (instance, cb) => {
+			const element = instance.scrollElement;
+			if (!element) return;
+			const update = () => {
+				const rect = element.getBoundingClientRect();
+				cb({ width: rect.width || 800, height: rect.height || 480 });
+			};
+			update();
+			if (typeof ResizeObserver === "undefined") return;
+			const ro = new ResizeObserver(update);
+			ro.observe(element);
+			return () => ro.disconnect();
+		},
+	});
+	const virtualRows = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
+	const paddingTop = shouldVirtualize && virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+	const paddingBottom =
+		shouldVirtualize && virtualRows.length > 0
+			? Math.max(0, rowVirtualizer.getTotalSize() - virtualRows[virtualRows.length - 1]!.end)
+			: 0;
+
 	const hasActiveSort = sorting.length > 0;
 	const hasActiveFilter = query.trim().length > 0;
 	const keepToolbarVisible = filterOpen || hasActiveFilter || hasActiveSort || copiedCsv || copiedMd;
+
+	const getDisplayRows = () => tableRows.map((row) => row.original);
 
 	const toggleFilter = () => {
 		setFilterOpen((open) => {
@@ -244,17 +299,33 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 			if (next) {
 				queueMicrotask(() => filterInputRef.current?.focus());
 			} else {
-				table.setGlobalFilter("");
+				setQuery("");
 			}
 			return next;
 		});
 	};
+
+	const renderRow = (row: (typeof tableRows)[number]) => (
+		<tr key={row.id}>
+			{row.getAllCells().map((cell) => {
+				const meta = cell.column.columnDef.meta;
+				const colIdx = meta?.colIdx ?? 0;
+				const align = row.original.cells[colIdx]?.align ?? meta?.header.align;
+				return (
+					<td key={cell.id} style={align ? { textAlign: align } : undefined}>
+						<table.FlexRender cell={cell} />
+					</td>
+				);
+			})}
+		</tr>
+	);
 
 	return (
 		<div
 			className="group/mdtable relative overflow-hidden rounded-[6px] border border-line bg-page"
 			data-markdown-table=""
 			data-markdown-table-interactive="true"
+			data-markdown-table-virtualized={shouldVirtualize ? "true" : undefined}
 		>
 			{filterOpen && (
 				<div
@@ -267,11 +338,11 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 							ref={filterInputRef}
 							type="text"
 							value={query}
-							onChange={(e) => table.setGlobalFilter(e.target.value)}
+							onChange={(e) => setQuery(e.target.value)}
 							onKeyDown={(e) => {
 								if (e.key === "Escape") {
 									e.preventDefault();
-									table.setGlobalFilter("");
+									setQuery("");
 									setFilterOpen(false);
 								}
 							}}
@@ -282,7 +353,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						/>
 						{hasActiveFilter && (
 							<span className="shrink-0 font-mono text-[11px] text-muted tnum" data-md-table-filter-count="">
-								{formatCount(displayRows.length)}/{formatCount(parsed.rows.length)}
+								{formatCount(tableRows.length)}/{formatCount(parsed.rows.length)}
 							</span>
 						)}
 					</div>
@@ -298,7 +369,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						)}
 						<button
 							type="button"
-							onClick={() => copyCsv(formatTableAsCsv(parsed.headers, displayRows))}
+							onClick={() => copyCsv(formatTableAsCsv(parsed.headers, getDisplayRows()))}
 							title="Copy table as CSV"
 							aria-label="Copy CSV"
 							data-md-table-copy-csv=""
@@ -312,7 +383,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						</button>
 						<button
 							type="button"
-							onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, displayRows))}
+							onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, getDisplayRows()))}
 							title="Copy table as Markdown"
 							aria-label="Copy Markdown"
 							data-md-table-copy-md=""
@@ -327,7 +398,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 						<button
 							type="button"
 							onClick={() => {
-								table.setGlobalFilter("");
+								setQuery("");
 								setFilterOpen(false);
 							}}
 							aria-label="Close table filter"
@@ -373,7 +444,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 					</button>
 					<button
 						type="button"
-						onClick={() => copyCsv(formatTableAsCsv(parsed.headers, displayRows))}
+						onClick={() => copyCsv(formatTableAsCsv(parsed.headers, getDisplayRows()))}
 						title="Copy table as CSV"
 						aria-label="Copy CSV"
 						data-md-table-copy-csv=""
@@ -387,7 +458,7 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 					</button>
 					<button
 						type="button"
-						onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, displayRows))}
+						onClick={() => copyMd(formatTableAsMarkdown(parsed.headers, getDisplayRows()))}
 						title="Copy table as Markdown"
 						aria-label="Copy Markdown"
 						data-md-table-copy-md=""
@@ -402,9 +473,9 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 				</div>
 			)}
 
-			<div className="max-w-full overflow-x-auto">
+			<div ref={setScrollContainer} className={cx("max-w-full overflow-x-auto", shouldVirtualize && "max-h-[32rem] overflow-y-auto")}>
 				<table className="!my-0 !w-full">
-					<thead>
+					<thead className={shouldVirtualize ? "sticky top-0 z-[1]" : undefined}>
 						{table.getHeaderGroups().map((headerGroup) => (
 							<tr key={headerGroup.id}>
 								{headerGroup.headers.map((header) => {
@@ -471,21 +542,25 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 									No rows match “{query.trim()}”.
 								</td>
 							</tr>
+						) : shouldVirtualize ? (
+							<>
+								{paddingTop > 0 && (
+									<tr aria-hidden="true">
+										<td colSpan={parsed.headers.length} className="!border-0 !p-0" style={{ height: paddingTop }} />
+									</tr>
+								)}
+								{virtualRows.map((vRow) => {
+									const row = tableRows[vRow.index];
+									return row ? renderRow(row) : null;
+								})}
+								{paddingBottom > 0 && (
+									<tr aria-hidden="true">
+										<td colSpan={parsed.headers.length} className="!border-0 !p-0" style={{ height: paddingBottom }} />
+									</tr>
+								)}
+							</>
 						) : (
-							tableRows.map((row) => (
-								<tr key={row.id}>
-									{row.getAllCells().map((cell) => {
-										const meta = cell.column.columnDef.meta;
-										const colIdx = meta?.colIdx ?? 0;
-										const align = row.original.cells[colIdx]?.align ?? meta?.header.align;
-										return (
-											<td key={cell.id} style={align ? { textAlign: align } : undefined}>
-												<table.FlexRender cell={cell} />
-											</td>
-										);
-									})}
-								</tr>
-							))
+							tableRows.map(renderRow)
 						)}
 					</tbody>
 				</table>
@@ -496,7 +571,8 @@ function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
 
 /**
  * Enhances settled GFM Markdown tables with local client-side column sorting, optional row filtering,
- * and 1-click Copy CSV / Copy Markdown while preserving all rich React cell children (file chips, links, code).
+ * virtualization for large tables (>100 rows), and 1-click Copy CSV / Copy Markdown while preserving
+ * all rich React cell children (file chips, links, code).
  */
 export function InteractiveMarkdownTable({ children }: { children: ReactNode }) {
 	const parsed = useMemo(() => parseReactTableChildren(children), [children]);

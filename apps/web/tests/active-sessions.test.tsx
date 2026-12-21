@@ -488,7 +488,7 @@ describe("links into chatrooms", () => {
 		const dmLink = within((await openComposer("Alpha")).dialog).getByRole("link", { name: "Open in Chatrooms" });
 		expect(dmLink.getAttribute("href")).toBe("/chatrooms?dm=s-a");
 		fireEvent.click(dmLink);
-		expect(await screen.findByRole("heading", { name: "Chatrooms", level: 1 })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Chatrooms", level: 1 }, firstRender)).toBeTruthy();
 		await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("Alpha"));
 	});
 });

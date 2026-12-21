@@ -103,13 +103,30 @@ export function betweenCalls(trace: SessionTrace, now?: number, window?: Interva
 		else covered.push([start, end]);
 	}
 	let gap = 0;
+	const clippedTurns: [number, number][] = [];
+	let turnsSorted = true;
+	let prevFrom = Number.NEGATIVE_INFINITY;
 	for (const turn of trace.turns) {
 		if (turn.at === undefined || !(turn.durationMs > 0)) continue;
 		const from = Math.max(turn.at, window?.start ?? Number.NEGATIVE_INFINITY);
 		const to = Math.min(turn.at + turn.durationMs, window?.end ?? Number.POSITIVE_INFINITY);
 		if (to <= from) continue;
+		if (from < prevFrom) turnsSorted = false;
+		prevFrom = from;
+		clippedTurns.push([from, to]);
+	}
+	if (!turnsSorted) clippedTurns.sort((a, b) => a[0] - b[0]);
+
+	// Two-pointer sweep over sorted clipped turns and sorted disjoint covered intervals: O(T + R).
+	let ci = 0;
+	for (const [from, to] of clippedTurns) {
+		while (ci < covered.length && covered[ci]![1] <= from) ci++;
 		let busy = 0;
-		for (const [start, end] of covered) busy += Math.max(0, Math.min(end, to) - Math.max(start, from));
+		for (let j = ci; j < covered.length; j++) {
+			const [start, end] = covered[j]!;
+			if (start >= to) break;
+			busy += Math.min(end, to) - Math.max(start, from);
+		}
 		gap += to - from - busy;
 	}
 	return gap;

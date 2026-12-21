@@ -1,11 +1,10 @@
 import { useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
+import { CostDot } from "../components/CostDot";
 import type { GlyphName } from "../components/glyphs";
 import { KindBullet } from "../components/KindBullet";
 import { cx } from "../components/ui";
-import { COST_DIAMETERS, costStep, formatCost, type CostScale } from "../lib/format";
 import type { Entry, ToolCall, TraceRecord } from "../lib/types";
-import { countEditDiff, editPairs } from "../session/tools/files";
-import { argString, lineCount } from "../session/tools/shared";
+import { argString, countEditDiff, editPairs, lineCount } from "../session/tools/editDiff";
 import type { Interval } from "./axis";
 import {
 	FAMILY_CLASSES,
@@ -20,7 +19,7 @@ import {
 	type Family,
 } from "./kinds";
 
-export { KindBullet };
+export { CostDot, KindBullet };
 
 /**
  * The kind of a record: `variant="bullet"` renders the landmark icon badge; `variant="dot"` (used in repeating Ledger
@@ -297,15 +296,4 @@ export function useElementWidth(target: HTMLElement | null | RefObject<HTMLEleme
 		return () => observer.disconnect();
 	}, [target, fallback, preferRect]);
 	return width;
-}
-
-/** A cost as a dot on the fixed four-step magnitude ramp, the same sizes on the strip map, the tree, and the lists. */
-export function CostDot({ cost, scale, className }: { cost: number | null | undefined; scale: CostScale; className?: string }) {
-	const step = costStep(cost, scale);
-	const size = COST_DIAMETERS[step];
-	return (
-		<span className={cx("inline-flex size-[10px] shrink-0 items-center justify-center", className)} title={formatCost(cost)} aria-hidden="true" data-cost-step={step}>
-			<span className={cx("rounded-full", cost ? "bg-ink" : "border border-ink/40")} style={{ width: size, height: size }} />
-		</span>
-	);
 }

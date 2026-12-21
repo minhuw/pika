@@ -1,5 +1,6 @@
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Component, lazy, Suspense, useMemo, useState, type CSSProperties, type ErrorInfo, type ReactNode } from "react";
-import { type DiffLine, unifiedDiff } from "../lib/diff";
+import { type DiffLine, diffLines, summarizeDiffLines, unifiedDiff, unifiedDiffFromLines } from "../lib/diff";
 import { useAppliedTheme } from "../lib/theme";
 import { FileTypeIcon } from "./FileTypeIcon";
 import { cx } from "./ui";
@@ -9,6 +10,9 @@ const LazyPierreDiffSurface = lazy(() => import("./PierreDiffSurface"));
 const PROSE_WRAP_EXTENSIONS = new Set(["md", "mdx", "markdown", "txt", "rst", "adoc"]);
 const SKIPPED_LINES_RE = /^⋯ (\d+) unchanged line/;
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+/** Virtualize plain fallback diffs once they exceed this many rendered rows. */
+export const FALLBACK_VIRTUALIZE_THRESHOLD = 200;
+const FALLBACK_ROW_HEIGHT = 20;
 
 function shouldDefaultWrap(path: string | undefined): boolean {
 	if (!path) return false;
@@ -105,28 +109,23 @@ function formatDiffLinesForFallback(lines: readonly DiffLine[]): ParsedFallbackL
 	});
 }
 
+function summarizePatch(rawPatch: string): { added: number; removed: number } {
+	let added = 0;
+	let removed = 0;
+	for (const line of rawPatch.replace(/\r\n/g, "\n").split("\n")) {
+		if (line.startsWith("+") && !line.startsWith("+++ ")) added += 1;
+		else if (line.startsWith("-") && !line.startsWith("--- ")) removed += 1;
+	}
+	return { added, removed };
+}
+
 /** Computes added / removed line counts from either `before`/`after` contents or a raw unified patch. */
 export function computeDiffSummary(opts: { before?: string; after?: string; patch?: string }): { added: number; removed: number } {
 	if (opts.before !== undefined && opts.after !== undefined && (opts.before !== "" || opts.after !== "")) {
 		if (opts.before === opts.after) return { added: 0, removed: 0 };
-		const lines = unifiedDiff(opts.before, opts.after, 0);
-		let added = 0;
-		let removed = 0;
-		for (const line of lines) {
-			if (line.kind === "add") added += 1;
-			else if (line.kind === "del") removed += 1;
-		}
-		return { added, removed };
+		return summarizeDiffLines(diffLines(opts.before, opts.after));
 	}
-	if (opts.patch) {
-		let added = 0;
-		let removed = 0;
-		for (const line of opts.patch.replace(/\r\n/g, "\n").split("\n")) {
-			if (line.startsWith("+") && !line.startsWith("+++ ")) added += 1;
-			else if (line.startsWith("-") && !line.startsWith("--- ")) removed += 1;
-		}
-		return { added, removed };
-	}
+	if (opts.patch) return summarizePatch(opts.patch);
 	return { added: 0, removed: 0 };
 }
 
@@ -136,6 +135,94 @@ const FALLBACK_STYLE: Record<ParsedFallbackLine["kind"], { sign: string; row: st
 	context: { sign: " ", row: "", gutter: "border-line/60 text-subtle", code: "text-ink" },
 	hunk: { sign: " ", row: "bg-sidebar/70 py-0.5", gutter: "border-line/60 text-subtle", code: "text-muted italic" },
 };
+
+function FallbackDiffRow({ row, wrap }: { row: ParsedFallbackLine; wrap: boolean }) {
+	const style = FALLBACK_STYLE[row.kind];
+	const lineKind = row.kind === "hunk" ? "context" : row.kind;
+	return (
+		<div className={cx("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
+			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+				{row.oldLabel}
+			</span>
+			<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
+				{row.newLabel}
+			</span>
+			<span className={cx("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
+				<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
+				{row.text}
+			</span>
+		</div>
+	);
+}
+
+function VirtualizedFallbackDiff({
+	rows,
+	wrap,
+	bare,
+	maxHeight,
+}: {
+	rows: readonly ParsedFallbackLine[];
+	wrap: boolean;
+	bare: boolean;
+	maxHeight: string;
+}) {
+	"use no memo";
+	const [scroller, setScroller] = useState<HTMLPreElement | null>(null);
+	const virtualizer = useVirtualizer({
+		count: rows.length,
+		getScrollElement: () => scroller,
+		estimateSize: () => FALLBACK_ROW_HEIGHT,
+		overscan: 24,
+		useFlushSync: false,
+		initialRect: { width: 800, height: 420 },
+		observeElementRect: (instance, cb) => {
+			const element = instance.scrollElement;
+			if (!element) return;
+			const update = () => {
+				const rect = element.getBoundingClientRect();
+				cb({ width: rect.width || 800, height: rect.height || 420 });
+			};
+			update();
+			if (typeof ResizeObserver === "undefined") return;
+			const ro = new ResizeObserver(update);
+			ro.observe(element);
+			return () => ro.disconnect();
+		},
+	});
+	const virtualItems = virtualizer.getVirtualItems();
+
+	return (
+		<pre
+			ref={setScroller}
+			className={cx(
+				"font-mono text-[12px] leading-[1.6] bg-page overflow-auto",
+				!bare && "rounded-[4px] border border-line",
+				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+			)}
+			style={maxHeight && maxHeight !== "none" ? { maxHeight } : undefined}
+			data-fallback-diff=""
+			data-fallback-virtualized="true"
+		>
+			<div className="relative" style={{ height: virtualizer.getTotalSize() }}>
+				{virtualItems.map((item) => {
+					const row = rows[item.index];
+					if (!row) return null;
+					return (
+						<div
+							key={item.key}
+							ref={wrap ? virtualizer.measureElement : undefined}
+							data-index={item.index}
+							className="absolute top-0 left-0 min-w-full"
+							style={{ transform: `translateY(${item.start}px)` }}
+						>
+							<FallbackDiffRow row={row} wrap={wrap} />
+						</div>
+					);
+				})}
+			</div>
+		</pre>
+	);
+}
 
 export interface FallbackDiffViewProps {
 	path?: string;
@@ -148,7 +235,7 @@ export interface FallbackDiffViewProps {
 	maxHeight?: string;
 }
 
-/** Lightweight synchronous unified diff fallback (used while `@pierre/diffs` loads, in jsdom, or on malformed patches). */
+/** Lightweight synchronous unified diff fallback (used while `@pierre/diffs` loads, on huge diffs, in jsdom, or on malformed patches). */
 export function FallbackDiffView({ before, after, patch, lines, wrap = false, bare = false, maxHeight = "26rem" }: FallbackDiffViewProps) {
 	const rows = useMemo<ParsedFallbackLine[]>(() => {
 		if (lines) return formatDiffLinesForFallback(lines);
@@ -167,6 +254,10 @@ export function FallbackDiffView({ before, after, patch, lines, wrap = false, ba
 		);
 	}
 
+	if (rows.length > FALLBACK_VIRTUALIZE_THRESHOLD) {
+		return <VirtualizedFallbackDiff rows={rows} wrap={wrap} bare={bare} maxHeight={maxHeight} />;
+	}
+
 	return (
 		<pre
 			className={cx(
@@ -174,27 +265,12 @@ export function FallbackDiffView({ before, after, patch, lines, wrap = false, ba
 				!bare && "rounded-[4px] border border-line",
 				wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre",
 			)}
-			style={bare ? undefined : { maxHeight }}
+			style={maxHeight && maxHeight !== "none" ? { maxHeight } : undefined}
 			data-fallback-diff=""
 		>
-			{rows.map((row, index) => {
-				const style = FALLBACK_STYLE[row.kind];
-				const lineKind = row.kind === "hunk" ? "context" : row.kind;
-				return (
-					<div key={index} className={cx("flex items-baseline", wrap ? "w-full" : "w-max min-w-full", style.row)}>
-						<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
-							{row.oldLabel}
-						</span>
-						<span aria-hidden="true" className={cx("tnum w-9 shrink-0 border-r px-1.5 text-right text-[11px] select-none", style.gutter)}>
-							{row.newLabel}
-						</span>
-						<span className={cx("min-w-0 flex-1 px-2.5", style.code)} data-diff-line={lineKind}>
-							<span className="mr-2 inline-block w-3 select-none opacity-75">{style.sign}</span>
-							{row.text}
-						</span>
-					</div>
-				);
-			})}
+			{rows.map((row, index) => (
+				<FallbackDiffRow key={index} row={row} wrap={wrap} />
+			))}
 		</pre>
 	);
 }
@@ -218,6 +294,10 @@ export interface CodeDiffViewerProps {
 	after?: string;
 	patch?: string;
 	isNewFile?: boolean;
+	/** Optional precomputed added/removed line counts so callers (e.g. `EditTool`) avoid redundant diff passes. */
+	stats?: { added: number; removed: number };
+	/** Optional precomputed unified diff lines passed directly to `FallbackDiffView` without recomputing. */
+	unifiedLines?: readonly DiffLine[];
 	/** Optional leading metadata badges rendered in the header (e.g. tool pill, `new file` pill). */
 	badges?: ReactNode;
 	/** Compact mode omits filename text in the header when the parent already shows `PathLine`. */
@@ -234,8 +314,8 @@ const TOGGLE_BTN_BASE =
 	"inline-flex h-6 items-center rounded-[4px] px-1.5 text-[11px] font-medium transition-colors duration-(--dur-fast) ease-(--ease-standard)";
 
 /**
- * Shared Graphite diff viewer powered by lazy-loaded `@pierre/diffs` (`shiki-js` + `jsdiff`, zero WASM)
- * with live Light/Dark theming, Unified/Split + Wrap toggles, and a resilient synchronous fallback.
+ * Shared Graphite diff viewer powered by lazy-loaded `@pierre/diffs` (`shiki-js` + Web Worker pool + Virtualizer)
+ * with live Light/Dark theming, Unified/Split + Wrap toggles, and a resilient virtualized synchronous fallback.
  */
 export function CodeDiffViewer({
 	path,
@@ -243,6 +323,8 @@ export function CodeDiffViewer({
 	after,
 	patch,
 	isNewFile = false,
+	stats: providedStats,
+	unifiedLines: providedUnifiedLines,
 	badges,
 	compactHeader = false,
 	seamless = false,
@@ -255,7 +337,28 @@ export function CodeDiffViewer({
 	const [diffStyle, setDiffStyle] = useState<"unified" | "split">(defaultDiffStyle);
 	const [wrap, setWrap] = useState<boolean>(() => defaultWrap ?? shouldDefaultWrap(path));
 
-	const stats = useMemo(() => computeDiffSummary({ before, after, patch }), [after, before, patch]);
+	const computed = useMemo<{ stats: { added: number; removed: number }; unifiedLines?: readonly DiffLine[] }>(() => {
+		if (providedStats) {
+			return { stats: providedStats, ...(providedUnifiedLines ? { unifiedLines: providedUnifiedLines } : {}) };
+		}
+		if (before !== undefined && after !== undefined && (before !== "" || after !== "")) {
+			if (before === after) return { stats: { added: 0, removed: 0 }, unifiedLines: [] };
+			const full = diffLines(before, after);
+			return {
+				stats: summarizeDiffLines(full),
+				unifiedLines: providedUnifiedLines ?? unifiedDiffFromLines(full, 3),
+			};
+		}
+		if (patch) {
+			return {
+				stats: summarizePatch(patch),
+				...(providedUnifiedLines ? { unifiedLines: providedUnifiedLines } : {}),
+			};
+		}
+		return { stats: { added: 0, removed: 0 } };
+	}, [after, before, patch, providedStats, providedUnifiedLines]);
+
+	const { stats, unifiedLines } = computed;
 	const hasChanges = Boolean(
 		(before !== undefined && after !== undefined && before !== after) ||
 		(patch && patch.trim().length > 0),
@@ -272,7 +375,18 @@ export function CodeDiffViewer({
 		[],
 	);
 
-	const fallback = <FallbackDiffView path={path} before={before} after={after} patch={patch} wrap={wrap} bare />;
+	const fallback = (
+		<FallbackDiffView
+			path={path}
+			before={before}
+			after={after}
+			patch={patch}
+			lines={unifiedLines}
+			wrap={wrap}
+			maxHeight={maxHeight}
+			bare
+		/>
+	);
 
 	return (
 		<div
@@ -345,7 +459,7 @@ export function CodeDiffViewer({
 				)}
 			</div>
 
-			<div className="overflow-auto bg-page" style={{ maxHeight }}>
+			<div className="bg-page">
 				{!hasChanges ? (
 					<div className="px-3 py-2.5 text-[12px] text-subtle" data-diff-unchanged="">
 						No textual changes.
@@ -362,6 +476,8 @@ export function CodeDiffViewer({
 								diffStyle={diffStyle}
 								wrap={wrap}
 								theme={theme}
+								maxHeight={maxHeight}
+								fallbackLines={unifiedLines}
 							/>
 						</Suspense>
 					</DiffErrorBoundary>

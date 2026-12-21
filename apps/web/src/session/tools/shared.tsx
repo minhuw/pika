@@ -3,6 +3,7 @@ import { Callout, cx } from "../../components/ui";
 import { classifyImageContent } from "../../lib/safe-image";
 import type { Entry, ToolCall, ToolResultMessage } from "../../lib/types";
 import { contentImages, contentText } from "../timeline";
+export { argNumber, args, argString, lineCount } from "./editDiff";
 
 export interface ToolName {
 	/** The name as called, e.g. `mcp__exa__web_search_exa`. */
@@ -25,38 +26,12 @@ export interface ToolRenderProps {
 	resultEntry?: Entry;
 }
 
-export function args(call: ToolCall): Record<string, unknown> {
-	return call.arguments && typeof call.arguments === "object" ? call.arguments : {};
-}
-
-export function argString(call: ToolCall, ...names: string[]): string | undefined {
-	const values = args(call);
-	for (const name of names) {
-		const value = values[name];
-		if (typeof value === "string") return value;
-	}
-	return undefined;
-}
-
-export function argNumber(call: ToolCall, ...names: string[]): number | undefined {
-	const values = args(call);
-	for (const name of names) {
-		const value = values[name];
-		if (typeof value === "number" && Number.isFinite(value)) return value;
-	}
-	return undefined;
-}
-
 export function resultText(result: ToolResultMessage | undefined): string {
 	return result ? contentText(result.content) : "";
 }
 
 export function okResult(result: ToolResultMessage | undefined): ToolResultMessage | undefined {
 	return result && !result.isError ? result : undefined;
-}
-
-export function lineCount(text: string): number {
-	return text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
 }
 
 export function Chevron({ open, size = 14, className }: { open: boolean; size?: number; className?: string }) {

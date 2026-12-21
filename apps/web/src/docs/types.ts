@@ -14,6 +14,8 @@ export interface DocPage {
 	markdown: string;
 	headings: DocHeading[];
 	searchText: string;
+	/** Build-time pre-normalized `${title} ${description} ${searchText}` for zero-regex keystroke search. */
+	normalizedSearchText?: string;
 }
 
 export interface DocCommand {

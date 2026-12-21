@@ -3,25 +3,12 @@ import { CodeBlock, OutputBlock } from "../../components/code";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { cx, Toggle } from "../../components/ui";
-import { unifiedDiff, type DiffLine } from "../../lib/diff";
+import type { DiffLine } from "../../lib/diff";
 import { languageForPath } from "../../lib/highlight";
-import { args, argNumber, argString, lineCount, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
+import { computeEditPairsDiff, editPairs, readRange, toolPath } from "./editDiff";
+import { argNumber, argString, lineCount, okResult, PendingResult, ResultImages, resultText, type ToolRenderProps } from "./shared";
 
-export function toolPath(call: ToolRenderProps["call"]): string | undefined {
-	const direct = argString(call, "path", "file_path", "filePath", "target_file", "file");
-	if (direct) return direct;
-	const values = args(call);
-	if (Array.isArray(values.edits)) {
-		for (const item of values.edits) {
-			if (!item || typeof item !== "object") continue;
-			const rec = item as Record<string, unknown>;
-			for (const key of ["path", "file_path", "filePath", "file"]) {
-				if (typeof rec[key] === "string" && rec[key].trim()) return rec[key].trim();
-			}
-		}
-	}
-	return undefined;
-}
+export { countEditDiff, editPairs, readRange, toolPath, type EditPair } from "./editDiff";
 
 function PathLine({ path, detail }: { path: string | undefined; detail?: string }) {
 	return (
@@ -31,12 +18,6 @@ function PathLine({ path, detail }: { path: string | undefined; detail?: string 
 			{detail && <span className="text-[13px] text-muted">{detail}</span>}
 		</div>
 	);
-}
-
-export function readRange(offset: number | undefined, limit: number | undefined): string | undefined {
-	if (offset === undefined && limit === undefined) return undefined;
-	const start = offset ?? 1;
-	return limit !== undefined ? `lines ${start}–${start + limit - 1}` : `from line ${start}`;
 }
 
 export function ReadTool({ call, result }: ToolRenderProps) {
@@ -55,38 +36,6 @@ export function ReadTool({ call, result }: ToolRenderProps) {
 			)}
 		</div>
 	);
-}
-
-interface EditPair {
-	oldText: string;
-	newText: string;
-}
-
-export function editPairs(call: ToolRenderProps["call"]): EditPair[] {
-	const values = args(call);
-	if (Array.isArray(values.edits)) {
-		return values.edits
-			.filter((edit): edit is Record<string, unknown> => !!edit && typeof edit === "object")
-			.map((edit) => ({
-				oldText: typeof edit.oldText === "string" ? edit.oldText : String(edit.old_string ?? ""),
-				newText: typeof edit.newText === "string" ? edit.newText : String(edit.new_string ?? ""),
-			}));
-	}
-	const oldText = argString(call, "oldText", "old_string");
-	const newText = argString(call, "newText", "new_string");
-	return oldText !== undefined || newText !== undefined ? [{ oldText: oldText ?? "", newText: newText ?? "" }] : [];
-}
-
-export function countEditDiff(pairs: readonly EditPair[]): { added: number; removed: number } {
-	let added = 0;
-	let removed = 0;
-	for (const pair of pairs) {
-		for (const line of unifiedDiff(pair.oldText, pair.newText)) {
-			if (line.kind === "add") added += 1;
-			else if (line.kind === "del") removed += 1;
-		}
-	}
-	return { added, removed };
 }
 
 const DIFF_STYLE: Record<DiffLine["kind"], { sign: string; row: string; gutter: string; code: string }> = {
@@ -140,25 +89,25 @@ export function DiffView({ lines }: { lines: DiffLine[] }) {
 	);
 }
 
-const normalizeEditSnippet = (text: string): string => (text === "" || text.endsWith("\n") ? text : `${text}\n`);
-
 export function EditTool({ call, result }: ToolRenderProps) {
 	const path = toolPath(call);
 	const pairs = useMemo(() => editPairs(call), [call]);
-	const { added, removed } = useMemo(() => countEditDiff(pairs), [pairs]);
+	const { items, total } = useMemo(() => computeEditPairsDiff(pairs), [pairs]);
 	return (
 		<div>
 			<PathLine
 				path={path}
-				detail={`${pairs.length} edit${pairs.length === 1 ? "" : "s"} · +${added} −${removed}`}
+				detail={`${pairs.length} edit${pairs.length === 1 ? "" : "s"} · +${total.added} −${total.removed}`}
 			/>
 			<div className="mt-2 space-y-2">
-				{pairs.map((pair, index) => (
+				{items.map((item, index) => (
 					<CodeDiffViewer
 						key={index}
 						path={path ?? "edit.txt"}
-						before={normalizeEditSnippet(pair.oldText)}
-						after={normalizeEditSnippet(pair.newText)}
+						before={item.before}
+						after={item.after}
+						stats={item.stats}
+						unifiedLines={item.unified}
 						compactHeader
 						maxHeight="26rem"
 					/>

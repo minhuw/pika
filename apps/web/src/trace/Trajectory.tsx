@@ -1,5 +1,5 @@
 import { useQueries, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { cx } from "../components/ui";
 import { useApi } from "../lib/api";
@@ -17,7 +17,7 @@ import { formatCount, plural } from "../lib/format";
 import { hasProviderTiming, isSubagentTool, recordFamily, recordIsError, recordKey, recordSpan, type Family } from "./kinds";
 import { Ledger, type LedgerHandle } from "./Ledger";
 import { TimeBreakdown } from "./TimeBreakdown";
-import { createHoverChannel, Overview } from "./Overview";
+import { createHoverChannel, createViewportChannel, Overview } from "./Overview";
 import { PhaseSwatch } from "./parts";
 import { currentStop, initialReplay, REPLAY_SPEEDS, replayReducer, type ReplayState } from "./replay";
 import {
@@ -176,7 +176,12 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 		hoverChannel.set(undefined);
 	}, [sessionId, hoverChannel]);
 	const [highlightKey, setHighlightKey] = useState<string | undefined>();
-	const [viewport, setViewport] = useState<Interval | undefined>();
+	const viewportChannel = useMemo(() => createViewportChannel(), []);
+	const onLedgerViewport = useCallback((next: Interval | undefined) => viewportChannel.set(next), [viewportChannel]);
+	useEffect(() => {
+		viewportChannel.set(undefined);
+	}, [sessionId, viewportChannel]);
+	const deferredFilter = useDeferredValue(filter);
 	const [tab, setTabState] = useState<InspectorTab>(storedTab);
 	const [inspectorOpen, setInspectorOpen] = useState(false);
 	const [childIds, setChildIds] = useState<string[]>([]);
@@ -238,11 +243,11 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 				turnOverrides: effectiveOverrides,
 				expanded,
 				childTrace: (id) => childStates.get(id),
-				filter,
+				filter: deferredFilter,
 				range,
 				ancestors: [sessionId],
 			}),
-		[trace, effectiveOverrides, expanded, childStates, filter, range, sessionId],
+		[trace, effectiveOverrides, expanded, childStates, deferredFilter, range, sessionId],
 	);
 	const rowIndex = useMemo(() => new Map(rows.map((row, index) => [row.key, index])), [rows]);
 
@@ -519,7 +524,9 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 	// Keyboard: in the capture phase, so `/` beats the app-wide search shortcut. The ledger's navigation keys apply only
 	// on the page or in the ledger; `/` and Esc apply anywhere but in form fields and dialogs.
 	const keyState = useRef({ rows, selectedKey, range, replay, filter, overlayOpen });
-	keyState.current = { rows, selectedKey, range, replay, filter, overlayOpen };
+	useLayoutEffect(() => {
+		keyState.current = { rows, selectedKey, range, replay, filter, overlayOpen };
+	}, [rows, selectedKey, range, replay, filter, overlayOpen]);
 	useEffect(() => {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -654,7 +661,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 	// While playing, the inspector previews the playhead's record; otherwise it shows the selection.
 	const replayTarget = replay.status === "playing" ? targetForKey(replayKey) : undefined;
 	const rawInspected = replayTarget ?? selectedTarget;
-	const filterEmpty = (filterActive(filter) || range !== undefined) && rows.length === 0;
+	const filterEmpty = (filterActive(deferredFilter) || range !== undefined) && rows.length === 0;
 	const inspected = filterEmpty && replayTarget === undefined ? undefined : rawInspected;
 	const paneShown = Boolean(rawInspected);
 
@@ -736,7 +743,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 						onSelect={onOverviewSelect}
 						range={range}
 						onRange={setRange}
-						viewport={viewport}
+						viewportChannel={viewportChannel}
 						playhead={replay.status === "stopped" ? undefined : replay.position}
 						onScrub={onScrub}
 					/>
@@ -762,7 +769,7 @@ export function Trajectory({ sessionId, trace, live, focusSeq, onFocusHandled }:
 						onHover={onLedgerHover}
 						onToggleTurn={onToggleTurn}
 						onToggleExpand={toggleExpand}
-						onViewport={setViewport}
+						onViewport={onLedgerViewport}
 						counts={counts}
 						filter={filter}
 						onFilter={setFilter}

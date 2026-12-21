@@ -102,7 +102,11 @@ export function recordHaystack(record: TraceRecord): string {
 	return parts.join(" ").toLowerCase();
 }
 
-function compileFilter(filter: LedgerFilter | undefined, range?: Interval): (record: TraceRecord) => boolean {
+function compileFilter(
+	filter: LedgerFilter | undefined,
+	range: Interval | undefined,
+	haystacks?: Map<TraceRecord, string>,
+): (record: TraceRecord) => boolean {
 	const families = filter && filter.families.length ? new Set(filter.families) : undefined;
 	const words = filter ? filter.text.toLowerCase().split(/\s+/).filter(Boolean) : [];
 	const errorsOnly = Boolean(filter?.errorsOnly);
@@ -116,7 +120,11 @@ function compileFilter(filter: LedgerFilter | undefined, range?: Interval): (rec
 		if (errorsOnly && !recordIsError(record)) return false;
 		if (families && !families.has(recordFamily(record))) return false;
 		if (words.length) {
-			const haystack = recordHaystack(record);
+			let haystack = haystacks?.get(record);
+			if (haystack === undefined) {
+				haystack = recordHaystack(record);
+				haystacks?.set(record, haystack);
+			}
 			if (!words.every((word) => haystack.includes(word))) return false;
 		}
 		return true;
@@ -396,17 +404,70 @@ function pushRecordRows(
 	}
 }
 
+/** Static per-trace indexes shared across filter, range, and collapse updates without re-scanning records. */
+interface TraceLedgerIndex {
+	recordsRef: readonly TraceRecord[];
+	recordsLen: number;
+	turnsRef: readonly TraceTurn[];
+	turnsLen: number;
+	childrenRef: readonly TraceChild[];
+	childrenLen: number;
+	loose: TraceRecord[];
+	byTurn: Map<number, TraceRecord[]>;
+	turnWindows: Map<number, Interval | undefined>;
+	calls: Map<number, string[]>;
+	childrenByCall: ChildrenByCallId;
+	haystacks: Map<TraceRecord, string>;
+}
+
+const traceLedgerIndexCache = new WeakMap<SessionTrace, TraceLedgerIndex>();
+
+function getTraceLedgerIndex(trace: SessionTrace): TraceLedgerIndex {
+	const cached = traceLedgerIndexCache.get(trace);
+	if (
+		cached &&
+		cached.recordsRef === trace.records &&
+		cached.recordsLen === trace.records.length &&
+		cached.turnsRef === trace.turns &&
+		cached.turnsLen === trace.turns.length &&
+		cached.childrenRef === trace.children &&
+		cached.childrenLen === trace.children.length
+	) {
+		return cached;
+	}
+	const { loose, byTurn } = recordsByTurn(trace);
+	const turnWindows = new Map<number, Interval | undefined>();
+	for (const turn of trace.turns) {
+		turnWindows.set(turn.index, turnWindow(turn, byTurn.get(turn.index) ?? []));
+	}
+	const index: TraceLedgerIndex = {
+		recordsRef: trace.records,
+		recordsLen: trace.records.length,
+		turnsRef: trace.turns,
+		turnsLen: trace.turns.length,
+		childrenRef: trace.children,
+		childrenLen: trace.children.length,
+		loose,
+		byTurn,
+		turnWindows,
+		calls: callNames(trace),
+		childrenByCall: cachedChildrenByCallId(trace.children),
+		haystacks: new Map(),
+	};
+	traceLedgerIndexCache.set(trace, index);
+	return index;
+}
+
 /** Builds the ledger's rows; pure, so selection, filtering, and expansion are cheap to test. */
 export function buildLedger(input: LedgerInput): LedgerRow[] {
 	const { trace } = input;
 	const ancestors = input.ancestors ?? [trace.sessionId];
+	const index = getTraceLedgerIndex(trace);
 	const filtering = filterActive(input.filter) || input.range !== undefined;
-	const matches = filtering ? compileFilter(input.filter, input.range) : undefined;
+	const matches = filtering ? compileFilter(input.filter, input.range, index.haystacks) : undefined;
 	const rows: LedgerRow[] = [];
-	const { loose, byTurn } = recordsByTurn(trace);
+	const { loose, byTurn, turnWindows, calls, childrenByCall } = index;
 
-	const calls = callNames(trace);
-	const childrenByCall = indexChildrenByCallId(trace.children);
 	const pushRecords = (records: TraceRecord[], window: Interval | undefined, turnIndex: number | undefined) =>
 		pushRecordRows(rows, trace, records, { depth: 0, window, turnIndex, calls, childrenByCall, input, ancestors });
 
@@ -419,7 +480,7 @@ export function buildLedger(input: LedgerInput): LedgerRow[] {
 		if (filtering && shown.length === 0) continue;
 		// A filter shows its matches even in collapsed turns.
 		const open = filtering || turnExpanded(trace, input.turnOverrides, turn.index);
-		const window = turnWindow(turn, all);
+		const window = turnWindows.get(turn.index);
 		rows.push({ type: "turn", key: `turn:${trace.sessionId}:${turn.index}`, turn, expanded: open, records: shown.length, window });
 		if (open) pushRecords(shown, window, turn.index);
 	}
@@ -467,12 +528,13 @@ function pushChildRecords(rows: LedgerRow[], parentKey: string, child: TraceChil
 		rows.push({ type: "status", key: statusKey, depth, status: "empty", sessionId: child.sessionId });
 		return;
 	}
+	const childIndex = getTraceLedgerIndex(trace);
 	pushRecordRows(rows, trace, trace.records, {
 		depth,
 		window: sessionWindow(trace),
 		keyPrefix: parentKey,
-		calls: callNames(trace),
-		childrenByCall: indexChildrenByCallId(trace.children),
+		calls: childIndex.calls,
+		childrenByCall: childIndex.childrenByCall,
 		input,
 		ancestors: [...ancestors, child.sessionId],
 	});
