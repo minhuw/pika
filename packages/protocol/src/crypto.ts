@@ -11,6 +11,7 @@ type Bytes = Uint8Array<ArrayBuffer>;
 
 const subtle = (): SubtleCrypto => globalThis.crypto.subtle;
 const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
 const utf8 = (text: string): Bytes => encoder.encode(text) as Bytes;
 
 const ECDSA = { name: "ECDSA", namedCurve: "P-256" } as const;
@@ -250,7 +251,7 @@ export class Session {
             let plain: ArrayBuffer;
             try { plain = await subtle().decrypt({ name: "AES-GCM", iv: iv(rec.n), additionalData: this.#aad }, this.#receive, ct); }
             catch { this.#fail("decrypt_failed", "record failed authentication"); }
-            try { return new TextDecoder("utf-8", { fatal: true }).decode(plain); }
+            try { return decoder.decode(plain); }
             catch { this.#fail("decrypt_failed", "record is not UTF-8"); }
         });
         this.#receiveTail = result.catch(() => undefined);

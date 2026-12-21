@@ -2,11 +2,12 @@
  * Files (NODE.md §4 "Files"): directory listings, reads, writes if unchanged,
  * watches, and uploads. Paths are absolute and not limited to the roots: an allowed client already has a shell.
  */
+import { spawn } from "node:child_process";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { existsSync, watch as watchPath, type FSWatcher } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
-import { execGit } from "./checkouts.ts";
+import { execGit, gitEnv } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
@@ -50,9 +51,11 @@ function decode(encoding: Encoding, data: string): Buffer {
     return Buffer.from(bytes);
 }
 
+const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
 function isText(data: Buffer): boolean {
     if (data.includes(0)) return false;
-    try { new TextDecoder("utf-8", { fatal: true }).decode(data); return true; }
+    try { utf8FatalDecoder.decode(data); return true; }
     catch { return false; }
 }
 
@@ -93,6 +96,73 @@ function fieldsOf(record: string, count: number): string[] | undefined {
 }
 
 const STATUS_CHAR = /^[.MTADRCU]$/;
+const MAX_STREAM_GIT_STATUS_BYTES = 16 * 1024 * 1024;
+const MAX_STREAM_GIT_LIST_BYTES = 8 * 1024 * 1024;
+const MAX_STREAM_GIT_LIST_PATHS = Math.max(LIMITS.maxListEntries * 2, 40_000);
+const READDIR_LSTAT_CONCURRENCY = 32;
+
+interface GitStatusParseState {
+    branch?: string;
+    entries: GitStatusEntry[];
+    bytes: number;
+    truncated: boolean;
+    pendingRename?: { entry: GitStatusEntry; rawRecord: string };
+}
+
+function badGitStatusRecord(record: string): NodeError {
+    return new NodeError("io", `unexpected git status record: ${JSON.stringify(record.slice(0, 80))}`);
+}
+
+function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: number): boolean {
+    if (state.pendingRename) {
+        if (!record) throw badGitStatusRecord(state.pendingRename.rawRecord);
+        const entry = state.pendingRename.entry;
+        entry.from = record;
+        state.pendingRename = undefined;
+        const size = utf8Length(JSON.stringify(entry)) + 1;
+        if (state.entries.length >= cap || state.bytes + size > LIMITS.maxListBytes) {
+            state.truncated = true;
+            return false;
+        }
+        state.entries.push(entry);
+        state.bytes += size;
+        return true;
+    }
+    let entry: GitStatusEntry;
+    if (record.startsWith("# ")) {
+        if (record.startsWith("# branch.head ")) {
+            const head = record.slice("# branch.head ".length);
+            state.branch = head === "(detached)" ? undefined : head;
+        }
+        return true;
+    } else if (record.startsWith("? ")) {
+        entry = { path: record.slice(2), x: "?", y: "?" };
+    } else if (record.startsWith("! ")) {
+        return true;
+    } else {
+        const kind = record[0];
+        // 1 XY sub mH mI mW hH hI path | 2 XY sub mH mI mW hH hI Xscore path | u XY sub m1 m2 m3 mW h1 h2 h3 path
+        const parts = kind === "1" ? fieldsOf(record, 8) : kind === "2" ? fieldsOf(record, 9) : kind === "u" ? fieldsOf(record, 10) : undefined;
+        const xy = parts?.[1];
+        if (!parts || !xy || xy.length !== 2 || !STATUS_CHAR.test(xy[0]!) || !STATUS_CHAR.test(xy[1]!) || !parts.at(-1)) throw badGitStatusRecord(record);
+        entry = { path: parts.at(-1)!, x: xy[0]!, y: xy[1]! };
+        if (kind === "u") entry.conflict = true;
+        else entry.indexHash = parts[7]!;
+        if (parts[2]!.startsWith("S")) entry.submodule = true;
+        if (kind === "2") {
+            state.pendingRename = { entry, rawRecord: record };
+            return true;
+        }
+    }
+    const size = utf8Length(JSON.stringify(entry)) + 1;
+    if (state.entries.length >= cap || state.bytes + size > LIMITS.maxListBytes) {
+        state.truncated = true;
+        return false;
+    }
+    state.entries.push(entry);
+    state.bytes += size;
+    return true;
+}
 
 /**
  * Parses `git status --porcelain=v2 -z --branch` (paths relative to the top level). Ordinary (`1`), renamed or copied
@@ -103,45 +173,112 @@ const STATUS_CHAR = /^[.MTADRCU]$/;
 export function parseGitStatus(text: string, cap: number = LIMITS.maxStatusEntries): { branch?: string; entries: GitStatusEntry[]; truncated: boolean } {
     const records = text.split("\0");
     if (records.at(-1) === "") records.pop();
-    let branch: string | undefined;
-    const entries: GitStatusEntry[] = [];
-    let bytes = 0;
-    const bad = (record: string) => new NodeError("io", `unexpected git status record: ${JSON.stringify(record.slice(0, 80))}`);
+    const state: GitStatusParseState = { entries: [], bytes: 0, truncated: false };
     for (let i = 0; i < records.length; i++) {
-        const record = records[i]!;
-        let entry: GitStatusEntry;
-        if (record.startsWith("# ")) {
-            if (record.startsWith("# branch.head ")) {
-                const head = record.slice("# branch.head ".length);
-                branch = head === "(detached)" ? undefined : head;
-            }
-            continue;
-        } else if (record.startsWith("? ")) {
-            entry = { path: record.slice(2), x: "?", y: "?" };
-        } else if (record.startsWith("! ")) {
-            continue;
-        } else {
-            const kind = record[0];
-            // 1 XY sub mH mI mW hH hI path | 2 XY sub mH mI mW hH hI Xscore path | u XY sub m1 m2 m3 mW h1 h2 h3 path
-            const parts = kind === "1" ? fieldsOf(record, 8) : kind === "2" ? fieldsOf(record, 9) : kind === "u" ? fieldsOf(record, 10) : undefined;
-            const xy = parts?.[1];
-            if (!parts || !xy || xy.length !== 2 || !STATUS_CHAR.test(xy[0]!) || !STATUS_CHAR.test(xy[1]!) || !parts.at(-1)) throw bad(record);
-            entry = { path: parts.at(-1)!, x: xy[0]!, y: xy[1]! };
-            if (kind === "2") {
-                const from = records[++i];
-                if (!from) throw bad(record);
-                entry.from = from;
-            }
-            if (kind === "u") entry.conflict = true;
-            else entry.indexHash = parts[7]!;
-            if (parts[2]!.startsWith("S")) entry.submodule = true;
+        if (!feedGitStatusRecord(state, records[i]!, cap)) {
+            return { ...(state.branch ? { branch: state.branch } : {}), entries: state.entries, truncated: true };
         }
-        const size = utf8Length(JSON.stringify(entry)) + 1;
-        if (entries.length >= cap || bytes + size > LIMITS.maxListBytes) return { ...(branch ? { branch } : {}), entries, truncated: true };
-        entries.push(entry);
-        bytes += size;
     }
-    return { ...(branch ? { branch } : {}), entries, truncated: false };
+    if (state.pendingRename) throw badGitStatusRecord(state.pendingRename.rawRecord);
+    return { ...(state.branch ? { branch: state.branch } : {}), entries: state.entries, truncated: false };
+}
+
+/** Runs git with NUL-delimited stdout streaming so large repos never buffer 64 MiB before truncating. */
+async function streamGitNul(
+    args: string[],
+    options: {
+        timeoutMs: number;
+        maxBytes: number;
+        onRecord: (record: string) => boolean;
+    },
+): Promise<{ code: number | null; stoppedEarly: boolean; exceededMaxBytes: boolean; timedOut: boolean; stderr: string; error?: Error }> {
+    return new Promise((resolvePromise) => {
+        const child = spawn("git", args, { env: gitEnv(), stdio: ["ignore", "pipe", "pipe"] });
+        let tail: Buffer = Buffer.alloc(0);
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
+        const stderrChunks: Buffer[] = [];
+        let stoppedEarly = false;
+        let exceededMaxBytes = false;
+        let timedOut = false;
+        let handlerError: Error | undefined;
+        let settled = false;
+
+        const stopChild = () => {
+            try { child.stdout?.destroy(); } catch { /* ignore */ }
+            try { child.kill(); } catch { /* ignore */ }
+        };
+
+        const timer = setTimeout(() => {
+            timedOut = true;
+            stopChild();
+        }, options.timeoutMs);
+        timer.unref?.();
+
+        const finish = (code: number | null, err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const stderr = Buffer.concat(stderrChunks).toString("utf8");
+            resolvePromise({
+                code,
+                stoppedEarly,
+                exceededMaxBytes,
+                timedOut,
+                stderr,
+                ...(err ?? handlerError ? { error: err ?? handlerError } : {}),
+            });
+        };
+
+        child.stderr?.on("data", (chunk: Buffer) => {
+            if (stderrBytes >= 8 * 1024) return;
+            const take = chunk.subarray(0, 8 * 1024 - stderrBytes);
+            stderrChunks.push(take);
+            stderrBytes += take.length;
+        });
+
+        child.stdout?.on("data", (chunk: Buffer) => {
+            if (stoppedEarly || exceededMaxBytes || handlerError) return;
+            stdoutBytes += chunk.length;
+            if (stdoutBytes > options.maxBytes) {
+                exceededMaxBytes = true;
+                stopChild();
+                return;
+            }
+            const buf = tail.length > 0 ? Buffer.concat([tail, chunk]) : chunk;
+            let start = 0;
+            for (;;) {
+                const nul = buf.indexOf(0, start);
+                if (nul < 0) break;
+                const record = buf.subarray(start, nul).toString("utf8");
+                start = nul + 1;
+                try {
+                    if (!options.onRecord(record)) {
+                        stoppedEarly = true;
+                        stopChild();
+                        return;
+                    }
+                } catch (error) {
+                    handlerError = error instanceof Error ? error : new Error(String(error));
+                    stopChild();
+                    return;
+                }
+            }
+            tail = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+        });
+
+        child.on("error", (err) => finish(null, err));
+        child.on("close", (code) => {
+            if (!stoppedEarly && !exceededMaxBytes && !timedOut && !handlerError && code === 0 && tail.length > 0) {
+                try {
+                    if (!options.onRecord(tail.toString("utf8"))) stoppedEarly = true;
+                } catch (error) {
+                    handlerError = error instanceof Error ? error : new Error(String(error));
+                }
+            }
+            finish(code);
+        });
+    });
 }
 
 const day = (now: Date): string => `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
@@ -198,14 +335,24 @@ export class Files {
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${path} is not a directory`);
         const names = (await readdir(path)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
         const truncated = names.length > LIMITS.maxReadDirEntries;
-        const entries: DirEntry[] = [];
-        for (const name of names.slice(0, LIMITS.maxReadDirEntries)) {
-            try {
-                const entry = await lstat(join(path, name));
-                const kind = entry.isSymbolicLink() ? "symlink" : entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other";
-                entries.push({ name, kind, size: entry.size, mtimeMs: Math.floor(entry.mtimeMs) });
-            } catch { /* vanished while listing */ }
-        }
+        const slice = names.slice(0, LIMITS.maxReadDirEntries);
+        const results = new Array<DirEntry | undefined>(slice.length);
+        let cursor = 0;
+        const concurrency = Math.min(READDIR_LSTAT_CONCURRENCY, slice.length);
+        await Promise.all(
+            Array.from({ length: concurrency }, async () => {
+                while (cursor < slice.length) {
+                    const idx = cursor++;
+                    const name = slice[idx]!;
+                    try {
+                        const entry = await lstat(join(path, name));
+                        const kind = entry.isSymbolicLink() ? "symlink" : entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "other";
+                        results[idx] = { name, kind, size: entry.size, mtimeMs: Math.floor(entry.mtimeMs) };
+                    } catch { /* vanished while listing */ }
+                }
+            }),
+        );
+        const entries = results.filter((entry): entry is DirEntry => entry !== undefined);
         return { entries, truncated };
     }
 
@@ -331,14 +478,22 @@ export class Files {
         const info = await stat(root);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const top = await gitTopLevel(root);
-        const result = await execGit(["--no-optional-locks", "-C", top, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], {
-            maxBuffer: 64 * 1024 * 1024, timeout: 10_000,
-        });
-        if (result.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new NodeError("too_large", `git status in ${top} printed over 64 MiB`);
-        if (result.code !== 0) {
-            throw new NodeError("io", `git status in ${top} failed: ${result.stderr.toString("utf8").trim() || result.message || (result.code === null ? "git did not run or timed out" : `git exited with ${result.code}`)}`);
+        const state: GitStatusParseState = { entries: [], bytes: 0, truncated: false };
+        const result = await streamGitNul(
+            ["--no-optional-locks", "-C", top, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
+            {
+                timeoutMs: 10_000,
+                maxBytes: MAX_STREAM_GIT_STATUS_BYTES,
+                onRecord: (record) => feedGitStatusRecord(state, record, LIMITS.maxStatusEntries),
+            },
+        );
+        if (result.error && !result.stoppedEarly) throw result.error;
+        if (result.exceededMaxBytes) throw new NodeError("too_large", `git status in ${top} printed over ${Math.round(MAX_STREAM_GIT_STATUS_BYTES / (1024 * 1024))} MiB`);
+        if (!result.stoppedEarly && (result.timedOut || result.code !== 0)) {
+            throw new NodeError("io", `git status in ${top} failed: ${result.stderr.trim() || result.error?.message || (result.code === null ? "git did not run or timed out" : `git exited with ${result.code}`)}`);
         }
-        return { top, ...parseGitStatus(result.stdout.toString("utf8")) };
+        if (!result.stoppedEarly && state.pendingRename) throw badGitStatusRecord(state.pendingRename.rawRecord);
+        return { top, ...(state.branch ? { branch: state.branch } : {}), entries: state.entries, truncated: state.truncated };
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -364,26 +519,40 @@ export class Files {
             bytes += size;
             return true;
         };
-        const listed = await execGit(["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-            maxBuffer: 64 * 1024 * 1024, timeout: 10_000,
-        });
-        if (listed.code === 0) {
-            let truncated = false;
-            let last = "";
-            // Tracked files come before untracked ones; sorted, a file --cached lists once per merge stage is adjacent.
-            for (const path of listed.stdout.toString("utf8").split("\0").sort((a, b) => a < b ? -1 : a > b ? 1 : 0)) {
-                if (!path || path === last) continue;
-                last = path;
+        const collected = new Set<string>();
+        let streamTruncated = false;
+        const listed = await streamGitNul(
+            ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            {
+                timeoutMs: 10_000,
+                maxBytes: MAX_STREAM_GIT_LIST_BYTES,
+                onRecord: (path) => {
+                    if (!path) return true;
+                    if (collected.size >= MAX_STREAM_GIT_LIST_PATHS) {
+                        streamTruncated = true;
+                        return false;
+                    }
+                    collected.add(path);
+                    return true;
+                },
+            },
+        );
+        if (listed.exceededMaxBytes) streamTruncated = true;
+        if ((listed.code === 0 && !listed.timedOut) || listed.stoppedEarly || listed.exceededMaxBytes) {
+            let truncated = streamTruncated;
+            const sorted = [...collected].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+            for (const path of sorted) {
                 if (!add(path)) { truncated = true; break; }
             }
             return { paths, truncated, source: "git" };
         }
         const started = Date.now();
         const queue = [""];
+        let queueHead = 0;
         let dirs = 0;
-        while (queue.length > 0) {
+        while (queueHead < queue.length) {
             if (dirs++ >= WALK_DIRS || Date.now() - started > WALK_MS) return { paths, truncated: true, source: "walk" };
-            const dir = queue.shift()!;
+            const dir = queue[queueHead++]!;
             let entries;
             try { entries = await readdir(dir ? join(root, dir) : root, { withFileTypes: true }); }
             catch { continue; }

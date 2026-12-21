@@ -191,6 +191,8 @@ ${envEntries.map(([k, v]) => `\t\t<key>${escapeXml(k)}</key>\n\t\t<string>${esca
 \t<true/>
 \t<key>KeepAlive</key>
 \t<true/>
+\t<key>ThrottleInterval</key>
+\t<integer>10</integer>
 \t<key>StandardOutPath</key>
 \t<string>${escapeXml(options.paths.daemonLog)}</string>
 \t<key>StandardErrorPath</key>

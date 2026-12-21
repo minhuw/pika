@@ -5,6 +5,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
+import { rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type ClientRole,
@@ -25,7 +26,11 @@ export const DESKTOP_LEASE_TTL_MS = 5 * 60_000;
 export const DESKTOP_LEASE_DRAIN_MS = 3_000;
 export const MAX_HUB_PONG_AGE_MS = 60_000;
 export const TRANSIENT_RESUME_WINDOW_MS = 30_000;
+export const MAX_RTC_SESSIONS = 32;
 
+const DESKTOP_LEASE_DISK_REFRESH_MS = 15_000;
+const MAX_HELPER_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_HELPER_STDERR_BYTES = 256 * 1024;
 const DEFAULT_MAX_RELAY_BITRATE_BPS = 8_000_000;
 const DEFAULT_IDLE_TIMEOUT_SEC = 3_600;
 const HELPER_IDLE_EXIT_MS = 3_000;
@@ -57,6 +62,7 @@ export interface RtcHelperTransport {
 	onMessage(listener: (msg: Record<string, unknown>) => void): () => void;
 	onExit(listener: (code: number | null, signal: string | null) => void): () => void;
 	kill(signal?: NodeJS.Signals): void;
+	buffered?(): number;
 	readonly pid?: number;
 }
 
@@ -115,6 +121,9 @@ interface ActiveDesktopLease {
 	readyForInput: boolean;
 	nonce: number;
 	expiryTimer: NodeJS.Timeout | undefined;
+	lastDiskWriteAt: number;
+	diskRefreshTimer: NodeJS.Timeout | undefined;
+	diskWriteInFlight: boolean;
 }
 
 interface HelperBinding {
@@ -165,6 +174,8 @@ class ChildProcessRtcHelperTransport implements RtcHelperTransport {
 	#exitListeners = new Set<(code: number | null, signal: string | null) => void>();
 	#stdoutBuffer = "";
 	#stderrBuffer = "";
+	#discardingStdoutLine = false;
+	#discardingStderrLine = false;
 	#log: (line: string) => void;
 
 	constructor(binaryPath: string, log: (line: string) => void) {
@@ -177,13 +188,31 @@ class ChildProcessRtcHelperTransport implements RtcHelperTransport {
 		this.#child.stdin?.on("error", () => {});
 
 		this.#child.stdout?.on("data", (chunk: Buffer) => {
-			this.#stdoutBuffer += chunk.toString("utf8");
+			let text = chunk.toString("utf8");
+			if (this.#discardingStdoutLine) {
+				const nl = text.indexOf("\n");
+				if (nl === -1) return;
+				this.#discardingStdoutLine = false;
+				text = text.slice(nl + 1);
+			}
+			this.#stdoutBuffer += text;
 			for (;;) {
 				const nl = this.#stdoutBuffer.indexOf("\n");
-				if (nl === -1) break;
+				if (nl === -1) {
+					if (Buffer.byteLength(this.#stdoutBuffer, "utf8") > MAX_HELPER_STDOUT_BYTES) {
+						this.#log(`rtc-helper: stdout line exceeded ${MAX_HELPER_STDOUT_BYTES} bytes; discarding oversized line`);
+						this.#stdoutBuffer = "";
+						this.#discardingStdoutLine = true;
+					}
+					break;
+				}
 				const line = this.#stdoutBuffer.slice(0, nl).trim();
 				this.#stdoutBuffer = this.#stdoutBuffer.slice(nl + 1);
 				if (!line) continue;
+				if (Buffer.byteLength(line, "utf8") > MAX_HELPER_STDOUT_BYTES) {
+					this.#log(`rtc-helper: discarded oversized stdout JSON line (> ${MAX_HELPER_STDOUT_BYTES} bytes)`);
+					continue;
+				}
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(line);
@@ -204,13 +233,27 @@ class ChildProcessRtcHelperTransport implements RtcHelperTransport {
 		});
 
 		this.#child.stderr?.on("data", (chunk: Buffer) => {
-			this.#stderrBuffer += chunk.toString("utf8");
+			let text = chunk.toString("utf8");
+			if (this.#discardingStderrLine) {
+				const nl = text.indexOf("\n");
+				if (nl === -1) return;
+				this.#discardingStderrLine = false;
+				text = text.slice(nl + 1);
+			}
+			this.#stderrBuffer += text;
 			for (;;) {
 				const nl = this.#stderrBuffer.indexOf("\n");
-				if (nl === -1) break;
+				if (nl === -1) {
+					if (Buffer.byteLength(this.#stderrBuffer, "utf8") > MAX_HELPER_STDERR_BYTES) {
+						this.#log(`rtc-helper: ${this.#stderrBuffer.slice(0, 4096)}… (stderr truncated)`);
+						this.#stderrBuffer = "";
+						this.#discardingStderrLine = true;
+					}
+					break;
+				}
 				const line = this.#stderrBuffer.slice(0, nl).trimEnd();
 				this.#stderrBuffer = this.#stderrBuffer.slice(nl + 1);
-				if (line) this.#log(`rtc-helper: ${line}`);
+				if (line) this.#log(`rtc-helper: ${line.length > 8192 ? `${line.slice(0, 8192)}…` : line}`);
 			}
 		});
 
@@ -237,6 +280,10 @@ class ChildProcessRtcHelperTransport implements RtcHelperTransport {
 
 	get pid(): number | undefined {
 		return this.#child.pid;
+	}
+
+	buffered(): number {
+		return this.#child.stdin?.writableLength ?? 0;
 	}
 
 	send(msg: Record<string, unknown>): void {
@@ -288,10 +335,18 @@ export class RtcManager {
 		this.#log = options.log ?? (() => {});
 	}
 
+	buffered(rtcId: string): number {
+		if (!this.#sessions.has(rtcId)) return 0;
+		return this.#helper?.transport.buffered?.() ?? 0;
+	}
+
 	open(peer: RtcPeer, params: { iceServers?: RtcIceServer[]; targets: RtcTarget[]; desktopMode?: ControlMode }): Results["rtc.open"] {
 		const now = Date.now();
 		if (now - this.#options.lastHubPongAt() > MAX_HUB_PONG_AGE_MS) {
 			throw new NodeError("permission_denied", "hub heartbeat stale");
+		}
+		if (this.#sessions.size >= MAX_RTC_SESSIONS) {
+			throw new NodeError("limit", `at most ${MAX_RTC_SESSIONS} concurrent rtc sessions`);
 		}
 
 		const desktopCapability: DesktopCapability = this.#options.config().desktop ?? "off";
@@ -425,6 +480,9 @@ export class RtcManager {
 		if (existing?.expiryTimer !== undefined) {
 			clearTimeout(existing.expiryTimer);
 		}
+		if (existing?.diskRefreshTimer !== undefined) {
+			clearTimeout(existing.diskRefreshTimer);
+		}
 
 		const now = Date.now();
 		const expiresAt = now + DESKTOP_LEASE_TTL_MS;
@@ -447,6 +505,9 @@ export class RtcManager {
 			readyForInput: false,
 			nonce,
 			expiryTimer: undefined,
+			lastDiskWriteAt: now,
+			diskRefreshTimer: undefined,
+			diskWriteInFlight: false,
 		};
 		this.#desktopLease = lease;
 
@@ -927,13 +988,53 @@ export class RtcManager {
 	}
 
 	#refreshDesktopLeaseActivity(lease: ActiveDesktopLease): void {
-		const expiresAt = Date.now() + DESKTOP_LEASE_TTL_MS;
+		const now = Date.now();
+		const expiresAt = now + DESKTOP_LEASE_TTL_MS;
 		lease.record = {
 			...lease.record,
 			expiresAt,
 		};
-		writeAtomic(lease.leasePath, `${JSON.stringify(lease.record, null, 2)}\n`, 0o600);
 		this.#armDesktopLeaseExpiry(lease);
+		const elapsed = now - lease.lastDiskWriteAt;
+		if (elapsed >= DESKTOP_LEASE_DISK_REFRESH_MS) {
+			if (lease.diskRefreshTimer !== undefined) {
+				clearTimeout(lease.diskRefreshTimer);
+				lease.diskRefreshTimer = undefined;
+			}
+			this.#persistDesktopLeaseAsync(lease);
+		} else if (lease.diskRefreshTimer === undefined) {
+			const timer = setTimeout(() => {
+				lease.diskRefreshTimer = undefined;
+				if (this.#desktopLease && this.#desktopLease.nonce === lease.nonce) {
+					this.#persistDesktopLeaseAsync(this.#desktopLease);
+				}
+			}, DESKTOP_LEASE_DISK_REFRESH_MS - elapsed);
+			timer.unref?.();
+			lease.diskRefreshTimer = timer;
+		}
+	}
+
+	#persistDesktopLeaseAsync(lease: ActiveDesktopLease): void {
+		if (lease.diskWriteInFlight) return;
+		if (!this.#desktopLease || this.#desktopLease.nonce !== lease.nonce) return;
+		lease.diskWriteInFlight = true;
+		lease.lastDiskWriteAt = Date.now();
+		const payload = `${JSON.stringify(lease.record, null, 2)}\n`;
+		const tmp = `${lease.leasePath}.${process.pid}.${lease.nonce}.${lease.lastDiskWriteAt}.tmp`;
+		void (async () => {
+			try {
+				await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+				if (!this.#desktopLease || this.#desktopLease.nonce !== lease.nonce) {
+					await unlink(tmp).catch(() => {});
+					return;
+				}
+				await rename(tmp, lease.leasePath);
+			} catch {
+				await unlink(tmp).catch(() => {});
+			} finally {
+				lease.diskWriteInFlight = false;
+			}
+		})();
 	}
 
 	#releaseDesktopLease(reason: string): void {
@@ -943,6 +1044,10 @@ export class RtcManager {
 		if (lease.expiryTimer !== undefined) {
 			clearTimeout(lease.expiryTimer);
 			lease.expiryTimer = undefined;
+		}
+		if (lease.diskRefreshTimer !== undefined) {
+			clearTimeout(lease.diskRefreshTimer);
+			lease.diskRefreshTimer = undefined;
 		}
 		try {
 			rmSync(lease.leasePath, { force: true });

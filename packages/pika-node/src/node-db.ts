@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at);
 
 CREATE TABLE IF NOT EXISTS session_index (
 	session_id TEXT PRIMARY KEY,
@@ -71,6 +72,15 @@ CREATE TABLE IF NOT EXISTS session_index (
 	session_file TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_session_index_agent_id ON session_index(agent_id);
+CREATE INDEX IF NOT EXISTS idx_session_index_session_file ON session_index(session_file);
+
+CREATE TABLE IF NOT EXISTS session_lineage (
+	parent_session_id TEXT NOT NULL,
+	child_session_id TEXT NOT NULL,
+	child_file TEXT,
+	PRIMARY KEY (parent_session_id, child_session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_lineage_child ON session_lineage(child_session_id);
 
 CREATE TABLE IF NOT EXISTS bots (
 	id TEXT PRIMARY KEY,
@@ -122,6 +132,35 @@ CREATE TABLE IF NOT EXISTS sync_state (
 	value TEXT NOT NULL
 );
 `;
+
+const ADDITIVE_V1_OBJECTS = [
+	"idx_sessions_updated_at",
+	"idx_session_index_session_file",
+	"session_lineage",
+	"idx_session_lineage_child",
+] as const;
+
+const ADDITIVE_V1_DDL = `
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_session_index_session_file ON session_index(session_file);
+CREATE TABLE IF NOT EXISTS session_lineage (
+	parent_session_id TEXT NOT NULL,
+	child_session_id TEXT NOT NULL,
+	child_file TEXT,
+	PRIMARY KEY (parent_session_id, child_session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_lineage_child ON session_lineage(child_session_id);
+`;
+
+function ensureAdditiveV1Objects(db: DatabaseSync): void {
+	const placeholders = ADDITIVE_V1_OBJECTS.map(() => "?").join(", ");
+	const row = db
+		.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE name IN (${placeholders})`)
+		.get(...ADDITIVE_V1_OBJECTS) as { n?: number } | undefined;
+	if ((row?.n ?? 0) < ADDITIVE_V1_OBJECTS.length) {
+		db.exec(ADDITIVE_V1_DDL);
+	}
+}
 
 function tightenMode(filePath: string): void {
 	try {
@@ -184,6 +223,8 @@ export function openNodeDb(dbPath: string): DatabaseSync {
 					db.exec(`PRAGMA user_version = ${NODE_DB_SCHEMA_VERSION}`);
 				}
 			});
+		} else {
+			ensureAdditiveV1Objects(db);
 		}
 		tightenMode(dbPath);
 		tightenMode(`${dbPath}-wal`);

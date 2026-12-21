@@ -3,7 +3,7 @@
  * Reports host/daemon/worker health and `statfs` disk usage, with `admin`-only,
  * secret-redacted, `<= 64 KiB` (`<= 100` lines) log tails strictly over E2E `NodeSocket`.
  */
-import { readFile, statfs } from "node:fs/promises";
+import { open, statfs } from "node:fs/promises";
 import { resolve } from "node:path";
 import {
 	type ClientRole,
@@ -137,13 +137,39 @@ async function readDiskUsage(pathsToInspect: string[]): Promise<NodeDiskUsage[]>
 	return disks;
 }
 
-async function collectRedactedLogs(ctx: DiagnosticsContext): Promise<NonNullable<NodeDiagnosticsResult["logs"]>> {
-	let rawDaemonLog = "";
+const MAX_DAEMON_LOG_READ_BYTES = Math.max(MAX_DIAGNOSTICS_LOG_BYTES * 4, 256 * 1024);
+
+async function readLogTail(logPath: string, maxBytes: number): Promise<{ text: string; preTruncated: boolean }> {
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		rawDaemonLog = await readFile(ctx.paths.daemonLog, "utf8");
+		handle = await open(logPath, "r");
+		const info = await handle.stat();
+		if (info.size <= 0) return { text: "", preTruncated: false };
+		const readStart = Math.max(0, info.size - maxBytes);
+		const toRead = info.size - readStart;
+		const buf = Buffer.allocUnsafe(toRead);
+		let offset = 0;
+		while (offset < toRead) {
+			const { bytesRead } = await handle.read(buf, offset, toRead - offset, readStart + offset);
+			if (bytesRead <= 0) break;
+			offset += bytesRead;
+		}
+		let slice = buf.subarray(0, offset);
+		if (readStart > 0) {
+			const nl = slice.indexOf(0x0a);
+			if (nl >= 0) slice = slice.subarray(nl + 1);
+		}
+		return { text: slice.toString("utf8"), preTruncated: readStart > 0 };
 	} catch {
-		rawDaemonLog = "";
+		return { text: "", preTruncated: false };
+	} finally {
+		await handle?.close().catch(() => {});
 	}
+}
+
+async function collectRedactedLogs(ctx: DiagnosticsContext): Promise<NonNullable<NodeDiagnosticsResult["logs"]>> {
+	const tail = await readLogTail(ctx.paths.daemonLog, MAX_DAEMON_LOG_READ_BYTES);
+	const rawDaemonLog = tail.text;
 
 	const redactedDaemon = redactSecrets(rawDaemonLog);
 	const rawWorkers = ctx.workerStderrTails?.() ?? {};
@@ -157,7 +183,7 @@ async function collectRedactedLogs(ctx: DiagnosticsContext): Promise<NonNullable
 	}));
 
 	let totalBytes = initialDaemon.byteLength + initialWorkers.reduce((sum, entry) => sum + entry.result.byteLength, 0);
-	let truncated = initialDaemon.truncated || initialWorkers.some((entry) => entry.result.truncated);
+	let truncated = tail.preTruncated || initialDaemon.truncated || initialWorkers.some((entry) => entry.result.truncated);
 
 	let daemonText = initialDaemon.text;
 	const workerStderr: Record<string, string> = {};

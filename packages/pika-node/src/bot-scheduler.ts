@@ -280,6 +280,68 @@ export function matchesCron(expr: ParsedCronExpression, ms: number, timeZone = "
 	);
 }
 
+const MAX_DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+/** O(1) feasibility check: rejects impossible fixed month/day combinations like Feb 30 or Apr 31 before looping. */
+function hasValidCalendarDate(expr: ParsedCronExpression): boolean {
+	if (!expr.domRestricted || expr.dowRestricted) return true;
+	for (const month of expr.months) {
+		const maxDay = MAX_DAYS_IN_MONTH[month] ?? 31;
+		for (const day of expr.daysOfMonth) {
+			if (day <= maxDay) return true;
+		}
+	}
+	return false;
+}
+
+/** Advances `cursor` to the earliest valid minute of the next local calendar day in `tz` (DST-safe in 1–2 steps). */
+function stepToNextLocalDay(cursor: number, p: ZonedDateParts, tz: string): number {
+	const minsToMidnight = (24 - p.hour) * 60 - p.minute;
+	const target = cursor + Math.max(1, minsToMidnight) * 60_000;
+	const next = getZonedDateParts(target, tz);
+	if (next.year === p.year && next.month === p.month && next.day === p.day) {
+		// DST fall-back kept us on the same calendar day (e.g. 23:00); advance remaining minutes to midnight.
+		const extraMins = (24 - next.hour) * 60 - next.minute;
+		return target + Math.max(1, extraMins) * 60_000;
+	}
+	const overshootMins = next.hour * 60 + next.minute;
+	if (overshootMins > 0) {
+		// DST spring-forward pushed past 00:00 of the next day; step back if that earlier minute exists on `next.day`.
+		const back = target - overshootMins * 60_000;
+		if (back > cursor) {
+			const bp = getZonedDateParts(back, tz);
+			if (bp.year === next.year && bp.month === next.month && bp.day === next.day) {
+				return back;
+			}
+		}
+	}
+	return target;
+}
+
+/** Steps `cursor` backward to the latest valid minute (23:59) of the previous local calendar day in `tz` (DST-safe). */
+function stepToPrevLocalDay(cursor: number, p: ZonedDateParts, tz: string): number {
+	const minsPastMidnight = p.hour * 60 + p.minute + 1;
+	const target = cursor - Math.max(1, minsPastMidnight) * 60_000;
+	const prev = getZonedDateParts(target, tz);
+	if (prev.year === p.year && prev.month === p.month && prev.day === p.day) {
+		// DST fall-back repeated hour kept us on the same calendar day; step back again.
+		const extraMins = prev.hour * 60 + prev.minute + 1;
+		return target - Math.max(1, extraMins) * 60_000;
+	}
+	const undershootMins = (23 - prev.hour) * 60 + (59 - prev.minute);
+	if (undershootMins > 0) {
+		// DST spring-forward pulled earlier than 23:59 of the previous day; step forward if that later minute exists on `prev.day`.
+		const fwd = target + undershootMins * 60_000;
+		if (fwd < cursor) {
+			const fp = getZonedDateParts(fwd, tz);
+			if (fp.year === prev.year && fp.month === prev.month && fp.day === prev.day) {
+				return fwd;
+			}
+		}
+	}
+	return target;
+}
+
 /** Computes the next matching cron timestamp strictly after `afterMs`, or `undefined` if none within 5 years. */
 export function nextCronOccurrence(
 	input: ParsedCronExpression | string,
@@ -287,20 +349,28 @@ export function nextCronOccurrence(
 	timeZone = "UTC",
 ): number | undefined {
 	const expr = typeof input === "string" ? parseCronExpression(input) : input;
+	if (!hasValidCalendarDate(expr)) return undefined;
 	const tz = normalizeTimezone(timeZone);
 	let cursor = Math.floor(afterMs / 60_000) * 60_000 + 60_000;
 	const limit = cursor + MAX_CRON_SEARCH_MINUTES * 60_000;
 
 	while (cursor <= limit) {
 		const p = getZonedDateParts(cursor, tz);
-		if (!expr.months.has(p.month) || !cronDayMatches(expr, p.day, p.weekday)) {
-			// DST-safe skip: advance within the same non-matching day up to 21:00, then step cleanly to midnight.
-			const stepMin = p.hour < 21 ? (21 - p.hour) * 60 - p.minute : p.minute < 30 ? 30 - p.minute : 60 - p.minute;
-			cursor += Math.max(1, stepMin) * 60_000;
+		if (!expr.months.has(p.month)) {
+			// Skip straight to day 27 of a non-matching month in one jump (>= 24h margin before Feb 28 / month end), then step day-by-day.
+			if (p.day < 27) {
+				cursor += (27 - p.day) * 24 * 60 * 60_000;
+			} else {
+				cursor = stepToNextLocalDay(cursor, p, tz);
+			}
+			continue;
+		}
+		if (!cronDayMatches(expr, p.day, p.weekday)) {
+			cursor = stepToNextLocalDay(cursor, p, tz);
 			continue;
 		}
 		if (!expr.hours.has(p.hour)) {
-			// 30-min DST-safe hour advance.
+			// Step to the next local hour boundary (30-min safe for half-hour DST zones like Australia/Lord_Howe).
 			const stepMin = p.minute < 30 ? 30 - p.minute : 60 - p.minute;
 			cursor += Math.max(1, stepMin) * 60_000;
 			continue;
@@ -322,15 +392,24 @@ export function prevCronOccurrence(
 	lookbackMs = 48 * 60 * 60_000,
 ): number | undefined {
 	const expr = typeof input === "string" ? parseCronExpression(input) : input;
+	if (!hasValidCalendarDate(expr)) return undefined;
 	const tz = normalizeTimezone(timeZone);
 	let cursor = Math.floor(atOrBeforeMs / 60_000) * 60_000;
 	const floor = Math.max(0, cursor - Math.max(0, lookbackMs));
 
 	while (cursor >= floor) {
 		const p = getZonedDateParts(cursor, tz);
-		if (!expr.months.has(p.month) || !cronDayMatches(expr, p.day, p.weekday)) {
-			const stepMin = p.hour >= 3 ? (p.hour - 2) * 60 + p.minute : p.minute >= 30 ? p.minute - 29 : p.minute + 1;
-			cursor -= Math.max(1, stepMin) * 60_000;
+		if (!expr.months.has(p.month)) {
+			// Jump back to day 2 of a non-matching month (>= 24h margin before the 1st), then step day-by-day.
+			if (p.day > 2) {
+				cursor -= (p.day - 2) * 24 * 60 * 60_000;
+			} else {
+				cursor = stepToPrevLocalDay(cursor, p, tz);
+			}
+			continue;
+		}
+		if (!cronDayMatches(expr, p.day, p.weekday)) {
+			cursor = stepToPrevLocalDay(cursor, p, tz);
 			continue;
 		}
 		if (!expr.hours.has(p.hour)) {

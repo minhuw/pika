@@ -286,22 +286,79 @@ interface BufferedBashDelta {
 
 type BufferedDelta = BufferedMessageDelta | BufferedBashDelta;
 
+export const DEFAULT_MAX_COALESCED_DELTA_BYTES = 192 * 1024;
+
+function splitUtf8SafeChunks(text: string, maxBytes: number): string[] {
+	if (maxBytes <= 0 || Buffer.byteLength(text, "utf8") <= maxBytes) return [text];
+	const chunks: string[] = [];
+	let start = 0;
+	const len = text.length;
+	while (start < len) {
+		// Upper-bound slice length by maxBytes (at least 1 byte per UTF-16 code unit, except surrogate pair = 4 bytes for 2 code units).
+		let lo = 1;
+		let hi = Math.min(len - start, maxBytes);
+		// Ensure we don't land on the second half of a surrogate pair when probing
+		if (Buffer.byteLength(text.slice(start, start + hi), "utf8") <= maxBytes) {
+			let end = start + hi;
+			if (end < len) {
+				const code = text.charCodeAt(end - 1);
+				if (code >= 0xd800 && code <= 0xdbff && end - start > 1) end--;
+			}
+			chunks.push(text.slice(start, end));
+			start = end;
+			continue;
+		}
+		while (lo < hi) {
+			const mid = Math.ceil((lo + hi) / 2);
+			if (Buffer.byteLength(text.slice(start, start + mid), "utf8") <= maxBytes) {
+				lo = mid;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		let end = start + lo;
+		if (end < len) {
+			const lastCode = text.charCodeAt(end - 1);
+			if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+				if (end - start > 1) {
+					end--;
+				} else {
+					// Single surrogate pair exceeds maxBytes (only possible if maxBytes < 4); advance by 2 to guarantee progress.
+					end = Math.min(len, start + 2);
+				}
+			}
+		}
+		chunks.push(text.slice(start, end));
+		start = end;
+	}
+	return chunks;
+}
+
 /**
  * Coalesces consecutive `message_update` and `bash_execution_update` deltas over `windowMs` (33 ms default),
- * flushing synchronously before any lifecycle barrier (`message_end`, `entry_appended`, `turn_end`,
+ * flushing early when buffered delta bytes would exceed `maxDeltaBytes` (192 KiB default) and chunking
+ * oversized incoming deltas so no single event approaches the 1 MiB E2E record limit.
+ * Flushes synchronously before any lifecycle barrier (`message_end`, `entry_appended`, `turn_end`,
  * `extension_ui_request`, `host_exit`). Tracks `rawSdkDeltas` vs `coalescedWsFrames` for RFC-006 diagnostics.
  */
 export class DeltaCoalescer {
 	#windowMs: number;
+	#maxDeltaBytes: number;
 	#emit: (event: AgentEventPayload) => void;
 	#buffer: BufferedDelta | undefined;
+	#bufferBytes = 0;
 	#timer: NodeJS.Timeout | undefined;
 	rawSdkDeltas = 0;
 	coalescedWsFrames = 0;
 
-	constructor(emit: (event: AgentEventPayload) => void, windowMs = DEFAULT_COALESCE_MS) {
+	constructor(
+		emit: (event: AgentEventPayload) => void,
+		windowMs = DEFAULT_COALESCE_MS,
+		maxDeltaBytes = DEFAULT_MAX_COALESCED_DELTA_BYTES,
+	) {
 		this.#emit = emit;
 		this.#windowMs = windowMs;
+		this.#maxDeltaBytes = Math.max(4, Math.floor(maxDeltaBytes));
 	}
 
 	push(event: AgentEventPayload): void {
@@ -313,6 +370,23 @@ export class DeltaCoalescer {
 			const deltaKind = String(event.kind ?? "text_delta");
 			const delta = String(event.delta ?? "");
 			const toolName = typeof event.toolName === "string" && event.toolName ? event.toolName : undefined;
+			const deltaBytes = Buffer.byteLength(delta, "utf8");
+			if (deltaBytes > this.#maxDeltaBytes) {
+				this.flush();
+				for (const chunk of splitUtf8SafeChunks(delta, this.#maxDeltaBytes)) {
+					this.coalescedWsFrames++;
+					this.#emit({
+						type: "message_update",
+						agentId,
+						messageId,
+						contentIndex,
+						kind: deltaKind,
+						delta: chunk,
+						...(toolName ? { toolName } : {}),
+					});
+				}
+				return;
+			}
 			if (
 				this.#buffer?.kind === "message_update" &&
 				this.#buffer.agentId === agentId &&
@@ -321,10 +395,16 @@ export class DeltaCoalescer {
 				this.#buffer.deltaKind === deltaKind &&
 				this.#buffer.toolName === toolName
 			) {
-				this.#buffer.delta += delta;
-				return;
+				if (this.#bufferBytes + deltaBytes > this.#maxDeltaBytes) {
+					this.flush();
+				} else {
+					this.#buffer.delta += delta;
+					this.#bufferBytes += deltaBytes;
+					return;
+				}
+			} else {
+				this.flush();
 			}
-			this.flush();
 			this.#buffer = {
 				kind: "message_update",
 				agentId,
@@ -334,6 +414,7 @@ export class DeltaCoalescer {
 				delta,
 				...(toolName ? { toolName } : {}),
 			};
+			this.#bufferBytes = deltaBytes;
 			this.#arm();
 			return;
 		}
@@ -344,6 +425,22 @@ export class DeltaCoalescer {
 			const command = typeof event.command === "string" ? event.command : undefined;
 			const stream = event.stream === "stdout" || event.stream === "stderr" ? event.stream : undefined;
 			const delta = String(event.delta ?? "");
+			const deltaBytes = Buffer.byteLength(delta, "utf8");
+			if (deltaBytes > this.#maxDeltaBytes) {
+				this.flush();
+				for (const chunk of splitUtf8SafeChunks(delta, this.#maxDeltaBytes)) {
+					this.coalescedWsFrames++;
+					this.#emit({
+						type: "bash_execution_update",
+						agentId,
+						...(toolCallId ? { toolCallId } : {}),
+						...(command ? { command } : {}),
+						delta: chunk,
+						...(stream ? { stream } : {}),
+					});
+				}
+				return;
+			}
 			if (
 				this.#buffer?.kind === "bash_execution_update" &&
 				this.#buffer.agentId === agentId &&
@@ -351,10 +448,16 @@ export class DeltaCoalescer {
 				this.#buffer.command === command &&
 				this.#buffer.stream === stream
 			) {
-				this.#buffer.delta += delta;
-				return;
+				if (this.#bufferBytes + deltaBytes > this.#maxDeltaBytes) {
+					this.flush();
+				} else {
+					this.#buffer.delta += delta;
+					this.#bufferBytes += deltaBytes;
+					return;
+				}
+			} else {
+				this.flush();
 			}
-			this.flush();
 			this.#buffer = {
 				kind: "bash_execution_update",
 				agentId,
@@ -363,6 +466,7 @@ export class DeltaCoalescer {
 				...(stream ? { stream } : {}),
 				delta,
 			};
+			this.#bufferBytes = deltaBytes;
 			this.#arm();
 			return;
 		}
@@ -380,6 +484,7 @@ export class DeltaCoalescer {
 		const buf = this.#buffer;
 		if (!buf) return;
 		this.#buffer = undefined;
+		this.#bufferBytes = 0;
 		this.coalescedWsFrames++;
 		if (buf.kind === "message_update") {
 			this.#emit({
@@ -1355,12 +1460,38 @@ export class SessionEntrySyncer {
 		}
 	}
 
-	flush(sessionManager: { getLeafId(): string | null; getBranch(): SessionEntry[] }): AgentAttachEntry[] {
+	flush(sessionManager: {
+		getLeafId(): string | null;
+		getBranch(): SessionEntry[];
+		getEntry?(id: string): SessionEntry | undefined;
+	}): AgentAttachEntry[] {
 		const currentLeafId = sessionManager.getLeafId();
 		if (currentLeafId === this.#lastLeafId) return [];
-		const branch = sessionManager.getBranch();
+		const newlyFound: SessionEntry[] = [];
+		if (currentLeafId && typeof sessionManager.getEntry === "function") {
+			const visited = new Set<string>();
+			let cur: string | null = currentLeafId;
+			while (cur && !visited.has(cur) && !this.#emittedIds.has(cur)) {
+				visited.add(cur);
+				const entry = sessionManager.getEntry(cur);
+				if (!entry) break;
+				newlyFound.push(entry);
+				const parentId = (entry as { parentId?: unknown }).parentId;
+				cur = typeof parentId === "string" && parentId.length > 0 ? parentId : null;
+			}
+			newlyFound.reverse();
+		} else {
+			const branch = sessionManager.getBranch();
+			for (let i = branch.length - 1; i >= 0; i--) {
+				const entry = branch[i]!;
+				if (typeof entry.id !== "string" || entry.id.length === 0) continue;
+				if (this.#emittedIds.has(entry.id)) break;
+				newlyFound.push(entry);
+			}
+			newlyFound.reverse();
+		}
 		const out: AgentAttachEntry[] = [];
-		for (const entry of branch) {
+		for (const entry of newlyFound) {
 			if (typeof entry.id !== "string" || entry.id.length === 0) continue;
 			if (this.#emittedIds.has(entry.id)) continue;
 			this.#emittedIds.add(entry.id);
@@ -1371,84 +1502,253 @@ export class SessionEntrySyncer {
 	}
 }
 
-/** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (delta-only). */
+const MAX_EVENT_STRING_CHARS = 4096;
+
+function clampEventString(value: unknown, maxChars = MAX_EVENT_STRING_CHARS): string | undefined {
+	if (typeof value !== "string") return undefined;
+	return value.length <= maxChars ? value : `${value.slice(0, maxChars)}…`;
+}
+
+/** Projects a raw pi-coding-agent `AgentSessionEvent` to an RFC-004 wire `AgentEventPayload` (allowlist-only, delta-only). */
 export function projectSessionEvent(
 	agentId: string,
 	event: AgentSessionEvent,
 	extra?: { durationMs?: number },
 ): AgentEventPayload | undefined {
-	if (event.type === "message_update") {
-		const raw = event as unknown as {
-			message?: { id?: string; timestamp?: number };
-			assistantMessageEvent?: {
-				type?: string;
-				contentIndex?: number;
-				delta?: string;
-				partial?: { content?: Array<{ type?: string; name?: string }> };
-				toolCall?: { name?: string };
-			};
-		};
-		const ame = raw.assistantMessageEvent;
-		if (!ame || typeof ame.type !== "string") return undefined;
-		const messageId = typeof raw.message?.id === "string" && raw.message.id.length > 0 ? raw.message.id : `m${raw.message?.timestamp ?? 0}`;
-		const contentIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : 0;
+	const raw = event as unknown as Record<string, unknown>;
+	const eventType: string = event.type;
+	switch (eventType) {
+		case "message_update": {
+			const rawMsg = raw.message as { id?: string; timestamp?: number } | undefined;
+			const ame = raw.assistantMessageEvent as
+				| {
+						type?: string;
+						contentIndex?: number;
+						delta?: string;
+						partial?: { content?: Array<{ type?: string; name?: string }> };
+						toolCall?: { name?: string };
+				  }
+				| undefined;
+			if (!ame || typeof ame.type !== "string") return undefined;
+			const messageId =
+				typeof rawMsg?.id === "string" && rawMsg.id.length > 0 ? rawMsg.id : `m${rawMsg?.timestamp ?? 0}`;
+			const contentIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : 0;
 
-		if (ame.type === "text_delta" || ame.type === "thinking_delta") {
-			if (typeof ame.delta !== "string") return undefined;
+			if (ame.type === "text_delta" || ame.type === "thinking_delta") {
+				if (typeof ame.delta !== "string") return undefined;
+				return {
+					type: "message_update",
+					agentId,
+					messageId,
+					contentIndex,
+					kind: ame.type,
+					delta: ame.delta,
+				};
+			}
+			if (ame.type === "toolcall_start") {
+				const block = Array.isArray(ame.partial?.content) ? ame.partial.content[contentIndex] : undefined;
+				const rawToolName =
+					(block?.type === "toolCall" && typeof block.name === "string" && block.name.trim()) ||
+					(typeof ame.toolCall?.name === "string" && ame.toolCall.name.trim()) ||
+					"";
+				const toolName = rawToolName ? rawToolName.slice(0, 128) : undefined;
+				// Keep `delta: ""` so older clients that only check `isThinking` never append tool names into prose text.
+				return {
+					type: "message_update",
+					agentId,
+					messageId,
+					contentIndex,
+					kind: "toolcall_start",
+					delta: "",
+					...(toolName ? { toolName } : {}),
+				};
+			}
+			// Never stream raw `toolcall_delta` JSON argument chunks as chat text; telemetry already ran on the raw event.
+			return undefined;
+		}
+		case "bash_execution_update": {
+			const toolCallId =
+				typeof raw.toolCallId === "string" ? raw.toolCallId : typeof raw.id === "string" ? raw.id : undefined;
+			const command = clampEventString(raw.command, 512);
+			const stream = raw.stream === "stdout" || raw.stream === "stderr" ? raw.stream : undefined;
 			return {
-				type: "message_update",
+				type: "bash_execution_update",
 				agentId,
-				messageId,
-				contentIndex,
-				kind: ame.type,
-				delta: ame.delta,
+				...(toolCallId ? { toolCallId } : {}),
+				...(command ? { command } : {}),
+				...(stream ? { stream } : {}),
+				delta: typeof raw.delta === "string" ? raw.delta : "",
 			};
 		}
-		if (ame.type === "toolcall_start") {
-			const block = Array.isArray(ame.partial?.content) ? ame.partial.content[contentIndex] : undefined;
-			const rawToolName =
-				(block?.type === "toolCall" && typeof block.name === "string" && block.name.trim()) ||
-				(typeof ame.toolCall?.name === "string" && ame.toolCall.name.trim()) ||
-				"";
-			const toolName = rawToolName ? rawToolName.slice(0, 128) : undefined;
-			// Keep `delta: ""` so older clients that only check `isThinking` never append tool names into prose text.
+		case "tool_execution_start":
+		case "tool_execution_update": {
+			const toolCallId = typeof raw.toolCallId === "string" ? raw.toolCallId : undefined;
+			const toolName = typeof raw.toolName === "string" ? raw.toolName.slice(0, 256) : undefined;
 			return {
-				type: "message_update",
+				type: event.type,
 				agentId,
-				messageId,
-				contentIndex,
-				kind: "toolcall_start",
-				delta: "",
+				...(toolCallId ? { toolCallId } : {}),
 				...(toolName ? { toolName } : {}),
 			};
 		}
-		// Never stream raw `toolcall_delta` JSON argument chunks as chat text; telemetry already ran on the raw event.
-		return undefined;
+		case "tool_execution_end": {
+			const toolCallId = typeof raw.toolCallId === "string" ? raw.toolCallId : undefined;
+			const toolName = typeof raw.toolName === "string" ? raw.toolName.slice(0, 256) : undefined;
+			const isError = typeof raw.isError === "boolean" ? raw.isError : undefined;
+			const durationMs =
+				typeof extra?.durationMs === "number" && Number.isFinite(extra.durationMs) && extra.durationMs >= 0
+					? Math.round(extra.durationMs)
+					: typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+						? Math.round(raw.durationMs)
+						: undefined;
+			return {
+				type: "tool_execution_end",
+				agentId,
+				...(toolCallId ? { toolCallId } : {}),
+				...(toolName ? { toolName } : {}),
+				...(isError !== undefined ? { isError } : {}),
+				...(durationMs !== undefined ? { durationMs } : {}),
+			};
+		}
+		case "message_start":
+		case "message_end": {
+			const rawMessage = raw.message as { role?: unknown } | undefined;
+			const role = typeof rawMessage?.role === "string" ? rawMessage.role : undefined;
+			return {
+				type: event.type,
+				agentId,
+				...(role ? { message: { role } } : {}),
+			};
+		}
+		case "turn_start":
+			return {
+				type: "turn_start",
+				agentId,
+				...(typeof raw.turnIndex === "number" && Number.isFinite(raw.turnIndex) ? { turnIndex: raw.turnIndex } : {}),
+			};
+		case "turn_end":
+			return {
+				type: "turn_end",
+				agentId,
+				...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
+				...(typeof raw.turnIndex === "number" && Number.isFinite(raw.turnIndex) ? { turnIndex: raw.turnIndex } : {}),
+			};
+		case "agent_start":
+			return { type: "agent_start", agentId };
+		case "agent_end":
+		case "agent_settled":
+			return {
+				type: event.type,
+				agentId,
+				...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
+			};
+		case "entry_appended":
+			return {
+				type: "entry_appended",
+				agentId,
+				...(raw.entry !== undefined ? { entry: raw.entry } : {}),
+			};
+		case "session_info_changed":
+			return {
+				type: "session_info_changed",
+				agentId,
+				...(typeof raw.name === "string" || raw.name === null ? { name: raw.name } : {}),
+			};
+		case "thinking_level_changed":
+			return {
+				type: "thinking_level_changed",
+				agentId,
+				...(typeof raw.thinkingLevel === "string" ? { thinkingLevel: raw.thinkingLevel } : {}),
+			};
+		case "compaction_start":
+			return {
+				type: "compaction_start",
+				agentId,
+				...(typeof raw.reason === "string" ? { reason: clampEventString(raw.reason, 512) } : {}),
+			};
+		case "compaction_end":
+			return {
+				type: "compaction_end",
+				agentId,
+				...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
+				...(typeof raw.willRetry === "boolean" ? { willRetry: raw.willRetry } : {}),
+				...(typeof raw.errorMessage === "string" ? { errorMessage: clampEventString(raw.errorMessage, 2048) } : {}),
+			};
+		case "auto_retry_start":
+		case "auto_retry_end":
+			return {
+				type: event.type,
+				agentId,
+				...(typeof raw.attempt === "number" ? { attempt: raw.attempt } : {}),
+				...(typeof raw.maxAttempts === "number" ? { maxAttempts: raw.maxAttempts } : {}),
+				...(typeof raw.delayMs === "number" ? { delayMs: raw.delayMs } : {}),
+				...(typeof raw.success === "boolean" ? { success: raw.success } : {}),
+				...(typeof raw.errorMessage === "string" ? { errorMessage: clampEventString(raw.errorMessage, 2048) } : {}),
+				...(typeof raw.finalError === "string" ? { finalError: clampEventString(raw.finalError, 2048) } : {}),
+			};
+		case "orchestration_state":
+			return {
+				type: "orchestration_state",
+				agentId,
+				...(raw.snapshot !== undefined ? { snapshot: raw.snapshot } : {}),
+			};
+		case "processes_state":
+			return {
+				type: "processes_state",
+				agentId,
+				...(Array.isArray(raw.processes) ? { processes: raw.processes } : {}),
+			};
+		case "extension_ui_request":
+			return {
+				type: "extension_ui_request",
+				agentId,
+				...(raw.request !== undefined ? { request: raw.request } : {}),
+			};
+		case "extension_ui_resolved":
+			return {
+				type: "extension_ui_resolved",
+				agentId,
+				...(typeof raw.requestId === "string" ? { requestId: raw.requestId } : {}),
+				...(typeof raw.id === "string" ? { id: raw.id } : {}),
+			};
+		case "extension_error":
+		case "error":
+			return {
+				type: eventType,
+				agentId,
+				...(typeof raw.error === "string" ? { error: clampEventString(raw.error) } : {}),
+				...(typeof raw.message === "string" ? { message: clampEventString(raw.message) } : {}),
+				...(typeof raw.extensionPath === "string" ? { extensionPath: clampEventString(raw.extensionPath, 512) } : {}),
+				...(typeof raw.event === "string" ? { event: clampEventString(raw.event, 128) } : {}),
+			};
+		case "notify":
+			return {
+				type: "notify",
+				agentId,
+				...(typeof raw.message === "string" ? { message: clampEventString(raw.message) } : {}),
+				...(typeof raw.level === "string" ? { level: raw.level } : {}),
+			};
+		case "host_exit":
+			return {
+				type: "host_exit",
+				agentId,
+				...(typeof raw.code === "number" || raw.code === null ? { code: raw.code } : {}),
+				...(typeof raw.signal === "string" || raw.signal === null ? { signal: raw.signal } : {}),
+				...(typeof raw.lostRun === "boolean" ? { lostRun: raw.lostRun } : {}),
+			};
+		default: {
+			const projected: AgentEventPayload = { type: eventType, agentId };
+			for (const [k, v] of Object.entries(raw)) {
+				if (k === "type" || k === "agentId") continue;
+				if (typeof v === "boolean" || typeof v === "number" || v === null) {
+					projected[k] = v;
+				} else if (typeof v === "string") {
+					projected[k] = clampEventString(v);
+				}
+			}
+			return projected;
+		}
 	}
-	if (event.type === "bash_execution_update") {
-		return {
-			type: "bash_execution_update",
-			agentId,
-			...(typeof event.id === "string" ? { toolCallId: event.id } : {}),
-			delta: event.delta,
-		};
-	}
-	const durationMs =
-		event.type === "tool_execution_end"
-			? typeof extra?.durationMs === "number" && Number.isFinite(extra.durationMs) && extra.durationMs >= 0
-				? Math.round(extra.durationMs)
-				: typeof (event as { durationMs?: unknown }).durationMs === "number" &&
-					  Number.isFinite((event as { durationMs: number }).durationMs) &&
-					  (event as { durationMs: number }).durationMs >= 0
-					? Math.round((event as { durationMs: number }).durationMs)
-					: undefined
-			: undefined;
-	return {
-		...(event as unknown as Record<string, unknown>),
-		type: event.type,
-		agentId,
-		...(durationMs !== undefined ? { durationMs } : {}),
-	};
 }
 
 const SLASH_COMMAND_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._:/-]{0,127}$/;
@@ -2837,17 +3137,14 @@ async function runWorkerMain(): Promise<void> {
 
 			const drainDeferred = (): void => {
 				deferredScheduled = false;
-				const newlyPersisted = emitPersistedBranchDelta();
+				emitPersistedBranchDelta();
 				if (deferredAfterPersist.length === 0) return;
 				const batch = deferredAfterPersist;
 				deferredAfterPersist = [];
-				const lastMessageEntry = [...newlyPersisted].reverse().find((entry) => entry.type === "message");
 				for (const ev of batch) {
-					if (ev.type === "message_end" && !ev.entry && lastMessageEntry) {
-						coalescer?.push({ ...ev, entry: lastMessageEntry });
-					} else {
-						coalescer?.push(ev);
-					}
+					// Persisted message entries were already emitted immediately above via `entry_appended`;
+					// avoid duplicating the entire entry payload onto `message_end`.
+					coalescer?.push(ev);
 				}
 			};
 

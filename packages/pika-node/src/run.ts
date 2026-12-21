@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { Daemon, type DaemonOptions } from "./daemon.ts";
 import { IngestService } from "./ingest.ts";
 import { Link } from "./link.ts";
-import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, VERSION, writeAtomic, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogCopyTruncateAsync, VERSION, writeAtomic, type Paths } from "./paths.ts";
 import { RelayV2Client } from "./relay.ts";
 import { accept, bind } from "./socket.ts";
 import { ensureSpawnHelper } from "./spawn.ts";
@@ -153,6 +153,10 @@ export async function runDaemon(
 		commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
 	}
 	link.start();
+	const logRotateTimer = setInterval(() => {
+		void rotateLogCopyTruncateAsync(p.daemonLog);
+	}, 5 * 60_000);
+	logRotateTimer.unref?.();
 	log(`pika-node ${VERSION} (build ${BUILD_NUMBER}) daemon ${process.pid} listening on ${p.socket}; node fingerprint ${identity.fingerprint}`);
 
 	let stopping: Promise<void> | undefined;
@@ -160,6 +164,7 @@ export async function runDaemon(
 		(stopping ??= (async () => {
 			log(`stopping (${reason})`);
 			stopped = true;
+			clearInterval(logRotateTimer);
 			await ingest.drain(2_000).catch(() => {});
 			await ingest.stop().catch(() => {});
 			relay.stop();

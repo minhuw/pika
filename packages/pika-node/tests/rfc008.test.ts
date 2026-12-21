@@ -285,11 +285,22 @@ async function promptAndCollectReply(
 			.map((b) => b.text)
 			.join("");
 	};
-	// Extract the last assistant message text from message_end / agent_end events
+	// Extract the last assistant message text from entry_appended / message_update / message_end / agent_end events
 	let lastText = "";
+	let streamedText = "";
 	for (const m of slice) {
 		if (m.type !== "agent.event" || m.agentId !== agentId) continue;
 		const ev = m.event as Record<string, unknown>;
+		if (ev.type === "entry_appended") {
+			const entry = ev.entry as { type?: string; message?: unknown } | undefined;
+			if (entry?.type === "message") {
+				const text = extractAssistantText(entry.message);
+				if (text) lastText = text;
+			}
+		}
+		if (ev.type === "message_update" && ev.kind === "text_delta" && typeof ev.delta === "string") {
+			streamedText += ev.delta;
+		}
 		if (ev.type === "message_end") {
 			const text = extractAssistantText(ev.message);
 			if (text) lastText = text;
@@ -301,7 +312,7 @@ async function promptAndCollectReply(
 			}
 		}
 	}
-	return lastText;
+	return lastText || streamedText;
 }
 
 describe("RFC-008: Persistence, sessionIndex, and conversation capability", () => {

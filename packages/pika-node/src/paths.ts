@@ -1,7 +1,8 @@
 /**
  * Where a node keeps its state: `~/.pika-node/`, or `$PIKA_NODE_HOME` (tests, side installs).
  */
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmod, copyFile, open, rename, stat, truncate } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -87,4 +88,57 @@ export function writeAtomic(path: string, content: string, mode = 0o600): void {
 		// Ignore chmod failures on non-POSIX filesystems.
 	}
 	renameSync(temporary, path);
+}
+
+export const DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024;
+const DAEMON_LOG_BACKUP_KEEP_BYTES = 2 * 1024 * 1024;
+
+/** Rotates `logPath` -> `${logPath}.1` before spawning a new writer if its size is at or above `maxBytes`. */
+export function rotateLogIfOversizedSync(logPath: string, maxBytes = DAEMON_LOG_MAX_BYTES): boolean {
+	try {
+		const info = statSync(logPath);
+		if (info.size < maxBytes) return false;
+		renameSync(logPath, `${logPath}.1`);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Copy-truncates an active `O_APPEND` log file (e.g. `daemon.log` held open by launchd or `cli.ts:start`)
+ * once it reaches `maxBytes`, keeping up to the last `DAEMON_LOG_BACKUP_KEEP_BYTES` in `${logPath}.1`.
+ */
+export async function rotateLogCopyTruncateAsync(logPath: string, maxBytes = DAEMON_LOG_MAX_BYTES): Promise<boolean> {
+	try {
+		const info = await stat(logPath);
+		if (info.size < maxBytes) return false;
+		const backup = `${logPath}.1`;
+		const tmpBackup = `${backup}.${process.pid}.${Date.now()}.tmp`;
+		if (info.size <= DAEMON_LOG_BACKUP_KEEP_BYTES) {
+			await copyFile(logPath, tmpBackup);
+		} else {
+			const handle = await open(logPath, "r");
+			try {
+				const start = Math.max(0, info.size - DAEMON_LOG_BACKUP_KEEP_BYTES);
+				const len = info.size - start;
+				const buf = Buffer.allocUnsafe(len);
+				const { bytesRead } = await handle.read(buf, 0, len, start);
+				const out = await open(tmpBackup, "w", 0o600);
+				try {
+					await out.write(buf.subarray(0, bytesRead));
+				} finally {
+					await out.close();
+				}
+			} finally {
+				await handle.close();
+			}
+		}
+		await chmod(tmpBackup, 0o600).catch(() => {});
+		await rename(tmpBackup, backup);
+		await truncate(logPath, 0);
+		return true;
+	} catch {
+		return false;
+	}
 }

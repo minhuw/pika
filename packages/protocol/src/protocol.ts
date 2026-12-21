@@ -1609,12 +1609,12 @@ export interface Results {
 	"agent.stop": Empty;
 	"agent.models": Infer<typeof agentModelsResultSchema>;
 	"conversation.updateTools": { agent: AgentInfo };
-	"bot.list": { bots: BotRecord[] };
+	"bot.list": { bots: BotRecord[]; truncated?: boolean };
 	"bot.sync": { synced: number };
 	"bot.run.trigger": { run: BotRunRecord };
 	"bot.run.stop": { ok: true };
 	"bot.runs.list": { runs: BotRunRecord[] };
-	"bot.needs.list": { needs: BotNeedRecord[] };
+	"bot.needs.list": { needs: BotNeedRecord[]; truncated?: boolean };
 	"bot.needs.resolve": { need: BotNeedRecord };
 	"bot.memory.read": BotMemorySnapshot;
 	"bot.memory.write": BotMemorySnapshot;
@@ -1749,28 +1749,64 @@ export const parseSocketHello = parser<SocketHello>({ hello: socketHelloSchema }
 const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const DECODE = new Int16Array(128).fill(-1);
 for (let i = 0; i < ALPHABET.length; i++) DECODE[ALPHABET.charCodeAt(i)] = i;
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
+
+interface NodeBufferLike {
+	from(buf: ArrayBufferLike, byteOffset?: number, length?: number): {
+		toString(encoding: "base64url"): string;
+		write(str: string, offset: number, length: number, encoding: "base64url"): number;
+	};
+}
+
+const nodeBuffer: NodeBufferLike | undefined = (() => {
+	const ctor = (globalThis as { Buffer?: unknown }).Buffer;
+	if (typeof ctor === "function" && typeof (ctor as { from?: unknown }).from === "function") {
+		return ctor as unknown as NodeBufferLike;
+	}
+	return undefined;
+})();
 
 /** Unpadded base64url. */
 export function toBase64Url(bytes: Uint8Array): string {
-	let out = "";
+	if (bytes.length === 0) return "";
+	if (nodeBuffer) {
+		return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64url");
+	}
+	const chunks: string[] = [];
 	let i = 0;
 	for (; i + 2 < bytes.length; i += 3) {
 		const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-		out += ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]! + ALPHABET[(n >> 6) & 63]! + ALPHABET[n & 63]!;
+		chunks.push(ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]! + ALPHABET[(n >> 6) & 63]! + ALPHABET[n & 63]!);
 	}
 	if (i + 1 === bytes.length) {
 		const n = bytes[i]! << 16;
-		out += ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]!;
+		chunks.push(ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]!);
 	} else if (i + 2 === bytes.length) {
 		const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-		out += ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]! + ALPHABET[(n >> 6) & 63]!;
+		chunks.push(ALPHABET[n >> 18]! + ALPHABET[(n >> 12) & 63]! + ALPHABET[(n >> 6) & 63]!);
 	}
-	return out;
+	return chunks.join("");
 }
 
 /** Decodes unpadded base64url; undefined for any other alphabet, padding, a bad length, or non-zero trailing bits. */
 export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> | undefined {
-	if (text.length % 4 === 1) return undefined;
+	const rem = text.length % 4;
+	if (rem === 1) return undefined;
+	if (text.length === 0) return new Uint8Array(0);
+	if (nodeBuffer) {
+		if (!BASE64URL_RE.test(text)) return undefined;
+		if (rem === 2) {
+			const last = DECODE[text.charCodeAt(text.length - 1)]!;
+			if ((last & 0x0f) !== 0) return undefined;
+		} else if (rem === 3) {
+			const last = DECODE[text.charCodeAt(text.length - 1)]!;
+			if ((last & 0x03) !== 0) return undefined;
+		}
+		const byteLen = Math.floor((text.length * 3) / 4);
+		const out = new Uint8Array(byteLen);
+		nodeBuffer.from(out.buffer).write(text, 0, byteLen, "base64url");
+		return out;
+	}
 	const out = new Uint8Array(Math.floor(text.length * 3 / 4));
 	let bits = 0;
 	let value = 0;

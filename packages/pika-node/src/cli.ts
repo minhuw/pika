@@ -2,14 +2,14 @@
  * `pika-node <command>`: start, stop, status, run, attach, clients, identity, server, join, service, upgrade, config.
  */
 import { spawn } from "node:child_process";
-import { existsSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type ClientRole, type DesktopCapability } from "@pika/protocol/protocol";
 import { confirmDaemonIdle } from "./drain-probe.ts";
 import { joinNode } from "./join.ts";
-import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, VERSION, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogIfOversizedSync, VERSION, type Paths } from "./paths.ts";
 import { runDaemon } from "./run.ts";
 import { installService } from "./service.ts";
 import { alive } from "./socket.ts";
@@ -78,13 +78,19 @@ async function start(p: Paths, quiet = false): Promise<number> {
 		return pid;
 	}
 	ensureDirs(p);
+	rotateLogIfOversizedSync(p.daemonLog);
 	const logFd = openSync(p.daemonLog, "a", 0o600);
-	const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "run"], {
-		detached: true,
-		stdio: ["ignore", logFd, logFd],
-		env: process.env,
-		cwd: "/",
-	});
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "run"], {
+			detached: true,
+			stdio: ["ignore", logFd, logFd],
+			env: process.env,
+			cwd: "/",
+		});
+	} finally {
+		closeSync(logFd);
+	}
 	child.unref();
 	let exited: number | null | undefined;
 	child.once("exit", (code) => {

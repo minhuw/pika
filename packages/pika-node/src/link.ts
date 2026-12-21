@@ -20,6 +20,7 @@ import {
 	type NodeMessage,
 	type NodeToServer,
 	type NodeWelcome,
+	type Rec,
 } from "@pika/protocol/protocol";
 import type { Daemon, Peer } from "./daemon.ts";
 import { VERSION, type Paths } from "./paths.ts";
@@ -78,7 +79,7 @@ class Channel implements Peer {
 		this.session.seal(text).then(
 			(rec) => {
 				this.sealing -= text.length;
-				if (this.phase === "open") this.#link.sendRaw({ type: "frame", channel: this.id, body: rec });
+				if (this.phase === "open") this.#link.sendEncryptedFrame(this.id, rec);
 			},
 			(error: unknown) => {
 				this.sealing -= text.length;
@@ -300,6 +301,14 @@ export class Link {
 		const ws = this.#ws;
 		if (ws?.readyState !== WebSocket.OPEN) return false;
 		ws.send(JSON.stringify(frame));
+		return true;
+	}
+
+	/** Sends a sealed E2E record frame directly without allocating and re-stringifying a wrapper around `rec.ct`. */
+	sendEncryptedFrame(channel: string, rec: Rec): boolean {
+		const ws = this.#ws;
+		if (ws?.readyState !== WebSocket.OPEN) return false;
+		ws.send(`{"type":"frame","channel":${JSON.stringify(channel)},"body":{"t":"rec","n":${rec.n},"ct":"${rec.ct}"}}`);
 		return true;
 	}
 

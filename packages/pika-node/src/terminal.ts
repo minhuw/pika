@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { readlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { constants } from "node:os";
-import { LIMITS, type Signal, type Snapshot } from "@pika/protocol/protocol";
+import { LIMITS, timing, type Signal, type Snapshot } from "@pika/protocol/protocol";
 import type { IPty } from "node-pty";
 import { GhosttyHeadless } from "./ghostty.ts";
 import { LogFile } from "./logfile.ts";
@@ -60,6 +60,9 @@ export async function processCwds(pids: number[], timeout = 5_000): Promise<Map<
 	return cwds;
 }
 const LOG_BYTES = 8 * 1024 * 1024;
+const OUTPUT_EARLY_FLUSH_BYTES = 24 * 1024;
+const MAX_DEDUPER_EPOCHS_PER_CLIENT = 4;
+const MAX_DEDUPER_CLIENTS = 64;
 
 export interface TerminalHooks {
 	output(seq: number, data: string): void;
@@ -111,11 +114,14 @@ export class Terminal {
 	seqApplied = 0;
 	#pty: IPty;
 	#screen: GhosttyHeadless;
+	#screenDisposed = false;
+	#frozenSnapshot: Snapshot | undefined;
 	#hooks: TerminalHooks;
 	#log: LogFile;
 	#pending = "";
+	#pendingBytes = 0;
 	#disposed = false;
-	#flushing: NodeJS.Immediate | undefined;
+	#flushing: NodeJS.Timeout | undefined;
 
 	constructor(options: TerminalOptions) {
 		this.cols = options.cols;
@@ -145,25 +151,48 @@ export class Terminal {
 		});
 		this.#pty.onData((data) => {
 			this.#pending += data;
-			this.#flushing ??= setImmediate(() => this.#flush());
+			this.#pendingBytes += Buffer.byteLength(data, "utf8");
+			if (this.#pendingBytes >= OUTPUT_EARLY_FLUSH_BYTES) {
+				this.#flush();
+				return;
+			}
+			if (!this.#flushing) {
+				this.#flushing = setTimeout(() => this.#flush(), timing.outputFlushMs);
+				this.#flushing.unref?.();
+			}
 		});
 		this.#pty.onExit(({ exitCode, signal }) => {
 			this.#flush();
 			const name = signal ? (SIGNAL_NAMES.get(signal) ?? `SIG${signal}`) : null;
 			this.exited = { code: name ? null : exitCode, signal: name };
+			if (!this.#disposed && !this.#screenDisposed) {
+				try {
+					this.#frozenSnapshot = this.#serialize(this.seqApplied);
+				} catch {
+					// Keep undefined if serialization fails (e.g. snapshot too large); snapshot() will report error.
+				}
+				this.#disposeScreen();
+			}
 			this.#log.close();
 			this.#hooks.exit(this.exited.code, this.exited.signal);
 		});
 	}
 
+	#disposeScreen(): void {
+		if (this.#screenDisposed) return;
+		this.#screenDisposed = true;
+		this.#screen.dispose();
+	}
+
 	#flush(): void {
-		if (this.#flushing) clearImmediate(this.#flushing);
+		if (this.#flushing) clearTimeout(this.#flushing);
 		this.#flushing = undefined;
 		const text = this.#pending;
 		this.#pending = "";
-		if (!text || this.#disposed) return;
+		this.#pendingBytes = 0;
+		if (!text || this.#disposed || this.#screenDisposed) return;
 		for (const piece of chunks(text, LIMITS.maxOutputChunkBytes)) {
-			if (this.#disposed) return;
+			if (this.#disposed || this.#screenDisposed) return;
 			const seq = ++this.seqIn;
 			this.#log.append(Buffer.from(piece, "utf8"));
 			this.#screen.write(piece, () => {
@@ -182,6 +211,8 @@ export class Terminal {
 		if (this.#disposed) return Promise.reject(new Error("terminal removed"));
 		this.#flush();
 		if (this.#disposed) return Promise.reject(new Error("terminal removed"));
+		if (this.#frozenSnapshot) return Promise.resolve(this.#frozenSnapshot);
+		if (this.#screenDisposed) return Promise.reject(new Error("terminal screen disposed"));
 		try {
 			return Promise.resolve(this.#serialize(this.seqApplied));
 		} catch (error) {
@@ -196,7 +227,7 @@ export class Terminal {
 	resize(cols: number, rows: number): void {
 		this.cols = cols;
 		this.rows = rows;
-		this.#screen.resize(cols, rows);
+		if (!this.#screenDisposed) this.#screen.resize(cols, rows);
 		if (!this.exited) this.#pty.resize(cols, rows);
 	}
 
@@ -207,11 +238,12 @@ export class Terminal {
 	/** Frees the headless screen and deletes the raw log; the terminal must have exited. */
 	dispose(): void {
 		this.#disposed = true;
+		this.#frozenSnapshot = undefined;
 		if (this.#flushing) {
-			clearImmediate(this.#flushing);
+			clearTimeout(this.#flushing);
 			this.#flushing = undefined;
 		}
-		this.#screen.dispose();
+		this.#disposeScreen();
 		this.#log.remove();
 	}
 }
@@ -226,21 +258,39 @@ export class TerminalInputDeduper {
 	#nextEpoch = new Map<string, number>();
 	#appliedByEpoch = new Map<string, Map<number, number>>();
 
-	/** Issues the next monotonic `writerEpoch` for a `(clientKey, terminalId)` attachment. */
-	assignEpoch(clientKey: string): number {
-		const epoch = (this.#nextEpoch.get(clientKey) ?? 0) + 1;
-		this.#nextEpoch.set(clientKey, epoch);
+	#touchClient(clientKey: string): Map<number, number> {
 		let epochs = this.#appliedByEpoch.get(clientKey);
-		if (!epochs) {
-			epochs = new Map();
+		if (epochs) {
+			this.#appliedByEpoch.delete(clientKey);
 			this.#appliedByEpoch.set(clientKey, epochs);
+			return epochs;
 		}
-		// Keep the latest 4 epochs so in-flight replays from an immediately prior transport still deduplicate cleanly.
-		while (epochs.size >= 4) {
+		while (this.#appliedByEpoch.size >= MAX_DEDUPER_CLIENTS) {
+			const oldest = this.#appliedByEpoch.keys().next().value;
+			if (oldest === undefined) break;
+			this.#appliedByEpoch.delete(oldest);
+			this.#nextEpoch.delete(oldest);
+		}
+		epochs = new Map();
+		this.#appliedByEpoch.set(clientKey, epochs);
+		return epochs;
+	}
+
+	#trimEpochs(epochs: Map<number, number>, maxSize: number): void {
+		while (epochs.size > maxSize) {
 			const oldest = epochs.keys().next().value;
 			if (oldest === undefined) break;
 			epochs.delete(oldest);
 		}
+	}
+
+	/** Issues the next monotonic `writerEpoch` for a `(clientKey, terminalId)` attachment. */
+	assignEpoch(clientKey: string): number {
+		const epoch = (this.#nextEpoch.get(clientKey) ?? 0) + 1;
+		this.#nextEpoch.set(clientKey, epoch);
+		const epochs = this.#touchClient(clientKey);
+		// Keep the latest 4 epochs so in-flight replays from an immediately prior transport still deduplicate cleanly.
+		this.#trimEpochs(epochs, MAX_DEDUPER_EPOCHS_PER_CLIENT - 1);
 		epochs.set(epoch, 0);
 		return epoch;
 	}
@@ -250,16 +300,23 @@ export class TerminalInputDeduper {
 	 * Returns `{ apply: true, upToInSeq }` on first delivery, or `{ apply: false, upToInSeq }` for a duplicate.
 	 */
 	accept(clientKey: string, writerEpoch: number, inSeq: number): { apply: boolean; upToInSeq: number } {
-		let epochs = this.#appliedByEpoch.get(clientKey);
-		if (!epochs) {
-			epochs = new Map();
-			this.#appliedByEpoch.set(clientKey, epochs);
-		}
+		const epochs = this.#touchClient(clientKey);
 		const prev = epochs.get(writerEpoch) ?? 0;
 		if (inSeq <= prev) {
 			return { apply: false, upToInSeq: prev };
 		}
+		if (epochs.has(writerEpoch)) {
+			epochs.delete(writerEpoch);
+		} else {
+			this.#trimEpochs(epochs, MAX_DEDUPER_EPOCHS_PER_CLIENT - 1);
+		}
 		epochs.set(writerEpoch, inSeq);
 		return { apply: true, upToInSeq: inSeq };
+	}
+
+	/** Evicts tracked epoch state when a client disconnects from this terminal. */
+	removeClient(clientKey: string): void {
+		this.#appliedByEpoch.delete(clientKey);
+		this.#nextEpoch.delete(clientKey);
 	}
 }

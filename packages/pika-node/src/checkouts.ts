@@ -179,9 +179,17 @@ export function place(cwd: string, checkouts: readonly Checkout[]): Placement | 
 export function listOf(found: Checkout[]): CheckoutList {
     const key = (checkout: Checkout) => checkout.name.toLowerCase();
     const sorted = [...found].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-    const checkouts = sorted.slice(0, LIMITS.maxCheckouts);
-    const bytes = () => utf8Length(JSON.stringify({ type: "checkouts.changed", checkouts, truncated: true })) + RECORD_SLACK;
-    while (checkouts.length && bytes() > LIMITS.maxRecordBytes) checkouts.pop();
+    const limit = Math.min(sorted.length, LIMITS.maxCheckouts);
+    const envelopeBytes = utf8Length(JSON.stringify({ type: "checkouts.changed", checkouts: [], truncated: true })) + RECORD_SLACK;
+    const checkouts: Checkout[] = [];
+    let totalBytes = envelopeBytes;
+    for (let i = 0; i < limit; i++) {
+        const item = sorted[i]!;
+        const itemBytes = utf8Length(JSON.stringify(item)) + (checkouts.length > 0 ? 1 : 0);
+        if (totalBytes + itemBytes > LIMITS.maxRecordBytes) break;
+        totalBytes += itemBytes;
+        checkouts.push(item);
+    }
     return { checkouts, truncated: checkouts.length < sorted.length };
 }
 
@@ -254,8 +262,44 @@ async function mapLimit<T, R>(items: T[], limit: number, each: (item: T) => Prom
     return results;
 }
 
+/** Watch filter for a directory: include-set, or null (watch all except optional ignored names). */
+type WatchFilter = { include: Set<string> | null; ignore?: Set<string> };
+
 /** A scanned checkout and what to watch for it. */
-interface Found { checkout: Checkout; watch: Map<string, Set<string> | null> }
+interface Found { checkout: Checkout; watch: Map<string, WatchFilter> }
+
+const INTERNAL_WORKTREE_ADMIN_NAME_RE = /^(?:(?:ro|rw)-[0-9a-f]{8,}|w-\d+-[0-9a-f]{6,})(?:-\d+)?$/;
+
+async function isInternalWorktreeAdminDir(
+    adminEntryDir: string,
+    entryName: string,
+    commonDir: string,
+    internalPaths: ReadonlySet<string>,
+): Promise<boolean> {
+    try {
+        const rawGitdir = (await readFile(join(adminEntryDir, "gitdir"), "utf8")).trim();
+        if (rawGitdir) {
+            const wtDir = dirname(rawGitdir);
+            const resolved = await realpath(wtDir).catch(() => wtDir);
+            if (
+                internalPaths.has(resolved) ||
+                internalPaths.has(wtDir) ||
+                isInternalOrchestrationWorktree({ path: resolved, isMain: false }, commonDir)
+            ) {
+                return true;
+            }
+        }
+    } catch {
+        /* ignore unreadable gitdir */
+    }
+    try {
+        const head = (await readFile(join(adminEntryDir, "HEAD"), "utf8")).trim();
+        if (head.startsWith("ref: refs/heads/pika/worker/")) return true;
+    } catch {
+        /* ignore unreadable HEAD */
+    }
+    return INTERNAL_WORKTREE_ADMIN_NAME_RE.test(entryName);
+}
 
 async function readProjectJson(checkout: string) {
     try { return parseProjectConfig(await readFile(join(checkout, PROJECT_CONFIG), "utf8")); }
@@ -275,7 +319,12 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
         try { return { ...worktree, path: await realpath(worktree.path) }; }
         catch { return worktree; }
     }));
-    const visible = all.filter(worktree => !isInternalOrchestrationWorktree(worktree, commonDir));
+    const internalPaths = new Set<string>();
+    const visible: Worktree[] = [];
+    for (const worktree of all) {
+        if (isInternalOrchestrationWorktree(worktree, commonDir)) internalPaths.add(worktree.path);
+        else visible.push(worktree);
+    }
     const worktrees = visible.slice(0, LIMITS.maxWorktrees);
     const main = visible.find(worktree => worktree.isMain) ?? all.find(worktree => worktree.isMain);
     // The rules of resolveRepository (extensions/pika/repository.ts): `project.json` lives in the main checkout, the
@@ -289,18 +338,29 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
     }, projectConfig);
     const project = info.project ?? rawName(commonDir);
     const name = config.checkoutNames?.[id];
-    const watch = new Map<string, Set<string> | null>([[commonDir, new Set(["HEAD", "config", "worktrees"])]]);
+    const watch = new Map<string, WatchFilter>([[commonDir, { include: new Set(["HEAD", "config", "worktrees"]) }]]);
     try {
         const admin = join(commonDir, "worktrees");
         const entries = await readdir(admin, { withFileTypes: true });
-        watch.set(admin, null);
-        for (const entry of entries) if (entry.isDirectory()) watch.set(join(admin, entry.name), new Set(["HEAD", "locked", "gitdir"]));
+        const ignoredAdminNames = new Set<string>();
+        await Promise.all(
+            entries.map(async (entry) => {
+                if (!entry.isDirectory()) return;
+                const entryDir = join(admin, entry.name);
+                if (await isInternalWorktreeAdminDir(entryDir, entry.name, commonDir, internalPaths)) {
+                    ignoredAdminNames.add(entry.name);
+                    return;
+                }
+                watch.set(entryDir, { include: new Set(["HEAD", "locked", "gitdir"]) });
+            }),
+        );
+        watch.set(admin, { include: null, ignore: ignoredAdminNames });
     } catch { /* no linked worktrees yet; the common dir's watch sees `worktrees` appear */ }
     if (checkoutDir) {
         // `.pi/pika/project.json`, watched from the deepest directory that exists so its creation is seen too.
-        watch.set(checkoutDir, new Set([".pi"]));
-        watch.set(join(checkoutDir, ".pi"), new Set(["pika"]));
-        watch.set(join(checkoutDir, ".pi", "pika"), new Set(["project.json"]));
+        watch.set(checkoutDir, { include: new Set([".pi"]) });
+        watch.set(join(checkoutDir, ".pi"), { include: new Set(["pika"]) });
+        watch.set(join(checkoutDir, ".pi", "pika"), { include: new Set(["project.json"]) });
     }
     const checkout: Checkout = {
         id, kind: "git", path: main?.path ?? checkoutDir ?? commonDir, commonDir,
@@ -396,7 +456,7 @@ export class Checkouts {
     #next: Promise<CheckoutList> | undefined;
     /** Edits one after another, so two requests cannot drop each other's change. */
     #edits: Promise<unknown> = Promise.resolve();
-    #watchers = new Map<string, { watcher: FSWatcher; names: Set<string> | null }>();
+    #watchers = new Map<string, { watcher: FSWatcher; filter: WatchFilter }>();
     #debounce: NodeJS.Timeout | undefined;
     #rescan: NodeJS.Timeout;
     #disposed = false;
@@ -475,8 +535,8 @@ export class Checkouts {
 
     /** Watches each listed git checkout's files; closes watches no longer wanted. Whether it opened or closed one. */
     #watch(found: Found[]): boolean {
-        const wanted = new Map<string, Set<string> | null>();
-        for (const item of found) for (const [dir, names] of item.watch) wanted.set(dir, names);
+        const wanted = new Map<string, WatchFilter>();
+        for (const item of found) for (const [dir, filter] of item.watch) wanted.set(dir, filter);
         let moved = false;
         for (const [dir, entry] of this.#watchers) {
             if (wanted.has(dir)) continue;
@@ -484,15 +544,21 @@ export class Checkouts {
             this.#watchers.delete(dir);
             moved = true;
         }
-        for (const [dir, names] of wanted) {
+        for (const [dir, filter] of wanted) {
             const current = this.#watchers.get(dir);
-            if (current) { current.names = names; continue; }
+            if (current) { current.filter = filter; continue; }
             let watcher: FSWatcher;
             try {
                 watcher = watchPath(dir, { persistent: false }, (_event, filename) => {
                     const entry = this.#watchers.get(dir);
                     if (!entry || entry.watcher !== watcher) return;
-                    if (entry.names === null || !filename || entry.names.has(filename)) this.poke();
+                    const { include, ignore } = entry.filter;
+                    if (include === null) {
+                        if (filename && (ignore?.has(filename) || INTERNAL_WORKTREE_ADMIN_NAME_RE.test(filename))) return;
+                        this.poke();
+                    } else if (!filename || include.has(filename)) {
+                        this.poke();
+                    }
                 });
             } catch { continue; /* absent (a `.pi` not yet made); the parent's watch sees it appear */ }
             watcher.on("error", () => {
@@ -500,7 +566,7 @@ export class Checkouts {
                 if (this.#watchers.get(dir)?.watcher === watcher) this.#watchers.delete(dir);
                 this.poke();
             });
-            this.#watchers.set(dir, { watcher, names });
+            this.#watchers.set(dir, { watcher, filter });
             moved = true;
         }
         return moved;

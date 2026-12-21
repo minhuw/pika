@@ -17,7 +17,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type {
 	BotReportNeedInput,
 	BotReportNeedResult,
@@ -542,7 +542,15 @@ interface MaterializedBotState {
 	needs: BotNeedRecord[];
 	/** Set once server sync has delivered an authoritative `needs[]` snapshot for this bot. */
 	needsSynced?: boolean;
+	/** Cached last-written markdown contents so unchanged SOUL.md/MEMORY.md skip atomic rewrites. */
+	lastWrittenSoulMd?: string;
+	lastWrittenMemoryMd?: string;
+	/** Cached persisted automation JSON by id so unchanged automations avoid delete+reinsert churn. */
+	lastPersistedAutomations?: Map<string, string>;
 }
+
+const MAX_BOT_LIST_WIRE_BYTES = LIMITS.maxRecordBytes - 64 * 1024;
+const WEBHOOK_DISPATCH_CONCURRENCY = 4;
 
 interface ActiveRunHandle {
 	runId: string;
@@ -563,10 +571,22 @@ export class BotManager {
 	#now: () => number;
 	#fetch: typeof fetch;
 	#db: DatabaseSync | undefined;
+	#stmtUpsertBot: StatementSync | undefined;
+	#stmtDeleteBot: StatementSync | undefined;
+	#stmtUpsertAutomation: StatementSync | undefined;
+	#stmtDeleteAutomation: StatementSync | undefined;
+	#stmtUpsertRun: StatementSync | undefined;
+	#stmtPruneRuns: StatementSync | undefined;
+	#stmtUpsertNeed: StatementSync | undefined;
+	#stmtPruneNeeds: StatementSync | undefined;
+	#stmtUpdateBotNeedsSynced: StatementSync | undefined;
 	#bots = new Map<string, MaterializedBotState>();
 	#activeRuns = new Map<string, ActiveRunHandle>();
 	#inFlightDeliveries = new Set<string>();
 	#processedDeliveries = new Set<string>();
+	#webhookQueue: BotWebhookDeliveryRecord[] = [];
+	#webhookQueuedIds = new Set<string>();
+	#webhookWorkersActive = 0;
 	#processedChatMessages = new Set<string>();
 	#syncInFlight: Promise<{ synced: number }> | undefined;
 	#syncQueued = false;
@@ -706,6 +726,72 @@ export class BotManager {
 		return this.#db;
 	}
 
+	#clearStatements(): void {
+		this.#stmtUpsertBot = undefined;
+		this.#stmtDeleteBot = undefined;
+		this.#stmtUpsertAutomation = undefined;
+		this.#stmtDeleteAutomation = undefined;
+		this.#stmtUpsertRun = undefined;
+		this.#stmtPruneRuns = undefined;
+		this.#stmtUpsertNeed = undefined;
+		this.#stmtPruneNeeds = undefined;
+		this.#stmtUpdateBotNeedsSynced = undefined;
+	}
+
+	#ensureStatements(db: DatabaseSync): void {
+		if (this.#stmtUpsertBot) return;
+		this.#stmtUpsertBot = db.prepare(
+			`INSERT INTO bots (id, slug, name, record_json, prev_memory_md, previous_host_node_name, needs_synced, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   slug = excluded.slug,
+			   name = excluded.name,
+			   record_json = excluded.record_json,
+			   prev_memory_md = excluded.prev_memory_md,
+			   previous_host_node_name = excluded.previous_host_node_name,
+			   needs_synced = excluded.needs_synced,
+			   updated_at = excluded.updated_at`,
+		);
+		this.#stmtDeleteBot = db.prepare("DELETE FROM bots WHERE id = ?");
+		this.#stmtUpsertAutomation = db.prepare(
+			`INSERT INTO bot_automations (id, bot_id, record_json, updated_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   bot_id = excluded.bot_id,
+			   record_json = excluded.record_json,
+			   updated_at = excluded.updated_at`,
+		);
+		this.#stmtDeleteAutomation = db.prepare("DELETE FROM bot_automations WHERE bot_id = ? AND id = ?");
+		this.#stmtUpsertRun = db.prepare(
+			`INSERT INTO bot_runs (id, bot_id, record_json, started_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   bot_id = excluded.bot_id,
+			   record_json = excluded.record_json,
+			   started_at = excluded.started_at`,
+		);
+		this.#stmtPruneRuns = db.prepare(
+			`DELETE FROM bot_runs
+			 WHERE bot_id = ?
+			   AND id NOT IN (SELECT id FROM bot_runs WHERE bot_id = ? ORDER BY started_at DESC, id DESC LIMIT ?)`,
+		);
+		this.#stmtUpsertNeed = db.prepare(
+			`INSERT INTO bot_needs (id, bot_id, status, record_json, created_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			   bot_id = excluded.bot_id,
+			   status = excluded.status,
+			   record_json = excluded.record_json,
+			   created_at = excluded.created_at`,
+		);
+		this.#stmtPruneNeeds = db.prepare(
+			`DELETE FROM bot_needs
+			 WHERE bot_id = ?
+			   AND id NOT IN (SELECT id FROM bot_needs WHERE bot_id = ? ORDER BY created_at DESC, id DESC LIMIT ?)`,
+		);
+		this.#stmtUpdateBotNeedsSynced = db.prepare("UPDATE bots SET needs_synced = ? WHERE id = ?");
+	}
+
 	#loadMaterializedBotsFromDisk(): void {
 		let db: DatabaseSync | undefined;
 		try {
@@ -745,8 +831,10 @@ export class BotManager {
 				const dir = botDirectory(this.#paths, safeId);
 				const soulPath = join(dir, "SOUL.md");
 				const memoryPath = join(dir, "MEMORY.md");
-				const soulMd = existsSync(soulPath) ? readFileSync(soulPath, "utf8") : typeof raw.soulMd === "string" ? raw.soulMd : "";
-				const memoryMd = existsSync(memoryPath) ? readFileSync(memoryPath, "utf8") : typeof raw.memoryMd === "string" ? raw.memoryMd : "";
+				const soulExists = existsSync(soulPath);
+				const memoryExists = existsSync(memoryPath);
+				const soulMd = soulExists ? readFileSync(soulPath, "utf8") : typeof raw.soulMd === "string" ? raw.soulMd : "";
+				const memoryMd = memoryExists ? readFileSync(memoryPath, "utf8") : typeof raw.memoryMd === "string" ? raw.memoryMd : "";
 				const prevMemoryMd = typeof row.prev_memory_md === "string" ? row.prev_memory_md : null;
 				const hasUndo = prevMemoryMd !== null;
 				const extraFields = extractUnknownBotFields(raw, KNOWN_BOT_RECORD_KEYS);
@@ -754,6 +842,7 @@ export class BotManager {
 
 				const automations: BotAutomation[] = [];
 				const automationExtras = new Map<string, Record<string, unknown>>();
+				const lastPersistedAutomations = new Map<string, string>();
 				for (const autoRow of autoStmt.all(safeId) as unknown as Array<{ id: string; record_json: string }>) {
 					try {
 						const rec = JSON.parse(autoRow.record_json) as Record<string, unknown>;
@@ -763,6 +852,7 @@ export class BotManager {
 						const extras = extractUnknownBotFields(rec, KNOWN_AUTOMATION_KEYS);
 						if (Object.keys(extras).length > 0) automationExtras.set(rec.id, extras);
 						automations.push(this.#normalizeAutomation(rec, safeId));
+						lastPersistedAutomations.set(autoRow.id, autoRow.record_json);
 					} catch {
 						/* skip malformed row */
 					}
@@ -806,6 +896,9 @@ export class BotManager {
 					runs,
 					needs,
 					needsSynced: row.needs_synced === 1,
+					...(soulExists ? { lastWrittenSoulMd: soulMd } : {}),
+					...(memoryExists ? { lastWrittenMemoryMd: memoryMd } : {}),
+					lastPersistedAutomations,
 				};
 				this.#bots.set(safeId, state);
 				this.scheduler.syncBot(state.bot, state.automations);
@@ -1016,13 +1109,25 @@ export class BotManager {
 		ensureDirs(this.#paths);
 		const dir = botDirectory(this.#paths, state.bot.id);
 		const workspaceDir = join(dir, "workspace");
-		mkdirSync(dir, { recursive: true, mode: 0o700 });
-		chmodSync(dir, 0o700);
-		mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
-		chmodSync(workspaceDir, 0o700);
+		if (!existsSync(workspaceDir)) {
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			chmodSync(dir, 0o700);
+			mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
+			chmodSync(workspaceDir, 0o700);
+		}
 
-		writeAtomic(join(dir, "SOUL.md"), state.bot.soulMd ?? "", 0o600);
-		writeAtomic(join(dir, "MEMORY.md"), state.bot.memoryMd ?? "", 0o600);
+		const soulPath = join(dir, "SOUL.md");
+		const memoryPath = join(dir, "MEMORY.md");
+		const soulContent = state.bot.soulMd ?? "";
+		const memoryContent = state.bot.memoryMd ?? "";
+		if (state.lastWrittenSoulMd !== soulContent || !existsSync(soulPath)) {
+			writeAtomic(soulPath, soulContent, 0o600);
+			state.lastWrittenSoulMd = soulContent;
+		}
+		if (state.lastWrittenMemoryMd !== memoryContent || !existsSync(memoryPath)) {
+			writeAtomic(memoryPath, memoryContent, 0o600);
+			state.lastWrittenMemoryMd = memoryContent;
+		}
 
 		if (options.prevMemoryMd !== undefined) {
 			state.prevMemoryMd = options.prevMemoryMd;
@@ -1047,21 +1152,16 @@ export class BotManager {
 			),
 		}));
 
+		const prevAutoMap = state.lastPersistedAutomations;
+		const nextAutoIds = new Set(serializedAutomations.map((a) => a.id));
+		const removedAutoIds = prevAutoMap ? [...prevAutoMap.keys()].filter((id) => !nextAutoIds.has(id)) : [];
+		const changedAutos = serializedAutomations.filter((item) => !prevAutoMap || prevAutoMap.get(item.id) !== item.json);
+
 		try {
 			const db = this.#openDb(true)!;
+			this.#ensureStatements(db);
 			runInTransaction(db, () => {
-				db.prepare(
-					`INSERT INTO bots (id, slug, name, record_json, prev_memory_md, previous_host_node_name, needs_synced, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-					   slug = excluded.slug,
-					   name = excluded.name,
-					   record_json = excluded.record_json,
-					   prev_memory_md = excluded.prev_memory_md,
-					   previous_host_node_name = excluded.previous_host_node_name,
-					   needs_synced = excluded.needs_synced,
-					   updated_at = excluded.updated_at`,
-				).run(
+				this.#stmtUpsertBot!.run(
 					state.bot.id,
 					state.bot.slug,
 					state.bot.name,
@@ -1071,28 +1171,34 @@ export class BotManager {
 					state.needsSynced ? 1 : 0,
 					state.bot.updatedAt,
 				);
-				db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(state.bot.id);
-				const insAuto = db.prepare(
-					"INSERT OR REPLACE INTO bot_automations (id, bot_id, record_json, updated_at) VALUES (?, ?, ?, ?)",
-				);
-				for (const item of serializedAutomations) {
-					insAuto.run(item.id, state.bot.id, item.json, item.updatedAt);
+				if (!prevAutoMap) {
+					db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(state.bot.id);
+				} else {
+					for (const removedId of removedAutoIds) {
+						this.#stmtDeleteAutomation!.run(state.bot.id, removedId);
+					}
+				}
+				for (const item of changedAutos) {
+					this.#stmtUpsertAutomation!.run(item.id, state.bot.id, item.json, item.updatedAt);
 				}
 			});
+			state.lastPersistedAutomations = new Map(serializedAutomations.map((item) => [item.id, item.json]));
 		} catch (error) {
 			this.#log(`bots: failed to persist bot ${state.bot.id} to node.sqlite: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
-	#persistRuns(state: MaterializedBotState): void {
+	#persistRuns(state: MaterializedBotState, targetRun?: BotRunRecord): void {
 		try {
 			const db = this.#openDb(true)!;
-			const runs = state.runs.slice(0, MAX_LOCAL_RUNS);
+			this.#ensureStatements(db);
+			const toUpsert = targetRun ? [targetRun] : state.runs.slice(0, MAX_LOCAL_RUNS);
 			runInTransaction(db, () => {
-				db.prepare("DELETE FROM bot_runs WHERE bot_id = ?").run(state.bot.id);
-				const stmt = db.prepare("INSERT OR REPLACE INTO bot_runs (id, bot_id, record_json, started_at) VALUES (?, ?, ?, ?)");
-				for (const run of runs) {
-					stmt.run(run.id, state.bot.id, JSON.stringify(run), run.startedAt);
+				for (const run of toUpsert) {
+					this.#stmtUpsertRun!.run(run.id, state.bot.id, JSON.stringify(run), run.startedAt);
+				}
+				if (state.runs.length >= MAX_LOCAL_RUNS) {
+					this.#stmtPruneRuns!.run(state.bot.id, state.bot.id, MAX_LOCAL_RUNS);
 				}
 			});
 		} catch (error) {
@@ -1100,17 +1206,19 @@ export class BotManager {
 		}
 	}
 
-	#persistNeeds(state: MaterializedBotState): void {
+	#persistNeeds(state: MaterializedBotState, changedNeeds?: readonly BotNeedRecord[]): void {
 		try {
 			const db = this.#openDb(true)!;
-			const needs = state.needs.slice(0, MAX_LOCAL_NEEDS);
+			this.#ensureStatements(db);
+			const toUpsert = changedNeeds ? changedNeeds : state.needs.slice(0, MAX_LOCAL_NEEDS);
 			runInTransaction(db, () => {
-				db.prepare("DELETE FROM bot_needs WHERE bot_id = ?").run(state.bot.id);
-				const stmt = db.prepare("INSERT OR REPLACE INTO bot_needs (id, bot_id, status, record_json, created_at) VALUES (?, ?, ?, ?, ?)");
-				for (const need of needs) {
-					stmt.run(need.id, state.bot.id, need.status, JSON.stringify(need), need.createdAt);
+				for (const need of toUpsert) {
+					this.#stmtUpsertNeed!.run(need.id, state.bot.id, need.status, JSON.stringify(need), need.createdAt);
 				}
-				db.prepare("UPDATE bots SET needs_synced = ? WHERE id = ?").run(state.needsSynced ? 1 : 0, state.bot.id);
+				if (state.needs.length >= MAX_LOCAL_NEEDS || !changedNeeds) {
+					this.#stmtPruneNeeds!.run(state.bot.id, state.bot.id, MAX_LOCAL_NEEDS);
+				}
+				this.#stmtUpdateBotNeedsSynced!.run(state.needsSynced ? 1 : 0, state.bot.id);
 			});
 		} catch (error) {
 			this.#log(`bots: failed to persist needs for ${state.bot.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1371,6 +1479,9 @@ export class BotManager {
 				runs: existing?.runs ?? [],
 				needs: reconciledNeeds,
 				needsSynced: hasServerNeeds || existing?.needsSynced === true,
+				...(existing?.lastWrittenSoulMd !== undefined ? { lastWrittenSoulMd: existing.lastWrittenSoulMd } : {}),
+				...(existing?.lastWrittenMemoryMd !== undefined ? { lastWrittenMemoryMd: existing.lastWrittenMemoryMd } : {}),
+				...(existing?.lastPersistedAutomations ? { lastPersistedAutomations: existing.lastPersistedAutomations } : {}),
 			};
 
 			this.#bots.set(safeId, state);
@@ -1379,7 +1490,7 @@ export class BotManager {
 				removePrevMemory: bot.hasUndo === false,
 			});
 			if (hasServerNeeds) {
-				this.#persistNeeds(state);
+				this.#persistNeeds(state, changedNeeds);
 			}
 			this.scheduler.syncBot(state.bot, state.automations);
 			for (const need of changedNeeds) {
@@ -1399,14 +1510,52 @@ export class BotManager {
 
 		this.#options.onBotsChanged?.();
 
-		// Drain buffered / unacked webhook deliveries
+		// Enqueue buffered / unacked webhook deliveries asynchronously with bounded concurrency so
+		// `syncFromServer` releases `#syncInFlight` immediately without blocking behind LLM turns.
+		const pendingDeliveries: BotWebhookDeliveryRecord[] = [];
 		for (const delivery of rawDeliveries) {
 			if (!delivery || typeof delivery !== "object") continue;
 			if (delivery.status !== "buffered" && delivery.status !== "dispatched") continue;
-			await this.handleWebhookDelivery(delivery);
+			pendingDeliveries.push(delivery);
+		}
+		if (pendingDeliveries.length > 0) {
+			this.#enqueueWebhookDeliveries(pendingDeliveries);
 		}
 
 		return { synced: assignedIds.size };
+	}
+
+	#enqueueWebhookDeliveries(deliveries: readonly BotWebhookDeliveryRecord[]): void {
+		if (this.#disposed) return;
+		for (const delivery of deliveries) {
+			if (!delivery?.id) continue;
+			if (
+				this.#inFlightDeliveries.has(delivery.id) ||
+				this.#processedDeliveries.has(delivery.id) ||
+				this.#webhookQueuedIds.has(delivery.id)
+			) {
+				continue;
+			}
+			this.#webhookQueuedIds.add(delivery.id);
+			this.#webhookQueue.push(delivery);
+		}
+		this.#pumpWebhookQueue();
+	}
+
+	#pumpWebhookQueue(): void {
+		while (!this.#disposed && this.#webhookWorkersActive < WEBHOOK_DISPATCH_CONCURRENCY && this.#webhookQueue.length > 0) {
+			const next = this.#webhookQueue.shift()!;
+			this.#webhookQueuedIds.delete(next.id);
+			this.#webhookWorkersActive++;
+			void this.handleWebhookDelivery(next)
+				.catch((error) => {
+					this.#log(`bot webhook queue error (${next.id}): ${error instanceof Error ? error.message : String(error)}`);
+				})
+				.finally(() => {
+					this.#webhookWorkersActive--;
+					this.#pumpWebhookQueue();
+				});
+		}
 	}
 
 	/** Stops local schedules, aborts active runs, and drops active ownership for a bot moved off or deleted from this node. */
@@ -1435,7 +1584,10 @@ export class BotManager {
 		// Remove DB rows (cascades to automations/runs/needs) & materialized markdown files; preserve non-empty workspace/.
 		try {
 			const db = this.#openDb(false);
-			db?.prepare("DELETE FROM bots WHERE id = ?").run(safeId);
+			if (db) {
+				this.#ensureStatements(db);
+				this.#stmtDeleteBot!.run(safeId);
+			}
 		} catch {
 			/* best effort */
 		}
@@ -1641,10 +1793,21 @@ export class BotManager {
 	// All 11 `bot.*` Daemon RPCs (`docs/specs/BOTS.md` §6.2)
 
 	list(): Results["bot.list"] {
-		const bots = [...this.#bots.values()]
-			.sort((a, b) => a.bot.name.localeCompare(b.bot.name) || a.bot.id.localeCompare(b.bot.id))
-			.map((state) => this.#botWireSnapshot(state));
-		return { bots };
+		const sorted = [...this.#bots.values()].sort(
+			(a, b) => a.bot.name.localeCompare(b.bot.name) || a.bot.id.localeCompare(b.bot.id),
+		);
+		const bots: BotRecord[] = [];
+		let wireBytes = 64;
+		for (const state of sorted) {
+			const snap = this.#botWireSnapshot(state);
+			const itemBytes = utf8Length(JSON.stringify(snap)) + (bots.length > 0 ? 1 : 0);
+			if (bots.length > 0 && wireBytes + itemBytes > MAX_BOT_LIST_WIRE_BYTES) {
+				break;
+			}
+			wireBytes += itemBytes;
+			bots.push(snap);
+		}
+		return bots.length < sorted.length ? { bots, truncated: true } : { bots };
 	}
 
 	async sync(params: { botId?: string } = {}): Promise<Results["bot.sync"]> {
@@ -1833,7 +1996,17 @@ export class BotManager {
 			}
 		}
 		all.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
-		return { needs: all };
+		const needs: BotNeedRecord[] = [];
+		let wireBytes = 64;
+		for (const need of all) {
+			const itemBytes = utf8Length(JSON.stringify(need)) + (needs.length > 0 ? 1 : 0);
+			if (needs.length > 0 && wireBytes + itemBytes > MAX_BOT_LIST_WIRE_BYTES) {
+				break;
+			}
+			wireBytes += itemBytes;
+			needs.push(need);
+		}
+		return needs.length < all.length ? { needs, truncated: true } : { needs };
 	}
 
 	async resolveNeed(params: {
@@ -1854,7 +2027,7 @@ export class BotManager {
 		}
 		need.resolvedAt = resolvedAt;
 
-		this.#persistNeeds(state);
+		this.#persistNeeds(state, [need]);
 		state.bot.openNeedsCount = state.needs.filter((n) => n.status === "open").length;
 		state.bot.updatedAt = resolvedAt;
 		this.#persistBotFiles(state);
@@ -2003,7 +2176,7 @@ export class BotManager {
 
 		state.needs.unshift(need);
 		if (state.needs.length > MAX_LOCAL_NEEDS) state.needs.length = MAX_LOCAL_NEEDS;
-		this.#persistNeeds(state);
+		this.#persistNeeds(state, [need]);
 
 		state.bot.openNeedsCount = state.needs.filter((n) => n.status === "open").length;
 		state.bot.updatedAt = need.createdAt;
@@ -2195,7 +2368,7 @@ export class BotManager {
 
 		state.runs.unshift(run);
 		if (state.runs.length > MAX_LOCAL_RUNS) state.runs.length = MAX_LOCAL_RUNS;
-		this.#persistRuns(state);
+		this.#persistRuns(state, run);
 		this.#broadcastRunUpdated(run);
 
 		const controller = new AbortController();
@@ -2242,7 +2415,7 @@ export class BotManager {
 						onSessionStarted: (sessionId, agentId) => {
 							handle.agentId = agentId;
 							run.sessionId = sessionId;
-							this.#persistRuns(state);
+							this.#persistRuns(state, run);
 							this.#broadcastRunUpdated(run);
 							void this.#syncRunPatch(state.bot.id, run);
 						},
@@ -2295,7 +2468,7 @@ export class BotManager {
 			}
 
 			if (this.#bots.get(state.bot.id) === state) {
-				this.#persistRuns(state);
+				this.#persistRuns(state, run);
 				this.#persistBotFiles(state);
 			}
 			this.#broadcastRunUpdated(run);
@@ -2343,23 +2516,30 @@ export class BotManager {
 		handle.agentId = spawned.agent.agentId;
 		run.sessionId = spawned.agent.sessionId;
 		if (this.#bots.get(state.bot.id) === state) {
-			this.#persistRuns(state);
+			this.#persistRuns(state, run);
 		}
 		this.#broadcastRunUpdated(run);
 		void this.#syncRunPatch(state.bot.id, run);
 
-		const outcome = await this.#agents.runPromptToCompletion(
-			spawned.agent.agentId,
-			{ message: opts.prompt },
-			opts.signal,
-		);
-		return {
-			ok: outcome.ok,
-			sessionId: spawned.agent.sessionId,
-			...(outcome.summary ? { summary: outcome.summary } : {}),
-			...(outcome.error ? { error: outcome.error } : {}),
-			...(outcome.aborted ? { aborted: true } : {}),
-		};
+		try {
+			const outcome = await this.#agents.runPromptToCompletion(
+				spawned.agent.agentId,
+				{ message: opts.prompt },
+				opts.signal,
+			);
+			return {
+				ok: outcome.ok,
+				sessionId: spawned.agent.sessionId,
+				...(outcome.summary ? { summary: outcome.summary } : {}),
+				...(outcome.error ? { error: outcome.error } : {}),
+				...(outcome.aborted ? { aborted: true } : {}),
+			};
+		} finally {
+			// Promptly hibernate non-interactive automated bot workers (after run completion & ingest close)
+			// so they do not hold ~300 MB RAM for 15 minutes, and ring-buffer completed automated run catalog rows.
+			await this.#agents.hibernateWorker(spawned.agent.agentId).catch(() => {});
+			this.#agents.pruneAutomatedBotSessions();
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -2446,6 +2626,8 @@ export class BotManager {
 
 	async dispose(): Promise<void> {
 		this.#disposed = true;
+		this.#webhookQueue.length = 0;
+		this.#webhookQueuedIds.clear();
 		await this.scheduler.dispose();
 		const running = [...this.#activeRuns.values()];
 		for (const active of running) {
@@ -2460,6 +2642,7 @@ export class BotManager {
 		}
 		await Promise.allSettled(running.map((r) => r.promise));
 		this.#activeRuns.clear();
+		this.#clearStatements();
 		if (this.#db) {
 			try {
 				this.#db.close();

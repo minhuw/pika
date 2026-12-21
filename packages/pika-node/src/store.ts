@@ -3,10 +3,10 @@
  * and `$PIKA_NODE_HOME/node.sqlite`-backed client allowlist & pending enrolments.
  * Every state file is mode 0600 and fails closed on corruption or unknown future schema versions.
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { exportIdentity, generateIdentity, importIdentity, type Identity, type StoredIdentity } from "@pika/protocol/crypto";
 import {
 	isAbsolutePath,
@@ -137,9 +137,69 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"optionalModules",
 ]);
 
+interface CachedConfigEntry {
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	config: Config;
+}
+
+const CONFIG_CACHE_MAX = 32;
+const configCache = new Map<string, CachedConfigEntry>();
+
 export function loadConfig(p: Paths): Config {
-	const raw = readVersion1Object(p.config);
-	if (!raw) return { version: 1 };
+	let stats: BigIntStats;
+	try {
+		stats = statSync(p.config, { bigint: true });
+	} catch (error) {
+		configCache.delete(p.config);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1 };
+		throw error;
+	}
+	const cached = configCache.get(p.config);
+	if (
+		cached &&
+		cached.mtimeNs === stats.mtimeNs &&
+		cached.ctimeNs === stats.ctimeNs &&
+		cached.size === stats.size &&
+		cached.ino === stats.ino
+	) {
+		return structuredClone(cached.config);
+	}
+	let raw: Record<string, unknown> | undefined;
+	try {
+		raw = readVersion1Object(p.config);
+	} catch (error) {
+		configCache.delete(p.config);
+		throw error;
+	}
+	if (!raw) {
+		configCache.delete(p.config);
+		return { version: 1 };
+	}
+	let config: Config;
+	try {
+		config = parseConfigV1(p, raw);
+	} catch (error) {
+		configCache.delete(p.config);
+		throw error;
+	}
+	if (configCache.size >= CONFIG_CACHE_MAX && !configCache.has(p.config)) {
+		const oldest = configCache.keys().next().value;
+		if (oldest !== undefined) configCache.delete(oldest);
+	}
+	configCache.set(p.config, {
+		mtimeNs: stats.mtimeNs,
+		ctimeNs: stats.ctimeNs,
+		size: stats.size,
+		ino: stats.ino,
+		config: structuredClone(config),
+	});
+	return config;
+}
+
+function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 	const config: Config = {
 		// Preserve unknown optional top-level fields added by newer builds within schema version 1 (`COMPATIBILITY.md` §1.4).
 		...pickUnknownFields(raw, KNOWN_CONFIG_KEYS),
@@ -310,6 +370,7 @@ export function saveConfig(p: Paths, config: Config): void {
 		}
 	}
 	writeAtomic(p.config, `${JSON.stringify({ ...config, version: 1 }, null, 2)}\n`, 0o600);
+	configCache.delete(p.config);
 }
 
 /** The configured roots, defaulting to the home directory. */
@@ -362,15 +423,45 @@ export interface PathPolicyOptions {
 	userHome?: string;
 }
 
+interface CachedPolicyRoots {
+	resolvedNodeHome: string;
+	resolvedUploads: string;
+	resolvedPiAgent: string;
+	expiresAt: number;
+}
+
+const POLICY_ROOTS_TTL_MS = 5_000;
+const POLICY_ROOTS_CACHE_MAX = 64;
+const policyRootsCache = new Map<string, CachedPolicyRoots>();
+
+function getCachedPolicyRoots(options: PathPolicyOptions): CachedPolicyRoots {
+	const uploadsRaw = options.uploadsDir ?? join(options.nodeHome, "uploads");
+	const userHomeRaw = options.userHome ?? homedir();
+	const key = `${options.nodeHome}\0${uploadsRaw}\0${userHomeRaw}`;
+	const now = Date.now();
+	const cached = policyRootsCache.get(key);
+	if (cached && now < cached.expiresAt) return cached;
+	const entry: CachedPolicyRoots = {
+		resolvedNodeHome: resolveRealPathForPolicy(options.nodeHome),
+		resolvedUploads: resolveRealPathForPolicy(uploadsRaw),
+		resolvedPiAgent: resolveRealPathForPolicy(join(userHomeRaw, ".pi", "agent")),
+		expiresAt: now + POLICY_ROOTS_TTL_MS,
+	};
+	if (policyRootsCache.size >= POLICY_ROOTS_CACHE_MAX && !policyRootsCache.has(key)) {
+		const oldest = policyRootsCache.keys().next().value;
+		if (oldest !== undefined) policyRootsCache.delete(oldest);
+	}
+	policyRootsCache.set(key, entry);
+	return entry;
+}
+
 /**
  * Denies `fs.*` / `git.*` / `checkout.*` paths resolving inside `$PIKA_NODE_HOME` (except `$PIKA_NODE_HOME/uploads/`)
  * or `~/.pi/agent` (RFC-004 §3.2).
  */
 export function isDeniedNodePath(targetPath: string, options: PathPolicyOptions): boolean {
 	const resolvedTarget = resolveRealPathForPolicy(targetPath);
-	const resolvedNodeHome = resolveRealPathForPolicy(options.nodeHome);
-	const resolvedUploads = resolveRealPathForPolicy(options.uploadsDir ?? join(options.nodeHome, "uploads"));
-	const resolvedPiAgent = resolveRealPathForPolicy(join(options.userHome ?? homedir(), ".pi", "agent"));
+	const { resolvedNodeHome, resolvedUploads, resolvedPiAgent } = getCachedPolicyRoots(options);
 
 	if (pathInside(resolvedTarget, resolvedPiAgent)) return true;
 	if (pathInside(resolvedTarget, resolvedNodeHome) && !pathInside(resolvedTarget, resolvedUploads)) {
@@ -616,9 +707,13 @@ export function removeClient(p: Pick<Paths, "db">, prefix: string): ClientKey {
  * (zero `statSync` polling; uses SQLite `PRAGMA data_version` for cross-process freshness).
  */
 export class Allowlist {
+	static readonly #CHECK_INTERVAL_MS = 250;
 	#dbPath: string;
 	#db: DatabaseSync | undefined;
+	#stmtDataVersion: StatementSync | undefined;
+	#stmtSelectClients: StatementSync | undefined;
 	#dataVersion = -1;
+	#lastCheckedAt = 0;
 	#roles = new Map<string, ClientRole>();
 	/** Why the store could not be read; every client is denied until it is fixed. */
 	error: string | undefined;
@@ -631,27 +726,36 @@ export class Allowlist {
 	#ensureDb(): DatabaseSync | undefined {
 		if (this.#db) return this.#db;
 		if (!existsSync(this.#dbPath)) return undefined;
-		this.#db = openNodeDb(this.#dbPath);
-		return this.#db;
+		const db = openNodeDb(this.#dbPath);
+		this.#db = db;
+		this.#stmtDataVersion = db.prepare("PRAGMA data_version");
+		this.#stmtSelectClients = db.prepare("SELECT fingerprint, role FROM clients");
+		return db;
 	}
 
 	/** Refreshes roles when `force` is true or another connection modified `node.sqlite`; returns true when roles may have changed. */
 	reload(force = false): boolean {
+		const now = Date.now();
+		if (!force && !this.error && this.#db && this.#dataVersion >= 0 && now - this.#lastCheckedAt < Allowlist.#CHECK_INTERVAL_MS) {
+			return false;
+		}
 		try {
 			const db = this.#ensureDb();
 			if (!db) {
 				if (this.#dataVersion === 0 && !this.error) return false;
 				this.#dataVersion = 0;
+				this.#lastCheckedAt = now;
 				this.#roles = new Map();
 				this.error = undefined;
 				return true;
 			}
-			const row = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+			const row = this.#stmtDataVersion!.get() as { data_version?: number } | undefined;
 			const version = typeof row?.data_version === "number" ? row.data_version : -1;
+			this.#lastCheckedAt = now;
 			if (!force && version === this.#dataVersion && !this.error) return false;
 			this.#dataVersion = version;
 			const roles = new Map<string, ClientRole>();
-			const rows = db.prepare("SELECT fingerprint, role FROM clients").all() as Array<{ fingerprint: string; role: string }>;
+			const rows = this.#stmtSelectClients!.all() as Array<{ fingerprint: string; role: string }>;
 			for (const entry of rows) {
 				if (isClientRole(entry.role)) roles.set(entry.fingerprint, entry.role);
 			}
@@ -677,6 +781,9 @@ export class Allowlist {
 	}
 
 	close(): void {
+		this.#stmtDataVersion = undefined;
+		this.#stmtSelectClients = undefined;
+		this.#lastCheckedAt = 0;
 		if (!this.#db) return;
 		try {
 			this.#db.close();

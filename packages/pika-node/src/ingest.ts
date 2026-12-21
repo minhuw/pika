@@ -34,8 +34,10 @@ export const MAX_STAGED_LINE_BYTES = 32 * 1024 * 1024;
 export const MAX_INLINE_HERDER_DOC_BYTES = 256 * 1024;
 export const BUDGET_RECOVERY_STREAK = 10;
 export const BUDGET_RECOVERY_STEP = 1024 * 1024;
+export const DEFAULT_HERDER_IDLE_CLOSE_MS = 5 * 60_000;
 
 const SCAN_CHUNK = 256 * 1024;
+const MAX_EXPAND_READ_CHUNK = 1024 * 1024;
 const MIN_BATCH_BYTES = 256 * 1024;
 const BATCH_OVERHEAD = 512;
 const STREAM_OVERHEAD = 256;
@@ -87,6 +89,7 @@ export interface IngestServiceOptions {
 	stageLineThresholdBytes?: number;
 	maxStagedLineBytes?: number;
 	scanIntervalMs?: number;
+	herderIdleCloseMs?: number;
 	transport?: IngestTransport;
 	log?: (line: string) => void;
 }
@@ -117,6 +120,16 @@ interface PendingHerderDocs {
 	plan?: { content: string; sha256: string };
 }
 
+interface DocStatCache {
+	path: string;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	size: bigint;
+	ino: bigint;
+	sha256?: string;
+	oversized?: boolean;
+}
+
 interface Stream {
 	state: StreamState;
 	open: number;
@@ -125,6 +138,8 @@ interface Stream {
 	stagedRetries: number;
 	invalidStagedRetries: number;
 	pendingDocs?: PendingHerderDocs;
+	docStats?: { goal?: DocStatCache; plan?: DocStatCache };
+	lastActivityAt: number;
 }
 
 interface BatchStream extends IngestStreamWire {
@@ -223,36 +238,71 @@ export async function measureNextLine(
 const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Reads complete newline-terminated lines between `offset` and `end` with strict line-by-line UTF-8
- * decoding (`ignoreBOM: true` preserves leading UTF-8 BOM `0xEF 0xBB 0xBF` and preserves `\r` verbatim). */
-export async function readLines(path: string, offset: number, end: number, maxBytes: number): Promise<ReadLinesResult> {
+ * decoding (`ignoreBOM: true` preserves leading UTF-8 BOM `0xEF 0xBB 0xBF` and preserves `\r` verbatim).
+ * When `allowExpand` is false, never reads past `maxBytes` (returns `lines: []` if the next line exceeds
+ * the remaining batch budget). When `allowExpand` is true and no newline appears within `maxBytes`, reads
+ * incremental chunks without re-reading earlier bytes until the first newline completes. */
+export async function readLines(
+	path: string,
+	offset: number,
+	end: number,
+	maxBytes: number,
+	allowExpand = true,
+): Promise<ReadLinesResult> {
+	if (end <= offset || maxBytes <= 0) return { kind: "ok", lines: [] };
 	const handle = await open(path, "r");
 	try {
-		let want = Math.max(1, Math.min(end - offset, maxBytes));
-		for (;;) {
-			const buffer = Buffer.alloc(want);
-			const { bytesRead } = await handle.read(buffer, 0, want, offset);
-			const chunk = buffer.subarray(0, bytesRead);
-			const last = chunk.lastIndexOf(0x0a);
-			if (last >= 0) {
-				const lines: string[] = [];
-				let lineStart = 0;
-				while (lineStart <= last) {
-					const nl = chunk.indexOf(0x0a, lineStart);
-					if (nl < 0 || nl > last) break;
-					const lineSlice = chunk.subarray(lineStart, nl);
-					try {
-						lines.push(strictUtf8Decoder.decode(lineSlice));
-					} catch {
-						if (lines.length > 0) return { kind: "ok", lines };
-						return { kind: "invalid_utf8", offset: offset + lineStart };
-					}
-					lineStart = nl + 1;
+		const initialWant = Math.max(1, Math.min(end - offset, maxBytes));
+		const firstBuffer = Buffer.allocUnsafe(initialWant);
+		const { bytesRead } = await handle.read(firstBuffer, 0, initialWant, offset);
+		if (bytesRead <= 0) return { kind: "ok", lines: [] };
+		const firstChunk = firstBuffer.subarray(0, bytesRead);
+		const last = firstChunk.lastIndexOf(0x0a);
+		if (last >= 0) {
+			const lines: string[] = [];
+			let lineStart = 0;
+			while (lineStart <= last) {
+				const nl = firstChunk.indexOf(0x0a, lineStart);
+				if (nl < 0 || nl > last) break;
+				const lineSlice = firstChunk.subarray(lineStart, nl);
+				try {
+					lines.push(strictUtf8Decoder.decode(lineSlice));
+				} catch {
+					if (lines.length > 0) return { kind: "ok", lines };
+					return { kind: "invalid_utf8", offset: offset + lineStart };
 				}
-				return { kind: "ok", lines };
+				lineStart = nl + 1;
 			}
-			if (bytesRead < want || offset + bytesRead >= end) return { kind: "ok", lines: [] };
-			want = Math.min(end - offset, want * 2);
+			return { kind: "ok", lines };
 		}
+		if (!allowExpand || bytesRead < initialWant || offset + bytesRead >= end) {
+			return { kind: "ok", lines: [] };
+		}
+		const chunks: Buffer[] = [firstChunk];
+		let pos = offset + bytesRead;
+		let step = Math.max(SCAN_CHUNK, Math.min(initialWant, MAX_EXPAND_READ_CHUNK));
+		while (pos < end) {
+			const toRead = Math.min(end - pos, step);
+			const buf = Buffer.allocUnsafe(toRead);
+			const { bytesRead: n } = await handle.read(buf, 0, toRead, pos);
+			if (n <= 0) return { kind: "ok", lines: [] };
+			const slice = buf.subarray(0, n);
+			const nl = slice.indexOf(0x0a);
+			if (nl >= 0) {
+				chunks.push(slice.subarray(0, nl));
+				const lineBuf = Buffer.concat(chunks);
+				try {
+					return { kind: "ok", lines: [strictUtf8Decoder.decode(lineBuf)] };
+				} catch {
+					return { kind: "invalid_utf8", offset };
+				}
+			}
+			chunks.push(slice);
+			pos += n;
+			if (n < toRead) return { kind: "ok", lines: [] };
+			step = Math.min(MAX_EXPAND_READ_CHUNK, step * 2);
+		}
+		return { kind: "ok", lines: [] };
 	} finally {
 		await handle.close();
 	}
@@ -387,10 +437,12 @@ export class IngestService {
 	#lastError?: string;
 	#haltedCredential?: string;
 	#haltedReason?: string;
+	#herderIdleCloseMs: number;
 
 	constructor(options: IngestServiceOptions) {
 		this.#options = options;
 		this.#log = options.log ?? (() => {});
+		this.#herderIdleCloseMs = Math.max(1, options.herderIdleCloseMs ?? DEFAULT_HERDER_IDLE_CLOSE_MS);
 		this.store = new IngestStore(options.dir);
 		this.ready = this.#load().catch((error) => this.#noteError(`loading local ingest state: ${errorText(error)}`));
 		this.#scanTimer = setInterval(() => {
@@ -496,7 +548,14 @@ export class IngestService {
 		await this.store.init();
 		for (const state of await this.store.loadActiveStreams()) {
 			if (this.#streams.has(state.key)) continue;
-			const stream: Stream = { state, open: 0, gapRetries: 0, stagedRetries: 0, invalidStagedRetries: 0 };
+			const stream: Stream = {
+				state,
+				open: 0,
+				gapRetries: 0,
+				stagedRetries: 0,
+				invalidStagedRetries: 0,
+				lastActivityAt: Date.now(),
+			};
 			this.#streams.set(state.key, stream);
 			if (state.kind === "herder-journal") {
 				await this.#refreshHerderDocs(stream);
@@ -528,10 +587,18 @@ export class IngestService {
 					length: 0,
 					updatedAt: new Date().toISOString(),
 				};
-				stream = { state, open: 0, gapRetries: 0, stagedRetries: 0, invalidStagedRetries: 0 };
+				stream = {
+					state,
+					open: 0,
+					gapRetries: 0,
+					stagedRetries: 0,
+					invalidStagedRetries: 0,
+					lastActivityAt: Date.now(),
+				};
 				this.#streams.set(descriptor.key, stream);
 			}
 			stream.open++;
+			stream.lastActivityAt = Date.now();
 			stream.state.path = descriptor.path;
 			if (descriptor.meta) stream.state.meta = descriptor.meta;
 			await this.#touchStream(stream.state);
@@ -588,6 +655,7 @@ export class IngestService {
 		void this.#task(async () => {
 			const stream = this.#streams.get(key);
 			if (!stream) return;
+			stream.lastActivityAt = Date.now();
 			stream.state.meta = { ...stream.state.meta, ...meta };
 			await this.#refreshHerderDocs(stream);
 			await this.store.saveStream(stream.state);
@@ -609,21 +677,77 @@ export class IngestService {
 			["plan", meta.planPath],
 		];
 		const pending: PendingHerderDocs = { ...(stream.pendingDocs ?? {}) };
+		const docStats = stream.docStats ?? (stream.docStats = {});
 		for (const [field, filePath] of entries) {
 			if (typeof filePath !== "string" || !filePath) continue;
+			const info = await stat(filePath, { bigint: true }).catch(() => undefined);
+			if (!info) {
+				delete docStats[field];
+				continue;
+			}
+			const prev = docStats[field];
+			const statMatches =
+				prev !== undefined &&
+				prev.path === filePath &&
+				prev.mtimeNs === info.mtimeNs &&
+				prev.ctimeNs === info.ctimeNs &&
+				prev.size === info.size &&
+				prev.ino === info.ino;
+			if (statMatches) {
+				if (prev.oversized) continue;
+				if (prev.sha256 !== undefined) {
+					if (prev.sha256 === acked[field]) {
+						delete pending[field];
+						continue;
+					}
+					if (pending[field]?.sha256 === prev.sha256) {
+						continue;
+					}
+				}
+			}
+			const parkName = encodeURIComponent(`${stream.state.key}:${field}.md`);
+			if (info.size > BigInt(MAX_INLINE_HERDER_DOC_BYTES) && this.#parked.has(parkName)) {
+				docStats[field] = {
+					path: filePath,
+					mtimeNs: info.mtimeNs,
+					ctimeNs: info.ctimeNs,
+					size: info.size,
+					ino: info.ino,
+					oversized: true,
+				};
+				continue;
+			}
 			const content = await readFile(filePath, "utf8").catch(() => undefined);
-			if (content === undefined) continue;
+			if (content === undefined) {
+				delete docStats[field];
+				continue;
+			}
 			const byteLen = Buffer.byteLength(content, "utf8");
 			if (byteLen > MAX_INLINE_HERDER_DOC_BYTES) {
-				const parkName = encodeURIComponent(`${stream.state.key}:${field}.md`);
 				if (!this.#parked.has(parkName)) {
 					await this.store.parkDocument(parkName, content);
 					this.#parked.set(parkName, byteLen);
 					this.#noteError(`parked ${stream.state.key}:${field}.md (${byteLen} bytes exceeds 256 KiB inline limit)`);
 				}
+				docStats[field] = {
+					path: filePath,
+					mtimeNs: info.mtimeNs,
+					ctimeNs: info.ctimeNs,
+					size: info.size,
+					ino: info.ino,
+					oversized: true,
+				};
 				continue;
 			}
 			const hash = sha256Hex(content);
+			docStats[field] = {
+				path: filePath,
+				mtimeNs: info.mtimeNs,
+				ctimeNs: info.ctimeNs,
+				size: info.size,
+				ino: info.ino,
+				sha256: hash,
+			};
 			if (hash === acked[field]) {
 				delete pending[field];
 				continue;
@@ -646,13 +770,30 @@ export class IngestService {
 		if (this.#scanning || this.#closed) return;
 		this.#scanning = true;
 		try {
+			const now = Date.now();
+			let shouldPoke = false;
 			for (const stream of this.#streams.values()) {
 				if (stream.open === 0 || stream.state.stopped) continue;
 				const info = await stat(stream.state.path).catch(() => undefined);
-				if (!info) continue;
-				stream.size = info.size;
-				if (info.size > stream.state.length) this.poke(0);
+				if (info) {
+					stream.size = info.size;
+					if (info.size > stream.state.length) {
+						stream.lastActivityAt = now;
+						shouldPoke = true;
+						continue;
+					}
+				}
+				if (
+					stream.state.kind === "herder-journal" &&
+					!stream.pendingDocs &&
+					now - stream.lastActivityAt >= this.#herderIdleCloseMs &&
+					(!info || info.size === stream.state.length)
+				) {
+					stream.open = 0;
+					shouldPoke = true;
+				}
 			}
+			if (shouldPoke) this.poke(0);
 		} finally {
 			this.#scanning = false;
 		}
@@ -898,6 +1039,7 @@ export class IngestService {
 				state.length,
 				Math.min(info.size, state.length + stageThreshold + 1),
 				Math.max(1, Math.min(stageThreshold, this.#budget - size - overhead)),
+				batch.units === 0,
 			);
 			if (readRes.kind === "invalid_utf8") {
 				await this.#stopStream(
@@ -1379,9 +1521,17 @@ export class IngestService {
 			const length = typeof reported === "number" ? reported : batch.ends.get(item.key)!;
 			if (length !== stream.state.length) progressed = true;
 			stream.state.length = length;
+			stream.lastActivityAt = Date.now();
 			stream.gapRetries = 0;
 			stream.stagedRetries = 0;
 			stream.invalidStagedRetries = 0;
+			if (
+				stream.state.kind === "herder-journal" &&
+				stream.open > 0 &&
+				item.lines.some((line) => line.includes('"run.finished"') && parseJsonObject(line)?.t === "run.finished")
+			) {
+				stream.open = 0;
+			}
 			if (item.docHashes) {
 				progressed = true;
 				const prevDocs = this.#ackedDocs(stream.state, server.url);
@@ -1418,11 +1568,16 @@ export class IngestService {
 	}
 
 	async #archive(): Promise<void> {
+		const now = Date.now();
 		for (const stream of [...this.#streams.values()]) {
-			const { state, open } = stream;
-			if (open > 0 || state.stopped || stream.pendingDocs) continue;
+			const { state } = stream;
+			if (state.stopped || stream.pendingDocs) continue;
+			if (stream.open > 0 && (state.kind !== "herder-journal" || now - stream.lastActivityAt < this.#herderIdleCloseMs)) {
+				continue;
+			}
 			const info = await stat(state.path).catch(() => undefined);
 			if (info && info.size !== state.length) continue;
+			stream.open = 0;
 			this.#streams.delete(state.key);
 			this.#herderRuns.delete(state.key);
 			if (!info && state.length === 0) await this.store.deleteStream(state.key);

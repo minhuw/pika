@@ -2,7 +2,8 @@
  * Shared JSONL session-file readers, branch traversal, oversized-entry stubbing, and
  * lightweight metadata scanners used by `agent.ts`, `agent-host.ts`, and `agent-telemetry.ts`.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { open as openAsync, stat as statAsync } from "node:fs/promises";
 import {
 	LIMITS,
 	sanitize,
@@ -15,6 +16,12 @@ import {
 export const MAX_SESSION_JSONL_LINE_BYTES = 32 * 1024 * 1024;
 export const ENTRY_PREVIEW_MAX_CHARS = 512;
 export const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const HEADER_INITIAL_CHUNK_BYTES = 8 * 1024;
+const HEADER_MAX_CHUNK_BYTES = 64 * 1024;
+const INDEX_READ_CHUNK_BYTES = 128 * 1024;
+const SLICE_CONTIGUOUS_READ_CAP = 2 * 1024 * 1024;
+const SESSION_INDEX_CACHE_MAX = 64;
+const OVERSIZED_EDGE_CAPTURE_BYTES = 4096;
 
 export interface SessionFileHeader {
 	id: string;
@@ -47,6 +54,32 @@ export interface BranchModelInfo {
 	provider?: string;
 	model?: string;
 	latestContextTokens?: number;
+}
+
+export interface IndexedSessionEntry {
+	id: string;
+	type: string;
+	parentId: string | null;
+	byteOffset: number;
+	byteLength: number;
+	oversized: boolean;
+	stub?: OversizedSessionEntryStub;
+	messageRole?: string;
+	swarmBase?: boolean;
+	swarmActive?: boolean;
+}
+
+export interface SessionFileIndex {
+	filePath: string;
+	mtimeMs: number;
+	size: number;
+	headerId?: string;
+	parentSession?: string;
+	sessionName?: string | null;
+	kind?: AgentKind;
+	links: SessionLinkEdge[];
+	entries: IndexedSessionEntry[];
+	byId: Map<string, IndexedSessionEntry>;
 }
 
 /**
@@ -111,15 +144,11 @@ export function toWireSessionEntry<T extends { id: string; type: string; parentI
 	return entry as unknown as SessionEntryRecord;
 }
 
-/** Helper to read the header of a session JSONL file without opening/mutating it via SessionManager. */
-export function readSessionFileHeader(filePath: string): SessionFileHeader | undefined {
-	if (!existsSync(filePath)) return undefined;
+function parseSessionHeaderLine(firstLine: string): SessionFileHeader | undefined {
+	const trimmed = firstLine.trim();
+	if (!trimmed) return undefined;
 	try {
-		const content = readFileSync(filePath, "utf8");
-		const nl = content.indexOf("\n");
-		const firstLine = (nl >= 0 ? content.slice(0, nl) : content).trim();
-		if (!firstLine) return undefined;
-		const parsed = JSON.parse(firstLine) as Record<string, unknown>;
+		const parsed = JSON.parse(trimmed) as Record<string, unknown>;
 		if (parsed.type !== "session" || typeof parsed.id !== "string" || !parsed.id) return undefined;
 		return {
 			id: parsed.id,
@@ -129,6 +158,72 @@ export function readSessionFileHeader(filePath: string): SessionFileHeader | und
 		};
 	} catch {
 		return undefined;
+	}
+}
+
+/** Helper to read the header of a session JSONL file by reading only its first 8 KiB chunk (never full-file read). */
+export function readSessionFileHeader(filePath: string): SessionFileHeader | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, "r");
+		let buf = Buffer.allocUnsafe(HEADER_INITIAL_CHUNK_BYTES);
+		let totalRead = 0;
+		for (;;) {
+			const bytesRead = readSync(fd, buf, totalRead, buf.length - totalRead, totalRead);
+			if (bytesRead <= 0) break;
+			totalRead += bytesRead;
+			const nl = buf.subarray(0, totalRead).indexOf(0x0a);
+			if (nl >= 0) {
+				return parseSessionHeaderLine(buf.subarray(0, nl).toString("utf8"));
+			}
+			if (totalRead >= HEADER_MAX_CHUNK_BYTES) break;
+			if (totalRead === buf.length) {
+				const next = Buffer.allocUnsafe(Math.min(buf.length * 2, HEADER_MAX_CHUNK_BYTES));
+				buf.copy(next, 0, 0, totalRead);
+				buf = next;
+			}
+		}
+		return totalRead > 0 ? parseSessionHeaderLine(buf.subarray(0, totalRead).toString("utf8")) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+}
+
+/** Async header reader that reads only the first 8 KiB chunk (growing up to 64 KiB if needed). */
+export async function readSessionFileHeaderAsync(filePath: string): Promise<SessionFileHeader | undefined> {
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		handle = await openAsync(filePath, "r");
+		let buf = Buffer.allocUnsafe(HEADER_INITIAL_CHUNK_BYTES);
+		let totalRead = 0;
+		for (;;) {
+			const { bytesRead } = await handle.read(buf, totalRead, buf.length - totalRead, totalRead);
+			if (bytesRead <= 0) break;
+			totalRead += bytesRead;
+			const nl = buf.subarray(0, totalRead).indexOf(0x0a);
+			if (nl >= 0) {
+				return parseSessionHeaderLine(buf.subarray(0, nl).toString("utf8"));
+			}
+			if (totalRead >= HEADER_MAX_CHUNK_BYTES) break;
+			if (totalRead === buf.length) {
+				const next = Buffer.allocUnsafe(Math.min(buf.length * 2, HEADER_MAX_CHUNK_BYTES));
+				buf.copy(next, 0, 0, totalRead);
+				buf = next;
+			}
+		}
+		return totalRead > 0 ? parseSessionHeaderLine(buf.subarray(0, totalRead).toString("utf8")) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
 	}
 }
 
@@ -398,4 +493,661 @@ export function detectBranchModelAndContext(
 		...(model ? { model } : {}),
 		...(latestContextTokens !== undefined ? { latestContextTokens } : {}),
 	};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lightweight cached byte-offset JSONL index & async range-read helpers
+
+const sessionIndexCache = new Map<string, SessionFileIndex>();
+
+export function invalidateSessionFileIndex(filePath: string): void {
+	sessionIndexCache.delete(filePath);
+}
+
+function cacheSessionFileIndex(index: SessionFileIndex): void {
+	sessionIndexCache.delete(index.filePath);
+	sessionIndexCache.set(index.filePath, index);
+	while (sessionIndexCache.size > SESSION_INDEX_CACHE_MAX) {
+		const oldest = sessionIndexCache.keys().next().value;
+		if (oldest === undefined) break;
+		sessionIndexCache.delete(oldest);
+	}
+}
+
+function extractEntryMetaFromEdgeStrings(
+	head: string,
+	tail: string,
+): { id: string; type: string; parentId: string | null } | undefined {
+	const matchField = (re: RegExp): RegExpExecArray | null => re.exec(head) ?? (tail ? re.exec(tail) : null);
+	const idMatch = matchField(/"id"\s*:\s*"([^"]+)"/);
+	const typeMatch = matchField(/"type"\s*:\s*"([^"]+)"/);
+	if (!idMatch?.[1] || !typeMatch?.[1]) return undefined;
+	const parentMatch = matchField(/"parentId"\s*:\s*(?:"([^"]+)"|null)/);
+	return {
+		id: idMatch[1],
+		type: typeMatch[1],
+		parentId: parentMatch?.[1] ?? null,
+	};
+}
+
+function isAsciiWs(byte: number): boolean {
+	return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+
+class LineAccumulator {
+	startOffset = 0;
+	rawLength = 0;
+	leadTrimmed = 0;
+	trailWsCount = 0;
+	leadingDone = false;
+	oversized = false;
+	chunks: Buffer[] = [];
+	headChunks: Buffer[] = [];
+	headBytes = 0;
+	tailBuf = Buffer.alloc(0);
+
+	reset(offset: number): void {
+		this.startOffset = offset;
+		this.rawLength = 0;
+		this.leadTrimmed = 0;
+		this.trailWsCount = 0;
+		this.leadingDone = false;
+		this.oversized = false;
+		this.chunks = [];
+		this.headChunks = [];
+		this.headBytes = 0;
+		this.tailBuf = Buffer.alloc(0);
+	}
+
+	append(slice: Buffer): void {
+		if (slice.length === 0) return;
+		let start = 0;
+		if (!this.leadingDone) {
+			while (start < slice.length && isAsciiWs(slice[start]!)) {
+				start++;
+			}
+			this.leadTrimmed += start;
+			if (start < slice.length) {
+				this.leadingDone = true;
+			} else {
+				this.rawLength += slice.length;
+				return;
+			}
+		}
+		const effective = start > 0 ? slice.subarray(start) : slice;
+		this.rawLength += slice.length;
+
+		// Track trailing ASCII whitespace across chunk boundaries
+		let nonWsEnd = effective.length;
+		while (nonWsEnd > 0 && isAsciiWs(effective[nonWsEnd - 1]!)) {
+			nonWsEnd--;
+		}
+		if (nonWsEnd === 0) {
+			this.trailWsCount += effective.length;
+		} else {
+			this.trailWsCount = effective.length - nonWsEnd;
+		}
+
+		const contentBytesSoFar = this.rawLength - this.leadTrimmed;
+		if (!this.oversized && contentBytesSoFar > LIMITS.oversizedEntryThreshold) {
+			// Transition to bounded head/tail capture mode so multi-MB lines never buffer whole payload in memory.
+			const prev = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
+			this.chunks = [];
+			this.oversized = true;
+			const headTake = prev.subarray(0, Math.min(prev.length, OVERSIZED_EDGE_CAPTURE_BYTES));
+			this.headChunks = headTake.length > 0 ? [Buffer.from(headTake)] : [];
+			this.headBytes = headTake.length;
+			const tailStart = Math.max(0, prev.length - OVERSIZED_EDGE_CAPTURE_BYTES);
+			this.tailBuf = Buffer.from(prev.subarray(tailStart));
+		}
+
+		if (this.oversized) {
+			if (this.headBytes < OVERSIZED_EDGE_CAPTURE_BYTES) {
+				const need = Math.min(effective.length, OVERSIZED_EDGE_CAPTURE_BYTES - this.headBytes);
+				this.headChunks.push(Buffer.from(effective.subarray(0, need)));
+				this.headBytes += need;
+			}
+			if (effective.length >= OVERSIZED_EDGE_CAPTURE_BYTES) {
+				this.tailBuf = Buffer.from(effective.subarray(effective.length - OVERSIZED_EDGE_CAPTURE_BYTES));
+			} else {
+				const combined = Buffer.concat([this.tailBuf, effective]);
+				this.tailBuf =
+					combined.length > OVERSIZED_EDGE_CAPTURE_BYTES
+						? Buffer.from(combined.subarray(combined.length - OVERSIZED_EDGE_CAPTURE_BYTES))
+						: combined;
+			}
+		} else {
+			this.chunks.push(Buffer.from(effective));
+		}
+	}
+
+	trimmedSpan(): { byteOffset: number; byteLength: number } | undefined {
+		if (!this.leadingDone) return undefined;
+		const byteLength = this.rawLength - this.leadTrimmed - this.trailWsCount;
+		if (byteLength <= 0) return undefined;
+		return { byteOffset: this.startOffset + this.leadTrimmed, byteLength };
+	}
+
+	materializeSmallLine(byteLength: number): string {
+		const raw = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
+		return raw.subarray(0, byteLength).toString("utf8");
+	}
+
+	materializeOversizedEdges(): { head: string; tail: string } {
+		const head = (this.headChunks.length === 1 ? this.headChunks[0]! : Buffer.concat(this.headChunks)).toString("utf8");
+		const tail = this.tailBuf.toString("utf8").trimEnd();
+		return { head, tail };
+	}
+}
+
+/**
+ * Builds or returns a cached lightweight byte-offset index for a JSONL session file keyed by
+ * `(filePath, mtimeMs, size)`. Never retains full line text in memory and scans in 128 KiB chunks.
+ */
+export async function readSessionFileIndexAsync(filePath: string): Promise<SessionFileIndex> {
+	let st: Awaited<ReturnType<typeof statAsync>>;
+	try {
+		st = await statAsync(filePath);
+	} catch {
+		sessionIndexCache.delete(filePath);
+		return {
+			filePath,
+			mtimeMs: 0,
+			size: 0,
+			links: [],
+			entries: [],
+			byId: new Map(),
+		};
+	}
+	const cached = sessionIndexCache.get(filePath);
+	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+		cacheSessionFileIndex(cached);
+		return cached;
+	}
+
+	const entries: IndexedSessionEntry[] = [];
+	const byId = new Map<string, IndexedSessionEntry>();
+	const links: SessionLinkEdge[] = [];
+	let headerId: string | undefined;
+	let parentSession: string | undefined;
+	let sessionName: string | null | undefined;
+	let kind: AgentKind | undefined;
+
+	const finalizeLine = (acc: LineAccumulator): void => {
+		const span = acc.trimmedSpan();
+		if (!span || span.byteLength > MAX_SESSION_JSONL_LINE_BYTES) return;
+		if (acc.oversized || span.byteLength > LIMITS.oversizedEntryThreshold) {
+			const { head, tail } = acc.oversized
+				? acc.materializeOversizedEdges()
+				: (() => {
+						const full = acc.materializeSmallLine(span.byteLength);
+						return {
+							head: full.slice(0, OVERSIZED_EDGE_CAPTURE_BYTES),
+							tail: full.length > OVERSIZED_EDGE_CAPTURE_BYTES ? full.slice(-OVERSIZED_EDGE_CAPTURE_BYTES) : "",
+						};
+					})();
+			const meta = extractEntryMetaFromEdgeStrings(head, tail);
+			if (!meta || meta.type === "session") {
+				if (meta?.type === "session" && !headerId) headerId = meta.id;
+				return;
+			}
+			const stub = makeOversizedEntryStub(meta.id, meta.type, meta.parentId, head, span.byteLength);
+			const item: IndexedSessionEntry = {
+				id: meta.id,
+				type: meta.type,
+				parentId: meta.parentId,
+				byteOffset: span.byteOffset,
+				byteLength: span.byteLength,
+				oversized: true,
+				stub,
+			};
+			entries.push(item);
+			byId.set(meta.id, item);
+			return;
+		}
+		const lineText = acc.materializeSmallLine(span.byteLength);
+		let parsed: Record<string, unknown>;
+		try {
+			parsed = JSON.parse(lineText) as Record<string, unknown>;
+		} catch {
+			return;
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+		if (parsed.type === "session") {
+			if (typeof parsed.id === "string" && parsed.id) headerId = parsed.id;
+			if (typeof parsed.parentSession === "string" && parsed.parentSession) parentSession = parsed.parentSession;
+			return;
+		}
+		if (parsed.type === "session_info") {
+			sessionName = normalizeAgentSessionName(parsed.name) ?? null;
+		}
+		if (parsed.type === "custom" && parsed.customType === "pi-extensions.session-kind") {
+			const data = parsed.data as { kind?: unknown } | undefined;
+			if (data?.kind === "conversation" || data?.kind === "agent" || data?.kind === "bot") {
+				kind = data.kind;
+			}
+		}
+		if (parsed.type === "custom" && parsed.customType === "pi-extensions.session-link") {
+			const data = parsed.data as Record<string, unknown> | undefined;
+			const childId = typeof data?.sessionId === "string" ? data.sessionId : undefined;
+			if (childId) {
+				const childFile = typeof data?.sessionFile === "string" ? data.sessionFile : undefined;
+				links.push(childFile ? { childId, childFile } : { childId });
+			}
+		}
+		if (typeof parsed.id !== "string" || typeof parsed.type !== "string") return;
+		const parentId = typeof parsed.parentId === "string" ? parsed.parentId : null;
+		const msg = parsed.type === "message" ? (parsed.message as { role?: unknown } | undefined) : undefined;
+		const messageRole = typeof msg?.role === "string" ? msg.role : undefined;
+		let swarmBase: boolean | undefined;
+		let swarmActive: boolean | undefined;
+		if (parsed.type === "custom" && parsed.customType === "swarm" && parsed.data && typeof parsed.data === "object") {
+			const d = parsed.data as { base?: unknown; active?: unknown };
+			if (typeof d.base === "boolean") swarmBase = d.base;
+			else if (typeof d.active === "boolean") swarmActive = d.active;
+		}
+		const item: IndexedSessionEntry = {
+			id: parsed.id,
+			type: parsed.type,
+			parentId,
+			byteOffset: span.byteOffset,
+			byteLength: span.byteLength,
+			oversized: false,
+			...(messageRole ? { messageRole } : {}),
+			...(swarmBase !== undefined ? { swarmBase } : {}),
+			...(swarmActive !== undefined ? { swarmActive } : {}),
+		};
+		entries.push(item);
+		byId.set(parsed.id, item);
+	};
+
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		handle = await openAsync(filePath, "r");
+		const chunkBuf = Buffer.allocUnsafe(INDEX_READ_CHUNK_BYTES);
+		const acc = new LineAccumulator();
+		acc.reset(0);
+		let filePos = 0;
+		for (;;) {
+			const { bytesRead } = await handle.read(chunkBuf, 0, chunkBuf.length, filePos);
+			if (bytesRead <= 0) break;
+			const chunk = chunkBuf.subarray(0, bytesRead);
+			let pos = 0;
+			for (;;) {
+				const nl = chunk.indexOf(0x0a, pos);
+				if (nl === -1) {
+					if (pos < bytesRead) acc.append(chunk.subarray(pos, bytesRead));
+					break;
+				}
+				if (nl > pos) acc.append(chunk.subarray(pos, nl));
+				finalizeLine(acc);
+				pos = nl + 1;
+				acc.reset(filePos + pos);
+			}
+			filePos += bytesRead;
+		}
+		finalizeLine(acc);
+	} catch {
+		return {
+			filePath,
+			mtimeMs: st.mtimeMs,
+			size: st.size,
+			links: [],
+			entries: [],
+			byId: new Map(),
+		};
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+
+	const index: SessionFileIndex = {
+		filePath,
+		mtimeMs: st.mtimeMs,
+		size: st.size,
+		...(headerId ? { headerId } : {}),
+		...(parentSession ? { parentSession } : {}),
+		...(sessionName !== undefined ? { sessionName } : {}),
+		...(kind ? { kind } : {}),
+		links,
+		entries,
+		byId,
+	};
+	cacheSessionFileIndex(index);
+	return index;
+}
+
+export function buildIndexedBranchOrder(index: SessionFileIndex, leafId: string | null): IndexedSessionEntry[] {
+	if (index.entries.length === 0) return [];
+	const targetLeaf = leafId && index.byId.has(leafId) ? leafId : index.entries.at(-1)!.id;
+	const chain: IndexedSessionEntry[] = [];
+	const seen = new Set<string>();
+	let cur: string | null = targetLeaf;
+	while (cur && !seen.has(cur)) {
+		const item = index.byId.get(cur);
+		if (!item) break;
+		seen.add(cur);
+		chain.push(item);
+		cur = item.parentId;
+	}
+	chain.reverse();
+	return chain.length > 0 ? chain : index.entries;
+}
+
+export function readPersistedSwarmModeFromIndexedBranch(branch: readonly IndexedSessionEntry[]): boolean {
+	let pin: boolean | undefined;
+	let active: boolean | undefined;
+	for (const item of branch) {
+		if (typeof item.swarmBase === "boolean") pin = item.swarmBase;
+		else if (typeof item.swarmActive === "boolean") active = item.swarmActive;
+	}
+	return (active ?? pin) === true;
+}
+
+/**
+ * Reads a paginated slice of branch entries using the cached byte-offset index and targeted async
+ * range reads — never reads the entire session file into memory.
+ */
+export async function readSessionBranchSliceAsync(
+	filePath: string,
+	leafId: string | null,
+	options: { limit: number; beforeEntryId?: string; afterEntryId?: string },
+): Promise<{
+	index: SessionFileIndex;
+	branch: IndexedSessionEntry[];
+	entries: AgentAttachEntry[];
+	hasMoreBefore: boolean;
+	resync: boolean;
+}> {
+	const index = await readSessionFileIndexAsync(filePath);
+	const branch = buildIndexedBranchOrder(index, leafId);
+	let slice: IndexedSessionEntry[];
+	let hasMoreBefore = false;
+	let resync = false;
+
+	if (options.beforeEntryId !== undefined) {
+		const idx = branch.findIndex((item) => item.id === options.beforeEntryId);
+		if (idx < 0) {
+			return { index, branch, entries: [], hasMoreBefore: false, resync: false };
+		}
+		const startIdx = Math.max(0, idx - options.limit);
+		slice = branch.slice(startIdx, idx);
+		hasMoreBefore = startIdx > 0;
+	} else if (options.afterEntryId !== undefined) {
+		const idx = branch.findIndex((item) => item.id === options.afterEntryId);
+		if (idx >= 0) {
+			slice = branch.slice(idx + 1);
+			hasMoreBefore = false;
+			resync = false;
+		} else {
+			resync = true;
+			hasMoreBefore = branch.length > options.limit;
+			slice = branch.slice(Math.max(0, branch.length - options.limit));
+		}
+	} else {
+		hasMoreBefore = branch.length > options.limit;
+		slice = branch.slice(Math.max(0, branch.length - options.limit));
+	}
+
+	const needRead = slice.filter((item) => !item.oversized);
+	if (needRead.length === 0) {
+		return {
+			index,
+			branch,
+			entries: slice.map((item) => item.stub!).filter(Boolean),
+			hasMoreBefore,
+			resync,
+		};
+	}
+
+	const entries: AgentAttachEntry[] = [];
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		handle = await openAsync(filePath, "r");
+		// Coalesce contiguous slice reads into one syscall when span is modest (<= 2 MiB)
+		const minOff = Math.min(...needRead.map((item) => item.byteOffset));
+		const maxEnd = Math.max(...needRead.map((item) => item.byteOffset + item.byteLength));
+		const spanBytes = maxEnd - minOff;
+		let spanBuf: Buffer | undefined;
+		if (needRead.length > 1 && spanBytes <= SLICE_CONTIGUOUS_READ_CAP) {
+			spanBuf = Buffer.allocUnsafe(spanBytes);
+			let filled = 0;
+			while (filled < spanBytes) {
+				const { bytesRead } = await handle.read(spanBuf, filled, spanBytes - filled, minOff + filled);
+				if (bytesRead <= 0) break;
+				filled += bytesRead;
+			}
+			if (filled < spanBytes) spanBuf = undefined;
+		}
+
+		for (const item of slice) {
+			if (item.oversized && item.stub) {
+				entries.push(item.stub);
+				continue;
+			}
+			let text: string;
+			if (spanBuf) {
+				const relStart = item.byteOffset - minOff;
+				text = spanBuf.subarray(relStart, relStart + item.byteLength).toString("utf8");
+			} else {
+				const buf = Buffer.allocUnsafe(item.byteLength);
+				let filled = 0;
+				while (filled < item.byteLength) {
+					const { bytesRead } = await handle.read(buf, filled, item.byteLength - filled, item.byteOffset + filled);
+					if (bytesRead <= 0) break;
+					filled += bytesRead;
+				}
+				text = buf.subarray(0, filled).toString("utf8");
+			}
+			try {
+				entries.push(JSON.parse(text) as SessionEntryRecord);
+			} catch {
+				// File was modified concurrently; fall back to a lightweight stub if unparseable
+				entries.push(makeOversizedEntryStub(item.id, item.type, item.parentId, text, item.byteLength));
+			}
+		}
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+
+	return { index, branch, entries, hasMoreBefore, resync };
+}
+
+/**
+ * Streams a UTF-8-boundary-safe byte slice of a single entry via targeted `pread` without reading
+ * the rest of the session file or loading the whole oversized entry into V8 memory.
+ */
+export async function readSessionEntryChunkAsync(
+	filePath: string,
+	entryId: string,
+	offset: number,
+	maxLength: number,
+): Promise<{ data: string; byteLength: number; eof: boolean } | undefined> {
+	const index = await readSessionFileIndexAsync(filePath);
+	const item = index.byId.get(entryId);
+	if (!item) return undefined;
+	const total = item.byteLength;
+	if (offset >= total) {
+		return { data: "", byteLength: total, eof: true };
+	}
+	const remaining = total - offset;
+	const sliceLen = Math.min(remaining, maxLength);
+	const probeExtra = sliceLen < remaining ? 1 : 0;
+	const toRead = sliceLen + probeExtra;
+	const buf = Buffer.allocUnsafe(toRead);
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	let filled = 0;
+	try {
+		handle = await openAsync(filePath, "r");
+		while (filled < toRead) {
+			const { bytesRead } = await handle.read(buf, filled, toRead - filled, item.byteOffset + offset + filled);
+			if (bytesRead <= 0) break;
+			filled += bytesRead;
+		}
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+	let end = Math.min(sliceLen, filled);
+	if (sliceLen < remaining && filled > sliceLen) {
+		let adjusted = sliceLen;
+		while (adjusted > 0 && (buf[adjusted]! & 0xc0) === 0x80) {
+			adjusted--;
+		}
+		if (adjusted > 0) end = adjusted;
+	}
+	const data = buf.subarray(0, end).toString("utf8");
+	return { data, byteLength: total, eof: offset + end >= total };
+}
+
+/** Reads the latest non-empty assistant text from the session branch via index + single range read. */
+export async function readLatestAssistantTextAsync(
+	filePath: string,
+	leafId: string | null,
+): Promise<string | undefined> {
+	const index = await readSessionFileIndexAsync(filePath);
+	const branch = buildIndexedBranchOrder(index, leafId);
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const item = branch[i]!;
+			if (item.type !== "message" || item.messageRole !== "assistant" || item.oversized) continue;
+			handle ??= await openAsync(filePath, "r");
+			const buf = Buffer.allocUnsafe(item.byteLength);
+			let filled = 0;
+			while (filled < item.byteLength) {
+				const { bytesRead } = await handle.read(buf, filled, item.byteLength - filled, item.byteOffset + filled);
+				if (bytesRead <= 0) break;
+				filled += bytesRead;
+			}
+			try {
+				const parsed = JSON.parse(buf.subarray(0, filled).toString("utf8")) as {
+					message?: { role?: unknown; content?: unknown };
+				};
+				if (parsed.message?.role !== "assistant") continue;
+				const content = parsed.message.content;
+				if (typeof content === "string" && content.trim().length > 0) return content.trim();
+				if (Array.isArray(content)) {
+					const text = content
+						.map((block) =>
+							block && typeof block === "object" && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string"
+								? (block as { text: string }).text
+								: "",
+						)
+						.join("")
+						.trim();
+					if (text.length > 0) return text;
+				}
+			} catch {
+				continue;
+			}
+		}
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
+/**
+ * Lightweight streaming scanner for session delete lineage discovery: reads header + `pi-extensions.session-link`
+ * edges in 64 KiB chunks without loading multi-MB files into V8 strings.
+ */
+export async function readSessionHeaderAndLinksAsync(
+	filePath: string,
+): Promise<{ header?: SessionFileHeader; links: SessionLinkEdge[] }> {
+	// Fast path: reuse cached index if stat matches
+	try {
+		const st = await statAsync(filePath);
+		const cached = sessionIndexCache.get(filePath);
+		if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+			return {
+				...(cached.headerId
+					? {
+							header: {
+								id: cached.headerId,
+								...(cached.parentSession ? { parentSession: cached.parentSession } : {}),
+							},
+						}
+					: {}),
+				links: cached.links,
+			};
+		}
+	} catch {
+		return { links: [] };
+	}
+
+	const header = await readSessionFileHeaderAsync(filePath);
+	const links: SessionLinkEdge[] = [];
+	const needle = Buffer.from("pi-extensions.session-link", "utf8");
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		handle = await openAsync(filePath, "r");
+		const buf = Buffer.allocUnsafe(64 * 1024);
+		let pos = 0;
+		let lineChunks: Buffer[] = [];
+		let lineBytes = 0;
+		let oversized = false;
+		const flushLine = () => {
+			if (!oversized && lineBytes > 0) {
+				const raw = lineChunks.length === 1 ? lineChunks[0]! : Buffer.concat(lineChunks);
+				if (raw.includes(needle)) {
+					try {
+						const parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+						const data = parsed.data as Record<string, unknown> | undefined;
+						if (parsed.type === "custom" && parsed.customType === "pi-extensions.session-link" && data) {
+							const childId = typeof data.sessionId === "string" ? data.sessionId : undefined;
+							if (childId) {
+								const childFile = typeof data.sessionFile === "string" ? data.sessionFile : undefined;
+								links.push(childFile ? { childId, childFile } : { childId });
+							}
+						}
+					} catch {
+						/* ignore malformed line */
+					}
+				}
+			}
+			lineChunks = [];
+			lineBytes = 0;
+			oversized = false;
+		};
+		for (;;) {
+			const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
+			if (bytesRead <= 0) break;
+			const view = buf.subarray(0, bytesRead);
+			let start = 0;
+			for (;;) {
+				const nl = view.indexOf(0x0a, start);
+				if (nl === -1) {
+					const partLen = bytesRead - start;
+					if (!oversized && partLen > 0) {
+						if (lineBytes + partLen > LIMITS.oversizedEntryThreshold) {
+							oversized = true;
+							lineChunks = [];
+						} else {
+							lineChunks.push(Buffer.from(view.subarray(start, bytesRead)));
+							lineBytes += partLen;
+						}
+					}
+					break;
+				}
+				const partLen = nl - start;
+				if (!oversized && partLen > 0) {
+					if (lineBytes + partLen > LIMITS.oversizedEntryThreshold) {
+						oversized = true;
+						lineChunks = [];
+					} else {
+						lineChunks.push(Buffer.from(view.subarray(start, nl)));
+						lineBytes += partLen;
+					}
+				}
+				flushLine();
+				start = nl + 1;
+			}
+			pos += bytesRead;
+		}
+		flushLine();
+	} catch {
+		/* unreadable */
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+	return { ...(header ? { header } : {}), links };
 }

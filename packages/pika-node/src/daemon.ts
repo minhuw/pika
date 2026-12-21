@@ -76,6 +76,7 @@ const RESYNC_BELOW = 256 * KiB;
 const TRANSPORT_LIMIT = 4 * MiB;
 const MAX_TERMINALS = 128;
 const FORCE_EXIT_MS = 5_000;
+const MAX_CWD_POLL_MS = 15_000;
 
 interface Item {
 	message: NodeMessage;
@@ -86,6 +87,7 @@ interface Item {
 interface Attachment {
 	peer: Peer;
 	queue: Item[];
+	head: number;
 	queuedBytes: number;
 	mode: "live" | "resync" | "snapshotting";
 	minSeq: number;
@@ -177,7 +179,9 @@ export class Daemon {
 	#log: (line: string) => void;
 	#startedAt = Date.now();
 	#pumpTimer: NodeJS.Timeout | undefined;
-	#cwdTimer: NodeJS.Timeout;
+	#cwdTimer: NodeJS.Timeout | undefined;
+	#cwdIdleStreak = 0;
+	#cwdDisposed = false;
 	#pongCheckTimer: NodeJS.Timeout;
 	#cwdPoll: Promise<void> | undefined;
 	#lingerStatus: LingerStatus;
@@ -277,10 +281,7 @@ export class Daemon {
 		});
 
 		this.checkouts.poke();
-		this.#cwdTimer = setInterval(() => {
-			this.#pollCwds().catch((error: Error) => this.#log(`cwd poll failed: ${error.message}`));
-		}, timing.foregroundPollMs);
-		this.#cwdTimer.unref();
+		this.#scheduleCwdPoll(timing.foregroundPollMs);
 
 		this.#pongCheckTimer = setInterval(() => {
 			this.rtc.checkHubPongStaleness();
@@ -365,9 +366,22 @@ export class Daemon {
 	}
 
 	#detachPeerFromPtys(peer: Peer): void {
+		const key = this.#clientKey(peer);
 		for (const pty of this.#terminals.values()) {
-			pty.attachments.delete(peer);
+			const removed = pty.attachments.delete(peer);
 			if (pty.owner === peer) pty.owner = undefined;
+			if (removed) {
+				let stillAttached = false;
+				for (const other of pty.attachments.keys()) {
+					if (this.#clientKey(other) === key) {
+						stillAttached = true;
+						break;
+					}
+				}
+				if (!stillAttached) {
+					pty.deduper.removeClient(key);
+				}
+			}
 		}
 	}
 
@@ -784,7 +798,7 @@ export class Daemon {
 				send: (msg) => {
 					this.rtc.sendChannelData(rtcId, "pika-term/1", Buffer.from(JSON.stringify(msg), "utf8"), false);
 				},
-				buffered: () => 0,
+				buffered: () => this.rtc.buffered(rtcId),
 			};
 			this.#rtcTermPeers.set(rtcId, termPeer);
 		}
@@ -832,6 +846,7 @@ export class Daemon {
 			case "term.input": {
 				const pty = this.#terminal(notice.terminalId);
 				if (pty.terminal.exited) throw new NodeError("exited", "the terminal has exited");
+				this.#nudgeCwdPoll();
 				if (notice.writerEpoch !== undefined && notice.inSeq !== undefined) {
 					const { apply, upToInSeq } = pty.deduper.accept(this.#clientKey(peer), notice.writerEpoch, notice.inSeq);
 					if (apply) {
@@ -975,6 +990,7 @@ export class Daemon {
 		this.#log(`terminal ${id} pid ${terminal.pid}: ${[file, ...args].join(" ")}`);
 		this.onTerminalsChanged();
 		this.checkouts.poke();
+		this.#nudgeCwdPoll();
 		return pty;
 	}
 
@@ -986,6 +1002,7 @@ export class Daemon {
 	}
 
 	#output(pty: Pty, seq: number, data: string): void {
+		this.#nudgeCwdPoll();
 		if (pty.attachments.size === 0) return;
 		const message: NodeMessage = { type: "term.output", terminalId: pty.id, seq, data };
 		const bytes = messageBytes(message);
@@ -1016,7 +1033,7 @@ export class Daemon {
 	async #attach(pty: Pty, peer: Peer): Promise<Snapshot> {
 		let attachment = pty.attachments.get(peer);
 		if (!attachment) {
-			attachment = { peer, queue: [], queuedBytes: 0, mode: "snapshotting", minSeq: 1 };
+			attachment = { peer, queue: [], head: 0, queuedBytes: 0, mode: "snapshotting", minSeq: 1 };
 			pty.attachments.set(peer, attachment);
 		}
 		attachment.mode = "snapshotting";
@@ -1033,7 +1050,9 @@ export class Daemon {
 
 	#resume(pty: Pty, attachment: Attachment, snapshot: Snapshot): void {
 		attachment.minSeq = snapshot.outputSequence + 1;
-		attachment.queue = attachment.queue.filter((item) => item.seq === undefined || item.seq >= attachment.minSeq);
+		const active = attachment.head > 0 ? attachment.queue.slice(attachment.head) : attachment.queue;
+		attachment.queue = active.filter((item) => item.seq === undefined || item.seq >= attachment.minSeq);
+		attachment.head = 0;
 		attachment.queuedBytes = attachment.queue.reduce((total, item) => total + item.bytes, 0);
 		attachment.mode = "live";
 		this.#pump(pty, attachment);
@@ -1050,7 +1069,9 @@ export class Daemon {
 		) {
 			this.#log(`terminal ${pty.id}: ${attachment.peer.name} fell behind (${attachment.queuedBytes} bytes queued); resyncing`);
 			attachment.mode = "resync";
-			attachment.queue = attachment.queue.filter((row) => row.seq === undefined);
+			const active = attachment.head > 0 ? attachment.queue.slice(attachment.head) : attachment.queue;
+			attachment.queue = active.filter((row) => row.seq === undefined);
+			attachment.head = 0;
 			attachment.queuedBytes = attachment.queue.reduce((total, row) => total + row.bytes, 0);
 		}
 		this.#pump(pty, attachment);
@@ -1060,12 +1081,20 @@ export class Daemon {
 		const { peer } = attachment;
 		if (peer.closed || pty.attachments.get(peer) !== attachment) return;
 		if (attachment.mode === "snapshotting") return;
-		while (attachment.queue.length && peer.buffered() < PUMP_HIGH) {
-			const item = attachment.queue.shift()!;
+		while (attachment.head < attachment.queue.length && peer.buffered() < PUMP_HIGH) {
+			const item = attachment.queue[attachment.head++]!;
+			attachment.queue[attachment.head - 1] = undefined as unknown as Item;
 			attachment.queuedBytes -= item.bytes;
 			peer.send(item.message);
 		}
-		if (attachment.mode === "resync" && attachment.queue.length === 0 && peer.buffered() < RESYNC_BELOW) {
+		if (attachment.head === attachment.queue.length) {
+			attachment.queue.length = 0;
+			attachment.head = 0;
+		} else if (attachment.head >= 64 && attachment.head * 2 >= attachment.queue.length) {
+			attachment.queue = attachment.queue.slice(attachment.head);
+			attachment.head = 0;
+		}
+		if (attachment.mode === "resync" && attachment.head === attachment.queue.length && peer.buffered() < RESYNC_BELOW) {
 			attachment.mode = "snapshotting";
 			pty.terminal.snapshot().then(
 				(snapshot) => {
@@ -1081,7 +1110,7 @@ export class Daemon {
 			);
 			return;
 		}
-		if (attachment.queue.length || attachment.mode === "resync") this.#schedulePump();
+		if (attachment.head < attachment.queue.length || attachment.mode === "resync") this.#schedulePump();
 	}
 
 	#schedulePump(): void {
@@ -1096,9 +1125,11 @@ export class Daemon {
 
 	#checkoutsScanned(list: CheckoutList, changed: boolean): void {
 		setImmediate(() => {
-			if (changed) this.#broadcast({ type: "checkouts.changed", checkouts: list.checkouts, truncated: list.truncated });
+			if (changed) {
+				this.#broadcast({ type: "checkouts.changed", checkouts: list.checkouts, truncated: list.truncated });
+				this.agents.reconcileCheckouts(list.checkouts);
+			}
 			for (const pty of this.#terminals.values()) this.#place(pty);
-			this.agents.reconcileCheckouts(list.checkouts);
 		});
 	}
 
@@ -1117,24 +1148,59 @@ export class Daemon {
 		);
 	}
 
-	#moved(pty: Pty, cwd: string): void {
+	#moved(pty: Pty, cwd: string): boolean {
 		if (pty.terminal.exited || cwd === (pty.liveCwd ?? pty.realCwd)) {
 			pty.liveCwd = cwd;
-			return;
+			return false;
 		}
 		pty.liveCwd = cwd;
 		this.#place(pty);
 		this.checkouts.poke();
+		return true;
+	}
+
+	#scheduleCwdPoll(delayMs: number): void {
+		if (this.#cwdDisposed) return;
+		if (this.#cwdTimer) clearTimeout(this.#cwdTimer);
+		this.#cwdTimer = setTimeout(() => {
+			this.#cwdTimer = undefined;
+			this.#pollCwds()
+				.catch((error: Error) => this.#log(`cwd poll failed: ${error.message}`))
+				.finally(() => {
+					const base = timing.foregroundPollMs;
+					const nextDelay =
+						this.liveTerminals === 0
+							? MAX_CWD_POLL_MS
+							: Math.min(MAX_CWD_POLL_MS, base * Math.pow(2, Math.min(this.#cwdIdleStreak, 3)));
+					this.#scheduleCwdPoll(nextDelay);
+				});
+		}, delayMs);
+		this.#cwdTimer.unref();
+	}
+
+	#nudgeCwdPoll(): void {
+		if (this.#cwdDisposed) return;
+		const wasBackedOff = this.#cwdIdleStreak > 0;
+		this.#cwdIdleStreak = 0;
+		if (wasBackedOff) {
+			this.#scheduleCwdPoll(timing.foregroundPollMs);
+		}
 	}
 
 	#pollCwds(): Promise<void> {
 		return (this.#cwdPoll ??= (async () => {
 			const live = [...this.#terminals.values()].filter((pty) => !pty.terminal.exited);
+			if (live.length === 0) {
+				this.#cwdIdleStreak = Math.min(this.#cwdIdleStreak + 1, 4);
+				return;
+			}
 			const cwds = await processCwds(live.map((pty) => pty.terminal.pid));
+			let anyMoved = false;
 			for (const pty of live) {
 				const cwd = cwds.get(pty.terminal.pid);
-				if (cwd) this.#moved(pty, cwd);
+				if (cwd && this.#moved(pty, cwd)) anyMoved = true;
 			}
+			this.#cwdIdleStreak = anyMoved ? 0 : Math.min(this.#cwdIdleStreak + 1, 4);
 		})().finally(() => {
 			this.#cwdPoll = undefined;
 		}));
@@ -1183,7 +1249,8 @@ export class Daemon {
 	}
 
 	async shutdown(): Promise<void> {
-		clearInterval(this.#cwdTimer);
+		this.#cwdDisposed = true;
+		if (this.#cwdTimer) clearTimeout(this.#cwdTimer);
 		clearInterval(this.#pongCheckTimer);
 		this.checkouts.dispose();
 		if (this.#pumpTimer) clearTimeout(this.#pumpTimer);
@@ -1206,4 +1273,19 @@ export class Daemon {
 	}
 }
 
-const messageBytes = (message: NodeMessage): number => utf8Length(JSON.stringify(message));
+function messageBytes(message: NodeMessage): number {
+	switch (message.type) {
+		case "term.output":
+			return utf8Length(message.data) + 96;
+		case "term.resized":
+		case "term.exit":
+		case "term.input_ack":
+			return 96;
+		case "term.title":
+			return utf8Length(message.title) + 80;
+		case "term.placed":
+			return 160;
+		default:
+			return utf8Length(JSON.stringify(message));
+	}
+}

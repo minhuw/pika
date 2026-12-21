@@ -30,6 +30,8 @@ import type { ServerConfig } from "./store.ts";
 export const MAX_RELAY_UPSERT_BATCH_BYTES = 64 * 1024;
 export const MAX_RELAY_DEDUPE_ENTRIES = 10_000;
 export const MAX_CHATROOMS = 32;
+export const MAX_TRACKED_CHATROOM_SESSIONS = 512;
+export const MAX_TRACKED_BOARDS = 512;
 export const BOARD_UPDATE_THROTTLE_MS = 1_000;
 const MAX_CHATROOM_SENDER_CHARS = 128;
 const MAX_CHATROOM_PREVIEW_CHARS = 160;
@@ -117,7 +119,20 @@ export class RelayChatroomTracker {
 
 	#roomsFor(sessionId: string, create = true): Map<string, InternalChatroomState> | undefined {
 		let map = this.#bySession.get(sessionId);
-		if (!map && create) {
+		if (map) {
+			if (create) {
+				// Refresh LRU position on active updates so idle/rotated sessions evict first.
+				this.#bySession.delete(sessionId);
+				this.#bySession.set(sessionId, map);
+			}
+			return map;
+		}
+		if (create) {
+			while (this.#bySession.size >= MAX_TRACKED_CHATROOM_SESSIONS) {
+				const oldest = this.#bySession.keys().next().value;
+				if (oldest === undefined) break;
+				this.#bySession.delete(oldest);
+			}
 			map = new Map();
 			this.#bySession.set(sessionId, map);
 		}
@@ -792,7 +807,18 @@ export class RelayV2Client {
 				this.upsertAgent(record);
 			},
 			onAgentRemoved: (agentId) => {
+				for (const [handleId, handle] of [...this.#handles.entries()]) {
+					if (handle.agentId === agentId) {
+						this.#handles.delete(handleId);
+						this.#clearBoardSession(handle.sessionId);
+						this.#chatrooms.clearSession(handle.sessionId);
+					}
+				}
 				this.sendRaw({ type: "agent.remove", agentId });
+			},
+			onSessionRotated: (oldSessionId) => {
+				this.#clearBoardSession(oldSessionId);
+				this.#chatrooms.clearSession(oldSessionId);
 			},
 			onSessionArchived: (sessionId, archived, pinned) => {
 				const rec = this.#options.getCatalog().find((r) => r.sessionId === sessionId);
@@ -832,7 +858,22 @@ export class RelayV2Client {
 		if (!sessionId) return;
 		const serialized = JSON.stringify(cards);
 		let state = this.#boards.get(sessionId);
-		if (!state) {
+		if (state) {
+			this.#boards.delete(sessionId);
+			this.#boards.set(sessionId, state);
+		} else {
+			while (this.#boards.size >= MAX_TRACKED_BOARDS) {
+				let evictKey: string | undefined;
+				for (const [candidateKey, candidate] of this.#boards.entries()) {
+					if (!candidate.pendingCards) {
+						evictKey = candidateKey;
+						break;
+					}
+				}
+				evictKey ??= this.#boards.keys().next().value;
+				if (evictKey === undefined) break;
+				this.#clearBoardSession(evictKey);
+			}
 			state = { lastSentAt: 0 };
 			this.#boards.set(sessionId, state);
 		}

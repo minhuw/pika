@@ -12,29 +12,31 @@
  *    `buildNumber` (either via `activateTarget` or on target daemon boot via `commitPendingUpgradeOnBoot`).
  *    On verification or activation failure, rolls `runtime/current` back to the previous release.
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
 import {
 	chmodSync,
+	closeSync,
 	copyFileSync,
 	existsSync,
-	lstatSync,
 	mkdirSync,
 	openSync,
-	readdirSync,
 	readFileSync,
 	readlinkSync,
 	renameSync,
 	rmSync,
 	symlinkSync,
-	writeFileSync,
 } from "node:fs";
+import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { fromBase64Url, type NodeUpgradeResult } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { BUILD_NUMBER, type Paths, VERSION, writeAtomic } from "./paths.ts";
+import { BUILD_NUMBER, type Paths, rotateLogIfOversizedSync, VERSION, writeAtomic } from "./paths.ts";
 import type { Config } from "./store.ts";
+
+const execFileAsync = promisify(execFile);
 
 // Component-scoped stable release channel (`COMPATIBILITY.md` §1.5 & §2.3):
 // independent of repo-wide `releases/latest` (which can point at Desktop or Server releases).
@@ -182,18 +184,19 @@ function isGzipArchive(bytes: Buffer): boolean {
 	return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 }
 
-function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParent: string): void {
-	mkdirSync(stagingParent, { recursive: true, mode: 0o755 });
+async function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParent: string): Promise<void> {
+	await mkdir(stagingParent, { recursive: true, mode: 0o755 });
 	const tmpWork = join(stagingParent, `.stage-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 	const archivePath = join(tmpWork, "release.tar.gz");
 	const extractDir = join(tmpWork, "extracted");
-	mkdirSync(extractDir, { recursive: true, mode: 0o755 });
+	await mkdir(extractDir, { recursive: true, mode: 0o755 });
 
 	try {
-		writeFileSync(archivePath, archiveBytes, { mode: 0o600 });
+		await writeFile(archivePath, archiveBytes, { mode: 0o600 });
 		let listingRaw: string;
 		try {
-			listingRaw = execFileSync("tar", ["-tzf", archivePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+			const res = await execFileAsync("tar", ["-tzf", archivePath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+			listingRaw = res.stdout;
 		} catch (error) {
 			throw new NodeError("invalid", `release archive is not a valid gzip tarball: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -210,39 +213,39 @@ function unpackTarGzSafely(archiveBytes: Buffer, targetDir: string, stagingParen
 			}
 		}
 
-		execFileSync("tar", ["-xzf", archivePath, "-C", extractDir], { maxBuffer: 64 * 1024 * 1024 });
+		await execFileAsync("tar", ["-xzf", archivePath, "-C", extractDir], { maxBuffer: 64 * 1024 * 1024 });
 
 		// Unwrap a single top-level wrapper directory (e.g. `pika-node-0.2.0-darwin-arm64/`) so
 		// `runtime/current/packages/pika-node/src/cli.ts` is directly resolvable by Desktop and service launchers.
-		const topEntries = readdirSync(extractDir).filter((name) => name !== "." && name !== "..");
+		const topEntries = (await readdir(extractDir)).filter((name) => name !== "." && name !== "..");
 		let payloadRoot = extractDir;
 		if (topEntries.length === 1) {
 			const only = join(extractDir, topEntries[0]!);
-			if (lstatSync(only).isDirectory()) {
+			if ((await lstat(only)).isDirectory()) {
 				payloadRoot = only;
 			}
 		}
 
 		if (existsSync(targetDir)) {
-			rmSync(targetDir, { recursive: true, force: true });
+			await rm(targetDir, { recursive: true, force: true });
 		}
-		mkdirSync(dirname(targetDir), { recursive: true, mode: 0o755 });
-		renameSync(payloadRoot, targetDir);
+		await mkdir(dirname(targetDir), { recursive: true, mode: 0o755 });
+		await rename(payloadRoot, targetDir);
 	} finally {
-		rmSync(tmpWork, { recursive: true, force: true });
+		await rm(tmpWork, { recursive: true, force: true });
 	}
 }
 
-function probeUnpackedRuntimeBuild(
+async function probeUnpackedRuntimeBuild(
 	releaseDir: string,
 	resolved: { entry: string; pathsModule?: string; needsNode: boolean },
-): { version?: string; buildNumber?: number } {
+): Promise<{ version?: string; buildNumber?: number }> {
 	// 1. Verify `release-metadata.json` when present.
 	const metaPath = join(releaseDir, "release-metadata.json");
 	let metaInfo: { version?: string; buildNumber?: number } | undefined;
 	if (existsSync(metaPath)) {
 		try {
-			metaInfo = parseVersionBuild(JSON.parse(readFileSync(metaPath, "utf8")));
+			metaInfo = parseVersionBuild(JSON.parse(await readFile(metaPath, "utf8")));
 		} catch (error) {
 			throw new NodeError("invalid", `invalid release-metadata.json: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -252,7 +255,7 @@ function probeUnpackedRuntimeBuild(
 	//    it loads cleanly and reports the expected version and BUILD_NUMBER.
 	if (resolved.pathsModule) {
 		try {
-			const out = execFileSync(
+			const { stdout: out } = await execFileAsync(
 				process.execPath,
 				[
 					"--input-type=module",
@@ -376,6 +379,7 @@ export function spawnDetachedUpgradeSupervisor(options: {
 	readyTimeoutMs?: number;
 }): number | undefined {
 	mkdirSync(dirname(options.paths.daemonLog), { recursive: true, mode: 0o700 });
+	rotateLogIfOversizedSync(options.paths.daemonLog);
 	const logFd = openSync(options.paths.daemonLog, "a", 0o600);
 	const args = [
 		options.supervisorScript,
@@ -397,12 +401,17 @@ export function spawnDetachedUpgradeSupervisor(options: {
 		if (val !== undefined && val !== "") args.push(flag, String(val));
 	}
 
-	const child = spawn(process.execPath, args, {
-		detached: true,
-		stdio: ["ignore", logFd, logFd],
-		env: { ...process.env, PIKA_NODE_HOME: options.paths.home },
-		cwd: "/",
-	});
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = spawn(process.execPath, args, {
+			detached: true,
+			stdio: ["ignore", logFd, logFd],
+			env: { ...process.env, PIKA_NODE_HOME: options.paths.home },
+			cwd: "/",
+		});
+	} finally {
+		closeSync(logFd);
+	}
 	child.unref();
 	return child.pid;
 }
@@ -656,31 +665,31 @@ export async function performUpgrade(options: UpgradeOptions): Promise<NodeUpgra
 	const runtimeDir = options.runtimeDir ?? dirname(options.paths.runtimeLink);
 	const releasesRoot = join(runtimeDir, "releases");
 	const releaseDir = join(releasesRoot, `b${manifest.buildNumber}-${manifest.version}`);
-	unpackTarGzSafely(artifactBytes, releaseDir, releasesRoot);
+	await unpackTarGzSafely(artifactBytes, releaseDir, releasesRoot);
 
 	const runnable = resolveRunnableReleaseEntry(releaseDir);
 	if (!runnable) {
-		rmSync(releaseDir, { recursive: true, force: true });
+		await rm(releaseDir, { recursive: true, force: true });
 		throw new NodeError(
 			"invalid",
 			`unpacked release ${manifest.version} (build ${manifest.buildNumber}) has no runnable pika-node entry point`,
 		);
 	}
 
-	const probed = probeUnpackedRuntimeBuild(releaseDir, runnable);
+	const probed = await probeUnpackedRuntimeBuild(releaseDir, runnable);
 	if (probed.version && probed.version !== manifest.version) {
-		rmSync(releaseDir, { recursive: true, force: true });
+		await rm(releaseDir, { recursive: true, force: true });
 		throw new NodeError("conflict", `unpacked runtime version ${probed.version} does not match manifest version ${manifest.version}`);
 	}
 	if (probed.buildNumber !== undefined && probed.buildNumber !== manifest.buildNumber) {
-		rmSync(releaseDir, { recursive: true, force: true });
+		await rm(releaseDir, { recursive: true, force: true });
 		throw new NodeError(
 			"conflict",
 			`unpacked runtime buildNumber ${probed.buildNumber} does not match manifest buildNumber ${manifest.buildNumber}`,
 		);
 	}
 
-	writeFileSync(join(releaseDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
+	await writeFile(join(releaseDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
 
 	const previousTarget = readSymlinkSafe(options.paths.runtimeLink);
 	const previousDir = previousTarget && previousTarget !== releaseDir ? previousTarget : undefined;

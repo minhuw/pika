@@ -13,12 +13,13 @@
  * - `agent.archive`, header-verified `agent.resume` (`origin_unavailable`), and recursive `agent.delete` +
  *   offline `pending_deletes` draining
  */
-import { execFileSync, fork, type ChildProcess } from "node:child_process";
+import { execFile, fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
+import { readFile as readFileAsync } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { dirname, join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type {
 	BotReportNeedInput,
@@ -37,6 +38,7 @@ import {
 	isServiceTier,
 	LIMITS,
 	timing,
+	utf8Length,
 	type AgentAttachEntry,
 	type AgentChatroomSummary,
 	type AgentCommand,
@@ -84,18 +86,21 @@ import type { CachedModelMetadata } from "./models.ts";
 import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { ensureDirs, type Paths } from "./paths.ts";
 import { normalizeChatroomName } from "./relay.ts";
+import { deriveProjectIdentity } from "./repository.ts";
 import {
 	buildBranchOrder,
+	invalidateSessionFileIndex,
+	makeOversizedEntryStub,
 	normalizeAgentSessionName,
-	readPersistedSwarmModeFromBranch,
+	readLatestAssistantTextAsync,
+	readPersistedSwarmModeFromIndexedBranch,
+	readSessionBranchSliceAsync,
 	readSessionEntriesFromFile,
-	readSessionFileHeader,
-	readSessionKindFromFile,
-	readSessionLinksFromFile,
-	readSessionNameFromFile,
-	readSessionNameFromParsedEntries,
-	sliceUtf8Chunk,
-	type ParsedSessionEntry,
+	readSessionEntryChunkAsync,
+	readSessionFileHeaderAsync,
+	readSessionFileIndexAsync,
+	readSessionHeaderAndLinksAsync,
+	type SessionFileIndex,
 } from "./session-jsonl.ts";
 import { assertAllowedNodePath, DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB, type Config } from "./store.ts";
 
@@ -103,6 +108,28 @@ export { readSessionEntriesFromFile, readSessionNameFromFile } from "./session-j
 
 const GiB = 1024 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES = LIMITS.maxDiagnosticsLogBytes;
+const MAX_AGENT_EVENT_WIRE_BYTES = Math.min(LIMITS.maxAgentEventBytes, LIMITS.maxRecordBytes - 64 * 1024);
+const MAX_LIST_WIRE_BYTES = LIMITS.maxRecordBytes - 64 * 1024;
+const MAX_COMPLETED_AUTOMATED_BOT_RUNS = 64;
+const CATALOG_COALESCE_FLUSH_MS = 250;
+const PROJECT_PROBE_CONCURRENCY = 4;
+const DELETE_SCAN_CONCURRENCY = 8;
+
+async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+	if (items.length === 0) return;
+	let nextIndex = 0;
+	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+		while (nextIndex < items.length) {
+			const idx = nextIndex++;
+			await fn(items[idx]!);
+		}
+	});
+	await Promise.all(workers);
+}
+
+export function isAutomatedBotRecord(record: Pick<CatalogAgentRecord, "kind" | "botTriggerKind">): boolean {
+	return normalizeAgentKind(record.kind) === "bot" && record.botTriggerKind !== undefined && record.botTriggerKind !== "chat";
+}
 
 export interface AgentPeer {
 	readonly name: string;
@@ -129,6 +156,7 @@ export interface RelayWorkerBridge {
 	onAgentRemoved?(agentId: string): void;
 	onSessionArchived?(sessionId: string, archived: boolean, pinned: boolean): void;
 	onSessionDeleted?(sessionId: string): void;
+	onSessionRotated?(oldSessionId: string, newSessionId: string): void;
 	onBoardUpdate?(sessionId: string, cards: readonly OrchestrationBoardCard[], immediate?: boolean): void;
 	getChatrooms?(sessionId: string): AgentChatroomSummary[] | undefined;
 }
@@ -387,48 +415,73 @@ function normalizeSessionIds(rootSessionId: string, sessionId: string, existing?
 }
 
 let cachedAvailMem: { at: number; free: number; total: number } | undefined;
+let availMemRefreshInFlight = false;
 
-function readDarwinAvailableBytes(): number | undefined {
-	try {
-		const out = execFileSync("/usr/bin/vm_stat", [], { encoding: "utf8", timeout: 1_000, stdio: ["ignore", "pipe", "ignore"] });
-		const pageMatch = /page size of (\d+) bytes/i.exec(out);
-		const pageSize = pageMatch?.[1] ? Number(pageMatch[1]) : 4096;
-		const metric = (label: string): number => {
-			const m = new RegExp(`${label}:\\s+(\\d+)`, "i").exec(out);
-			return m?.[1] ? Number(m[1]) : 0;
-		};
-		const pages = metric("Pages free") + metric("Pages inactive") + metric("Pages speculative") + metric("Pages purgeable");
-		return pages > 0 ? pages * pageSize : undefined;
-	} catch {
-		return undefined;
-	}
+function parseDarwinVmStatBytes(out: string): number | undefined {
+	const pageMatch = /page size of (\d+) bytes/i.exec(out);
+	const pageSize = pageMatch?.[1] ? Number(pageMatch[1]) : 4096;
+	const metric = (label: string): number => {
+		const m = new RegExp(`${label}:\\s+(\\d+)`, "i").exec(out);
+		return m?.[1] ? Number(m[1]) : 0;
+	};
+	const pages = metric("Pages free") + metric("Pages inactive") + metric("Pages speculative") + metric("Pages purgeable");
+	return pages > 0 ? pages * pageSize : undefined;
 }
 
-function readLinuxAvailableBytes(): number | undefined {
-	try {
-		const text = readFileSync("/proc/meminfo", "utf8");
-		const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
-		return m?.[1] ? Number(m[1]) * 1024 : undefined;
-	} catch {
-		return undefined;
+function parseLinuxMeminfoAvailableBytes(text: string): number | undefined {
+	const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
+	return m?.[1] ? Number(m[1]) * 1024 : undefined;
+}
+
+function triggerAsyncAvailMemRefresh(): void {
+	if (availMemRefreshInFlight) return;
+	if (process.platform === "darwin") {
+		availMemRefreshInFlight = true;
+		const child = execFile("/usr/bin/vm_stat", [], { encoding: "utf8", timeout: 1_000 }, (error, stdout) => {
+			availMemRefreshInFlight = false;
+			const total = totalmem();
+			const baseFree = freemem();
+			const parsed = !error && typeof stdout === "string" ? parseDarwinVmStatBytes(stdout) : undefined;
+			const free = parsed !== undefined && parsed > baseFree ? parsed : baseFree;
+			cachedAvailMem = { at: Date.now(), free, total };
+		});
+		child.unref?.();
+	} else if (process.platform === "linux") {
+		availMemRefreshInFlight = true;
+		void readFileAsync("/proc/meminfo", "utf8")
+			.then(
+				(text) => {
+					const total = totalmem();
+					const baseFree = freemem();
+					const parsed = parseLinuxMeminfoAvailableBytes(text);
+					const free = parsed !== undefined && parsed > baseFree ? parsed : baseFree;
+					cachedAvailMem = { at: Date.now(), free, total };
+				},
+				() => {
+					cachedAvailMem = { at: Date.now(), free: freemem(), total: totalmem() };
+				},
+			)
+			.finally(() => {
+				availMemRefreshInFlight = false;
+			});
 	}
 }
 
 function defaultMemoryProvider(): { free: number; total: number } {
 	const total = totalmem();
-	let free = freemem();
+	const free = freemem();
 	const floor = Math.max(3 * GiB, Math.floor(0.2 * total));
-	if (free < floor) {
+	if (free < floor && (process.platform === "darwin" || process.platform === "linux")) {
 		const now = Date.now();
-		if (cachedAvailMem && now - cachedAvailMem.at < 2_000) {
-			return { free: cachedAvailMem.free, total: cachedAvailMem.total };
+		if (!cachedAvailMem || now - cachedAvailMem.at >= 2_000) {
+			triggerAsyncAvailMemRefresh();
 		}
-		const reclaimable =
-			process.platform === "darwin" ? readDarwinAvailableBytes() : process.platform === "linux" ? readLinuxAvailableBytes() : undefined;
-		if (reclaimable !== undefined && reclaimable > free) {
-			free = reclaimable;
+		if (cachedAvailMem) {
+			return { free: Math.max(free, cachedAvailMem.free), total };
 		}
-		cachedAvailMem = { at: now, free, total };
+		// Before the initial async vm_stat / /proc/meminfo probe resolves on startup, do not falsely
+		// treat raw os.freemem() (which excludes macOS inactive/purgeable & Linux page cache) as OOM pressure.
+		return { free: Math.max(free, floor), total };
 	}
 	return { free, total };
 }
@@ -459,6 +512,20 @@ export class AgentManager {
 	#ownsFffHost: boolean;
 	#db: DatabaseSync | undefined;
 	#dbWriteProtectedReason: string | undefined;
+	#stmtUpsertSession: StatementSync | undefined;
+	#stmtDeleteSession: StatementSync | undefined;
+	#stmtUpsertIndex: StatementSync | undefined;
+	#stmtDeleteIndex: StatementSync | undefined;
+	#stmtUpsertLineage: StatementSync | undefined;
+	#stmtSelectLineageByParent: StatementSync | undefined;
+	#stmtDeleteLineageBySession: StatementSync | undefined;
+	#dirtySessions = new Set<string>();
+	#deletedSessions = new Set<string>();
+	#dirtyIndex = new Set<string>();
+	#deletedIndex = new Set<string>();
+	#dirtyLineage: Array<{ parentId: string; childId: string; childFile?: string }> = [];
+	#deletedLineageSids = new Set<string>();
+	#catalogFlushTimer: NodeJS.Timeout | undefined;
 	#sessions = new Map<string, ManagedSession>();
 	#bySessionId = new Map<string, ManagedSession>();
 	#sessionIndex = new Map<string, SessionIndexEntry>();
@@ -483,6 +550,9 @@ export class AgentManager {
 		this.#options = options;
 		this.#ownsFffHost = !options.fffHost;
 		this.#fffHost = options.fffHost ?? new FffHost({ log: options.log });
+		if (!options.memoryProvider && (process.platform === "darwin" || process.platform === "linux")) {
+			triggerAsyncAvailMemRefresh();
+		}
 		this.#loadCatalog();
 	}
 
@@ -490,6 +560,10 @@ export class AgentManager {
 		let n = 0;
 		for (const s of this.#sessions.values()) if (pred(s)) n++;
 		return n;
+	}
+
+	#interactiveCatalogCount(): number {
+		return this.#countSessions((s) => !isAutomatedBotRecord(s.record));
 	}
 
 	get count(): number {
@@ -530,10 +604,113 @@ export class AgentManager {
 		});
 	}
 
-	#setIndexEntry(sid: string, agentId: string, kind: AgentKind, sessionFile?: string): void {
+	#setIndexEntry(sid: string, agentId: string, kind: AgentKind, sessionFile?: string, markDirty = true): void {
 		const prev = this.#sessionIndex.get(sid);
 		const file = sessionFile || prev?.sessionFile;
+		if (prev && prev.agentId === agentId && prev.kind === kind && prev.sessionFile === file) {
+			return;
+		}
 		this.#sessionIndex.set(sid, { agentId, kind, ...(file ? { sessionFile: file } : {}) });
+		if (markDirty) {
+			this.#deletedIndex.delete(sid);
+			this.#dirtyIndex.add(sid);
+		}
+	}
+
+	#markSessionDirty(agentId: string): void {
+		this.#deletedSessions.delete(agentId);
+		this.#dirtySessions.add(agentId);
+	}
+
+	#markSessionDeleted(agentId: string): void {
+		this.#dirtySessions.delete(agentId);
+		this.#deletedSessions.add(agentId);
+	}
+
+	#markIndexDeleted(sid: string): void {
+		this.#dirtyIndex.delete(sid);
+		this.#deletedIndex.add(sid);
+	}
+
+	#markLineageEdge(parentId: string, childId: string, childFile?: string): void {
+		if (!parentId || !childId || parentId === childId) return;
+		this.#dirtyLineage.push(childFile ? { parentId, childId, childFile } : { parentId, childId });
+	}
+
+	#clearPreparedStatements(): void {
+		this.#stmtUpsertSession = undefined;
+		this.#stmtDeleteSession = undefined;
+		this.#stmtUpsertIndex = undefined;
+		this.#stmtDeleteIndex = undefined;
+		this.#stmtUpsertLineage = undefined;
+		this.#stmtSelectLineageByParent = undefined;
+		this.#stmtDeleteLineageBySession = undefined;
+	}
+
+	#ensureStatements(db: DatabaseSync): void {
+		if (this.#stmtUpsertSession) return;
+		this.#stmtUpsertSession = db.prepare(`
+			INSERT INTO sessions (
+				agent_id, session_id, root_session_id, session_ids_json, kind, cwd, real_cwd, name,
+				archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
+				context_window, session_file, workspace_id, project_key, project_name, project_root,
+				conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
+				run_state, telemetry_summary_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(agent_id) DO UPDATE SET
+				session_id = excluded.session_id,
+				root_session_id = excluded.root_session_id,
+				session_ids_json = excluded.session_ids_json,
+				kind = excluded.kind,
+				cwd = excluded.cwd,
+				real_cwd = excluded.real_cwd,
+				name = excluded.name,
+				archived = excluded.archived,
+				pinned = excluded.pinned,
+				generation = excluded.generation,
+				leaf_id = excluded.leaf_id,
+				provider = excluded.provider,
+				model = excluded.model,
+				thinking = excluded.thinking,
+				service_tier = excluded.service_tier,
+				context_window = excluded.context_window,
+				session_file = excluded.session_file,
+				workspace_id = excluded.workspace_id,
+				project_key = excluded.project_key,
+				project_name = excluded.project_name,
+				project_root = excluded.project_root,
+				conversation_tools_json = excluded.conversation_tools_json,
+				bot_id = excluded.bot_id,
+				bot_permission_mode = excluded.bot_permission_mode,
+				bot_trigger_kind = excluded.bot_trigger_kind,
+				bot_tools_json = excluded.bot_tools_json,
+				run_state = excluded.run_state,
+				telemetry_summary_json = excluded.telemetry_summary_json,
+				created_at = excluded.created_at,
+				updated_at = excluded.updated_at
+		`);
+		this.#stmtDeleteSession = db.prepare("DELETE FROM sessions WHERE agent_id = ?");
+		this.#stmtUpsertIndex = db.prepare(`
+			INSERT INTO session_index (session_id, agent_id, kind, session_file)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(session_id) DO UPDATE SET
+				agent_id = excluded.agent_id,
+				kind = excluded.kind,
+				session_file = COALESCE(excluded.session_file, session_index.session_file)
+		`);
+		this.#stmtDeleteIndex = db.prepare("DELETE FROM session_index WHERE session_id = ?");
+		this.#stmtUpsertLineage = db.prepare(`
+			INSERT INTO session_lineage (parent_session_id, child_session_id, child_file)
+			VALUES (?, ?, ?)
+			ON CONFLICT(parent_session_id, child_session_id) DO UPDATE SET
+				child_file = COALESCE(excluded.child_file, session_lineage.child_file)
+		`);
+		this.#stmtSelectLineageByParent = db.prepare(
+			"SELECT child_session_id, child_file FROM session_lineage WHERE parent_session_id = ?",
+		);
+		this.#stmtDeleteLineageBySession = db.prepare(
+			"DELETE FROM session_lineage WHERE parent_session_id = ? OR child_session_id = ?",
+		);
 	}
 
 	#resolveSessionBySid(sessionId: string): ManagedSession | undefined {
@@ -657,13 +834,26 @@ export class AgentManager {
 			updated_at: number;
 		}
 
-		const rows = db
-			.prepare("SELECT * FROM sessions ORDER BY updated_at DESC, created_at DESC LIMIT ?")
+		const interactiveRows = db
+			.prepare(
+				`SELECT * FROM sessions
+				 WHERE NOT (kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat')
+				 ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+			)
 			.all(this.maxCatalogAgents) as unknown as SessionRow[];
+		const automatedBotRows = db
+			.prepare(
+				`SELECT * FROM sessions
+				 WHERE kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat'
+				 ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
+			)
+			.all(MAX_COMPLETED_AUTOMATED_BOT_RUNS) as unknown as SessionRow[];
+		const rows = [...interactiveRows, ...automatedBotRows];
 		for (const row of rows) {
-			if (this.#sessions.size >= this.maxCatalogAgents) break;
 			if (!row.agent_id || !row.session_id || !row.cwd) continue;
 			const resolvedKind: AgentKind = normalizeAgentKind(row.kind);
+			const isAutoBot = resolvedKind === "bot" && row.bot_trigger_kind !== null && row.bot_trigger_kind !== "chat";
+			if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) continue;
 			const rootSessionId = row.root_session_id || row.session_id;
 			let parsedSids: string[] | undefined;
 			try {
@@ -743,7 +933,7 @@ export class AgentManager {
 			this.#sessions.set(normalized.agentId, session);
 			for (const sid of sessionIds) {
 				this.#bySessionId.set(sid, session);
-				this.#setIndexEntry(sid, normalized.agentId, resolvedKind, sid === normalized.sessionId ? normalized.sessionFile : undefined);
+				this.#setIndexEntry(sid, normalized.agentId, resolvedKind, sid === normalized.sessionId ? normalized.sessionFile : undefined, false);
 			}
 		}
 
@@ -756,70 +946,125 @@ export class AgentManager {
 		}
 	}
 
-	#saveCatalog(): void {
+	#upsertSessionRow(session: ManagedSession): void {
+		const r = session.record;
+		const kind = normalizeAgentKind(r.kind);
+		const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
+		r.sessionIds = sessionIds;
+		this.#stmtUpsertSession!.run(
+			r.agentId,
+			r.sessionId,
+			r.rootSessionId,
+			JSON.stringify(sessionIds),
+			kind,
+			r.cwd,
+			r.realCwd,
+			r.name ?? null,
+			r.archived ? 1 : 0,
+			r.pinned ? 1 : 0,
+			r.generation,
+			r.leafId ?? null,
+			r.provider ?? null,
+			r.model ?? null,
+			r.thinking ?? null,
+			r.serviceTier ?? null,
+			r.contextWindow ?? null,
+			r.sessionFile ?? null,
+			kind === "agent" ? (r.workspaceId ?? null) : null,
+			kind === "agent" ? (r.projectKey ?? null) : null,
+			kind === "agent" ? (r.projectName ?? null) : null,
+			kind === "agent" ? (r.projectRoot ?? null) : null,
+			kind === "conversation" ? JSON.stringify(normalizeConversationTools(r.conversationTools)) : null,
+			kind === "bot" ? (r.botId ?? null) : null,
+			kind === "bot" ? (r.botPermissionMode ?? null) : null,
+			kind === "bot" ? (r.botTriggerKind ?? null) : null,
+			kind === "bot" && r.botTools ? JSON.stringify(r.botTools) : null,
+			r.runState,
+			serializeTelemetrySummary(session),
+			r.createdAt,
+			r.updatedAt,
+		);
+	}
+
+	#scheduleCatalogFlush(session?: ManagedSession): void {
+		if (session) this.#markSessionDirty(session.record.agentId);
+		if (this.#catalogFlushTimer || this.#disposed) return;
+		this.#catalogFlushTimer = setTimeout(() => {
+			this.#catalogFlushTimer = undefined;
+			this.#flushDirtyCatalog();
+		}, CATALOG_COALESCE_FLUSH_MS);
+		this.#catalogFlushTimer.unref();
+	}
+
+	#persistSessionNow(session: ManagedSession): void {
+		this.#markSessionDirty(session.record.agentId);
+		this.#flushDirtyCatalog();
+	}
+
+	#flushDirtyCatalog(): void {
+		if (this.#catalogFlushTimer) {
+			clearTimeout(this.#catalogFlushTimer);
+			this.#catalogFlushTimer = undefined;
+		}
+		if (
+			this.#dirtySessions.size === 0 &&
+			this.#deletedSessions.size === 0 &&
+			this.#dirtyIndex.size === 0 &&
+			this.#deletedIndex.size === 0 &&
+			this.#dirtyLineage.length === 0 &&
+			this.#deletedLineageSids.size === 0
+		) {
+			return;
+		}
 		if (this.#dbWriteProtectedReason) {
 			this.#options.log(`skipped persisting ${this.#options.paths.db}: ${this.#dbWriteProtectedReason}`);
+			this.#dirtySessions.clear();
+			this.#deletedSessions.clear();
+			this.#dirtyIndex.clear();
+			this.#deletedIndex.clear();
+			this.#dirtyLineage.length = 0;
+			this.#deletedLineageSids.clear();
 			return;
 		}
 		const db = this.#openDb(true);
 		if (!db) return;
 
-		try {
-			runInTransaction(db, () => {
-				db.prepare("DELETE FROM sessions").run();
-				const insSession = db.prepare(`
-					INSERT INTO sessions (
-						agent_id, session_id, root_session_id, session_ids_json, kind, cwd, real_cwd, name,
-						archived, pinned, generation, leaf_id, provider, model, thinking, service_tier,
-						context_window, session_file, workspace_id, project_key, project_name, project_root,
-						conversation_tools_json, bot_id, bot_permission_mode, bot_trigger_kind, bot_tools_json,
-						run_state, telemetry_summary_json, created_at, updated_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-				`);
-				for (const session of this.#sessions.values()) {
-					const r = session.record;
-					const kind = normalizeAgentKind(r.kind);
-					const sessionIds = normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds);
-					r.sessionIds = sessionIds;
-					insSession.run(
-						r.agentId,
-						r.sessionId,
-						r.rootSessionId,
-						JSON.stringify(sessionIds),
-						kind,
-						r.cwd,
-						r.realCwd,
-						r.name ?? null,
-						r.archived ? 1 : 0,
-						r.pinned ? 1 : 0,
-						r.generation,
-						r.leafId ?? null,
-						r.provider ?? null,
-						r.model ?? null,
-						r.thinking ?? null,
-						r.serviceTier ?? null,
-						r.contextWindow ?? null,
-						r.sessionFile ?? null,
-						kind === "agent" ? (r.workspaceId ?? null) : null,
-						kind === "agent" ? (r.projectKey ?? null) : null,
-						kind === "agent" ? (r.projectName ?? null) : null,
-						kind === "agent" ? (r.projectRoot ?? null) : null,
-						kind === "conversation" ? JSON.stringify(normalizeConversationTools(r.conversationTools)) : null,
-						kind === "bot" ? (r.botId ?? null) : null,
-						kind === "bot" ? (r.botPermissionMode ?? null) : null,
-						kind === "bot" ? (r.botTriggerKind ?? null) : null,
-						kind === "bot" && r.botTools ? JSON.stringify(r.botTools) : null,
-						r.runState,
-						serializeTelemetrySummary(session),
-						r.createdAt,
-						r.updatedAt,
-					);
-				}
+		const dirtySessions = [...this.#dirtySessions];
+		const deletedSessions = [...this.#deletedSessions];
+		const dirtyIndex = [...this.#dirtyIndex];
+		const deletedIndex = [...this.#deletedIndex];
+		const dirtyLineage = this.#dirtyLineage.splice(0);
+		const deletedLineageSids = [...this.#deletedLineageSids];
+		this.#dirtySessions.clear();
+		this.#deletedSessions.clear();
+		this.#dirtyIndex.clear();
+		this.#deletedIndex.clear();
+		this.#deletedLineageSids.clear();
 
-				db.prepare("DELETE FROM session_index").run();
-				const insIdx = db.prepare("INSERT INTO session_index (session_id, agent_id, kind, session_file) VALUES (?, ?, ?, ?)");
-				for (const [sid, entry] of this.#sessionIndex.entries()) {
-					insIdx.run(sid, entry.agentId, entry.kind, entry.sessionFile ?? null);
+		try {
+			this.#ensureStatements(db);
+			runInTransaction(db, () => {
+				for (const agentId of deletedSessions) {
+					this.#stmtDeleteSession!.run(agentId);
+				}
+				for (const agentId of dirtySessions) {
+					const session = this.#sessions.get(agentId);
+					if (session) this.#upsertSessionRow(session);
+				}
+				for (const sid of deletedIndex) {
+					this.#stmtDeleteIndex!.run(sid);
+				}
+				for (const sid of dirtyIndex) {
+					const entry = this.#sessionIndex.get(sid);
+					if (entry) {
+						this.#stmtUpsertIndex!.run(sid, entry.agentId, entry.kind, entry.sessionFile ?? null);
+					}
+				}
+				for (const edge of dirtyLineage) {
+					this.#stmtUpsertLineage!.run(edge.parentId, edge.childId, edge.childFile ?? null);
+				}
+				for (const sid of deletedLineageSids) {
+					this.#stmtDeleteLineageBySession!.run(sid, sid);
 				}
 			});
 		} catch (error) {
@@ -829,19 +1074,27 @@ export class AgentManager {
 
 	#recordSessionLink(session: ManagedSession, nextSessionId: string, nextSessionFile?: string): boolean {
 		const r = session.record;
+		const prevSessionId = r.sessionId;
 		const kind: AgentKind = normalizeAgentKind(r.kind);
 		// Preserve prior session's file in sessionIndex before rotating away from it.
-		if (r.sessionId) {
-			this.#setIndexEntry(r.sessionId, r.agentId, kind, r.sessionFile);
-			this.#bySessionId.set(r.sessionId, session);
+		if (prevSessionId) {
+			this.#setIndexEntry(prevSessionId, r.agentId, kind, r.sessionFile);
+			this.#bySessionId.set(prevSessionId, session);
 		}
-		const rotated = Boolean(nextSessionId && nextSessionId !== r.sessionId);
-		const targetSessionId = nextSessionId || r.sessionId;
+		const rotated = Boolean(nextSessionId && nextSessionId !== prevSessionId);
+		const targetSessionId = nextSessionId || prevSessionId;
 		r.sessionIds = normalizeSessionIds(r.rootSessionId, targetSessionId, r.sessionIds);
 		r.sessionId = targetSessionId;
 		if (nextSessionFile) r.sessionFile = nextSessionFile;
 		this.#setIndexEntry(targetSessionId, r.agentId, kind, nextSessionFile);
 		this.#bySessionId.set(targetSessionId, session);
+		if (rotated) {
+			this.#markLineageEdge(prevSessionId, targetSessionId, nextSessionFile);
+			if (r.rootSessionId && r.rootSessionId !== prevSessionId) {
+				this.#markLineageEdge(r.rootSessionId, targetSessionId, nextSessionFile);
+			}
+			this.#options.relayBridge?.onSessionRotated?.(prevSessionId, targetSessionId);
+		}
 		return rotated;
 	}
 
@@ -965,23 +1218,129 @@ export class AgentManager {
 
 	list(options: { includeArchived?: boolean } = {}): { agents: AgentInfo[]; truncated?: boolean } {
 		const includeArchived = options.includeArchived === true;
-		const all = [...this.#sessions.values()]
+		const sorted = [...this.#sessions.values()]
 			.filter((s) => includeArchived || !s.record.archived)
-			.sort((a, b) => b.record.updatedAt - a.record.updatedAt || (a.record.agentId < b.record.agentId ? 1 : -1))
-			.map((s) => this.#info(s));
-		return { agents: all, truncated: false };
+			.sort((a, b) => b.record.updatedAt - a.record.updatedAt || (a.record.agentId < b.record.agentId ? 1 : -1));
+		const agents: AgentInfo[] = [];
+		let wireBytes = 64; // reply envelope overhead
+		for (const session of sorted) {
+			const info = this.#info(session);
+			const itemBytes = utf8Length(JSON.stringify(info)) + (agents.length > 0 ? 1 : 0);
+			if (agents.length > 0 && wireBytes + itemBytes > MAX_LIST_WIRE_BYTES) {
+				break;
+			}
+			wireBytes += itemBytes;
+			agents.push(info);
+		}
+		return { agents, truncated: agents.length < sorted.length };
+	}
+
+	#applyProjectIdentityIfChanged(
+		session: ManagedSession,
+		next: { projectKey: string; projectName: string; projectRoot: string },
+		nodeId: string,
+	): boolean {
+		const effectiveNextKey = this.#effectiveProjectKey(session.record, next, nodeId);
+		if (
+			effectiveNextKey === session.record.projectKey &&
+			next.projectName === session.record.projectName &&
+			next.projectRoot === session.record.projectRoot
+		) {
+			return false;
+		}
+		session.record.projectKey = effectiveNextKey;
+		session.record.projectName = next.projectName;
+		session.record.projectRoot = next.projectRoot;
+		session.record.updatedAt = Date.now();
+		this.#markSessionDirty(session.record.agentId);
+		return true;
 	}
 
 	reconcileCheckouts(checkouts: readonly Checkout[]): void {
+		const checkoutById = new Map<string, Checkout>(checkouts.map((c) => [c.id, c]));
+		const nodeId = this.#nodeId();
+		const matchedUpdated: ManagedSession[] = [];
+		const unmatchedByCwd = new Map<string, Array<{ session: ManagedSession; epoch: number }>>();
+
 		for (const session of this.#sessions.values()) {
 			if (normalizeAgentKind(session.record.kind) !== "agent") continue;
 			const next = place(session.record.realCwd, checkouts);
-			if (next?.checkoutId !== session.placed?.checkoutId || next?.worktreePath !== session.placed?.worktreePath) {
+			const placedChanged =
+				next?.checkoutId !== session.placed?.checkoutId || next?.worktreePath !== session.placed?.worktreePath;
+			if (placedChanged) {
 				session.placed = next;
-				this.#broadcastStatus(session);
 			}
-			void this.refreshProjectIdentity(session.record.agentId).catch(() => {});
+			const matchedCheckout = next ? checkoutById.get(next.checkoutId) : undefined;
+			if (matchedCheckout && (matchedCheckout.kind === "git" || session.record.realCwd === matchedCheckout.path)) {
+				// Bump epoch to cancel any stale in-flight async probe for this session.
+				const id = session.record.agentId;
+				this.#projectRefreshEpoch.set(id, (this.#projectRefreshEpoch.get(id) ?? 0) + 1);
+				const identity = deriveProjectIdentity({
+					nodeId,
+					canonicalRootPath: matchedCheckout.path,
+					...(matchedCheckout.repository ? { repository: matchedCheckout.repository } : {}),
+					projectName: matchedCheckout.project,
+				});
+				const identChanged = this.#applyProjectIdentityIfChanged(session, identity, nodeId);
+				if (identChanged) {
+					matchedUpdated.push(session);
+				} else if (placedChanged) {
+					this.#broadcastStatus(session);
+				}
+			} else {
+				if (placedChanged) this.#broadcastStatus(session);
+				if (existsSync(session.record.realCwd)) {
+					const id = session.record.agentId;
+					const epoch = (this.#projectRefreshEpoch.get(id) ?? 0) + 1;
+					this.#projectRefreshEpoch.set(id, epoch);
+					let group = unmatchedByCwd.get(session.record.realCwd);
+					if (!group) {
+						group = [];
+						unmatchedByCwd.set(session.record.realCwd, group);
+					}
+					group.push({ session, epoch });
+				}
+			}
 		}
+
+		if (matchedUpdated.length > 0) {
+			this.#flushDirtyCatalog();
+			for (const session of matchedUpdated) {
+				this.#broadcastStatus(session);
+				this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
+			}
+		}
+
+		if (unmatchedByCwd.size > 0) {
+			void this.#probeUnmatchedCwds(unmatchedByCwd, nodeId).catch(() => {});
+		}
+	}
+
+	async #probeUnmatchedCwds(
+		byCwd: Map<string, Array<{ session: ManagedSession; epoch: number }>>,
+		nodeId: string,
+	): Promise<boolean> {
+		const updated: ManagedSession[] = [];
+		await mapLimit([...byCwd.entries()], PROJECT_PROBE_CONCURRENCY, async ([realCwd, entries]) => {
+			if (this.#disposed) return;
+			const next = await resolveDirectoryProjectIdentity(realCwd, nodeId);
+			for (const { session, epoch } of entries) {
+				if (this.#projectRefreshEpoch.get(session.record.agentId) !== epoch) continue;
+				if (!this.#sessions.has(session.record.agentId)) continue;
+				if (this.#applyProjectIdentityIfChanged(session, next, nodeId)) {
+					updated.push(session);
+				}
+			}
+		});
+		if (updated.length > 0) {
+			this.#flushDirtyCatalog();
+			for (const session of updated) {
+				this.#broadcastStatus(session);
+				this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
+			}
+			return true;
+		}
+		return false;
 	}
 
 	#effectiveProjectKey(
@@ -1007,6 +1366,7 @@ export class AgentManager {
 	/**
 	 * Re-derives canonical `projectKey` / `projectName` / `projectRoot` for one or all coding Agents
 	 * (detecting newly initialized Git repos or newly added remotes without mutating historical records).
+	 * Deduplicates directory probes by `realCwd`, bounds concurrency, and persists once after the pass.
 	 */
 	async refreshProjectIdentity(agentId?: string): Promise<boolean> {
 		const targets = agentId
@@ -1015,34 +1375,23 @@ export class AgentManager {
 					return s ? [s] : [];
 				})()
 			: [...this.#sessions.values()];
-		let anyChanged = false;
 		const nodeId = this.#nodeId();
+		const byCwd = new Map<string, Array<{ session: ManagedSession; epoch: number }>>();
 		for (const session of targets) {
 			if (normalizeAgentKind(session.record.kind) !== "agent") continue;
 			if (!existsSync(session.record.realCwd)) continue;
 			const id = session.record.agentId;
 			const epoch = (this.#projectRefreshEpoch.get(id) ?? 0) + 1;
 			this.#projectRefreshEpoch.set(id, epoch);
-			const next = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
-			if (this.#projectRefreshEpoch.get(id) !== epoch) continue;
-			const effectiveNextKey = this.#effectiveProjectKey(session.record, next, nodeId);
-			if (
-				effectiveNextKey === session.record.projectKey &&
-				next.projectName === session.record.projectName &&
-				next.projectRoot === session.record.projectRoot
-			) {
-				continue;
+			let group = byCwd.get(session.record.realCwd);
+			if (!group) {
+				group = [];
+				byCwd.set(session.record.realCwd, group);
 			}
-			session.record.projectKey = effectiveNextKey;
-			session.record.projectName = next.projectName;
-			session.record.projectRoot = next.projectRoot;
-			session.record.updatedAt = Date.now();
-			anyChanged = true;
-			this.#saveCatalog();
-			this.#broadcastStatus(session);
-			this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
+			group.push({ session, epoch });
 		}
-		return anyChanged;
+		if (byCwd.size === 0) return false;
+		return this.#probeUnmatchedCwds(byCwd, nodeId);
 	}
 
 	/**
@@ -1078,7 +1427,8 @@ export class AgentManager {
 			updatedSessions.push(session);
 		}
 		if (changed) {
-			this.#saveCatalog();
+			for (const session of updatedSessions) this.#markSessionDirty(session.record.agentId);
+			this.#flushDirtyCatalog();
 			for (const session of updatedSessions) this.#broadcastStatus(session);
 		}
 		return changed;
@@ -1226,7 +1576,7 @@ export class AgentManager {
 			if (!this.#hasWorkerSlot()) {
 				session.record.runState = "queued";
 				session.record.updatedAt = Date.now();
-				this.#saveCatalog();
+				this.#persistSessionNow(session);
 				this.#options.onChanged?.();
 				this.#broadcastStatus(session);
 				if (options.queueIfFull) {
@@ -1473,7 +1823,7 @@ export class AgentManager {
 		};
 		this.#sendToWorker(worker, init);
 		await readyPromise;
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 		this.#options.onChanged?.();
 	}
 
@@ -1552,7 +1902,14 @@ export class AgentManager {
 		for (const w of [...waiters]) w.onFail(outcome);
 	}
 
-	/** Extracts the latest assistant text response from a session's persisted JSONL branch. */
+	/** Extracts the latest assistant text response from a session's persisted JSONL branch asynchronously via index + range read. */
+	async readLatestAssistantTextAsync(agentId: string): Promise<string | undefined> {
+		const session = this.#sessions.get(agentId);
+		if (!session?.record.sessionFile) return undefined;
+		return readLatestAssistantTextAsync(session.record.sessionFile, session.record.leafId);
+	}
+
+	/** Extracts the latest assistant text response from a session's persisted JSONL branch (sync compat). */
 	readLatestAssistantText(agentId: string): string | undefined {
 		const session = this.#sessions.get(agentId);
 		if (!session?.record.sessionFile || !existsSync(session.record.sessionFile)) return undefined;
@@ -1616,7 +1973,7 @@ export class AgentManager {
 				},
 				onIdle: () => {
 					if (seenRunning) {
-						finishWaiter({ ok: true, summary: this.readLatestAssistantText(agentId) });
+						finishWaiter({ ok: true });
 					}
 				},
 				onFail: (outcome: { ok: false; error?: string; aborted?: boolean }) => {
@@ -1641,17 +1998,78 @@ export class AgentManager {
 			const disposition = reply.response.data?.disposition;
 			const session = this.#sessions.get(agentId);
 			if (disposition !== "started" && (!seenRunning || session?.record.runState === "idle")) {
-				finishWaiter({ ok: true, summary: this.readLatestAssistantText(agentId) });
+				finishWaiter({ ok: true });
 			}
 		} catch (error) {
 			finishWaiter({ ok: false, error: errMsg(error) });
 		}
 		const outcome = await completion;
 		if (outcome.ok && !outcome.summary) {
-			const text = this.readLatestAssistantText(agentId);
+			const text = await this.readLatestAssistantTextAsync(agentId);
 			if (text) return { ...outcome, summary: text };
 		}
 		return outcome;
+	}
+
+	/** Promptly hibernates a live idle worker (e.g., immediately after an automated bot run completes). */
+	async hibernateWorker(agentId: string): Promise<boolean> {
+		const session = this.#sessions.get(agentId);
+		if (!session?.worker) return false;
+		if (session.evictPromise) {
+			await session.evictPromise;
+			return true;
+		}
+		let evicted = false;
+		const evict = this.#evictWorker(session)
+			.then((ok) => {
+				evicted = ok;
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (session.evictPromise === evict) session.evictPromise = undefined;
+			});
+		session.evictPromise = evict;
+		await evict;
+		return evicted;
+	}
+
+	/**
+	 * Ring-buffers completed automated bot run catalog records (`kind === "bot"` with non-`"chat"` trigger)
+	 * so automated cron/webhook/chatroom runs never exhaust the interactive `maxCatalogAgents` cap.
+	 */
+	pruneAutomatedBotSessions(maxCompleted = MAX_COMPLETED_AUTOMATED_BOT_RUNS): number {
+		const candidates: ManagedSession[] = [];
+		for (const s of this.#sessions.values()) {
+			if (!isAutomatedBotRecord(s.record)) continue;
+			if (s.worker || s.hydrating || s.attachments.size > 0 || s.record.pinned) continue;
+			if (
+				s.record.runState === "running" ||
+				s.record.runState === "queued" ||
+				s.record.runState === "waiting_input" ||
+				s.record.runState === "waiting_approval"
+			) {
+				continue;
+			}
+			candidates.push(s);
+		}
+		const excess = candidates.length - Math.max(0, maxCompleted);
+		if (excess <= 0) return 0;
+		candidates.sort((a, b) => a.record.updatedAt - b.record.updatedAt || (a.record.agentId < b.record.agentId ? -1 : 1));
+		const toRemove = candidates.slice(0, excess);
+		for (const session of toRemove) {
+			const sids = normalizeSessionIds(session.record.rootSessionId, session.record.sessionId, session.record.sessionIds);
+			for (const sid of sids) {
+				this.#bySessionId.delete(sid);
+				this.#sessionIndex.delete(sid);
+				this.#markIndexDeleted(sid);
+			}
+			this.#sessions.delete(session.record.agentId);
+			this.#markSessionDeleted(session.record.agentId);
+			this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
+			this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
+		}
+		this.#flushDirtyCatalog();
+		return toRemove.length;
 	}
 
 	#applyWorkerMetadata(
@@ -1707,7 +2125,7 @@ export class AgentManager {
 		session.record.runState = "interrupted";
 		session.record.generation += 1;
 		session.record.updatedAt = Date.now();
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 		if (opts.extensionError !== undefined && (!opts.worker || !opts.worker.extensionErrorEmitted)) {
 			if (opts.worker) opts.worker.extensionErrorEmitted = true;
 			this.#deliverEvent(session, { type: "extension_error", agentId: session.record.agentId, error: opts.extensionError });
@@ -1929,8 +2347,10 @@ export class AgentManager {
 				session.record.runState = worker.pendingInitialPrompt ? "running" : "idle";
 				worker.resolveReady();
 				if (rotated || nameChanged) {
-					this.#saveCatalog();
+					this.#persistSessionNow(session);
 					this.#notifyRelayUpsert(session, nameChanged);
+				} else {
+					this.#scheduleCatalogFlush(session);
 				}
 				this.#options.onChanged?.();
 				this.#broadcastStatus(session, msg.availableCommands);
@@ -1976,11 +2396,21 @@ export class AgentManager {
 					worker.pendingInitialPrompt = false;
 				}
 				if (msg.event.type === "processes_state" && Array.isArray(msg.event.processes)) {
+					const activeServicePids = new Set<number>();
 					for (const proc of msg.event.processes) {
-						if (proc && typeof proc === "object" && proc.kind === "service" && typeof proc.pid === "number") {
-							session.servicePids.add(proc.pid);
+						if (
+							proc &&
+							typeof proc === "object" &&
+							proc.kind === "service" &&
+							typeof proc.pid === "number" &&
+							proc.status !== "exited" &&
+							proc.status !== "stopped" &&
+							proc.status !== "killed"
+						) {
+							activeServicePids.add(proc.pid);
 						}
 					}
+					session.servicePids = activeServicePids;
 				}
 				if (msg.event.type === "orchestration_state") {
 					const snap = msg.event.snapshot as { sessionId?: string; board?: { cards?: OrchestrationBoardCard[] } } | undefined;
@@ -2021,7 +2451,11 @@ export class AgentManager {
 					this.#notifyRunWaitersIdle(session.record.agentId);
 					this.#checkDrainWaiters();
 				}
-				this.#saveCatalog();
+				if (prev !== next || rotated || nameChanged) {
+					this.#persistSessionNow(session);
+				} else {
+					this.#scheduleCatalogFlush(session);
+				}
 				if (prev !== next || nameChanged) this.#options.onChanged?.();
 				if (rotated || nameChanged) this.#notifyRelayUpsert(session, true);
 				this.#broadcastStatus(session, msg.availableCommands);
@@ -2050,7 +2484,7 @@ export class AgentManager {
 					if (typeof msg.data.model === "string") session.record.model = msg.data.model;
 					if (typeof msg.data.thinking === "string") session.record.thinking = msg.data.thinking;
 					if (isServiceTier(msg.data.serviceTier)) session.record.serviceTier = msg.data.serviceTier;
-					this.#saveCatalog();
+					this.#persistSessionNow(session);
 					if (rotated) this.#notifyRelayUpsert(session, true);
 				}
 				pending.resolve({ command: pending.command ?? "", ...(msg.data ? { data: msg.data } : {}) });
@@ -2272,6 +2706,16 @@ export class AgentManager {
 
 		if (session.worker !== worker) return;
 		session.worker = undefined;
+		// Prune dead detached service PIDs so exited PIDs cannot accumulate or collide on OS PID reuse.
+		for (const pid of [...session.servicePids]) {
+			try {
+				process.kill(pid, 0);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code === "ESRCH") {
+					session.servicePids.delete(pid);
+				}
+			}
+		}
 
 		if (worker.deleting || worker.hostExitEmitted) {
 			this.#drainHydrationQueue();
@@ -2289,7 +2733,7 @@ export class AgentManager {
 				// Preserve persistent branch modes (`swarm`) on clean hibernation; drop volatile runtime-only modes.
 				session.sessionModes = !isPrewarmExit && session.sessionModes.includes("swarm") ? ["swarm"] : [];
 			}
-			this.#saveCatalog();
+			this.#persistSessionNow(session);
 			this.#broadcastStatus(session);
 			this.#options.onChanged?.();
 			this.#drainHydrationQueue();
@@ -2339,13 +2783,82 @@ export class AgentManager {
 
 	#deliverEvent(session: ManagedSession, event: AgentEventPayload): void {
 		const seq = ++session.eventSeq;
-		const frame: NodeEvent = {
+		let hasOpenPeer = false;
+		for (const peer of session.attachments) {
+			if (!peer.closed) {
+				hasOpenPeer = true;
+				break;
+			}
+		}
+		if (!hasOpenPeer) return;
+
+		let safeEvent = event;
+		let frame: NodeEvent = {
 			type: "agent.event",
 			agentId: session.record.agentId,
 			generation: session.record.generation,
 			seq,
-			event,
+			event: safeEvent,
 		};
+		// Fast-path small streaming deltas so the 60 Hz token path avoids double JSON.stringify.
+		const safeRecord = safeEvent as Record<string, unknown>;
+		const isGuaranteedSmallDelta =
+			safeEvent.type === "message_update" &&
+			typeof safeEvent.delta === "string" &&
+			safeEvent.delta.length < 32_768 &&
+			Object.keys(safeRecord).every((k) => {
+				if (k === "delta") return true;
+				const v = safeRecord[k];
+				return (
+					v === null ||
+					v === undefined ||
+					typeof v === "number" ||
+					typeof v === "boolean" ||
+					(typeof v === "string" && v.length <= 512)
+				);
+			});
+		let wireBytes = isGuaranteedSmallDelta ? 0 : Buffer.byteLength(JSON.stringify(frame), "utf8");
+		if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
+			if (safeEvent.type === "entry_appended" && safeEvent.entry && typeof safeEvent.entry === "object") {
+				const rawEntry = safeEvent.entry as { id?: unknown; type?: unknown; parentId?: unknown };
+				if (typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const rawEntryJson = JSON.stringify(rawEntry);
+					safeEvent = {
+						type: "entry_appended",
+						agentId: session.record.agentId,
+						entry: makeOversizedEntryStub(
+							rawEntry.id,
+							rawEntry.type,
+							typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
+							rawEntryJson,
+							Buffer.byteLength(rawEntryJson, "utf8"),
+						),
+					};
+				}
+			} else if (safeEvent.type === "extension_error" || safeEvent.type === "error" || safeEvent.type === "notify") {
+				safeEvent = {
+					type: safeEvent.type,
+					agentId: session.record.agentId,
+					...(typeof safeEvent.error === "string" ? { error: `${safeEvent.error.slice(0, 4096)}…` } : {}),
+					...(typeof safeEvent.message === "string" ? { message: `${safeEvent.message.slice(0, 4096)}…` } : {}),
+					...(typeof safeEvent.level === "string" ? { level: safeEvent.level } : {}),
+				};
+			}
+			frame = {
+				type: "agent.event",
+				agentId: session.record.agentId,
+				generation: session.record.generation,
+				seq,
+				event: safeEvent,
+			};
+			wireBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
+			if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
+				this.#options.log(
+					`dropped oversized agent.event (${safeEvent.type}, ${wireBytes} bytes > ${MAX_AGENT_EVENT_WIRE_BYTES}) for ${session.record.agentId} to protect shared E2E channel`,
+				);
+				return;
+			}
+		}
 		for (const peer of session.attachments) {
 			if (!peer.closed) peer.send(frame);
 		}
@@ -2386,7 +2899,10 @@ export class AgentManager {
 			setup.onFailCleanup?.();
 			throw new NodeError("conflict", `agent ${setup.agentId} already exists`);
 		}
-		if (this.#sessions.size >= this.maxCatalogAgents) {
+		const isAutoBot = isAutomatedBotRecord({ kind: setup.kind, botTriggerKind: setup.extraRecord.botTriggerKind });
+		if (isAutoBot) {
+			this.pruneAutomatedBotSessions(Math.max(0, MAX_COMPLETED_AUTOMATED_BOT_RUNS - 1));
+		} else if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			setup.onFailCleanup?.();
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -2420,7 +2936,7 @@ export class AgentManager {
 		this.#sessions.set(setup.agentId, session);
 		this.#recordSessionLink(session, setup.sessionId);
 		if (attached && peer) session.attachments.add(peer);
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 
 		const broadcastCreated = (info: AgentInfo) => {
 			this.#options.broadcast(
@@ -2461,8 +2977,10 @@ export class AgentManager {
 			this.#sessions.delete(setup.agentId);
 			this.#bySessionId.delete(setup.sessionId);
 			this.#sessionIndex.delete(setup.sessionId);
+			this.#markSessionDeleted(setup.agentId);
+			this.#markIndexDeleted(setup.sessionId);
 			setup.onFailCleanup?.();
-			this.#saveCatalog();
+			this.#flushDirtyCatalog();
 			throw error;
 		}
 
@@ -2508,7 +3026,7 @@ export class AgentManager {
 		if (base.agentId && this.#sessions.has(base.agentId)) {
 			throw new NodeError("conflict", `agent ${base.agentId} already exists`);
 		}
-		if (this.#sessions.size >= this.maxCatalogAgents) {
+		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		const cwd = profile.cwd;
@@ -2575,7 +3093,9 @@ export class AgentManager {
 		if (params.agentId && this.#sessions.has(params.agentId)) {
 			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
 		}
-		if (this.#sessions.size >= this.maxCatalogAgents) {
+		const resolvedTriggerKind = params.botTriggerKind ?? params.botMetadata.triggerKind;
+		const isAutoBot = resolvedTriggerKind !== undefined && resolvedTriggerKind !== "chat";
+		if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		if (!params.allowManagedBotWorkspace) {
@@ -2597,7 +3117,6 @@ export class AgentManager {
 		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
 
 		const realCwd = safeRealpath(params.cwd);
-		const resolvedTriggerKind = params.botTriggerKind ?? params.botMetadata.triggerKind;
 		return this.#spawnSession(
 			peer,
 			{
@@ -2641,7 +3160,7 @@ export class AgentManager {
 		if (params.agentId && this.#sessions.has(params.agentId)) {
 			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
 		}
-		if (this.#sessions.size >= this.maxCatalogAgents) {
+		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		ensureDirs(this.#options.paths);
@@ -2714,7 +3233,7 @@ export class AgentManager {
 				if (session.record.runState !== "hibernated") {
 					session.record.runState = "hibernated";
 					session.record.updatedAt = Date.now();
-					this.#saveCatalog();
+					this.#persistSessionNow(session);
 					this.#broadcastStatus(session);
 				}
 			}
@@ -2786,7 +3305,7 @@ export class AgentManager {
 		const nextTools = normalizeConversationTools(tools);
 		session.record.conversationTools = nextTools;
 		session.record.updatedAt = Date.now();
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 
 		const worker = session.worker;
 		const workerLive = isWorkerActive(worker, true);
@@ -2839,10 +3358,26 @@ export class AgentManager {
 		return session;
 	}
 
-	attach(
+	#indexLineageFromIndex(index: SessionFileIndex): void {
+		if (!index.headerId) return;
+		let added = false;
+		if (index.parentSession && index.parentSession !== index.headerId) {
+			this.#markLineageEdge(index.parentSession, index.headerId, index.filePath);
+			added = true;
+		}
+		for (const edge of index.links) {
+			if (edge.childId && edge.childId !== index.headerId) {
+				this.#markLineageEdge(index.headerId, edge.childId, edge.childFile);
+				added = true;
+			}
+		}
+		if (added) this.#scheduleCatalogFlush();
+	}
+
+	async attach(
 		peer: AgentPeer,
 		params: { agentId: string; afterEntryId?: string; limit?: number },
-	): {
+	): Promise<{
 		generation: number;
 		sessionId: string;
 		leafId: string | null;
@@ -2853,49 +3388,42 @@ export class AgentManager {
 		pendingRequests: PendingAgentUIRequest[];
 		agent: AgentInfo;
 		availableCommands?: AgentSlashCommand[];
-	} {
+	}> {
 		const session = this.#requireAgent(params.agentId);
 		const limit = Math.min(Math.max(1, params.limit ?? 200), LIMITS.maxAgentPageLimit);
-		const parsed = session.record.sessionFile ? readSessionEntriesFromFile(session.record.sessionFile) : { entries: [], byId: new Map() };
-		const branch = buildBranchOrder(parsed, session.record.leafId);
-		const latestLeaf = branch.at(-1)?.id ?? session.record.leafId ?? null;
-		session.record.leafId = latestLeaf;
-		if (!session.record.name && parsed.entries.length > 0) {
-			const fileName = readSessionNameFromParsedEntries(parsed.entries);
-			if (fileName && this.#applySessionName(session, fileName)) {
-				this.#saveCatalog();
-				this.#notifyRelayUpsert(session, true);
-			}
-		}
-		if (!session.worker && session.record.kind !== "conversation") {
-			if (readPersistedSwarmModeFromBranch(branch)) {
-				session.sessionModes = ["swarm"];
-			} else if (session.sessionModes?.includes("swarm")) {
-				session.sessionModes = session.sessionModes.filter((m) => m !== "swarm");
-			}
-		}
-
-		let slice: ParsedSessionEntry[];
+		let entries: AgentAttachEntry[] = [];
 		let hasMoreBefore = false;
 		let resync = false;
+		let latestLeaf = session.record.leafId ?? null;
 
-		if (params.afterEntryId) {
-			const idx = branch.findIndex((item) => item.id === params.afterEntryId);
-			if (idx >= 0) {
-				slice = branch.slice(idx + 1);
-				hasMoreBefore = false;
-				resync = false;
-			} else {
-				resync = true;
-				hasMoreBefore = branch.length > limit;
-				slice = branch.slice(Math.max(0, branch.length - limit));
+		if (session.record.sessionFile) {
+			const result = await readSessionBranchSliceAsync(session.record.sessionFile, session.record.leafId, {
+				limit,
+				...(params.afterEntryId !== undefined ? { afterEntryId: params.afterEntryId } : {}),
+			});
+			this.#indexLineageFromIndex(result.index);
+			latestLeaf = result.branch.at(-1)?.id ?? session.record.leafId ?? null;
+			session.record.leafId = latestLeaf;
+			if (!session.record.name && typeof result.index.sessionName === "string") {
+				if (this.#applySessionName(session, result.index.sessionName)) {
+					this.#persistSessionNow(session);
+					this.#notifyRelayUpsert(session, true);
+				}
 			}
-		} else {
-			hasMoreBefore = branch.length > limit;
-			slice = branch.slice(Math.max(0, branch.length - limit));
+			if (!session.worker && session.record.kind !== "conversation") {
+				if (readPersistedSwarmModeFromIndexedBranch(result.branch)) {
+					session.sessionModes = ["swarm"];
+				} else if (session.sessionModes?.includes("swarm")) {
+					session.sessionModes = session.sessionModes.filter((m) => m !== "swarm");
+				}
+			}
+			entries = result.entries;
+			hasMoreBefore = result.hasMoreBefore;
+			resync = result.resync;
+		} else if (params.afterEntryId) {
+			resync = true;
 		}
 
-		const entries: AgentAttachEntry[] = slice.map((item) => item.stub ?? item.parsed!);
 		session.attachments.add(peer);
 
 		return {
@@ -2912,36 +3440,40 @@ export class AgentManager {
 		};
 	}
 
-	entries(params: { agentId: string; beforeEntryId: string; limit: number }): {
+	async entries(params: { agentId: string; beforeEntryId: string; limit: number }): Promise<{
 		generation: number;
 		sessionId: string;
 		entries: AgentAttachEntry[];
 		hasMoreBefore: boolean;
-	} {
+	}> {
 		const session = this.#requireAgent(params.agentId);
 		const limit = Math.min(Math.max(1, params.limit), LIMITS.maxAgentPageLimit);
-		const parsed = session.record.sessionFile ? readSessionEntriesFromFile(session.record.sessionFile) : { entries: [], byId: new Map() };
-		const branch = buildBranchOrder(parsed, session.record.leafId);
-		const idx = branch.findIndex((item) => item.id === params.beforeEntryId);
-		if (idx < 0) throw new NodeError("not_found", `entry ${params.beforeEntryId} not found in session ${session.record.sessionId}`);
-		const start = Math.max(0, idx - limit);
-		const slice = branch.slice(start, idx);
+		if (!session.record.sessionFile) {
+			throw new NodeError("not_found", `entry ${params.beforeEntryId} not found in session ${session.record.sessionId}`);
+		}
+		const result = await readSessionBranchSliceAsync(session.record.sessionFile, session.record.leafId, {
+			limit,
+			beforeEntryId: params.beforeEntryId,
+		});
+		if (!result.branch.some((item) => item.id === params.beforeEntryId)) {
+			throw new NodeError("not_found", `entry ${params.beforeEntryId} not found in session ${session.record.sessionId}`);
+		}
 		return {
 			generation: session.record.generation,
 			sessionId: session.record.sessionId,
-			entries: slice.map((item) => item.stub ?? item.parsed!),
-			hasMoreBefore: start > 0,
+			entries: result.entries,
+			hasMoreBefore: result.hasMoreBefore,
 		};
 	}
 
-	entryRead(params: { agentId: string; entryId: string; offset: number; length: number }): {
+	async entryRead(params: { agentId: string; entryId: string; offset: number; length: number }): Promise<{
 		entryId: string;
 		offset: number;
 		byteLength: number;
 		data: string;
 		encoding: "utf8";
 		eof: boolean;
-	} {
+	}> {
 		if (params.length <= 0 || params.length > LIMITS.maxEntryReadBytes) {
 			throw new NodeError("too_large", `entry_read length must be in 1..${LIMITS.maxEntryReadBytes}`);
 		}
@@ -2950,10 +3482,8 @@ export class AgentManager {
 		if (!session.record.sessionFile || !existsSync(session.record.sessionFile)) {
 			throw new NodeError("not_found", `session file not found for agent ${params.agentId}`);
 		}
-		const parsed = readSessionEntriesFromFile(session.record.sessionFile);
-		const entry = parsed.byId.get(params.entryId);
-		if (!entry) throw new NodeError("not_found", `entry ${params.entryId} not found`);
-		const chunk = sliceUtf8Chunk(entry.rawLine, params.offset, params.length);
+		const chunk = await readSessionEntryChunkAsync(session.record.sessionFile, params.entryId, params.offset, params.length);
+		if (!chunk) throw new NodeError("not_found", `entry ${params.entryId} not found`);
 		return {
 			entryId: params.entryId,
 			offset: params.offset,
@@ -3037,7 +3567,7 @@ export class AgentManager {
 				data = { serviceTier: session.record.serviceTier };
 			}
 			session.record.updatedAt = Date.now();
-			this.#saveCatalog();
+			this.#persistSessionNow(session);
 			const info = this.#info(session);
 			this.#options.broadcast({ type: "agent.status", agent: info });
 			return { response: { command: command.type, data }, agent: info };
@@ -3106,7 +3636,7 @@ export class AgentManager {
 		session.record.archived = params.archived;
 		if (params.pinned !== undefined) session.record.pinned = params.pinned;
 		session.record.updatedAt = Date.now();
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 		this.#options.relayBridge?.onAgentUpsert?.(this.#recordSnapshot(session));
 		if (normalizeAgentKind(session.record.kind) === "agent") {
 			this.#options.relayBridge?.onSessionArchived?.(session.record.sessionId, session.record.archived, session.record.pinned);
@@ -3142,7 +3672,7 @@ export class AgentManager {
 
 		// Resolve exact JSONL file for `sessionId` (never blindly using a newer rotated session's file!)
 		let sessionFile: string | undefined;
-		if (indexed?.sessionFile && existsSync(indexed.sessionFile) && readSessionFileHeader(indexed.sessionFile)?.id === sessionId) {
+		if (indexed?.sessionFile && existsSync(indexed.sessionFile) && (await readSessionFileHeaderAsync(indexed.sessionFile))?.id === sessionId) {
 			sessionFile = indexed.sessionFile;
 		}
 		if (
@@ -3150,33 +3680,35 @@ export class AgentManager {
 			session?.record.sessionId === sessionId &&
 			session.record.sessionFile &&
 			existsSync(session.record.sessionFile) &&
-			readSessionFileHeader(session.record.sessionFile)?.id === sessionId
+			(await readSessionFileHeaderAsync(session.record.sessionFile))?.id === sessionId
 		) {
 			sessionFile = session.record.sessionFile;
 		}
 		if (!sessionFile) {
-			sessionFile = this.#findSessionFileById(sessionId);
+			sessionFile = await this.#findSessionFileByIdAsync(sessionId);
 		}
 		if (!sessionFile || !existsSync(sessionFile)) {
 			throw new NodeError("origin_unavailable", `session ${sessionId} file is missing on this node`);
 		}
-		const header = readSessionFileHeader(sessionFile);
+		const header = await readSessionFileHeaderAsync(sessionFile);
 		if (!header || header.id !== sessionId) {
 			throw new NodeError("origin_unavailable", `session ${sessionId} JSONL header is missing or mismatched`);
 		}
+		const fileIndex = await readSessionFileIndexAsync(sessionFile);
+		this.#indexLineageFromIndex(fileIndex);
+		const resumedName = typeof fileIndex.sessionName === "string" ? fileIndex.sessionName : undefined;
 
 		if (!session) {
-			if (this.#sessions.size >= this.maxCatalogAgents) {
+			if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 				throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 			}
 			const inConvDir = inside(sessionFile, this.#options.paths.conversationsDir);
-			const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : readSessionKindFromFile(sessionFile) ?? "agent");
+			const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : fileIndex.kind ?? "agent");
 			const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : kind === "conversation" ? dirname(sessionFile) : this.#options.paths.home;
 			const realCwd = safeRealpath(cwd);
 			const agentId = indexed?.agentId ?? newId();
 			const now = Date.now();
 			const project = kind === "agent" ? await resolveDirectoryProjectIdentity(realCwd, this.#nodeId()) : undefined;
-			const resumedName = readSessionNameFromFile(sessionFile);
 			const record: CatalogAgentRecord = {
 				agentId,
 				sessionId,
@@ -3214,7 +3746,7 @@ export class AgentManager {
 			}
 			this.#recordSessionLink(session, sessionId, sessionFile);
 			if (switchingSession || !session.record.name) {
-				this.#applySessionName(session, readSessionNameFromFile(sessionFile) ?? null);
+				this.#applySessionName(session, resumedName ?? null);
 			}
 			session.record.archived = false;
 			session.record.updatedAt = Date.now();
@@ -3227,7 +3759,7 @@ export class AgentManager {
 			}
 		}
 
-		this.#saveCatalog();
+		this.#persistSessionNow(session);
 		await this.#ensureHydrated(session);
 		const info = this.#info(session);
 		this.#options.broadcast({ type: "agent.status", agent: info });
@@ -3241,63 +3773,114 @@ export class AgentManager {
 	 * idempotently, removes catalog records, and notifies Relay.
 	 */
 	async delete(sessionId: string): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }> {
-		const lineage = this.#collectLineageFiles(sessionId);
-		const targetSessionIds = new Set<string>([sessionId, ...lineage.sessionIds]);
+		const [res] = await this.#deleteBatch([sessionId]);
+		return res ?? { sessionId, deleted: true, deletedFiles: 0 };
+	}
+
+	/**
+	 * Drains `pending_deletes` pushed by the hub on `NodeSocket` connect (RFC-004 §3.3.2)
+	 * in a single batched pass (at most one lineage disk scan, one spool walk, and one SQLite transaction).
+	 */
+	async drainPendingDeletes(sessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
+		const validIds = sessionIds.filter((sid): sid is string => typeof sid === "string" && sid.length > 0);
+		if (validIds.length === 0) return [];
+		return this.#deleteBatch(validIds);
+	}
+
+	async #deleteBatch(rootSessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
+		const lineageGraph = await this.#buildLineageGraphAsync(rootSessionIds);
+		const allDeletedSessionIds = new Set<string>();
 		const removedConversationDirs = new Set<string>();
+		const results: { sessionId: string; deleted: boolean; deletedFiles: number }[] = [];
 
-		// Kill live workers & services for any session in the lineage
-		for (const sid of [...targetSessionIds]) {
-			const session = this.#resolveSessionBySid(sid);
-			if (!session) {
-				this.#sessionIndex.delete(sid);
-				continue;
+		for (const rootSessionId of rootSessionIds) {
+			const targetSessionIds = new Set<string>([rootSessionId]);
+			const targetFiles = new Set<string>();
+			const queue = [rootSessionId];
+			while (queue.length > 0) {
+				const current = queue.shift()!;
+				const f = lineageGraph.fileById.get(current);
+				if (f) targetFiles.add(f);
+				for (const kid of lineageGraph.childrenByParent.get(current) ?? []) {
+					if (!targetSessionIds.has(kid)) {
+						targetSessionIds.add(kid);
+						queue.push(kid);
+					}
+				}
 			}
-			if (session.worker) {
-				session.worker.deleting = true;
-				killChild(session.worker.child);
-				session.worker = undefined;
+
+			for (const s of this.#sessions.values()) {
+				if (s.record.rootSessionId === rootSessionId || targetSessionIds.has(s.record.sessionId)) {
+					targetSessionIds.add(s.record.sessionId);
+					if (s.record.sessionFile) targetFiles.add(s.record.sessionFile);
+				}
 			}
-			for (const pid of session.servicePids) {
+
+			// Kill live workers & services for any session in the lineage
+			for (const sid of [...targetSessionIds]) {
+				const session = this.#resolveSessionBySid(sid);
+				if (!session) {
+					if (this.#sessionIndex.delete(sid)) this.#markIndexDeleted(sid);
+					this.#deletedLineageSids.add(sid);
+					continue;
+				}
+				if (session.worker) {
+					session.worker.deleting = true;
+					killChild(session.worker.child);
+					session.worker = undefined;
+				}
+				for (const pid of session.servicePids) {
+					try {
+						process.kill(pid, "SIGTERM");
+					} catch {
+						/* gone */
+					}
+				}
+				session.servicePids.clear();
+				const allAgentSessionIds = normalizeSessionIds(
+					session.record.rootSessionId,
+					session.record.sessionId,
+					session.record.sessionIds,
+				);
+				for (const linkedSid of allAgentSessionIds) {
+					targetSessionIds.add(linkedSid);
+					const entry = this.#sessionIndex.get(linkedSid);
+					if (entry?.sessionFile) targetFiles.add(entry.sessionFile);
+					this.#bySessionId.delete(linkedSid);
+					if (this.#sessionIndex.delete(linkedSid)) this.#markIndexDeleted(linkedSid);
+					this.#deletedLineageSids.add(linkedSid);
+					this.#options.relayBridge?.onSessionDeleted?.(linkedSid);
+				}
+				if (session.record.sessionFile) targetFiles.add(session.record.sessionFile);
+				if (session.record.kind === "conversation" && inside(session.record.cwd, this.#options.paths.conversationsDir)) {
+					removedConversationDirs.add(session.record.cwd);
+				}
+				this.#sessions.delete(session.record.agentId);
+				this.#markSessionDeleted(session.record.agentId);
+				this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
+				this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
+			}
+
+			for (const sid of targetSessionIds) {
+				allDeletedSessionIds.add(sid);
+				this.#deletedLineageSids.add(sid);
+			}
+
+			let deletedFiles = 0;
+			for (const filePath of targetFiles) {
+				invalidateSessionFileIndex(filePath);
 				try {
-					process.kill(pid, "SIGTERM");
+					if (existsSync(filePath)) {
+						unlinkSync(filePath);
+						deletedFiles++;
+					}
 				} catch {
-					/* gone */
+					/* idempotent */
 				}
 			}
-			session.servicePids.clear();
-			const allAgentSessionIds = normalizeSessionIds(
-				session.record.rootSessionId,
-				session.record.sessionId,
-				session.record.sessionIds,
-			);
-			for (const linkedSid of allAgentSessionIds) {
-				targetSessionIds.add(linkedSid);
-				const entry = this.#sessionIndex.get(linkedSid);
-				if (entry?.sessionFile) lineage.files.add(entry.sessionFile);
-				this.#bySessionId.delete(linkedSid);
-				this.#sessionIndex.delete(linkedSid);
-				this.#options.relayBridge?.onSessionDeleted?.(linkedSid);
-			}
-			if (session.record.sessionFile) lineage.files.add(session.record.sessionFile);
-			if (session.record.kind === "conversation" && inside(session.record.cwd, this.#options.paths.conversationsDir)) {
-				removedConversationDirs.add(session.record.cwd);
-			}
-			this.#sessions.delete(session.record.agentId);
-			this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
-			this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
+			results.push({ sessionId: rootSessionId, deleted: true, deletedFiles });
 		}
 
-		let deletedFiles = 0;
-		for (const filePath of lineage.files) {
-			try {
-				if (existsSync(filePath)) {
-					unlinkSync(filePath);
-					deletedFiles++;
-				}
-			} catch {
-				/* idempotent */
-			}
-		}
 		for (const convDir of removedConversationDirs) {
 			try {
 				if (existsSync(convDir) && readdirSync(convDir).length === 0) {
@@ -3308,22 +3891,12 @@ export class AgentManager {
 			}
 		}
 
-		// Purge spool cursors under $PIKA_NODE_HOME/pika/ matching any deleted session id
-		this.#purgeSpoolCursors(targetSessionIds);
-		this.#saveCatalog();
+		// Purge spool cursors in ONE pass for the entire batch
+		this.#purgeSpoolCursors(allDeletedSessionIds);
+		this.#flushDirtyCatalog();
 		this.#options.onChanged?.();
 		this.#drainHydrationQueue();
 
-		return { sessionId, deleted: true, deletedFiles };
-	}
-
-	/** Drains `pending_deletes` pushed by the hub on `NodeSocket` connect (RFC-004 §3.3.2). */
-	async drainPendingDeletes(sessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
-		const results: { sessionId: string; deleted: boolean; deletedFiles: number }[] = [];
-		for (const sid of sessionIds) {
-			if (typeof sid !== "string" || !sid) continue;
-			results.push(await this.delete(sid));
-		}
 		return results;
 	}
 
@@ -3339,7 +3912,7 @@ export class AgentManager {
 			if (session.record.runState === "queued" || session.record.runState === "running") {
 				session.record.runState = "interrupted";
 				session.record.updatedAt = Date.now();
-				this.#saveCatalog();
+				this.#persistSessionNow(session);
 				this.#broadcastStatus(session);
 				this.#options.onChanged?.();
 			}
@@ -3455,7 +4028,8 @@ export class AgentManager {
 		if (this.#ownsFffHost) {
 			await this.#fffHost.dispose();
 		}
-		this.#saveCatalog();
+		this.#flushDirtyCatalog();
+		this.#clearPreparedStatements();
 		if (this.#db) {
 			try {
 				this.#db.close();
@@ -3481,25 +4055,20 @@ export class AgentManager {
 		return out;
 	}
 
-	#findSessionFileById(sessionId: string): string | undefined {
+	async #findSessionFileByIdAsync(sessionId: string): Promise<string | undefined> {
 		for (const file of this.#allSessionJsonlFiles()) {
-			if (readSessionFileHeader(file)?.id === sessionId) return file;
+			if ((await readSessionFileHeaderAsync(file))?.id === sessionId) return file;
 		}
 		return undefined;
 	}
 
-	#collectLineageFiles(rootSessionId: string): { sessionIds: Set<string>; files: Set<string> } {
-		const files = new Set<string>();
-		const sessionIds = new Set<string>([rootSessionId]);
-		const allFiles = this.#allSessionJsonlFiles();
-
-		const rootSession = this.#bySessionId.get(rootSessionId);
-		if (rootSession?.record.sessionFile) files.add(rootSession.record.sessionFile);
-
+	async #buildLineageGraphAsync(
+		rootSessionIds: readonly string[],
+	): Promise<{ fileById: Map<string, string>; childrenByParent: Map<string, Set<string>> }> {
 		const fileById = new Map<string, string>();
 		const childrenByParent = new Map<string, Set<string>>();
-		const fileToId = new Map<string, string>();
 		const addChild = (parentId: string, childId: string) => {
+			if (!parentId || !childId || parentId === childId) return;
 			let set = childrenByParent.get(parentId);
 			if (!set) {
 				set = new Set();
@@ -3508,42 +4077,71 @@ export class AgentManager {
 			set.add(childId);
 		};
 
-		for (const file of allFiles) {
-			const header = readSessionFileHeader(file);
-			if (!header) continue;
+		// 1. Seed from in-memory catalog & session index
+		for (const [sid, entry] of this.#sessionIndex.entries()) {
+			if (entry.sessionFile) fileById.set(sid, entry.sessionFile);
+		}
+		for (const s of this.#sessions.values()) {
+			if (s.record.sessionFile) fileById.set(s.record.sessionId, s.record.sessionFile);
+			const sids = normalizeSessionIds(s.record.rootSessionId, s.record.sessionId, s.record.sessionIds);
+			for (const sid of sids) {
+				if (sid !== s.record.rootSessionId) addChild(s.record.rootSessionId, sid);
+			}
+		}
+
+		// 2. Seed from persistent `session_lineage` SQLite index (breadth-first expansion for requested roots)
+		const db = this.#openDb(false);
+		if (db) {
+			try {
+				this.#ensureStatements(db);
+				const visited = new Set<string>();
+				const queue = [...rootSessionIds];
+				while (queue.length > 0) {
+					const parent = queue.shift()!;
+					if (visited.has(parent)) continue;
+					visited.add(parent);
+					const rows = this.#stmtSelectLineageByParent!.all(parent) as Array<{
+						child_session_id?: string;
+						child_file?: string | null;
+					}>;
+					for (const row of rows) {
+						if (!row.child_session_id) continue;
+						addChild(parent, row.child_session_id);
+						if (row.child_file) fileById.set(row.child_session_id, row.child_file);
+						if (!visited.has(row.child_session_id)) queue.push(row.child_session_id);
+					}
+				}
+			} catch {
+				/* fallback to disk scan below */
+			}
+		}
+
+		// 3. Single-pass bounded-concurrency streaming disk scan (discovers externally created subagent/child files once for the whole batch)
+		const allFiles = this.#allSessionJsonlFiles();
+		const fileToId = new Map<string, string>();
+		const pendingParentFiles: Array<{ parentFile: string; childId: string }> = [];
+		await mapLimit(allFiles, DELETE_SCAN_CONCURRENCY, async (file) => {
+			const { header, links } = await readSessionHeaderAndLinksAsync(file);
+			if (!header) return;
 			fileById.set(header.id, file);
 			fileToId.set(file, header.id);
 			if (header.parentSession) {
-				const parentId = fileToId.get(header.parentSession) ?? readSessionFileHeader(header.parentSession)?.id ?? header.parentSession;
-				addChild(parentId, header.id);
+				pendingParentFiles.push({ parentFile: header.parentSession, childId: header.id });
 			}
-			for (const edge of readSessionLinksFromFile(file)) {
+			for (const edge of links) {
 				addChild(header.id, edge.childId);
 				if (edge.childFile) fileById.set(edge.childId, edge.childFile);
 			}
-		}
-
-		const queue = [rootSessionId];
-		while (queue.length > 0) {
-			const current = queue.shift()!;
-			const f = fileById.get(current);
-			if (f) files.add(f);
-			for (const kid of childrenByParent.get(current) ?? []) {
-				if (!sessionIds.has(kid)) {
-					sessionIds.add(kid);
-					queue.push(kid);
-				}
+		});
+		for (const { parentFile, childId } of pendingParentFiles) {
+			let parentId = fileToId.get(parentFile);
+			if (!parentId && existsSync(parentFile)) {
+				parentId = (await readSessionFileHeaderAsync(parentFile))?.id;
 			}
+			addChild(parentId ?? parentFile, childId);
 		}
 
-		for (const s of this.#sessions.values()) {
-			if (s.record.rootSessionId === rootSessionId || sessionIds.has(s.record.sessionId)) {
-				sessionIds.add(s.record.sessionId);
-				if (s.record.sessionFile) files.add(s.record.sessionFile);
-			}
-		}
-
-		return { sessionIds, files };
+		return { fileById, childrenByParent };
 	}
 
 	#purgeSpoolCursors(sessionIds: Set<string>): void {

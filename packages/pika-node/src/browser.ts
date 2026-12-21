@@ -8,6 +8,7 @@
  * takeover privacy via atomic `$PIKA_NODE_HOME/run/leases/browser-<sessionId>.json` lease files.
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type BrowserInputEvent,
@@ -28,6 +29,7 @@ export const BROWSER_LEASE_TTL_MS = 5 * 60_000;
 export const BROWSER_LEASE_DRAIN_MS = 3_000;
 export const BROWSER_ACK_TIMEOUT_MS = 1_500;
 export const BROWSER_VIEWER_CREDITS = 2;
+const BROWSER_LEASE_DISK_REFRESH_MS = 15_000;
 
 const MAX_BROWSER_FPS = 12;
 const MIN_FRAME_INTERVAL_MS = Math.ceil(1_000 / MAX_BROWSER_FPS);
@@ -127,6 +129,9 @@ interface ActiveLease {
 	readyForInput: boolean;
 	nonce: number;
 	expiryTimer: NodeJS.Timeout | undefined;
+	lastDiskWriteAt: number;
+	diskRefreshTimer: NodeJS.Timeout | undefined;
+	diskWriteInFlight: boolean;
 }
 
 function sanitizeLeaseSegment(raw: string): string {
@@ -774,6 +779,9 @@ export class BrowserManager {
 		if (existing?.expiryTimer !== undefined) {
 			clearTimeout(existing.expiryTimer);
 		}
+		if (existing?.diskRefreshTimer !== undefined) {
+			clearTimeout(existing.diskRefreshTimer);
+		}
 
 		const now = Date.now();
 		const expiresAt = now + BROWSER_LEASE_TTL_MS;
@@ -800,6 +808,9 @@ export class BrowserManager {
 			readyForInput: false,
 			nonce,
 			expiryTimer: undefined,
+			lastDiskWriteAt: now,
+			diskRefreshTimer: undefined,
+			diskWriteInFlight: false,
 		};
 		this.#leases.set(sessionId, lease);
 
@@ -1076,13 +1087,56 @@ export class BrowserManager {
 	}
 
 	#refreshLeaseActivity(lease: ActiveLease): void {
-		const nextExpiry = Date.now() + BROWSER_LEASE_TTL_MS;
+		const now = Date.now();
+		const nextExpiry = now + BROWSER_LEASE_TTL_MS;
 		lease.record = {
 			...lease.record,
 			expiresAt: nextExpiry,
 		};
-		writeAtomic(lease.leasePath, `${JSON.stringify(lease.record, null, 2)}\n`, 0o600);
 		this.#armLeaseExpiry(lease);
+		const elapsed = now - lease.lastDiskWriteAt;
+		if (elapsed >= BROWSER_LEASE_DISK_REFRESH_MS) {
+			if (lease.diskRefreshTimer !== undefined) {
+				clearTimeout(lease.diskRefreshTimer);
+				lease.diskRefreshTimer = undefined;
+			}
+			this.#persistLeaseAsync(lease);
+		} else if (lease.diskRefreshTimer === undefined) {
+			const timer = setTimeout(() => {
+				lease.diskRefreshTimer = undefined;
+				const current = this.#leases.get(lease.sessionId);
+				if (current && current.nonce === lease.nonce) {
+					this.#persistLeaseAsync(current);
+				}
+			}, BROWSER_LEASE_DISK_REFRESH_MS - elapsed);
+			timer.unref?.();
+			lease.diskRefreshTimer = timer;
+		}
+	}
+
+	#persistLeaseAsync(lease: ActiveLease): void {
+		if (lease.diskWriteInFlight) return;
+		const current = this.#leases.get(lease.sessionId);
+		if (!current || current.nonce !== lease.nonce) return;
+		lease.diskWriteInFlight = true;
+		lease.lastDiskWriteAt = Date.now();
+		const payload = `${JSON.stringify(lease.record, null, 2)}\n`;
+		const tmp = `${lease.leasePath}.${process.pid}.${lease.nonce}.${lease.lastDiskWriteAt}.tmp`;
+		void (async () => {
+			try {
+				await writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+				const live = this.#leases.get(lease.sessionId);
+				if (!live || live.nonce !== lease.nonce) {
+					await unlink(tmp).catch(() => {});
+					return;
+				}
+				await rename(tmp, lease.leasePath);
+			} catch {
+				await unlink(tmp).catch(() => {});
+			} finally {
+				lease.diskWriteInFlight = false;
+			}
+		})();
 	}
 
 	#releaseLease(sessionId: string, reason: string): void {
@@ -1092,6 +1146,10 @@ export class BrowserManager {
 		if (lease.expiryTimer !== undefined) {
 			clearTimeout(lease.expiryTimer);
 			lease.expiryTimer = undefined;
+		}
+		if (lease.diskRefreshTimer !== undefined) {
+			clearTimeout(lease.diskRefreshTimer);
+			lease.diskRefreshTimer = undefined;
 		}
 		try {
 			rmSync(lease.leasePath, { force: true });

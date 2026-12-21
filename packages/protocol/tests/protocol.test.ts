@@ -1609,3 +1609,33 @@ describe("Unified Orchestration additive wire contract", () => {
 		]);
 	});
 });
+
+describe("base64url fast path", () => {
+	it("round-trips empty, subarray, and large buffers identically and strictly rejects non-canonical inputs", () => {
+		expect(toBase64Url(new Uint8Array(0))).toBe("");
+		expect(fromBase64Url("")).toEqual(new Uint8Array(0));
+
+		// Non-zero byteOffset / byteLength subarrays across all remainder lengths (0, 1, 2)
+		const backing = new Uint8Array(4096);
+		for (let i = 0; i < backing.length; i++) backing[i] = (i * 131 + 17) & 0xff;
+		for (const [offset, len] of [[0, 1], [1, 2], [2, 3], [7, 17], [13, 18], [19, 19], [64, 3000], [511, 3001], [512, 3002]] as const) {
+			const slice = backing.subarray(offset, offset + len);
+			const encoded = toBase64Url(slice);
+			expect(encoded).toMatch(/^[A-Za-z0-9_-]*$/);
+			const decoded = fromBase64Url(encoded);
+			expect(decoded).toBeInstanceOf(Uint8Array);
+			expect(decoded).toEqual(slice);
+		}
+
+		// Reject bad lengths, padding, standard base64 chars, whitespace, and non-zero trailing bits
+		expect(fromBase64Url("A")).toBeUndefined();
+		expect(fromBase64Url("AA==")).toBeUndefined();
+		expect(fromBase64Url("AA+B")).toBeUndefined();
+		expect(fromBase64Url("AA/B")).toBeUndefined();
+		expect(fromBase64Url("AA B")).toBeUndefined();
+		expect(fromBase64Url("AB")).toBeUndefined(); // rem=2, low 4 bits = 0b0001 != 0
+		expect(fromBase64Url("AAB")).toBeUndefined(); // rem=3, low 2 bits = 0b01 != 0
+		expect(fromBase64Url("AA")).toEqual(new Uint8Array([0]));
+		expect(fromBase64Url("AAA")).toEqual(new Uint8Array([0, 0]));
+	});
+});
