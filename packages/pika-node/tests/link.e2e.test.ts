@@ -213,7 +213,7 @@ afterAll(async () => {
 describe("node link through a forwarding server", () => {
     it("connects to /api/node/ws and says hello with its key", async () => {
         expect(server.connectUrl).toBe("/api/node/ws");
-        expect(server.hello).toMatchObject({ type: "hello", version: "0.4.0", protocolVersions: [1] });
+        expect(server.hello).toMatchObject({ type: "hello", version: "0.4.1", protocolVersions: [1] });
         const identity = await loadIdentity(home, false);
         expect(server.hello!.publicKey).toBe(toBase64Url(identity.spki));
         expect(running.link.state).toMatchObject({ state: "online", node: NODE_ID, nodeName: "test-node" });

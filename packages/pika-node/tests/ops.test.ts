@@ -569,6 +569,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			performUpgrade({
 				paths: home,
 				config,
+				currentBuildNumber: 1,
 				releaseUrl: "https://pika.example.com/manifest.json",
 				publisherPublicKey: fx.publicKeyPem,
 				fetchFn: async () => {
@@ -582,6 +583,7 @@ describe("upgrade (RFC-004 §3.1.3)", () => {
 			performUpgrade({
 				paths: home,
 				config,
+				currentBuildNumber: 1,
 				releaseUrl: "https://releases.example.com/manifest.json",
 				publisherPublicKey: fx.publicKeyPem,
 				fetchFn: async (url) => {
