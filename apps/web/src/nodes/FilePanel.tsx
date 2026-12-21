@@ -24,7 +24,7 @@ import { Icon, UI_ICON_STROKE } from "../components/icons";
 import { copyText } from "../lib/clipboard";
 import { BUTTON, Callout, cx, Segmented } from "../components/ui";
 import type { Theme } from "../lib/theme";
-import { CHANGE_GROUPS, changeMode, type Change, type ChangesSnapshot, type ChangesStore } from "./changes";
+import { CHANGE_GROUPS, changeMode, type Change, type ChangeGroup, type ChangesSnapshot, type ChangesStore } from "./changes";
 import { homePath } from "./client";
 import type { CodeEditorSelection, DiffControl } from "./CodeEditor";
 import { sanitize, type DirEntry } from "./contract";
@@ -339,9 +339,14 @@ export function ChangesPanel({
 	onOpen: (change: Change) => void;
 	onRefresh: () => void;
 }) {
+	const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
 	return (
-		<div className="min-h-0 flex-1 overflow-auto" data-changes={root}>
-			{connected ? <ChangesList view={view} home={home} activeKey={activeKey} onOpen={onOpen} onRefresh={onRefresh} /> : <p className="p-3 text-[13px] text-muted">Not connected.</p>}
+		<div ref={setScrollEl} className="min-h-0 flex-1 overflow-auto" data-changes={root}>
+			{connected ? (
+				<ChangesList view={view} home={home} activeKey={activeKey} onOpen={onOpen} onRefresh={onRefresh} scrollEl={scrollEl} />
+			) : (
+				<p className="p-3 text-[13px] text-muted">Not connected.</p>
+			)}
 		</div>
 	);
 }
@@ -958,6 +963,180 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 /** A diff side's label inside a sentence: "the index", but "HEAD". */
 const lowerLabel = (label: string): string => (label === "HEAD" ? label : label.toLowerCase());
 
+export type FlatChangeRow =
+	| { kind: "header"; key: string; group: ChangeGroup; title: string; count: number }
+	| { kind: "item"; key: string; group: ChangeGroup; change: Change; editorKey: string }
+	| { kind: "truncated"; key: string; count: number };
+
+const CHANGES_ROW_HEIGHT = 26;
+const CHANGES_HEADER_HEIGHT = 28;
+const CHANGES_NOTICE_HEIGHT = 36;
+const CHANGES_OVERSCAN = 12;
+
+export function flattenChangesList(view: Extract<ChangesSnapshot, { status: "ready" }>): FlatChangeRow[] {
+	const rows: FlatChangeRow[] = [];
+	for (const [group, title] of CHANGE_GROUPS) {
+		const items = view.groups[group];
+		if (items.length === 0) continue;
+		rows.push({ kind: "header", key: `group:${group}`, group, title, count: items.length });
+		for (const change of items) {
+			const mode = changeMode(change);
+			const editorKey = mode ? `diff:${mode}:${change.path}` : `file:${change.path}`;
+			rows.push({ kind: "item", key: `${group}:${change.path}`, group, change, editorKey });
+		}
+	}
+	if (view.truncated) {
+		rows.push({ kind: "truncated", key: "truncated", count: view.count });
+	}
+	return rows;
+}
+
+function estimateChangeRow(row: FlatChangeRow | undefined): number {
+	if (!row) return CHANGES_ROW_HEIGHT;
+	if (row.kind === "header") return CHANGES_HEADER_HEIGHT;
+	if (row.kind === "truncated") return CHANGES_NOTICE_HEIGHT;
+	return CHANGES_ROW_HEIGHT;
+}
+
+function ChangeRowButton({ change, editorKey, activeKey, onOpen }: { change: Change; editorKey: string; activeKey?: string; onOpen: (change: Change) => void }) {
+	const dir = change.relative.includes("/") ? dirName(change.relative) : "";
+	return (
+		<button
+			type="button"
+			className={cx(
+				"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-60",
+				editorKey === activeKey && "bg-hover font-medium",
+			)}
+			{...tip(change.submodule ? `${sanitize(change.relative)} is a submodule; open it as a project of its own` : sanitize(change.relative))}
+			disabled={change.submodule}
+			aria-current={editorKey === activeKey ? "true" : undefined}
+			onClick={() => onOpen(change)}
+			data-change={change.path}
+			data-change-code={change.code}
+		>
+			<span className="w-3 shrink-0 text-center font-mono text-[11px] text-muted" aria-label={codeName(change.code)}>
+				{change.code}
+			</span>
+			<FileTypeIcon path={change.path} size={13} />
+			<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
+			{dir && <span className="min-w-0 flex-1 truncate text-[11px] text-muted">{sanitize(dir)}</span>}
+		</button>
+	);
+}
+
+function VirtualizedChangesBody({
+	scrollEl,
+	view,
+	activeKey,
+	onOpen,
+}: {
+	scrollEl: HTMLDivElement | null;
+	view: Extract<ChangesSnapshot, { status: "ready" }>;
+	activeKey?: string;
+	onOpen: (change: Change) => void;
+}) {
+	"use no memo";
+	const rows = useMemo(() => flattenChangesList(view), [view]);
+	const mode = useViewportMode(scrollEl);
+	const virtualized = mode === "virtualized";
+
+	const virtualizer = useVirtualizer({
+		count: rows.length,
+		getScrollElement: () => scrollEl,
+		estimateSize: (index) => estimateChangeRow(rows[index]),
+		overscan: CHANGES_OVERSCAN,
+		getItemKey: (index) => rows[index]?.key ?? index,
+		initialOffset: () => scrollEl?.scrollTop ?? 0,
+		observeElementOffset: (instance, cb) => {
+			const el = instance.scrollElement;
+			if (el) {
+				const maxOffset = Math.max(0, el.scrollHeight - el.clientHeight);
+				const current = Math.min(el.scrollTop, maxOffset);
+				if (current > 0) cb(current, false);
+			}
+			return defaultObserveElementOffset(instance, cb);
+		},
+		scrollToFn: (offset, options, instance) => {
+			const el = instance.scrollElement;
+			const target = offset + (options.adjustments ?? 0);
+			if (el && Math.abs(el.scrollTop - target) < 0.5) return;
+			elementScroll(offset, options, instance);
+		},
+		measureElement: (element, entry, instance) => {
+			const measured = defaultMeasureElement(element, entry, instance);
+			if (measured > 0) return measured;
+			return estimateChangeRow(rows[instance.indexFromElement(element)]);
+		},
+		enabled: virtualized,
+	});
+
+	if (!virtualized) {
+		return (
+			<>
+				{CHANGE_GROUPS.map(([group, title]) => {
+					const items = view.groups[group];
+					if (items.length === 0) return null;
+					return (
+						<section key={group} aria-label={title} data-change-group={group}>
+							<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted">
+								{title} <span className="tabular-nums">{items.length.toLocaleString("en")}</span>
+							</h3>
+							<ul>
+								{items.map((change) => {
+									const mode = changeMode(change);
+									const key = mode ? `diff:${mode}:${change.path}` : `file:${change.path}`;
+									return (
+										<li key={`${group}:${change.path}`}>
+											<ChangeRowButton change={change} editorKey={key} activeKey={activeKey} onOpen={onOpen} />
+										</li>
+									);
+								})}
+							</ul>
+						</section>
+					);
+				})}
+				{view.truncated && (
+					<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
+						Showing the first {view.count.toLocaleString("en")} changes; the node lists no more.
+					</p>
+				)}
+			</>
+		);
+	}
+
+	const virtualItems = virtualizer.getVirtualItems();
+	return (
+		<div className="relative w-full" style={{ height: virtualizer.getTotalSize() }} data-changes-virtualized="true">
+			{virtualItems.map((vItem) => {
+				const row = rows[vItem.index]!;
+				return (
+					<div
+						key={vItem.key}
+						data-index={vItem.index}
+						ref={virtualizer.measureElement}
+						className="absolute top-0 left-0 w-full"
+						style={{ transform: `translateY(${vItem.start}px)` }}
+					>
+						{row.kind === "header" ? (
+							<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted" data-change-group-header={row.group}>
+								{row.title} <span className="tabular-nums">{row.count.toLocaleString("en")}</span>
+							</h3>
+						) : row.kind === "item" ? (
+							<div data-change-group-item={row.group}>
+								<ChangeRowButton change={row.change} editorKey={row.editorKey} activeKey={activeKey} onOpen={onOpen} />
+							</div>
+						) : (
+							<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
+								Showing the first {row.count.toLocaleString("en")} changes; the node lists no more.
+							</p>
+						)}
+					</div>
+				);
+			})}
+		</div>
+	);
+}
+
 /** The work tree's changes in git's groups; each opens its diff (a conflict, its file). */
 export function ChangesList({
 	view,
@@ -965,12 +1144,14 @@ export function ChangesList({
 	activeKey,
 	onOpen,
 	onRefresh,
+	scrollEl = null,
 }: {
 	view: ChangesSnapshot;
 	home: string;
 	activeKey?: string;
 	onOpen: (change: Change) => void;
 	onRefresh: () => void;
+	scrollEl?: HTMLDivElement | null;
 }) {
 	if (view.status === "loading") {
 		return (
@@ -1001,53 +1182,12 @@ export function ChangesList({
 					Refresh
 				</button>
 			</div>
-			{view.count === 0 && <p className="px-3 py-2 text-[13px] text-muted" data-changes-state="clean">No changes.</p>}
-			{CHANGE_GROUPS.map(([group, title]) => {
-				const items = view.groups[group];
-				if (items.length === 0) return null;
-				return (
-					<section key={group} aria-label={title} data-change-group={group}>
-						<h3 className="px-3 pt-2 pb-0.5 text-[12px] font-semibold text-muted">
-							{title} <span className="tabular-nums">{items.length.toLocaleString("en")}</span>
-						</h3>
-						<ul>
-							{items.map((change) => {
-								const mode = changeMode(change);
-								const key = mode ? `diff:${mode}:${change.path}` : `file:${change.path}`;
-								const dir = change.relative.includes("/") ? dirName(change.relative) : "";
-								return (
-									<li key={`${group}:${change.path}`}>
-										<button
-											type="button"
-											className={cx(
-												"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-60",
-												key === activeKey && "bg-hover font-medium",
-											)}
-											{...tip(change.submodule ? `${sanitize(change.relative)} is a submodule; open it as a project of its own` : sanitize(change.relative))}
-											disabled={change.submodule}
-											aria-current={key === activeKey ? "true" : undefined}
-											onClick={() => onOpen(change)}
-											data-change={change.path}
-											data-change-code={change.code}
-										>
-											<span className="w-3 shrink-0 text-center font-mono text-[11px] text-muted" aria-label={codeName(change.code)}>
-												{change.code}
-											</span>
-											<FileTypeIcon path={change.path} size={13} />
-											<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
-											{dir && <span className="min-w-0 flex-1 truncate text-[11px] text-muted">{sanitize(dir)}</span>}
-										</button>
-									</li>
-								);
-							})}
-						</ul>
-					</section>
-				);
-			})}
-			{view.truncated && (
-				<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
-					Showing the first {view.count.toLocaleString("en")} changes; the node lists no more.
+			{view.count === 0 ? (
+				<p className="px-3 py-2 text-[13px] text-muted" data-changes-state="clean">
+					No changes.
 				</p>
+			) : (
+				<VirtualizedChangesBody scrollEl={scrollEl} view={view} activeKey={activeKey} onOpen={onOpen} />
 			)}
 		</>
 	);

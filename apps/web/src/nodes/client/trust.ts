@@ -3,7 +3,7 @@ import type { KeyStore, PinnedNode } from "../identity";
 import { OptimisticLedger } from "../optimistic-ledger";
 import type { LearnedSlashCommandsStore } from "../slash-commands";
 import type { NodeSocket, SocketCloseInfo } from "../socket";
-import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodesSnapshot } from "./types";
+import type { LocalNodeTrustProvider, LocalTrustInfo, NodeEntry, NodesSnapshot, NodeView } from "./types";
 
 /** Channel closes after which the page opens a new channel on its own; any other close waits for the user. */
 export const TRANSIENT_CLOSE_CODES: ReadonlySet<string> = new Set(["disconnected", "node_offline", "client_gone"]);
@@ -52,6 +52,7 @@ export function createNodeEntry(): NodeEntry {
 		botNeeds: new Map(),
 		epoch: 0,
 		handshakeRetries: 0,
+		appendedSinceLruCheck: 0,
 	};
 }
 
@@ -171,6 +172,19 @@ export function resetRevokedNodeEntry(
 	entry.botNeeds = new Map();
 	entry.error = undefined;
 	entry.errorRequestId = undefined;
+	entry.cachedView = undefined;
+}
+
+function nodeInfoEqual(a: NodeInfo, b: NodeInfo): boolean {
+	return (
+		a === b ||
+		(a.id === b.id &&
+			a.name === b.name &&
+			a.online === b.online &&
+			a.host === b.host &&
+			a.connectedAt === b.connectedAt &&
+			a.lastSeenAt === b.lastSeenAt)
+	);
 }
 
 export function buildNodesSnapshot(params: {
@@ -179,12 +193,13 @@ export function buildNodesSnapshot(params: {
 	failure: string | undefined;
 	fatalClose: SocketCloseInfo | undefined;
 	identity: Identity | undefined;
+	identitySpki?: string | undefined;
 	entries: ReadonlyMap<string, NodeEntry>;
 	getEntry: (node: string) => NodeEntry;
 	getCapabilities: (node: string) => ReadonlySet<string>;
 	learnedCommands: LearnedSlashCommandsStore;
 }): NodesSnapshot {
-	const { socket, status, failure, fatalClose, identity, entries, getEntry, getCapabilities, learnedCommands } = params;
+	const { socket, status, failure, fatalClose, identity, identitySpki, entries, getEntry, getCapabilities, learnedCommands } = params;
 	const authoritative = socket?.status === "open" && socket.nodesReceived;
 	const online = new Map((socket?.nodes ?? []).map((info) => [info.id, info]));
 	// Before the server's authoritative node list arrives (connecting/offline), keep pinned nodes
@@ -195,22 +210,61 @@ export function buildNodesSnapshot(params: {
 			if (!online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
 		}
 	}
+	const spki = identity ? (identitySpki ?? toBase64Url(identity.spki)) : undefined;
 	return {
 		status,
 		...(failure ? { failure } : {}),
 		...(fatalClose ? { fatalClose } : {}),
-		...(identity ? { fingerprint: identity.fingerprint, spki: toBase64Url(identity.spki) } : {}),
+		...(identity && spki ? { fingerprint: identity.fingerprint, spki } : {}),
 		nodes: [...online.values()].map((info) => {
 			const entry = getEntry(info.id);
 			const learned = learnedCommands.forNode(info.id);
-			return {
-				info: { ...info, name: sanitize(info.name), ...(info.host ? { host: sanitize(info.host) } : {}) },
+			const listed = entry.link.kind === "ready" && entry.listedBy !== undefined && entry.listedBy === entry.channel;
+			const agentsListed = entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel;
+			const capabilities = entry.link.kind === "ready" ? getCapabilities(info.id) : undefined;
+			const checkoutsTruncated = entry.checkouts ? Boolean(entry.checkoutsTruncated) : undefined;
+			const botRuns = entry.botRuns.size > 0 ? entry.botRuns : undefined;
+			const botNeeds = entry.botNeeds.size > 0 ? entry.botNeeds : undefined;
+
+			const cached = entry.cachedView;
+			if (
+				cached &&
+				nodeInfoEqual(cached.sourceInfo, info) &&
+				cached.view.pin === entry.pin &&
+				cached.view.link === entry.link &&
+				cached.view.terminals === entry.terminals &&
+				cached.listed === listed &&
+				cached.view.agents === entry.agents &&
+				cached.agentsListed === agentsListed &&
+				cached.view.agentThreads === entry.agentThreads &&
+				cached.view.agentMutationMeta === entry.agentMutationMeta &&
+				cached.learned === learned &&
+				cached.view.checkouts === entry.checkouts &&
+				cached.view.checkoutsTruncated === checkoutsTruncated &&
+				cached.view.error === entry.error &&
+				cached.view.errorRequestId === entry.errorRequestId &&
+				cached.view.epoch === entry.epoch &&
+				cached.capabilities === capabilities &&
+				cached.view.bots === entry.bots &&
+				cached.view.botRuns === botRuns &&
+				cached.view.botNeeds === botNeeds
+			) {
+				return cached.view;
+			}
+
+			const cleanInfo =
+				cached && nodeInfoEqual(cached.sourceInfo, info)
+					? cached.view.info
+					: { ...info, name: sanitize(info.name), ...(info.host ? { host: sanitize(info.host) } : {}) };
+
+			const view: NodeView = {
+				info: cleanInfo,
 				...(entry.pin ? { pin: entry.pin } : {}),
 				link: entry.link,
 				terminals: entry.terminals,
-				listed: entry.link.kind === "ready" && entry.listedBy !== undefined && entry.listedBy === entry.channel,
+				listed,
 				agents: entry.agents,
-				agentsListed: entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel,
+				agentsListed,
 				agentThreads: entry.agentThreads,
 				agentMutationMeta: entry.agentMutationMeta,
 				...(learned ? { learnedCommands: learned } : {}),
@@ -218,11 +272,13 @@ export function buildNodesSnapshot(params: {
 				...(entry.error ? { error: entry.error } : {}),
 				...(entry.errorRequestId ? { errorRequestId: entry.errorRequestId } : {}),
 				epoch: entry.epoch,
-				...(entry.link.kind === "ready" ? { capabilities: getCapabilities(info.id) } : {}),
+				...(capabilities ? { capabilities } : {}),
 				...(entry.bots ? { bots: entry.bots } : {}),
-				...(entry.botRuns.size > 0 ? { botRuns: entry.botRuns } : {}),
-				...(entry.botNeeds.size > 0 ? { botNeeds: entry.botNeeds } : {}),
+				...(botRuns ? { botRuns } : {}),
+				...(botNeeds ? { botNeeds } : {}),
 			};
+			entry.cachedView = { sourceInfo: info, view, learned, capabilities, listed, agentsListed };
+			return view;
 		}),
 	};
 }

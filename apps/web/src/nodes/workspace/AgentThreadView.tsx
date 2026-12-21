@@ -1,7 +1,12 @@
+import {
+	elementScroll,
+	measureElement as defaultMeasureElement,
+	observeElementOffset as defaultObserveElementOffset,
+	useVirtualizer,
+} from "@tanstack/react-virtual";
 import { ArrowDown, Ellipsis, GitBranch, GitFork } from "lucide-react";
-import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { CodeDiffViewer } from "../../components/CodeDiffViewer";
-import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
 import { KeycapGroup } from "../../components/Keycap";
 import { Markdown, MarkdownFileResolverContext } from "../../components/Markdown";
@@ -26,9 +31,9 @@ import {
 import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprovalRecord } from "../optimistic-ledger";
-import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
+import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAgentThread, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
-import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
@@ -38,7 +43,7 @@ import { agentMark, StatusGlyph, WorkingRing } from "./status";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
 	errorMessage, isAgentRunningState, LoadEarlierEntriesButton, useAgentThreadController, useAttachLifecycle,
-	useResolvedAgentHud, useTranscriptEntryLoaders, useTranscriptScrollSync,
+	useResolvedAgentHud, useTranscriptEntryLoaders, useTranscriptScrollSync, useWorkspaceFileResolver,
 	type AgentThreadController, type ComposerServiceTierProp, type ComposerTelemetryProp, type HighlightsChatroomsProp,
 } from "./threadCanvasHooks";
 import { asRecord, contentImages, contentText } from "../../session/timeline";
@@ -912,9 +917,48 @@ export function JumpToBottomChip({ visible, hasUnread, onClick }: { visible: boo
 }
 
 const EMPTY_HANDOFF_KEYS: ReadonlyMap<string, string> = new Map<string, string>();
+const EMPTY_ENTRIES: readonly AgentAttachEntry[] = [];
+const EMPTY_STREAMING_MESSAGES: readonly StreamingMessageState[] = [];
+const EMPTY_BASH_EXECUTIONS: readonly StreamingBashState[] = [];
+const EMPTY_PENDING_REQUESTS: readonly PendingAgentUIRequest[] = [];
+const EMPTY_RESOLVED_APPROVALS: readonly ResolvedApprovalRecord[] = [];
+const LIVE_TAIL_MAX_ITEMS = 2;
+export const TRANSCRIPT_VIRTUALIZE_THRESHOLD = 60;
+const TRANSCRIPT_VIRTUAL_OVERSCAN = 8;
+
+type TranscriptViewportMode = "pending" | "virtualized" | "fallback";
+
+function useTranscriptViewportMode(element: HTMLElement | null): TranscriptViewportMode {
+	const [mode, setMode] = useState<TranscriptViewportMode>("pending");
+	useLayoutEffect(() => {
+		if (!element) return;
+		const measure = () => {
+			const next: TranscriptViewportMode = element.clientHeight > 0 && element.clientWidth > 0 ? "virtualized" : "fallback";
+			setMode((current) => (current === next ? current : next));
+		};
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, [element]);
+	return mode;
+}
+
+function estimateTranscriptItemHeight(item: TranscriptGroupItem | undefined, compact: boolean): number {
+	if (!item) return 72;
+	if (item.kind === "worklog") return 34;
+	if (item.kind === "approval_resolution") return 76;
+	if (item.kind === "assistant") {
+		const lines = Math.min(20, Math.max(2, Math.ceil(item.text.length / 78)));
+		return Math.round(lines * (compact ? 20 : 23) + 32);
+	}
+	return compact ? 48 : 64;
+}
 
 export interface AgentLiveStreamRegionProps {
 	streamSource: AgentStreamSource | null;
+	scrollEl?: HTMLDivElement | null;
 	node: string;
 	agentId: string;
 	cwd?: string;
@@ -949,6 +993,13 @@ const spawnStatusLabel = (phase: SpawnPhase, surface: "agent" | "conversation") 
 
 interface ApprovalRenderItem { requestId: string; request?: PendingAgentUIRequest; resolved?: ResolvedApprovalRecord; anchorEntryId: string | null }
 
+interface RunTimelineMeta {
+	userRunIndex: ReadonlyMap<number, number>;
+	assistantSummary: ReadonlyMap<number, AssistantRunSummary>;
+	worklogTrailingReceipt: ReadonlyMap<number, RunReceipt>;
+	totalRuns: number;
+}
+
 const approvalResolutionToRecord = (item: ApprovalResolutionItem): ResolvedApprovalRecord => ({
 	requestId: item.requestId, method: item.method, title: item.title,
 	...(item.summary ? { summary: item.summary } : {}), outcomeTone: item.outcomeTone, decisionLabel: item.decisionLabel,
@@ -962,17 +1013,438 @@ function toggleKeysInSet(prev: ReadonlySet<string>, keys: readonly string[], nex
 	return copy;
 }
 
-export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
-	streamSource, node, agentId, cwd, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
-	fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact = false, attaching = false, emptyMessage,
-	pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree, onStreamMutate,
-	pendingRequests = [], resolvedApprovals = [], spawnPhase, lastRollback, onRespond,
-}: AgentLiveStreamRegionProps) {
+function formatPendingToolsLabel(pendingTools: StreamingMessageState["pendingTools"]): string | undefined {
+	if (!pendingTools || pendingTools.length === 0) return undefined;
+	const names = pendingTools.map((tool) => tool.name).filter((name): name is string => Boolean(name));
+	if (names.length === 1) return `Preparing ${names[0]}…`;
+	if (names.length > 1) return `Preparing ${names.length} actions (${names.slice(0, 2).join(", ")}${names.length > 2 ? ", …" : ""})…`;
+	return pendingTools.length > 1 ? `Preparing ${pendingTools.length} actions…` : "Preparing action…";
+}
+
+function renderApprovalCard(
+	agentId: string,
+	item: ApprovalRenderItem,
+	lastRollback: AgentMutationMeta["lastRollback"],
+	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>,
+): ReactNode {
+	const rollbackMsg = lastRollback?.lane === `agent:${agentId}:respond:${item.requestId}` ? lastRollback.message : undefined;
+	return (
+		<ApprovalCard
+			key={`${agentId}:${item.requestId}`}
+			agentId={agentId}
+			{...(item.request ? { request: item.request } : {})}
+			{...(item.resolved ? { resolved: item.resolved } : {})}
+			{...(rollbackMsg ? { rollbackError: rollbackMsg } : {})}
+			{...(onRespond ? { onRespond } : {})}
+		/>
+	);
+}
+
+interface SharedTranscriptRenderParams {
+	agentId: string;
+	cwd?: string;
+	surface: "agent" | "conversation";
+	connected: boolean;
+	compact: boolean;
+	loadedEntries?: Readonly<Record<string, string>>;
+	loadingEntries: ReadonlySet<string>;
+	runTimelineMeta: RunTimelineMeta;
+	anchoredApprovals: ReadonlyMap<number, ApprovalRenderItem[]>;
+	expandedWorklogKeys: ReadonlySet<string>;
+	expandedLiveThinkingKeys: ReadonlySet<string>;
+	onToggleWorklogExpanded: (encodedKeys: string, next: boolean) => void;
+	onReadEntry?: (entryId: string) => void;
+	onFork: (entryId: string) => void;
+	onNavigateTree: (targetId: string) => void;
+	lastRollback?: AgentMutationMeta["lastRollback"];
+	onRespond?: (requestId: string, response: AgentUIResponse) => Promise<void>;
+}
+
+function renderHistoricalItemNodes(item: TranscriptGroupItem, index: number, p: SharedTranscriptRenderParams): ReactNode[] {
+	const out: ReactNode[] = [];
+	if (item.kind === "worklog") {
+		out.push(
+			<WorklogGroupView
+				key={item.id}
+				block={item}
+				isLive={false}
+				{...(p.cwd ? { cwd: p.cwd } : {})}
+				expanded={p.expandedWorklogKeys.has(item.id)}
+				turnKey={item.id}
+				onToggleExpanded={p.onToggleWorklogExpanded}
+				defaultThinkingExpanded={p.expandedLiveThinkingKeys.has(item.id)}
+				{...(p.connected ? { onFork: p.onFork, onNavigateTree: p.onNavigateTree } : {})}
+			/>,
+		);
+		const trailingReceipt = p.runTimelineMeta.worklogTrailingReceipt.get(index);
+		if (trailingReceipt) {
+			out.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} />);
+		}
+	} else if (item.kind === "assistant") {
+		const summary = p.surface === "agent" ? p.runTimelineMeta.assistantSummary.get(index) : undefined;
+		out.push(
+			<AssistantMessageSurface
+				key={item.id}
+				surfaceId={item.id}
+				entryId={item.id}
+				text={item.text}
+				images={item.images}
+				streaming={false}
+				surface={p.surface}
+				connected={p.connected}
+				compact={p.compact}
+				{...(summary ? { runSummary: summary } : {})}
+				onFork={p.onFork}
+				onNavigateTree={p.onNavigateTree}
+			/>,
+		);
+	} else if (item.kind === "approval_resolution") {
+		out.push(<ApprovalCard key={item.id} agentId={p.agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />);
+	} else {
+		const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
+		const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
+		if (userRecord && userMsg?.role === "user") {
+			const runIndex = p.surface === "agent" ? p.runTimelineMeta.userRunIndex.get(index) : undefined;
+			out.push(
+				<UserPromptBubble
+					key={item.entry.id}
+					surfaceId={item.entry.id}
+					entryId={userRecord.id}
+					{...(runIndex !== undefined ? { runIndex } : {})}
+					text={contentText(userMsg.content, "")}
+					imageCount={contentImages(userMsg.content).length}
+					optimistic={false}
+					surface={p.surface}
+					connected={p.connected}
+					compact={p.compact}
+					onFork={p.onFork}
+					onNavigateTree={p.onNavigateTree}
+				/>,
+			);
+		} else {
+			out.push(
+				<SessionEntryView
+					key={item.entry.id}
+					entry={item.entry}
+					loadedContent={p.loadedEntries?.[item.entry.id]}
+					loadingEntry={p.loadingEntries.has(item.entry.id)}
+					connected={p.connected}
+					compact={p.compact}
+					{...(p.onReadEntry ? { onReadEntry: p.onReadEntry } : {})}
+					onFork={p.onFork}
+					onNavigateTree={p.onNavigateTree}
+				/>,
+			);
+		}
+	}
+	for (const approval of p.anchoredApprovals.get(index) ?? []) {
+		out.push(renderApprovalCard(p.agentId, approval, p.lastRollback, p.onRespond));
+	}
+	return out;
+}
+
+interface HistoricalTranscriptListProps extends SharedTranscriptRenderParams {
+	scrollEl: HTMLDivElement | null;
+	grouped: readonly TranscriptGroupItem[];
+	count: number;
+}
+
+function VirtualizedHistoricalTranscriptList(props: HistoricalTranscriptListProps) {
+	"use no memo";
+	const { scrollEl, grouped, count, surface, compact } = props;
+	const mode = useTranscriptViewportMode(scrollEl);
+	const virtualized = mode === "virtualized";
+	const gapPx = surface === "conversation" ? 10 : compact ? 8 : 12;
+
+	const virtualizer = useVirtualizer({
+		count,
+		getScrollElement: () => scrollEl,
+		estimateSize: (index) => estimateTranscriptItemHeight(grouped[index], compact),
+		overscan: TRANSCRIPT_VIRTUAL_OVERSCAN,
+		gap: gapPx,
+		getItemKey: (index) => grouped[index]?.id ?? index,
+		initialOffset: () => scrollEl?.scrollTop ?? 0,
+		observeElementOffset: (instance, cb) => {
+			const el = instance.scrollElement;
+			if (el) {
+				const maxOffset = Math.max(0, el.scrollHeight - el.clientHeight);
+				const current = Math.min(el.scrollTop, maxOffset);
+				if (current > 0) cb(current, false);
+			}
+			return defaultObserveElementOffset(instance, cb);
+		},
+		scrollToFn: (offset, options, instance) => {
+			const el = instance.scrollElement;
+			const target = offset + (options.adjustments ?? 0);
+			if (el && Math.abs(el.scrollTop - target) < 0.5) return;
+			elementScroll(offset, options, instance);
+		},
+		measureElement: (element, entry, instance) => {
+			const measured = defaultMeasureElement(element, entry, instance);
+			if (measured > 0) return measured;
+			return estimateTranscriptItemHeight(grouped[instance.indexFromElement(element)], compact);
+		},
+		enabled: virtualized,
+	});
+	virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => item.start < (instance.scrollOffset ?? 0);
+
+	if (!virtualized) {
+		const fallbackNodes: ReactNode[] = [];
+		for (let i = 0; i < count; i++) {
+			fallbackNodes.push(...renderHistoricalItemNodes(grouped[i]!, i, props));
+		}
+		return <>{fallbackNodes}</>;
+	}
+
+	const virtualItems = virtualizer.getVirtualItems();
+	return (
+		<div
+			className="relative w-full shrink-0"
+			style={{ height: virtualizer.getTotalSize() }}
+			data-transcript-virtualized="true"
+		>
+			{virtualItems.map((vItem) => {
+				const item = grouped[vItem.index]!;
+				return (
+					<div
+						key={vItem.key}
+						data-index={vItem.index}
+						ref={virtualizer.measureElement}
+						className={cx("absolute top-0 left-0 flex w-full flex-col", surface === "conversation" ? "gap-2.5" : compact ? "gap-2" : "gap-3")}
+						style={{ transform: `translateY(${vItem.start}px)` }}
+					>
+						{renderHistoricalItemNodes(item, vItem.index, props)}
+					</div>
+				);
+			})}
+		</div>
+	);
+}
+
+/** Memoized historical transcript list — NOT subscribed to `useAgentStream`, so 60fps streaming never touches it. */
+const HistoricalTranscriptList = memo(function HistoricalTranscriptList(props: HistoricalTranscriptListProps) {
+	const { grouped, count } = props;
+	if (count <= 0) return null;
+	if (count >= TRANSCRIPT_VIRTUALIZE_THRESHOLD) {
+		return <VirtualizedHistoricalTranscriptList {...props} />;
+	}
+	const nodes: ReactNode[] = [];
+	for (let i = 0; i < count; i++) {
+		nodes.push(...renderHistoricalItemNodes(grouped[i]!, i, props));
+	}
+	return <>{nodes}</>;
+});
+
+interface LiveTailRegionProps extends SharedTranscriptRenderParams {
+	streamSource: AgentStreamSource | null;
+	node: string;
+	grouped: readonly TranscriptGroupItem[];
+	tailStartIndex: number;
+	hasVisibleEntries: boolean;
+	visibleOptimisticPrompts: readonly OptimisticUserPrompt[];
+	fallbackStreamingMessages: readonly StreamingMessageState[];
+	fallbackBashExecutions: readonly StreamingBashState[];
+	running: boolean;
+	attaching: boolean;
+	emptyMessage: string;
+	pendingWakingLabel: string;
+	pendingThinkingLabel: string;
+	onStreamMutate?: () => void;
+	trailingApprovals: readonly ApprovalRenderItem[];
+	resolvedApprovalsCount: number;
+	spawnPhase?: SpawnPhase;
+	onToggleLiveThinking: (turnKey: string, next: boolean) => void;
+	onAliasWorklogKeys: (blockId: string, aliasKeys: readonly string[]) => void;
+}
+
+/** Subscribed exclusively to `useAgentStream` for the active tail slice + live streaming deltas & zero-flicker handoff. */
+const LiveTailRegion = memo(function LiveTailRegion({
+	streamSource, node, agentId, cwd, surface, grouped, tailStartIndex, hasVisibleEntries, visibleOptimisticPrompts,
+	loadedEntries, loadingEntries, fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact,
+	attaching, emptyMessage, pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree,
+	onStreamMutate, runTimelineMeta, anchoredApprovals, trailingApprovals, resolvedApprovalsCount, spawnPhase,
+	lastRollback, onRespond, expandedWorklogKeys, expandedLiveThinkingKeys, onToggleWorklogExpanded,
+	onToggleLiveThinking, onAliasWorklogKeys,
+}: LiveTailRegionProps) {
 	const stream = useAgentStream(streamSource, node, agentId);
 	const liveStreamingMessages = stream ? stream.streamingMessages : fallbackStreamingMessages;
 	const liveBashExecutions = stream ? stream.bashExecutions : fallbackBashExecutions;
 	const handoffKeys = stream ? stream.handoffKeys : EMPTY_HANDOFF_KEYS;
 
+	const notifyStreamMutate = useEffectEvent(() => onStreamMutate?.());
+	useEffect(() => {
+		if (liveStreamingMessages.length > 0 || liveBashExecutions.length > 0) notifyStreamMutate();
+	}, [liveBashExecutions, liveStreamingMessages]);
+
+	// Propagate any expanded handoff alias onto the settled worklog `block.id` so expansion survives moving into `<HistoricalTranscriptList>`.
+	useEffect(() => {
+		if (handoffKeys.size === 0 || expandedWorklogKeys.size === 0) return;
+		for (let i = tailStartIndex; i < grouped.length; i++) {
+			const item = grouped[i];
+			if (item?.kind !== "worklog") continue;
+			const keys = collectWorklogKeys(item, handoffKeys);
+			if (keys.length > 1 && !expandedWorklogKeys.has(item.id) && keys.some((k) => expandedWorklogKeys.has(k))) {
+				onAliasWorklogKeys(item.id, keys);
+			}
+		}
+	}, [expandedWorklogKeys, grouped, handoffKeys, onAliasWorklogKeys, tailStartIndex]);
+
+	const isEmpty = !hasVisibleEntries && visibleOptimisticPrompts.length === 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0 && resolvedApprovalsCount === 0 && spawnPhase === undefined;
+	const showAttaching = useDelayedPending(attaching && isEmpty);
+	const hasPendingWork = (visibleOptimisticPrompts.length > 0 || spawnPhase !== undefined) && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0;
+	const showSpawnStatus = useDelayedPending(hasPendingWork && spawnPhase !== undefined, { showDelayMs: 200, minHoldMs: 300 });
+	const showPendingStatus = hasPendingWork && (spawnPhase !== undefined ? showSpawnStatus : true);
+	const pendingStatusText = spawnPhase ? spawnStatusLabel(spawnPhase, surface) : visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel;
+
+	const nodes: ReactNode[] = [];
+	if (isEmpty) {
+		if (attaching) {
+			if (showAttaching) {
+				nodes.push(
+					<div key="__attaching__" className="flex items-center justify-center gap-2 py-8 text-[12px] text-subtle" data-agent-attaching="">
+						<WorkingRing size={12} /><span>Loading thread…</span>
+					</div>,
+				);
+			}
+		} else {
+			nodes.push(
+				<p key="__empty__" className={cx("text-center text-[13px] text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
+					{emptyMessage}
+				</p>,
+			);
+		}
+	}
+
+	const lastGroupIndex = grouped.length - 1;
+	const trailingItem = lastGroupIndex >= 0 ? grouped[lastGroupIndex] : undefined;
+	const firstLiveStreaming = visibleOptimisticPrompts.length === 0 ? liveStreamingMessages[0] : undefined;
+	const firstPendingLabel = formatPendingToolsLabel(firstLiveStreaming?.pendingTools);
+	const canFoldIntoTrailingWorklog = Boolean(
+		trailingItem?.kind === "worklog" &&
+		firstLiveStreaming &&
+		(Boolean(firstLiveStreaming.thinking) || (Boolean(firstPendingLabel) && !firstLiveStreaming.text)),
+	);
+	const foldedMessageId = canFoldIntoTrailingWorklog ? firstLiveStreaming!.messageId : undefined;
+	const foldedPendingTools = Boolean(canFoldIntoTrailingWorklog && firstPendingLabel && !firstLiveStreaming!.text);
+	const trailingWorklogLiveActivity: WorklogLiveActivity | undefined = canFoldIntoTrailingWorklog
+		? {
+				messageId: firstLiveStreaming!.messageId,
+				...(firstLiveStreaming!.thinking
+					? {
+							thinking: firstLiveStreaming!.thinking,
+							thinkingActive: !firstLiveStreaming!.text && !firstPendingLabel,
+						}
+					: {}),
+				...(foldedPendingTools && firstPendingLabel ? { pendingToolsLabel: firstPendingLabel } : {}),
+			}
+		: undefined;
+	const hasActiveActivityAfterTrailingWorklog = Boolean(
+		visibleOptimisticPrompts.length > 0 ||
+		liveBashExecutions.length > 0 ||
+		(firstLiveStreaming && Boolean(firstLiveStreaming.text)) ||
+		liveStreamingMessages.length > 1,
+	);
+
+	for (let index = tailStartIndex; index < grouped.length; index++) {
+		const item = grouped[index]!;
+		if (item.kind === "worklog") {
+			const worklogKeys = collectWorklogKeys(item, handoffKeys);
+			const isTrailing = index === lastGroupIndex;
+			if (isTrailing && foldedMessageId && !worklogKeys.includes(foldedMessageId)) {
+				worklogKeys.push(foldedMessageId);
+			}
+			const worklogIsLive = Boolean(running && isTrailing && !hasActiveActivityAfterTrailingWorklog);
+			nodes.push(
+				<WorklogGroupView
+					key={item.id}
+					block={item}
+					isLive={worklogIsLive}
+					{...(cwd ? { cwd } : {})}
+					{...(isTrailing && trailingWorklogLiveActivity ? { liveActivity: trailingWorklogLiveActivity } : {})}
+					expanded={worklogKeys.some((key) => expandedWorklogKeys.has(key))}
+					turnKey={worklogKeys.join("\0")}
+					onToggleExpanded={onToggleWorklogExpanded}
+					defaultThinkingExpanded={worklogKeys.some((key) => expandedLiveThinkingKeys.has(key))}
+					{...(connected ? { onFork, onNavigateTree } : {})}
+				/>,
+			);
+			const trailingReceipt = runTimelineMeta.worklogTrailingReceipt.get(index);
+			if (trailingReceipt && !worklogIsLive && !(isTrailing && liveStreamingMessages.length > 0)) {
+				nodes.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} />);
+			}
+		} else if (item.kind === "assistant") {
+			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
+			const summary = surface === "agent" ? runTimelineMeta.assistantSummary.get(index) : undefined;
+			nodes.push(<AssistantMessageSurface key={surfaceKey} surfaceId={surfaceKey} entryId={item.id} text={item.text} images={item.images} streaming={false} surface={surface} connected={connected} compact={compact} {...(summary ? { runSummary: summary } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
+		} else if (item.kind === "approval_resolution") {
+			nodes.push(<ApprovalCard key={handoffKeys.get(item.entryId) ?? item.id} agentId={agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />);
+		} else {
+			const entryKey = handoffKeys.get(item.entry.id) ?? item.entry.id;
+			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
+			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
+			if (userRecord && userMsg?.role === "user") {
+				const runIndex = surface === "agent" ? runTimelineMeta.userRunIndex.get(index) : undefined;
+				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} {...(runIndex !== undefined ? { runIndex } : {})} text={contentText(userMsg.content, "")} imageCount={contentImages(userMsg.content).length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
+			} else {
+				nodes.push(<SessionEntryView key={entryKey} entry={item.entry} loadedContent={loadedEntries?.[item.entry.id]} loadingEntry={loadingEntries.has(item.entry.id)} connected={connected} compact={compact} {...(onReadEntry ? { onReadEntry } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
+			}
+		}
+		for (const approval of anchoredApprovals.get(index) ?? []) {
+			nodes.push(renderApprovalCard(agentId, approval, lastRollback, onRespond));
+		}
+	}
+
+	visibleOptimisticPrompts.forEach((prompt, idx) => {
+		const runIndex = surface === "agent" ? runTimelineMeta.totalRuns + idx + 1 : undefined;
+		nodes.push(<UserPromptBubble key={prompt.id} surfaceId={prompt.id} {...(runIndex !== undefined ? { runIndex } : {})} text={prompt.text} imageCount={prompt.imageCount} optimistic surface={surface} connected={connected} compact={compact} />);
+	});
+	if (showPendingStatus) {
+		nodes.push(
+			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12px] text-subtle" {...(spawnPhase ? { "data-speculative-phase": spawnPhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>
+				<StatusGlyph mark="working" size={11} /><span>{pendingStatusText}</span>
+			</div>,
+		);
+	}
+	for (const msg of liveStreamingMessages) {
+		const isFolded = msg.messageId === foldedMessageId;
+		const pendingLabel = formatPendingToolsLabel(msg.pendingTools);
+		if (msg.thinking && !isFolded) {
+			const thinkingLive = !msg.text && !pendingLabel;
+			nodes.push(
+				<StreamingThinkingBlock
+					key={`thinking:${msg.messageId}`}
+					thinking={msg.thinking}
+					isLive={thinkingLive}
+					expanded={expandedWorklogKeys.has(msg.messageId)}
+					turnKey={msg.messageId}
+					onToggleExpanded={onToggleLiveThinking}
+				/>,
+			);
+		}
+		if (msg.text) {
+			nodes.push(<AssistantMessageSurface key={msg.messageId} surfaceId={msg.messageId} text={msg.text} streaming surface={surface} connected={connected} compact={compact} />);
+		}
+		if (pendingLabel && !(isFolded && foldedPendingTools)) {
+			nodes.push(
+				<div key={`toolcall:${msg.messageId}`} className="row-in inline-flex items-center gap-2 py-0.5 text-[12px] text-subtle" data-streaming-toolcall={msg.messageId}>
+					<StatusGlyph mark="working" size={11} />
+					<span>{pendingLabel}</span>
+				</div>,
+			);
+		}
+	}
+	for (const bash of liveBashExecutions) nodes.push(<StreamingBashBlock key={`bash:${bash.id}`} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />);
+	for (const approval of trailingApprovals) nodes.push(renderApprovalCard(agentId, approval, lastRollback, onRespond));
+
+	return <>{nodes}</>;
+});
+
+export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
+	streamSource, scrollEl = null, node, agentId, cwd, surface = "agent", grouped, hasVisibleEntries, visibleOptimisticPrompts, loadedEntries, loadingEntries,
+	fallbackStreamingMessages, fallbackBashExecutions, running, connected, compact = false, attaching = false, emptyMessage,
+	pendingWakingLabel, pendingThinkingLabel, onReadEntry, onFork, onNavigateTree, onStreamMutate,
+	pendingRequests = EMPTY_PENDING_REQUESTS, resolvedApprovals = EMPTY_RESOLVED_APPROVALS, spawnPhase, lastRollback, onRespond,
+}: AgentLiveStreamRegionProps) {
 	const [expandedWorklogKeys, setExpandedWorklogKeys] = useState<ReadonlySet<string>>(() => new Set());
 	const [expandedLiveThinkingKeys, setExpandedLiveThinkingKeys] = useState<ReadonlySet<string>>(() => new Set());
 
@@ -988,10 +1460,10 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		setExpandedLiveThinkingKeys((prev) => toggleKeysInSet(prev, [turnKey], next));
 	}, []);
 
-	const notifyStreamMutate = useEffectEvent(() => onStreamMutate?.());
-	useEffect(() => {
-		if (liveStreamingMessages.length > 0 || liveBashExecutions.length > 0) notifyStreamMutate();
-	}, [liveBashExecutions, liveStreamingMessages]);
+	const handleAliasWorklogKeys = useCallback((blockId: string, aliasKeys: readonly string[]) => {
+		setExpandedWorklogKeys((prev) => toggleKeysInSet(prev, [blockId], true));
+		setExpandedLiveThinkingKeys((prev) => (aliasKeys.some((k) => prev.has(k)) ? toggleKeysInSet(prev, [blockId], true) : prev));
+	}, []);
 
 	const { anchoredApprovals, trailingApprovals } = useMemo(() => {
 		const indexById = new Map<string, number>();
@@ -1034,85 +1506,7 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		return { anchoredApprovals: anchored, trailingApprovals: trailing };
 	}, [grouped, pendingRequests, resolvedApprovals]);
 
-	const isEmpty = !hasVisibleEntries && visibleOptimisticPrompts.length === 0 && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0 && resolvedApprovals.length === 0 && spawnPhase === undefined;
-	const showAttaching = useDelayedPending(attaching && isEmpty);
-	const hasPendingWork = (visibleOptimisticPrompts.length > 0 || spawnPhase !== undefined) && liveStreamingMessages.length === 0 && liveBashExecutions.length === 0;
-	const showSpawnStatus = useDelayedPending(hasPendingWork && spawnPhase !== undefined, { showDelayMs: 200, minHoldMs: 300 });
-	const showPendingStatus = hasPendingWork && (spawnPhase !== undefined ? showSpawnStatus : true);
-	const pendingStatusText = spawnPhase ? spawnStatusLabel(spawnPhase, surface) : visibleOptimisticPrompts.some((p) => p.waking) ? pendingWakingLabel : pendingThinkingLabel;
-
-	const renderApproval = (item: ApprovalRenderItem) => {
-		const rollbackMsg = lastRollback?.lane === `agent:${agentId}:respond:${item.requestId}` ? lastRollback.message : undefined;
-		return (
-			<ApprovalCard
-				key={`${agentId}:${item.requestId}`}
-				agentId={agentId}
-				{...(item.request ? { request: item.request } : {})}
-				{...(item.resolved ? { resolved: item.resolved } : {})}
-				{...(rollbackMsg ? { rollbackError: rollbackMsg } : {})}
-				{...(onRespond ? { onRespond } : {})}
-			/>
-		);
-	};
-
-	const nodes: ReactNode[] = [];
-	if (isEmpty) {
-		if (attaching) {
-			if (showAttaching) {
-				nodes.push(
-					<div key="__attaching__" className="flex items-center justify-center gap-2 py-8 text-[12.5px] text-subtle" data-agent-attaching="">
-						<WorkingRing size={12} /><span>Loading thread…</span>
-					</div>,
-				);
-			}
-		} else {
-			nodes.push(
-				<p key="__empty__" className={cx("text-center text-[13px] text-subtle", surface === "conversation" ? "py-10" : "py-6")} {...(surface === "conversation" ? { "data-conversation-empty": "" } : { "data-agent-empty": "" })}>
-					{emptyMessage}
-				</p>,
-			);
-		}
-	}
-
-	const formatPendingToolsLabel = (pendingTools: StreamingMessageState["pendingTools"]): string | undefined => {
-		if (!pendingTools || pendingTools.length === 0) return undefined;
-		const names = pendingTools.map((tool) => tool.name).filter((name): name is string => Boolean(name));
-		if (names.length === 1) return `Preparing ${names[0]}…`;
-		if (names.length > 1) return `Preparing ${names.length} actions (${names.slice(0, 2).join(", ")}${names.length > 2 ? ", …" : ""})…`;
-		return pendingTools.length > 1 ? `Preparing ${pendingTools.length} actions…` : "Preparing action…";
-	};
-
-	const lastGroupIndex = grouped.length - 1;
-	const trailingItem = lastGroupIndex >= 0 ? grouped[lastGroupIndex] : undefined;
-	const firstLiveStreaming = visibleOptimisticPrompts.length === 0 ? liveStreamingMessages[0] : undefined;
-	const firstPendingLabel = formatPendingToolsLabel(firstLiveStreaming?.pendingTools);
-	const canFoldIntoTrailingWorklog = Boolean(
-		trailingItem?.kind === "worklog" &&
-		firstLiveStreaming &&
-		(Boolean(firstLiveStreaming.thinking) || (Boolean(firstPendingLabel) && !firstLiveStreaming.text)),
-	);
-	const foldedMessageId = canFoldIntoTrailingWorklog ? firstLiveStreaming!.messageId : undefined;
-	const foldedPendingTools = Boolean(canFoldIntoTrailingWorklog && firstPendingLabel && !firstLiveStreaming!.text);
-	const trailingWorklogLiveActivity: WorklogLiveActivity | undefined = canFoldIntoTrailingWorklog
-		? {
-				messageId: firstLiveStreaming!.messageId,
-				...(firstLiveStreaming!.thinking
-					? {
-							thinking: firstLiveStreaming!.thinking,
-							thinkingActive: !firstLiveStreaming!.text && !firstPendingLabel,
-						}
-					: {}),
-				...(foldedPendingTools && firstPendingLabel ? { pendingToolsLabel: firstPendingLabel } : {}),
-			}
-		: undefined;
-	const hasActiveActivityAfterTrailingWorklog = Boolean(
-		visibleOptimisticPrompts.length > 0 ||
-		liveBashExecutions.length > 0 ||
-		(firstLiveStreaming && Boolean(firstLiveStreaming.text)) ||
-		liveStreamingMessages.length > 1,
-	);
-
-	const runTimelineMeta = useMemo(() => {
+	const runTimelineMeta = useMemo<RunTimelineMeta>(() => {
 		const userRunIndex = new Map<number, number>();
 		const assistantSummary = new Map<number, AssistantRunSummary>();
 		const worklogTrailingReceipt = new Map<number, RunReceipt>();
@@ -1168,95 +1562,72 @@ export const AgentLiveStreamRegion = memo(function AgentLiveStreamRegion({
 		return { userRunIndex, assistantSummary, worklogTrailingReceipt, totalRuns: currentRunIdx };
 	}, [cwd, grouped]);
 
-	grouped.forEach((item, index) => {
-		if (item.kind === "worklog") {
-			const worklogKeys = collectWorklogKeys(item, handoffKeys);
-			const isTrailing = index === lastGroupIndex;
-			if (isTrailing && foldedMessageId && !worklogKeys.includes(foldedMessageId)) {
-				worklogKeys.push(foldedMessageId);
-			}
-			const worklogIsLive = Boolean(running && isTrailing && !hasActiveActivityAfterTrailingWorklog);
-			nodes.push(
-				<WorklogGroupView
-					key={item.id}
-					block={item}
-					isLive={worklogIsLive}
-					{...(cwd ? { cwd } : {})}
-					{...(isTrailing && trailingWorklogLiveActivity ? { liveActivity: trailingWorklogLiveActivity } : {})}
-					expanded={worklogKeys.some((key) => expandedWorklogKeys.has(key))}
-					turnKey={worklogKeys.join("\0")}
-					onToggleExpanded={handleToggleWorklogExpanded}
-					defaultThinkingExpanded={worklogKeys.some((key) => expandedLiveThinkingKeys.has(key))}
-					{...(connected ? { onFork, onNavigateTree } : {})}
-				/>,
-			);
-			const trailingReceipt = runTimelineMeta.worklogTrailingReceipt.get(index);
-			if (trailingReceipt && !worklogIsLive && !(isTrailing && liveStreamingMessages.length > 0)) {
-				nodes.push(<RunReceiptBar key={`receipt:${item.id}`} receipt={trailingReceipt} />);
-			}
-		} else if (item.kind === "assistant") {
-			const surfaceKey = handoffKeys.get(item.id) ?? item.id;
-			const summary = surface === "agent" ? runTimelineMeta.assistantSummary.get(index) : undefined;
-			nodes.push(<AssistantMessageSurface key={surfaceKey} surfaceId={surfaceKey} entryId={item.id} text={item.text} images={item.images} streaming={false} surface={surface} connected={connected} compact={compact} {...(summary ? { runSummary: summary } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
-		} else if (item.kind === "approval_resolution") {
-			nodes.push(<ApprovalCard key={handoffKeys.get(item.entryId) ?? item.id} agentId={agentId} entryId={item.entryId} persisted resolved={approvalResolutionToRecord(item)} />);
-		} else {
-			const entryKey = handoffKeys.get(item.entry.id) ?? item.entry.id;
-			const userRecord = !isOversizedStub(item.entry) ? (item.entry as SessionEntryRecord) : undefined;
-			const userMsg = userRecord ? asRecord(userRecord.message) : undefined;
-			if (userRecord && userMsg?.role === "user") {
-				const runIndex = surface === "agent" ? runTimelineMeta.userRunIndex.get(index) : undefined;
-				nodes.push(<UserPromptBubble key={entryKey} surfaceId={entryKey} entryId={userRecord.id} {...(runIndex !== undefined ? { runIndex } : {})} text={contentText(userMsg.content, "")} imageCount={contentImages(userMsg.content).length} optimistic={false} surface={surface} connected={connected} compact={compact} onFork={onFork} onNavigateTree={onNavigateTree} />);
-			} else {
-				nodes.push(<SessionEntryView key={entryKey} entry={item.entry} loadedContent={loadedEntries?.[item.entry.id]} loadingEntry={loadingEntries.has(item.entry.id)} connected={connected} compact={compact} {...(onReadEntry ? { onReadEntry } : {})} onFork={onFork} onNavigateTree={onNavigateTree} />);
-			}
-		}
-		for (const approval of anchoredApprovals.get(index) ?? []) nodes.push(renderApproval(approval));
-	});
+	const historicalCount = grouped.length > LIVE_TAIL_MAX_ITEMS ? grouped.length - LIVE_TAIL_MAX_ITEMS : 0;
 
-	visibleOptimisticPrompts.forEach((prompt, idx) => {
-		const runIndex = surface === "agent" ? runTimelineMeta.totalRuns + idx + 1 : undefined;
-		nodes.push(<UserPromptBubble key={prompt.id} surfaceId={prompt.id} {...(runIndex !== undefined ? { runIndex } : {})} text={prompt.text} imageCount={prompt.imageCount} optimistic surface={surface} connected={connected} compact={compact} />);
-	});
-	if (showPendingStatus) {
-		nodes.push(
-			<div key="__pending-status__" className="row-in inline-flex items-center gap-2 py-1 text-[12.5px] text-subtle" {...(spawnPhase ? { "data-speculative-phase": spawnPhase } : {})} {...(surface === "conversation" ? { "data-conversation-pending-status": "" } : { "data-agent-pending-status": "" })}>
-				<StatusGlyph mark="working" size={11} /><span>{pendingStatusText}</span>
-			</div>,
-		);
-	}
-	for (const msg of liveStreamingMessages) {
-		const isFolded = msg.messageId === foldedMessageId;
-		const pendingLabel = formatPendingToolsLabel(msg.pendingTools);
-		if (msg.thinking && !isFolded) {
-			const thinkingLive = !msg.text && !pendingLabel;
-			nodes.push(
-				<StreamingThinkingBlock
-					key={`thinking:${msg.messageId}`}
-					thinking={msg.thinking}
-					isLive={thinkingLive}
-					expanded={expandedWorklogKeys.has(msg.messageId)}
-					turnKey={msg.messageId}
-					onToggleExpanded={handleToggleLiveThinking}
-				/>,
-			);
-		}
-		if (msg.text) {
-			nodes.push(<AssistantMessageSurface key={msg.messageId} surfaceId={msg.messageId} text={msg.text} streaming surface={surface} connected={connected} compact={compact} />);
-		}
-		if (pendingLabel && !(isFolded && foldedPendingTools)) {
-			nodes.push(
-				<div key={`toolcall:${msg.messageId}`} className="row-in inline-flex items-center gap-2 py-0.5 text-[12px] text-subtle" data-streaming-toolcall={msg.messageId}>
-					<StatusGlyph mark="working" size={11} />
-					<span>{pendingLabel}</span>
-				</div>,
-			);
-		}
-	}
-	for (const bash of liveBashExecutions) nodes.push(<StreamingBashBlock key={`bash:${bash.id}`} id={bash.id} command={bash.command} stdout={bash.stdout} stderr={bash.stderr} />);
-	for (const approval of trailingApprovals) nodes.push(renderApproval(approval));
-
-	return <>{nodes}</>;
+	return (
+		<>
+			<HistoricalTranscriptList
+				scrollEl={scrollEl}
+				grouped={grouped}
+				count={historicalCount}
+				agentId={agentId}
+				{...(cwd ? { cwd } : {})}
+				surface={surface}
+				connected={connected}
+				compact={compact}
+				loadedEntries={loadedEntries}
+				loadingEntries={loadingEntries}
+				runTimelineMeta={runTimelineMeta}
+				anchoredApprovals={anchoredApprovals}
+				expandedWorklogKeys={expandedWorklogKeys}
+				expandedLiveThinkingKeys={expandedLiveThinkingKeys}
+				onToggleWorklogExpanded={handleToggleWorklogExpanded}
+				{...(onReadEntry ? { onReadEntry } : {})}
+				onFork={onFork}
+				onNavigateTree={onNavigateTree}
+				lastRollback={lastRollback}
+				{...(onRespond ? { onRespond } : {})}
+			/>
+			<LiveTailRegion
+				streamSource={streamSource}
+				node={node}
+				agentId={agentId}
+				{...(cwd ? { cwd } : {})}
+				surface={surface}
+				grouped={grouped}
+				tailStartIndex={historicalCount}
+				hasVisibleEntries={hasVisibleEntries}
+				visibleOptimisticPrompts={visibleOptimisticPrompts}
+				loadedEntries={loadedEntries}
+				loadingEntries={loadingEntries}
+				fallbackStreamingMessages={fallbackStreamingMessages}
+				fallbackBashExecutions={fallbackBashExecutions}
+				running={running}
+				connected={connected}
+				compact={compact}
+				attaching={attaching}
+				emptyMessage={emptyMessage}
+				pendingWakingLabel={pendingWakingLabel}
+				pendingThinkingLabel={pendingThinkingLabel}
+				{...(onReadEntry ? { onReadEntry } : {})}
+				onFork={onFork}
+				onNavigateTree={onNavigateTree}
+				{...(onStreamMutate ? { onStreamMutate } : {})}
+				runTimelineMeta={runTimelineMeta}
+				anchoredApprovals={anchoredApprovals}
+				trailingApprovals={trailingApprovals}
+				resolvedApprovalsCount={resolvedApprovals.length}
+				{...(spawnPhase ? { spawnPhase } : {})}
+				lastRollback={lastRollback}
+				{...(onRespond ? { onRespond } : {})}
+				expandedWorklogKeys={expandedWorklogKeys}
+				expandedLiveThinkingKeys={expandedLiveThinkingKeys}
+				onToggleWorklogExpanded={handleToggleWorklogExpanded}
+				onToggleLiveThinking={handleToggleLiveThinking}
+				onAliasWorklogKeys={handleAliasWorklogKeys}
+			/>
+		</>
+	);
 });
 
 export function LiveOrchestrationInspector({
@@ -1415,7 +1786,7 @@ const AGENT_STATUS_META: Readonly<Record<AgentRunState, { label: string; ink: st
 	queued: { label: "Queued", ink: "text-blue" },
 };
 
-export function AgentHighlightsCard(opts: {
+export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	open: boolean; onClose: () => void; agent: AgentInfo; thread?: AgentThreadState; swarmActive: boolean;
 	onClearSwarmSettled: () => void; changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void; onSelectDescendant: (selection: OrchestrationSelection) => void;
@@ -1443,7 +1814,7 @@ export function AgentHighlightsCard(opts: {
 			className="max-lg:hidden"
 		/>
 	);
-}
+});
 
 export function AgentDescendantOverlay(opts: {
 	selection: OrchestrationSelection | null; agentId: string; thread?: AgentThreadState; swarmActive?: boolean; connected: boolean;
@@ -1489,7 +1860,7 @@ export function buildAgentLiveComposerProps(opts: {
 	};
 }
 
-export function AgentThreadTranscriptBody({
+export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody({
 	node, home, agent, thread, connected, changedFileItems, onSelectChangedFile, highlightsOpen, onCloseHighlights,
 	onAttach, onDetach, onLoadMore, onReadEntry, onCommand, onRespond, onStop, onStopTask, onArchive, onDelete,
 	onOpenBrowser, onOpenShell, chatrooms, onSelectChatroom, telemetry, streamSource, mutationMeta, visibleOptimisticPrompts,
@@ -1498,13 +1869,19 @@ export function AgentThreadTranscriptBody({
 	const isConversation = surface === "conversation";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const agentId = agent.agentId;
-	const isSpawning = isSpawningPhase(thread?.spawnPhase);
+	const liveThread = useAgentThread(resolvedStreamSource, node, agentId, thread);
+	const isSpawning = isSpawningPhase(liveThread?.spawnPhase);
 
 	useAttachLifecycle({ nodeId: node, agentId, connected, onAttach: (_n, id) => onAttach(id), onDetach: (_n, id) => onDetach(id) });
 
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
 	const [inspectedDescendant, setInspectedDescendant] = useState<OrchestrationSelection | null>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
+	const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+	const setScrollContainer = useCallback((el: HTMLDivElement | null) => {
+		scrollRef.current = el;
+		setScrollEl(el);
+	}, []);
 	const contentRef = useRef<HTMLDivElement>(null);
 	const prevAgentIdRef = useRef(agentId);
 
@@ -1515,18 +1892,18 @@ export function AgentThreadTranscriptBody({
 		}
 	}, [agentId]);
 
-	const entries = thread?.entries ?? [];
-	const fallbackStreamingMessages = thread?.streamingMessages ?? [];
-	const fallbackBashExecutions = thread?.bashExecutions ?? [];
-	const notices = thread?.notices ?? [];
-	const pendingRequests = useMemo(() => agent.pendingRequests ?? [], [agent.pendingRequests]);
-	const resolvedApprovals = useMemo(() => thread?.resolvedApprovals ?? [], [thread?.resolvedApprovals]);
+	const entries = liveThread?.entries ?? EMPTY_ENTRIES;
+	const fallbackStreamingMessages = liveThread?.streamingMessages ?? EMPTY_STREAMING_MESSAGES;
+	const fallbackBashExecutions = liveThread?.bashExecutions ?? EMPTY_BASH_EXECUTIONS;
+	const notices = liveThread?.notices ?? [];
+	const pendingRequests = agent.pendingRequests ?? EMPTY_PENDING_REQUESTS;
+	const resolvedApprovals = liveThread?.resolvedApprovals ?? EMPTY_RESOLVED_APPROVALS;
 	const grouped = useMemo(() => groupTranscriptEntries(entries), [entries]);
 	const hasVisibleEntries = useMemo(() => hasVisibleTranscriptItems(grouped), [grouped]);
 
 	const stableRegionKey = mountKey ? `${node}:${mountKey}` : `${node}:${agentId}`;
 	const { isDetached, hasUnread, scrollToBottom, handleStreamMutate } = useTranscriptScrollSync({
-		scrollRef, contentRef, threadKey: stableRegionKey, anchorThreadKey: `${stableRegionKey}:${thread?.sessionId ?? agent.sessionId ?? ""}`,
+		scrollRef, contentRef, threadKey: stableRegionKey, anchorThreadKey: `${stableRegionKey}:${liveThread?.sessionId ?? agent.sessionId ?? ""}`,
 		firstEntryId: entries[0]?.id ?? null, entryCount: entries.length,
 		itemCount: grouped.length + visibleOptimisticPrompts.length + pendingRequests.length + resolvedApprovals.length,
 		enabled: true, scrollPinTrigger,
@@ -1547,17 +1924,17 @@ export function AgentThreadTranscriptBody({
 	const handleNavigateTreeEntry = useCallback((targetId: string) => void runCmd({ type: "navigate_tree", targetId }), [runCmd]);
 	const handleRespondApproval = useCallback((requestId: string, response: AgentUIResponse) => onRespond(agentId, requestId, response), [agentId, onRespond]);
 
-	const runState = thread?.runState ?? agent.runState;
+	const runState = liveThread?.runState ?? agent.runState;
 	const running = isAgentRunningState(runState);
-	const interrupted = !isSpawning && (runState === "interrupted" || Boolean(thread?.hostExit));
-	const attaching = connected && !isSpawning && runState !== "hibernated" && thread?.spawnPhase === undefined && (thread === undefined || thread.hydrationState === "loading");
+	const interrupted = !isSpawning && (runState === "interrupted" || Boolean(liveThread?.hostExit));
+	const attaching = connected && !isSpawning && runState !== "hibernated" && liveThread?.spawnPhase === undefined && (liveThread === undefined || liveThread.hydrationState === "loading");
 	const effectiveMutationMeta = mutationMeta ?? EMPTY_AGENT_MUTATION_META;
-	const compacting = Boolean(thread?.compacting || effectiveMutationMeta.compactingSince);
-	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread, telemetry, chatrooms, onSelectChatroom });
+	const compacting = Boolean(liveThread?.compacting || effectiveMutationMeta.compactingSince);
+	const { highlightsHudProps } = useResolvedAgentHud({ agent, thread: liveThread, telemetry, chatrooms, onSelectChatroom });
 	const effectiveHighlightsOpen = highlightsOpen ?? localHighlightsOpen;
 	const handleCloseHighlights = onCloseHighlights ?? (() => setLocalHighlightsOpen(false));
-	const swarmActive = thread?.orchestrationState
-		? thread.orchestrationState.swarmActive
+	const swarmActive = liveThread?.orchestrationState
+		? liveThread.orchestrationState.swarmActive
 		: Boolean(agent.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm"));
 	const handleOrchestrationCommand = useCallback(
 		(command: AgentOrchestrationCommand) => onCommand(agentId, command),
@@ -1622,8 +1999,8 @@ export function AgentThreadTranscriptBody({
 										"Send a message or click Continue to resume."
 									) : (
 										<>
-											{thread?.hostExit
-												? `Worker exited${thread.hostExit.code !== null ? ` with code ${thread.hostExit.code}` : ""}${thread.hostExit.signal ? ` (${thread.hostExit.signal})` : ""}. `
+											{liveThread?.hostExit
+												? `Worker exited${liveThread.hostExit.code !== null ? ` with code ${liveThread.hostExit.code}` : ""}${liveThread.hostExit.signal ? ` (${liveThread.hostExit.signal})` : ""}. `
 												: ""}
 											Pending tool calls were not auto-replayed to protect against duplicate side effects.
 										</>
@@ -1654,7 +2031,7 @@ export function AgentThreadTranscriptBody({
 						/>
 					)}
 					<div
-						ref={scrollRef}
+						ref={setScrollContainer}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							isConversation
@@ -1666,7 +2043,7 @@ export function AgentThreadTranscriptBody({
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
 						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[720px] gap-2.5" : compact ? "gap-2" : "max-w-[720px] gap-3")}>
-							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
+							{liveThread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<LoadEarlierEntriesButton
 									disabled={!connected || loadingMore}
 									showLoading={showLoadingMore}
@@ -1678,6 +2055,7 @@ export function AgentThreadTranscriptBody({
 							<AgentLiveStreamRegion
 								key={stableRegionKey}
 								streamSource={resolvedStreamSource}
+								scrollEl={scrollEl}
 								node={node}
 								agentId={agent.agentId}
 								cwd={agent.cwd}
@@ -1685,7 +2063,7 @@ export function AgentThreadTranscriptBody({
 								grouped={grouped}
 								hasVisibleEntries={hasVisibleEntries}
 								visibleOptimisticPrompts={visibleOptimisticPrompts}
-								loadedEntries={thread?.loadedEntries}
+								loadedEntries={liveThread?.loadedEntries}
 								loadingEntries={loadingEntries}
 								fallbackStreamingMessages={fallbackStreamingMessages}
 								fallbackBashExecutions={fallbackBashExecutions}
@@ -1710,7 +2088,7 @@ export function AgentThreadTranscriptBody({
 								onStreamMutate={handleStreamMutate}
 								pendingRequests={pendingRequests}
 								resolvedApprovals={resolvedApprovals}
-								{...(thread?.spawnPhase ? { spawnPhase: thread.spawnPhase } : {})}
+								{...(liveThread?.spawnPhase ? { spawnPhase: liveThread.spawnPhase } : {})}
 								lastRollback={effectiveMutationMeta.lastRollback}
 								onRespond={handleRespondApproval}
 							/>
@@ -1729,7 +2107,7 @@ export function AgentThreadTranscriptBody({
 				</div>
 				{renderInspector && !compact && !isConversation && (
 					<AgentHighlightsCard
-						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={thread}
+						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={liveThread}
 						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
 						changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={setInspectedDescendant}
 						onStopTask={onStopTask} onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
@@ -1737,7 +2115,7 @@ export function AgentThreadTranscriptBody({
 				)}
 				{renderInspector && !isConversation && (
 					<AgentDescendantOverlay
-						selection={inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={swarmActive} connected={connected}
+						selection={inspectedDescendant} agentId={agent.agentId} thread={liveThread} swarmActive={swarmActive} connected={connected}
 						onClose={() => setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={handleSteerWorker}
 						onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta}
 					/>
@@ -1745,7 +2123,7 @@ export function AgentThreadTranscriptBody({
 			</div>
 		</>
 	);
-}
+});
 
 export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
@@ -1758,14 +2136,18 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const isConversation = surface === "conversation";
 	const isDraft = !agent;
 	const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+	const composerRef = useRef<ComposerDockHandle>(null);
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
+	const liveThread = useAgentThread(resolvedStreamSource, node, agent?.agentId, thread);
 	const ctrl = useAgentThreadController({
 		...props,
+		thread: liveThread,
 		active: Boolean(agent),
 		resetDraftOnSwitch: true,
 		slashCommandKind: isConversation ? "conversation" : "agent",
 		enableFilePaths: !isConversation,
 		storeOwnedOptimistic,
+		composerRef,
 	});
 	const streamTarget = useMemo(
 		() => (resolvedStreamSource && ctrl.agentId ? { source: resolvedStreamSource, node, agentId: ctrl.agentId } : null),
@@ -1797,10 +2179,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 		}
 	}, [agent, ctrl.setLocalOptimisticPrompts, ctrl.usesStoreOptimistic, draftOptimisticPrompt, onConsumeDraftOptimisticPrompt]);
 
-	const resolveMarkdownFile = useMemo(
-		() => (isConversation ? undefined : createWorkspaceFileResolver(agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths)),
-		[agent?.cwd, ctrl.recentFilePaths, ctrl.resolvedAgentFilePaths, isConversation],
-	);
+	const resolveMarkdownFile = useWorkspaceFileResolver(!isConversation, agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths);
 
 	if (!agent && !draft) {
 		return <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-subtle" data-agent-missing="">Agent session is not available on {nodeName}.</div>;
@@ -1842,10 +2221,9 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const handleSubmit = (payload: ComposerSubmitPayload) => {
 		if (!isDraft) return ctrl.submitAgentPrompt(payload);
 		if (!draft?.onSubmit) return;
-		ctrl.setDraftText("");
 		ctrl.setCommandError(undefined);
 		return draft.onSubmit(payload, {
-			restoreDraft: (text) => ctrl.setDraftText((cur) => (cur === "" ? text : cur)),
+			restoreDraft: (text) => composerRef.current?.restoreDraft(text),
 			setError: (message) => ctrl.setCommandError(message),
 			focusInput: () => composerTextareaRef.current?.focus(),
 		});
@@ -1871,6 +2249,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								<AgentThreadTranscriptBody
 									{...props}
 									agent={agent}
+									thread={liveThread}
 									home={home}
 									surface={surface}
 									highlightsOpen={ctrl.effectiveHighlightsOpen}
@@ -1887,7 +2266,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								/>
 								{!compact && !isConversation && (
 									<AgentHighlightsCard
-										open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={thread}
+										open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={liveThread}
 										swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
 										changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
 										onStopTask={onStopTask} onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
@@ -1919,10 +2298,8 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						<ComposerDock
 							surface={surface}
 							textareaRef={composerTextareaRef}
-							value={ctrl.draftText}
-							onValueChange={ctrl.setDraftText}
-							images={ctrl.draftImages}
-							onImagesChange={ctrl.setDraftImages}
+							composerRef={composerRef}
+							resetKey={ctrl.agentId ?? "draft"}
 							providers={providers}
 							provider={isDraft ? draft?.provider : agent.provider}
 							modelId={isDraft ? draft?.modelId : agent.model}
@@ -1931,7 +2308,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							onConnectProvider={onConnectProvider}
 							thinking={isDraft ? draft?.thinking : isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
 							onThinkingChange={isDraft ? handleDraftThinkingChange : ctrl.handleSelectThinking}
-							{...(agent ? buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }) : {})}
+							{...(agent ? buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }) : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 							filePaths={isConversation ? [] : ctrl.resolvedAgentFilePaths}
@@ -1959,7 +2336,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 
 				{!isConversation && agent && (
 					<AgentDescendantOverlay
-						selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={thread} swarmActive={ctrl.swarmActive} connected={connected}
+						selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={liveThread} swarmActive={ctrl.swarmActive} connected={connected}
 						onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={ctrl.handleSteerWorker}
 						onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta}
 					/>

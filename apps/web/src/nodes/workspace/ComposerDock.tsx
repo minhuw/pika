@@ -1,8 +1,12 @@
 import { AlertCircle, ArrowUp, Check, ChevronDown, Code, Crosshair, Globe, Image, Monitor, PenLine, Square, X } from "lucide-react";
 import {
+	memo,
 	useCallback,
+	useDeferredValue,
 	useEffect,
 	useId,
+	useImperativeHandle,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -302,10 +306,27 @@ export function ContextUsageMeter({
 	);
 }
 
+export interface ComposerDockHandle {
+	getDraft: () => string;
+	setDraft: (next: string | ((cur: string) => string)) => void;
+	restoreDraft: (text: string, images?: AgentImage[]) => void;
+	restoreLastDraft: () => void;
+	clearDraft: () => void;
+	focus: () => void;
+}
+
 export interface ComposerDockProps {
 	value?: string;
 	defaultValue?: string;
 	onValueChange?: (value: string) => void;
+	/** Edge-triggered notification when `@` mention presence flips (avoids parent re-renders per keystroke). */
+	onMentionTriggerChange?: (hasMention: boolean) => void;
+	/** Optional edge-triggered callback invoked on user edits (e.g. clearing a rollback nudge only while active). */
+	onDraftActivity?: () => void;
+	/** Imperative handle for restoring/clearing uncontrolled local drafts on async rollback without lifting state. */
+	composerRef?: RefObject<ComposerDockHandle | null>;
+	/** When this key changes, clears uncontrolled local draft & images (e.g. switching agents in `AgentThreadView`). */
+	resetKey?: string;
 	images?: AgentImage[];
 	onImagesChange?: (images: AgentImage[]) => void;
 	providers?: readonly HarnessModelProvider[];
@@ -363,10 +384,14 @@ export interface ComposerDockProps {
 }
 
 /** Serene Single-Layer ComposerDock (`.surface-composer`, `@file`/`/` autocomplete, HUD popovers, and borderless controls). */
-export function ComposerDock({
+export const ComposerDock = memo(function ComposerDock({
 	value: controlledValue,
 	defaultValue = "",
 	onValueChange,
+	onMentionTriggerChange,
+	onDraftActivity,
+	composerRef,
+	resetKey,
 	images: controlledImages,
 	onImagesChange,
 	providers = [],
@@ -478,8 +503,27 @@ export function ComposerDock({
 	const lastMeasuredDraftRef = useRef("");
 	const lastMeasuredHeightRef = useRef("");
 	const openedByHoverAtRef = useRef(0);
+	const draftRef = useRef(draft);
+	useLayoutEffect(() => {
+		draftRef.current = draft;
+	}, [draft]);
+	const lastSubmittedRef = useRef<{ text: string; images: AgentImage[] } | null>(null);
+	const prevHasMentionRef = useRef(/(?:^|\s)@/.test(draft));
+	const prevResetKeyRef = useRef<string | undefined>(resetKey);
 	const modelHover = useHoverTimers();
 	const autocompleteListId = useId();
+
+	useEffect(() => {
+		if (prevResetKeyRef.current === resetKey) return;
+		prevResetKeyRef.current = resetKey;
+		lastSubmittedRef.current = null;
+		prevHasMentionRef.current = false;
+		if (controlledValue === undefined) setLocalDraft("");
+		if (controlledImages === undefined) setLocalImages([]);
+		setCaret(0);
+		setDismissedTriggerKey(null);
+		onMentionTriggerChange?.(false);
+	}, [controlledImages, controlledValue, onMentionTriggerChange, resetKey]);
 
 	useEffect(() => {
 		const el = dockWrapRef.current;
@@ -532,16 +576,109 @@ export function ComposerDock({
 		return () => document.removeEventListener("mousedown", onPointerDown);
 	}, [activePopover, compact, dockNarrow, modelHover]);
 
-	const setDraft = (next: string) => {
-		if (controlledValue === undefined) setLocalDraft(next);
-		onValueChange?.(next);
-	};
+	const notifyDraftEdges = useCallback(
+		(next: string) => {
+			if (onMentionTriggerChange) {
+				const hasMention = /(?:^|\s)@/.test(next);
+				if (hasMention !== prevHasMentionRef.current) {
+					prevHasMentionRef.current = hasMention;
+					onMentionTriggerChange(hasMention);
+				}
+			}
+			onDraftActivity?.();
+		},
+		[onDraftActivity, onMentionTriggerChange],
+	);
 
-	const setImages = (next: AgentImage[] | ((prev: AgentImage[]) => AgentImage[])) => {
-		const resolved = typeof next === "function" ? next(images) : next;
-		if (controlledImages === undefined) setLocalImages(resolved);
-		onImagesChange?.(resolved);
-	};
+	const setDraft = useCallback(
+		(next: string) => {
+			if (controlledValue === undefined) setLocalDraft(next);
+			onValueChange?.(next);
+			notifyDraftEdges(next);
+		},
+		[controlledValue, notifyDraftEdges, onValueChange],
+	);
+
+	const setImages = useCallback(
+		(next: AgentImage[] | ((prev: AgentImage[]) => AgentImage[])) => {
+			if (controlledImages === undefined) {
+				setLocalImages((prev) => {
+					const resolved = typeof next === "function" ? next(prev) : next;
+					onImagesChange?.(resolved);
+					return resolved;
+				});
+			} else {
+				const resolved = typeof next === "function" ? next(controlledImages) : next;
+				onImagesChange?.(resolved);
+			}
+		},
+		[controlledImages, onImagesChange],
+	);
+
+	useImperativeHandle(
+		composerRef,
+		() => ({
+			getDraft: () => draftRef.current,
+			setDraft: (next) => {
+				if (controlledValue === undefined) {
+					setLocalDraft((cur) => {
+						const resolved = typeof next === "function" ? next(cur) : next;
+						notifyDraftEdges(resolved);
+						return resolved;
+					});
+				} else {
+					const resolved = typeof next === "function" ? next(draftRef.current) : next;
+					onValueChange?.(resolved);
+					notifyDraftEdges(resolved);
+				}
+			},
+			restoreDraft: (text, restoredImages) => {
+				if (controlledValue === undefined) {
+					setLocalDraft((cur) => (cur === "" ? text : cur));
+				} else if (draftRef.current === "") {
+					onValueChange?.(text);
+				}
+				if (restoredImages && restoredImages.length > 0) {
+					if (controlledImages === undefined) {
+						setLocalImages((cur) => (cur.length === 0 ? restoredImages : cur));
+					} else if (controlledImages.length === 0) {
+						onImagesChange?.(restoredImages);
+					}
+				}
+			},
+			restoreLastDraft: () => {
+				const last = lastSubmittedRef.current;
+				if (!last) return;
+				lastSubmittedRef.current = null;
+				if (controlledValue === undefined) {
+					setLocalDraft((cur) => (cur === "" ? last.text : cur));
+				} else if (draftRef.current === "") {
+					onValueChange?.(last.text);
+				}
+				if (last.images.length > 0) {
+					if (controlledImages === undefined) {
+						setLocalImages((cur) => (cur.length === 0 ? last.images : cur));
+					} else if (controlledImages.length === 0) {
+						onImagesChange?.(last.images);
+					}
+				}
+			},
+			clearDraft: () => {
+				lastSubmittedRef.current = null;
+				if (controlledValue === undefined) setLocalDraft("");
+				else onValueChange?.("");
+				if (controlledImages === undefined) setLocalImages([]);
+				else onImagesChange?.([]);
+				setCaret(0);
+				if (prevHasMentionRef.current) {
+					prevHasMentionRef.current = false;
+					onMentionTriggerChange?.(false);
+				}
+			},
+			focus: () => textareaRef.current?.focus(),
+		}),
+		[controlledImages, controlledValue, notifyDraftEdges, onImagesChange, onMentionTriggerChange, onValueChange],
+	);
 
 	useEffect(() => {
 		const el = textareaRef.current;
@@ -607,27 +744,37 @@ export function ComposerDock({
 
 	const resolvedCommands = useMemo(() => resolveSlashCommands(slashCommandKind, availableCommands), [availableCommands, slashCommandKind]);
 
+	// Memoize the deduplicated file pool strictly on (filePaths, recentFilePaths) so typing `@query` never rebuilds a 50k Set.
+	const filePool = useMemo(() => {
+		if (!recentFilePaths || recentFilePaths.length === 0) return filePaths;
+		const seen = new Set<string>();
+		const out: string[] = [];
+		for (const raw of recentFilePaths) {
+			const clean = raw.trim();
+			if (clean && !seen.has(clean)) {
+				seen.add(clean);
+				out.push(clean);
+			}
+		}
+		for (const path of filePaths) {
+			if (!seen.has(path)) {
+				seen.add(path);
+				out.push(path);
+			}
+		}
+		return out;
+	}, [filePaths, recentFilePaths]);
+
+	const deferredFileQuery = useDeferredValue(trigger?.kind === "file" ? trigger.query : "");
+
 	const fileSuggestions = useMemo(() => {
 		if (trigger?.kind !== "file") return [];
-		if (trigger.query === "") {
-			const out: string[] = [];
-			const seen = new Set<string>();
-			for (const list of [recentFilePaths ?? [], filePaths]) {
-				for (const raw of list) {
-					const clean = list === filePaths ? raw : raw.trim();
-					if (!clean || seen.has(clean)) continue;
-					seen.add(clean);
-					out.push(clean);
-					if (out.length >= MAX_AUTOCOMPLETE_ITEMS) return out;
-				}
-			}
-			return out;
+		if (deferredFileQuery === "") {
+			return filePool.slice(0, MAX_AUTOCOMPLETE_ITEMS);
 		}
-		const hasRecent = (recentFilePaths?.length ?? 0) > 0;
-		if (filePaths.length === 0 && !hasRecent) return [];
-		const pool = hasRecent ? Array.from(new Set([...(recentFilePaths ?? []), ...filePaths])) : filePaths;
-		return rankPaths(trigger.query, pool, MAX_AUTOCOMPLETE_ITEMS).map((item) => item.path);
-	}, [filePaths, recentFilePaths, trigger]);
+		if (filePool.length === 0) return [];
+		return rankPaths(deferredFileQuery, filePool, MAX_AUTOCOMPLETE_ITEMS).map((item) => item.path);
+	}, [deferredFileQuery, filePool, trigger?.kind]);
 
 	const slashSuggestions = useMemo(
 		() => (trigger?.kind === "slash" && resolvedCommands.length > 0 ? filterSlashCommands(trigger.query, resolvedCommands) : []),
@@ -636,7 +783,7 @@ export function ComposerDock({
 
 	const suggestionCount = trigger?.kind === "file" ? fileSuggestions.length : trigger?.kind === "slash" ? slashSuggestions.length : 0;
 	const showFileStatusRow =
-		trigger?.kind === "file" && fileSuggestions.length === 0 && (filePathsLoading || (trigger.query.length > 0 && filePaths.length > 0));
+		trigger?.kind === "file" && fileSuggestions.length === 0 && (filePathsLoading || (deferredFileQuery.length > 0 && filePool.length > 0));
 	const autocompleteOpen = Boolean(trigger && (suggestionCount > 0 || showFileStatusRow) && triggerKey !== dismissedTriggerKey && !disabled);
 	const activeSuggestionIndex = suggestionCount > 0 ? Math.min(autocompleteIndex, suggestionCount - 1) : 0;
 
@@ -715,11 +862,16 @@ export function ComposerDock({
 			attachedImages.push(img);
 		}
 
+		lastSubmittedRef.current = { text: rawDraft, images: prevImages };
 		setSubmitting(true);
 		setDismissedTriggerKey(null);
 		if (controlledValue === undefined) setLocalDraft("");
 		if (controlledImages === undefined) setLocalImages([]);
 		setCaret(0);
+		if (prevHasMentionRef.current) {
+			prevHasMentionRef.current = false;
+			onMentionTriggerChange?.(false);
+		}
 		try {
 			const result = onSubmit({ message, images: attachedImages, delivery });
 			if (result && typeof (result as PromiseLike<unknown>).then === "function") {
@@ -728,6 +880,7 @@ export function ComposerDock({
 			if (controlledValue !== undefined) onValueChange?.("");
 			if (controlledImages !== undefined) onImagesChange?.([]);
 		} catch {
+			lastSubmittedRef.current = null;
 			if (controlledValue === undefined) setLocalDraft((cur) => (cur === "" ? rawDraft : cur));
 			if (controlledImages === undefined && prevImages.length > 0) setLocalImages((cur) => (cur.length === 0 ? prevImages : cur));
 		} finally {
@@ -1373,4 +1526,4 @@ export function ComposerDock({
 			</div>
 		</div>
 	);
-}
+});

@@ -727,10 +727,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					onChangeServiceTier={controller.handleServiceTierChange}
 					filePaths={controller.resolvedFilePaths}
 					filePathsLoading={controller.filePathsLoading}
-					onValueChange={(nextValue) => {
-						const hasMention = /(?:^|\s)@/.test(nextValue);
-						if (hasMention !== controller.mentionRequested) controller.setMentionRequested(hasMention);
-					}}
+					onMentionTriggerChange={controller.setMentionRequested}
 					availableCommands={resolvedCommands}
 					{...(surfaceChips ? { surfaceChips } : {})}
 					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

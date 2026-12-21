@@ -8,6 +8,8 @@ import { baseName, decodeText, type NodeFiles } from "./files";
  * for remote files. A change that lands inside the window is not lost: the file is read again when it ends.
  */
 export const ECHO_WINDOW_MS = 3_000;
+/** Maximum number of clean background editor tabs kept hydrated with buffers & fs.watch subscriptions. */
+export const MAX_HYDRATED_EDITOR_TABS = 16;
 
 export type TabBody =
 	| { kind: "loading" }
@@ -98,6 +100,8 @@ interface Echo {
 export interface EditorStoreOptions {
 	echoWindowMs?: number;
 	now?: () => number;
+	/** Maximum number of hydrated tabs before clean background tabs are LRU-dehydrated. Defaults to `MAX_HYDRATED_EDITOR_TABS`. */
+	maxHydratedTabs?: number;
 }
 
 /**
@@ -117,10 +121,16 @@ export class EditorStore {
 	#snapshot: EditorSnapshot = { tabs: [] };
 	#echoWindowMs: number;
 	#now: () => number;
+	#maxHydratedTabs: number;
+	/** Insertion-ordered MRU tracker (oldest first, newest last) for LRU dehydration of clean background tabs. */
+	#lru = new Set<string>();
+	/** Currently visible/active tab keys that must never be dehydrated by LRU eviction. */
+	#pinnedKeys: ReadonlySet<string> = new Set();
 
 	constructor(options: EditorStoreOptions = {}) {
 		this.#echoWindowMs = options.echoWindowMs ?? ECHO_WINDOW_MS;
 		this.#now = options.now ?? Date.now;
+		this.#maxHydratedTabs = Math.max(1, options.maxHydratedTabs ?? MAX_HYDRATED_EDITOR_TABS);
 	}
 
 	subscribe = (listener: () => void): (() => void) => {
@@ -136,6 +146,33 @@ export class EditorStore {
 
 	tab(key: string): EditorTab | undefined {
 		return this.#tabs.find((tab) => tab.key === key);
+	}
+
+	/** Marks `key` as most-recently-used so LRU dehydration preserves recently visited tabs. */
+	touch(key: string): void {
+		if (!this.tab(key)) return;
+		this.#touch(key);
+	}
+
+	/** Updates the set of currently visible/active tab keys that must not be LRU-dehydrated, then enforces the LRU cap. */
+	setPinnedKeys(keys: ReadonlySet<string>): void {
+		this.#pinnedKeys = keys;
+		for (const key of keys) {
+			if (this.tab(key)) this.#touch(key);
+		}
+		this.#evictOverflow();
+	}
+
+	/**
+	 * Dehydrates a clean background tab by releasing its text buffer and `fs.watch` subscription.
+	 * Returns `false` if the tab is dirty, saving, has unresolved disk changes, or is pinned.
+	 */
+	dehydrate(key: string): boolean {
+		const tab = this.tab(key);
+		if (!tab || !this.#canDehydrate(tab)) return false;
+		this.#removeTab(tab);
+		this.#emit();
+		return true;
 	}
 
 	/**
@@ -168,10 +205,13 @@ export class EditorStore {
 		const reveal = at?.line ? { line: at.line, column: at.column ?? 1, serial: ++this.#serial } : undefined;
 		const existing = this.tab(key);
 		if (existing) {
+			this.#touch(key);
 			if (reveal) this.#replace(key, { reveal });
 			return;
 		}
 		this.#tabs = [...this.#tabs, { kind: "file", key, path, name: baseName(path), body: { kind: "loading" }, saving: false, compare: false, watched: false, ...(reveal ? { reveal } : {}) }];
+		this.#touch(key);
+		this.#evictOverflow(key);
 		this.#emit();
 		await this.#load(path);
 	}
@@ -188,8 +228,13 @@ export class EditorStore {
 			const tab: DiffTab = { kind: "diff", key, path, name: baseName(path), mode, status: "loading", original: "", modified: "", labels };
 			if (from) tab.from = from;
 			this.#tabs = [...this.#tabs, tab];
+			this.#touch(key);
+			this.#evictOverflow(key);
 			this.#emit();
-		} else if (existing.kind === "diff" && existing.from !== from) this.#replace(key, { from });
+		} else {
+			this.#touch(key);
+			if (existing.kind === "diff" && existing.from !== from) this.#replace(key, { from });
+		}
 		await this.refreshDiff(key);
 	}
 
@@ -241,10 +286,7 @@ export class EditorStore {
 	close(key: string): void {
 		const tab = this.tab(key);
 		if (!tab) return;
-		this.#tabs = this.#tabs.filter((item) => item.key !== key);
-		this.#diffRuns.delete(key);
-		// A file tab and a diff of it share the path's watch.
-		if (!this.#tabs.some((other) => watchesDisk(other, tab.path))) this.#unwatch(tab.path);
+		this.#removeTab(tab);
 		this.#emit();
 	}
 
@@ -252,6 +294,7 @@ export class EditorStore {
 	edit(key: string, text: string): void {
 		const tab = this.tab(key);
 		if (tab?.kind !== "file" || tab.body.kind !== "text" || tab.body.text === text) return;
+		this.#touch(key);
 		this.#replace(key, { body: { ...tab.body, text }, saveError: undefined });
 	}
 
@@ -302,7 +345,51 @@ export class EditorStore {
 		for (const echo of this.#echo.values()) clearTimeout(echo.timer);
 		this.#echo.clear();
 		this.#diffRuns.clear();
+		this.#lru.clear();
+		this.#pinnedKeys = new Set();
 		this.#listeners.clear();
+	}
+
+	#touch(key: string): void {
+		this.#lru.delete(key);
+		this.#lru.add(key);
+	}
+
+	#canDehydrate(tab: EditorTab, protectKey?: string): boolean {
+		if (protectKey === tab.key || this.#pinnedKeys.has(tab.key)) return false;
+		if (isDirty(tab)) return false;
+		if (tab.kind === "file" && (tab.saving || tab.disk !== undefined || tab.compare)) return false;
+		return true;
+	}
+
+	#removeTab(tab: EditorTab): void {
+		this.#tabs = this.#tabs.filter((item) => item.key !== tab.key);
+		this.#lru.delete(tab.key);
+		this.#diffRuns.delete(tab.key);
+		// A file tab and a diff of it share the path's watch.
+		if (!this.#tabs.some((other) => watchesDisk(other, tab.path))) this.#unwatch(tab.path);
+	}
+
+	#evictOverflow(protectKey?: string): void {
+		let evicted = false;
+		while (this.#tabs.length > this.#maxHydratedTabs) {
+			let victim: EditorTab | undefined;
+			for (const candidateKey of this.#lru) {
+				const candidate = this.tab(candidateKey);
+				if (!candidate) {
+					this.#lru.delete(candidateKey);
+					continue;
+				}
+				if (this.#canDehydrate(candidate, protectKey)) {
+					victim = candidate;
+					break;
+				}
+			}
+			if (!victim) break;
+			this.#removeTab(victim);
+			evicted = true;
+		}
+		if (evicted && !protectKey) this.#emit();
 	}
 
 	/** A side's content: not found (a new or deleted file) is absent; binary and too large are named, not shown. */

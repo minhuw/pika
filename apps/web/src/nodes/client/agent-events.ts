@@ -30,6 +30,7 @@ import {
 	cleanTerminal,
 	emptyThread,
 	entryMessageRole,
+	estimateEntryBytes,
 	hasEntryId,
 	latestSessionInfoName,
 	mergeEntriesById,
@@ -41,7 +42,6 @@ import {
 } from "./normalize";
 import {
 	buildProjectedAgents,
-	enforceThreadLru,
 	maybeResetPrewarmCooldown,
 	mergeStreamExtras,
 	reconcileThreadPrompts,
@@ -49,10 +49,27 @@ import {
 	reprojectTerminals,
 	setThread,
 	syncThreadRunState,
+	touchThreadLru,
 	updateRawAgent,
 	upsertRawAgent,
 } from "./thread-cache";
-import { type AgentThreadState, FS_MUTATING_TOOLS, type NodeEntry, type OptimisticUserPrompt, type SpawnPhase } from "./types";
+import {
+	type AgentNoticeItem,
+	type AgentThreadState,
+	FS_MUTATING_TOOLS,
+	MAX_THREAD_NOTICES,
+	type NodeEntry,
+	type OptimisticUserPrompt,
+	type SpawnPhase,
+	THREAD_LRU_CHECK_INTERVAL,
+} from "./types";
+
+const LARGE_ENTRY_LRU_THRESHOLD_BYTES = 64 * 1024;
+
+function appendBoundedNotice(existing: readonly AgentNoticeItem[], next: AgentNoticeItem): AgentNoticeItem[] {
+	const merged = [...existing, next];
+	return merged.length > MAX_THREAD_NOTICES ? merged.slice(merged.length - MAX_THREAD_NOTICES) : merged;
+}
 
 export interface AgentReducerContext {
 	streamStore: AgentStreamStore;
@@ -62,6 +79,8 @@ export interface AgentReducerContext {
 	getChannel: (node: string) => NodeChannel | undefined;
 	emit: () => void;
 	emitWithStream: (streamNotifiers: Array<(() => void) | null | undefined>) => void;
+	emitThreadOnly: (node: string, agentId: string, streamNotifiers: Array<(() => void) | null | undefined>) => void;
+	enforceBudgets: (node: string, pinnedAgentId?: string, opts?: { inPlaceMap?: boolean }) => void;
 	maybeCatchUpThread: (node: string, agentId: string, expectedLeafId: string | null | undefined) => void;
 	resyncRotatedAgent: (node: string, agentId: string) => void;
 }
@@ -191,7 +210,7 @@ export function commitAttachResult(
 	setThread(entry, agentId, nextThread, true);
 	reprojectAgents(entry);
 	syncThreadRunState(entry, agentId);
-	enforceThreadLru(node, entry, ctx.streamStore, agentId);
+	ctx.enforceBudgets(node, agentId);
 
 	const projectedAgent = entry.agents.find((a) => a.agentId === agentId);
 	const notifyTelemetry = projectedAgent
@@ -270,7 +289,14 @@ export function upsertAgentState(
 			) {
 				entry.agents = nextAgents;
 			}
-			ctx.streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage);
+			if (
+				entry.activeAgentAttachments.has(effectiveAgent.agentId) ||
+				entry.agentThreads.has(effectiveAgent.agentId) ||
+				ctx.streamStore.hasSubscribers(node, effectiveAgent.agentId) ||
+				ctx.streamStore.hasBucket(node, effectiveAgent.agentId)
+			) {
+				ctx.streamStore.setTelemetry(node, effectiveAgent.agentId, effectiveAgent.telemetry, effectiveAgent.contextUsage);
+			}
 			const nextLeafId = effectiveAgent.leafId ?? existingThread?.leafId;
 			if (effectiveAgent.runState === "idle" && existingThread?.attached && nextLeafId && !hasEntryId(existingThread.entries, nextLeafId)) {
 				ctx.maybeCatchUpThread(node, effectiveAgent.agentId, nextLeafId);
@@ -353,13 +379,20 @@ export function upsertAgentState(
 		}
 		setThread(entry, effectiveAgent.agentId, updatedThread);
 	}
-	const notifyTelemetry = ctx.streamStore.setTelemetry(
-		node,
-		effectiveAgent.agentId,
-		effectiveAgent.telemetry,
-		effectiveAgent.contextUsage,
-		{ sync: true },
-	);
+	const shouldPushTelemetry =
+		entry.activeAgentAttachments.has(effectiveAgent.agentId) ||
+		entry.agentThreads.has(effectiveAgent.agentId) ||
+		ctx.streamStore.hasSubscribers(node, effectiveAgent.agentId) ||
+		ctx.streamStore.hasBucket(node, effectiveAgent.agentId);
+	const notifyTelemetry = shouldPushTelemetry
+		? ctx.streamStore.setTelemetry(
+				node,
+				effectiveAgent.agentId,
+				effectiveAgent.telemetry,
+				effectiveAgent.contextUsage,
+				{ sync: true },
+			)
+		: null;
 	ctx.emitWithStream([notifyStream ?? notifyTelemetry]);
 	if (triggerResyncForRotation && ctx.getChannel(node) && !entry.attachingAgents.has(effectiveAgent.agentId)) {
 		ctx.resyncRotatedAgent(node, effectiveAgent.agentId);
@@ -432,6 +465,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 	let notifyApprovalHandoff: (() => void) | null = null;
 	let notifyPromptHandoff: (() => void) | null = null;
 	let structuralChanged = false;
+	let threadOnlyEmit = false;
 
 	const reconcilePromptsForEntries = (
 		prompts: readonly OptimisticUserPrompt[] | undefined,
@@ -456,6 +490,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			const rawEntry = asRecord(event.entry);
 			if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
 				const record = rawEntry as SessionEntryRecord;
+				const hadThread = entry.agentThreads.has(agentId);
 				const parentId = typeof record.parentId === "string" && record.parentId.length > 0 ? record.parentId : null;
 				const hasGap = parentId !== null && !hasEntryId(existing.entries, parentId);
 				if (hasGap && existing.attached && entry.activeAgentAttachments.has(agentId) && ctx.getChannel(node)) {
@@ -468,6 +503,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 					updateRawAgent(entry, agentId, (item) => ({ ...item, leafId: record.id }));
 					reprojectAgents(entry);
 					structuralChanged = true;
+					threadOnlyEmit = hadThread;
 					queueMicrotask(() => ctx.maybeCatchUpThread(node, agentId, record.id));
 					break;
 				}
@@ -518,12 +554,46 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				});
 				const sessionInfoUpdate = record.type === "session_info";
 				const nextSessionName = sessionInfoUpdate ? cleanSessionInfoName(record.name) : undefined;
+				const railAffecting =
+					!hadThread ||
+					sessionInfoUpdate ||
+					existing.spawnPhase !== nextThread.spawnPhase ||
+					existing.runState !== nextThread.runState;
 				updateRawAgent(entry, agentId, (item) => {
 					const updated = { ...item, leafId: record.id };
 					return sessionInfoUpdate ? withAgentSessionName(updated, nextSessionName) : updated;
 				});
-				reprojectAgents(entry);
+				if (railAffecting) {
+					reprojectAgents(entry);
+				} else {
+					const idx = entry.agents.findIndex((a) => a.agentId === agentId);
+					if (idx >= 0) {
+						const prev = entry.agents[idx]!;
+						if (prev.leafId !== record.id) {
+							entry.agents[idx] = { ...prev, leafId: record.id };
+						}
+					}
+					threadOnlyEmit = true;
+				}
 				structuralChanged = true;
+				entry.appendedSinceLruCheck += 1;
+				const needsLruCheck =
+					entry.appendedSinceLruCheck >= THREAD_LRU_CHECK_INTERVAL ||
+					estimateEntryBytes(record) >= LARGE_ENTRY_LRU_THRESHOLD_BYTES;
+				if (needsLruCheck) {
+					entry.appendedSinceLruCheck = 0;
+				}
+				if (threadOnlyEmit) {
+					entry.agentThreads.set(agentId, nextThread);
+					touchThreadLru(entry, agentId);
+					if (needsLruCheck) ctx.enforceBudgets(node, agentId, { inPlaceMap: true });
+					ctx.emitThreadOnly(node, agentId, [notifyStream, notifyApprovalHandoff, notifyPromptHandoff]);
+					return;
+				}
+				setThread(entry, agentId, nextThread, true);
+				if (needsLruCheck) ctx.enforceBudgets(node, agentId);
+				ctx.emitWithStream([notifyStream, notifyApprovalHandoff, notifyPromptHandoff]);
+				return;
 			}
 			break;
 		}
@@ -597,7 +667,7 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			});
 			const notices =
 				event.aborted === true
-					? [...existing.notices, { id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info" as const, message: "Turn aborted" }]
+					? appendBoundedNotice(existing.notices, { id: `abort-${Date.now()}-${existing.notices.length}`, tone: "info", message: "Turn aborted" })
 					: existing.notices;
 			nextThread = withStreamExtras({
 				...existing,
@@ -681,10 +751,12 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 				spawnPhase: undefined,
 				streamingMessages: ctx.streamStore.peekStreamingMessages(node, agentId),
 				bashExecutions: ctx.streamStore.peekBashExecutions(node, agentId),
-				notices: [
-					...existing.notices,
-					{ id: `err-${Date.now()}-${existing.notices.length}`, tone: "error", title: "Agent error", message },
-				],
+				notices: appendBoundedNotice(existing.notices, {
+					id: `err-${Date.now()}-${existing.notices.length}`,
+					tone: "error",
+					title: "Agent error",
+					message,
+				}),
 			});
 			structuralChanged = true;
 			break;
@@ -694,6 +766,12 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 	}
 
 	if (!structuralChanged && !notifyStream && !notifyApprovalHandoff && !notifyPromptHandoff) return;
+	if (threadOnlyEmit) {
+		entry.agentThreads.set(agentId, nextThread);
+		touchThreadLru(entry, agentId);
+		ctx.emitThreadOnly(node, agentId, [notifyStream, notifyApprovalHandoff, notifyPromptHandoff]);
+		return;
+	}
 	setThread(entry, agentId, nextThread, true);
 	ctx.emitWithStream([notifyStream, notifyApprovalHandoff, notifyPromptHandoff]);
 }

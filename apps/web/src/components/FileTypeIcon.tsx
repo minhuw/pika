@@ -386,6 +386,87 @@ function indexUniqueBasenames(paths: readonly string[]): Map<string, string | nu
 	return map;
 }
 
+export interface WorkspaceFileIndex {
+	readonly normRoot: string;
+	readonly normalizedPaths: readonly string[];
+	readonly exactSet: ReadonlySet<string>;
+	readonly byBasename: ReadonlyMap<string, string | null>;
+}
+
+export interface WorkspaceRecentFileIndex {
+	readonly exactSet: ReadonlySet<string>;
+	readonly byBasename: ReadonlyMap<string, string | null>;
+}
+
+/** Builds the O(F) workspace repository file index depending only on `(root, filePaths)`. */
+export function createWorkspaceFileIndex(root: string | undefined, filePaths: readonly string[]): WorkspaceFileIndex | undefined {
+	const trimmedRoot = root?.trim();
+	if (!trimmedRoot) return undefined;
+	const normRoot = trimmedRoot === "/" ? "/" : trimmedRoot.replace(/\/+$/, "");
+	const normalizedPaths: string[] = [];
+	const exactSet = new Set<string>();
+	for (let i = 0; i < filePaths.length; i++) {
+		const rel = normalizeRelativeCandidate(filePaths[i]!, normRoot);
+		if (rel.length > 0) {
+			normalizedPaths.push(rel);
+			exactSet.add(rel);
+		}
+	}
+	const byBasename = indexUniqueBasenames(normalizedPaths);
+	return { normRoot, normalizedPaths, exactSet, byBasename };
+}
+
+/** Builds the small O(C) index for recently changed workspace files used for basename disambiguation. */
+export function createWorkspaceRecentIndex(normRoot: string, recentFilePaths?: readonly string[]): WorkspaceRecentFileIndex | undefined {
+	if (!recentFilePaths || recentFilePaths.length === 0) return undefined;
+	const normalizedRecent: string[] = [];
+	const exactSet = new Set<string>();
+	for (let i = 0; i < recentFilePaths.length; i++) {
+		const rel = normalizeRelativeCandidate(recentFilePaths[i]!, normRoot);
+		if (rel.length > 0) {
+			normalizedRecent.push(rel);
+			exactSet.add(rel);
+		}
+	}
+	if (normalizedRecent.length === 0) return undefined;
+	return { exactSet, byBasename: indexUniqueBasenames(normalizedRecent) };
+}
+
+/** Resolves an inline Markdown file reference against a prebuilt `WorkspaceFileIndex` and optional `WorkspaceRecentFileIndex`. */
+export function resolveWorkspaceFile(
+	index: WorkspaceFileIndex,
+	rawPath: string,
+	recent?: WorkspaceRecentFileIndex,
+): string | undefined {
+	if (!rawPath) return undefined;
+	if (rawPath.startsWith("/") || /^[A-Za-z]:\//.test(rawPath)) return rawPath;
+	const clean = rawPath.replace(/^\.\//, "");
+	if (!clean || clean.startsWith("../") || clean.includes("/../")) return undefined;
+
+	const joinRoot = (rel: string) => (index.normRoot === "/" ? `/${rel}` : `${index.normRoot}/${rel}`);
+
+	if (index.exactSet.has(clean) || recent?.exactSet.has(clean)) return joinRoot(clean);
+
+	if (!clean.includes("/")) {
+		const match = index.byBasename.get(clean);
+		if (match) return joinRoot(match);
+		const recentMatch = recent?.byBasename.get(clean);
+		if (recentMatch) return joinRoot(recentMatch);
+		return undefined;
+	}
+
+	// Unique path-suffix match (e.g. `styles/global.css` -> `src/styles/global.css`).
+	const suffix = `/${clean}`;
+	let suffixMatch: string | undefined;
+	for (const rel of index.normalizedPaths) {
+		if (rel.endsWith(suffix)) {
+			if (suffixMatch !== undefined && suffixMatch !== rel) return undefined;
+			suffixMatch = rel;
+		}
+	}
+	return suffixMatch ? joinRoot(suffixMatch) : undefined;
+}
+
 /**
  * Builds an O(1) resolver mapping inline Markdown file references (like `global.css` or `src/styles/global.css`)
  * to absolute workspace paths under `root`. Ambiguous basenames only resolve when uniquely disambiguated by
@@ -396,50 +477,10 @@ export function createWorkspaceFileResolver(
 	filePaths: readonly string[],
 	recentFilePaths?: readonly string[],
 ): ((rawPath: string) => string | undefined) | undefined {
-	const trimmedRoot = root?.trim();
-	if (!trimmedRoot) return undefined;
-	const normRoot = trimmedRoot === "/" ? "/" : trimmedRoot.replace(/\/+$/, "");
-	const joinRoot = (rel: string) => (normRoot === "/" ? `/${rel}` : `${normRoot}/${rel}`);
-
-	const normalizedPaths = filePaths
-		.map((p) => normalizeRelativeCandidate(p, normRoot))
-		.filter((p) => p.length > 0);
-	const exactSet = new Set(normalizedPaths);
-	const byBasename = indexUniqueBasenames(normalizedPaths);
-
-	const normalizedRecent = (recentFilePaths ?? [])
-		.map((p) => normalizeRelativeCandidate(p, normRoot))
-		.filter((p) => p.length > 0);
-	const recentExactSet = new Set(normalizedRecent);
-	const recentByBasename = indexUniqueBasenames(normalizedRecent);
-
-	return (rawPath: string): string | undefined => {
-		if (!rawPath) return undefined;
-		if (rawPath.startsWith("/") || /^[A-Za-z]:\//.test(rawPath)) return rawPath;
-		const clean = rawPath.replace(/^\.\//, "");
-		if (!clean || clean.startsWith("../") || clean.includes("/../")) return undefined;
-
-		if (exactSet.has(clean) || recentExactSet.has(clean)) return joinRoot(clean);
-
-		if (!clean.includes("/")) {
-			const match = byBasename.get(clean);
-			if (match) return joinRoot(match);
-			const recentMatch = recentByBasename.get(clean);
-			if (recentMatch) return joinRoot(recentMatch);
-			return undefined;
-		}
-
-		// Unique path-suffix match (e.g. `styles/global.css` -> `src/styles/global.css`).
-		const suffix = `/${clean}`;
-		let suffixMatch: string | undefined;
-		for (const rel of normalizedPaths) {
-			if (rel.endsWith(suffix)) {
-				if (suffixMatch !== undefined && suffixMatch !== rel) return undefined;
-				suffixMatch = rel;
-			}
-		}
-		return suffixMatch ? joinRoot(suffixMatch) : undefined;
-	};
+	const index = createWorkspaceFileIndex(root, filePaths);
+	if (!index) return undefined;
+	const recent = createWorkspaceRecentIndex(index.normRoot, recentFilePaths);
+	return (rawPath: string): string | undefined => resolveWorkspaceFile(index, rawPath, recent);
 }
 
 /** Classifies a file or directory path into a semantic `FileIconKind`. */

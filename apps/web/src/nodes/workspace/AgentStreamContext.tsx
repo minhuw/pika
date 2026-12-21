@@ -1,11 +1,14 @@
 import { createContext, useCallback, useContext, useSyncExternalStore, type ReactNode } from "react";
+import type { AgentThreadState } from "../client/types";
 import { useOptionalWorkspaceRuntime } from "../runtime";
 import { EMPTY_AGENT_STREAM_SNAPSHOT, type AgentStreamSnapshot } from "../stream-store";
 
-/** Minimal read/subscribe contract implemented by `NodesClient` for per-agent stream isolation. */
+/** Minimal read/subscribe contract implemented by `NodesClient` for per-agent stream and thread isolation. */
 export interface AgentStreamSource {
 	subscribeAgentStream: (node: string, agentId: string, listener: () => void) => () => void;
 	getAgentStreamSnapshot: (node: string, agentId: string) => AgentStreamSnapshot;
+	subscribeAgentThread?: (node: string, agentId: string, listener: () => void) => () => void;
+	getAgentThreadSnapshot?: (node: string, agentId: string) => AgentThreadState | undefined;
 	recordAgentHandoffKey?: (node: string, agentId: string, entryId: string, liveKey: string) => void;
 }
 
@@ -21,6 +24,7 @@ const AgentStreamTargetContext = createContext<AgentStreamTarget | null>(null);
 const NOOP_UNSUBSCRIBE = () => {};
 const NOOP_SUBSCRIBE = () => NOOP_UNSUBSCRIBE;
 const GET_EMPTY_SNAPSHOT = (): AgentStreamSnapshot => EMPTY_AGENT_STREAM_SNAPSHOT;
+const GET_UNDEFINED_THREAD = (): AgentThreadState | undefined => undefined;
 
 export function AgentStreamProvider({
 	value,
@@ -51,6 +55,40 @@ export function useAgentStreamSource(explicitSource?: AgentStreamSource | null):
 
 export function useAgentStreamTarget(): AgentStreamTarget | null {
 	return useContext(AgentStreamTargetContext);
+}
+
+/**
+ * Subscribes a thread view directly to one `(node, agentId)` `AgentThreadState` in `NodesClient`
+ * so `entry_appended` updates that don't affect rail-visible agent fields skip root `NodesSnapshot` rebuilds.
+ */
+export function useAgentThread(
+	source: AgentStreamSource | null,
+	node: string | undefined,
+	agentId: string | undefined,
+	fallbackThread: AgentThreadState | undefined,
+): AgentThreadState | undefined {
+	const active = Boolean(source?.subscribeAgentThread && source?.getAgentThreadSnapshot && node && agentId);
+
+	const subscribe = useCallback(
+		(listener: () => void) => {
+			if (!active || !source?.subscribeAgentThread || !node || !agentId) return NOOP_UNSUBSCRIBE;
+			return source.subscribeAgentThread(node, agentId, listener);
+		},
+		[active, agentId, node, source],
+	);
+
+	const getSnapshot = useCallback((): AgentThreadState | undefined => {
+		if (!active || !source?.getAgentThreadSnapshot || !node || !agentId) return undefined;
+		return source.getAgentThreadSnapshot(node, agentId);
+	}, [active, agentId, node, source]);
+
+	const liveThread = useSyncExternalStore(
+		active ? subscribe : NOOP_SUBSCRIBE,
+		active ? getSnapshot : GET_UNDEFINED_THREAD,
+		GET_UNDEFINED_THREAD,
+	);
+
+	return active ? (liveThread ?? fallbackThread) : fallbackThread;
 }
 
 /**

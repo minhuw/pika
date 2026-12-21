@@ -1,5 +1,5 @@
 import { ChartColumn, ChevronDown, ChevronRight, Search, Sparkle, Star } from "lucide-react";
-import { type FormEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
@@ -17,7 +17,7 @@ import { Input } from "../../components/ui-shadcn/input";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { AgentThinkingLevel } from "../contract";
-import { type ChartMode, ModelCatalogChart } from "./hud/ModelCatalogChart";
+import { type ChartMode, type EquippedLoadoutRef, ModelCatalogChart } from "./hud/ModelCatalogChart";
 import { type ModelCatalogEntry, matchCatalogEntry, modelMetrics, useModelCatalog } from "./hud/modelCatalogClient";
 import {
 	CompanyLogo,
@@ -750,14 +750,27 @@ export function ModelPickerPopover({
 		commitSelection(p, m);
 	};
 
-	const handleSelectChartPoint = (clickedModel: ModelCatalogEntry, clickedTier: ServiceTier, clickedEffort: ChartEffort) => {
-		if (previewRow && previewCatalog && clickedModel.familyId === previewCatalog.familyId) {
-			commitSelection(previewRow.providerId, previewRow.model.id, { tier: clickedTier, effort: clickedEffort });
-			return;
-		}
-		const liveTarget = liveByFamilyId.get(clickedModel.familyId);
-		if (liveTarget) commitSelection(liveTarget.providerId, liveTarget.modelId, { tier: clickedTier, effort: clickedEffort });
-	};
+	const equippedRef = useMemo<EquippedLoadoutRef>(
+		() => ({ ...(equippedCatalog ? { familyId: equippedCatalog.familyId } : {}), tier: serviceTier, effort: activeEffort }),
+		[equippedCatalog?.familyId, serviceTier, activeEffort],
+	);
+
+	const handleSelectChartPointRef = useRef<(clickedModel: ModelCatalogEntry, clickedTier: ServiceTier, clickedEffort: ChartEffort) => void>(() => {});
+	useLayoutEffect(() => {
+		handleSelectChartPointRef.current = (clickedModel, clickedTier, clickedEffort) => {
+			if (previewRow && previewCatalog && clickedModel.familyId === previewCatalog.familyId) {
+				commitSelection(previewRow.providerId, previewRow.model.id, { tier: clickedTier, effort: clickedEffort });
+				return;
+			}
+			const liveTarget = liveByFamilyId.get(clickedModel.familyId);
+			if (liveTarget) commitSelection(liveTarget.providerId, liveTarget.modelId, { tier: clickedTier, effort: clickedEffort });
+		};
+	});
+	const handleSelectChartPoint = useCallback(
+		(clickedModel: ModelCatalogEntry, clickedTier: ServiceTier, clickedEffort: ChartEffort) =>
+			handleSelectChartPointRef.current(clickedModel, clickedTier, clickedEffort),
+		[],
+	);
 
 	const activeMeta = findModelMetadata(providers, provider, modelId);
 	const cleanTrigger = cleanModelLabel(
@@ -1484,7 +1497,7 @@ export function ModelPickerPopover({
 								comparedModels={activeComparedModels}
 								chartMode={chartMode}
 								showPareto={effectiveShowPareto}
-								equipped={{ ...(equippedCatalog ? { familyId: equippedCatalog.familyId } : {}), tier: serviceTier, effort: activeEffort }}
+								equipped={equippedRef}
 								equippedModel={equippedCatalog}
 								onSelectPoint={handleSelectChartPoint}
 							/>

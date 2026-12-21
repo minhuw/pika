@@ -36,6 +36,14 @@ export const MAX_WARM_ATTACHMENTS = 6;
 export const MAX_WARM_THREADS = 24;
 /** Approximate memory budget (~32 MiB) per node for warm threads, shedding `loadedEntries` blobs first. */
 export const MAX_WARM_THREAD_BUDGET_BYTES = 32 * 1024 * 1024;
+/** Global cross-node memory budget (~64 MiB) across all hydrated `AgentThreadState` entries. */
+export const MAX_GLOBAL_THREAD_BUDGET_BYTES = 64 * 1024 * 1024;
+/** Global byte budget (~16 MiB) for lazily-read oversized `loadedEntries` blobs across all threads/nodes. */
+export const MAX_GLOBAL_LOADED_ENTRIES_BYTES = 16 * 1024 * 1024;
+/** Ring-buffer cap on per-thread `notices` items. */
+export const MAX_THREAD_NOTICES = 50;
+/** Number of `entry_appended` events between periodic thread LRU/budget checks. */
+export const THREAD_LRU_CHECK_INTERVAL = 16;
 /** Silent typing debounce before sending `agent.prewarm` for a hibernated agent. */
 export const PREWARM_DEBOUNCE_MS = 500;
 /** Normal per-agent cooldown after `agent.prewarm` so repeated edits never spam the daemon. */
@@ -354,4 +362,15 @@ export interface NodeEntry {
 	lastAttemptConnectedAt?: number;
 	handshakeRetries: number;
 	retryTimer?: ReturnType<typeof setTimeout>;
+	/** Counter used to trigger periodic thread LRU & cross-node budget checks during `entry_appended`. */
+	appendedSinceLruCheck: number;
+	/** Memoized `NodeView` snapshot to avoid rebuilding unchanged nodes on every `NodesClient.#emit()`. */
+	cachedView?: {
+		sourceInfo: NodeInfo;
+		view: NodeView;
+		learned: NodeView["learnedCommands"];
+		capabilities: ReadonlySet<string> | undefined;
+		listed: boolean;
+		agentsListed: boolean;
+	};
 }

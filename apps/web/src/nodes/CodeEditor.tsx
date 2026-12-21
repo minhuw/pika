@@ -83,13 +83,12 @@ function retainScope(scope: string, owner: symbol): void {
 	owners.add(owner);
 }
 
-function releaseOwner(owner: symbol): void {
-	for (const [scope, owners] of scopeOwners) {
-		if (!owners.delete(owner)) continue;
-		if (owners.size === 0) {
-			scopeOwners.delete(scope);
-			pruneModels(scope, EMPTY_OPEN);
-		}
+function releaseScope(scope: string, owner: symbol): void {
+	const owners = scopeOwners.get(scope);
+	if (!owners || !owners.delete(owner)) return;
+	if (owners.size === 0) {
+		scopeOwners.delete(scope);
+		pruneModels(scope, EMPTY_OPEN);
 	}
 }
 
@@ -187,16 +186,13 @@ function ScopeLease({ scope, open }: { scope: string; open: readonly string[] })
 	openRef.current = open;
 
 	useEffect(() => {
-		retainScope(scope, ownerRef.current!);
+		const owner = ownerRef.current!;
+		retainScope(scope, owner);
+		return () => releaseScope(scope, owner);
 	}, [scope]);
 
-	useEffect(() => {
-		const owner = ownerRef.current!;
-		return () => releaseOwner(owner);
-	}, []);
-
 	// After the views' effects, which have moved to the tab now shown. Several editors show at once (one per group),
-	// so one going away drops nothing while another remains in the scope; when the last unmounts, releaseOwner prunes.
+	// so one going away drops nothing while another remains in the scope; when the last leaves the scope, releaseScope prunes.
 	useEffect(() => {
 		pruneModels(scope, new Set(openRef.current));
 	}, [scope, openKey]);

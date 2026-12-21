@@ -17,6 +17,7 @@ import {
 	cleanAgent,
 	emptyThread,
 	entryMessageRole,
+	estimateEntryBytes,
 	estimateLoadedEntriesBytes,
 	estimateThreadBytes,
 	lastLoadedEntryId,
@@ -29,6 +30,8 @@ import {
 	type BeginThreadSpawnResult,
 	type CoalescerState,
 	type CommandAgentOptions,
+	MAX_GLOBAL_LOADED_ENTRIES_BYTES,
+	MAX_GLOBAL_THREAD_BUDGET_BYTES,
 	MAX_WARM_ATTACHMENTS,
 	MAX_WARM_THREAD_BUDGET_BYTES,
 	MAX_WARM_THREADS,
@@ -121,32 +124,178 @@ export function activateWarmAttachment(
 	enforceWarmAttachments(node, entry, commitWireDetach, agentId);
 }
 
-export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: AgentStreamStore, pinnedAgentId?: string): void {
-	const isForeground = (id: string): boolean =>
+export interface LoadedEntryLruRecord {
+	node: string;
+	agentId: string;
+	entryId: string;
+	bytes: number;
+}
+
+export const loadedEntryLruKey = (node: string, agentId: string, entryId: string): string => `${node}\0${agentId}\0${entryId}`;
+
+export function recordLoadedEntryLru(
+	lru: Map<string, LoadedEntryLruRecord>,
+	node: string,
+	agentId: string,
+	entryId: string,
+	text: string,
+): string {
+	const key = loadedEntryLruKey(node, agentId, entryId);
+	lru.delete(key);
+	lru.set(key, { node, agentId, entryId, bytes: entryId.length * 2 + text.length * 2 + 32 });
+	return key;
+}
+
+export function deleteLoadedEntriesForAgent(lru: Map<string, LoadedEntryLruRecord>, node: string, agentId: string): void {
+	const prefix = `${node}\0${agentId}\0`;
+	for (const key of [...lru.keys()]) {
+		if (key.startsWith(prefix)) lru.delete(key);
+	}
+}
+
+export function deleteLoadedEntriesForNode(lru: Map<string, LoadedEntryLruRecord>, node: string): void {
+	const prefix = `${node}\0`;
+	for (const key of [...lru.keys()]) {
+		if (key.startsWith(prefix)) lru.delete(key);
+	}
+}
+
+function isForegroundThread(entry: NodeEntry, id: string, pinnedAgentId?: string): boolean {
+	return (
 		id === pinnedAgentId ||
 		entry.pendingSpawns.has(id) ||
 		(entry.agentThreads.get(id)?.optimisticPrompts?.length ?? 0) > 0 ||
 		(entry.activeAgentAttachments.has(id) && !entry.graceDetachTimers.has(id)) ||
 		entry.attachingAgents.has(id) ||
-		entry.prefetchingAgents.has(id);
+		entry.prefetchingAgents.has(id)
+	);
+}
+
+/**
+ * Enforces the global `MAX_GLOBAL_LOADED_ENTRIES_BYTES` (16 MiB) LRU across all nodes and threads,
+ * preserving only the single currently-pinned loaded entry if that single entry exceeds the cap on its own.
+ */
+export function enforceGlobalLoadedEntriesLru(
+	allEntries: ReadonlyMap<string, NodeEntry>,
+	loadedLru: Map<string, LoadedEntryLruRecord>,
+	pinnedKey?: string,
+	inPlaceMap = false,
+): boolean {
+	// Ensure any loaded entries across all threads are tracked and drop stale LRU records.
+	let totalBytes = 0;
+	const liveKeys = new Set<string>();
+	for (const [node, entry] of allEntries) {
+		for (const [agentId, thread] of entry.agentThreads) {
+			for (const [entryId, text] of Object.entries(thread.loadedEntries)) {
+				const key = loadedEntryLruKey(node, agentId, entryId);
+				liveKeys.add(key);
+				const bytes = entryId.length * 2 + text.length * 2 + 32;
+				totalBytes += bytes;
+				if (!loadedLru.has(key)) {
+					loadedLru.set(key, { node, agentId, entryId, bytes });
+				}
+			}
+		}
+	}
+	for (const key of [...loadedLru.keys()]) {
+		if (!liveKeys.has(key)) loadedLru.delete(key);
+	}
+	if (totalBytes <= MAX_GLOBAL_LOADED_ENTRIES_BYTES) return false;
+
+	let mutated = false;
+	const clonedMaps = new Map<NodeEntry, Map<string, AgentThreadState>>();
+	for (const [key, rec] of [...loadedLru.entries()]) {
+		if (totalBytes <= MAX_GLOBAL_LOADED_ENTRIES_BYTES) break;
+		if (key === pinnedKey) continue;
+		const entry = allEntries.get(rec.node);
+		if (!entry) {
+			loadedLru.delete(key);
+			continue;
+		}
+		const targetMap = inPlaceMap
+			? entry.agentThreads
+			: (clonedMaps.get(entry) ?? (() => {
+					const copy = new Map(entry.agentThreads);
+					clonedMaps.set(entry, copy);
+					return copy;
+				})());
+		const thread = targetMap.get(rec.agentId);
+		if (thread && Object.hasOwn(thread.loadedEntries, rec.entryId)) {
+			const nextLoaded = { ...thread.loadedEntries };
+			delete nextLoaded[rec.entryId];
+			targetMap.set(rec.agentId, { ...thread, loadedEntries: nextLoaded });
+			mutated = true;
+		}
+		loadedLru.delete(key);
+		totalBytes -= rec.bytes;
+	}
+	for (const [entry, nextMap] of clonedMaps) {
+		entry.agentThreads = nextMap;
+	}
+	return mutated;
+}
+
+const SINGLE_THREAD_MIN_KEEP_ENTRIES = 100;
+const SINGLE_THREAD_TRIM_THRESHOLD_ENTRIES = 500;
+
+function trimOversizedSingleThread(thread: AgentThreadState, estimatedBytes: number): { thread: AgentThreadState; bytes: number } | null {
+	if (estimatedBytes <= MAX_WARM_THREAD_BUDGET_BYTES || thread.entries.length <= SINGLE_THREAD_TRIM_THRESHOLD_ENTRIES) return null;
+	let dropCount = 0;
+	let remainingBytes = estimatedBytes;
+	const maxDrop = thread.entries.length - SINGLE_THREAD_MIN_KEEP_ENTRIES;
+	while (dropCount < maxDrop && remainingBytes > MAX_WARM_THREAD_BUDGET_BYTES) {
+		remainingBytes -= estimateEntryBytes(thread.entries[dropCount]!);
+		dropCount += 1;
+	}
+	if (dropCount <= 0) return null;
+	return {
+		thread: {
+			...thread,
+			entries: thread.entries.slice(dropCount),
+			hasMoreBefore: true,
+		},
+		bytes: Math.max(0, remainingBytes),
+	};
+}
+
+export function enforceThreadLru(
+	node: string,
+	entry: NodeEntry,
+	streamStore: AgentStreamStore,
+	pinnedAgentId?: string,
+	options: { inPlaceMap?: boolean; loadedLru?: Map<string, LoadedEntryLruRecord> } = {},
+): boolean {
+	const inPlaceMap = options.inPlaceMap === true;
+	const loadedLru = options.loadedLru;
+	const isForeground = (id: string): boolean => isForegroundThread(entry, id, pinnedAgentId);
 
 	const evictFrom = (map: Map<string, AgentThreadState>, id: string): boolean => {
 		if (!map.delete(id)) return false;
 		entry.threadLru.delete(id);
 		entry.agentSyncAttemptedLeaf.delete(id);
+		if (loadedLru) deleteLoadedEntriesForAgent(loadedLru, node, id);
 		streamStore.deleteAgent(node, id);
 		return true;
 	};
 
+	let mutated = false;
+	let nextMap: Map<string, AgentThreadState> | undefined = inPlaceMap ? entry.agentThreads : undefined;
+	const getWriteMap = (): Map<string, AgentThreadState> => (nextMap ??= new Map(entry.agentThreads));
+
 	let totalBytes = 0;
 	const sizes = new Map<string, number>();
 	for (const [id, thread] of entry.agentThreads) {
-		const sz = estimateThreadBytes(thread);
+		let sz = estimateThreadBytes(thread);
+		const trimmed = trimOversizedSingleThread(thread, sz);
+		if (trimmed) {
+			getWriteMap().set(id, trimmed.thread);
+			sz = trimmed.bytes;
+			mutated = true;
+		}
 		sizes.set(id, sz);
 		totalBytes += sz;
 	}
 	if (totalBytes > MAX_WARM_THREAD_BUDGET_BYTES) {
-		let nextMap: Map<string, AgentThreadState> | undefined;
 		for (const id of entry.threadLru) {
 			if (totalBytes <= MAX_WARM_THREAD_BUDGET_BYTES) break;
 			if (isForeground(id)) continue;
@@ -154,31 +303,140 @@ export function enforceThreadLru(node: string, entry: NodeEntry, streamStore: Ag
 			if (!thread || Object.keys(thread.loadedEntries).length === 0) continue;
 			const blobBytes = estimateLoadedEntriesBytes(thread.loadedEntries);
 			if (blobBytes <= 0) continue;
-			nextMap ??= new Map(entry.agentThreads);
-			nextMap.set(id, { ...thread, loadedEntries: {} });
+			getWriteMap().set(id, { ...thread, loadedEntries: {} });
+			if (loadedLru) deleteLoadedEntriesForAgent(loadedLru, node, id);
 			sizes.set(id, Math.max(0, (sizes.get(id) ?? 0) - blobBytes));
 			totalBytes -= blobBytes;
+			mutated = true;
 		}
 		if (totalBytes > MAX_WARM_THREAD_BUDGET_BYTES) {
 			for (const id of [...entry.threadLru]) {
 				if (totalBytes <= MAX_WARM_THREAD_BUDGET_BYTES) break;
 				if (isForeground(id) || entry.activeAgentAttachments.has(id)) continue;
-				nextMap ??= new Map(entry.agentThreads);
-				if (evictFrom(nextMap, id)) totalBytes -= sizes.get(id) ?? 0;
+				if (evictFrom(getWriteMap(), id)) {
+					totalBytes -= sizes.get(id) ?? 0;
+					mutated = true;
+				}
 			}
 		}
-		if (nextMap) entry.agentThreads = nextMap;
 	}
 
-	if (entry.agentThreads.size > MAX_WARM_THREADS) {
-		const nextMap = new Map(entry.agentThreads);
+	const currentMap = nextMap ?? entry.agentThreads;
+	if (currentMap.size > MAX_WARM_THREADS) {
+		const writeMap = getWriteMap();
 		for (const id of [...entry.threadLru]) {
-			if (nextMap.size <= MAX_WARM_THREADS) break;
+			if (writeMap.size <= MAX_WARM_THREADS) break;
 			if (isForeground(id) || entry.activeAgentAttachments.has(id)) continue;
-			evictFrom(nextMap, id);
+			if (evictFrom(writeMap, id)) mutated = true;
 		}
+	}
+	if (!inPlaceMap && nextMap && mutated) {
 		entry.agentThreads = nextMap;
 	}
+	return mutated;
+}
+
+/** Enforces per-node + global cross-node thread byte budget (64 MiB) and global `loadedEntries` byte LRU (16 MiB). */
+export function enforceGlobalThreadBudgets(
+	allEntries: ReadonlyMap<string, NodeEntry>,
+	streamStore: AgentStreamStore,
+	loadedLru: Map<string, LoadedEntryLruRecord>,
+	options: {
+		targetNode?: string;
+		pinnedAgentId?: string;
+		pinnedLoadedKey?: string;
+		inPlaceMap?: boolean;
+	} = {},
+): boolean {
+	const inPlaceMap = options.inPlaceMap === true;
+	let mutated = enforceGlobalLoadedEntriesLru(allEntries, loadedLru, options.pinnedLoadedKey, inPlaceMap);
+	if (options.targetNode) {
+		const targetEntry = allEntries.get(options.targetNode);
+		if (targetEntry) {
+			if (
+				enforceThreadLru(options.targetNode, targetEntry, streamStore, options.pinnedAgentId, {
+					inPlaceMap,
+					loadedLru,
+				})
+			) {
+				mutated = true;
+			}
+		}
+	}
+
+	// Enforce cross-node global thread budget (64 MiB).
+	let globalBytes = 0;
+	const candidates: Array<{ node: string; entry: NodeEntry; id: string; bytes: number; hasLoaded: boolean }> = [];
+	for (const [node, entry] of allEntries) {
+		const pinned = node === options.targetNode ? options.pinnedAgentId : undefined;
+		for (const id of entry.threadLru) {
+			const thread = entry.agentThreads.get(id);
+			if (!thread) continue;
+			const bytes = estimateThreadBytes(thread);
+			globalBytes += bytes;
+			if (!isForegroundThread(entry, id, pinned)) {
+				candidates.push({ node, entry, id, bytes, hasLoaded: Object.keys(thread.loadedEntries).length > 0 });
+			}
+		}
+		for (const [id, thread] of entry.agentThreads) {
+			if (entry.threadLru.has(id)) continue;
+			const bytes = estimateThreadBytes(thread);
+			globalBytes += bytes;
+			if (!isForegroundThread(entry, id, pinned)) {
+				candidates.push({ node, entry, id, bytes, hasLoaded: Object.keys(thread.loadedEntries).length > 0 });
+			}
+		}
+	}
+
+	if (globalBytes <= MAX_GLOBAL_THREAD_BUDGET_BYTES) return mutated;
+
+	const clonedMaps = new Map<NodeEntry, Map<string, AgentThreadState>>();
+	const getMap = (entry: NodeEntry): Map<string, AgentThreadState> => {
+		if (inPlaceMap) return entry.agentThreads;
+		let copy = clonedMaps.get(entry);
+		if (!copy) {
+			copy = new Map(entry.agentThreads);
+			clonedMaps.set(entry, copy);
+		}
+		return copy;
+	};
+
+	// Pass 1: shed remaining `loadedEntries` blobs from non-foreground threads across nodes.
+	for (const item of candidates) {
+		if (globalBytes <= MAX_GLOBAL_THREAD_BUDGET_BYTES) break;
+		if (!item.hasLoaded) continue;
+		const map = getMap(item.entry);
+		const thread = map.get(item.id);
+		if (!thread) continue;
+		const blobBytes = estimateLoadedEntriesBytes(thread.loadedEntries);
+		if (blobBytes <= 0) continue;
+		map.set(item.id, { ...thread, loadedEntries: {} });
+		deleteLoadedEntriesForAgent(loadedLru, item.node, item.id);
+		item.bytes = Math.max(0, item.bytes - blobBytes);
+		globalBytes -= blobBytes;
+		mutated = true;
+	}
+
+	// Pass 2: evict oldest non-foreground, non-attached threads across nodes.
+	if (globalBytes > MAX_GLOBAL_THREAD_BUDGET_BYTES) {
+		for (const item of candidates) {
+			if (globalBytes <= MAX_GLOBAL_THREAD_BUDGET_BYTES) break;
+			if (item.entry.activeAgentAttachments.has(item.id)) continue;
+			const map = getMap(item.entry);
+			if (!map.delete(item.id)) continue;
+			item.entry.threadLru.delete(item.id);
+			item.entry.agentSyncAttemptedLeaf.delete(item.id);
+			deleteLoadedEntriesForAgent(loadedLru, item.node, item.id);
+			streamStore.deleteAgent(item.node, item.id);
+			globalBytes -= item.bytes;
+			mutated = true;
+		}
+	}
+
+	for (const [entry, nextMap] of clonedMaps) {
+		entry.agentThreads = nextMap;
+	}
+	return mutated;
 }
 
 export function markThreadLoading(entry: NodeEntry, agentId: string): boolean {

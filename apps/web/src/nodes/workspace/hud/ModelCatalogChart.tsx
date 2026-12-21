@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
 import { MakerLogo, makerColorVar, ServiceTierIcon } from "./modelIcons";
 import { CHART_EFFORTS, EFFORT_LABELS, fmtCost, fmtSec, TIER_META, type ChartEffort, type ServiceTier } from "./types";
@@ -274,17 +274,218 @@ export function chooseTooltipCorner(
 	return { left: Math.max(0, bestCorner.x), top: Math.max(0, bestCorner.y) };
 }
 
-export function ModelCatalogChart({ model, tier, comparedModels, chartMode, showPareto, equipped, equippedModel, onSelectPoint }: ModelCatalogChartProps) {
+interface ChartSeriesLayout {
+	model: ModelCatalogEntry;
+	tier: ServiceTier;
+	isPrimary: boolean;
+	color: string;
+	points: PlottedPoint[];
+}
+
+interface ChartSceneLayout {
+	isComparing: boolean;
+	paretoActive: boolean;
+	yTicks: number[];
+	xTicks: Array<{ x: number; label: string }>;
+	yOf: (score: number) => number;
+	orderedSeries: ChartSeriesLayout[];
+	frontierPts: PlottedPoint[];
+	frontierKeys: Set<string>;
+	allSegments: Segment2D[];
+	allDots: Point2D[];
+	placedLabels: PlacedLabel[];
+	pointByKey: Map<string, PlottedPoint>;
+}
+
+const StaticChartScene = memo(function StaticChartScene({
+	W,
+	H,
+	padL,
+	padR,
+	padB,
+	layout,
+	onPointEnter,
+	onPointLeave,
+	onPointSelect,
+}: {
+	W: number;
+	H: number;
+	padL: number;
+	padR: number;
+	padB: number;
+	layout: ChartSceneLayout;
+	onPointEnter: (key: string) => void;
+	onPointLeave: (key: string) => void;
+	onPointSelect: (model: ModelCatalogEntry, tier: ServiceTier, effort: ChartEffort) => void;
+}) {
+	const renderPointLayer = (frontierLayer: boolean) =>
+		layout.orderedSeries.map((s) =>
+			s.points.map((p) => {
+				const onFrontier = layout.frontierKeys.has(p.key);
+				if (frontierLayer ? !onFrontier : layout.paretoActive && onFrontier) return null;
+				const baseLabel = `${p.model.short} ${EFFORT_LABELS[p.effort]} (${TIER_META[p.tier].name}) Score ${p.score}`;
+				return (
+					<g
+						key={`${frontierLayer ? "fdot" : "dot"}-${p.key}`}
+						className="cursor-pointer"
+						opacity={!frontierLayer && layout.paretoActive ? 0.2 : 1}
+						data-chart-point={p.key}
+						data-on-frontier={frontierLayer ? "true" : "false"}
+						aria-label={frontierLayer ? `${baseLabel} Pareto optimal` : baseLabel}
+						onMouseEnter={() => onPointEnter(p.key)}
+						onMouseLeave={() => onPointLeave(p.key)}
+						onClick={() => onPointSelect(p.model, p.tier, p.effort)}
+					>
+						<circle cx={p.x} cy={p.y} r={s.isPrimary ? 12.5 : frontierLayer ? 12 : 11.5} fill="transparent" />
+						{frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 9.6 : 9.4} fill={s.color} opacity={s.isPrimary ? 0.24 : 0.22} />}
+						{p.isEquipped && (
+							<>
+								{!frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 10.2 : 9.6} fill={s.color} opacity={0.16} />}
+								<circle
+									cx={p.x}
+									cy={p.y}
+									r={frontierLayer ? (s.isPrimary ? 10.8 : 10.4) : s.isPrimary ? 10.2 : 9.6}
+									fill="none"
+									stroke={s.color}
+									strokeOpacity={frontierLayer ? 0.6 : s.isPrimary ? 0.52 : 0.5}
+									strokeWidth={frontierLayer || s.isPrimary ? 1.4 : 1.35}
+								/>
+							</>
+						)}
+						<circle
+							cx={p.x}
+							cy={p.y}
+							r={frontierLayer ? (s.isPrimary ? 6.2 : 6.0) : layout.paretoActive ? (s.isPrimary ? 3.5 : 3.3) : s.isPrimary ? 5.6 : 4.9}
+							fill={s.color}
+							stroke="var(--color-hud-float, var(--color-float))"
+							strokeWidth={frontierLayer ? 1.8 : s.isPrimary ? 1.65 : 1.5}
+						/>
+					</g>
+				);
+			}),
+		);
+
+	return (
+		<g data-chart-static-scene="">
+			{layout.yTicks.map((val) => {
+				const y = layout.yOf(val);
+				return (
+					<g key={`y-${val}`}>
+						<line x1={padL} y1={y} x2={W - padR} y2={y} stroke="var(--color-line)" strokeDasharray="2 3" />
+						<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
+							{val}
+						</text>
+					</g>
+				);
+			})}
+
+			<line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="var(--color-line-strong)" />
+			{layout.xTicks.map((tk) => (
+				<g key={`x-${tk.label}`}>
+					<line x1={tk.x} y1={H - padB} x2={tk.x} y2={H - padB + 3.5} stroke="var(--color-line-strong)" />
+					<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
+						{tk.label}
+					</text>
+				</g>
+			))}
+
+			{layout.orderedSeries.map((s) => (
+				<polyline
+					key={`curve-${s.model.familyId}`}
+					points={pointsAttr(s.points)}
+					fill="none"
+					stroke={s.color}
+					strokeOpacity={layout.paretoActive ? (s.isPrimary ? 0.2 : 0.16) : s.isPrimary ? 1 : 0.85}
+					strokeWidth={layout.paretoActive ? (s.isPrimary ? 1.75 : 1.45) : s.isPrimary ? 3.0 : 2.25}
+					strokeLinecap="round"
+					strokeLinejoin="round"
+				/>
+			))}
+
+			{renderPointLayer(false)}
+
+			{layout.paretoActive && layout.frontierPts.length >= 2 && (
+				<g pointerEvents="none" data-pareto-frontier-line="">
+					{[
+						{ opacity: 0.12, width: 8.5, dash: undefined },
+						{ opacity: 0.86, width: 2.2, dash: "5 3.5" },
+					].map((stroke) => (
+						<polyline
+							key={stroke.width}
+							points={pointsAttr(layout.frontierPts)}
+							fill="none"
+							stroke="var(--color-ink)"
+							strokeOpacity={stroke.opacity}
+							strokeWidth={stroke.width}
+							strokeDasharray={stroke.dash}
+							strokeLinecap="round"
+							strokeLinejoin="round"
+						/>
+					))}
+				</g>
+			)}
+
+			{layout.paretoActive && renderPointLayer(true)}
+
+			<g pointerEvents="none" data-chart-labels="">
+				{layout.placedLabels.map((lbl) => (
+					<g key={lbl.id}>
+						{lbl.leader && (
+							<line x1={lbl.leader.x1} y1={lbl.leader.y1} x2={lbl.leader.x2} y2={lbl.leader.y2} stroke={lbl.color} strokeOpacity={lbl.opacity * 0.45} strokeWidth={0.9} />
+						)}
+						<text
+							x={lbl.tx}
+							y={lbl.ty}
+							textAnchor={lbl.textAnchor}
+							fill={lbl.color}
+							opacity={lbl.opacity}
+							fontSize={11}
+							fontWeight={lbl.weight}
+							paintOrder="stroke"
+							stroke="var(--color-hud-float, var(--color-float))"
+							strokeWidth={3.2}
+							strokeLinejoin="round"
+						>
+							{lbl.text}
+						</text>
+					</g>
+				))}
+			</g>
+		</g>
+	);
+});
+
+export const ModelCatalogChart = memo(function ModelCatalogChart({
+	model,
+	tier,
+	comparedModels,
+	chartMode,
+	showPareto,
+	equipped,
+	equippedModel,
+	onSelectPoint,
+}: ModelCatalogChartProps) {
 	const wrapRef = useRef<HTMLDivElement>(null);
+	const onSelectPointRef = useRef(onSelectPoint);
 	const [dims, setDims] = useState({ width: 484, height: 328 });
 	const hoverScopeKey = `${model.familyId}:${tier}:${chartMode}:${showPareto}:${comparedModels.map((m) => m.familyId).join(",")}`;
+	const hoverScopeRef = useRef(hoverScopeKey);
+	useLayoutEffect(() => {
+		onSelectPointRef.current = onSelectPoint;
+		hoverScopeRef.current = hoverScopeKey;
+	}, [hoverScopeKey, onSelectPoint]);
 	const [hoveredState, setHoveredState] = useState<{ scope: string; key: string } | null>(null);
 	const hoveredKey = hoveredState?.scope === hoverScopeKey ? hoveredState.key : null;
-	const setHoveredKey = (next: string | null | ((cur: string | null) => string | null)) =>
-		setHoveredState((prev) => {
-			const resolved = typeof next === "function" ? next(prev?.scope === hoverScopeKey ? prev.key : null) : next;
-			return resolved ? { scope: hoverScopeKey, key: resolved } : null;
-		});
+
+	const handlePointEnter = useCallback((key: string) => {
+		setHoveredState({ scope: hoverScopeRef.current, key });
+	}, []);
+	const handlePointLeave = useCallback((key: string) => {
+		setHoveredState((prev) => (prev && prev.scope === hoverScopeRef.current && prev.key === key ? null : prev));
+	}, []);
+	const handlePointSelect = useCallback((clickedModel: ModelCatalogEntry, clickedTier: ServiceTier, clickedEffort: ChartEffort) => {
+		onSelectPointRef.current(clickedModel, clickedTier, clickedEffort);
+	}, []);
 
 	useEffect(() => {
 		const el = wrapRef.current;
@@ -297,9 +498,25 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 		};
 		applyRect(el.getBoundingClientRect());
 		if (typeof ResizeObserver === "undefined") return;
-		const observer = new ResizeObserver((entries) => applyRect(entries[0]?.contentRect));
+		let rafId: number | null = null;
+		let pendingRect: { width: number; height: number } | undefined;
+		const flush = () => {
+			rafId = null;
+			applyRect(pendingRect);
+		};
+		const observer = new ResizeObserver((entries) => {
+			pendingRect = entries[0]?.contentRect;
+			if (typeof requestAnimationFrame !== "function") {
+				flush();
+				return;
+			}
+			if (rafId === null) rafId = requestAnimationFrame(flush);
+		});
 		observer.observe(el);
-		return () => observer.disconnect();
+		return () => {
+			if (rafId !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+			observer.disconnect();
+		};
 	}, []);
 
 	const { width: W, height: H } = dims;
@@ -443,8 +660,9 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 
 		const placedLabels = placeLabels(labelRequests, allSegments, allDots, { minX: padL + 3, maxX: W - padR - 3, minY: padT + 1, maxY: H - padB - 4 });
 		const pointByKey = new Map(allPlottedPoints.map((pt) => [pt.key, pt]));
-		return { isComparing, paretoActive, yTicks, xTicks, yOf, seriesData, frontierPts, frontierKeys, allSegments, allDots, placedLabels, pointByKey };
-	}, [W, H, plotW, plotH, model, tier, comparedModels, chartMode, showPareto, equipped]);
+		const orderedSeries = [...seriesData.filter((s) => !s.isPrimary), seriesData[0]!];
+		return { isComparing, paretoActive, yTicks, xTicks, yOf, orderedSeries, frontierPts, frontierKeys, allSegments, allDots, placedLabels, pointByKey };
+	}, [W, H, plotW, plotH, model, tier, comparedModels, chartMode, showPareto, equipped.familyId, equipped.tier, equipped.effort]);
 
 	const hoveredPt = hoveredKey ? layout.pointByKey.get(hoveredKey) : undefined;
 	const hoveredMetrics = hoveredPt ? modelMetrics(hoveredPt.model, hoveredPt.tier, hoveredPt.effort) : undefined;
@@ -460,60 +678,12 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 	const xPillW = Math.max(38, xAxisVal.length * 6.2 + 10);
 	const xPillX = hoveredPt ? Math.max(padL, Math.min(W - padR - xPillW, hoveredPt.x - xPillW / 2)) : padL;
 
-	const orderedSeries = [...layout.seriesData.filter((s) => !s.isPrimary), layout.seriesData[0]!];
 	const isSameAsEquipped =
 		hoveredPt !== undefined && hoveredPt.model.familyId === equipped.familyId && hoveredPt.tier === equipped.tier && hoveredPt.effort === equipped.effort;
 
 	const dScore = hoveredMetrics ? hoveredMetrics.score - eqMetrics.score : 0;
 	const dCostPct = hoveredMetrics && eqMetrics.taskCost > 0 ? Math.round(((hoveredMetrics.taskCost - eqMetrics.taskCost) / eqMetrics.taskCost) * 100) : 0;
 	const dTps = hoveredMetrics ? hoveredMetrics.tps - eqMetrics.tps : 0;
-
-	const renderPointLayer = (frontierLayer: boolean) =>
-		orderedSeries.map((s) =>
-			s.points.map((p) => {
-				const onFrontier = layout.frontierKeys.has(p.key);
-				if (frontierLayer ? !onFrontier : layout.paretoActive && onFrontier) return null;
-				const baseLabel = `${p.model.short} ${EFFORT_LABELS[p.effort]} (${TIER_META[p.tier].name}) Score ${p.score}`;
-				return (
-					<g
-						key={`${frontierLayer ? "fdot" : "dot"}-${p.key}`}
-						className="cursor-pointer"
-						opacity={!frontierLayer && layout.paretoActive ? 0.2 : 1}
-						data-chart-point={p.key}
-						data-on-frontier={frontierLayer ? "true" : "false"}
-						aria-label={frontierLayer ? `${baseLabel} Pareto optimal` : baseLabel}
-						onMouseEnter={() => setHoveredKey(p.key)}
-						onMouseLeave={() => setHoveredKey((cur) => (cur === p.key ? null : cur))}
-						onClick={() => onSelectPoint(p.model, p.tier, p.effort)}
-					>
-						<circle cx={p.x} cy={p.y} r={s.isPrimary ? 12.5 : frontierLayer ? 12 : 11.5} fill="transparent" />
-						{frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 9.6 : 9.4} fill={s.color} opacity={s.isPrimary ? 0.24 : 0.22} />}
-						{p.isEquipped && (
-							<>
-								{!frontierLayer && <circle cx={p.x} cy={p.y} r={s.isPrimary ? 10.2 : 9.6} fill={s.color} opacity={0.16} />}
-								<circle
-									cx={p.x}
-									cy={p.y}
-									r={frontierLayer ? (s.isPrimary ? 10.8 : 10.4) : s.isPrimary ? 10.2 : 9.6}
-									fill="none"
-									stroke={s.color}
-									strokeOpacity={frontierLayer ? 0.6 : s.isPrimary ? 0.52 : 0.5}
-									strokeWidth={frontierLayer || s.isPrimary ? 1.4 : 1.35}
-								/>
-							</>
-						)}
-						<circle
-							cx={p.x}
-							cy={p.y}
-							r={frontierLayer ? (s.isPrimary ? 6.2 : 6.0) : layout.paretoActive ? (s.isPrimary ? 3.5 : 3.3) : s.isPrimary ? 5.6 : 4.9}
-							fill={s.color}
-							stroke="var(--color-hud-float, var(--color-float))"
-							strokeWidth={frontierLayer ? 1.8 : s.isPrimary ? 1.65 : 1.5}
-						/>
-					</g>
-				);
-			}),
-		);
 
 	const renderDelta = (delta: number, positiveGood: boolean, suffix = "") =>
 		!isSameAsEquipped && delta !== 0 ? (
@@ -542,90 +712,17 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 				data-chart-mode={chartMode}
 				data-pareto-active={layout.paretoActive ? "true" : "false"}
 			>
-				{layout.yTicks.map((val) => {
-					const y = layout.yOf(val);
-					return (
-						<g key={`y-${val}`}>
-							<line x1={padL} y1={y} x2={W - padR} y2={y} stroke="var(--color-line)" strokeDasharray="2 3" />
-							<text x={padL - 7} y={y + 3.5} textAnchor="end" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
-								{val}
-							</text>
-						</g>
-					);
-				})}
-
-				<line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="var(--color-line-strong)" />
-				{layout.xTicks.map((tk) => (
-					<g key={`x-${tk.label}`}>
-						<line x1={tk.x} y1={H - padB} x2={tk.x} y2={H - padB + 3.5} stroke="var(--color-line-strong)" />
-						<text x={tk.x} y={H - 3} textAnchor="middle" fill="var(--color-subtle)" fontSize={11} fontWeight={500}>
-							{tk.label}
-						</text>
-					</g>
-				))}
-
-				{orderedSeries.map((s) => (
-					<polyline
-						key={`curve-${s.model.familyId}`}
-						points={pointsAttr(s.points)}
-						fill="none"
-						stroke={s.color}
-						strokeOpacity={layout.paretoActive ? (s.isPrimary ? 0.2 : 0.16) : s.isPrimary ? 1 : 0.85}
-						strokeWidth={layout.paretoActive ? (s.isPrimary ? 1.75 : 1.45) : s.isPrimary ? 3.0 : 2.25}
-						strokeLinecap="round"
-						strokeLinejoin="round"
-					/>
-				))}
-
-				{renderPointLayer(false)}
-
-				{layout.paretoActive && layout.frontierPts.length >= 2 && (
-					<g pointerEvents="none" data-pareto-frontier-line="">
-						{[
-							{ opacity: 0.12, width: 8.5, dash: undefined },
-							{ opacity: 0.86, width: 2.2, dash: "5 3.5" },
-						].map((stroke) => (
-							<polyline
-								key={stroke.width}
-								points={pointsAttr(layout.frontierPts)}
-								fill="none"
-								stroke="var(--color-ink)"
-								strokeOpacity={stroke.opacity}
-								strokeWidth={stroke.width}
-								strokeDasharray={stroke.dash}
-								strokeLinecap="round"
-								strokeLinejoin="round"
-							/>
-						))}
-					</g>
-				)}
-
-				{layout.paretoActive && renderPointLayer(true)}
-
-				<g pointerEvents="none" data-chart-labels="">
-					{layout.placedLabels.map((lbl) => (
-						<g key={lbl.id}>
-							{lbl.leader && (
-								<line x1={lbl.leader.x1} y1={lbl.leader.y1} x2={lbl.leader.x2} y2={lbl.leader.y2} stroke={lbl.color} strokeOpacity={lbl.opacity * 0.45} strokeWidth={0.9} />
-							)}
-							<text
-								x={lbl.tx}
-								y={lbl.ty}
-								textAnchor={lbl.textAnchor}
-								fill={lbl.color}
-								opacity={lbl.opacity}
-								fontSize={11}
-								fontWeight={lbl.weight}
-								paintOrder="stroke"
-								stroke="var(--color-hud-float, var(--color-float))"
-								strokeWidth={3.2}
-								strokeLinejoin="round"
-							>
-								{lbl.text}
-							</text>
-						</g>
-					))}
-				</g>
+				<StaticChartScene
+					W={W}
+					H={H}
+					padL={padL}
+					padR={padR}
+					padB={padB}
+					layout={layout}
+					onPointEnter={handlePointEnter}
+					onPointLeave={handlePointLeave}
+					onPointSelect={handlePointSelect}
+				/>
 
 				{hoveredPt && hoveredMetrics && (
 					<g pointerEvents="none" data-chart-crosshair="">
@@ -655,13 +752,9 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 			{hoveredPt && hoveredMetrics && tooltipPos && (
 				<div
 					data-chart-tooltip=""
-					className="surface-popover pointer-events-none absolute z-30 w-[220px] overflow-hidden rounded-[12px] border border-menu-line text-[11px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))] transition-[left,top] duration-100 ease-out"
+					className="surface-popover pointer-events-none absolute top-0 left-0 z-30 w-[220px] overflow-hidden rounded-[12px] border border-menu-line bg-float text-[11px] text-ink shadow-[var(--shadow-popover,var(--shadow-float))] transition-transform duration-100 ease-out will-change-transform motion-reduce:transition-none"
 					style={{
-						left: `${tooltipPos.left.toFixed(1)}px`,
-						top: `${tooltipPos.top.toFixed(1)}px`,
-						background: "var(--color-tip-glass)",
-						backdropFilter: "blur(10px)",
-						WebkitBackdropFilter: "blur(10px)",
+						transform: `translate3d(${tooltipPos.left.toFixed(1)}px, ${tooltipPos.top.toFixed(1)}px, 0)`,
 					}}
 				>
 					<div>
@@ -717,4 +810,4 @@ export function ModelCatalogChart({ model, tier, comparedModels, chartMode, show
 			)}
 		</div>
 	);
-}
+});

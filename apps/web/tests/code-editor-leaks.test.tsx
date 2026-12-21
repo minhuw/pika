@@ -150,37 +150,59 @@ describe("CodeEditor invariants", () => {
 		store.dispose();
 	});
 
-	it("scopes Monaco models and saved view states per (node, key) without colliding across scopes", () => {
-		const [readme1, readme2] = [fileTab("/repo/README.md", "# node-1\n"), fileTab("/repo/README.md", "# node-2\n")];
+	it("scopes Monaco models and saved view states per (node, key) without colliding across scopes, and releases prior scope on switch", () => {
+		const [readme1, other1] = [fileTab("/repo/README.md", "# node-1\n"), fileTab("/repo/other.ts", "// 1\n")];
+		const [readme2, other2] = [fileTab("/repo/README.md", "# node-2\n"), fileTab("/repo/other.ts", "// 2\n")];
 		const [viewState1, viewState2] = [{ scrollTop: 500, cursor: { lineNumber: 42, column: 1 } }, { scrollTop: 90, cursor: { lineNumber: 7, column: 3 } }];
 
-		const view = render(editorEl(readme1, [readme1.key], "node-1"));
-		const [editor, model1] = [monacoMock.editors[0]!, monacoMock.models[0]!];
+		// Concurrent scopes for two nodes keep independent models and view states for the same path.
+		const view = render(
+			<>
+				{editorEl(readme1, [readme1.key, other1.key], "node-1")}
+				{editorEl(readme2, [readme2.key, other2.key], "node-2")}
+			</>,
+		);
+		const [editor1, editor2] = [monacoMock.editors[0]!, monacoMock.editors[1]!];
+		const [model1, model2] = [monacoMock.models[0]!, monacoMock.models[1]!];
+		expect(model1).not.toBe(model2);
 		expect(model1.value).toBe("# node-1\n");
-		editor.viewState = viewState1;
-
-		editor.restoreViewState.mockClear();
-		view.rerender(editorEl(readme2, [readme2.key], "node-2"));
-		expect(monacoMock.models).toHaveLength(2);
-		const model2 = monacoMock.models[1]!;
-		expect(model2).not.toBe(model1);
 		expect(model2.value).toBe("# node-2\n");
-		expect(editor.getModel()).toBe(model2);
-		expect(editor.restoreViewState).not.toHaveBeenCalled();
-		editor.viewState = viewState2;
+		editor1.viewState = viewState1;
+		editor2.viewState = viewState2;
 
-		for (const [scope, tab, expectedModel, expectedState] of [
-			["node-1", readme1, model1, viewState1],
-			["node-2", readme2, model2, viewState2],
-		] as const) {
-			editor.restoreViewState.mockClear();
-			view.rerender(editorEl(tab, [tab.key], scope));
-			expect(monacoMock.models).toHaveLength(2);
-			expect(editor.getModel()).toBe(expectedModel);
-			expect(editor.restoreViewState).toHaveBeenCalledWith(expectedState);
-		}
+		// Switch both editors to another tab in their respective scopes, then switch back.
+		view.rerender(
+			<>
+				{editorEl(other1, [readme1.key, other1.key], "node-1")}
+				{editorEl(other2, [readme2.key, other2.key], "node-2")}
+			</>,
+		);
+		editor1.restoreViewState.mockClear();
+		editor2.restoreViewState.mockClear();
+		view.rerender(
+			<>
+				{editorEl(readme1, [readme1.key, other1.key], "node-1")}
+				{editorEl(readme2, [readme2.key, other2.key], "node-2")}
+			</>,
+		);
+		expect(editor1.getModel()).toBe(model1);
+		expect(editor2.getModel()).toBe(model2);
+		expect(editor1.restoreViewState).toHaveBeenCalledWith(viewState1);
+		expect(editor2.restoreViewState).toHaveBeenCalledWith(viewState2);
 		view.unmount();
 		expect([model1.disposed, model2.disposed]).toEqual([true, true]);
+
+		// Switching a single CodeEditor instance from node-1 to node-2 must release node-1's scope lease and dispose its model.
+		monacoMock.reset();
+		const single = render(editorEl(readme1, [readme1.key], "node-1"));
+		const firstModel = monacoMock.models[0]!;
+		expect(firstModel.disposed).toBe(false);
+		single.rerender(editorEl(readme2, [readme2.key], "node-2"));
+		const secondModel = monacoMock.models[1]!;
+		expect(firstModel.disposed).toBe(true);
+		expect(secondModel.disposed).toBe(false);
+		single.unmount();
+		expect(secondModel.disposed).toBe(true);
 	});
 });
 

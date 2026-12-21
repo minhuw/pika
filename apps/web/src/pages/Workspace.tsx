@@ -142,7 +142,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const placeMenu = useMenu();
 	const onlineRelaySessions = useOnlineSessions(relayOn && domain !== "chatrooms" ? RELAY_BADGE_POLL_MS : false);
 	const onlineSessions = onlineRelaySessions.sessions.data?.items.length ?? 0;
-	const { editorFor, hasDirty } = useEditors(client, snapshot);
+	const { editorFor, peekEditor, hasDirty } = useEditors(client, snapshot);
 	const hubVersion = useSyncExternalStore(hub.subscribe, hub.getVersion);
 	const registry = useMemo(() => new SlotRegistry(), []);
 	const rendererFallback = useSyncExternalStore(registry.subscribeRenderers, registry.fallback);
@@ -166,7 +166,11 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const desktopBridge = desktop.bridge ?? getDesktopBridge();
 	const { lingerWarning, localNodeIdentity } = useLocalNodeStatus(desktopBridge);
 	const [permission, requestPermission] = useNotificationPermission();
-	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot);
+	const priorityNodeId = nodeId ?? snapshot.nodes[0]?.info.id;
+	useEffect(() => {
+		client?.setPriorityNode?.(priorityNodeId);
+	}, [client, priorityNodeId]);
+	const { catalogs: modelCatalogs, refreshModels } = useNodeModelCatalog(client, snapshot, priorityNodeId);
 	const aggregatedModelProviders = useMemo(() => {
 		const list: AgentModelProviderCatalog[] = [];
 		for (const providers of modelCatalogs.values()) list.push(...providers);
@@ -393,6 +397,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		layout,
 		editorSnapshot,
 		resolvedBoundAgentId,
+		boundAgentRunning,
 	});
 
 	const activeSessionKey =
@@ -462,6 +467,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		slots,
 		editors,
 		editorFor,
+		peekEditor,
 		hasDirty,
 		majorMode: layout.majorMode,
 		codeTermOpen,

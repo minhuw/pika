@@ -83,6 +83,7 @@ export class FileListCache {
 	readonly #maxRoots: number;
 	readonly #now: () => number;
 	#byFiles = new WeakMap<NodeFiles, Map<string, CacheRecord>>();
+	#staleListeners = new WeakMap<NodeFiles, Set<(root?: string) => void>>();
 
 	constructor(options: FileListCacheOptions = {}) {
 		this.#freshTtlMs = Math.max(0, options.freshTtlMs ?? FILE_LIST_FRESH_TTL_MS);
@@ -253,18 +254,33 @@ export class FileListCache {
 		};
 	}
 
+	/** Subscribes to FS-mutation staleness notifications (e.g. from agent tool completions) for `files`. */
+	onStale(files: NodeFiles, listener: (root?: string) => void): () => void {
+		let set = this.#staleListeners.get(files);
+		if (!set) {
+			set = new Set();
+			this.#staleListeners.set(files, set);
+		}
+		set.add(listener);
+		return () => {
+			const current = this.#staleListeners.get(files);
+			current?.delete(listener);
+			if (current?.size === 0) this.#staleListeners.delete(files);
+		};
+	}
+
 	/**
 	 * Marks matching cached root(s) stale while preserving existing paths for instant SWR return.
 	 * If `root` is omitted, marks all cached roots for `files` stale.
 	 */
 	markStale(files: NodeFiles, root?: string, options?: { home?: string }): void {
+		const normRoot = root ? normalizeFileListRoot(root, options?.home) : undefined;
+		const listeners = this.#staleListeners.get(files);
+		if (listeners && listeners.size > 0) {
+			for (const listener of [...listeners]) listener(normRoot || undefined);
+		}
 		const map = this.#byFiles.get(files);
 		if (!map || map.size === 0) return;
-		if (!root) {
-			this.markAllStale(files);
-			return;
-		}
-		const normRoot = normalizeFileListRoot(root, options?.home);
 		if (!normRoot) {
 			this.markAllStale(files);
 			return;
@@ -291,8 +307,10 @@ export class FileListCache {
 	clear(files?: NodeFiles): void {
 		if (files) {
 			this.#byFiles.delete(files);
+			this.#staleListeners.delete(files);
 		} else {
 			this.#byFiles = new WeakMap();
+			this.#staleListeners = new WeakMap();
 		}
 	}
 

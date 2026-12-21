@@ -30,7 +30,6 @@ import { cleanAgent, decodeBase64Bytes, emptyThread, lastLoadedEntryId, messageO
 import {
 	appendOptimisticPrompt,
 	applyConfirmedAgentFields,
-	enforceThreadLru,
 	enqueueCoalesced,
 	enqueuePendingSpawnCommand,
 	maybeResetPrewarmCooldown,
@@ -60,6 +59,7 @@ export interface AgentCommandContext {
 	ask: <K extends RequestType>(node: string, type: K, params: Requests[K]) => Promise<Results[K]>;
 	emit: () => void;
 	emitWithStream: (notifiers: Array<(() => void) | null | undefined>) => void;
+	recordLoadedEntry: (node: string, agentId: string, entryId: string, text: string) => void;
 	nextPromptId: () => string;
 	cancelPendingSpawn: (node: string, agentId: string) => void;
 	releaseSpawnQueue: (node: string, agentId: string, options?: { rejectError?: unknown }) => void;
@@ -135,7 +135,7 @@ export async function executeReadAgentEntry(
 	const entry = ctx.getEntry(node);
 	const current = entry.agentThreads.get(agentId) ?? emptyThread(agentId, entry.activeAgentAttachments.has(agentId));
 	setThread(entry, agentId, { ...current, loadedEntries: { ...current.loadedEntries, [entryId]: fullText } }, true);
-	enforceThreadLru(node, entry, ctx.streamStore, agentId);
+	ctx.recordLoadedEntry(node, agentId, entryId, fullText);
 	ctx.emit();
 	return fullText;
 }

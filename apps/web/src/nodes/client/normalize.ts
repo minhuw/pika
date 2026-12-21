@@ -280,41 +280,86 @@ export function reconcileOptimisticPromptsWithEntries(
 	return { remaining, matched };
 }
 
-function estimateValueBytes(value: unknown, depth = 0): number {
+const MAX_ESTIMATE_DEPTH = 16;
+const MAX_ESTIMATE_ARRAY_EXACT = 128;
+const entryBytesCache = new WeakMap<AgentAttachEntry, number>();
+
+export function estimateValueBytes(value: unknown, depth = 0, seen?: Set<object>): number {
 	if (value === null || value === undefined) return 8;
 	if (typeof value === "string") return value.length * 2 + 16;
 	if (typeof value === "number" || typeof value === "boolean") return 16;
-	if (depth >= 5) return 64;
-	if (Array.isArray(value)) {
-		let total = 32;
-		const limit = Math.min(value.length, 64);
-		for (let i = 0; i < limit; i++) total += estimateValueBytes(value[i], depth + 1);
-		if (value.length > limit) total += (value.length - limit) * 64;
-		return total;
+	if (typeof value !== "object") return 16;
+	if (value instanceof ArrayBuffer) return value.byteLength + 32;
+	if (ArrayBuffer.isView(value)) return value.byteLength + 32;
+	if (depth >= MAX_ESTIMATE_DEPTH) {
+		if (Array.isArray(value)) return 32 + value.length * 128;
+		return 256;
 	}
-	if (typeof value === "object") {
+	const visited = seen ?? new Set<object>();
+	if (visited.has(value)) return 16;
+	visited.add(value);
+	try {
+		if (Array.isArray(value)) {
+			const len = value.length;
+			let total = 32;
+			if (len <= MAX_ESTIMATE_ARRAY_EXACT) {
+				for (let i = 0; i < len; i++) total += estimateValueBytes(value[i], depth + 1, visited);
+				return total;
+			}
+			// Sample head, tail, and strided middle so large arrays of big payloads (e.g. tool outputs/images) are never underestimated.
+			const sampleIndices = new Set<number>();
+			for (let i = 0; i < 48; i++) sampleIndices.add(i);
+			for (let i = len - 32; i < len; i++) sampleIndices.add(i);
+			const stride = Math.max(1, Math.floor((len - 80) / 48));
+			for (let i = 48; i < len - 32 && sampleIndices.size < MAX_ESTIMATE_ARRAY_EXACT; i += stride) {
+				sampleIndices.add(i);
+			}
+			let sampledBytes = 0;
+			for (const idx of sampleIndices) sampledBytes += estimateValueBytes(value[idx], depth + 1, visited);
+			const avgBytes = Math.max(64, sampledBytes / sampleIndices.size);
+			return Math.round(total + sampledBytes + (len - sampleIndices.size) * avgBytes);
+		}
 		let total = 48;
-		for (const v of Object.values(value as Record<string, unknown>)) {
-			total += estimateValueBytes(v, depth + 1);
+		const keys = Object.keys(value as Record<string, unknown>);
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i]!;
+			total += key.length * 2 + 16 + estimateValueBytes((value as Record<string, unknown>)[key], depth + 1, visited);
 		}
 		return total;
+	} finally {
+		visited.delete(value);
 	}
-	return 16;
+}
+
+export function estimateEntryBytes(entry: AgentAttachEntry): number {
+	const cached = entryBytesCache.get(entry);
+	if (cached !== undefined) return cached;
+	const bytes = estimateValueBytes(entry);
+	entryBytesCache.set(entry, bytes);
+	return bytes;
 }
 
 export function estimateLoadedEntriesBytes(loadedEntries: Record<string, string>): number {
 	let bytes = 0;
-	for (const text of Object.values(loadedEntries)) {
-		bytes += text.length * 2 + 32;
+	for (const [key, text] of Object.entries(loadedEntries)) {
+		bytes += key.length * 2 + text.length * 2 + 32;
 	}
 	return bytes;
 }
 
 export function estimateThreadBytes(thread: AgentThreadState): number {
-	let bytes = estimateLoadedEntriesBytes(thread.loadedEntries);
-	for (const entry of thread.entries) {
-		bytes += estimateValueBytes(entry);
+	let bytes = 256 + estimateLoadedEntriesBytes(thread.loadedEntries);
+	for (let i = 0; i < thread.entries.length; i++) {
+		bytes += estimateEntryBytes(thread.entries[i]!);
 	}
+	if (thread.streamingMessages.length > 0) bytes += estimateValueBytes(thread.streamingMessages);
+	if (thread.bashExecutions.length > 0) bytes += estimateValueBytes(thread.bashExecutions);
+	if (thread.orchestrationState !== undefined) bytes += estimateValueBytes(thread.orchestrationState);
+	if (thread.processes.length > 0) bytes += estimateValueBytes(thread.processes);
+	if (thread.notices.length > 0) bytes += estimateValueBytes(thread.notices);
+	if (thread.resolvedApprovals && thread.resolvedApprovals.length > 0) bytes += estimateValueBytes(thread.resolvedApprovals);
+	if (thread.optimisticPrompts && thread.optimisticPrompts.length > 0) bytes += estimateValueBytes(thread.optimisticPrompts);
+	if (thread.inflight !== undefined) bytes += estimateValueBytes(thread.inflight);
 	return bytes;
 }
 

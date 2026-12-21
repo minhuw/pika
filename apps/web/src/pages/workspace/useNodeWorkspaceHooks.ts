@@ -10,6 +10,8 @@ import { preloadOverlays } from "../../nodes/chrome/OnDemand";
 import { agentLabel, isConversationAgent, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../../nodes/contract";
 import { type EditorSnapshot, EditorStore, isDirty } from "../../nodes/editor";
+import { sharedFileListCache } from "../../nodes/file-list-cache";
+import { within } from "../../nodes/files";
 import { pruneCodeEditorModels, useChanges, usePageVisible } from "../../nodes/FilePanel";
 import { currentKeymap, focusOf, type PageCommands, resolveKey } from "../../nodes/keys";
 import { loadLayout, type NodesLayout, saveLayout } from "../../nodes/layout";
@@ -80,13 +82,22 @@ export function hasDirtyEditorTab(stores: Iterable<EditorStore>): boolean {
 	return false;
 }
 
-/** Per-node `agent.models` catalog cache, loaded on node readiness and refreshed after provider login/logout. */
-export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesSnapshot) {
+/** Per-node `agent.models` catalog cache, loaded immediately for the active node and staggered for background nodes. */
+export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesSnapshot, priorityNodeId?: string) {
 	const [catalogs, setCatalogs] = useState<ReadonlyMap<string, readonly AgentModelProviderCatalog[]>>(() => new Map());
 	const loadedEpoch = useRef(new Map<string, number>());
+	const pendingTimers = useRef(new Map<string, { epoch: number; timer: ReturnType<typeof setTimeout> }>());
 	const prevClient = useRef<NodesClient | null>(null);
 	const latestClient = useRef(client);
 	latestClient.current = client;
+
+	const clearPendingTimer = useCallback((nodeId: string) => {
+		const pending = pendingTimers.current.get(nodeId);
+		if (pending) {
+			clearTimeout(pending.timer);
+			pendingTimers.current.delete(nodeId);
+		}
+	}, []);
 
 	const refreshModels = useCallback(async (nodeId: string) => {
 		const activeClient = latestClient.current;
@@ -104,22 +115,57 @@ export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesS
 	}, []);
 
 	useEffect(() => {
+		const timers = pendingTimers.current;
+		return () => {
+			for (const pending of timers.values()) clearTimeout(pending.timer);
+			timers.clear();
+		};
+	}, []);
+
+	useEffect(() => {
 		if (prevClient.current !== client) {
 			prevClient.current = client;
 			loadedEpoch.current.clear();
+			for (const pending of pendingTimers.current.values()) clearTimeout(pending.timer);
+			pendingTimers.current.clear();
 		}
 		if (!client) return;
+		let deferredIndex = 0;
 		for (const view of snapshot.nodes) {
 			const nodeId = view.info.id;
 			if (view.link.kind !== "ready" || !client.capabilities(nodeId).has("agent")) {
-				if (view.link.kind !== "ready") loadedEpoch.current.delete(nodeId);
+				if (view.link.kind !== "ready") {
+					loadedEpoch.current.delete(nodeId);
+					clearPendingTimer(nodeId);
+				}
 				continue;
 			}
 			if (loadedEpoch.current.get(nodeId) === view.epoch) continue;
-			loadedEpoch.current.set(nodeId, view.epoch);
-			void refreshModels(nodeId);
+
+			const isPriority = !priorityNodeId || nodeId === priorityNodeId || snapshot.nodes.length <= 1;
+			if (isPriority) {
+				clearPendingTimer(nodeId);
+				loadedEpoch.current.set(nodeId, view.epoch);
+				void refreshModels(nodeId);
+				continue;
+			}
+
+			const existingPending = pendingTimers.current.get(nodeId);
+			if (existingPending && existingPending.epoch === view.epoch) continue;
+			clearPendingTimer(nodeId);
+			deferredIndex += 1;
+			const delayMs = Math.min(deferredIndex * 150, 900);
+			const epoch = view.epoch;
+			const timer = setTimeout(() => {
+				const cur = pendingTimers.current.get(nodeId);
+				if (!cur || cur.epoch !== epoch) return;
+				pendingTimers.current.delete(nodeId);
+				loadedEpoch.current.set(nodeId, epoch);
+				void refreshModels(nodeId);
+			}, delayMs);
+			pendingTimers.current.set(nodeId, { epoch, timer });
 		}
-	}, [client, snapshot, refreshModels]);
+	}, [client, snapshot, priorityNodeId, refreshModels, clearPendingTimer]);
 
 	return { catalogs, refreshModels };
 }
@@ -128,7 +174,7 @@ export function useNodeModelCatalog(client: NodesClient | null, snapshot: NodesS
 export function useEditors(
 	client: NodesClient | null,
 	snapshot: NodesSnapshot,
-): { editorFor: (node: string) => EditorStore; hasDirty: boolean } {
+): { editorFor: (node: string) => EditorStore; peekEditor: (node: string) => EditorStore | undefined; hasDirty: boolean } {
 	const editors = useRef(new Map<string, EditorStore>());
 	const latestClient = useRef(client);
 	latestClient.current = client;
@@ -136,6 +182,7 @@ export function useEditors(
 	const syncDirty = useCallback(() => {
 		setHasDirty(hasDirtyEditorTab(editors.current.values()));
 	}, []);
+	const peekEditor = useCallback((node: string) => editors.current.get(node), []);
 	const editorFor = useCallback(
 		(node: string) => {
 			let store = editors.current.get(node);
@@ -164,7 +211,7 @@ export function useEditors(
 			stores.clear();
 		};
 	}, []);
-	return { editorFor, hasDirty };
+	return { editorFor, peekEditor, hasDirty };
 }
 
 /**
@@ -421,6 +468,7 @@ export function usePlaceChanges({
 	layout,
 	editorSnapshot,
 	resolvedBoundAgentId,
+	boundAgentRunning = false,
 }: {
 	readyFiles: ReturnType<NodesClient["files"]> | undefined;
 	editors: EditorStore | undefined;
@@ -429,6 +477,7 @@ export function usePlaceChanges({
 	layout: NodesLayout;
 	editorSnapshot: EditorSnapshot;
 	resolvedBoundAgentId: string | undefined;
+	boundAgentRunning?: boolean;
 }) {
 	const [changesState, setChangesState] = useState<{
 		store: ChangesStore;
@@ -459,10 +508,33 @@ export function usePlaceChanges({
 		(layout.majorMode === "code" || layout.majorMode === "writing") &&
 		layout.railOpen &&
 		layout.sidebar === "changes";
-	useEffect(
-		() => changes?.setActive(visible && (codeSidebarChanges || diffOpen || Boolean(resolvedBoundAgentId))),
-		[changes, visible, codeSidebarChanges, diffOpen, resolvedBoundAgentId],
-	);
+	const inspectorOpen = domain === "agents" && layout.majorMode === "agent" && layout.highlightsOpen;
+	const pollingActive = visible && (codeSidebarChanges || diffOpen || inspectorOpen);
+	useEffect(() => changes?.setActive(pollingActive), [changes, pollingActive]);
+
+	// When not actively polling in Agent mode, run a single one-shot refresh on place open (for ModeArcSwitcher
+	// activity dots) and then refresh strictly on demand when an FS-mutating tool completes or the agent settles
+	// — zero 3s background polling while Changes sidebar, Diff tabs, and Session Inspector are closed.
+	useEffect(() => {
+		if (!changes || !readyFiles || !visible || pollingActive || !resolvedBoundAgentId) return;
+		if (changes.getSnapshot().status === "loading") {
+			void changes.refresh();
+		}
+		return sharedFileListCache.onStale(readyFiles, (mutatedRoot) => {
+			if (!mutatedRoot || within(mutatedRoot, root) || within(root, mutatedRoot)) {
+				void changes.refresh();
+			}
+		});
+	}, [changes, pollingActive, readyFiles, resolvedBoundAgentId, root, visible]);
+
+	const prevBoundRunningRef = useRef(boundAgentRunning);
+	useEffect(() => {
+		const wasRunning = prevBoundRunningRef.current;
+		prevBoundRunningRef.current = boundAgentRunning;
+		if (wasRunning && !boundAgentRunning && changes && visible && !pollingActive && resolvedBoundAgentId) {
+			void changes.refresh();
+		}
+	}, [boundAgentRunning, changes, pollingActive, resolvedBoundAgentId, visible]);
 	const changedFiles = changesView.status === "ready" && changesView.count > 0 ? { count: changesView.count } : undefined;
 	const allChanges = useMemo(() => {
 		if (changesView.status !== "ready") return [] as Change[];

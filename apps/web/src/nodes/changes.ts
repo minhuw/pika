@@ -75,8 +75,15 @@ export function diffSpec(mode: DiffMode, path: string, from?: string): DiffSpec 
 	return { original: { ref: "none" }, modified: { ref: "working", path }, labels: ["Nothing", "Working tree"] };
 }
 
-/** What changes when the same path's entry does: a rename, a status letter, or the staged content's object. */
-const signature = (entry: GitStatusEntry): string => `${entry.x}${entry.y}\n${entry.from ?? ""}\n${entry.indexHash ?? ""}`;
+/** What changes when the same path's entry does: a rename, status letters, flags, or the staged content's object. */
+const signature = (entry: GitStatusEntry): string =>
+	`${entry.x}${entry.y}\n${entry.from ?? ""}\n${entry.indexHash ?? ""}\n${entry.conflict ? "1" : "0"}${entry.submodule ? "1" : "0"}`;
+
+function snapshotsEqual(a: ChangesSnapshot, b: ChangesSnapshot): boolean {
+	if (a.status !== b.status) return false;
+	if (a.status === "failed" && b.status === "failed") return a.error === b.error;
+	return a.status === "loading" || a.status === "not_repo";
+}
 
 export type ChangesSnapshot =
 	| { status: "loading" }
@@ -173,31 +180,57 @@ export class ChangesStore {
 			if (this.#disposed) return;
 			const code = error instanceof NodeRequestError ? error.code : undefined;
 			this.#signatures = undefined;
-			this.#set(
+			const next: ChangesSnapshot =
 				code === "not_found"
 					? { status: "not_repo" }
-					: { status: "failed", error: error instanceof Error ? error.message : String(error) },
-			);
+					: { status: "failed", error: error instanceof Error ? error.message : String(error) };
+			if (!snapshotsEqual(this.#snapshot, next)) this.#set(next);
 			return;
 		}
 		if (this.#disposed) return;
 		if (!status || typeof status.top !== "string" || !Array.isArray(status.entries)) {
 			this.#signatures = undefined;
-			this.#set({ status: "failed", error: "Malformed git.status response" });
+			const next: ChangesSnapshot = { status: "failed", error: "Malformed git.status response" };
+			if (!snapshotsEqual(this.#snapshot, next)) this.#set(next);
 			return;
 		}
-		const signatures = new Map(status.entries.map((entry) => [joinPath(status.top, entry.path), signature(entry)]));
+		const signatures = new Map<string, string>();
+		for (let i = 0; i < status.entries.length; i++) {
+			const entry = status.entries[i]!;
+			signatures.set(joinPath(status.top, entry.path), signature(entry));
+		}
 		const previous = this.#signatures;
 		this.#signatures = signatures;
+		let anyChanged = !previous || previous.size !== signatures.size;
 		if (previous) {
-			const changed = [...new Set([...previous.keys(), ...signatures.keys()])].filter((path) => previous.get(path) !== signatures.get(path));
-			if (changed.length) this.#onChanged?.(changed);
+			const changed: string[] = [];
+			for (const [path, sig] of signatures) {
+				if (previous.get(path) !== sig) changed.push(path);
+			}
+			for (const path of previous.keys()) {
+				if (!signatures.has(path)) changed.push(path);
+			}
+			if (changed.length > 0) {
+				anyChanged = true;
+				this.#onChanged?.(changed);
+			}
+		}
+		const branch = status.branch || undefined;
+		if (
+			!anyChanged &&
+			this.#snapshot.status === "ready" &&
+			this.#snapshot.top === status.top &&
+			this.#snapshot.branch === branch &&
+			this.#snapshot.truncated === status.truncated &&
+			this.#snapshot.count === status.entries.length
+		) {
+			return;
 		}
 		const groups = groupChanges(status);
 		this.#set({
 			status: "ready",
 			top: status.top,
-			...(status.branch ? { branch: status.branch } : {}),
+			...(branch ? { branch } : {}),
 			groups,
 			count: status.entries.length,
 			truncated: status.truncated,

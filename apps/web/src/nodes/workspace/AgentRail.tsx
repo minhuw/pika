@@ -3,7 +3,7 @@ import {
 	MessageSquare, Monitor, Plus, SquarePen, X,
 } from "lucide-react";
 import {
-	useCallback, useEffect, useMemo, useRef, useState,
+	memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore,
 	type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type ReactNode,
 } from "react";
 import { Icon, UI_ICON_STROKE } from "../../components/icons";
@@ -24,8 +24,8 @@ import {
 	groupAgentsByWorkspace, groupByLabel, isAgentGroupBy, type AgentGroupBy, type DirectoryGroupItem, type ProjectGroupItem,
 } from "./agent-grouping";
 import {
-	agentInboxKey, attentionText, clockInterval, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
-	layoutInbox, NEED_LABELS, needKind, NODE_STATE_LABELS, nodeLinkState, SECTION_LABELS, SECTIONS, shortAgo,
+	agentInboxKey, attentionText, elapsed, emptyLayout, flatLayout, holdLayout, InboxTracker,
+	layoutInbox, NEED_LABELS, needKind, NODE_STATE_LABELS, nodeLinkState, SECTION_LABELS, SECTIONS, shortAgo, STALE_MS,
 	type InboxEntry, type InboxLayout, type NodeLinkState, type Placement, type Section,
 } from "./inbox";
 import { placeKey, type RailNode, type RailProject, type RailWorktree } from "./places";
@@ -87,6 +87,49 @@ const railItemCwd = (item: RailAgent): string => sanitize(item.agent.cwd);
 const railItemExited = (item: RailAgent): boolean => item.agent.runState === "hibernated" || Boolean(item.agent.exited);
 const railItemId = (item: RailAgent): string => `agent:${item.agent.agentId}`;
 
+function createSharedClock(intervalMs: number) {
+	const listeners = new Set<() => void>();
+	let timer: ReturnType<typeof setInterval> | null = null;
+	let currentNow = 0;
+
+	return {
+		subscribe(listener: () => void): () => void {
+			if (listeners.size === 0) {
+				currentNow = Date.now();
+				timer = setInterval(() => {
+					currentNow = Date.now();
+					for (const cb of listeners) cb();
+				}, intervalMs);
+			}
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+				if (listeners.size === 0 && timer !== null) {
+					clearInterval(timer);
+					timer = null;
+				}
+			};
+		},
+		getSnapshot(): number {
+			return listeners.size > 0 ? currentNow : Date.now();
+		},
+	};
+}
+
+const secondClock = createSharedClock(1_000);
+const slowClock = createSharedClock(30_000);
+
+/** Isolated leaf component that subscribes to a single shared 1s ticker only while visible working rows exist. */
+export const ElapsedTime = memo(function ElapsedTime({ since, fallbackNow }: { since: number; fallbackNow: number }) {
+	const now = useSyncExternalStore(secondClock.subscribe, secondClock.getSnapshot, () => fallbackNow);
+	return <>{elapsed(since, now)}</>;
+});
+
+const RelativeTime = memo(function RelativeTime({ at, fallbackNow }: { at: number; fallbackNow: number }) {
+	const now = useSyncExternalStore(slowClock.subscribe, slowClock.getSnapshot, () => fallbackNow);
+	return <>{shortAgo(at, now)}</>;
+});
+
 export function useInbox(agents: readonly RailAgent[], selected: string | undefined, hovering: boolean): Inbox {
 	const tracker = useRef(new InboxTracker());
 	const shown = useRef<InboxLayout>(emptyLayout());
@@ -95,7 +138,14 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 		const now = Date.now();
 		const entries: InboxEntry[] = agents.map((item) => ({ key: item.key, agent: item.agent, ...(item.unread ? { unread: true } : {}) }));
 		const { placements, nextAt } = tracker.current.observe(entries, now, selected);
-		return { placements, nextAt, layout: layoutInbox(entries, placements), now };
+		let nextWakeAt = nextAt;
+		for (const placement of placements.values()) {
+			if (placement.section === "working" && !placement.held && !placement.stale) {
+				const staleAt = placement.changedAt + STALE_MS;
+				nextWakeAt = nextWakeAt === undefined ? staleAt : Math.min(nextWakeAt, staleAt);
+			}
+		}
+		return { placements, nextAt: nextWakeAt, layout: layoutInbox(entries, placements), now };
 	}, [agents, selected, tick]);
 	const layout = hovering ? holdLayout(shown.current, observed.layout) : observed.layout;
 	shown.current = layout;
@@ -105,11 +155,6 @@ export function useInbox(agents: readonly RailAgent[], selected: string | undefi
 		const timer = setTimeout(() => setTick((v) => v + 1), Math.max(0, observed.nextAt - Date.now()) + 5);
 		return () => clearTimeout(timer);
 	}, [observed.nextAt]);
-	const interval = clockInterval(observed.layout);
-	useEffect(() => {
-		const timer = setInterval(() => setTick((v) => v + 1), interval);
-		return () => clearInterval(timer);
-	}, [interval]);
 	return { placements: observed.placements, layout, now: observed.now };
 }
 
@@ -1527,6 +1572,21 @@ function ProjectGroupView(props: ViewProps) {
 		[groups],
 	);
 
+	const shownNodeRepos = useMemo(() => {
+		const set = new Set<string>();
+		for (const g of groups) {
+			if (!g.repository) continue;
+			for (const a of g.agents) set.add(`${a.node.info.id}\n${g.repository}`);
+		}
+		return set;
+	}, [groups]);
+
+	const nodesWithAgents = useMemo(() => {
+		const set = new Set<string>();
+		for (const a of allAgents) set.add(a.node.info.id);
+		return set;
+	}, [allAgents]);
+
 	const renderProjectBlock = (nodeId: string, project: RailProject, extra: { displayName?: string; qualifier?: string; projectKey?: string } = {}) => (
 		<ProjectBlock
 			key={`${nodeId}\n${project.id}`} {...props} {...extra} node={nodeId} home={homeOf(nodeId)} project={project}
@@ -1566,12 +1626,12 @@ function ProjectGroupView(props: ViewProps) {
 					: (rail?.projects ?? []).filter(
 							(p) =>
 								!shownSingleNodeIds.has(`${nodeId}\n${p.id}`) &&
-								!groups.some((g) => g.agents.some((a) => a.node.info.id === nodeId) && g.repository && g.repository === p.repository),
+								!(p.repository && shownNodeRepos.has(`${nodeId}\n${p.repository}`)),
 						);
 				const nodeMeta = (
 					<>
 						{ready && !rail && <p className="px-2 py-1.5 text-[12px] text-subtle" role="status">Listing repositories…</p>}
-						{ready && rail && rail.projects.length === 0 && !allAgents.some((a) => a.node.info.id === nodeId) && !filter && ops && (
+						{ready && rail && rail.projects.length === 0 && !nodesWithAgents.has(nodeId) && !filter && ops && (
 							<div className="rounded-[4px] border border-[var(--ws-line,var(--color-line))] p-3 text-[12px] text-subtle" data-no-projects={nodeId}>
 								<div className="space-y-1.5">
 									<p>No repositories yet.</p>
@@ -1972,8 +2032,9 @@ function ThreadGlyph({ mark, unread = false }: { mark: PaneMark; unread?: boolea
 }
 
 function StatusSlot({ placement, now }: { placement: Placement; now: number }) {
-	if (placement.section === "working") return <>{placement.stale ? shortAgo(placement.changedAt, now) : elapsed(placement.since, now)}</>;
-	return <>{shortAgo(placement.section === "quiet" ? placement.changedAt : placement.since, now)}</>;
+	if (placement.section === "working" && !placement.stale) return <ElapsedTime since={placement.since} fallbackNow={now} />;
+	const at = placement.section === "working" || placement.section === "quiet" ? placement.changedAt : placement.since;
+	return <RelativeTime at={at} fallbackNow={now} />;
 }
 
 type RowIndent = "flat" | "project" | "worktree";

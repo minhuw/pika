@@ -216,14 +216,15 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		click(popover, "[data-axis-opt='speed']");
 		expect(attr(popover, "[data-model-chart-svg]", "data-chart-mode")).toBe("speed");
 
-		// Hover dot -> crosshair + frosted tooltip; click -> atomic selection + effort + close.
+		// Hover dot -> crosshair + compositor-positioned tooltip; click -> atomic selection + effort + close.
 		const astraHighDot = q(popover, "[data-chart-point='gpt-6.2-astra:standard:high']");
 		fireEvent.mouseEnter(astraHighDot);
 		expect(popover.querySelector("[data-chart-crosshair]")).not.toBeNull();
 		const tooltip = q(popover, "[data-chart-tooltip]");
 		expect(tooltip).not.toBeNull();
 		expect(tooltip.textContent).toContain("GPT-6.2 Astra");
-		expect(tooltip.style.backdropFilter).toContain("blur(10px)");
+		expect(tooltip.style.transform).toMatch(/^translate3d\(/);
+		expect(tooltip.style.backdropFilter).toBe("");
 
 		fireEvent.click(astraHighDot);
 		expect(onSelect).toHaveBeenCalledWith("openai", "gpt-6.2-astra", "standard", "high");

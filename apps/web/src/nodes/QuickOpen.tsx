@@ -1,5 +1,5 @@
 import { File, MessageSquare, Pin, Search } from "lucide-react";
-import { useMemo, useRef, useState } from "react";
+import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../components/icons";
 import { cx } from "../components/ui";
 import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui-shadcn/combobox";
@@ -155,6 +155,7 @@ export function QuickOpen({
 
 	const [scope, setScope] = useState<QuickOpenScope>("all");
 	const [query, setQuery] = useState("");
+	const deferredQuery = useDeferredValue(query);
 	const [highlightedIndex, setHighlightedIndex] = useState(-1);
 	const highlightedIndexRef = useRef(-1);
 	const input = useRef<HTMLInputElement>(null);
@@ -172,37 +173,37 @@ export function QuickOpen({
 
 	const effectiveScope: QuickOpenScope = availableScopes.some((tab) => tab.id === scope) ? scope : "all";
 
-	const hasQuery = query.trim().length > 0;
+	const hasQuery = deferredQuery.trim().length > 0;
 
 	const matchedThreads = useMemo(() => {
 		if (effectiveScope !== "all" && effectiveScope !== "threads") return [];
 		const limit = effectiveScope === "threads" ? SHOWN : hasQuery ? 12 : 6;
 		return rankByFields(
-			query,
+			deferredQuery,
 			threads,
 			(item) => item.label,
 			(item) => [item.subtitle, item.nodeName].filter(Boolean).join(" "),
 			limit,
 		);
-	}, [threads, effectiveScope, query, hasQuery]);
+	}, [threads, effectiveScope, deferredQuery, hasQuery]);
 
 	const matchedConversations = useMemo(() => {
 		if (effectiveScope !== "all" && effectiveScope !== "conversations") return [];
 		const limit = effectiveScope === "conversations" ? SHOWN : hasQuery ? 8 : 4;
 		return rankByFields(
-			query,
+			deferredQuery,
 			conversations,
 			(item) => item.label,
 			(item) => item.nodeName ?? "",
 			limit,
 		);
-	}, [conversations, effectiveScope, query, hasQuery]);
+	}, [conversations, effectiveScope, deferredQuery, hasQuery]);
 
 	const matchedFiles = useMemo(() => {
 		if (listing.status !== "ready" || (effectiveScope !== "all" && effectiveScope !== "files")) return [];
 		const limit = effectiveScope === "files" ? SHOWN : hasQuery ? 25 : 15;
-		return rankPaths(query, listing.paths, limit);
-	}, [listing, effectiveScope, query, hasQuery]);
+		return rankPaths(deferredQuery, listing.paths, limit);
+	}, [listing, effectiveScope, deferredQuery, hasQuery]);
 
 	const rows = useMemo<QuickOpenRow[]>(() => {
 		const out: QuickOpenRow[] = [];
@@ -250,7 +251,7 @@ export function QuickOpen({
 	const emptyMessage = (() => {
 		if (rows.length > 0) return null;
 		if (listing.status === "loading" && effectiveScope === "files") return null;
-		if (hasQuery) return `No matches for “${query.trim()}”.`;
+		if (hasQuery) return `No matches for “${deferredQuery.trim()}”.`;
 		if (effectiveScope === "threads") return "No threads yet.";
 		if (effectiveScope === "conversations") return "No conversations yet.";
 		if (effectiveScope === "files") return listing.status === "ready" ? "No files here." : "No connected worktree.";

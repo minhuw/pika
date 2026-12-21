@@ -38,6 +38,26 @@ export const INITIAL_DESKTOP_LIVE_STATE: DesktopLiveState = {
 
 export const DEFAULT_DESKTOP_DISPLAYS: readonly DesktopSidebarDisplay[] = [{ id: "primary", label: "Display 1", active: true }];
 
+export const MAX_BROWSER_PINS = 30;
+export const MAX_DESKTOP_SNAPSHOTS = 30;
+export const MAX_PINNED_SURFACE_CHIPS = 24;
+export const MAX_DISMISSED_AUTO_CHIPS = 100;
+
+function pruneMapByKeys(map: Map<string, string>, keepIds: ReadonlySet<string>): void {
+	if (map.size === 0) return;
+	for (const key of map.keys()) {
+		if (!keepIds.has(key)) map.delete(key);
+	}
+}
+
+function capInsertionOrderMap(map: Map<string, string>, maxSize: number): void {
+	while (map.size > maxSize) {
+		const oldest = map.keys().next().value;
+		if (oldest === undefined) break;
+		map.delete(oldest);
+	}
+}
+
 const PINNED_KINDS_BY_MODE: Partial<Record<MajorMode, ReadonlySet<SurfaceContextChip["kind"]>>> = {
 	code: new Set(["code-selection", "writing-range", "compile-error"]),
 	writing: new Set(["code-selection", "writing-range", "compile-error"]),
@@ -137,6 +157,42 @@ export function useSurfaceModes(params: {
 	const [desktopSnapshots, setDesktopSnapshots] = useState<DesktopSidebarSnapshot[]>([]);
 	const desktopSnapshotImagesRef = useRef(new Map<string, string>());
 	const desktopControllerRef = useRef<DesktopController | null>(null);
+	const readyNodeId = ready?.info.id;
+	const prevReadyNodeIdRef = useRef<string | undefined>(readyNodeId);
+
+	// Release cached base64 preview images on unmount so closed views never retain megabytes of screenshots.
+	useEffect(() => {
+		const pinImages = browserPinImagesRef.current;
+		const desktopImages = desktopSnapshotImagesRef.current;
+		return () => {
+			pinImages.clear();
+			desktopImages.clear();
+		};
+	}, []);
+
+	// Clear node-scoped image caches and surface pins when switching to a different connected node.
+	useEffect(() => {
+		const prev = prevReadyNodeIdRef.current;
+		prevReadyNodeIdRef.current = readyNodeId;
+		if (prev && readyNodeId && prev !== readyNodeId) {
+			browserPinImagesRef.current.clear();
+			desktopSnapshotImagesRef.current.clear();
+			setBrowserPinnedElements([]);
+			setDesktopSnapshots([]);
+			setPinnedSurfaceChips([]);
+		}
+	}, [readyNodeId]);
+
+	// Keep ref-backed screenshot maps strictly synchronized with the bounded sidebar lists.
+	useEffect(() => {
+		if (browserPinImagesRef.current.size === 0) return;
+		pruneMapByKeys(browserPinImagesRef.current, new Set(browserPinnedElements.map((item) => item.id)));
+	}, [browserPinnedElements]);
+
+	useEffect(() => {
+		if (desktopSnapshotImagesRef.current.size === 0) return;
+		pruneMapByKeys(desktopSnapshotImagesRef.current, new Set(desktopSnapshots.map((item) => item.id)));
+	}, [desktopSnapshots]);
 
 	// Track visited browser pages in `browser-mode` for `BrowserModeSidebar`.
 	useEffect(() => {
@@ -201,7 +257,10 @@ export function useSurfaceModes(params: {
 
 	const pinSurfaceChip = useCallback(
 		(chip: SurfaceContextChip) => {
-			setPinnedSurfaceChips((prev) => [...prev.filter((item) => item.id !== chip.id), chip]);
+			setPinnedSurfaceChips((prev) => {
+				const next = [...prev.filter((item) => item.id !== chip.id), chip];
+				return next.length > MAX_PINNED_SURFACE_CHIPS ? next.slice(next.length - MAX_PINNED_SURFACE_CHIPS) : next;
+			});
 			if (!companionOpen) shell.setLayout({ companionOpen: true });
 		},
 		[companionOpen, shell],
@@ -223,8 +282,20 @@ export function useSurfaceModes(params: {
 				...(payload.result.ariaLabel ? { ariaLabel: payload.result.ariaLabel } : {}),
 				...(payload.result.box ? { box: payload.result.box } : {}),
 			};
-			if (payload.imageDataUrl) browserPinImagesRef.current.set(pinId, payload.imageDataUrl);
-			setBrowserPinnedElements((prev) => [pin, ...prev].slice(0, 30));
+			if (payload.imageDataUrl) {
+				browserPinImagesRef.current.set(pinId, payload.imageDataUrl);
+				capInsertionOrderMap(browserPinImagesRef.current, MAX_BROWSER_PINS);
+			}
+			setBrowserPinnedElements((prev) => {
+				const next = [pin, ...prev];
+				if (next.length > MAX_BROWSER_PINS) {
+					for (let i = MAX_BROWSER_PINS; i < next.length; i++) {
+						browserPinImagesRef.current.delete(next[i]!.id);
+					}
+					return next.slice(0, MAX_BROWSER_PINS);
+				}
+				return next;
+			});
 			pinSurfaceChip(
 				buildBrowserPinChip(pinId, selector, {
 					url: payload.url,
@@ -300,8 +371,20 @@ export function useSurfaceModes(params: {
 			const snapId = `snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 			const label = payload.kind === "crop" ? `Desktop crop (${payload.rect.x.toFixed(2)},${payload.rect.y.toFixed(2)})` : "Desktop frame";
 			const snapshotItem: DesktopSidebarSnapshot = { id: snapId, label, timestamp: payload.timestamp, rect: payload.rect };
-			if (payload.imageDataUrl) desktopSnapshotImagesRef.current.set(snapId, payload.imageDataUrl);
-			setDesktopSnapshots((prev) => [snapshotItem, ...prev].slice(0, 30));
+			if (payload.imageDataUrl) {
+				desktopSnapshotImagesRef.current.set(snapId, payload.imageDataUrl);
+				capInsertionOrderMap(desktopSnapshotImagesRef.current, MAX_DESKTOP_SNAPSHOTS);
+			}
+			setDesktopSnapshots((prev) => {
+				const next = [snapshotItem, ...prev];
+				if (next.length > MAX_DESKTOP_SNAPSHOTS) {
+					for (let i = MAX_DESKTOP_SNAPSHOTS; i < next.length; i++) {
+						desktopSnapshotImagesRef.current.delete(next[i]!.id);
+					}
+					return next.slice(0, MAX_DESKTOP_SNAPSHOTS);
+				}
+				return next;
+			});
 			pinSurfaceChip(buildDesktopSnapshotChip(snapId, label, { rect: payload.rect, imageDataUrl: payload.imageDataUrl }));
 		},
 		[pinSurfaceChip],
@@ -400,8 +483,14 @@ export function useSurfaceModes(params: {
 		}
 		if (id.startsWith("browser-url:") || id.startsWith("desktop-display:")) {
 			setDismissedAutoChipKeys((current) => {
+				if (current.has(id)) return current;
 				const next = new Set(current);
 				next.add(id);
+				while (next.size > MAX_DISMISSED_AUTO_CHIPS) {
+					const oldest = next.values().next().value;
+					if (oldest === undefined) break;
+					next.delete(oldest);
+				}
 				return next;
 			});
 			return;

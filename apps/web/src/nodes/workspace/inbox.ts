@@ -49,10 +49,13 @@ function entryReportedAt(entry: InboxEntry): number | undefined {
 function entrySignature(entry: InboxEntry): string {
 	if (isAgentEntry(entry)) {
 		const { agent } = entry;
-		return JSON.stringify([agent.runState, agent.exited ?? null, agent.leafId ?? null, agent.generation, agent.pendingRequests.map((r) => r.id), Boolean(entry.unread)]);
+		const reqs = agent.pendingRequests;
+		const reqIds = reqs.length === 0 ? "" : reqs.length === 1 ? reqs[0]!.id : reqs.map((r) => r.id).join(",");
+		const exited = agent.exited ? `${agent.exited.code ?? ""}:${agent.exited.signal ?? ""}` : "";
+		return `${agent.runState}|${exited}|${agent.leafId ?? ""}|${agent.generation}|${reqIds}|${entry.unread ? "1" : "0"}`;
 	}
 	if (!entry.terminal) return "empty";
-	return JSON.stringify([entry.terminal.exited ?? null]);
+	return entry.terminal.exited ? `${entry.terminal.exited.code ?? ""}:${entry.terminal.exited.signal ?? ""}` : "";
 }
 
 export interface InboxEntry {

@@ -55,6 +55,42 @@ export interface TerminalLayerProps {
 /** The `data-layer-terminal` value of a terminal's box, for finding it. */
 export const layerKey = (node: string, terminalId: string): string => `${node}\n${terminalId}`;
 
+/** Maximum number of hidden off-place terminals kept warm in the terminal layer LRU. */
+export const MAX_BACKGROUND_LAYER_TERMINALS = 6;
+
+/**
+ * Selects which placed terminals remain mounted in `TerminalLayer`:
+ * every terminal in `activePlaceKeys` (always mounted) plus up to `maxBackground`
+ * most-recently-visited off-place terminals from `recentVisitedKeys` (oldest -> newest).
+ * Older off-place terminals unmount cleanly and re-attach via daemon headless snapshots on return.
+ */
+export function selectLayerTerminals(
+	candidates: readonly LayerTerminal[],
+	activePlaceKeys: ReadonlySet<string>,
+	recentVisitedKeys: readonly string[],
+	maxBackground = MAX_BACKGROUND_LAYER_TERMINALS,
+): LayerTerminal[] {
+	if (candidates.length === 0) return [];
+	const candidateKeys = new Set<string>();
+	for (const entry of candidates) candidateKeys.add(layerKey(entry.node, entry.terminal.terminalId));
+
+	const keptBackground = new Set<string>();
+	if (maxBackground > 0) {
+		for (let i = recentVisitedKeys.length - 1; i >= 0 && keptBackground.size < maxBackground; i--) {
+			const key = recentVisitedKeys[i]!;
+			if (activePlaceKeys.has(key) || !candidateKeys.has(key)) continue;
+			keptBackground.add(key);
+		}
+	}
+
+	const out: LayerTerminal[] = [];
+	for (const entry of candidates) {
+		const key = layerKey(entry.node, entry.terminal.terminalId);
+		if (activePlaceKeys.has(key) || keptBackground.has(key)) out.push(entry);
+	}
+	return out;
+}
+
 export function TerminalLayer(props: TerminalLayerProps) {
 	return (
 		// Under the workspace's drop previews (z-20); the boxes cover only the slots, never the dividers or tab strips.

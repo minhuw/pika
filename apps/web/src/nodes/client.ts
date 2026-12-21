@@ -37,15 +37,19 @@ import {
 	cancelGraceDetach,
 	clearAllGraceTimers,
 	clearPendingSpawns,
+	deleteLoadedEntriesForAgent,
+	deleteLoadedEntriesForNode,
 	deleteThread,
-	enforceThreadLru,
+	enforceGlobalThreadBudgets,
 	enforceWarmAttachments,
+	type LoadedEntryLruRecord,
 	markThreadLoading,
 	markThreadsDetached,
 	maybeResetPrewarmCooldown,
 	patchThread,
 	purgeAgentState,
 	reconcilePendingSpawnState,
+	recordLoadedEntryLru,
 	reprojectAgents,
 	reprojectCheckouts,
 	reprojectTerminals,
@@ -68,6 +72,7 @@ import {
 } from "./client/trust";
 import {
 	type AgentSpawnParams,
+	type AgentThreadState,
 	type BeginThreadSpawnParams,
 	type BeginThreadSpawnResult,
 	type CommandAgentOptions,
@@ -161,6 +166,9 @@ export {
 	DETACH_GRACE_MS,
 	isSpawningPhase,
 	type LocalNodeTrustProvider,
+	MAX_GLOBAL_LOADED_ENTRIES_BYTES,
+	MAX_GLOBAL_THREAD_BUDGET_BYTES,
+	MAX_THREAD_NOTICES,
 	MAX_WARM_ATTACHMENTS,
 	MAX_WARM_THREAD_BUDGET_BYTES,
 	MAX_WARM_THREADS,
@@ -210,14 +218,20 @@ export {
 export class NodesClient {
 	#options: NodesClientOptions;
 	#identity: Identity | undefined;
+	#identitySpki: string | undefined;
 	#localTrust: LocalTrustInfo | undefined;
 	#socket: NodeSocket | undefined;
 	#entries = new Map<string, NodeEntry>();
+	#loadedEntriesLru = new Map<string, LoadedEntryLruRecord>();
 	#streamStore = new AgentStreamStore();
 	#learnedCommands: LearnedSlashCommandsStore;
 	#listeners = new Set<() => void>();
+	#threadListeners = new Map<string, Set<() => void>>();
+	#lastNotifiedThread = new Map<string, AgentThreadState | undefined>();
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
 	#optPromptSeq = 0;
+	#priorityNode: string | undefined;
+	#startupTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; channel: NodeChannel }>();
 	#snapshot: NodesSnapshot = { status: "loading", nodes: [] };
 	#status: NodesSnapshot["status"] = "loading";
 	#failure: string | undefined;
@@ -242,6 +256,14 @@ export class NodesClient {
 			getChannel: (node) => this.channel(node),
 			emit: () => this.#emit(),
 			emitWithStream: (notifiers) => this.#emitWithStream(notifiers),
+			emitThreadOnly: (node, agentId, notifiers) => this.#emitThreadOnly(node, agentId, notifiers),
+			enforceBudgets: (node, pinnedAgentId, opts) => {
+				enforceGlobalThreadBudgets(this.#entries, this.#streamStore, this.#loadedEntriesLru, {
+					targetNode: node,
+					...(pinnedAgentId ? { pinnedAgentId } : {}),
+					...(opts?.inPlaceMap ? { inPlaceMap: true } : {}),
+				});
+			},
 			maybeCatchUpThread: (node, agentId, expectedLeafId) => this.#maybeCatchUpThread(node, agentId, expectedLeafId),
 			resyncRotatedAgent,
 		};
@@ -253,6 +275,14 @@ export class NodesClient {
 			ask: (node, type, params) => this.#ask(node, type, params),
 			emit: () => this.#emit(),
 			emitWithStream: (notifiers) => this.#emitWithStream(notifiers),
+			recordLoadedEntry: (node, agentId, entryId, text) => {
+				const pinnedLoadedKey = recordLoadedEntryLru(this.#loadedEntriesLru, node, agentId, entryId, text);
+				enforceGlobalThreadBudgets(this.#entries, this.#streamStore, this.#loadedEntriesLru, {
+					targetNode: node,
+					pinnedAgentId: agentId,
+					pinnedLoadedKey,
+				});
+			},
 			nextPromptId: () => `opt-${Date.now()}-${++this.#optPromptSeq}`,
 			cancelPendingSpawn: (node, agentId) => this.cancelPendingSpawn(node, agentId),
 			releaseSpawnQueue: (node, agentId, opts) => this.releaseSpawnQueue(node, agentId, opts),
@@ -268,6 +298,7 @@ export class NodesClient {
 		}
 		try {
 			this.#identity = await clientIdentity(this.#options.store);
+			this.#identitySpki = toBase64Url(this.#identity.spki);
 			for (const pin of await this.#options.store.pins()) this.#entry(pin.node).pin = pin;
 		} catch (error) {
 			this.#status = "failed";
@@ -296,7 +327,12 @@ export class NodesClient {
 			entry.ledger.dispose();
 			entry.channel?.close("closed");
 		}
+		for (const pending of this.#startupTimers.values()) clearTimeout(pending.timer);
+		this.#startupTimers.clear();
 		this.#streamStore.dispose();
+		this.#threadListeners.clear();
+		this.#lastNotifiedThread.clear();
+		this.#loadedEntriesLru.clear();
 		this.#socket?.dispose();
 	}
 
@@ -307,10 +343,49 @@ export class NodesClient {
 
 	getSnapshot = (): NodesSnapshot => this.#snapshot;
 
+	/**
+	 * Marks the currently selected workspace node so multi-node reconnects prioritize its startup
+	 * fetches at 0ms while staggering non-selected background nodes. Promoting a pending node flushes it immediately.
+	 */
+	setPriorityNode(node: string | undefined): void {
+		this.#priorityNode = node;
+		if (!node) return;
+		const pending = this.#startupTimers.get(node);
+		if (!pending) return;
+		clearTimeout(pending.timer);
+		this.#startupTimers.delete(node);
+		const entry = this.#entries.get(node);
+		if (entry && entry.channel === pending.channel && entry.link.kind === "ready") {
+			this.#runNodeStartupFetches(node, entry);
+		}
+	}
+
 	subscribeAgentStream = (node: string, agentId: string, listener: () => void): (() => void) =>
 		this.#streamStore.subscribe(node, agentId, listener);
 
 	getAgentStreamSnapshot = (node: string, agentId: string): AgentStreamSnapshot => this.#streamStore.getSnapshot(node, agentId);
+
+	subscribeAgentThread = (node: string, agentId: string, listener: () => void): (() => void) => {
+		const key = `${node}\0${agentId}`;
+		let set = this.#threadListeners.get(key);
+		if (!set) {
+			set = new Set();
+			this.#threadListeners.set(key, set);
+			this.#lastNotifiedThread.set(key, this.#entries.get(node)?.agentThreads.get(agentId));
+		}
+		set.add(listener);
+		return () => {
+			const current = this.#threadListeners.get(key);
+			current?.delete(listener);
+			if (current?.size === 0) {
+				this.#threadListeners.delete(key);
+				this.#lastNotifiedThread.delete(key);
+			}
+		};
+	};
+
+	getAgentThreadSnapshot = (node: string, agentId: string): AgentThreadState | undefined =>
+		this.#entries.get(node)?.agentThreads.get(agentId);
 
 	recordAgentHandoffKey(node: string, agentId: string, entryId: string, liveKey: string): void {
 		this.#streamStore.recordHandoffKey(node, agentId, entryId, liveKey);
@@ -393,7 +468,8 @@ export class NodesClient {
 	}
 
 	identitySpki(): string | undefined {
-		return this.#identity ? toBase64Url(this.#identity.spki) : undefined;
+		if (!this.#identity) return undefined;
+		return (this.#identitySpki ??= toBase64Url(this.#identity.spki));
 	}
 
 	identitySpkiBytes(): Uint8Array | undefined {
@@ -551,9 +627,22 @@ export class NodesClient {
 			maybeResetPrewarmCooldown(entry, agent.agentId, prevRunStateById.get(agent.agentId), agent.runState);
 		}
 		entry.rawAgents = cleanedAgents;
+		const keepStreamIds = new Set<string>();
+		for (const agent of cleanedAgents) keepStreamIds.add(agent.agentId);
+		for (const id of entry.pendingSpawns.keys()) keepStreamIds.add(id);
+		for (const id of entry.activeAgentAttachments) keepStreamIds.add(id);
+		this.#streamStore.pruneNodeAgents(node, keepStreamIds);
+
 		const streamNotifiers: Array<(() => void) | null> = [];
 		for (const agent of cleanedAgents) {
-			streamNotifiers.push(this.#streamStore.setTelemetry(node, agent.agentId, agent.telemetry, agent.contextUsage, { sync: true }));
+			if (
+				entry.activeAgentAttachments.has(agent.agentId) ||
+				entry.agentThreads.has(agent.agentId) ||
+				this.#streamStore.hasSubscribers(node, agent.agentId) ||
+				this.#streamStore.hasBucket(node, agent.agentId)
+			) {
+				streamNotifiers.push(this.#streamStore.setTelemetry(node, agent.agentId, agent.telemetry, agent.contextUsage, { sync: true }));
+			}
 		}
 		reprojectAgents(entry);
 		if (channel && entry.channel === channel) entry.agentsListedBy = channel;
@@ -943,7 +1032,7 @@ export class NodesClient {
 			},
 			true,
 		);
-		enforceThreadLru(node, entry, this.#streamStore, agentId);
+		enforceGlobalThreadBudgets(this.#entries, this.#streamStore, this.#loadedEntriesLru, { targetNode: node, pinnedAgentId: agentId });
 		this.#emit();
 		return result;
 	}
@@ -977,7 +1066,7 @@ export class NodesClient {
 		entry.attachingAgents.delete(agentId);
 		entry.agentSyncAttemptedLeaf.delete(agentId);
 		const wasAttached = patchThread(entry, agentId, (t) => (t.attached ? { attached: false } : null));
-		enforceThreadLru(node, entry, this.#streamStore);
+		enforceGlobalThreadBudgets(this.#entries, this.#streamStore, this.#loadedEntriesLru, { targetNode: node });
 		if (wasAttached) this.#emit();
 		const channel = this.channel(node);
 		if (channel && (wasActive || wasAttached)) await channel.request("agent.detach", { agentId }).catch(() => {});
@@ -1443,7 +1532,10 @@ export class NodesClient {
 					resetRevokedNodeEntry(entry, {
 						drop: (e, code) => this.#drop(e, code),
 						clearPendingSpawns: (e) => clearPendingSpawns(e),
-						clearStreamNode: () => this.#streamStore.clearNode(id),
+						clearStreamNode: () => {
+							deleteLoadedEntriesForNode(this.#loadedEntriesLru, id);
+							this.#streamStore.clearNode(id);
+						},
 					});
 				}
 			}
@@ -1499,6 +1591,16 @@ export class NodesClient {
 	#drop(entry: NodeEntry, code?: string): void {
 		clearTimeout(entry.retryTimer);
 		entry.retryTimer = undefined;
+		for (const [nodeId, candidate] of this.#entries) {
+			if (candidate === entry) {
+				const pending = this.#startupTimers.get(nodeId);
+				if (pending) {
+					clearTimeout(pending.timer);
+					this.#startupTimers.delete(nodeId);
+				}
+				break;
+			}
+		}
 		const channel = entry.channel;
 		entry.channel = undefined;
 		entry.files?.dispose();
@@ -1507,21 +1609,48 @@ export class NodesClient {
 		if (code !== undefined) channel?.close(code);
 	}
 
+	#runNodeStartupFetches(node: string, entry: NodeEntry): void {
+		void this.refreshTerminals(node).catch(() => {});
+		void this.refreshCheckouts(node).catch((error: unknown) => this.#fail(node, error));
+		if (this.capabilities(node).has("agent")) {
+			void this.refreshAgents(node).catch(() => {});
+			for (const agentId of entry.activeAgentAttachments) {
+				const afterEntryId = lastLoadedEntryId(entry.agentThreads.get(agentId));
+				void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(() => {});
+			}
+		}
+	}
+
+	#scheduleNodeStartupFetches(node: string, channel: NodeChannel, entry: NodeEntry): void {
+		const existing = this.#startupTimers.get(node);
+		if (existing) {
+			clearTimeout(existing.timer);
+			this.#startupTimers.delete(node);
+		}
+		const isPriority = this.#priorityNode === undefined || this.#priorityNode === node || this.#entries.size <= 1;
+		if (isPriority) {
+			this.#runNodeStartupFetches(node, entry);
+			return;
+		}
+		const slot = this.#startupTimers.size + 1;
+		const delayMs = Math.min(slot * 120, 600);
+		const timer = setTimeout(() => {
+			const pending = this.#startupTimers.get(node);
+			if (!pending || pending.channel !== channel) return;
+			this.#startupTimers.delete(node);
+			if (this.#disposed || entry.channel !== channel || entry.link.kind !== "ready") return;
+			this.#runNodeStartupFetches(node, entry);
+		}, delayMs);
+		this.#startupTimers.set(node, { timer, channel });
+	}
+
 	#channelState(node: string, channel: NodeChannel, state: ChannelState): void {
 		const entry = this.#entry(node);
 		if (entry.channel !== channel) return;
 		entry.link = state;
 		if (state.kind === "ready") {
 			entry.handshakeRetries = 0;
-			void this.refreshTerminals(node).catch(() => {});
-			void this.refreshCheckouts(node).catch((error: unknown) => this.#fail(node, error));
-			if (this.capabilities(node).has("agent")) {
-				void this.refreshAgents(node).catch(() => {});
-				for (const agentId of entry.activeAgentAttachments) {
-					const afterEntryId = lastLoadedEntryId(entry.agentThreads.get(agentId));
-					void this.attachAgent(node, agentId, { ...(afterEntryId ? { afterEntryId } : {}) }).catch(() => {});
-				}
-			}
+			this.#scheduleNodeStartupFetches(node, channel, entry);
 		}
 		if (state.kind === "closed") {
 			this.#drop(entry);
@@ -1580,6 +1709,7 @@ export class NodesClient {
 			case "agent.removed": {
 				entry.cancelledSpawns.delete(event.agentId);
 				entry.rawAgents = entry.rawAgents.filter((item) => item.agentId !== event.agentId);
+				deleteLoadedEntriesForAgent(this.#loadedEntriesLru, node, event.agentId);
 				purgeAgentState(node, entry, event.agentId, this.#streamStore);
 				reprojectAgents(entry);
 				this.#emit();
@@ -1668,6 +1798,7 @@ export class NodesClient {
 			failure: this.#failure,
 			fatalClose: this.#fatalClose,
 			identity: this.#identity,
+			identitySpki: this.#identitySpki,
 			entries: this.#entries,
 			getEntry: (node) => this.#entry(node),
 			getCapabilities: (node) => this.capabilities(node),
@@ -1675,8 +1806,23 @@ export class NodesClient {
 		});
 	}
 
+	#notifyChangedThreadListeners(): void {
+		if (this.#threadListeners.size === 0) return;
+		for (const [key, listeners] of this.#threadListeners) {
+			if (listeners.size === 0) continue;
+			const sep = key.indexOf("\0");
+			const node = key.slice(0, sep);
+			const agentId = key.slice(sep + 1);
+			const latest = this.#entries.get(node)?.agentThreads.get(agentId);
+			if (this.#lastNotifiedThread.get(key) === latest) continue;
+			this.#lastNotifiedThread.set(key, latest);
+			for (const listener of [...listeners]) listener();
+		}
+	}
+
 	#notifyListeners(): void {
 		for (const listener of this.#listeners) listener();
+		this.#notifyChangedThreadListeners();
 	}
 
 	#emit(): void {
@@ -1688,5 +1834,17 @@ export class NodesClient {
 		this.#rebuildSnapshot();
 		for (const notify of streamNotifiers) notify?.();
 		this.#notifyListeners();
+	}
+
+	#emitThreadOnly(node: string, agentId: string, streamNotifiers: Array<(() => void) | null | undefined>): void {
+		for (const notify of streamNotifiers) notify?.();
+		const key = `${node}\0${agentId}`;
+		const listeners = this.#threadListeners.get(key);
+		if (listeners && listeners.size > 0) {
+			const latest = this.#entries.get(node)?.agentThreads.get(agentId);
+			this.#lastNotifiedThread.set(key, latest);
+			for (const listener of [...listeners]) listener();
+		}
+		this.#notifyChangedThreadListeners();
 	}
 }

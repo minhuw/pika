@@ -394,6 +394,30 @@ export class AgentStreamStore {
 		};
 	}
 
+	hasSubscribers(node: string, agentId: string): boolean {
+		const set = this.#listeners.get(streamKey(node, agentId));
+		return Boolean(set && set.size > 0);
+	}
+
+	hasBucket(node: string, agentId: string): boolean {
+		return this.#buckets.has(streamKey(node, agentId));
+	}
+
+	/** Prunes stale `#buckets` for `node` whose `agentId` is not in `keepAgentIds` and has no active subscribers. */
+	pruneNodeAgents(node: string, keepAgentIds: ReadonlySet<string>): void {
+		const prefix = `${node}\0`;
+		for (const key of [...this.#buckets.keys()]) {
+			if (!key.startsWith(prefix)) continue;
+			const agentId = key.slice(prefix.length);
+			if (keepAgentIds.has(agentId)) continue;
+			const listeners = this.#listeners.get(key);
+			if (listeners && listeners.size > 0) continue;
+			this.#buckets.delete(key);
+			this.#dirtyKeys.delete(key);
+		}
+		this.#cancelScheduledIfClean();
+	}
+
 	deleteAgent(node: string, agentId: string): void {
 		const key = streamKey(node, agentId);
 		this.#dirtyKeys.delete(key);

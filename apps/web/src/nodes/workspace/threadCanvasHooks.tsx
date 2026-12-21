@@ -2,6 +2,7 @@ import {
 	useCallback,
 	useEffect,
 	useEffectEvent,
+	useLayoutEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -10,6 +11,12 @@ import {
 	type RefObject,
 	type SetStateAction,
 } from "react";
+import {
+	createWorkspaceFileIndex,
+	createWorkspaceRecentIndex,
+	resolveWorkspaceFile,
+	type WorkspaceRecentFileIndex,
+} from "../../components/FileTypeIcon";
 import { BUTTON, cx } from "../../components/ui";
 import {
 	PREWARM_DEBOUNCE_MS,
@@ -21,7 +28,6 @@ import {
 	sanitize,
 	type AgentAttachEntry,
 	type AgentCommand,
-	type AgentImage,
 	type AgentInfo,
 	type AgentKind,
 	type AgentOrchestrationCommand,
@@ -32,7 +38,7 @@ import { loadFilePathsSWR, normalizeFileListRoot, sharedFileListCache } from "..
 import type { NodeFiles } from "../files";
 import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
-import type { ComposerDockProps, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
+import type { ComposerDockHandle, ComposerDockProps, ComposerSubmitPayload, HarnessSlashCommand } from "./ComposerDock";
 import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
 import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
@@ -51,6 +57,8 @@ export const isAgentRunningState = (runState: AgentRunState): boolean =>
 	runState === "running" || runState === "waiting_approval" || runState === "queued";
 export const prefersReducedMotion = (): boolean =>
 	typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+const EMPTY_FILE_PATHS: readonly string[] = [];
 
 export function useWorkspaceFilePaths(opts: {
 	files?: NodeFiles;
@@ -94,9 +102,42 @@ export function useWorkspaceFilePaths(opts: {
 
 	return {
 		normalizedRoot,
-		filePaths: preloaded ?? ((!requireEnabledForPaths || shouldLoad) && loaded?.root === normalizedRoot ? loaded.paths : []),
+		filePaths: preloaded ?? ((!requireEnabledForPaths || shouldLoad) && loaded?.root === normalizedRoot ? loaded.paths : EMPTY_FILE_PATHS),
 		loading: shouldLoad && loading,
 	};
+}
+
+/**
+ * Memoizes the O(F) repository file index strictly on `(enabled, root, filePaths)` and exposes a stable
+ * ref-backed resolver closure so `MarkdownFileResolverContext` consumers never re-render when `recentFilePaths`
+ * or `ChangesStore` updates.
+ */
+export function useWorkspaceFileResolver(
+	enabled: boolean,
+	root: string | undefined,
+	filePaths: readonly string[],
+	recentFilePaths?: readonly string[],
+): ((rawPath: string) => string | undefined) | undefined {
+	const repoIndex = useMemo(
+		() => (enabled ? createWorkspaceFileIndex(root, filePaths) : undefined),
+		[enabled, root, filePaths],
+	);
+	const recentIndex = useMemo(
+		() =>
+			repoIndex && recentFilePaths && recentFilePaths.length > 0
+				? createWorkspaceRecentIndex(repoIndex.normRoot, recentFilePaths)
+				: undefined,
+		[repoIndex, recentFilePaths],
+	);
+	const recentIndexRef = useRef<WorkspaceRecentFileIndex | undefined>(recentIndex);
+	useLayoutEffect(() => {
+		recentIndexRef.current = recentIndex;
+	}, [recentIndex]);
+
+	return useMemo(() => {
+		if (!repoIndex) return undefined;
+		return (rawPath: string) => resolveWorkspaceFile(repoIndex, rawPath, recentIndexRef.current);
+	}, [repoIndex]);
 }
 
 export function usePrewarmOnDraft(opts: { canPrewarm: boolean; disabled: boolean; hasDraft: boolean; scopeKey?: string; onPrewarm?: () => void }): () => void {
@@ -380,6 +421,7 @@ export interface AgentThreadControllerOpts {
 	enableFilePaths?: boolean;
 	mutationMeta?: AgentMutationMeta;
 	storeOwnedOptimistic?: boolean;
+	composerRef?: RefObject<ComposerDockHandle | null>;
 }
 
 export function useAgentThreadController(opts: AgentThreadControllerOpts) {
@@ -410,10 +452,9 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 		enableFilePaths = true,
 		mutationMeta,
 		storeOwnedOptimistic = false,
+		composerRef,
 	} = opts;
 	const agentId = active ? agent?.agentId : undefined;
-	const [draftText, setDraftText] = useState("");
-	const [draftImages, setDraftImages] = useState<AgentImage[]>([]);
 	const [commandError, setCommandError] = useState<string>();
 	const [scrollPinTrigger, setScrollPinTrigger] = useState(0);
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
@@ -436,22 +477,19 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			if (resetDraftOnSwitch || agentId) {
 				setCommandError(undefined);
 				setLocalOptimisticPrompts([]);
-				if (resetDraftOnSwitch) {
-					setDraftText("");
-					setDraftImages([]);
-				}
+				if (resetDraftOnSwitch) composerRef?.current?.clearDraft();
 				setInspectedDescendant(null);
 				setModelPrefs(loadModelPreferences());
 			}
 		}
-	}, [agentId, resetDraftOnSwitch, setLocalOptimisticPrompts]);
+	}, [agentId, composerRef, resetDraftOnSwitch, setLocalOptimisticPrompts]);
 
 	const { filePaths: resolvedAgentFilePaths, loading: agentFilesLoading } = useWorkspaceFilePaths({
 		files,
 		root: active ? agent?.cwd : undefined,
 		home,
 		enabled: enableFilePaths && active && connected,
-		preloaded: enableFilePaths ? filePaths : [],
+		preloaded: enableFilePaths ? filePaths : EMPTY_FILE_PATHS,
 	});
 
 	const runCmd = useCallback(
@@ -482,8 +520,6 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 
 	const submitAgentPrompt = (payload: ComposerSubmitPayload) => {
 		if (!agent) return;
-		const rawDraft = draftText;
-		const prevImages = [...draftImages];
 		const command: AgentCommand = {
 			type: running ? payload.delivery : "prompt",
 			message: payload.message,
@@ -506,8 +542,6 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			]);
 		}
 		if (!isSlash) setScrollPinTrigger((n) => n + 1);
-		setDraftText("");
-		setDraftImages([]);
 		setCommandError(undefined);
 		const targetAgentId = agent.agentId;
 		void onCommand(targetAgentId, command)
@@ -515,8 +549,7 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			.catch((failure) => {
 				if (localOptId) setLocalOptimisticPrompts((prev) => prev.filter((i) => i.id !== localOptId));
 				if (prevAgentIdRef.current === targetAgentId) {
-					setDraftText((cur) => (cur === "" ? rawDraft : cur));
-					if (prevImages.length > 0) setDraftImages((cur) => (cur.length === 0 ? prevImages : cur));
+					composerRef?.current?.restoreLastDraft();
 					setCommandError(errorMessage(failure));
 				}
 			});
@@ -525,10 +558,6 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	return {
 		node,
 		agentId,
-		draftText,
-		setDraftText,
-		draftImages,
-		setDraftImages,
 		commandError,
 		setCommandError,
 		scrollPinTrigger,

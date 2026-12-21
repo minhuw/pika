@@ -335,6 +335,7 @@ export class LearnedSlashCommandsStore {
 	readonly #storageKey: string;
 	#loaded = false;
 	#byNode = new Map<string, { agent?: readonly AgentSlashCommand[]; conversation?: readonly AgentSlashCommand[]; updatedAt: number }>();
+	#nodeSnapshots = new Map<string, { readonly agent?: readonly AgentSlashCommand[]; readonly conversation?: readonly AgentSlashCommand[] }>();
 
 	constructor(options: { storage?: SlashStorageLike; storageKey?: string } = {}) {
 		this.#storage = options.storage ?? defaultStorage();
@@ -367,30 +368,38 @@ export class LearnedSlashCommandsStore {
 		};
 		this.#byNode.delete(node);
 		this.#byNode.set(node, next);
+		this.#nodeSnapshots.delete(node);
 		while (this.#byNode.size > MAX_STORED_NODES) {
 			const oldest = this.#byNode.keys().next().value;
 			if (oldest === undefined || oldest === node) break;
 			this.#byNode.delete(oldest);
+			this.#nodeSnapshots.delete(oldest);
 		}
 		this.#persist();
 		return true;
 	}
 
-	/** Returns an immutable snapshot of learned commands for `node`, if any. */
+	/** Returns an immutable memoized snapshot of learned commands for `node`, if any. */
 	forNode(
 		node: string,
 	): { readonly agent?: readonly AgentSlashCommand[]; readonly conversation?: readonly AgentSlashCommand[] } | undefined {
 		this.#ensureLoaded();
 		const bucket = this.#byNode.get(node);
 		if (!bucket || (!bucket.agent && !bucket.conversation)) return undefined;
-		return Object.freeze({
-			...(bucket.agent ? { agent: bucket.agent } : {}),
-			...(bucket.conversation ? { conversation: bucket.conversation } : {}),
-		});
+		let cached = this.#nodeSnapshots.get(node);
+		if (!cached) {
+			cached = Object.freeze({
+				...(bucket.agent ? { agent: bucket.agent } : {}),
+				...(bucket.conversation ? { conversation: bucket.conversation } : {}),
+			});
+			this.#nodeSnapshots.set(node, cached);
+		}
+		return cached;
 	}
 
 	clearNode(node: string): void {
 		this.#ensureLoaded();
+		this.#nodeSnapshots.delete(node);
 		if (this.#byNode.delete(node)) {
 			this.#persist();
 		}

@@ -1,4 +1,4 @@
-import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef } from "react";
+import { type Dispatch, type MutableRefObject, type SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NavigateFunction } from "react-router";
 import type { Change } from "../../nodes/changes";
 import { changeMode } from "../../nodes/changes";
@@ -22,6 +22,7 @@ import { agentIdOfKey, splitKey } from "../../nodes/workspace/inbox";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import {
 	activate,
+	activeTab,
 	addTab,
 	type AgentTab,
 	closeOthers,
@@ -49,7 +50,7 @@ import { placeOfTerminal, placePath, type RailNode, type RailProject, splitPlace
 import type { SetupAction } from "../../nodes/workspace/SetupFooter";
 import type { SlotRegistry } from "../../nodes/workspace/slots";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
-import { type LayerTerminal, layerKey } from "../../nodes/workspace/TerminalLayer";
+import { type LayerTerminal, layerKey, MAX_BACKGROUND_LAYER_TERMINALS, selectLayerTerminals } from "../../nodes/workspace/TerminalLayer";
 import type { WorkspaceActions } from "../../nodes/workspace/WorkspaceView";
 import type { WorkspaceProjects } from "../../nodes/workspace-projects";
 import { errorMessage, isAgentActiveForRemoval, type RemovingProjectTarget, type WorkspaceShellStore, workspaceUrl } from "./store";
@@ -75,6 +76,7 @@ export function useTerminalPaneActions(params: {
 	slots: ReturnType<SlotRegistry["forNode"]> | undefined;
 	editors: EditorStore | undefined;
 	editorFor: (node: string) => EditorStore;
+	peekEditor?: (node: string) => EditorStore | undefined;
 	hasDirty: boolean;
 	majorMode: MajorMode;
 	codeTermOpen: boolean;
@@ -116,6 +118,7 @@ export function useTerminalPaneActions(params: {
 		slots,
 		editors,
 		editorFor,
+		peekEditor,
 		hasDirty,
 		majorMode,
 		codeTermOpen,
@@ -204,21 +207,42 @@ export function useTerminalPaneActions(params: {
 		}
 	}, [client, snapshot, railNodes, hub]);
 
-	// Every file and diff tab's content in its node's editor store; restored files that cannot be read go.
+	// Lazy-open persisted file and diff tabs only for the active (node, place) on activation; close removed tabs and LRU-dehydrate clean background tabs.
 	useEffect(() => {
 		if (!client) return;
+		const activeNodeId = ready?.info.id;
 		for (const view of snapshot.nodes) {
 			const node = view.info.id;
 			const files = client.files(node);
 			if (!files) continue;
-			const store = editorFor(node);
-			store.setFiles(files);
 			const nodeWs = hub.get(node);
-			const wanted = new Map<string, FileTabSpec | DiffTabSpec>();
-			for (const layoutOf of nodeWs.getSnapshot().layouts.values())
-				for (const tab of Object.values(layoutOf.tabs)) if (tab.kind === "file" || tab.kind === "diff") wanted.set(tab.id, tab);
-			for (const [key, tab] of wanted) {
-				if (store.tab(key)) continue;
+			const allOpen = new Map<string, FileTabSpec | DiffTabSpec>();
+			for (const layoutOf of nodeWs.getSnapshot().layouts.values()) {
+				for (const tab of Object.values(layoutOf.tabs)) {
+					if (tab.kind === "file" || tab.kind === "diff") allOpen.set(tab.id, tab);
+				}
+			}
+			const visibleHere = new Map<string, FileTabSpec | DiffTabSpec>();
+			if (node === activeNodeId && place !== undefined) {
+				const activeLayout = nodeWs.layout(place);
+				for (const group of Object.values(activeLayout.groups)) {
+					const active = activeTab(activeLayout, group.id);
+					if (active && (active.kind === "file" || active.kind === "diff")) {
+						visibleHere.set(active.id, active);
+					}
+				}
+			}
+
+			const store = visibleHere.size > 0 ? editorFor(node) : (peekEditor ? peekEditor(node) : allOpen.size > 0 ? editorFor(node) : undefined);
+			if (!store) continue;
+			store.setFiles(files);
+			store.setPinnedKeys(new Set(visibleHere.keys()));
+
+			for (const [key, tab] of visibleHere) {
+				if (store.tab(key)) {
+					store.touch(key);
+					continue;
+				}
 				if (tab.kind === "diff") {
 					void store.openDiff(tab.path, tab.mode, tab.from);
 					continue;
@@ -230,10 +254,10 @@ export function useTerminalPaneActions(params: {
 					else nodeWs.opened(key);
 				});
 			}
-			for (const tab of store.getSnapshot().tabs) if (!wanted.has(tab.key)) store.close(tab.key);
-			pruneCodeEditorModels(node, new Set(wanted.keys()));
+			for (const tab of store.getSnapshot().tabs) if (!allOpen.has(tab.key)) store.close(tab.key);
+			pruneCodeEditorModels(node, new Set(store.getSnapshot().tabs.map((tab) => tab.key)));
 		}
-	}, [client, snapshot, hub, hubVersion, editorFor]);
+	}, [client, snapshot, hub, hubVersion, editorFor, peekEditor, ready?.info.id, place]);
 
 	// Unsaved edits on any open node ask before the page goes.
 	useEffect(() => {
@@ -667,9 +691,75 @@ export function useTerminalPaneActions(params: {
 		repair: (node) => shell.setRepairing(node),
 	};
 
+	const activePlaceTerminalKeys = useMemo(() => {
+		const keys = new Set<string>();
+		const activeNodeId = ready?.info.id;
+		if (!activeNodeId) return keys;
+		if (ws && place !== undefined) {
+			const activeLayout = ws.layout(place);
+			for (const tab of Object.values(activeLayout.tabs)) {
+				for (const id of tabTerminals(tab)) keys.add(layerKey(activeNodeId, id));
+			}
+		}
+		if (codeTermOpen && majorMode === "code" && codeDrawerTerminal) {
+			keys.add(layerKey(activeNodeId, codeDrawerTerminal.terminalId));
+		}
+		return keys;
+	}, [ready?.info.id, ws, place, hubVersion, codeTermOpen, majorMode, codeDrawerTerminal]);
+
+	const activeVisibleTerminalKeys = useMemo(() => {
+		const keys: string[] = [];
+		const activeNodeId = ready?.info.id;
+		if (!activeNodeId) return keys;
+		const seen = new Set<string>();
+		if (ws && place !== undefined) {
+			const activeLayout = ws.layout(place);
+			for (const group of Object.values(activeLayout.groups)) {
+				const active = activeTab(activeLayout, group.id);
+				if (!active) continue;
+				for (const id of tabTerminals(active)) {
+					const key = layerKey(activeNodeId, id);
+					if (!seen.has(key)) {
+						seen.add(key);
+						keys.push(key);
+					}
+				}
+			}
+		}
+		if (codeTermOpen && majorMode === "code" && codeDrawerTerminal) {
+			const key = layerKey(activeNodeId, codeDrawerTerminal.terminalId);
+			if (!seen.has(key)) {
+				seen.add(key);
+				keys.push(key);
+			}
+		}
+		return keys;
+	}, [ready?.info.id, ws, place, hubVersion, codeTermOpen, majorMode, codeDrawerTerminal]);
+
+	const [recentTerminalKeys, setRecentTerminalKeys] = useState<readonly string[]>([]);
+	const activeVisibleSig = activeVisibleTerminalKeys.join("\0");
+
+	useEffect(() => {
+		if (!activeVisibleSig) return;
+		const touched = activeVisibleSig.split("\0");
+		setRecentTerminalKeys((prev) => {
+			if (
+				prev.length >= touched.length &&
+				touched.every((key, idx) => prev[prev.length - touched.length + idx] === key)
+			) {
+				return prev;
+			}
+			const touchedSet = new Set(touched);
+			const next = prev.filter((key) => !touchedSet.has(key));
+			next.push(...touched);
+			const maxStored = Math.max(MAX_BACKGROUND_LAYER_TERMINALS * 4, touched.length + MAX_BACKGROUND_LAYER_TERMINALS);
+			return next.length > maxStored ? next.slice(next.length - maxStored) : next;
+		});
+	}, [activeVisibleSig]);
+
 	const layerTerminals = useMemo(() => {
-		const out: LayerTerminal[] = [];
-		if (!client) return out;
+		const candidates: LayerTerminal[] = [];
+		if (!client) return candidates;
 		for (const view of snapshot.nodes) {
 			const channel = client.channel(view.info.id);
 			if (view.link.kind !== "ready" || !channel) continue;
@@ -681,11 +771,11 @@ export function useTerminalPaneActions(params: {
 			}
 			for (const terminal of view.terminals) {
 				if (placed.has(terminal.terminalId))
-					out.push({ node: view.info.id, epoch: view.epoch, channel, terminal, home: view.link.welcome.home });
+					candidates.push({ node: view.info.id, epoch: view.epoch, channel, terminal, home: view.link.welcome.home });
 			}
 		}
-		return out;
-	}, [client, snapshot, hub, hubVersion, codeTermOpen, majorMode, ready?.info.id, codeDrawerTerminal]);
+		return selectLayerTerminals(candidates, activePlaceTerminalKeys, recentTerminalKeys, MAX_BACKGROUND_LAYER_TERMINALS);
+	}, [client, snapshot, hub, hubVersion, codeTermOpen, majorMode, ready?.info.id, codeDrawerTerminal, activePlaceTerminalKeys, recentTerminalKeys]);
 
 	const onLayerFocus = useCallback(
 		(node: string, terminalId: string) => {

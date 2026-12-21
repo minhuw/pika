@@ -244,17 +244,6 @@ function firstStringField(record: Record<string, unknown> | undefined, keys: rea
 	return undefined;
 }
 
-function formatArgsText(args: unknown): string | undefined {
-	if (args == null) return undefined;
-	if (typeof args === "string") return args.trim() || undefined;
-	try {
-		const serialized = JSON.stringify(args, null, 2);
-		return serialized && serialized !== "{}" ? serialized : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
 function parseArgsObject(args: unknown): Record<string, unknown> | undefined {
 	if (typeof args === "string") {
 		try { return asRecord(JSON.parse(args)); } catch { return undefined; }
@@ -493,15 +482,240 @@ function finalizeWorklog(draft: { steps: WorklogStep[]; entryIds: string[] }): W
 	};
 }
 
+interface OpenWorklogDraft {
+	steps: WorklogStep[];
+	entryIds: string[];
+	pendingByCallId: Map<string, WorklogStep>;
+	pendingByToolName: Map<string, WorklogStep[]>;
+}
+
+type ParsedTranscriptEntry =
+	| { kind: "passthrough"; item: PassthroughEntryItem }
+	| { kind: "approval"; item: ApprovalResolutionItem }
+	| {
+			kind: "assistant";
+			entryId: string;
+			proseItem?: AssistantProseItem;
+			thinkingTemplates: readonly WorklogStep[];
+			toolTemplates: readonly WorklogStep[];
+	  }
+	| {
+			kind: "toolResult";
+			entryId: string;
+			toolCallId?: string;
+			toolName: string;
+			toolNameLower: string;
+			isError: boolean;
+			resultText: string;
+			resultContent: Array<TextContent | ImageContent>;
+			resultDetails: unknown;
+			resultTime?: number;
+			explicitDuration?: number;
+			fallbackStepTemplate: WorklogStep;
+	  }
+	| { kind: "other"; item: PassthroughEntryItem };
+
+const parsedEntryCache = new WeakMap<AgentAttachEntry, ParsedTranscriptEntry>();
+const groupedArrayCache = new WeakMap<readonly AgentAttachEntry[], TranscriptGroupItem[]>();
+
+interface IncrementalGroupCache {
+	entries: readonly AgentAttachEntry[];
+	settledEntryCount: number;
+	settledItems: readonly TranscriptGroupItem[];
+}
+
+const incrementalGroupPrefixCache = new WeakMap<AgentAttachEntry, IncrementalGroupCache>();
+
+function parseTranscriptEntry(entry: AgentAttachEntry): ParsedTranscriptEntry {
+	const cached = parsedEntryCache.get(entry);
+	if (cached) return cached;
+
+	let parsed: ParsedTranscriptEntry;
+	if (isOversizedStub(entry)) {
+		parsed = { kind: "passthrough", item: { kind: "entry", id: entry.id, entry } };
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	const rec = entry as SessionEntryRecord;
+	if (rec.type === "compaction") {
+		parsed = { kind: "passthrough", item: { kind: "entry", id: rec.id, entry: rec } };
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	const approvalResolution = parseApprovalResolutionEntry(rec);
+	if (approvalResolution) {
+		parsed = { kind: "approval", item: approvalResolution };
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	const msg = asRecord(rec.message);
+	const role = typeof msg?.role === "string" ? msg.role : rec.type;
+	if (role === "user") {
+		parsed = { kind: "passthrough", item: { kind: "entry", id: rec.id, entry: rec } };
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	if (role === "assistant") {
+		const { text, thinkingBlocks, images, toolCalls } = extractMessageContent(msg?.content);
+		const callTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
+		const usage = asRecord(msg?.usage);
+		const msgThinkingDuration = finiteNonNegative(msg?.thinkingDurationMs) ?? finiteNonNegative(msg?.thinkingMs);
+		const msgThinkingTokens =
+			finiteNonNegative(usage?.thinking) ?? finiteNonNegative(usage?.thinkingTokens) ??
+			finiteNonNegative(usage?.reasoningTokens) ?? finiteNonNegative(msg?.thinkingTokens);
+
+		const thinkingTemplates: WorklogStep[] = thinkingBlocks.map((tb, idx) => {
+			const thinkingDurationMs = tb.durationMs ?? (idx === 0 ? msgThinkingDuration : undefined);
+			const thinkingTokens = tb.tokens ?? (idx === 0 ? msgThinkingTokens : undefined);
+			return {
+				id: `${rec.id}:thinking:${idx}`, kind: "thinking", entryId: rec.id, verb: "Thought",
+				summary: truncateLine(tb.thinking) || "Reasoning", thinkingText: tb.thinking,
+				...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
+				...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+				status: "done",
+			};
+		});
+
+		const proseItem: AssistantProseItem | undefined =
+			text.trim().length > 0 || images.length > 0
+				? { kind: "assistant", id: rec.id, entry: rec, text, images }
+				: undefined;
+
+		const toolTemplates: WorklogStep[] = toolCalls.map((tc, idx) => {
+			const { verb, summary } = summarizeToolCall(tc.name, tc.args);
+			const argsObject = parseArgsObject(tc.args);
+			const rawArgsText = !argsObject && typeof tc.args === "string" ? tc.args.trim() || undefined : undefined;
+			const diffStats = computeStepDiffStats(tc.name, argsObject);
+			return {
+				id: `${rec.id}:tool:${tc.id || idx}`, kind: "tool", entryId: rec.id, toolCallId: tc.id, toolName: tc.name, verb, summary,
+				...(argsObject ? { argsObject } : {}), ...(rawArgsText ? { argsText: rawArgsText } : {}),
+				...(diffStats ? { diffStats } : {}), ...(callTime !== undefined ? { startedAt: callTime } : {}),
+				status: "running",
+			};
+		});
+
+		parsed = {
+			kind: "assistant",
+			entryId: rec.id,
+			...(proseItem ? { proseItem } : {}),
+			thinkingTemplates,
+			toolTemplates,
+		};
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+	if (role === "toolResult") {
+		const toolCallId = typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
+		const toolName = sanitize(typeof msg?.toolName === "string" ? msg.toolName : typeof msg?.name === "string" ? msg.name : "tool");
+		const isError = msg?.isError === true;
+		const { text: resultText, blocks: resultContent } = extractToolResultContent(msg?.content);
+		const resultDetails = msg?.details;
+		const resultTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
+		const explicitDuration =
+			finiteNonNegative(msg?.durationMs) ?? finiteNonNegative((rec as Record<string, unknown>).durationMs) ?? finiteNonNegative(asRecord(resultDetails)?.durationMs);
+		const fallbackStepTemplate: WorklogStep = {
+			id: `${rec.id}:result`, kind: "tool", entryId: rec.id, resultEntryId: rec.id,
+			...(toolCallId ? { toolCallId } : {}), toolName, verb: summarizeToolCall(toolName, undefined).verb,
+			summary: isError ? truncateLine(resultText) || "Error" : "",
+			...(resultText ? { resultText } : {}), ...(resultContent.length > 0 ? { resultContent } : {}),
+			...(resultDetails !== undefined ? { resultDetails } : {}),
+			...(explicitDuration !== undefined ? { durationMs: explicitDuration } : {}),
+			...(resultTime !== undefined ? { finishedAt: resultTime } : {}),
+			status: isError ? "error" : "done",
+		};
+		parsed = {
+			kind: "toolResult",
+			entryId: rec.id,
+			...(toolCallId ? { toolCallId } : {}),
+			toolName,
+			toolNameLower: toolName.toLowerCase(),
+			isError,
+			resultText,
+			resultContent,
+			resultDetails,
+			...(resultTime !== undefined ? { resultTime } : {}),
+			...(explicitDuration !== undefined ? { explicitDuration } : {}),
+			fallbackStepTemplate,
+		};
+		parsedEntryCache.set(entry, parsed);
+		return parsed;
+	}
+
+	parsed = { kind: "other", item: { kind: "entry", id: rec.id, entry: rec } };
+	parsedEntryCache.set(entry, parsed);
+	return parsed;
+}
+
+function registerPendingToolStep(wl: OpenWorklogDraft, step: WorklogStep): void {
+	if (step.toolCallId && !wl.pendingByCallId.has(step.toolCallId)) {
+		wl.pendingByCallId.set(step.toolCallId, step);
+	}
+	const lower = step.toolName?.toLowerCase();
+	if (lower) {
+		let queue = wl.pendingByToolName.get(lower);
+		if (!queue) {
+			queue = [];
+			wl.pendingByToolName.set(lower, queue);
+		}
+		queue.push(step);
+	}
+}
+
+function matchPendingToolStep(wl: OpenWorklogDraft, toolCallId: string | undefined, toolNameLower: string): WorklogStep | undefined {
+	if (toolCallId) {
+		const byId = wl.pendingByCallId.get(toolCallId);
+		if (byId && byId.resultEntryId === undefined) {
+			wl.pendingByCallId.delete(toolCallId);
+			return byId;
+		}
+	}
+	const queue = wl.pendingByToolName.get(toolNameLower);
+	if (!queue) return undefined;
+	while (queue.length > 0) {
+		const candidate = queue.shift()!;
+		if (candidate.resultEntryId === undefined) {
+			if (candidate.toolCallId && wl.pendingByCallId.get(candidate.toolCallId) === candidate) {
+				wl.pendingByCallId.delete(candidate.toolCallId);
+			}
+			return candidate;
+		}
+	}
+	return undefined;
+}
+
 /** Groups consecutive thinking blocks, tool calls, and matching tool results into `WorklogBlock` items. */
 export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): TranscriptGroupItem[] {
-	const items: TranscriptGroupItem[] = [];
-	let openWorklog: { steps: WorklogStep[]; entryIds: string[] } | null = null;
-	const deferredAfterWorklog: ApprovalResolutionItem[] = [];
+	if (entries.length === 0) return [];
+	const exactHit = groupedArrayCache.get(entries);
+	if (exactHit) return exactHit;
 
-	const ensureWorklog = () => (openWorklog ??= { steps: [], entryIds: [] });
+	const firstEntry = entries[0]!;
+	const prefixHit = incrementalGroupPrefixCache.get(firstEntry);
+	let startIndex = 0;
+	let items: TranscriptGroupItem[] = [];
+	if (prefixHit && prefixHit.settledEntryCount > 0 && entries.length >= prefixHit.settledEntryCount) {
+		let matchesPrefix = true;
+		for (let i = 0; i < prefixHit.settledEntryCount; i++) {
+			if (entries[i] !== prefixHit.entries[i]) {
+				matchesPrefix = false;
+				break;
+			}
+		}
+		if (matchesPrefix) {
+			items = prefixHit.settledItems.slice();
+			startIndex = prefixHit.settledEntryCount;
+		}
+	}
+
+	let openWorklog: OpenWorklogDraft | null = null;
+	const deferredAfterWorklog: ApprovalResolutionItem[] = [];
+	let settledEntryCount = startIndex;
+	let settledItemCount = items.length;
+
+	const ensureWorklog = (): OpenWorklogDraft =>
+		(openWorklog ??= { steps: [], entryIds: [], pendingByCallId: new Map(), pendingByToolName: new Map() });
 	const hasOpenSteps = () => (openWorklog?.steps.length ?? 0) > 0;
-	const recordEntryId = (wl: { entryIds: string[] }, id: string) => {
+	const recordEntryId = (wl: OpenWorklogDraft, id: string) => {
 		if (wl.entryIds[wl.entryIds.length - 1] !== id) wl.entryIds.push(id);
 	};
 	const flushWorklog = () => {
@@ -509,118 +723,83 @@ export function groupTranscriptEntries(entries: readonly AgentAttachEntry[]): Tr
 		openWorklog = null;
 		if (deferredAfterWorklog.length > 0) items.push(...deferredAfterWorklog.splice(0));
 	};
-	const pushPassthrough = (entry: AgentAttachEntry) => { flushWorklog(); items.push({ kind: "entry", id: entry.id, entry }); };
+	const pushPassthrough = (item: PassthroughEntryItem) => {
+		flushWorklog();
+		items.push(item);
+	};
 
-	for (const entry of entries) {
-		if (isOversizedStub(entry)) { pushPassthrough(entry); continue; }
-		const rec = entry as SessionEntryRecord;
-		if (rec.type === "compaction") { pushPassthrough(rec); continue; }
-
-		const approvalResolution = parseApprovalResolutionEntry(rec);
-		if (approvalResolution) {
-			if (hasOpenSteps()) deferredAfterWorklog.push(approvalResolution);
-			else items.push(approvalResolution);
-			continue;
-		}
-
-		const msg = asRecord(rec.message);
-		const role = typeof msg?.role === "string" ? msg.role : rec.type;
-		if (role === "user") { pushPassthrough(rec); continue; }
-
-		if (role === "assistant") {
-			const { text, thinkingBlocks, images, toolCalls } = extractMessageContent(msg?.content);
-			const callTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
-			const usage = asRecord(msg?.usage);
-			const msgThinkingDuration = finiteNonNegative(msg?.thinkingDurationMs) ?? finiteNonNegative(msg?.thinkingMs);
-			const msgThinkingTokens =
-				finiteNonNegative(usage?.thinking) ?? finiteNonNegative(usage?.thinkingTokens) ??
-				finiteNonNegative(usage?.reasoningTokens) ?? finiteNonNegative(msg?.thinkingTokens);
-
-			if (thinkingBlocks.length > 0) {
+	for (let i = startIndex; i < entries.length; i++) {
+		const parsed = parseTranscriptEntry(entries[i]!);
+		switch (parsed.kind) {
+			case "passthrough":
+				pushPassthrough(parsed.item);
+				break;
+			case "approval":
+				if (hasOpenSteps()) deferredAfterWorklog.push(parsed.item);
+				else items.push(parsed.item);
+				break;
+			case "assistant": {
+				if (parsed.thinkingTemplates.length > 0) {
+					const wl = ensureWorklog();
+					recordEntryId(wl, parsed.entryId);
+					for (const step of parsed.thinkingTemplates) wl.steps.push(step);
+				}
+				if (parsed.proseItem) {
+					flushWorklog();
+					items.push(parsed.proseItem);
+				}
+				if (parsed.toolTemplates.length > 0) {
+					const wl = ensureWorklog();
+					recordEntryId(wl, parsed.entryId);
+					for (const tpl of parsed.toolTemplates) {
+						const step: WorklogStep = { ...tpl };
+						wl.steps.push(step);
+						registerPendingToolStep(wl, step);
+					}
+				}
+				break;
+			}
+			case "toolResult": {
 				const wl = ensureWorklog();
-				recordEntryId(wl, rec.id);
-				thinkingBlocks.forEach((tb, idx) => {
-					const thinkingDurationMs = tb.durationMs ?? (idx === 0 ? msgThinkingDuration : undefined);
-					const thinkingTokens = tb.tokens ?? (idx === 0 ? msgThinkingTokens : undefined);
-					wl.steps.push({
-						id: `${rec.id}:thinking:${idx}`, kind: "thinking", entryId: rec.id, verb: "Thought",
-						summary: truncateLine(tb.thinking) || "Reasoning", thinkingText: tb.thinking,
-						...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
-						...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
-						status: "done",
+				recordEntryId(wl, parsed.entryId);
+				const matched = matchPendingToolStep(wl, parsed.toolCallId, parsed.toolNameLower);
+				if (matched) {
+					matched.resultEntryId = parsed.entryId;
+					matched.status = parsed.isError ? "error" : "done";
+					if (parsed.resultText) matched.resultText = parsed.resultText;
+					if (parsed.resultContent.length > 0) matched.resultContent = parsed.resultContent;
+					if (parsed.resultDetails !== undefined) matched.resultDetails = parsed.resultDetails;
+					if (parsed.resultTime !== undefined) matched.finishedAt = parsed.resultTime;
+					const dur = resolveToolDurationMs({
+						explicitDurationMs: parsed.explicitDuration,
+						startedAt: matched.startedAt,
+						finishedAt: parsed.resultTime,
 					});
-				});
+					if (dur !== undefined) matched.durationMs = dur;
+				} else {
+					wl.steps.push(parsed.fallbackStepTemplate);
+				}
+				break;
 			}
-
-			if (text.trim().length > 0 || images.length > 0) {
-				flushWorklog();
-				items.push({ kind: "assistant", id: rec.id, entry: rec, text, images });
-			}
-
-			if (toolCalls.length > 0) {
-				const wl = ensureWorklog();
-				recordEntryId(wl, rec.id);
-				toolCalls.forEach((tc, idx) => {
-					const { verb, summary } = summarizeToolCall(tc.name, tc.args);
-					const argsObject = parseArgsObject(tc.args);
-					const argsText = formatArgsText(tc.args);
-					const diffStats = computeStepDiffStats(tc.name, argsObject);
-					wl.steps.push({
-						id: `${rec.id}:tool:${tc.id || idx}`, kind: "tool", entryId: rec.id, toolCallId: tc.id, toolName: tc.name, verb, summary,
-						...(argsObject ? { argsObject } : {}), ...(argsText ? { argsText } : {}),
-						...(diffStats ? { diffStats } : {}), ...(callTime !== undefined ? { startedAt: callTime } : {}),
-						status: "running",
-					});
-				});
-			}
-			continue;
+			case "other":
+				if (!openWorklog) items.push(parsed.item);
+				break;
 		}
-
-		if (role === "toolResult") {
-			const toolCallId = typeof msg?.toolCallId === "string" ? msg.toolCallId : typeof msg?.tool_call_id === "string" ? msg.tool_call_id : undefined;
-			const toolName = sanitize(typeof msg?.toolName === "string" ? msg.toolName : typeof msg?.name === "string" ? msg.name : "tool");
-			const isError = msg?.isError === true;
-			const { text: resultText, blocks: resultContent } = extractToolResultContent(msg?.content);
-			const resultDetails = msg?.details;
-			const resultTime = parseEpochMs(msg?.timestamp) ?? parseEpochMs(rec.timestamp);
-			const explicitDuration =
-				finiteNonNegative(msg?.durationMs) ?? finiteNonNegative((rec as Record<string, unknown>).durationMs) ?? finiteNonNegative(asRecord(resultDetails)?.durationMs);
-
-			const wl = ensureWorklog();
-			recordEntryId(wl, rec.id);
-
-			const matched =
-				(toolCallId && wl.steps.find((s) => s.kind === "tool" && s.toolCallId === toolCallId && s.resultEntryId === undefined)) ||
-				wl.steps.find((s) => s.kind === "tool" && s.resultEntryId === undefined && s.toolName?.toLowerCase() === toolName.toLowerCase());
-
-			if (matched) {
-				matched.resultEntryId = rec.id;
-				matched.status = isError ? "error" : "done";
-				if (resultText) matched.resultText = resultText;
-				if (resultContent.length > 0) matched.resultContent = resultContent;
-				if (resultDetails !== undefined) matched.resultDetails = resultDetails;
-				if (resultTime !== undefined) matched.finishedAt = resultTime;
-				const dur = resolveToolDurationMs({ explicitDurationMs: explicitDuration, startedAt: matched.startedAt, finishedAt: resultTime });
-				if (dur !== undefined) matched.durationMs = dur;
-			} else {
-				wl.steps.push({
-					id: `${rec.id}:result`, kind: "tool", entryId: rec.id, resultEntryId: rec.id,
-					...(toolCallId ? { toolCallId } : {}), toolName, verb: summarizeToolCall(toolName, undefined).verb,
-					summary: isError ? truncateLine(resultText) || "Error" : "",
-					...(resultText ? { resultText } : {}), ...(resultContent.length > 0 ? { resultContent } : {}),
-					...(resultDetails !== undefined ? { resultDetails } : {}),
-					...(explicitDuration !== undefined ? { durationMs: explicitDuration } : {}),
-					...(resultTime !== undefined ? { finishedAt: resultTime } : {}),
-					status: isError ? "error" : "done",
-				});
-			}
-			continue;
+		if (openWorklog === null && deferredAfterWorklog.length === 0) {
+			settledEntryCount = i + 1;
+			settledItemCount = items.length;
 		}
-
-		if (!openWorklog) items.push({ kind: "entry", id: rec.id, entry: rec });
 	}
 
 	flushWorklog();
+	groupedArrayCache.set(entries, items);
+	if (settledEntryCount > 0) {
+		incrementalGroupPrefixCache.set(firstEntry, {
+			entries,
+			settledEntryCount,
+			settledItems: items.slice(0, settledItemCount),
+		});
+	}
 	return items;
 }
 
@@ -796,9 +975,11 @@ function WorklogThinkingRow({
 				{rowContent}
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-worklog-step-detail={step.id}>
-				<div className="mt-1 mb-1.5 ml-[13px] border-l border-line pl-3">
-					<ThinkingScrollBody text={step.thinkingText ?? ""} open={open} isLive={isLive && step.status === "running"} />
-				</div>
+				{open && (
+					<div className="mt-1 mb-1.5 ml-[13px] border-l border-line pl-3">
+						<ThinkingScrollBody text={step.thinkingText ?? ""} open={open} isLive={isLive && step.status === "running"} />
+					</div>
+				)}
 			</CollapsiblePanel>
 		</Collapsible>
 	);
@@ -1320,11 +1501,13 @@ function WorklogBundleRow({ bundle, isLive, cwd }: { bundle: BundledToolRun; isL
 				</CollapsibleTrigger>
 			)}
 			<CollapsiblePanel className="my-0 py-0">
-				<div className="my-0.5 ml-[13px] space-y-0.5 border-l border-line/80 pl-2.5">
-					{bundle.steps.map((step) => (
-						<WorklogToolRow key={step.id} step={step} isLive={isLive} cwd={cwd} />
-					))}
-				</div>
+				{open && (
+					<div className="my-0.5 ml-[13px] space-y-0.5 border-l border-line/80 pl-2.5">
+						{bundle.steps.map((step) => (
+							<WorklogToolRow key={step.id} step={step} isLive={isLive} cwd={cwd} />
+						))}
+					</div>
+				)}
 			</CollapsiblePanel>
 		</Collapsible>
 	);
@@ -1379,7 +1562,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 	const displayThinkingCount = stats.thinkingCount + (hasLiveThinking ? 1 : 0);
 	const thinkingVerb = isThinkingLive || (isLive && stats.toolCount === 0 && !liveActivity?.pendingToolsLabel) ? "Thinking" : "Thought";
 	const liveThinkingStep = useMemo<WorklogStep | undefined>(() => {
-		if (!liveActivity?.thinking) return undefined;
+		if (!expanded || !liveActivity?.thinking) return undefined;
 		const active = Boolean(isLive && liveActivity.thinkingActive);
 		return {
 			id: `${liveActivity.messageId}:live-thinking`,
@@ -1390,7 +1573,7 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			thinkingText: liveActivity.thinking,
 			status: active ? "running" : "done",
 		};
-	}, [isLive, liveActivity?.messageId, liveActivity?.thinking, liveActivity?.thinkingActive]);
+	}, [expanded, isLive, liveActivity?.messageId, liveActivity?.thinking, liveActivity?.thinkingActive]);
 	const livePreview = useMemo<{ text: string; mono: boolean } | undefined>(() => {
 		if (!isLive || expanded) return undefined;
 		if (liveActivity?.pendingToolsLabel) return { text: liveActivity.pendingToolsLabel, mono: false };
@@ -1473,82 +1656,84 @@ export const WorklogGroupView = memo(function WorklogGroupView({
 			</CollapsibleTrigger>
 
 			<CollapsiblePanel className="my-0 py-0" data-worklog-steps="" data-worklog-layout={layout}>
-				<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
-					{layout === "actions" && displayThinkingCount > 0 && (
-						<div className="mb-1 flex items-center justify-between px-1.5 text-[11px] text-subtle">
-							<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
-							<button
-								type="button"
-								onClick={() => setShowActionsThinking((prev) => !prev)}
-								data-worklog-toggle-thoughts=""
-								className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
-							>
-								{showActionsThinking ? `Hide thoughts (${displayThinkingCount})` : `Show thoughts (${displayThinkingCount})`}
-							</button>
-						</div>
-					)}
-					<div className="space-y-0.5">
-						{buildFlatWorklogItems(block.steps, {
-							cwd,
-							bundleTools: layout === "grouped" || layout === "actions",
-							includeThinking: layout !== "actions" || showActionsThinking,
-							liveThinkingStep,
-							liveThinkingActive: Boolean(isLive && liveActivity?.thinkingActive),
-						}).map((entry) =>
-							entry.kind === "thinking" ? (
-								<WorklogThinkingRow
-									key={entry.step.id}
-									step={entry.step}
-									isLive={entry.live}
-									defaultExpanded={defaultThinkingExpanded}
-								/>
-							) : entry.kind === "bundle" ? (
-								<WorklogBundleRow key={entry.id} bundle={entry} isLive={isLive} cwd={cwd} />
-							) : (
-								<WorklogToolRow key={entry.step.id} step={entry.step} isLive={isLive} cwd={cwd} />
-							),
+				{expanded && (
+					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-1")}>
+						{layout === "actions" && displayThinkingCount > 0 && (
+							<div className="mb-1 flex items-center justify-between px-1.5 text-[11px] text-subtle">
+								<span>{showActionsThinking ? "All steps" : "Actions only"}</span>
+								<button
+									type="button"
+									onClick={() => setShowActionsThinking((prev) => !prev)}
+									data-worklog-toggle-thoughts=""
+									className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+								>
+									{showActionsThinking ? `Hide thoughts (${displayThinkingCount})` : `Show thoughts (${displayThinkingCount})`}
+								</button>
+							</div>
 						)}
-						{liveActivity?.pendingToolsLabel && (
-							<div
-								className="flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-subtle"
-								data-streaming-toolcall={liveActivity.messageId}
-							>
-								<span className="inline-flex w-4 shrink-0 items-center justify-center">
-									<StatusGlyph mark="working" size={11} />
-								</span>
-								<span>{liveActivity.pendingToolsLabel}</span>
+						<div className="space-y-0.5">
+							{buildFlatWorklogItems(block.steps, {
+								cwd,
+								bundleTools: layout === "grouped" || layout === "actions",
+								includeThinking: layout !== "actions" || showActionsThinking,
+								liveThinkingStep,
+								liveThinkingActive: Boolean(isLive && liveActivity?.thinkingActive),
+							}).map((entry) =>
+								entry.kind === "thinking" ? (
+									<WorklogThinkingRow
+										key={entry.step.id}
+										step={entry.step}
+										isLive={entry.live}
+										defaultExpanded={defaultThinkingExpanded}
+									/>
+								) : entry.kind === "bundle" ? (
+									<WorklogBundleRow key={entry.id} bundle={entry} isLive={isLive} cwd={cwd} />
+								) : (
+									<WorklogToolRow key={entry.step.id} step={entry.step} isLive={isLive} cwd={cwd} />
+								),
+							)}
+							{liveActivity?.pendingToolsLabel && (
+								<div
+									className="flex min-h-[26px] items-center gap-2 rounded-[4px] px-1.5 text-[12px] text-subtle"
+									data-streaming-toolcall={liveActivity.messageId}
+								>
+									<span className="inline-flex w-4 shrink-0 items-center justify-center">
+										<StatusGlyph mark="working" size={11} />
+									</span>
+									<span>{liveActivity.pendingToolsLabel}</span>
+								</div>
+							)}
+						</div>
+						{(onFork || onNavigateTree) && (
+							<div className="mt-1.5 flex items-center justify-end gap-0.5 border-t border-line/60 px-1 pt-1 text-subtle">
+								{onFork && (
+									<button
+										type="button"
+										onClick={() => onFork(block.lastEntryId)}
+										aria-label="Fork from checkpoint"
+										{...tip("Fork from checkpoint")}
+										data-worklog-fork={block.lastEntryId}
+										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+									>
+										<GitFork size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+									</button>
+								)}
+								{onNavigateTree && (
+									<button
+										type="button"
+										onClick={() => onNavigateTree(block.lastEntryId)}
+										aria-label="Navigate branch tree"
+										{...tip("Navigate branch tree")}
+										data-worklog-navigate={block.lastEntryId}
+										className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+									>
+										<GitBranch size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
+									</button>
+								)}
 							</div>
 						)}
 					</div>
-					{(onFork || onNavigateTree) && (
-						<div className="mt-1.5 flex items-center justify-end gap-0.5 border-t border-line/60 px-1 pt-1 text-subtle">
-							{onFork && (
-								<button
-									type="button"
-									onClick={() => onFork(block.lastEntryId)}
-									aria-label="Fork from checkpoint"
-									{...tip("Fork from checkpoint")}
-									data-worklog-fork={block.lastEntryId}
-									className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
-								>
-									<GitFork size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
-								</button>
-							)}
-							{onNavigateTree && (
-								<button
-									type="button"
-									onClick={() => onNavigateTree(block.lastEntryId)}
-									aria-label="Navigate branch tree"
-									{...tip("Navigate branch tree")}
-									data-worklog-navigate={block.lastEntryId}
-									className="inline-flex size-6 cursor-pointer items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
-								>
-									<GitBranch size={12} strokeWidth={1.6} absoluteStrokeWidth aria-hidden="true" />
-								</button>
-							)}
-						</div>
-					)}
-				</div>
+				)}
 			</CollapsiblePanel>
 		</Collapsible>
 	);
@@ -1588,9 +1773,11 @@ export const StreamingThinkingBlock = memo(function StreamingThinkingBlock({
 				</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-thinking-body="">
-				<div className={WORKLOG_PANEL_CLASS}>
-					<ThinkingScrollBody text={thinking} open={open} isLive={isLive} />
-				</div>
+				{open && (
+					<div className={WORKLOG_PANEL_CLASS}>
+						<ThinkingScrollBody text={thinking} open={open} isLive={isLive} />
+					</div>
+				)}
 			</CollapsiblePanel>
 		</Collapsible>
 	);
@@ -1615,11 +1802,13 @@ export const StreamingBashBlock = memo(function StreamingBashBlock({
 				<span className="ml-auto shrink-0 text-[11px] text-subtle">{open ? "Collapse" : "Expand"}</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="my-0 py-0" data-bash-body="">
-				<div className={cx(WORKLOG_PANEL_CLASS, "space-y-2")}>
-					{command && <CodeBlock code={command} language="bash" wrap />}
-					{stdout && <OutputBlock text={stdout} />}
-					{stderr && <pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">{stderr}</pre>}
-				</div>
+				{open && (
+					<div className={cx(WORKLOG_PANEL_CLASS, "space-y-2")}>
+						{command && <CodeBlock code={command} language="bash" wrap />}
+						{stdout && <OutputBlock text={stdout} />}
+						{stderr && <pre className="max-h-60 overflow-auto rounded-[4px] border border-red/25 bg-red-soft p-2 font-mono text-[12px] whitespace-pre-wrap text-red">{stderr}</pre>}
+					</div>
+				)}
 			</CollapsiblePanel>
 		</Collapsible>
 	);

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createWorkspaceFileResolver } from "../../components/FileTypeIcon";
 import { MarkdownFileResolverContext } from "../../components/Markdown";
 import { cx } from "../../components/ui";
 import { agentLabel, type AgentThreadState } from "../client";
@@ -16,9 +15,9 @@ import type {
 } from "../contract";
 import type { NodeFiles } from "../files";
 import type { AgentMutationMeta } from "../optimistic-ledger";
-import { AgentStreamTargetProvider, useAgentStreamSource, type AgentStreamSource } from "./AgentStreamContext";
+import { AgentStreamTargetProvider, useAgentStreamSource, useAgentThread, type AgentStreamSource } from "./AgentStreamContext";
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
-import { ComposerAlertBanner, ComposerDock, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
+import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { WorkspaceSummary } from "../../lib/types";
 import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
@@ -28,6 +27,7 @@ import {
 	errorMessage,
 	prefersReducedMotion,
 	useAgentThreadController,
+	useWorkspaceFileResolver,
 	type ComposerServiceTierProp,
 	type ComposerTelemetryProp,
 	type HighlightsChatroomsProp,
@@ -132,9 +132,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	} = props;
 	const isDraft = mode === "draft";
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
+	const liveThread = useAgentThread(resolvedStreamSource, isDraft ? undefined : node, isDraft ? undefined : agent?.agentId, thread);
+	const composerRef = useRef<ComposerDockHandle>(null);
 
 	const draftController = useDraftTargetController({ ...props, nodeId: node, checkouts, providers, active: isDraft });
-	const ctrl = useAgentThreadController({ ...props, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic });
+	const ctrl = useAgentThreadController({ ...props, thread: liveThread, active: !isDraft, resetDraftOnSwitch: false, onCommand, storeOwnedOptimistic, composerRef });
 
 	const [rollbackNudge, setRollbackNudge] = useState(false);
 	const [draftHeaderExiting, setDraftHeaderExiting] = useState(false);
@@ -222,6 +224,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const resolvedServiceTier = !isDraft ? ctrl.hud.resolvedServiceTier : draftController.serviceTier;
 	const resolvedOnChangeServiceTier = !isDraft ? ctrl.hud.resolvedOnChangeServiceTier : draftController.handleServiceTierChange;
 
+	const clearRollbackNudge = useCallback(() => setRollbackNudge(false), []);
+
 	const handleSubmit = (payload: ComposerSubmitPayload) => {
 		if (!isDraft) return ctrl.submitAgentPrompt(payload);
 		if (!onSubmitDraft) return;
@@ -232,26 +236,21 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 			setRollbackNudge(true);
 			throw validationError;
 		}
-		const savedDraftText = ctrl.draftText;
-		const savedDraftImages = [...ctrl.draftImages];
 		const rollbackDraft = (failure: unknown, asyncRollback: boolean) => {
 			prevComposerTopRef.current = composerSlotRef.current?.getBoundingClientRect().top ?? null;
 			if (asyncRollback) {
 				setDraftHeaderExiting(false);
 				setDraftHeaderExitActive(false);
 			}
-			ctrl.setDraftText((cur) => (cur === "" ? savedDraftText : cur));
-			if (savedDraftImages.length > 0) ctrl.setDraftImages((cur) => (cur.length === 0 ? savedDraftImages : cur));
+			composerRef.current?.restoreLastDraft();
 			draftController.setError(errorMessage(failure));
 			setRollbackNudge(true);
-			if (asyncRollback) queueMicrotask(() => composerSlotRef.current?.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")?.focus());
+			if (asyncRollback) queueMicrotask(() => composerRef.current?.focus());
 		};
 
 		prevComposerTopRef.current = composerSlotRef.current?.getBoundingClientRect().top ?? null;
 		setRollbackNudge(false);
 		ctrl.setCommandError(undefined);
-		ctrl.setDraftText("");
-		ctrl.setDraftImages([]);
 		ctrl.setScrollPinTrigger((n) => n + 1);
 		triggerDraftHeaderFadeOut();
 
@@ -274,10 +273,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		...(resolvedOnChangeServiceTier ? { onChangeServiceTier: resolvedOnChangeServiceTier } : {}),
 	} as unknown as Partial<ComposerDockProps>;
 
-	const resolveMarkdownFile = useMemo(
-		() => (isDraft ? undefined : createWorkspaceFileResolver(agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths)),
-		[agent?.cwd, ctrl.recentFilePaths, ctrl.resolvedAgentFilePaths, isDraft],
-	);
+	const resolveMarkdownFile = useWorkspaceFileResolver(!isDraft, agent?.cwd, ctrl.resolvedAgentFilePaths, ctrl.recentFilePaths);
 
 	return (
 		<AgentStreamTargetProvider value={streamTarget}>
@@ -330,6 +326,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 							<AgentThreadTranscriptBody
 								{...props}
 								agent={agent}
+								thread={liveThread}
 								onAttach={onAttach}
 								onDetach={onDetach}
 								onCommand={onCommand}
@@ -352,7 +349,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									open={ctrl.effectiveHighlightsOpen}
 									onClose={ctrl.handleCloseHighlights}
 									agent={agent}
-									thread={thread}
+									thread={liveThread}
 									swarmActive={ctrl.swarmActive}
 									onClearSwarmSettled={ctrl.handleClearSwarmSettled}
 									changedFileItems={changedFileItems}
@@ -392,17 +389,9 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								</div>
 							)}
 							<ComposerDock
-								value={ctrl.draftText}
-								onValueChange={(nextValue) => {
-									ctrl.setDraftText(nextValue);
-									if (isDraft) {
-										const hasMention = /(?:^|\s)@/.test(nextValue);
-										if (hasMention !== draftController.mentionRequested) draftController.setMentionRequested(hasMention);
-										if (rollbackNudge) setRollbackNudge(false);
-									}
-								}}
-								images={ctrl.draftImages}
-								onImagesChange={ctrl.setDraftImages}
+								composerRef={composerRef}
+								onMentionTriggerChange={isDraft ? draftController.setMentionRequested : undefined}
+								onDraftActivity={isDraft && rollbackNudge ? clearRollbackNudge : undefined}
 								providers={providers}
 								provider={isDraft ? draftController.provider : agent?.provider}
 								modelId={isDraft ? draftController.modelId : agent?.model}
@@ -411,7 +400,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								onConnectProvider={onConnectProvider}
 								thinking={activeThinking}
 								onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
-								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread, ctrl, onPrewarm, compact }))}
+								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 								filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}
@@ -440,7 +429,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 					<AgentDescendantOverlay
 						selection={ctrl.inspectedDescendant}
 						agentId={agent.agentId}
-						thread={thread}
+						thread={liveThread}
 						swarmActive={ctrl.swarmActive}
 						connected={connected}
 						onClose={() => ctrl.setInspectedDescendant(null)}
