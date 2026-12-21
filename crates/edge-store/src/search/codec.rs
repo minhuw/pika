@@ -1386,7 +1386,6 @@ impl PixReader {
         let mut buf: Vec<u8> = Vec::new();
         let mut buf_start = 0u64;
         let mut bytes_fetched = 0u64;
-        let mut probe_key: Vec<u8> = Vec::new();
 
         loop {
             if cur_block.byte_range.start < last_block_end
@@ -1453,10 +1452,11 @@ impl PixReader {
             if stop || last_key_in_block.is_empty() || last_block_end >= end_rel {
                 break;
             }
-            probe_key.clear();
-            probe_key.extend_from_slice(&last_key_in_block);
-            probe_key.push(0);
-            let Some(next_blk) = self.dict.sstable_index.get_block_with_key(&probe_key) else {
+            let Some(next_blk) = next_sstable_block_after(
+                &self.dict.sstable_index,
+                &last_key_in_block,
+                last_block_end,
+            )? else {
                 break;
             };
             cur_block = next_blk;
@@ -1543,6 +1543,50 @@ pub fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
         out.pop();
     }
     None
+}
+
+/// Advances past the SSTable block ending at `cur_block_end` whose final decoded key is `last_key`.
+///
+/// `tantivy_sstable` shortens block upper-bound keys (`last_key <= sep < first_key_next`) by
+/// incrementing a byte past the common prefix with the next block and truncating, so probing only
+/// `last_key || 0x00` can still land inside the same block (`<= sep`). Probing shortened successor
+/// prefixes from longest to shortest is guaranteed to step past `sep` while staying `< first_key_next`.
+fn next_sstable_block_after(
+    index: &tantivy_sstable::SSTableIndex,
+    last_key: &[u8],
+    cur_block_end: usize,
+) -> StoreResult<Option<tantivy_sstable::BlockAddr>> {
+    let mut probe = Vec::with_capacity(last_key.len() + 1);
+    probe.extend_from_slice(last_key);
+    probe.push(0);
+    let Some(addr) = index.get_block_with_key(&probe) else {
+        return Ok(None);
+    };
+    if addr.byte_range.start >= cur_block_end {
+        return Ok(Some(addr));
+    }
+
+    for len in (1..=last_key.len()).rev() {
+        let Some(mut cand) = next_prefix_bytes(&last_key[..len]) else {
+            continue;
+        };
+        let Some(addr) = index.get_block_with_key(&cand) else {
+            return Ok(None);
+        };
+        if addr.byte_range.start >= cur_block_end {
+            return Ok(Some(addr));
+        }
+        cand.push(0);
+        let Some(addr) = index.get_block_with_key(&cand) else {
+            return Ok(None);
+        };
+        if addr.byte_range.start >= cur_block_end {
+            return Ok(Some(addr));
+        }
+    }
+    Err(StoreError::InvalidInput(
+        "corrupt .pix sstable block progression".into(),
+    ))
 }
 
 // ============================================================================
@@ -2663,7 +2707,7 @@ pub struct DictStreamCursor {
     dict_end: u64,
     buf_start: u64,
     buf: Vec<u8>,
-    next_probe_key: Vec<u8>,
+    last_key: Vec<u8>,
     last_block_end: usize,
     eof: bool,
     reader: Option<Reader<TermMetaValueReader>>,
@@ -2682,7 +2726,7 @@ impl DictStreamCursor {
             dict_end,
             buf_start: 0,
             buf: Vec::new(),
-            next_probe_key: Vec::new(),
+            last_key: Vec::new(),
             last_block_end: 0,
             eof: dict_end <= dict_start,
             reader: None,
@@ -2712,9 +2756,8 @@ impl DictStreamCursor {
                 {
                     let key = reader.key().to_vec();
                     let val = reader.value().clone();
-                    self.next_probe_key.clear();
-                    self.next_probe_key.extend_from_slice(&key);
-                    self.next_probe_key.push(0);
+                    self.last_key.clear();
+                    self.last_key.extend_from_slice(&key);
                     let item = (key, val);
                     self.current = Some(item.clone());
                     return Ok(Some(item));
@@ -2726,8 +2769,16 @@ impl DictStreamCursor {
                 return Ok(None);
             }
             if let Some(dict) = self.dict.as_ref() {
-                let Some(block_addr) = dict.sstable_index.get_block_with_key(&self.next_probe_key)
-                else {
+                let maybe_block = if self.last_block_end == 0 {
+                    dict.sstable_index.get_block_with_key(b"")
+                } else {
+                    next_sstable_block_after(
+                        &dict.sstable_index,
+                        &self.last_key,
+                        self.last_block_end,
+                    )?
+                };
+                let Some(block_addr) = maybe_block else {
                     self.eof = true;
                     self.buf.clear();
                     self.buf.shrink_to_fit();

@@ -343,17 +343,15 @@ impl Serialize for AllowedSids {
 
 impl<'de> Deserialize<'de> for AllowedSids {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let opt = Option::<String>::deserialize(deserializer)?;
-        match opt.as_deref() {
-            None | Some("*") => Ok(Self::All),
-            Some(b64) => {
-                let bytes = base64_decode(b64)
-                    .ok_or_else(|| serde::de::Error::custom("invalid base64 roaring bitmap"))?;
-                let bm = RoaringBitmap::deserialize_from(&bytes[..])
-                    .map_err(|e| serde::de::Error::custom(format!("invalid roaring bitmap: {e}")))?;
-                Ok(Self::Bitmap(bm))
-            }
+        let s = String::deserialize(deserializer)?;
+        if s == "*" {
+            return Ok(Self::All);
         }
+        let bytes = base64_decode(&s)
+            .ok_or_else(|| serde::de::Error::custom("invalid base64 roaring bitmap"))?;
+        let bm = RoaringBitmap::deserialize_from(&bytes[..])
+            .map_err(|e| serde::de::Error::custom(format!("invalid roaring bitmap: {e}")))?;
+        Ok(Self::Bitmap(bm))
     }
 }
 

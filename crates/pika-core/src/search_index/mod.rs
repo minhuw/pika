@@ -919,6 +919,10 @@ mod tests {
         let rt_plan: SearchPlan =
             serde_json::from_str(&serde_json::to_string(&plan_all).unwrap()).unwrap();
         assert_eq!(rt_plan.allowed_sids, AllowedSids::All);
+        assert!(
+            serde_json::from_str::<AllowedSids>("null").is_err(),
+            "JSON null must fail closed instead of widening to AllowedSids::All"
+        );
 
         let filtered_req = parse_search_request(&SearchRequestParams {
             q: Some("anchor"),
@@ -1028,6 +1032,14 @@ mod tests {
                     let docs: Vec<SearchDoc> = (0..45u32)
                         .map(|j| {
                             let seq = j * 4 + batch;
+                            let mut text = format!(
+                                "commonterm phrasehit uniq_{seq:04} batch_{batch} "
+                            );
+                            for k in 0..40u32 {
+                                let h = seq.wrapping_mul(2_654_435_761) ^ k.wrapping_mul(40_503);
+                                text.push_str(&format!("t{h:08x}_{k:02}_{seq:04} "));
+                            }
+                            text.push_str("commonterm");
                             SearchDoc {
                                 key: DocKey {
                                     at_ms: 5_000 + i64::from(seq) * 10,
@@ -1039,9 +1051,7 @@ mod tests {
                                 entry_id: None,
                                 rules_ver: RULES_VERSION,
                                 text_xxh3: u64::from(seq) + 1,
-                                scrubbed_text: format!(
-                                    "commonterm phrasehit uniq_{seq:04} batch_{batch} commonterm"
-                                ),
+                                scrubbed_text: text,
                             }
                         })
                         .collect();
@@ -1100,7 +1110,9 @@ mod tests {
         let merged_seg = merged_seg.expect("merged segment expected");
         assert_eq!(merged_seg.docs, 180);
 
-        // Verify zero leftover object_intents and zero leftover `.dict.tmp` objects.
+        // Verify zero leftover object_intents, retired spill staging key recorded, and zero
+        // leftover spill objects under staging/ or idx/.
+        let expected_spill_key = crate::staging_key("default", &outcome.out_segment_id);
         meta2
             .read(|r| {
                 let remaining_intents = r
@@ -1108,13 +1120,27 @@ mod tests {
                     .unwrap()
                     .get_i64(0)?;
                 assert_eq!(remaining_intents, 0);
+                let retired_now = catalog::list_due_retired(r, 30_000, 100)?;
+                assert!(
+                    retired_now.iter().any(|row| row.key_or_prefix == expected_spill_key),
+                    "expected retired staging spill key {expected_spill_key}, got {retired_now:?}"
+                );
                 Ok(())
             })
             .unwrap();
-        let keys = objs2.list_page("u/default/idx/", None, 100).await.unwrap().keys;
+        let staging_keys = objs2
+            .list_page("u/default/staging/", None, 100)
+            .await
+            .unwrap()
+            .keys;
         assert!(
-            !keys.iter().any(|k| k.ends_with(".dict.tmp")),
-            "spilled dict temp object must be deleted: {keys:?}"
+            staging_keys.is_empty(),
+            "spilled dict staging object must be deleted: {staging_keys:?}"
+        );
+        let idx_keys = objs2.list_page("u/default/idx/", None, 100).await.unwrap().keys;
+        assert!(
+            !idx_keys.iter().any(|k| k.ends_with(".dict.tmp")),
+            "no .dict.tmp spill object should exist under idx/: {idx_keys:?}"
         );
 
         // Verify merged split serves exact multi-block phrase queries & unique terms.

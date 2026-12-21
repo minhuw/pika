@@ -852,7 +852,7 @@ const COMPACT_DICT_SPILL_CHUNK_BYTES: usize = 256 * 1024;
 
 #[inline]
 fn index_dict_spill_key(uid: &str, out_ulid: &str) -> String {
-    format!("u/{uid}/idx/{out_ulid}.dict.tmp")
+    crate::staging_key(uid, out_ulid)
 }
 
 #[derive(Clone, Default)]
