@@ -75,11 +75,11 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 	});
 	fixtures.push(fixture);
 
-	const vcs = openVcs(fixture.dir);
+	const vcs = await openVcs(fixture.dir);
 	const commit1 = fixture.head();
 	const store = createRun(vcs.commonDir(), { title: "fff-herder-worktree-e2e", base: commit1, repo: fixture.dir });
-	vcs.updateRef(baseRef(store.runId), commit1, null);
-	vcs.updateRef(integrationRef(store.runId), commit1, null);
+	await vcs.updateRef(baseRef(store.runId), commit1, null);
+	await vcs.updateRef(integrationRef(store.runId), commit1, null);
 
 	const backend = backends.make();
 	const host = createAgentHostContext({ config: { agentDir } });
@@ -248,7 +248,7 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 			const commit2 = fixture.commit("commit 2", {
 				"src/commit2-added.ts": "export const COMMIT2_ADDED = 'head-rescan-discovered';\n",
 			});
-			vcs.updateRef(integrationRef(store.runId), commit2, commit1);
+			await vcs.updateRef(integrationRef(store.runId), commit2, commit1);
 
 			const work2 = await executor.run("WORKER_STEP_2: verify commit 2 rescan in rw-0", { id: "work-2", role: "worker" });
 			expect(work2.status).toBe("ok");
@@ -270,7 +270,7 @@ it("wires fff into Herder explorer/worker worktrees via child-session-hooks, res
 			expect(preCleanupHealth).toMatchObject({ sharedRoots: 2, pid: sidecarPid });
 
 			// 3. `cleanupRun` removes Herder worktrees, and subsequent `ensureRoot` prunes them in sidecar.
-			cleanupRun(vcs, vcs.commonDir(), store.runId);
+			await cleanupRun(vcs, vcs.commonDir(), store.runId);
 			expect([existsSync(store.paths.worktrees), existsSync(expectedRoPath), existsSync(expectedRw0Path)]).toEqual([false, false, false]);
 
 			const mainEnsured = await backend.ensureRoot({ basePath: fixture.dir, kind: "workspace", frecencyDbPath, historyDbPath });
