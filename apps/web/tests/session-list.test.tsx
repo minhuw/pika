@@ -40,7 +40,7 @@ afterEach(() => { restore(); vi.useRealTimers(); });
 describe("session list", () => {
 	it("lists root sessions with their summary", async () => {
 		const server = renderList(sessions);
-		const row = (await screen.findByText("Refactor auth")).closest("a")!;
+		const row = (await screen.findByText("Refactor auth", {}, firstRender)).closest("a")!;
 		hasTexts(row, "mini", "api", "10m", "96.4k tokens", "$0.31", "gpt-5", "86% cached");
 		const project = within(row).getByText("api").closest("[data-project-label]")!;
 		expect(row.getAttribute("href")).toBe("/s/a");
@@ -60,7 +60,7 @@ describe("session list", () => {
 			child("h", "a", { kind: "herder-step", herder: { runId: "r1", stepKey: "k", stepId: "k", task: "T1", role: "implementer", attempt: 1, launch: 1 } }, { startedAt: iso(30_000) }),
 			session("b", { title: "Write the docs" }),
 		]);
-		await screen.findByText("Refactor auth");
+		await screen.findByText("Refactor auth", {}, firstRender);
 		expect(document.querySelector("[data-family]")).toBeNull();
 		fireEvent.click(screen.getByLabelText("Show subagents and steps"));
 		const tree = await family("a");
@@ -93,7 +93,7 @@ describe("session list", () => {
 			child("lost", "never-uploaded", { agentType: "worker", description: "Port the parser" }, { title: "Port the CSV parser to SIMD", childCount: 1 }),
 			child("lost-r", "lost", { agentType: "recon", description: "Find the hot loops" }),
 		]);
-		await screen.findByText("Port the parser");
+		await screen.findByText("Port the parser", {}, firstRender);
 		const card = () => screen.getByText("Port the parser").closest<HTMLElement>("[data-session-row]")!;
 		expect([card().dataset.sessionRow, card().getAttribute("title")]).toEqual(["lost", "Port the CSV parser to SIMD"]);
 		hasTexts(card(), "worker", "parent not recorded");
@@ -128,7 +128,7 @@ describe("session list", () => {
 		const server = createFakeServer({ sessions });
 		let failures = 1;
 		renderApp("/?children=1", async (input, init) => (String(input).endsWith("/tree") && failures-- > 0 ? jsonResponse({ error: "internal" }, 500) : server.fetch(input, init)));
-		expect(await screen.findByText("The subagents could not be loaded.")).toBeTruthy();
+		expect(await screen.findByText("The subagents could not be loaded.", {}, firstRender)).toBeTruthy();
 		fireEvent.click(btn("Try again"));
 		expect(familyRows(await family("a"))).toEqual([["c", "1"]]);
 	});
@@ -176,7 +176,7 @@ describe("session list", () => {
 	});
 	it("filters by a facet chosen from a filter chip", async () => {
 		const server = renderList(sessions);
-		await screen.findByText("Refactor auth");
+		await screen.findByText("Refactor auth", {}, firstRender);
 		fireEvent.click(btn(/Device/));
 		fireEvent.click(await screen.findByRole("menuitemradio", { name: "laptop" }));
 		expect(await screen.findByText("Write the docs")).toBeTruthy();
@@ -186,7 +186,7 @@ describe("session list", () => {
 	});
 	it("shows device names, and ids for sessions from servers that send no name", async () => {
 		renderList([session("a", { title: "Named", device: STUDIO_ID, deviceName: "Studio Mac" }), session("b", { title: "Unnamed", device: "mini", deviceName: undefined })]);
-		const named = (await screen.findByText("Named")).closest("a")!;
+		const named = (await screen.findByText("Named", {}, firstRender)).closest("a")!;
 		expect(within(named).getByText("Studio Mac").dataset.deviceLabel).toBe(STUDIO_ID);
 		expect(within(named).queryByText(STUDIO_ID)).toBeNull();
 		expect(within(screen.getByText("Unnamed").closest("a")!).getByText("mini")).toBeTruthy();
@@ -197,7 +197,7 @@ describe("session list", () => {
 			session("b", { title: "On the second MacBook", device: OTHER_ID, deviceName: "MacBook" }),
 			session("c", { title: "On the mini", device: "mini", deviceName: "mini" }),
 		]);
-		await screen.findByText("On the mini");
+		await screen.findByText("On the mini", {}, firstRender);
 		fireEvent.click(btn(/^Device/));
 		const [studioLabel, otherLabel] = [`MacBook (${STUDIO_ID.slice(0, 8)})`, `MacBook (${OTHER_ID.slice(0, 8)})`];
 		expect((await screen.findAllByRole("menuitemradio")).map((o) => o.textContent)).toEqual(["✓Any device", otherLabel, studioLabel, "mini"]);
@@ -212,11 +212,11 @@ describe("session list", () => {
 	});
 	it("shows a device filter's id until the facets name it", async () => {
 		renderList(sessions, "/?device=gone-device");
-		expect(await screen.findByRole("button", { name: "Device: gone-device" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: "Device: gone-device" }, firstRender)).toBeTruthy();
 	});
 	it("sends a date range as ISO bounds", async () => {
 		const server = renderList(sessions, "/?from=2026-10-01&to=2026-10-02");
-		await screen.findByText("Refactor auth");
+		await screen.findByText("Refactor auth", {}, firstRender);
 		const params = new URL(server.calls.find((c) => c.startsWith("/api/v1/sessions?"))!, "http://x").searchParams;
 		expect([new Date(params.get("from")!).getTime(), new Date(params.get("to")!).getTime()]).toEqual([new Date("2026-10-01T00:00:00").getTime(), new Date("2026-10-02T23:59:59.999").getTime()]);
 	});
@@ -225,7 +225,7 @@ describe("session list", () => {
 		["keeps a filtered empty state plain", "/?device=nowhere", sessions, "Nothing matches these filters.", false],
 	])("%s", async (_name, path, list, heading, firstRun) => {
 		renderList(list, path);
-		const empty = (await screen.findByText(heading)).closest<HTMLElement>("[data-state=empty]")!;
+		const empty = (await screen.findByText(heading, {}, firstRender)).closest<HTMLElement>("[data-state=empty]")!;
 		if (firstRun) {
 			expect(empty.textContent).toContain("Enroll a machine with pika-node join (Settings → Nodes). Sessions appear here as they run.");
 			expect(empty.querySelector("code")?.textContent).toBe("pika-node join");
@@ -237,7 +237,7 @@ describe("session list", () => {
 	});
 	it("loads further pages as the list scrolls", async () => {
 		const server = renderList(Array.from({ length: 120 }, (_, i) => session(`s${i}`, { title: `Session number ${i}` })));
-		await screen.findByText("Session number 0");
+		await screen.findByText("Session number 0", {}, firstRender);
 		scrollMain(48 * 72);
 		await waitFor(() => expect(server.calls).toContain("/api/v1/sessions?root=true&cursor=50&limit=50"));
 		expect(document.querySelectorAll("[data-session-row]").length).toBeLessThan(100);

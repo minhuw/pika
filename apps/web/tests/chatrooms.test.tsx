@@ -85,7 +85,7 @@ describe("chatrooms page", () => {
 
 	it("explains when relay is turned off on /chatrooms", async () => {
 		renderApp("/chatrooms", createFakeServer({ features: [] }).fetch);
-		expect([Boolean(await screen.findByRole("heading", { name: "Chatrooms", level: 1 })), Boolean(await screen.findByText("Relay is turned off on this server"))]).toEqual([true, true]);
+		expect([Boolean(await screen.findByRole("heading", { name: "Chatrooms", level: 1 }, firstRender)), Boolean(await screen.findByText("Relay is turned off on this server"))]).toEqual([true, true]);
 	});
 
 	it("deep-links /chatrooms/:room and /chatrooms?dm=<id>, resolving offline recorded sessions", async () => {
@@ -95,7 +95,7 @@ describe("chatrooms page", () => {
 			relayRooms: [makeRoom("alpha"), makeRoom("beta")],
 		});
 		const roomView = renderApp("/chatrooms/beta", server.fetch);
-		await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#beta"));
+		await waitFor(() => expect($("[data-imessage-active-title]")?.textContent).toBe("#beta"), firstRender);
 		roomView.unmount();
 
 		await openChat("/chatrooms?dm=s-offline", server, "Investigate memory leak");

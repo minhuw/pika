@@ -72,7 +72,7 @@ describe("hiding a session from the public", () => {
 	});
 	it("marks hidden sessions in the session list", async () => {
 		renderApp("/", createFakeServer({ sessions: family(0, "t1") }).fetch);
-		const row = await waitEl('[data-session-row="t1"]');
+		const row = await waitEl('[data-session-row="t1"]', firstRender);
 		expect([row.querySelector("[data-hidden-badge]")?.textContent, document.querySelectorAll("[data-hidden-badge]").length]).toEqual(["Hidden from public", 1]);
 	});
 });
@@ -154,7 +154,7 @@ describe("deleting a project", () => {
 	}
 	const openProjectDialog = async (name: string, fetchImpl: typeof fetch) => {
 		renderApp("/settings/publishing", fetchImpl);
-		fireEvent.click(await screen.findByRole("button", { name: `Delete project ${name}` }));
+		fireEvent.click(await screen.findByRole("button", { name: `Delete project ${name}` }, firstRender));
 		return screen.findByRole("dialog");
 	};
 	it("asks for the project's name and states what goes", async () => {

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PikaApi, type PublishingSettings } from "../src/lib/api";
 import type { AdoptLocalCandidate } from "../src/lib/types";
 import { summary } from "./support/fixtures";
-import { mockLayout, renderApp } from "./support/render";
+import { firstRender, mockLayout, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse } from "./support/workspace";
 
@@ -11,8 +11,8 @@ let restore: () => void;
 beforeEach(() => { restore = mockLayout({ viewport: 20_000, rowHeight: 80 }); });
 afterEach(() => restore());
 
-const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) =>
-	waitFor(() => { const el = root.querySelector<T>(sel); expect(el).not.toBeNull(); return el!; });
+const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document, opts?: Parameters<typeof waitFor>[1]) =>
+	waitFor(() => { const el = root.querySelector<T>(sel); expect(el).not.toBeNull(); return el!; }, opts);
 
 function renderPublishing(
 	getSettings: () => PublishingSettings,
@@ -79,7 +79,7 @@ describe("RFC-008 Pika Archive Sessions kind filter (Coding vs Conversations)", 
 			return base.fetch(input, init);
 		});
 
-		expect(await screen.findByText("Refactor router")).toBeTruthy();
+		expect(await screen.findByText("Refactor router", {}, firstRender)).toBeTruthy();
 		expect(await screen.findByText("Brainstorm naming")).toBeTruthy();
 		expect(document.querySelector("[data-session-kind='conversation']")?.textContent).toContain("Conversation");
 
@@ -109,7 +109,7 @@ describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", 
 				}
 			},
 		});
-		fireEvent.click(await waitEl<HTMLButtonElement>("[data-adopt-local-btn='local:mac:abc123']"));
+		fireEvent.click(await waitEl<HTMLButtonElement>("[data-adopt-local-btn='local:mac:abc123']", document, firstRender));
 		await waitFor(() => expect(adoptCalls).toEqual([{ fromKey: "local:mac:abc123", toKey: "repo:https://github.com/acme/api" }]));
 		expect(await screen.findByText(/rebound 5 sessions, 1 memory scope, and 1 Herder run/i)).toBeTruthy();
 	});
@@ -131,7 +131,7 @@ describe("RFC-008 Settings: Adopt Local & crossProjectChildren delete preview", 
 			fireEvent.change(within(dialog).getByLabelText(/to confirm/), { target: { value: text } });
 			fireEvent.click(within(dialog).getByRole("button", { name: "Delete project" }));
 		};
-		fireEvent.click(await screen.findByRole("button", { name: "Delete project api" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Delete project api" }, firstRender));
 		const dialog = await screen.findByRole("dialog");
 		await waitEl("[data-cross-project-children]", dialog);
 		expect(dialog.querySelector("[data-cross-project-child='child-cross-99']")?.textContent).toContain("shared-lib");

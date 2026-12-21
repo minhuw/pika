@@ -10,7 +10,7 @@ import { jsonResponse } from "./support/workspace";
 const hrefOf = (name: string | RegExp, root?: HTMLElement) => (root ? within(root) : screen).getByRole("link", { name }).getAttribute("href");
 const findHref = async (name: string | RegExp, opts?: Parameters<typeof screen.findByRole>[2]) => (await screen.findByRole("link", { name }, opts)).getAttribute("href");
 const findHeading = (name: string | RegExp, opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("heading", { name }, opts);
-const findMain = () => screen.findByRole("navigation", { name: "Main" });
+const findMain = (opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("navigation", { name: "Main" }, opts);
 const qRole = (role: string, name: string | RegExp) => screen.queryByRole(role, { name });
 const pubRoute = (src: ReturnType<typeof createFakeServer>, input: RequestInfo | URL, init?: RequestInit) => src.fetch(String(input).replace(/^\/api\/public\//, "/api/v1/"), init);
 
@@ -56,7 +56,7 @@ describe("project publishing", () => {
 	it("publishes and unpublishes a project from Settings and links to its public gallery", async () => {
 		const { fetch, mutations, pikaKey } = settingsFetch();
 		renderApp("/settings/publishing", fetch);
-		expect(await screen.findByRole("heading", { name: "Publishing & Data", level: 1 })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Publishing & Data", level: 1 }, firstRender)).toBeTruthy();
 		const toggle = await screen.findByRole("switch", { name: "Publish pika" });
 		expect(toggle.getAttribute("aria-checked")).toBe("false");
 		fireEvent.click(toggle);
@@ -68,18 +68,18 @@ describe("project publishing", () => {
 	});
 	it("shows a failed publication without marking the project public", async () => {
 		renderApp("/settings/publishing", settingsFetch(true).fetch);
-		fireEvent.click(await screen.findByRole("switch", { name: "Publish pika" }));
+		fireEvent.click(await screen.findByRole("switch", { name: "Publish pika" }, firstRender));
 		expect([Boolean(await screen.findByText("failed_to_save")), screen.getByRole("switch", { name: "Publish pika" }).getAttribute("aria-checked")]).toEqual([true, "false"]);
 	});
 	it("browses and opens public trajectories without login or relay requests", async () => {
 		const server = publicServer();
 		renderApp("/public?project=pika", server.fetch);
-		expect(await findHeading("Published trajectories")).toBeTruthy();
+		expect(await findHeading("Published trajectories", firstRender)).toBeTruthy();
 		const link = await screen.findByRole("link", { name: /Fix the flaky test/ });
 		expect(link.getAttribute("href")).toBe("/public/s/t1");
 		fireEvent.click(link);
-		expect(await findHeading("Fix the flaky test")).toBeTruthy();
-		await waitFor(() => expect(document.querySelector("[data-trajectory]")).toBeTruthy());
+		expect(await findHeading("Fix the flaky test", firstRender)).toBeTruthy();
+		await waitFor(() => expect(document.querySelector("[data-trajectory]")).toBeTruthy(), firstRender);
 		expect(screen.getByRole("button", { name: "Replay the session" })).toBeTruthy();
 		fireEvent.click(row("[data-kind='llm']"));
 		await screen.findByRole("tab", { name: "Rendered" });
@@ -114,7 +114,7 @@ describe("project publishing", () => {
 describe("signed-out visitors", () => {
 	it("open the gallery at home when a project is published", async () => {
 		renderApp("/?project=pika", guestServer().fetch);
-		expect([Boolean(await findHeading("Published trajectories")), Boolean(await screen.findByRole("link", { name: /Fix the flaky test/ })), qRole("navigation", "Main"), hrefOf("Sign in")]).toEqual([true, true, null, "/login?next=%2F%3Fproject%3Dpika"]);
+		expect([Boolean(await findHeading("Published trajectories", firstRender)), Boolean(await screen.findByRole("link", { name: /Fix the flaky test/ })), qRole("navigation", "Main"), hrefOf("Sign in")]).toEqual([true, true, null, "/login?next=%2F%3Fproject%3Dpika"]);
 	});
 	it("open a published session's link publicly, and signing in returns to the owner's page", async () => {
 		const server = guestServer();
@@ -137,7 +137,7 @@ describe("signed-out visitors", () => {
 	it("go straight on from a sign-in link when the browser is already signed in", async () => {
 		const server = createFakeServer({ sessions: [session()], password: "hunter2", authenticated: true });
 		const first = renderApp("/login?next=%2Fs%2Ft1", server.fetch);
-		expect([Boolean(await findMain()), screen.queryByLabelText("Password")]).toEqual([true, null]);
+		expect([Boolean(await findMain(firstRender)), screen.queryByLabelText("Password")]).toEqual([true, null]);
 		first.unmount();
 		renderApp("/login", server.fetch);
 		await waitFor(() => expect(server.calls).toContain("/api/v1/me"));
@@ -170,7 +170,7 @@ describe("the owner's guest view", () => {
 		const server = guestServer([session()], { signedIn: true });
 		for (const [path, expected] of [["/?project=pika", "/public?project=pika"], ["/memory", "/public"]]) {
 			const view = renderApp(path, server.fetch);
-			expect(await findHref("View as guest")).toBe(expected);
+			expect(await findHref("View as guest", firstRender)).toBe(expected);
 			view.unmount();
 		}
 	});

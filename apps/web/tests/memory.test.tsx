@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { formatDateTime, formatRelative } from "../src/lib/format";
 import type { MemoryBatch, MemoryNote, MemoryRevision, MemoryScope, MemoryScopeSummary } from "../src/lib/types";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer, type FakeMemory } from "./support/server";
 
 const USER: MemoryScope = { key: "user", kind: "user", label: "user" };
@@ -26,7 +26,8 @@ const revision = (fields: Partial<MemoryRevision> & Pick<MemoryRevision, "revisi
 const expectTexts = (el: HTMLElement, texts: string[]) => {
 	for (const t of texts) expect(within(el).getByText(t)).toBeTruthy();
 };
-const articleOf = async (heading: string, root?: HTMLElement) => (await (root ? within(root) : screen).findByRole("heading", { name: heading })).closest<HTMLElement>("article")!;
+const articleOf = async (heading: string, root?: HTMLElement, opts?: Parameters<typeof screen.findByRole>[2]) =>
+	(await (root ? within(root) : screen).findByRole("heading", { name: heading }, opts)).closest<HTMLElement>("article")!;
 const memory = (): FakeMemory => ({
 	scopes: [summary(USER, 1, at(30)), summary(PIKA, 2, at(60)), summary(EMPTY, 0, at(90))],
 	notes: [
@@ -49,11 +50,11 @@ const mountMemory = (path = "/memory", mem: FakeMemory = memory(), extra?: Parti
 	return server;
 };
 async function page(): Promise<HTMLElement> {
-	await screen.findByRole("heading", { name: "Memory", level: 1 });
+	await screen.findByRole("heading", { name: "Memory", level: 1 }, firstRender);
 	return document.querySelector<HTMLElement>("[data-memory-page]")!;
 }
 async function findScopeRows(expected: number): Promise<HTMLElement[]> {
-	const scopes = await screen.findByRole("navigation", { name: "Memory scopes" });
+	const scopes = await screen.findByRole("navigation", { name: "Memory scopes" }, firstRender);
 	return waitFor(() => {
 		const found = [...scopes.querySelectorAll<HTMLElement>("[data-memory-scope]")];
 		expect(found).toHaveLength(expected);
@@ -80,10 +81,10 @@ function expectBudget(root: HTMLElement, sel: string, state: string, text: strin
 describe("Memory page", () => {
 	it("is linked from the owner's band", async () => {
 		mountMemory("/");
-		const nav = await screen.findByRole("navigation", { name: "Main" });
+		const nav = await screen.findByRole("navigation", { name: "Main" }, firstRender);
 		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
 		fireEvent.click(await screen.findByRole("menuitem", { name: "Memory" }));
-		expect(await screen.findByRole("heading", { name: "Memory", level: 1 })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Memory", level: 1 }, firstRender)).toBeTruthy();
 		const more = within(nav).getByRole("button", { name: "More" });
 		expect(more.getAttribute("aria-current")).toBe("true");
 		fireEvent.click(more);
@@ -103,7 +104,7 @@ describe("Memory page", () => {
 
 	it("shows the selected scope's live notes, addressable by the URL", async () => {
 		const server = mountMemory();
-		const link = (await within(await screen.findByRole("navigation", { name: "Memory scopes" })).findByText("pika")).closest<HTMLAnchorElement>("a")!;
+		const link = (await within(await screen.findByRole("navigation", { name: "Memory scopes" }, firstRender)).findByText("pika")).closest<HTMLAnchorElement>("a")!;
 		expect(link.getAttribute("href")).toBe(scopePath(PIKA));
 		fireEvent.click(link);
 
@@ -119,7 +120,7 @@ describe("Memory page", () => {
 
 	it("opens a note's revision history, oldest first, including forgets", async () => {
 		const server = mountMemory(scopePath(PIKA));
-		const article = await articleOf("Tests run offline");
+		const article = await articleOf("Tests run offline", undefined, firstRender);
 		expect(server.calls.some((call) => call.includes("/revisions"))).toBe(false);
 		const items = await openRevisions(article, 3);
 		expect(items.map((item) => [item.getAttribute("data-revision"), item.getAttribute("data-action")])).toEqual([["1", "save"], ["2", "forget"], ["3", "save"]]);
@@ -137,10 +138,10 @@ describe("Memory page", () => {
 	it("says when a scope has no notes, and when a scope is unknown", async () => {
 		const server = createFakeServer({ memory: memory() });
 		const first = renderApp(scopePath(EMPTY), server.fetch);
-		expect((await within(await screen.findByRole("region", { name: "scratch" })).findByText("No notes")).closest("[data-state=empty]")).toBeTruthy();
+		expect((await within(await screen.findByRole("region", { name: "scratch" }, firstRender)).findByText("No notes")).closest("[data-state=empty]")).toBeTruthy();
 		first.unmount();
 		renderApp("/memory?scope=repo:https://example.com/gone", server.fetch);
-		expect(await screen.findByText("No such scope")).toBeTruthy();
+		expect(await screen.findByText("No such scope", {}, firstRender)).toBeTruthy();
 	});
 
 	it("offers no control to create, edit, save, forget, or delete notes", async () => {
@@ -154,7 +155,7 @@ describe("Memory page", () => {
 	it("is not part of the public view", async () => {
 		const server = createFakeServer({ memory: memory() });
 		const visitor = renderApp("/public", server.fetch);
-		expect([within(await screen.findByRole("navigation", { name: "Public" })).queryByRole("link", { name: "Memory" }), screen.queryByRole("link", { name: "Memory" })]).toEqual([null, null]);
+		expect([within(await screen.findByRole("navigation", { name: "Public" }, firstRender)).queryByRole("link", { name: "Memory" }), screen.queryByRole("link", { name: "Memory" })]).toEqual([null, null]);
 		visitor.unmount();
 		renderApp("/public/memory", server.fetch);
 		expect([Boolean(await screen.findByRole("heading", { name: "This page doesn’t exist", level: 1 })), server.calls.some((call) => call.includes("memory"))]).toEqual([true, false]);
@@ -162,7 +163,7 @@ describe("Memory page", () => {
 
 	it("needs the owner's sign-in", async () => {
 		const server = mountMemory("/memory", memory(), { password: "hunter2" });
-		expect([Boolean(await screen.findByLabelText(/password/i)), server.calls.some((call) => call.includes("/memory"))]).toEqual([true, false]);
+		expect([Boolean(await screen.findByLabelText(/password/i, {}, firstRender)), server.calls.some((call) => call.includes("/memory"))]).toEqual([true, false]);
 	});
 
 	it("renders per-scope pinned budgets and tier counts, degrading cleanly when absent", async () => {
@@ -193,7 +194,7 @@ describe("Memory page", () => {
 			notes: [note("pinned000001", PIKA, { title: "Explicit pinned note", tier: "pinned" }), note("pinned000002", PIKA, { title: "Default pinned note" }), note("archival0001", PIKA, { title: "Long-tail archival note", tier: "archival", revision: 2 })],
 			revisions: { archival0001: [revision({ revision: 1, action: "save", title: "Long-tail archival note", tier: "pinned" }), revision({ revision: 2, action: "save", title: "Long-tail archival note", tier: "archival" })] },
 		});
-		const region = await screen.findByRole("region", { name: "pika" });
+		const region = await screen.findByRole("region", { name: "pika" }, firstRender);
 		const expectTier = (el: HTMLElement, tier: "pinned" | "archival") => {
 			expect([el.getAttribute("data-tier"), Boolean(within(el).queryByText("archival"))]).toEqual([tier, tier === "archival"]);
 		};
@@ -243,7 +244,7 @@ describe("Memory page", () => {
 		};
 
 		renderApp(scopePath(PIKA), fetchWithScopeCounts);
-		const region = await screen.findByRole("region", { name: "pika" });
+		const region = await screen.findByRole("region", { name: "pika" }, firstRender);
 		await within(region).findByRole("heading", { name: "Dreamt archival note" });
 		fireEvent.click(within(within(region).getByRole("group", { name: "Note tier" })).getByRole("button", { name: "Archival" }));
 		expect([within(region).queryByRole("heading", { name: "Existing pinned note" }), Boolean(within(region).getByRole("heading", { name: "Dreamt archival note" }))]).toEqual([null, true]);

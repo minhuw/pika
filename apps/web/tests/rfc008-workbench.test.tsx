@@ -13,7 +13,7 @@ import { loadModelPreferences, type HarnessModelProvider } from "../src/nodes/wo
 import type { RailNode } from "../src/nodes/workspace/places";
 import { gitCheckout, rail } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { connectFakeClient, DEFAULT_HOME, jsonResponse, makeAgent, makeNodeView, makeThread, makeWorkspaceSummary, reply } from "./support/workspace";
 import { makeRailOps, mountWorkspacePage, type MountWorkspacePageOptions, RailHarness } from "./support/workspaceMount";
@@ -227,7 +227,7 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 			return source.fetch(input, init);
 		});
 
-		await waitFor(() => expect(q("[data-room-group='workspace']", container)).not.toBeNull());
+		await waitFor(() => expect(q("[data-room-group='workspace']", container)).not.toBeNull(), firstRender);
 		expect(q("[data-room-group='workspace'] [data-imessage-thread='room:ws-auth']", container)).not.toBeNull();
 		expect(q("[data-room-group='project'] [data-imessage-thread='room:proj-api-active']", container)).not.toBeNull();
 		expect(q("[data-imessage-thread='room:proj-solo-quiet']", container)).toBeNull();

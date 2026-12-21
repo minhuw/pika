@@ -26,7 +26,7 @@ const eventIds = () => $$("[data-relay-event]").map((n) => n.dataset.relayEvent 
 const count = (s: { calls: string[] }, path: string) => s.calls.filter((c) => c === path).length;
 const relayCalls = (s: { calls: string[] }) => s.calls.filter((c) => c.startsWith("/api/v1/relay/"));
 const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-const nav = () => screen.findByRole("navigation", { name: "Main" });
+const nav = () => screen.findByRole("navigation", { name: "Main" }, firstRender);
 const btn = (name: string | RegExp, root?: HTMLElement) => (root ? within(root) : screen).getByRole("button", { name }) as HTMLButtonElement;
 const expectTexts = (root: HTMLElement, texts: string[]) => {
 	for (const t of texts) expect(within(root).getByText(t)).toBeTruthy();
@@ -50,7 +50,7 @@ async function advanceUntil(done: () => boolean, limitMs = RELAY_POLL_MS * 2) {
 	throw new Error("timed out");
 }
 async function openComposer(label: string) {
-	const opener = await screen.findByRole("button", { name: `Message ${label}` });
+	const opener = await screen.findByRole("button", { name: `Message ${label}` }, firstRender);
 	opener.focus();
 	fireEvent.click(opener);
 	const dialog = screen.getByRole("dialog", { name: `Message ${label}` });
@@ -90,7 +90,7 @@ describe("active sessions page", () => {
 				onlineSession(BARE_ID, { device: "laptop", host: "laptop.local", name: undefined, title: undefined, model: undefined, project: "dotfiles", cwd: "/Users/me/dotfiles", onlineMs: 30_000 }),
 			],
 		});
-		expect(await screen.findByRole("heading", { name: "Active sessions", level: 1 })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Active sessions", level: 1 }, firstRender)).toBeTruthy();
 		await waitFor(() => expect(rowIds()).toHaveLength(3));
 		expect([$$("[data-relay-device]").map((g) => g.dataset.relayDevice), rowIds()]).toEqual([["laptop", "mini"], [BARE_ID, "aaaa1111-0000", "bbbb2222-0000"]]);
 		expectTexts(screen.getByRole("region", { name: "Sessions on mini" }), ["2 sessions", "mini.lan"]);
@@ -386,7 +386,7 @@ describe("active sessions in the band", () => {
 		await waitFor(() => expect([$("[data-online-count]", item)?.textContent, count(server, SESSIONS)]).toEqual(["3 online", 2]));
 
 		fireEvent.click(item);
-		expect(await screen.findByRole("heading", { name: "Active sessions", level: 1 })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Active sessions", level: 1 }, firstRender)).toBeTruthy();
 		await waitFor(() => expect(rowIds()).toHaveLength(3));
 		server.state.online = [];
 		await advance(RELAY_POLL_MS);

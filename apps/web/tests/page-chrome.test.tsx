@@ -33,7 +33,7 @@ describe("logo", () => {
 	});
 	it("leads the sign band's home link, which is still named pika", async () => {
 		renderApp("/", createFakeServer({}).fetch);
-		const band = await screen.findByRole("banner");
+		const band = await screen.findByRole("banner", {}, firstRender);
 		const home = within(band).getByRole("link", { name: "pika" });
 		expect([band.hasAttribute("data-sign-band"), home.getAttribute("href"), home.querySelector("svg[data-pika-logo]")?.getAttribute("width"), Boolean(home.compareDocumentPosition(within(band).getByRole("navigation", { name: "Main" })) & Node.DOCUMENT_POSITION_FOLLOWING)]).toEqual([true, "/", "22", true]);
 	});
@@ -69,14 +69,14 @@ describe("the page shell under the nodes Content-Security-Policy", () => {
 describe("page width", () => {
 	it.each(["/settings", "/settings/nodes"] as const)("renders %s in the full-viewport Settings shell without the Dashboard masthead", async (path) => {
 		renderApp(path, createFakeServer({}).fetch);
-		await waitFor(() => expect(document.querySelector(`[data-client-settings='${path === "/settings" ? "general" : "nodes"}']`)).not.toBeNull());
+		await waitFor(() => expect(document.querySelector(`[data-client-settings='${path === "/settings" ? "general" : "nodes"}']`)).not.toBeNull(), firstRender);
 		expect(document.querySelector("[data-sign-band]")).toBeNull();
 	});
 	it.each([["/", "Sessions"], ["/runs", "Herder runs"], ["/runs/r-1", "Add pika search"], ["/search", "Search"], ["/active", "Active sessions"], ["/nowhere", "This page doesn’t exist"]] as const)(
 		"puts %s in the shared page column",
 		async (path, title) => {
 			renderApp(path, createFakeServer({ sessions: [sessionOf("Fix the parser")], runs: [run()] }).fetch);
-			const heading = await findH1(title);
+			const heading = await findH1(title, firstRender);
 			const page = document.querySelector<HTMLElement>("[data-scroll-root] > div")!;
 			hasClasses(page, PAGE_COLUMN);
 			expect([page.contains(heading), page.className.match(/max-w-\[[^\]]+\]/g)]).toEqual([true, [/max-w-\[[^\]]+\]/.exec(PAGE_COLUMN)![0]]]);
@@ -116,7 +116,7 @@ describe("title badges", () => {
 });
 
 describe("empty states", () => {
-	const emptyBox = async (text: string) => (await screen.findByText(text)).closest<HTMLElement>("[data-state=empty]")!;
+	const emptyBox = async (text: string) => (await screen.findByText(text, {}, firstRender)).closest<HTMLElement>("[data-state=empty]")!;
 	it("shows the logo when there are no Herder runs yet", async () => {
 		renderApp("/runs", createFakeServer({}).fetch);
 		const empty = await emptyBox("No Herder runs");

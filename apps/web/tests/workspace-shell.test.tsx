@@ -82,7 +82,7 @@ describe("Workspace's frame", () => {
 
 	it("is the band's Workspace tab while nodes are on", async () => {
 		renderApp("/", createFakeServer({ features: ["nodes"] }).fetch);
-		expect((await screen.findByRole("link", { name: "Workspace" })).getAttribute("href")).toBe("/workspace");
+		expect((await screen.findByRole("link", { name: "Workspace" }, firstRender)).getAttribute("href")).toBe("/workspace");
 	});
 });
 

@@ -899,6 +899,8 @@ export function Overview({
 	const drag = useRef<{ x0: number; moved: boolean; scrub: boolean } | null>(null);
 	const rafId = useRef<number | null>(null);
 	const pendingPoint = useRef<{ x: number; y: number } | null>(null);
+	const wheelRafRef = useRef<number | null>(null);
+	const pendingWheelWindowRef = useRef<Interval | undefined>(undefined);
 
 	const selected = selectedKey ? byKey.get(selectedKey) : undefined;
 	const overlayState = useRef({ width, height, palette, selected, lanes, byKey, hoverChannel });
@@ -923,6 +925,14 @@ export function Overview({
 		pendingPoint.current = null;
 	}, []);
 
+	const cancelWheelFrame = useCallback(() => {
+		if (wheelRafRef.current !== null) {
+			cancelAnimationFrame(wheelRafRef.current);
+			wheelRafRef.current = null;
+		}
+		pendingWheelWindowRef.current = undefined;
+	}, []);
+
 	const clearLocalHover = useCallback(() => {
 		cancelHoverFrame();
 		const hadHover = hoverItemStore.get() !== undefined;
@@ -932,18 +942,23 @@ export function Overview({
 	}, [cancelHoverFrame, hoverItemStore, hoverPosStore, paintOverlay]);
 
 	useEffect(() => cancelHoverFrame, [cancelHoverFrame]);
+	useEffect(() => cancelWheelFrame, [cancelWheelFrame]);
+	useLayoutEffect(() => {
+		cancelWheelFrame();
+	}, [trace.sessionId, cancelWheelFrame]);
 	useEffect(() => {
 		clearLocalHover();
 	}, [trace.sessionId, clearLocalHover]);
 
 	const setWindow = useCallback(
 		(next: Interval | undefined) => {
+			cancelWheelFrame();
 			const window = next ? clampWindow(axis, next) : undefined;
 			setZoom(window && !isFullWindow(axis, window) ? { sessionId: trace.sessionId, window } : undefined);
 			// A hovered bar has moved; the next pointer move finds what is under it now.
 			clearLocalHover();
 		},
-		[axis, trace.sessionId, clearLocalHover],
+		[axis, trace.sessionId, cancelWheelFrame, clearLocalHover],
 	);
 	/** Zooms by `factor` keeping the instant at `x` where it is. */
 	const zoomAt = useCallback(
@@ -963,22 +978,21 @@ export function Overview({
 	useEffect(() => {
 		const area = areaRef.current;
 		if (!area) return;
-		let wheelRaf: number | null = null;
-		let pendingWindow: Interval | undefined;
 		const scheduleWindow = (next: Interval) => {
-			pendingWindow = next;
-			if (wheelRaf !== null) return;
-			wheelRaf = requestAnimationFrame(() => {
-				wheelRaf = null;
-				const commit = pendingWindow;
-				pendingWindow = undefined;
+			pendingWheelWindowRef.current = next;
+			if (wheelRafRef.current !== null) return;
+			wheelRafRef.current = requestAnimationFrame(() => {
+				wheelRafRef.current = null;
+				const commit = pendingWheelWindowRef.current;
+				pendingWheelWindowRef.current = undefined;
 				if (commit) latest.current.setWindow(commit);
 			});
 		};
 		const onWheel = (event: WheelEvent) => {
 			const { axis, view, scale, fullScale } = latest.current;
-			const activeView = pendingWindow ?? view;
-			const activeScale = pendingWindow ? makeScale(windowAxis(axis, pendingWindow), scale.width) : scale;
+			const pending = pendingWheelWindowRef.current;
+			const activeView = pending ?? view;
+			const activeScale = pending ? makeScale(windowAxis(axis, pending), scale.width) : scale;
 			const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? activeScale.width : 1;
 			if (event.ctrlKey || event.metaKey) {
 				event.preventDefault();
@@ -1000,9 +1014,9 @@ export function Overview({
 		area.addEventListener("wheel", onWheel, { passive: false });
 		return () => {
 			area.removeEventListener("wheel", onWheel);
-			if (wheelRaf !== null) cancelAnimationFrame(wheelRaf);
+			cancelWheelFrame();
 		};
-	}, []);
+	}, [cancelWheelFrame]);
 
 	// Follow: a selection outside the window brings the window to it, at the same zoom. Only a new selection moves the
 	// window, so the reader can pan away from the one they have.

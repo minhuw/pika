@@ -1,10 +1,10 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 async function versionLine(): Promise<HTMLElement> {
-	const footer = await screen.findByRole("contentinfo");
+	const footer = await screen.findByRole("contentinfo", {}, firstRender);
 	await waitFor(() => expect(footer.querySelector("[data-server-version]")).not.toBeNull());
 	return footer.querySelector<HTMLElement>("[data-server-version]")!;
 }
@@ -24,7 +24,7 @@ describe("server version", () => {
 		const server = createFakeServer({ revision: "56b7f44" });
 		server.state.healthFailures = 100;
 		renderApp("/", server.fetch);
-		await within(await screen.findByRole("banner")).findByRole("link", { name: "Sessions" });
+		await within(await screen.findByRole("banner", {}, firstRender)).findByRole("link", { name: "Sessions" });
 		await waitFor(() => expect(server.calls.some((call) => call.endsWith("/api/health"))).toBe(true));
 		expect(document.querySelector("[data-server-version]")).toBeNull();
 	});

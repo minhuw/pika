@@ -7,11 +7,12 @@ import { PikaApi } from "../../src/lib/api";
 import { SessionViewContext, type SessionViewContextValue } from "../../src/session/context";
 
 /**
- * The wait budget for a lazy page's first render: `renderApp` on `/s/…`, `/workspace`, `/statistics`, or `/docs`, until the page
- * shows its first content. The first render in each test file evaluates the page's chunk and the views it loads on
- * demand (Trajectory, Overview, AgentTree) in a fresh worker, then lays it out in jsdom. Run alone this took 0.4-1.2 s;
- * under full-suite parallel load on CI runners it can take several seconds past the default 1 s Testing Library timeout.
- * Use it on that first wait only; later waits in the test keep the default.
+ * The wait budget for a lazy route or runtime chunk's first render: `renderApp` (and route transitions to an
+ * unloaded lazy page or the lazy `AuthGate` workspace runtime on `/workspace` or `/settings`) until the page
+ * shows its first content. The first render in each test file evaluates the route's chunk and any views it loads
+ * on demand (Trajectory, Overview, AgentTree, WorkspaceRuntime) in a fresh worker, then lays it out in jsdom.
+ * Run alone this took 0.4-1.6 s; under full-suite parallel load it can take several seconds past the default 1 s
+ * Testing Library timeout. Use it on that first wait only; later waits in the test keep the default.
  */
 export const firstRender = { timeout: 10_000 };
 

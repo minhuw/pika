@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import docsData from "virtual:pi-docs";
 import { AppRoutes } from "../src/App";
 import { searchDocs } from "../src/docs/search";
+import { firstRender } from "./support/render";
 
 const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
 afterEach(() => {
@@ -15,7 +16,7 @@ function Location() { const { pathname, search, hash } = useLocation(); return <
 const openDocs = (path = "/docs", basename = "/") => render(<MemoryRouter basename={basename} initialEntries={[path]}><AppRoutes /><Location /></MemoryRouter>);
 const mockClipboard = () => { const writeText = vi.fn().mockResolvedValue(undefined); Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } }); return writeText; };
 const loc = () => screen.getByTestId("location").textContent;
-const findH1 = (name: string) => screen.findByRole("heading", { level: 1, name });
+const findH1 = (name: string) => screen.findByRole("heading", { level: 1, name }, firstRender);
 const mainLink = (name: string) => within(screen.getByRole("main")).getByRole("link", { name });
 
 describe("public documentation", () => {
@@ -42,7 +43,7 @@ describe("public documentation", () => {
 		const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 		try {
 			openDocs("/docs/search?q=%2Fherder");
-			const input = (await screen.findByLabelText("Search documentation content")) as HTMLInputElement;
+			const input = (await screen.findByLabelText("Search documentation content", {}, firstRender)) as HTMLInputElement;
 			const links = within(within(screen.getByRole("main")).getByRole("list")).getAllByRole("link");
 			const first = links[0];
 			expect([input.value, first.textContent?.includes("/herder"), first.getAttribute("href"), links.length >= 3, consoleError.mock.calls.length]).toEqual(["/herder", true, "/docs/extensions/orchestration", true, 0]);
@@ -56,7 +57,7 @@ describe("public documentation", () => {
 	});
 	it("submits masthead search and leaves ordinary input typing alone", async () => {
 		openDocs();
-		const input = await screen.findByLabelText("Search documentation", { selector: "input" });
+		const input = await screen.findByLabelText("Search documentation", { selector: "input" }, firstRender);
 		fireEvent.keyDown(window, { key: "/" });
 		const key = new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true });
 		input.dispatchEvent(key);
@@ -68,7 +69,7 @@ describe("public documentation", () => {
 	it("copies the actual command and reports clipboard failure with recovery", async () => {
 		const writeText = mockClipboard();
 		openDocs();
-		const button = await screen.findByRole("button", { name: "Copy code" });
+		const button = await screen.findByRole("button", { name: "Copy code" }, firstRender);
 		fireEvent.click(button);
 		expect(await screen.findByText("Code copied")).toBeTruthy();
 		expect(writeText).toHaveBeenCalledWith("/goal --budget 100000 Investigate the slow build and identify its largest bottleneck with evidence");
@@ -91,7 +92,7 @@ describe("public documentation", () => {
 	});
 	it("exposes the directory as a disclosure and retains theme preference", async () => {
 		openDocs();
-		const menu = await screen.findByRole("button", { name: "Browse documentation" });
+		const menu = await screen.findByRole("button", { name: "Browse documentation" }, firstRender);
 		expect(menu.getAttribute("aria-expanded")).toBe("false");
 		fireEvent.click(menu);
 		expect(menu.getAttribute("aria-expanded")).toBe("true");
@@ -101,7 +102,7 @@ describe("public documentation", () => {
 	});
 	it("offers navigation for an unknown page and tolerates malformed fragments", async () => {
 		openDocs("/docs/missing-reference#%E0%A4%A");
-		expect([Boolean(await screen.findByRole("heading", { name: "Page not found" })), mainLink("Reference overview").getAttribute("href")]).toEqual([true, "/docs"]);
+		expect([Boolean(await screen.findByRole("heading", { name: "Page not found" }, firstRender)), mainLink("Reference overview").getAttribute("href")]).toEqual([true, "/docs"]);
 	});
 });
 

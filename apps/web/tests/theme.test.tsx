@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { applyThemePreference, THEME_STORAGE_KEY, useAppliedTheme, useTheme } from "../src/lib/theme";
 import { installMatchMedia } from "./support/media";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const Toggler = ({ onToggle }: { onToggle: (fn: () => void) => void }) => { onToggle(useTheme().toggle); return null; };
@@ -14,18 +14,18 @@ describe("theme", () => {
 		async (systemDark, theme, button) => {
 			if (systemDark) installMatchMedia(true);
 			renderApp("/", createFakeServer({}).fetch);
-			expect([Boolean(await screen.findByRole("button", { name: button })), document.documentElement.dataset.theme]).toEqual([true, theme]);
+			expect([Boolean(await screen.findByRole("button", { name: button }, firstRender)), document.documentElement.dataset.theme]).toEqual([true, theme]);
 			if (systemDark) expect(localStorage.getItem(THEME_STORAGE_KEY)).toBeNull();
 		},
 	);
 	it("toggles and persists the choice across reloads", async () => {
 		const first = renderApp("/", createFakeServer({}).fetch);
-		fireEvent.click(await screen.findByRole("button", { name: "Switch to dark theme" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Switch to dark theme" }, firstRender));
 		expect([document.documentElement.dataset.theme, localStorage.getItem(THEME_STORAGE_KEY)]).toEqual(["dark", "dark"]);
 		first.unmount();
 		delete document.documentElement.dataset.theme;
 		renderApp("/", createFakeServer({}).fetch);
-		const toLight = await screen.findByRole("button", { name: "Switch to light theme" });
+		const toLight = await screen.findByRole("button", { name: "Switch to light theme" }, firstRender);
 		expect(document.documentElement.dataset.theme).toBe("dark");
 		fireEvent.click(toLight);
 		expect([document.documentElement.dataset.theme, localStorage.getItem(THEME_STORAGE_KEY)]).toEqual(["light", "light"]);

@@ -42,8 +42,8 @@ const renderWithLoc = (f: typeof fetch, path = "/search?q=base") => renderWithAp
 const groups = () => [...document.querySelectorAll<HTMLElement>("[data-result-group]")];
 const groupIds = () => groups().map((g) => g.getAttribute("data-result-group"));
 const searchCalls = (calls: string[]) => calls.filter((c) => c.includes("/search?"));
-const waitMarks = () => screen.findAllByText("base", { selector: "mark" });
-const searchInput = () => screen.findByRole("searchbox", { name: "Search" });
+const waitMarks = (opts?: Parameters<typeof screen.findAllByText>[2]) => screen.findAllByText("base", { selector: "mark" }, opts);
+const searchInput = (opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("searchbox", { name: "Search" }, opts);
 const loadMoreBtn = () => screen.queryByRole("button", { name: "Load more" });
 const waitLoc = (q: string) => waitFor(() => expect(document.querySelector("[data-location-search]")?.textContent).toBe(q));
 const waitEntries = (n: number) => waitFor(() => expect(document.querySelectorAll("[data-result-entry]")).toHaveLength(n));
@@ -65,7 +65,7 @@ async function pickFilter(button: RegExp, option: string) {
 async function openSearch(path = "/search?q=base", list = sessions(), hits = HITS) {
 	const server = fakeServer(list, hits);
 	renderApp(path, server.fetch);
-	await waitMarks();
+	await waitMarks(firstRender);
 	return server;
 }
 function interceptSearch(base: ReturnType<typeof fakeServer>, onSearch: (params: URLSearchParams) => Response | undefined) {
@@ -131,7 +131,7 @@ describe("search page", () => {
 	it("debounces typing into the query and focuses the input with /", async () => {
 		const server = fakeServer();
 		renderApp("/search", server.fetch);
-		const input = await searchInput();
+		const input = await searchInput(firstRender);
 		fireEvent.change(input, { target: { value: "sla" } });
 		fireEvent.change(input, { target: { value: "slash" } });
 		expect(searchCalls(server.calls)).toHaveLength(0);
@@ -145,7 +145,7 @@ describe("search page", () => {
 	it("focuses the input with / after opening search from the band, keeping the filters", async () => {
 		const server = fakeServer();
 		renderApp("/", server.fetch);
-		await screen.findByText("Fix the base path");
+		await screen.findByText("Fix the base path", {}, firstRender);
 		fireEvent.click(screen.getByRole("link", { name: "Search" }));
 		const input = await searchInput();
 		fireEvent.change(input, { target: { value: "base" } });
@@ -182,12 +182,12 @@ describe("search page", () => {
 		if (transcript) localStorage.setItem("pika-session-view", "transcript");
 		await openSearch();
 		fireEvent.click(document.querySelector<HTMLElement>("[data-hit='3']")!);
-		expect(await screen.findByRole("heading", { name: "Fix the base path" })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Fix the base path" }, firstRender)).toBeTruthy();
 		if (transcript) {
-			await waitFor(() => expect(document.querySelector("[data-entry-seq='2'][data-highlighted]")).toBeTruthy());
+			await waitFor(() => expect(document.querySelector("[data-entry-seq='2'][data-highlighted]")).toBeTruthy(), firstRender);
 			expect(screen.getByRole("button", { name: /2 model calls/ }).getAttribute("aria-expanded")).toBe("true");
 		} else {
-			await waitFor(() => expect(document.querySelector("[data-ledger-row][data-seq='2'][data-kind='shell'][data-highlighted]")).toBeTruthy());
+			await waitFor(() => expect(document.querySelector("[data-ledger-row][data-seq='2'][data-kind='shell'][data-highlighted]")).toBeTruthy(), firstRender);
 			const row = document.querySelector<HTMLElement>("[data-ledger-row][data-highlighted]")!;
 			expect(row.getAttribute("aria-selected")).toBe("true");
 			expect(row.textContent).toContain("grep -rn base src");
@@ -233,7 +233,7 @@ describe("search page", () => {
 			p.get("group") !== "session" ? undefined : !p.get("cursor") ? jsonResponse({ items: [s1], nextCursor: "c-page-2" }) : p.get("cursor") === "c-page-2" ? jsonResponse({ items: [s1, s2], nextCursor: null }) : undefined,
 		);
 		renderApp("/search?q=base", fetchImpl);
-		await waitMarks();
+		await waitMarks(firstRender);
 		expect(groupIds()).toEqual(["s1"]);
 		fireEvent.click(loadMoreBtn()!);
 		await waitGroups(["s1", "s2"]);
@@ -286,11 +286,11 @@ describe("search page", () => {
 });
 
 describe("band search", () => {
-	const field = (name = "Search every session") => screen.findByRole("searchbox", { name });
+	const field = (name = "Search every session", opts?: Parameters<typeof screen.findByRole>[2]) => screen.findByRole("searchbox", { name }, opts);
 	it("opens the search page with what was typed, where its tab then stands in for the field", async () => {
 		const server = fakeServer();
 		renderApp("/", server.fetch);
-		await screen.findByText("Fix the base path");
+		await screen.findByText("Fix the base path", {}, firstRender);
 		const input = await field();
 		expect(input.closest("[role='search']")?.getAttribute("aria-label")).toBe("Search every session");
 		submitInput(input, "base");
@@ -304,13 +304,13 @@ describe("band search", () => {
 	});
 	it("opens the search page itself for an empty query", async () => {
 		renderApp("/", fakeServer().fetch);
-		submitInput(await field(), "   ");
+		submitInput(await field("Search every session", firstRender), "   ");
 		expect(await screen.findByText("Search every session")).toBeTruthy();
 		expect(await searchInput()).toHaveProperty("value", "");
 	});
 	it("is focused by / where it shows, and Escape clears and leaves it", async () => {
 		renderApp("/", fakeServer().fetch);
-		await screen.findByText("Fix the base path");
+		await screen.findByText("Fix the base path", {}, firstRender);
 		const input = await field();
 		vi.spyOn(input, "getClientRects").mockReturnValue([new DOMRect(0, 0, 300, 32)] as unknown as DOMRectList);
 		fireEvent.keyDown(window, { key: "/" });
@@ -337,7 +337,7 @@ describe("public search", () => {
 	it("searches published trajectories anonymously and keeps their links public", async () => {
 		const server = publicServer();
 		renderApp("/public/search?q=base", server.fetch);
-		await waitMarks();
+		await waitMarks(firstRender);
 		const [g0] = groups();
 		expect(groupIds()).toEqual(["s1", "s2"]);
 		expect(within(g0).getAllByRole("link")[0].getAttribute("href")).toBe("/public/s/s1");
@@ -348,8 +348,8 @@ describe("public search", () => {
 	});
 	it("is in the public band, with its shortcut, and says what it searches", async () => {
 		renderApp("/public", publicServer().fetch);
-		expect(within(await screen.findByRole("navigation", { name: "Public" })).getByRole("link", { name: /Search/ }).getAttribute("href")).toBe("/public/search");
-		await screen.findByRole("heading", { name: "Published trajectories" });
+		expect(within(await screen.findByRole("navigation", { name: "Public" }, firstRender)).getByRole("link", { name: /Search/ }).getAttribute("href")).toBe("/public/search");
+		await screen.findByRole("heading", { name: "Published trajectories" }, firstRender);
 		fireEvent.keyDown(window, { key: "/" });
 		expect(await screen.findByText("Search published trajectories")).toBeTruthy();
 		expect(screen.getByRole("searchbox", { name: "Search" })).toBeTruthy();
@@ -357,13 +357,13 @@ describe("public search", () => {
 	it("searches published trajectories from the public band", async () => {
 		const server = publicServer();
 		renderApp("/public", server.fetch);
-		submitInput(await screen.findByRole("searchbox", { name: "Search published trajectories" }), "base");
+		submitInput(await screen.findByRole("searchbox", { name: "Search published trajectories" }, firstRender), "base");
 		await waitMarks();
 		expect(server.calls).toContain(sUrl("base", { pub: true }));
 		expect(within(screen.getByRole("navigation", { name: "Public" })).getByRole("link", { name: "Search" }).getAttribute("aria-current")).toBe("page");
 	});
 	it("is where the owner's guest view of search goes, with the query", async () => {
 		renderApp("/search?q=base", fakeServer().fetch);
-		expect((await screen.findByRole("link", { name: "View as guest" })).getAttribute("href")).toBe("/public/search?q=base");
+		expect((await screen.findByRole("link", { name: "View as guest" }, firstRender)).getAttribute("href")).toBe("/public/search?q=base");
 	});
 });

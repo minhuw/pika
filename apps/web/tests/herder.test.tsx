@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { buildRunView } from "../src/herder/run";
 import type { RunDetail, RunEvent } from "../src/lib/types";
 import { iso } from "./support/fixtures";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
 
 const RUN = "20261020-090000-ab12";
@@ -73,7 +73,7 @@ const runDetail = (overrides: Partial<RunDetail["run"]> = {}): RunDetail =>
 describe("Herder runs", () => {
 	it("lists runs with status, verdict, repo, device, and step count", async () => {
 		renderRuns([runDetail(), runDetail({ runId: "r-2", title: "Fix the footer", status: "failed", verdict: undefined, stepCount: 1 })]);
-		const row = (await screen.findByText("Add pika search")).closest<HTMLElement>("[data-run-row]")!;
+		const row = (await screen.findByText("Add pika search", {}, firstRender)).closest<HTMLElement>("[data-run-row]")!;
 		expect(row.getAttribute("href")).toBe(`/runs/${RUN}`);
 		expectTexts(row, ["delivered", "met", "pi-extensions", "mini", "3 steps"]);
 		expectTexts(screen.getByText("Fix the footer").closest<HTMLElement>("[data-run-row]")!, ["failed", "1 step"]);
@@ -82,19 +82,19 @@ describe("Herder runs", () => {
 	it("shows the device's name, else its id", async () => {
 		const named = runDetail({ device: "4f1c2b9e-0d7a-4c3e-9b8f-2a6d5e1c0b7a", deviceName: "Studio Mac" });
 		const first = renderRuns([named, runDetail({ runId: "r-2", title: "Old server run", device: "mini", deviceName: undefined })]);
-		const row = (await screen.findByText("Add pika search")).closest<HTMLElement>("[data-run-row]")!;
+		const row = (await screen.findByText("Add pika search", {}, firstRender)).closest<HTMLElement>("[data-run-row]")!;
 		expect([Boolean(within(row).getByText("Studio Mac")), within(row).queryByText("4f1c2b9e-0d7a-4c3e-9b8f-2a6d5e1c0b7a")]).toEqual([true, null]);
 		expect(within(screen.getByText("Old server run").closest<HTMLElement>("[data-run-row]")!).getByText("mini")).toBeTruthy();
 		first.unmount();
 
 		renderRuns([named], `/runs/${RUN}`);
-		await screen.findByRole("heading", { name: "Add pika search" });
+		await screen.findByRole("heading", { name: "Add pika search" }, firstRender);
 		expect(screen.getByText("Device", { selector: "dt span" }).closest("dt")!.nextElementSibling?.textContent).toBe("Studio Mac");
 	});
 
 	it("shows a run's properties, goal, plan, timeline, checks, integrations, verification, decisions, and delivery", async () => {
 		renderRuns([runDetail()], `/runs/${RUN}`);
-		expect(await screen.findByRole("heading", { name: "Add pika search" })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Add pika search" }, firstRender)).toBeTruthy();
 		for (const label of ["Status", "Verdict", "Repo", "Device", "Started", "Duration"]) expect(screen.getByText(label, { selector: "dt span" })).toBeTruthy();
 		expect([Boolean(screen.getByText("1h 35m")), screen.getByRole("link", { name: "Orchestrating session" }).getAttribute("href")]).toEqual([true, "/s/orch-1"]);
 
@@ -159,7 +159,7 @@ describe("Herder runs", () => {
 		expect(view.launches[0].steps[0].durationMs).toBe(3 * 60_000);
 
 		renderRuns([detail], "/runs/r-3");
-		expect(await screen.findByRole("heading", { name: "Retry a step" })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Retry a step" }, firstRender)).toBeTruthy();
 		const failedEl = $("[data-launch='1'] [data-step='impl-T1-1']");
 		expectTexts(failedEl, ["failed", "2 attempts", "worker crashed"]);
 		expect(sessionHref(failedEl)).toBe("/s/s-b");
@@ -179,7 +179,7 @@ describe("Herder runs", () => {
 		]);
 		expect(buildRunView(detail).launches.map((g) => g.steps.map((s) => [s.key, s.status, s.sessionId]))).toEqual([[["impl-T1-1", "ok", "s-old"], ["impl-T2-1", "running", "s-live"]]]);
 		renderRuns([detail], "/runs/r-4");
-		expect(await screen.findByRole("heading", { name: "Live run" })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Live run" }, firstRender)).toBeTruthy();
 		expect(sessionHref($("[data-launch='1'] [data-step='impl-T2-1']"))).toBe("/s/s-live");
 	});
 
@@ -188,7 +188,7 @@ describe("Herder runs", () => {
 		const server = createFakeServer({ runs: [detail], herderEventLimit: 15 });
 		renderApp(`/runs/${RUN}`, server.fetch);
 
-		expect(await screen.findByRole("heading", { name: "Add pika search" })).toBeTruthy();
+		expect(await screen.findByRole("heading", { name: "Add pika search" }, firstRender)).toBeTruthy();
 		// Page 1 has run.started (Orchestrating session), Launch 1, and truncation banner with Load more events.
 		expect(screen.getByRole("link", { name: "Orchestrating session" }).getAttribute("href")).toBe("/s/orch-1");
 		expect($("[data-launch='1']")).toBeTruthy();

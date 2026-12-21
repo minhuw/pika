@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { useVisitorView } from "../src/components/useVisitorView";
 import { VisitorOriginsSection } from "../src/components/VisitorOrigins";
 import { PikaApi, type VisitorOrigins } from "../src/lib/api";
-import { renderApp, renderWithApi } from "./support/render";
+import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse } from "./support/workspace";
 
@@ -30,7 +30,7 @@ describe("public visitor tracking", () => {
 	it("sends a gallery view from the real public layout without fetching owner analytics", async () => {
 		const calls: { url: string; init?: RequestInit }[] = [];
 		renderApp("/public?project=pika", publicFetch(createFakeServer({}), calls));
-		await waitFor(() => expect(calls.some((c) => c.url === "/api/public/visitor-view")).toBe(true));
+		await waitFor(() => expect(calls.some((c) => c.url === "/api/public/visitor-view")).toBe(true), firstRender);
 		expect([JSON.parse(String(calls.find((c) => c.url.endsWith("visitor-view"))?.init?.body)), calls.some((c) => c.url.includes("visitor-origins"))]).toEqual([{ page: "gallery", project: "pika" }, false]);
 	});
 	it("tracks meaningful navigation once under strict effects, with anonymous base-aware requests and harmless failures", async () => {
@@ -80,10 +80,10 @@ describe("visitor origins dashboard", () => {
 	it("mounts as the owner-only Visitors tab inside Statistics and stays hidden in public view", async () => {
 		const source = createFakeServer({ password: "secret", authenticated: true });
 		const ownerView = renderApp("/statistics?view=visitors", (input, init) => String(input) === "/api/v1/visitor-origins" ? Promise.resolve(jsonResponse(data)) : source.fetch(input, init));
-		expect([Boolean(await screen.findByRole("button", { name: "Visitors" })), Boolean(await screen.findByText("United States"))]).toEqual([true, true]);
+		expect([Boolean(await screen.findByRole("button", { name: "Visitors" }, firstRender)), Boolean(await screen.findByText("United States"))]).toEqual([true, true]);
 		ownerView.unmount();
 		renderApp("/public/statistics", publicFetch(source));
-		await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics", level: 1 })).toBeTruthy());
+		await waitFor(() => expect(screen.getByRole("heading", { name: "Statistics", level: 1 })).toBeTruthy(), firstRender);
 		expect(screen.queryByRole("button", { name: "Visitors" })).toBeNull();
 	});
 });

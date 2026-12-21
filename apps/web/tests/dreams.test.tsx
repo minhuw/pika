@@ -2,7 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { formatDateTime, formatRelative } from "../src/lib/format";
 import type { MemoryBatch, MemoryNote, MemoryRevision, MemoryScope } from "../src/lib/types";
-import { renderApp } from "./support/render";
+import { firstRender, renderApp } from "./support/render";
 import { createFakeServer, type FakeMemory } from "./support/server";
 
 const USER: MemoryScope = { key: "user", kind: "user", label: "user" };
@@ -57,7 +57,7 @@ const memory = (): FakeMemory => {
 	};
 };
 
-const dreams = () => screen.findByRole("region", { name: "Dreams" });
+const dreams = () => screen.findByRole("region", { name: "Dreams" }, firstRender);
 const undoButton = (item: HTMLElement) => within(item).queryByRole("button", { name: /^Undo the dream of/ });
 const prov = (el: Element) => el.querySelector("[data-provenance]")?.getAttribute("data-provenance");
 const articleOf = (name: string, root?: HTMLElement) => (root ? within(root) : screen).getByRole("heading", { name }).closest<HTMLElement>("article")!;
@@ -125,7 +125,7 @@ describe("Memory page dreams", () => {
 
 	it("shows each note's provenance and its sources, linked to their entries", async () => {
 		openDreams();
-		const dreamt = (await screen.findByRole("heading", { name: "Tests run offline" })).closest<HTMLElement>("article")!;
+		const dreamt = (await screen.findByRole("heading", { name: "Tests run offline" }, firstRender)).closest<HTMLElement>("article")!;
 		expect([prov(dreamt), Boolean(within(dreamt).getByText("dream"))]).toEqual(["dream", true]);
 		expect(within(within(dreamt).getByRole("list", { name: "Sources" })).getAllByRole("link").map((l) => [l.textContent, l.getAttribute("href")])).toEqual([["sess-a #4", "/s/sess-a?seq=4"], ["sess-b #12", "/s/sess-b?seq=12"]]);
 		const agent = articleOf("Release steps");

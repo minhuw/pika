@@ -9,7 +9,7 @@ import { DesktopTab, RtcTransportBadge } from "../src/nodes/panes/DesktopTab";
 import { classifyCandidateType, extractSdpDtlsSha256, RtcSession, TermInputWriter } from "../src/nodes/rtc";
 import { NodeSocket, type WebSocketLike } from "../src/nodes/socket";
 import { nodeCrypto, settle } from "./support/fakeNode";
-import { renderApp, renderWithApi } from "./support/render";
+import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { connectFakeClient, jsonResponse, reply } from "./support/workspace";
 
@@ -195,14 +195,14 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 	it("NEVER mounts System & Cost toggle or fetches /api/v1/telemetry on /public/statistics", async () => {
 		const server = createFakeServer({ telemetry: makeTelemetry() });
 		renderApp("/public/statistics", server.fetch);
-		await screen.findByRole("heading", { name: "Statistics" });
+		await screen.findByRole("heading", { name: "Statistics" }, firstRender);
 		expect(screen.queryByRole("radio", { name: "System & Cost" })).toBeNull();
 		expect(server.calls.some((c) => c.includes("/telemetry"))).toBe(false);
 	});
 
 	it("renders owner-only System & Cost with 10 GB warn badge, 4 R2 ratios, provenance, anomalies, Gross USD, and Net USD gating", async () => {
 		renderApp("/statistics?view=system", createFakeServer({ telemetry: makeTelemetry() }).fetch);
-		await waitFor(() => expect(q("[data-system-cost-view]")).not.toBeNull());
+		await waitFor(() => expect(q("[data-system-cost-view]")).not.toBeNull(), firstRender);
 		expect(q("[data-capacity-warn-badge]")).not.toBeNull();
 		const ratios = q("[data-r2-ratios]")!.textContent;
 		for (const expected of ["3.50×", "0.22×", "1.15×", "3.3%"]) expect(ratios).toContain(expected);
@@ -216,7 +216,7 @@ describe("RFC-006 Statistics System & Cost view and NodeDiagnosticsModal", () =>
 		const report = makeTelemetry();
 		report.costEstimate.netUsdEnabled = true;
 		renderApp("/statistics?view=system", createFakeServer({ telemetry: report }).fetch);
-		await waitFor(() => expect(q("[data-net-usd-card]")).not.toBeNull());
+		await waitFor(() => expect(q("[data-net-usd-card]")).not.toBeNull(), firstRender);
 		expect(q("[data-net-usd-card]")!.textContent).toContain("$1.25");
 	});
 

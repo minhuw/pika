@@ -193,7 +193,7 @@ describe("Statistics", () => {
 		const api = server();
 		api.state.fail = true;
 		renderApp("/public/statistics", api.fetch);
-		await screen.findByRole("button", { name: "Try again" }, { timeout: 3000 });
+		await screen.findByRole("button", { name: "Try again" }, firstRender);
 		Object.assign(api.state, { fail: false, empty: true });
 		fireEvent.click(btn("Try again"));
 		await screen.findByText("No activity in this range");

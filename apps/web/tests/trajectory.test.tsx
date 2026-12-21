@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChildSession, Entry, RawEntry, SessionLink, SessionTrace, Turn } from "../src/lib/types";
 import { VIEW_STORAGE_KEY } from "../src/pages/SessionView";
@@ -6,6 +6,7 @@ import { LIVE_POLL_MS, TRACE_REFRESH_MS } from "../src/session/live";
 import { foldGaps, layoutOverview, makeScale, overviewLanes, traceIntervals } from "../src/trace/axis";
 import { formatPhase } from "../src/trace/format";
 import { LADDER_OPEN_KEY } from "../src/trace/Ladder";
+import { Overview } from "../src/trace/Overview";
 import { assistantMessage, entry, header, iso, summary, toolCall, toolResultMessage, turn, userMessage } from "./support/fixtures";
 import { installMatchMedia } from "./support/media";
 import { firstRender, largeSessionTest, mockLayout, renderApp } from "./support/render";
@@ -343,6 +344,81 @@ describe("trajectory overview", () => {
 		key("Escape");
 		await waitFor(() => expect(rows()).toHaveLength(9));
 		expect([btn("Zoom to the selected range"), overview.dataset.zoomed]).toEqual([null, "true"]);
+	});
+
+	it("cancels a queued wheel-pan rAF on explicit setWindow() and session switch so stale frames never overwrite zoom", async () => {
+		const fixture = session();
+		open("/s/t1", { sessions: [fixture] });
+		const overview = await waitEl("[data-overview]");
+		const plot = q("[data-overview-plot]", overview)!;
+		const btn = (name: string) => within(overview).getByRole("button", { name }) as HTMLButtonElement;
+
+		const queued = new Map<number, FrameRequestCallback>();
+		let nextRafId = 1;
+		const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+			const id = nextRafId++;
+			queued.set(id, cb);
+			return id;
+		});
+		const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+			queued.delete(id);
+		});
+		const flushRaf = () => {
+			const callbacks = [...queued.values()];
+			queued.clear();
+			act(() => {
+				for (const cb of callbacks) cb(performance.now());
+			});
+		};
+
+		try {
+			// Zoom in, then queue a wheel-pan rAF without flushing it yet.
+			click(btn("Zoom in"));
+			expect(overview.dataset.zoomed).toBe("true");
+			fireEvent.wheel(plot, { deltaY: 120, shiftKey: true, clientX: 400 });
+			const panRafId = nextRafId - 1;
+			expect(queued.has(panRafId)).toBe(true);
+
+			// "Show the whole session" calls setWindow(undefined) and must cancel the queued wheel-pan rAF.
+			click(btn("Show the whole session"));
+			expect(overview.dataset.zoomed).toBeUndefined();
+			expect(cancelSpy).toHaveBeenCalledWith(panRafId);
+			expect(queued.has(panRafId)).toBe(false);
+
+			// Dragging a range near the session's end and zooming to it must not be overwritten when frames flush.
+			dragRange(plot, overviewItems(traceOf(fixture)).find((i) => i.key === "l:t1:11")!);
+			await waitFor(() => expect(rowData("seq")).toEqual(["11"]));
+			const before = parseFloat(q("[data-range]", overview)!.style.width);
+			click(btn("Zoom to the selected range"));
+			expect(overview.dataset.zoomed).toBe("true");
+
+			flushRaf();
+			const rangeEl = q("[data-range]", overview);
+			expect(rangeEl).not.toBeNull();
+			expect(parseFloat(rangeEl!.style.width)).toBeGreaterThan(before * 4);
+
+			// Switching trace.sessionId must also cancel any queued wheel-pan rAF so it never zooms the next session.
+			const traceA = traceOf(fixture);
+			const traceB: SessionTrace = { ...traceA, sessionId: "t2" };
+			const standalone = render(<Overview trace={traceA} />);
+			const standaloneOverview = q("[data-overview]", standalone.container)!;
+			const standalonePlot = q("[data-overview-plot]", standalone.container)!;
+			click(within(standaloneOverview).getByRole("button", { name: "Zoom in" }));
+			expect(standaloneOverview.dataset.zoomed).toBe("true");
+			fireEvent.wheel(standalonePlot, { deltaY: 120, shiftKey: true, clientX: 400 });
+			const switchRafId = nextRafId - 1;
+			expect(queued.has(switchRafId)).toBe(true);
+
+			standalone.rerender(<Overview trace={traceB} />);
+			expect(cancelSpy).toHaveBeenCalledWith(switchRafId);
+			expect(queued.has(switchRafId)).toBe(false);
+			flushRaf();
+			expect(standaloneOverview.dataset.zoomed).toBeUndefined();
+			standalone.unmount();
+		} finally {
+			rafSpy.mockRestore();
+			cancelSpy.mockRestore();
+		}
 	});
 
 	it("replays: plays, pauses, changes speed, and stops with Esc", async () => {

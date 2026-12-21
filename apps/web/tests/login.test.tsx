@@ -97,7 +97,7 @@ describe("login", () => {
 	});
 	it.each(["proxy", "none"] as const)("never shows the login page in %s mode", async (authMode) => {
 		renderApp("/login?next=%2Fs%2Fs1", createFakeServer({ sessions: [session()], authMode }).fetch);
-		expect([Boolean(await findHeading("Protected session")), screen.queryByRole("heading", { name: "Sign in to pika" }), screen.queryByRole("button", { name: "Sign out" })]).toEqual([true, null, null]);
+		expect([Boolean(await findHeading("Protected session", firstRender)), screen.queryByRole("heading", { name: "Sign in to pika" }), screen.queryByRole("button", { name: "Sign out" })]).toEqual([true, null, null]);
 	});
 	it("only follows same-app paths after login and rejects control-char/whitespace smuggling", () => {
 		for (const ok of ["/s/abc?seq=3", "/search?q=hello world"]) expect(safeNext(ok)).toBe(ok);

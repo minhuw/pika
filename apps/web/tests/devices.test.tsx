@@ -13,7 +13,7 @@ import type { ClientMessage } from "../src/nodes/contract";
 import { Sha256 } from "../src/nodes/sha256";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { browserSession, SAFARI_MAC } from "./support/fixtures";
-import { renderApp, renderWithApi } from "./support/render";
+import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse, pinFakeNode, reply } from "./support/workspace";
 
@@ -23,8 +23,9 @@ const signedIn = (extra: Parameters<typeof createFakeServer>[0] = {}) => createF
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const clickSel = (sel: string, root: ParentNode = document) => fireEvent.click(q(sel, root)!);
 const fillSel = (sel: string, value: string, root: ParentNode = document) => fireEvent.change(q(sel, root)!, { target: { value } });
-const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => waitFor(() => { const el = q<T>(sel, root); if (!el) throw new Error(`missing ${sel}`); return el; });
-const waitCount = (sel: string, n: number) => waitFor(() => expect(document.querySelectorAll(sel)).toHaveLength(n));
+const waitEl = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document, opts?: Parameters<typeof waitFor>[1]) =>
+	waitFor(() => { const el = q<T>(sel, root); if (!el) throw new Error(`missing ${sel}`); return el; }, opts);
+const waitCount = (sel: string, n: number, opts?: Parameters<typeof waitFor>[1]) => waitFor(() => expect(document.querySelectorAll(sel)).toHaveLength(n), opts);
 async function openAddNode(ui: ReactNode, fetchImpl: typeof fetch) {
 	renderWithApi(ui, fetchImpl, "/settings/nodes");
 	fireEvent.click(await screen.findByRole("button", { name: /Add Node/i }));
@@ -37,20 +38,20 @@ afterEach(() => { vi.useRealTimers(); });
 describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 	it("links Settings from the band's More menu and opens /settings/nodes directly", async () => {
 		const view = renderApp("/", createFakeServer({}).fetch);
-		const nav = await screen.findByRole("navigation", { name: "Main" });
+		const nav = await screen.findByRole("navigation", { name: "Main" }, firstRender);
 		await within(nav).findByRole("link", { name: "Active sessions" });
 		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
 		expect((await screen.findAllByRole("menuitem")).map((el) => el.textContent)).toEqual(["Chatrooms", "Memory", "Extensions", "Documentation", "Settings"]);
 		fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
-		await waitEl("[data-client-settings='general']");
+		await waitEl("[data-client-settings='general']", document, firstRender);
 		view.unmount();
 		renderApp("/settings/nodes", createFakeServer({}).fetch);
-		await waitEl("[data-client-settings='nodes']");
+		await waitEl("[data-client-settings='nodes']", document, firstRender);
 	});
 	it("lists v2 nodes, drills into node detail, toggles readAccess (defaulting off), renames inline, and revokes", async () => {
 		const server = signedIn({ nodes: [makeNode("node-alpha", { name: "Alpha Mac", readAccess: false }), makeNode("node-beta", { name: "Beta Linux", online: false, readAccess: true })] });
 		renderApp("/settings/nodes", server.fetch);
-		await waitCount("[data-node]", 2);
+		await waitCount("[data-node]", 2, firstRender);
 		clickSel("[data-open-node='node-alpha']");
 		await waitEl("[data-node-detail='node-alpha']");
 		expect(q("[data-read-access]")!.getAttribute("data-read-access")).toBe("off");
@@ -104,7 +105,7 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 	});
 	it("lists browser sessions in Settings › Account & Sessions and signs out another browser", async () => {
 		renderApp("/settings/sessions", signedIn({ nodes: [], browserSessions: [browserSession("cur", { current: true }), browserSession("other", { userAgent: SAFARI_MAC, ip: "10.0.0.9" })] }).fetch);
-		await waitCount("[data-browser-session]", 2);
+		await waitCount("[data-browser-session]", 2, firstRender);
 		fireEvent.click(screen.getByRole("button", { name: "Sign out Safari 18 on macOS" }));
 		await waitCount("[data-browser-session]", 1);
 	});
