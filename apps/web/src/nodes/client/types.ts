@@ -188,6 +188,8 @@ export interface NodeView {
 	agents?: AgentInfo[];
 	/** The current channel's `agent.list` has answered. */
 	agentsListed?: boolean;
+	/** The current channel's `agent.list` left agents out to stay within wire limits. */
+	agentsTruncated?: boolean;
 	/** Paged/ranged DAG threads keyed by `agentId`. */
 	agentThreads?: ReadonlyMap<string, AgentThreadState>;
 	/** Per-agent optimistic mutation metadata projected from the unified `OptimisticLedger`. */
@@ -311,6 +313,8 @@ export interface NodeEntry {
 	agentMutationMeta: ReadonlyMap<string, AgentMutationMeta>;
 	/** The channel whose `agent.list` answered last. */
 	agentsListedBy?: NodeChannel;
+	/** Whether the latest `agent.list` on this channel reported `truncated: true`. */
+	agentsTruncated?: boolean;
 	/** Unified optimistic mutation ledger for this node. */
 	ledger: OptimisticLedger;
 	/** Bounded LRU warm threads (`MAX_WARM_THREADS = 24`). */
@@ -372,5 +376,6 @@ export interface NodeEntry {
 		capabilities: ReadonlySet<string> | undefined;
 		listed: boolean;
 		agentsListed: boolean;
+		agentsTruncated: boolean;
 	};
 }

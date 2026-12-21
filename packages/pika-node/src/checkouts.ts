@@ -10,7 +10,7 @@ import { watch as watchPath, type FSWatcher } from "node:fs";
 import { access, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { NodeError } from "./errors.ts";
-import { isCloneUrl, LIMITS, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
+import { isCloneUrl, LIMITS, producerJsonBudgetForFrame, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
 import {
     decideRepository,
     deriveProjectIdentity,
@@ -175,18 +175,18 @@ export function place(cwd: string, checkouts: readonly Checkout[]): Placement | 
     return best;
 }
 
-/** Sorted by name case-insensitively, then path; at most `maxCheckouts`, and no more than fits one record. */
-export function listOf(found: Checkout[]): CheckoutList {
+/** Sorted by name case-insensitively, then path; at most `maxCheckouts`, and no more than fits the producer JSON budget (`<= 700 KiB`). */
+export function listOf(found: Checkout[], maxWireBytes: number = producerJsonBudgetForFrame()): CheckoutList {
     const key = (checkout: Checkout) => checkout.name.toLowerCase();
     const sorted = [...found].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     const limit = Math.min(sorted.length, LIMITS.maxCheckouts);
-    const envelopeBytes = utf8Length(JSON.stringify({ type: "checkouts.changed", checkouts: [], truncated: true })) + RECORD_SLACK;
+    const envelopeBytes = utf8Length(JSON.stringify({ type: "reply", id: "x".repeat(64), result: { checkouts: [], truncated: true } })) + RECORD_SLACK;
     const checkouts: Checkout[] = [];
     let totalBytes = envelopeBytes;
     for (let i = 0; i < limit; i++) {
         const item = sorted[i]!;
         const itemBytes = utf8Length(JSON.stringify(item)) + (checkouts.length > 0 ? 1 : 0);
-        if (totalBytes + itemBytes > LIMITS.maxRecordBytes) break;
+        if (totalBytes + itemBytes > maxWireBytes) break;
         totalBytes += itemBytes;
         checkouts.push(item);
     }
@@ -439,6 +439,8 @@ export interface CheckoutsOptions {
     nodeHome?: string;
     uploadsDir?: string;
     userHome?: string;
+    /** Optional dynamic producer inner JSON byte budget (defaults to `producerJsonBudgetForFrame()`, `<= 700 KiB`). */
+    maxJsonBytes?: () => number;
     /** Optional test hook overriding `git clone` execution. */
     execClone?: (args: string[], env: NodeJS.ProcessEnv) => Promise<GitBytesResult>;
 }
@@ -521,7 +523,7 @@ export class Checkouts {
         this.#all = new Map(found.map(item => [item.checkout.id, item.checkout]));
         const hidden = new Set(config.hiddenCheckouts ?? []);
         const visible = found.filter(item => !hidden.has(item.checkout.id));
-        this.#list = listOf(visible.map(item => item.checkout));
+        this.#list = listOf(visible.map(item => item.checkout), this.#options.maxJsonBytes?.());
         const listed = new Set(this.#list.checkouts.map(checkout => checkout.id));
         // A watch opens after this scan read what it guards, and on macOS opening or closing one restarts the loop's
         // FSEvents stream, which drops the events in flight for every watch. One more scan sees what they missed.

@@ -38,6 +38,7 @@ import {
 	isServiceTier,
 	LIMITS,
 	normalizeAgentLanguage,
+	producerJsonBudgetForFrame,
 	timing,
 	utf8Length,
 	type AgentAttachEntry,
@@ -92,6 +93,7 @@ import {
 	buildBranchOrder,
 	invalidateSessionFileIndex,
 	makeOversizedEntryStub,
+	MAX_SESSION_JSONL_LINE_BYTES,
 	normalizeAgentSessionName,
 	readLatestAssistantTextAsync,
 	readPersistedSwarmModeFromIndexedBranch,
@@ -109,12 +111,83 @@ export { readSessionEntriesFromFile, readSessionNameFromFile } from "./session-j
 
 const GiB = 1024 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES = LIMITS.maxDiagnosticsLogBytes;
-const MAX_AGENT_EVENT_WIRE_BYTES = Math.min(LIMITS.maxAgentEventBytes, LIMITS.maxRecordBytes - 64 * 1024);
-const MAX_LIST_WIRE_BYTES = LIMITS.maxRecordBytes - 64 * 1024;
+const MAX_AGENT_EVENT_WIRE_BYTES = producerJsonBudgetForFrame();
+const MAX_LIST_WIRE_BYTES = producerJsonBudgetForFrame();
+const MAX_AGENT_REPLY_WIRE_BYTES = producerJsonBudgetForFrame();
+const REPLY_WRAPPER_OVERHEAD_BYTES = 160;
+const ATTACH_MIN_ENTRIES_HEADROOM_BYTES = 256 * 1024;
 const MAX_COMPLETED_AUTOMATED_BOT_RUNS = 64;
 const CATALOG_COALESCE_FLUSH_MS = 250;
 const PROJECT_PROBE_CONCURRENCY = 4;
 const DELETE_SCAN_CONCURRENCY = 8;
+
+function sliceUtf16Safe(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	let cut = maxChars;
+	const last = text.charCodeAt(cut - 1);
+	if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+	return text.slice(0, cut);
+}
+
+function compactAgentInfo(info: AgentInfo, maxBytes: number): AgentInfo {
+	if (utf8Length(JSON.stringify(info)) <= maxBytes) return info;
+
+	const { telemetry: _telemetry, ...withoutTelemetry } = info;
+	let candidate: AgentInfo = withoutTelemetry;
+	if (utf8Length(JSON.stringify(candidate)) <= maxBytes) return candidate;
+
+	const {
+		contextUsage: _contextUsage,
+		sessionModes: _sessionModes,
+		sessionFile: _sessionFile,
+		worktreePath: _worktreePath,
+		projectRoot: _projectRoot,
+		projectName: _projectName,
+		projectKey: _projectKey,
+		exited: _exited,
+		...withoutExtras
+	} = candidate;
+	candidate = withoutExtras;
+	if (utf8Length(JSON.stringify(candidate)) <= maxBytes) return candidate;
+
+	if (candidate.pendingRequests.length > 0) {
+		const baseWithoutReqs: AgentInfo = { ...candidate, pendingRequests: [] };
+		let reqBytes = utf8Length(JSON.stringify(baseWithoutReqs));
+		const keptReqs: PendingAgentUIRequest[] = [];
+		for (const req of candidate.pendingRequests) {
+			const itemBytes = utf8Length(JSON.stringify(req)) + (keptReqs.length > 0 ? 1 : 0);
+			if (reqBytes + itemBytes <= maxBytes) {
+				keptReqs.push(req);
+				reqBytes += itemBytes;
+			}
+		}
+		candidate = { ...baseWithoutReqs, pendingRequests: keptReqs };
+		if (utf8Length(JSON.stringify(candidate)) <= maxBytes) return candidate;
+	}
+
+	return {
+		agentId: info.agentId,
+		sessionId: info.sessionId,
+		rootSessionId: info.rootSessionId,
+		cwd: info.cwd,
+		runState: info.runState,
+		archived: info.archived,
+		pinned: info.pinned,
+		generation: info.generation,
+		leafId: info.leafId,
+		pendingRequests: [],
+		...(info.kind ? { kind: info.kind } : {}),
+	};
+}
+
+function agentListPriority(session: ManagedSession): number {
+	if (session.record.archived) return 2;
+	const isLiveOrActive =
+		session.worker !== undefined ||
+		session.attachments.size > 0 ||
+		(session.record.runState !== "hibernated" && session.exited === undefined);
+	return isLiveOrActive ? 0 : 1;
+}
 
 async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
 	if (items.length === 0) return;
@@ -612,10 +685,19 @@ export class AgentManager {
 	}
 
 	#broadcastStatus(session: ManagedSession, availableCommands?: AgentSlashCommand[]): void {
+		const commandsBytes =
+			availableCommands !== undefined ? utf8Length(JSON.stringify(availableCommands)) + 32 : 0;
+		let commands = availableCommands;
+		let maxAgentBytes = MAX_AGENT_EVENT_WIRE_BYTES - 128 - commandsBytes;
+		if (maxAgentBytes < 4_096 && commands !== undefined) {
+			commands = undefined;
+			maxAgentBytes = MAX_AGENT_EVENT_WIRE_BYTES - 128;
+		}
+		const info = compactAgentInfo(this.#info(session), Math.max(2_048, maxAgentBytes));
 		this.#options.broadcast({
 			type: "agent.status",
-			agent: this.#info(session),
-			...(availableCommands !== undefined ? { availableCommands } : {}),
+			agent: info,
+			...(commands !== undefined ? { availableCommands: commands } : {}),
 		});
 	}
 
@@ -1239,19 +1321,43 @@ export class AgentManager {
 		const includeArchived = options.includeArchived === true;
 		const sorted = [...this.#sessions.values()]
 			.filter((s) => includeArchived || !s.record.archived)
-			.sort((a, b) => b.record.updatedAt - a.record.updatedAt || (a.record.agentId < b.record.agentId ? 1 : -1));
+			.sort(
+				(a, b) =>
+					agentListPriority(a) - agentListPriority(b) ||
+					b.record.updatedAt - a.record.updatedAt ||
+					(a.record.agentId < b.record.agentId ? 1 : -1),
+			);
 		const agents: AgentInfo[] = [];
-		let wireBytes = 64; // reply envelope overhead
+		const envelopeOverhead = REPLY_WRAPPER_OVERHEAD_BYTES + 48; // {"agents":[],"truncated":false} + reply wrapper
+		const maxSingleItemBytes = Math.max(0, MAX_LIST_WIRE_BYTES - envelopeOverhead);
+		let wireBytes = envelopeOverhead;
+		let truncated = false;
 		for (const session of sorted) {
-			const info = this.#info(session);
-			const itemBytes = utf8Length(JSON.stringify(info)) + (agents.length > 0 ? 1 : 0);
-			if (agents.length > 0 && wireBytes + itemBytes > MAX_LIST_WIRE_BYTES) {
-				break;
+			let info = this.#info(session);
+			const sep = agents.length > 0 ? 1 : 0;
+			let itemBytes = utf8Length(JSON.stringify(info)) + sep;
+			if (itemBytes > maxSingleItemBytes) {
+				info = compactAgentInfo(info, Math.max(0, maxSingleItemBytes - sep));
+				itemBytes = utf8Length(JSON.stringify(info)) + sep;
+			}
+			if (wireBytes + itemBytes > MAX_LIST_WIRE_BYTES) {
+				if (agents.length === 0) {
+					info = compactAgentInfo(info, Math.max(0, MAX_LIST_WIRE_BYTES - wireBytes));
+					itemBytes = utf8Length(JSON.stringify(info));
+					if (wireBytes + itemBytes > MAX_LIST_WIRE_BYTES) {
+						truncated = true;
+						break;
+					}
+				} else {
+					truncated = true;
+					break;
+				}
 			}
 			wireBytes += itemBytes;
 			agents.push(info);
 		}
-		return { agents, truncated: agents.length < sorted.length };
+		if (agents.length < sorted.length) truncated = true;
+		return { agents, truncated };
 	}
 
 	#applyProjectIdentityIfChanged(
@@ -2819,7 +2925,6 @@ export class AgentManager {
 	}
 
 	#deliverEvent(session: ManagedSession, event: AgentEventPayload): void {
-		const seq = ++session.eventSeq;
 		let hasOpenPeer = false;
 		for (const peer of session.attachments) {
 			if (!peer.closed) {
@@ -2829,12 +2934,13 @@ export class AgentManager {
 		}
 		if (!hasOpenPeer) return;
 
+		const nextSeq = session.eventSeq + 1;
 		let safeEvent = event;
 		let frame: NodeEvent = {
 			type: "agent.event",
 			agentId: session.record.agentId,
 			generation: session.record.generation,
-			seq,
+			seq: nextSeq,
 			event: safeEvent,
 		};
 		// Fast-path small streaming deltas so the 60 Hz token path avoids double JSON.stringify.
@@ -2856,6 +2962,8 @@ export class AgentManager {
 			});
 		let wireBytes = isGuaranteedSmallDelta ? 0 : Buffer.byteLength(JSON.stringify(frame), "utf8");
 		if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
+			const originalType = typeof safeEvent.type === "string" ? safeEvent.type.slice(0, 128) : "unknown";
+			const originalBytes = wireBytes;
 			if (safeEvent.type === "entry_appended" && safeEvent.entry && typeof safeEvent.entry === "object") {
 				const rawEntry = safeEvent.entry as { id?: unknown; type?: unknown; parentId?: unknown };
 				if (typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
@@ -2876,26 +2984,96 @@ export class AgentManager {
 				safeEvent = {
 					type: safeEvent.type,
 					agentId: session.record.agentId,
-					...(typeof safeEvent.error === "string" ? { error: `${safeEvent.error.slice(0, 4096)}…` } : {}),
-					...(typeof safeEvent.message === "string" ? { message: `${safeEvent.message.slice(0, 4096)}…` } : {}),
+					...(typeof safeEvent.error === "string" ? { error: `${sliceUtf16Safe(safeEvent.error, 4096)}…` } : {}),
+					...(typeof safeEvent.message === "string" ? { message: `${sliceUtf16Safe(safeEvent.message, 4096)}…` } : {}),
 					...(typeof safeEvent.level === "string" ? { level: safeEvent.level } : {}),
+				};
+			} else if (safeEvent.type === "message_update" && typeof safeEvent.delta === "string") {
+				safeEvent = {
+					type: "message_update",
+					agentId: session.record.agentId,
+					messageId: typeof safeEvent.messageId === "string" ? safeEvent.messageId : "streaming",
+					contentIndex: typeof safeEvent.contentIndex === "number" ? safeEvent.contentIndex : 0,
+					kind: typeof safeEvent.kind === "string" ? safeEvent.kind : "text_delta",
+					delta: `${sliceUtf16Safe(safeEvent.delta, 32_768)}…`,
+					...(typeof safeEvent.toolName === "string" ? { toolName: safeEvent.toolName.slice(0, 128) } : {}),
+				};
+			} else if (safeEvent.type === "bash_execution_update" && typeof safeEvent.delta === "string") {
+				safeEvent = {
+					type: "bash_execution_update",
+					agentId: session.record.agentId,
+					...(typeof safeEvent.toolCallId === "string" ? { toolCallId: safeEvent.toolCallId.slice(0, 128) } : {}),
+					...(typeof safeEvent.command === "string" ? { command: sliceUtf16Safe(safeEvent.command, 4096) } : {}),
+					delta: `${sliceUtf16Safe(safeEvent.delta, 32_768)}…`,
+					...(safeEvent.stream === "stdout" || safeEvent.stream === "stderr" ? { stream: safeEvent.stream } : {}),
+				};
+			} else if (
+				safeEvent.type === "message_end" ||
+				safeEvent.type === "turn_end" ||
+				safeEvent.type === "agent_end" ||
+				safeEvent.type === "agent_settled"
+			) {
+				const rawEntry = safeEvent.entry && typeof safeEvent.entry === "object"
+					? (safeEvent.entry as { id?: unknown; type?: unknown; parentId?: unknown })
+					: undefined;
+				let stubEntry: AgentAttachEntry | undefined;
+				if (rawEntry && typeof rawEntry.id === "string" && typeof rawEntry.type === "string") {
+					const rawEntryJson = JSON.stringify(rawEntry);
+					stubEntry = makeOversizedEntryStub(
+						rawEntry.id,
+						rawEntry.type,
+						typeof rawEntry.parentId === "string" ? rawEntry.parentId : null,
+						rawEntryJson,
+						Buffer.byteLength(rawEntryJson, "utf8"),
+					);
+				}
+				const rawMsg = safeEvent.message && typeof safeEvent.message === "object"
+					? (safeEvent.message as { role?: unknown })
+					: undefined;
+				safeEvent = {
+					type: safeEvent.type,
+					agentId: session.record.agentId,
+					...(stubEntry ? { entry: stubEntry } : {}),
+					...(typeof rawMsg?.role === "string" ? { message: { role: rawMsg.role } } : {}),
+					...(typeof safeEvent.aborted === "boolean" ? { aborted: safeEvent.aborted } : {}),
 				};
 			}
 			frame = {
 				type: "agent.event",
 				agentId: session.record.agentId,
 				generation: session.record.generation,
-				seq,
+				seq: nextSeq,
 				event: safeEvent,
 			};
 			wireBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
 			if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
+				// Emit a compact resync/truncation marker carrying `nextSeq` so sequence numbers stay contiguous
+				// without silently dropping frames and creating sequence gaps on attached peers.
+				safeEvent = {
+					type: "event_truncated",
+					agentId: session.record.agentId,
+					originalType,
+					byteLength: originalBytes,
+					resync: true,
+					...(session.record.leafId ? { leafId: session.record.leafId } : {}),
+				};
+				frame = {
+					type: "agent.event",
+					agentId: session.record.agentId,
+					generation: session.record.generation,
+					seq: nextSeq,
+					event: safeEvent,
+				};
+				wireBytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
 				this.#options.log(
-					`dropped oversized agent.event (${safeEvent.type}, ${wireBytes} bytes > ${MAX_AGENT_EVENT_WIRE_BYTES}) for ${session.record.agentId} to protect shared E2E channel`,
+					`truncated oversized agent.event (${originalType}, ${originalBytes} bytes > ${MAX_AGENT_EVENT_WIRE_BYTES}) for ${session.record.agentId} to protect shared E2E channel`,
 				);
-				return;
+				if (wireBytes > MAX_AGENT_EVENT_WIRE_BYTES) {
+					return;
+				}
 			}
 		}
+		session.eventSeq = nextSeq;
 		for (const peer of session.attachments) {
 			if (!peer.closed) peer.send(frame);
 		}
@@ -3416,6 +3594,68 @@ export class AgentManager {
 		if (added) this.#scheduleCatalogFlush();
 	}
 
+	#prepareAttachReplyMeta(
+		session: ManagedSession,
+		leafId: string | null,
+		pendingRequests: PendingAgentUIRequest[],
+	): {
+		agent?: AgentInfo;
+		availableCommands?: AgentSlashCommand[];
+		shellBytes: number;
+	} {
+		const measureShell = (agent: AgentInfo | undefined, availableCommands: AgentSlashCommand[] | undefined): number =>
+			REPLY_WRAPPER_OVERHEAD_BYTES +
+			utf8Length(
+				JSON.stringify({
+					generation: session.record.generation,
+					sessionId: session.record.sessionId,
+					leafId,
+					entries: [],
+					hasMoreBefore: false,
+					resync: false,
+					runState: session.record.runState,
+					pendingRequests,
+					...(agent ? { agent } : {}),
+					...(availableCommands ? { availableCommands } : {}),
+				}),
+			);
+
+		let agent: AgentInfo | undefined = this.#info(session);
+		let availableCommands = session.availableCommands;
+		const shellSoftTarget = MAX_AGENT_REPLY_WIRE_BYTES - ATTACH_MIN_ENTRIES_HEADROOM_BYTES;
+		let shellBytes = measureShell(agent, availableCommands);
+
+		// Avoid duplicating large `pendingRequests` inside `agent` when metadata would crowd entries;
+		// both N and N-1 Web clients overwrite `agent.pendingRequests` from top-level `pendingRequests`.
+		if (shellBytes > shellSoftTarget && pendingRequests.length > 0 && agent.pendingRequests.length > 0) {
+			agent = { ...agent, pendingRequests: [] };
+			shellBytes = measureShell(agent, availableCommands);
+		}
+		if (shellBytes > shellSoftTarget) {
+			const agentBytes = utf8Length(JSON.stringify(agent));
+			const maxAgentBytes = Math.max(4_096, shellSoftTarget - (shellBytes - agentBytes));
+			agent = compactAgentInfo(agent, maxAgentBytes);
+			shellBytes = measureShell(agent, availableCommands);
+		}
+		if (shellBytes > shellSoftTarget && availableCommands) {
+			availableCommands = undefined;
+			shellBytes = measureShell(agent, availableCommands);
+		}
+		if (shellBytes > MAX_AGENT_REPLY_WIRE_BYTES && agent) {
+			agent = compactAgentInfo(agent, 2_048);
+			shellBytes = measureShell(agent, availableCommands);
+		}
+		if (shellBytes > MAX_AGENT_REPLY_WIRE_BYTES && agent) {
+			agent = undefined;
+			shellBytes = measureShell(agent, availableCommands);
+		}
+		return {
+			...(agent ? { agent } : {}),
+			...(availableCommands ? { availableCommands } : {}),
+			shellBytes,
+		};
+	}
+
 	async attach(
 		peer: AgentPeer,
 		params: { agentId: string; afterEntryId?: string; limit?: number },
@@ -3428,20 +3668,32 @@ export class AgentManager {
 		resync: boolean;
 		runState: AgentRunState;
 		pendingRequests: PendingAgentUIRequest[];
-		agent: AgentInfo;
+		agent?: AgentInfo;
 		availableCommands?: AgentSlashCommand[];
 	}> {
 		const session = this.#requireAgent(params.agentId);
 		const limit = Math.min(Math.max(1, params.limit ?? 200), LIMITS.maxAgentPageLimit);
+		const pendingRequests = [...session.pendingRequests.values()];
 		let entries: AgentAttachEntry[] = [];
 		let hasMoreBefore = false;
 		let resync = false;
 		let latestLeaf = session.record.leafId ?? null;
 
+		const estimatedMeta = this.#prepareAttachReplyMeta(session, latestLeaf, pendingRequests);
+		if (estimatedMeta.shellBytes > MAX_AGENT_REPLY_WIRE_BYTES) {
+			throw new NodeError(
+				"too_large",
+				`agent.attach reply metadata exceeds wire budget (${estimatedMeta.shellBytes} > ${MAX_AGENT_REPLY_WIRE_BYTES})`,
+			);
+		}
+		// Reserve a small slack for leafId / sessionName / sessionModes updates discovered during index read.
+		const estimatedEntriesBudget = Math.max(0, MAX_AGENT_REPLY_WIRE_BYTES - estimatedMeta.shellBytes - 2_048);
+
 		if (session.record.sessionFile) {
 			const result = await readSessionBranchSliceAsync(session.record.sessionFile, session.record.leafId, {
 				limit,
 				...(params.afterEntryId !== undefined ? { afterEntryId: params.afterEntryId } : {}),
+				maxEntriesBytes: estimatedEntriesBudget,
 			});
 			this.#indexLineageFromIndex(result.index);
 			latestLeaf = result.branch.at(-1)?.id ?? session.record.leafId ?? null;
@@ -3466,9 +3718,8 @@ export class AgentManager {
 			resync = true;
 		}
 
-		session.attachments.add(peer);
-
-		return {
+		const finalMeta = this.#prepareAttachReplyMeta(session, latestLeaf, pendingRequests);
+		const buildReply = () => ({
 			generation: session.record.generation,
 			sessionId: session.record.sessionId,
 			leafId: latestLeaf,
@@ -3476,10 +3727,31 @@ export class AgentManager {
 			hasMoreBefore,
 			resync,
 			runState: session.record.runState,
-			pendingRequests: [...session.pendingRequests.values()],
-			agent: this.#info(session),
-			...(session.availableCommands ? { availableCommands: session.availableCommands } : {}),
-		};
+			pendingRequests,
+			...(finalMeta.agent ? { agent: finalMeta.agent } : {}),
+			...(finalMeta.availableCommands ? { availableCommands: finalMeta.availableCommands } : {}),
+		});
+
+		let reply = buildReply();
+		let wireBytes = REPLY_WRAPPER_OVERHEAD_BYTES + utf8Length(JSON.stringify(reply));
+		while (wireBytes > MAX_AGENT_REPLY_WIRE_BYTES && entries.length > 0) {
+			entries = entries.slice(1);
+			hasMoreBefore = true;
+			if (params.afterEntryId !== undefined) resync = true;
+			reply = buildReply();
+			wireBytes = REPLY_WRAPPER_OVERHEAD_BYTES + utf8Length(JSON.stringify(reply));
+		}
+		if (wireBytes > MAX_AGENT_REPLY_WIRE_BYTES) {
+			throw new NodeError(
+				"too_large",
+				`agent.attach reply exceeds wire budget (${wireBytes} > ${MAX_AGENT_REPLY_WIRE_BYTES})`,
+			);
+		}
+
+		// Commit peer attachment strictly AFTER reply assembly & budget verification so an oversized
+		// or failed attach never leaves a ghost attachment behind.
+		session.attachments.add(peer);
+		return reply;
 	}
 
 	async entries(params: { agentId: string; beforeEntryId: string; limit: number }): Promise<{
@@ -3493,19 +3765,52 @@ export class AgentManager {
 		if (!session.record.sessionFile) {
 			throw new NodeError("not_found", `entry ${params.beforeEntryId} not found in session ${session.record.sessionId}`);
 		}
+		const baseShellBytes =
+			REPLY_WRAPPER_OVERHEAD_BYTES +
+			utf8Length(
+				JSON.stringify({
+					generation: session.record.generation,
+					sessionId: session.record.sessionId,
+					entries: [],
+					hasMoreBefore: false,
+				}),
+			);
+		const maxEntriesBytes = Math.max(0, MAX_AGENT_REPLY_WIRE_BYTES - baseShellBytes);
 		const result = await readSessionBranchSliceAsync(session.record.sessionFile, session.record.leafId, {
 			limit,
 			beforeEntryId: params.beforeEntryId,
+			maxEntriesBytes,
 		});
 		if (!result.branch.some((item) => item.id === params.beforeEntryId)) {
 			throw new NodeError("not_found", `entry ${params.beforeEntryId} not found in session ${session.record.sessionId}`);
 		}
-		return {
+		let entries = result.entries;
+		let hasMoreBefore = result.hasMoreBefore;
+		let reply = {
 			generation: session.record.generation,
 			sessionId: session.record.sessionId,
-			entries: result.entries,
-			hasMoreBefore: result.hasMoreBefore,
+			entries,
+			hasMoreBefore,
 		};
+		let wireBytes = REPLY_WRAPPER_OVERHEAD_BYTES + utf8Length(JSON.stringify(reply));
+		while (wireBytes > MAX_AGENT_REPLY_WIRE_BYTES && entries.length > 0) {
+			entries = entries.slice(1);
+			hasMoreBefore = true;
+			reply = {
+				generation: session.record.generation,
+				sessionId: session.record.sessionId,
+				entries,
+				hasMoreBefore,
+			};
+			wireBytes = REPLY_WRAPPER_OVERHEAD_BYTES + utf8Length(JSON.stringify(reply));
+		}
+		if (wireBytes > MAX_AGENT_REPLY_WIRE_BYTES) {
+			throw new NodeError(
+				"too_large",
+				`agent.entries reply exceeds wire budget (${wireBytes} > ${MAX_AGENT_REPLY_WIRE_BYTES})`,
+			);
+		}
+		return reply;
 	}
 
 	async entryRead(params: { agentId: string; entryId: string; offset: number; length: number }): Promise<{
@@ -3524,7 +3829,27 @@ export class AgentManager {
 		if (!session.record.sessionFile || !existsSync(session.record.sessionFile)) {
 			throw new NodeError("not_found", `session file not found for agent ${params.agentId}`);
 		}
-		const chunk = await readSessionEntryChunkAsync(session.record.sessionFile, params.entryId, params.offset, params.length);
+		const shellBytes =
+			REPLY_WRAPPER_OVERHEAD_BYTES +
+			utf8Length(
+				JSON.stringify({
+					entryId: params.entryId,
+					offset: params.offset,
+					byteLength: MAX_SESSION_JSONL_LINE_BYTES,
+					data: "",
+					encoding: "utf8",
+					eof: false,
+				}),
+			);
+		// `shellBytes` already includes the 2 quote bytes of `"data":""`, so add 2 back for `JSON.stringify(data)`.
+		const maxSerializedDataBytes = Math.max(1_024, MAX_AGENT_REPLY_WIRE_BYTES - shellBytes + 2);
+		const chunk = await readSessionEntryChunkAsync(
+			session.record.sessionFile,
+			params.entryId,
+			params.offset,
+			params.length,
+			{ maxSerializedDataBytes },
+		);
 		if (!chunk) throw new NodeError("not_found", `entry ${params.entryId} not found`);
 		return {
 			entryId: params.entryId,
@@ -3657,7 +3982,9 @@ export class AgentManager {
 			(reqId) => ({ type: "command", reqId, command }),
 			{ command: command.type, timeoutError: `agent command ${command.type} timed out` },
 		);
-		return { response, agent: this.#info(session) };
+		const responseBytes = utf8Length(JSON.stringify(response));
+		const maxAgentBytes = Math.max(2_048, MAX_AGENT_REPLY_WIRE_BYTES - REPLY_WRAPPER_OVERHEAD_BYTES - responseBytes - 64);
+		return { response, agent: compactAgentInfo(this.#info(session), maxAgentBytes) };
 	}
 
 	respond(agentId: string, requestId: string, response: AgentUIResponse): AgentInfo {

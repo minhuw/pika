@@ -617,25 +617,30 @@ export class NodesClient {
 		const channel = this.channel(node);
 		if (!this.capabilities(node).has("agent")) {
 			entry.rawAgents = [];
+			entry.agentsTruncated = false;
 			reprojectAgents(entry);
 			if (channel && entry.channel === channel) entry.agentsListedBy = channel;
 			this.#emit();
 			return;
 		}
-		const { agents } = await this.#request(node, (current) =>
+		const { agents, truncated } = await this.#request(node, (current) =>
 			current.request("agent.list", includeArchived ? { includeArchived: true } : {}),
 		);
+		const isTruncated = truncated === true;
 		const cleanedAgents = agents.map(cleanAgent);
 		const prevRunStateById = new Map(entry.rawAgents.map((a) => [a.agentId, a.runState] as const));
 		for (const agent of cleanedAgents) {
 			maybeResetPrewarmCooldown(entry, agent.agentId, prevRunStateById.get(agent.agentId), agent.runState);
 		}
 		entry.rawAgents = cleanedAgents;
-		const keepStreamIds = new Set<string>();
-		for (const agent of cleanedAgents) keepStreamIds.add(agent.agentId);
-		for (const id of entry.pendingSpawns.keys()) keepStreamIds.add(id);
-		for (const id of entry.activeAgentAttachments) keepStreamIds.add(id);
-		this.#streamStore.pruneNodeAgents(node, keepStreamIds);
+		entry.agentsTruncated = isTruncated;
+		if (!isTruncated) {
+			const keepStreamIds = new Set<string>();
+			for (const agent of cleanedAgents) keepStreamIds.add(agent.agentId);
+			for (const id of entry.pendingSpawns.keys()) keepStreamIds.add(id);
+			for (const id of entry.activeAgentAttachments) keepStreamIds.add(id);
+			this.#streamStore.pruneNodeAgents(node, keepStreamIds);
+		}
 
 		const streamNotifiers: Array<(() => void) | null> = [];
 		for (const agent of cleanedAgents) {

@@ -3,7 +3,7 @@ import {
 	finishClientHandshake,
 	fingerprint,
 	fromBase64Url,
-	LIMITS,
+	maxInnerJsonForFrame,
 	parseChannelBody,
 	parseJson,
 	parseNodeMessage,
@@ -75,6 +75,18 @@ export interface ChannelOptions {
 /** The ids of every inner request; unique among the channel's open requests. */
 let requestIds = 0;
 
+function makeAbortError(reason?: unknown): Error {
+	if (reason instanceof Error && reason.name === "AbortError") return reason;
+	const message = typeof reason === "string" && reason.length > 0 ? reason : "The request was aborted";
+	if (typeof DOMException === "function") {
+		const domError = new DOMException(message, "AbortError");
+		if (domError instanceof Error) return domError;
+	}
+	const error = new Error(message);
+	error.name = "AbortError";
+	return error;
+}
+
 /**
  * One end-to-end channel to a node (NODE.md §3): the signed handshake over `route`, then AES-256-GCM records carrying
  * the inner messages of §4. Every failure closes the channel with its code; nothing is retried here.
@@ -137,22 +149,60 @@ export class NodeChannel {
 
 	/** One request and its reply's `result`; rejects with `NodeRequestError` or `ChannelClosed`. */
 	request<K extends RequestType>(type: K, params: Requests[K]): Promise<Results[K]> {
-		return this.requestWithId(type, params).then((res) => res.result);
+		return this.requestCancelable(type, params).promise;
 	}
 
 	/** One request returning both its `result` and its sealed E2E `requestId` for diagnostics correlation. */
 	requestWithId<K extends RequestType>(type: K, params: Requests[K]): Promise<{ result: Results[K]; requestId: string }> {
+		const { requestId, promise } = this.requestCancelable(type, params);
+		return promise.then((result) => ({ result, requestId }));
+	}
+
+	/**
+	 * One request returning `{ requestId, promise }` immediately. When `signal` aborts, `promise` rejects once with an
+	 * `AbortError` and any late reply for `requestId` is ignored cleanly without disturbing the channel.
+	 */
+	requestCancelable<K extends RequestType>(
+		type: K,
+		params: Requests[K],
+		signal?: AbortSignal,
+	): { requestId: string; promise: Promise<Results[K]> } {
 		const id = `r${++requestIds}`;
-		return new Promise<{ result: Results[K]; requestId: string }>((resolve, reject) => {
+		if (signal?.aborted) {
+			return { requestId: id, promise: Promise.reject(makeAbortError(signal.reason)) };
+		}
+		const promise = new Promise<Results[K]>((resolve, reject) => {
+			let settled = false;
+			const cleanup = () => {
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const settleResolve = (result: unknown) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(result as Results[K]);
+			};
+			const settleReject = (error: Error) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(error);
+			};
+			const onAbort = () => {
+				this.#requests.delete(id);
+				settleReject(makeAbortError(signal?.reason));
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
 			this.#requests.set(id, {
-				resolve: (result) => resolve({ result: result as Results[K], requestId: id }),
-				reject,
+				resolve: settleResolve,
+				reject: settleReject,
 			});
 			this.#seal({ type, id, ...params }).catch((error: unknown) => {
 				this.#requests.delete(id);
-				reject(error instanceof Error ? error : new Error(String(error)));
+				settleReject(error instanceof Error ? error : new Error(String(error)));
 			});
 		});
+		return { requestId: id, promise };
 	}
 
 	/** A message without a reply (`term.input`, `term.resize`). */
@@ -172,7 +222,8 @@ export class NodeChannel {
 		const session = this.#session;
 		if (state.kind !== "ready" || !session) return Promise.reject(new ChannelClosed(state.kind === "closed" ? state.code : "not_ready"));
 		const text = JSON.stringify(message);
-		if (utf8Length(text) > LIMITS.maxRecordBytes) return Promise.reject(new ChannelError("too_large", "message over the record limit"));
+		const maxInnerBytes = maxInnerJsonForFrame(this.route.maxFrameBytes?.());
+		if (utf8Length(text) > maxInnerBytes) return Promise.reject(new ChannelError("too_large", "message over the frame limit"));
 		const sealed = session.seal(text);
 		const sent = this.#outbox.then(async () => {
 			const rec = await sealed;

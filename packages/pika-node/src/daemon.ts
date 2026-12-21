@@ -13,7 +13,9 @@ import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
 	LIMITS,
+	maxInnerJsonForFrame,
 	parseClientMessage,
+	producerJsonBudgetForFrame,
 	PROTOCOL_VERSION,
 	SETUP_ENV,
 	SETUP_ROLE,
@@ -64,6 +66,8 @@ export interface Peer {
 	readonly clientFingerprint?: string;
 	readonly clientLabel?: string;
 	readonly role?: ClientRole;
+	/** Optional effective pre-seal inner JSON UTF-8 byte ceiling for this peer's transport. */
+	maxInnerJsonBytes?(): number;
 	send(message: NodeMessage): void;
 	/** Bytes handed to the transport but not yet written out (for channels: sealing plus the server socket's buffer). */
 	buffered(): number;
@@ -116,6 +120,7 @@ export interface DaemonOptions {
 	nodeName?: () => string | undefined;
 	lastHubPongAt?: () => number;
 	rttMs?: () => number | undefined;
+	maxFrameBytes?: () => number | undefined;
 	onClientsChanged?: (removedFingerprint?: string) => void;
 	log?: (line: string) => void;
 	account?: Account;
@@ -153,6 +158,17 @@ const ADMIN_ONLY_REQUESTS = new Set<Request["type"]>([
 	"node.upgrade",
 ]);
 
+const RTC_TERM_ALLOWED_TYPES = new Set<string>(["term.attach", "term.input", "term.resize", "term.detach"]);
+
+function clampUtf8Text(text: string, maxBytes: number): string {
+	if (maxBytes <= 0 || text.length === 0) return "";
+	if (utf8Length(text) <= maxBytes) return text;
+	const buf = Buffer.from(text, "utf8");
+	let end = Math.min(buf.length, maxBytes);
+	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+	return buf.subarray(0, end).toString("utf8");
+}
+
 function mapNotFound<T>(fn: () => T): T {
 	try {
 		return fn();
@@ -186,6 +202,7 @@ export class Daemon {
 	#cwdPoll: Promise<void> | undefined;
 	#lingerStatus: LingerStatus;
 	#upgradeInFlight = false;
+	#transportMaxFrameBytes: number | undefined;
 	onTerminalsChanged: () => void = () => {};
 
 	constructor(options: DaemonOptions) {
@@ -199,6 +216,7 @@ export class Daemon {
 			uploads: this.paths.uploads,
 			nodeHome: this.paths.home,
 			userHome: this.account.home,
+			maxJsonBytes: (peer) => this.effectiveProducerBudget(peer),
 			log: this.#log,
 		});
 
@@ -210,6 +228,7 @@ export class Daemon {
 			nodeHome: this.paths.home,
 			uploadsDir: this.paths.uploads,
 			userHome: this.account.home,
+			maxJsonBytes: () => this.effectiveProducerBudget(),
 			log: this.#log,
 		});
 
@@ -247,6 +266,7 @@ export class Daemon {
 			nodeId: () => this.#options.nodeId?.() ?? "local",
 			nodeName: () => this.#options.nodeName?.(),
 			userHome: this.account.home,
+			maxJsonBytes: () => this.effectiveProducerBudget(),
 			log: this.#log,
 			...options.botOptions,
 		});
@@ -298,6 +318,29 @@ export class Daemon {
 	}
 	get liveTerminals(): number {
 		return [...this.#terminals.values()].filter((t) => !t.terminal.exited).length;
+	}
+
+	/** Records the active server WS `welcome.limits.maxFrameBytes` observed by `Link`. */
+	setTransportMaxFrameBytes(maxFrameBytes: number | undefined): void {
+		this.#transportMaxFrameBytes = maxFrameBytes;
+	}
+
+	/** Effective pre-seal inner UTF-8 JSON ceiling for `peer` (or active server link / 1 MiB default). */
+	effectiveMaxInnerJson(peer?: Peer): number {
+		const peerMax = peer?.maxInnerJsonBytes?.();
+		if (typeof peerMax === "number" && Number.isFinite(peerMax) && peerMax > 0) {
+			return peerMax;
+		}
+		return maxInnerJsonForFrame(this.#transportMaxFrameBytes ?? this.#options.maxFrameBytes?.());
+	}
+
+	/** Target serialized inner UTF-8 JSON budget for daemon producers (`<= 700 KiB` for 1 MiB server frames). */
+	effectiveProducerBudget(peer?: Peer): number {
+		const peerMax = peer?.maxInnerJsonBytes?.();
+		if (typeof peerMax === "number" && Number.isFinite(peerMax) && peerMax > 0) {
+			return Math.min(LIMITS.maxProducerJsonBytes, Math.max(0, peerMax - 60 * KiB));
+		}
+		return producerJsonBudgetForFrame(this.#transportMaxFrameBytes ?? this.#options.maxFrameBytes?.());
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -476,7 +519,21 @@ export class Daemon {
 		const request = message;
 		void (async () => {
 			try {
-				return { type: "reply", id: request.id, result: await this.#request(peer, request) } as NodeMessage;
+				const reply: NodeMessage = { type: "reply", id: request.id, result: await this.#request(peer, request) };
+				const maxBytes = this.effectiveMaxInnerJson(peer);
+				const replyBytes = utf8Length(JSON.stringify(reply));
+				if (replyBytes > maxBytes) {
+					this.#log(`request ${request.type} reply exceeded max inner JSON (${replyBytes} > ${maxBytes} bytes); substituting too_large`);
+					return {
+						type: "reply",
+						id: request.id,
+						error: {
+							code: "too_large",
+							message: `${request.type} reply exceeds ${maxBytes} bytes (${replyBytes} bytes)`,
+						},
+					} as NodeMessage;
+				}
+				return reply;
 			} catch (error) {
 				const failure = asNodeError(error);
 				if (failure.code === "io" && !(error instanceof NodeError))
@@ -505,15 +562,10 @@ export class Daemon {
 			case "term.create":
 				return { terminal: this.#announce(peer, this.create(request, peer)) };
 			case "term.list":
-				return {
-					terminals: [...this.#terminals.values()]
-						.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1))
-						.map((pty) => this.#info(pty)),
-				};
+				return this.#listTerminals(peer, request.id);
 			case "term.attach": {
 				const pty = this.#terminal(request.terminalId);
-				const snapshot = await this.#attach(pty, peer);
-				return { terminal: this.#info(pty), snapshot, writerEpoch: pty.deduper.assignEpoch(this.#clientKey(peer)) };
+				return await this.#attach(pty, peer, request.id);
 			}
 			case "term.detach":
 				this.#terminal(request.terminalId).attachments.delete(peer);
@@ -639,7 +691,7 @@ export class Daemon {
 
 			// Native Pika Bots (`docs/specs/BOTS.md` §6.2)
 			case "bot.list":
-				return this.bots.list();
+				return this.bots.list(this.effectiveProducerBudget(peer));
 			case "bot.sync":
 				return await this.bots.sync(request);
 			case "bot.run.trigger":
@@ -647,17 +699,17 @@ export class Daemon {
 			case "bot.run.stop":
 				return this.bots.stopRun(request);
 			case "bot.runs.list":
-				return this.bots.listRuns(request);
+				return this.bots.listRuns(request, this.effectiveProducerBudget(peer));
 			case "bot.needs.list":
-				return this.bots.listNeeds(request);
+				return this.bots.listNeeds(request, this.effectiveProducerBudget(peer));
 			case "bot.needs.resolve":
 				return await this.bots.resolveNeed(request);
 			case "bot.memory.read":
 				return this.bots.readMemory(request);
 			case "bot.memory.write":
-				return await this.bots.writeMemory(request);
+				return await this.bots.writeMemory(request, this.effectiveProducerBudget(peer));
 			case "bot.memory.undo":
-				return await this.bots.undoMemory(request);
+				return await this.bots.undoMemory(request, this.effectiveProducerBudget(peer));
 
 			// Models & provider auth (RFC-004 §3.3.3, admin-only)
 			case "models.status":
@@ -776,12 +828,66 @@ export class Daemon {
 		}
 	}
 
-	/** Handles `pika-term/1` DataChannel frames (same `term.attach`, `term.input`, `term.resize`, `term.detach` semantics + dedupe). */
+	/** Handles `pika-term/1` DataChannel frames, restricted strictly to documented terminal ops (`NODE.md`). */
 	#handleRtcTerminalData(rtcPeer: RtcPeer, rtcId: string, data: Buffer): void {
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(data.toString("utf8"));
 		} catch {
+			return;
+		}
+		const sendRtcTermMessage = (msg: NodeMessage): void => {
+			if (!rtcPeer.closed) {
+				this.rtc.sendChannelData(rtcId, "pika-term/1", Buffer.from(JSON.stringify(msg), "utf8"), false);
+			}
+		};
+		const checked = parseClientMessage(parsed);
+		if (!checked.ok) {
+			if (checked.type && !RTC_TERM_ALLOWED_TYPES.has(checked.type)) {
+				sendRtcTermMessage(
+					checked.id
+						? {
+								type: "reply",
+								id: checked.id,
+								error: { code: "unsupported", message: `${checked.type} is not allowed on pika-term/1` },
+							}
+						: {
+								type: "error",
+								code: "unsupported",
+								message: `${checked.type} is not allowed on pika-term/1`,
+							},
+				);
+				return;
+			}
+			if (checked.id) {
+				const code = checked.reason === "unknown" ? "unsupported" : "invalid";
+				sendRtcTermMessage({
+					type: "reply",
+					id: checked.id,
+					error: {
+						code,
+						message: checked.reason === "unknown" ? `unknown request ${checked.type ?? ""}`.trim() : `invalid ${checked.type} parameters`,
+					},
+				});
+			} else if (checked.reason === "invalid") {
+				sendRtcTermMessage({ type: "error", code: "invalid", message: `invalid ${checked.type} message` });
+			}
+			return;
+		}
+		if (!RTC_TERM_ALLOWED_TYPES.has(checked.message.type)) {
+			sendRtcTermMessage(
+				"id" in checked.message
+					? {
+							type: "reply",
+							id: checked.message.id,
+							error: { code: "unsupported", message: `${checked.message.type} is not allowed on pika-term/1` },
+						}
+					: {
+							type: "error",
+							code: "unsupported",
+							message: `${checked.message.type} is not allowed on pika-term/1`,
+						},
+			);
 			return;
 		}
 		let termPeer = this.#rtcTermPeers.get(rtcId);
@@ -795,8 +901,9 @@ export class Daemon {
 				get closed() {
 					return rtcPeer.closed;
 				},
+				maxInnerJsonBytes: () => this.effectiveMaxInnerJson(),
 				send: (msg) => {
-					this.rtc.sendChannelData(rtcId, "pika-term/1", Buffer.from(JSON.stringify(msg), "utf8"), false);
+					sendRtcTermMessage(msg);
 				},
 				buffered: () => this.rtc.buffered(rtcId),
 			};
@@ -912,6 +1019,45 @@ export class Daemon {
 			...(pty.placed ? { checkoutId: pty.placed.checkoutId, worktreePath: pty.placed.worktreePath } : {}),
 			...(pty.role ? { role: pty.role } : {}),
 		};
+	}
+
+	#compactTerminalArgv(info: TerminalInfo): TerminalInfo {
+		const rawFirst = info.argv[0] ?? "";
+		const first = utf8Length(rawFirst) > 256 ? `${clampUtf8Text(rawFirst, 253)}...` : rawFirst;
+		const argv = info.argv.length > 1 ? [first, "..."] : [first];
+		return { ...info, argv };
+	}
+
+	#listTerminals(peer: Peer, requestId: string): { terminals: TerminalInfo[]; truncated?: true } {
+		const budget = this.effectiveProducerBudget(peer);
+		const sorted = [...this.#terminals.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1));
+		const envelopeBytes = utf8Length(
+			JSON.stringify({ type: "reply", id: requestId, result: { terminals: [], truncated: true } }),
+		);
+		const terminals: TerminalInfo[] = [];
+		let totalBytes = envelopeBytes;
+		let truncated = false;
+		for (const pty of sorted) {
+			const sep = terminals.length > 0 ? 1 : 0;
+			let info = this.#info(pty);
+			let itemBytes = utf8Length(JSON.stringify(info)) + sep;
+			if (totalBytes + itemBytes > budget) {
+				const compacted = this.#compactTerminalArgv(info);
+				const compactedBytes = utf8Length(JSON.stringify(compacted)) + sep;
+				if (totalBytes + compactedBytes <= budget) {
+					info = compacted;
+					itemBytes = compactedBytes;
+					truncated = true;
+				} else {
+					truncated = true;
+					break;
+				}
+			}
+			totalBytes += itemBytes;
+			terminals.push(info);
+		}
+		if (terminals.length < sorted.length) truncated = true;
+		return truncated ? { terminals, truncated: true } : { terminals };
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -1030,22 +1176,55 @@ export class Daemon {
 	// -----------------------------------------------------------------------------------------------------------
 	// Attachments and backpressure
 
-	async #attach(pty: Pty, peer: Peer): Promise<Snapshot> {
+	async #attach(
+		pty: Pty,
+		peer: Peer,
+		requestId: string,
+	): Promise<{ terminal: TerminalInfo; snapshot: Snapshot; writerEpoch: number }> {
+		const existed = pty.attachments.has(peer);
 		let attachment = pty.attachments.get(peer);
+		const prevMode = attachment?.mode;
 		if (!attachment) {
 			attachment = { peer, queue: [], head: 0, queuedBytes: 0, mode: "snapshotting", minSeq: 1 };
 			pty.attachments.set(peer, attachment);
 		}
 		attachment.mode = "snapshotting";
+		const rollback = () => {
+			if (!existed) {
+				if (pty.attachments.get(peer) === attachment) pty.attachments.delete(peer);
+			} else if (prevMode && pty.attachments.get(peer) === attachment) {
+				attachment.mode = prevMode;
+				if (prevMode === "live") this.#pump(pty, attachment);
+			}
+		};
 		let snapshot: Snapshot;
 		try {
 			snapshot = await pty.terminal.snapshot();
 		} catch (error) {
-			pty.attachments.delete(peer);
+			rollback();
 			throw new NodeError("too_large", (error as Error).message);
 		}
-		setImmediate(() => this.#resume(pty, attachment, snapshot));
-		return snapshot;
+		const terminal = this.#info(pty);
+		const maxBytes = this.effectiveMaxInnerJson(peer);
+		const probeBytes = utf8Length(
+			JSON.stringify({
+				type: "reply",
+				id: requestId,
+				result: { terminal, snapshot, writerEpoch: Number.MAX_SAFE_INTEGER },
+			}),
+		);
+		if (probeBytes > maxBytes) {
+			rollback();
+			throw new NodeError("too_large", `term.attach reply exceeds ${maxBytes} bytes (${probeBytes} bytes)`);
+		}
+		const writerEpoch = pty.deduper.assignEpoch(this.#clientKey(peer));
+		const result = { terminal, snapshot, writerEpoch };
+		setImmediate(() => {
+			if (!peer.closed && pty.attachments.get(peer) === attachment) {
+				this.#resume(pty, attachment, snapshot);
+			}
+		});
+		return result;
 	}
 
 	#resume(pty: Pty, attachment: Attachment, snapshot: Snapshot): void {
@@ -1099,7 +1278,15 @@ export class Daemon {
 			pty.terminal.snapshot().then(
 				(snapshot) => {
 					if (peer.closed || pty.attachments.get(peer) !== attachment) return;
-					peer.send({ type: "term.snapshot", terminalId: pty.id, snapshot });
+					const msg: NodeMessage = { type: "term.snapshot", terminalId: pty.id, snapshot };
+					const maxBytes = this.effectiveMaxInnerJson(peer);
+					if (utf8Length(JSON.stringify(msg)) > maxBytes) {
+						this.#log(`terminal ${pty.id}: resync snapshot exceeds max inner JSON (${maxBytes} bytes)`);
+						pty.attachments.delete(peer);
+						peer.send({ type: "error", code: "too_large", message: "terminal snapshot exceeds transport frame limit", terminalId: pty.id });
+						return;
+					}
+					peer.send(msg);
 					this.#resume(pty, attachment, snapshot);
 				},
 				(error: Error) => {

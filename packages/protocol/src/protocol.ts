@@ -12,8 +12,13 @@ const KiB = 1024;
 const MiB = 1024 * KiB;
 
 export const LIMITS = {
+	/** Legacy outer WS payload limit kept at 2 MiB for backward compatibility; shipped servers enforce `1 MiB` (`NODE_MAX_FRAME_BYTES`) advertised in `welcome.limits.maxFrameBytes`. */
 	maxFrameBytes: 2 * MiB,
 	maxRecordBytes: 1 * MiB,
+	/** Default pre-seal inner UTF-8 JSON ceiling for `1 MiB` server frames (`778,240` B; dynamic ceiling is `maxInnerJsonForFrame`). */
+	maxChannelJsonBytes: 760 * KiB,
+	/** Default serialized inner UTF-8 JSON budget for daemon producers (`716,800` B; dynamic budget is `producerJsonBudgetForFrame`). */
+	maxProducerJsonBytes: 700 * KiB,
 	maxRecords: 2 ** 32,
 	maxOutputChunkBytes: 64 * KiB,
 	maxInputBytes: 64 * KiB,
@@ -68,6 +73,24 @@ export const LIMITS = {
 	/** Shortest client fingerprint prefix `pika-node clients add` accepts, in hex characters. */
 	minFingerprintPrefix: 20,
 } as const;
+
+/**
+ * Maximum inner UTF-8 JSON byte length that can be sealed as an AES-256-GCM `rec` body (16-byte tag,
+ * unpadded base64url) inside a worst-case 135-byte outer routing frame while staying safely below
+ * `maxFrameBytes` (default `1 MiB` = `1_048_576` B → `778_122` B).
+ */
+export function maxInnerJsonForFrame(maxFrameBytes: number = 1 * MiB): number {
+	const frameBytes = Number.isFinite(maxFrameBytes) ? maxFrameBytes : 1 * MiB;
+	return Math.min(LIMITS.maxRecordBytes, Math.max(64 * KiB, Math.floor(((frameBytes - 135) * 3) / 4) - 16 - 8_192));
+}
+
+/**
+ * Target serialized inner UTF-8 JSON byte budget for daemon producers, leaving `60 KiB` of envelope
+ * headroom below `maxInnerJsonForFrame(maxFrameBytes)` and capped at `LIMITS.maxProducerJsonBytes`.
+ */
+export function producerJsonBudgetForFrame(maxFrameBytes: number = 1 * MiB): number {
+	return Math.min(LIMITS.maxProducerJsonBytes, maxInnerJsonForFrame(maxFrameBytes) - 60 * KiB);
+}
 
 /** Timings, mutable so tests can shorten them. */
 export const timing = {
@@ -1594,7 +1617,7 @@ type Empty = Record<never, never>;
 
 export interface Results {
 	"term.create": { terminal: TerminalInfo };
-	"term.list": { terminals: TerminalInfo[] };
+	"term.list": { terminals: TerminalInfo[]; truncated?: boolean };
 	"term.attach": { terminal: TerminalInfo; snapshot: Snapshot; writerEpoch?: number };
 	"term.detach": Empty;
 	"term.kill": Empty;
@@ -1623,7 +1646,7 @@ export interface Results {
 	"bot.sync": { synced: number };
 	"bot.run.trigger": { run: BotRunRecord };
 	"bot.run.stop": { ok: true };
-	"bot.runs.list": { runs: BotRunRecord[] };
+	"bot.runs.list": { runs: BotRunRecord[]; truncated?: boolean };
 	"bot.needs.list": { needs: BotNeedRecord[]; truncated?: boolean };
 	"bot.needs.resolve": { need: BotNeedRecord };
 	"bot.memory.read": BotMemorySnapshot;

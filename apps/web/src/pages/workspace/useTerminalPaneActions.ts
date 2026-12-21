@@ -203,6 +203,7 @@ export function useTerminalPaneActions(params: {
 						spawning: client?.isSpawningAgent(view.info.id, agent.agentId) ?? false,
 					})),
 				Boolean(view.agentsListed),
+				{ truncated: Boolean(view.agentsTruncated) },
 			);
 		}
 	}, [client, snapshot, railNodes, hub]);

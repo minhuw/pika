@@ -498,4 +498,82 @@ describe("Deck client", () => {
 		await send({ type: "agent.event", agentId: "ag-swarm-1", event: { type: "entry_appended", entry: { id: "sw-2", type: "custom", parentId: "sw-1", customType: "swarm-board", data: board(3000, [{ id: "c1", title: "Persisted card", status: "done" }]) } } });
 		expect(cardsOf(threadOf(c, "ag-swarm-1")?.orchestrationState?.board)?.[0]?.status).toBe("done");
 	});
+
+	it("replaces entries cleanly without holes on afterEntryId resync+hasMoreBefore, handles event_truncated catch-up, and propagates agentsTruncated", async () => {
+		const a1 = makeAgent("ag-sync-1", { name: "Sync Worker", cwd: "/home/me/pika", leafId: "e0" });
+		let listTruncated = true;
+		let attachStage = 0;
+		const attachCalls: Array<{ afterEntryId?: string }> = [];
+		const { client: c, send } = await setup({
+			caps: ["agent"],
+			pair: true,
+			onMessage: (m, fake) => {
+				if (!("id" in m)) return;
+				if (m.type === "agent.list") {
+					reply(fake, m.id, { agents: [a1], truncated: listTruncated });
+					return;
+				}
+				if (m.type === "agent.attach") {
+					attachCalls.push({ ...(m.afterEntryId ? { afterEntryId: m.afterEntryId } : {}) });
+					if (attachStage === 0) {
+						attachStage = 1;
+						reply(fake, m.id, attachReply(a1, [{ id: "e0", parentId: null, type: "message", message: { role: "user", content: "start" } }], { leafId: "e0", hasMoreBefore: false, resync: false }));
+					} else if (attachStage === 1) {
+						attachStage = 2;
+						// Simulate delta overflow resync: replaces [e0] cleanly with [e2, e3, e4] + hasMoreBefore: true.
+						reply(
+							fake,
+							m.id,
+							attachReply(
+								{ ...a1, leafId: "e4" },
+								[
+									{ id: "e2", parentId: "e1", type: "message", message: { role: "assistant", content: "two" } },
+									{ id: "e3", parentId: "e2", type: "message", message: { role: "assistant", content: "three" } },
+									{ id: "e4", parentId: "e3", type: "message", message: { role: "assistant", content: "four" } },
+								],
+								{ leafId: "e4", hasMoreBefore: true, resync: true },
+							),
+						);
+					} else {
+						reply(
+							fake,
+							m.id,
+							attachReply(
+								{ ...a1, leafId: "e5" },
+								[{ id: "e5", parentId: "e4", type: "message", message: { role: "assistant", content: "five" } }],
+								{ leafId: "e5", hasMoreBefore: false, resync: false },
+							),
+						);
+					}
+				}
+			},
+		});
+
+		expect(node0(c).agentsListed).toBe(true);
+		expect(node0(c).agentsTruncated).toBe(true);
+
+		listTruncated = false;
+		await c.refreshAgents("node-1");
+		expect(node0(c).agentsTruncated).toBe(false);
+
+		await c.attachAgent("node-1", "ag-sync-1");
+		expect(threadOf(c, "ag-sync-1")?.entries.map((e) => e.id)).toEqual(["e0"]);
+
+		// Delta attach with overflow resync replaces [e0] -> [e2, e3, e4] (no [e0, e2, e3, e4] hole!) and sets hasMoreBefore: true.
+		await c.attachAgent("node-1", "ag-sync-1", { afterEntryId: "e0", force: true });
+		expect(attachCalls[1]).toEqual({ afterEntryId: "e0" });
+		expect(threadOf(c, "ag-sync-1")?.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4"]);
+		expect(threadOf(c, "ag-sync-1")?.hasMoreBefore).toBe(true);
+
+		// Compact event_truncated marker carrying a newer leafId cleanly triggers catch-up attach.
+		await send({
+			type: "agent.event",
+			agentId: "ag-sync-1",
+			generation: 1,
+			seq: 1,
+			event: { type: "event_truncated", agentId: "ag-sync-1", originalType: "custom_blob", byteLength: 800_000, resync: true, leafId: "e5" },
+		}, 30);
+		expect(attachCalls[2]).toEqual({ afterEntryId: "e4" });
+		expect(threadOf(c, "ag-sync-1")?.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4", "e5"]);
+	});
 });

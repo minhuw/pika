@@ -129,6 +129,45 @@ describe("NodeSocket", () => {
 		sockets[0]!.serverClose(1006, "late close");
 		expectStaysSingle("closed");
 	});
+
+	it("captures limits.maxFrameBytes from welcome and propagates it on ChannelRoute", async () => {
+		const sock = makeSocket([500, 1_000]);
+		expect(sock.maxFrameBytes).toBeUndefined();
+
+		sockets[0]!.open();
+		sockets[0]!.receive({
+			type: "welcome",
+			serverVersion: "0.9.0",
+			transportVersion: 2,
+			limits: { heartbeatSeconds: 20, maxFrameBytes: 1_048_576, maxChannels: 16 },
+		});
+		expect(sock.maxFrameBytes).toBe(1_048_576);
+
+		const route1Promise = sock.open("node-1");
+		const openRef1 = (JSON.parse(sockets[0]!.sent[0]!) as { ref: string }).ref;
+		sockets[0]!.receive({ type: "opened", ref: openRef1, channel: "ch-1", node: "node-1" });
+		const route1 = await route1Promise;
+		expect(route1.maxFrameBytes?.()).toBe(1_048_576);
+
+		// Reconnect to a server advertising a different frame ceiling and verify propagation updates.
+		sockets[0]!.serverClose(1006, "restart");
+		vi.advanceTimersByTime(500);
+		expect(sockets).toHaveLength(2);
+		sockets[1]!.open();
+		sockets[1]!.receive({
+			type: "welcome",
+			serverVersion: "0.10.0",
+			transportVersion: 2,
+			limits: { heartbeatSeconds: 20, maxFrameBytes: 524_288, maxChannels: 16 },
+		});
+		expect(sock.maxFrameBytes).toBe(524_288);
+
+		const route2Promise = sock.open("node-1");
+		const openRef2 = (JSON.parse(sockets[1]!.sent[0]!) as { ref: string }).ref;
+		sockets[1]!.receive({ type: "opened", ref: openRef2, channel: "ch-2", node: "node-1" });
+		const route2 = await route2Promise;
+		expect(route2.maxFrameBytes?.()).toBe(524_288);
+	});
 });
 
 describe("NodesClient fatal socket handling", () => {

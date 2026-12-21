@@ -3,7 +3,7 @@ import { menuItems } from "../src/nodes/chrome/Menu";
 import { dropZone, zonePreview } from "../src/nodes/workspace/drop-zone";
 import { buildSplit, type GroupTree, leaves, parseTree, placeBeside, removeLeaf, setRatio, siblingOf } from "../src/nodes/workspace/layout-tree";
 import {
-	activate, activeTab, addTab, closeOthers, closeTab, createWorkspace, diffTab, fileTab, groupOf, groupOrder,
+	activate, activeTab, addTab, agentTab, browserTab, closeOthers, closeTab, createWorkspace, diffTab, fileTab, groupOf, groupOrder,
 	moveTab, pruneTerminals, reopenClosed, restoreWorkspace, setPanes, setPinned, splitTab, storeWorkspace, terminalTab, type Workspace,
 } from "../src/nodes/workspace/model";
 import { placeOpen } from "../src/nodes/workspace/placement";
@@ -216,6 +216,23 @@ describe("a node's workspaces", () => {
 		expect([restored, Object.values(again.layout(P).tabs).map((t) => (t.kind === "terminal" ? `terminal:${t.focused}` : t.id)).sort()]).toEqual([
 			["file:/p/a.ts", "file:/p/b.ts"], ["file:/p/a.ts", "terminal:t1"],
 		]);
+	});
+
+	it("preserves persisted agent and browser tabs without pruning when agent.list is truncated, and resumes pruning once untruncated", () => {
+		const { storage, store } = init();
+		store.revealAgent(P, "ag-persisted");
+		store.update(P, (ws) => addTab(ws, browserTab("ag-browser"), { activate: false }));
+		store.update(P, (ws) => closeTab(addTab(ws, agentTab("ag-closed"), { activate: false }), "agent:ag-closed"));
+
+		const reloaded = openStore(storage);
+		// Truncated agent.list omits ag-persisted and ag-browser, includes ag-live: NEVER prune persisted tabs or closed history!
+		reloaded.reconcileAgents([{ agentId: "ag-live", place: P }], true, { truncated: true });
+		const tabsAfterTruncated = Object.keys(reloaded.layout(P).tabs).sort();
+		expect(tabsAfterTruncated).toEqual(["agent:ag-live", "agent:ag-persisted", "browser:ag-browser"]);
+
+		// Once an untruncated list arrives, absent tabs are pruned normally.
+		reloaded.reconcileAgents([{ agentId: "ag-live", place: P }], true, { truncated: false });
+		expect(Object.keys(reloaded.layout(P).tabs)).toEqual(["agent:ag-live"]);
 	});
 });
 

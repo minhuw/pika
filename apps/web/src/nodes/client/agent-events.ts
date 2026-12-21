@@ -761,6 +761,30 @@ export function applyAgentEvent(ctx: AgentReducerContext, node: string, agentId:
 			structuralChanged = true;
 			break;
 		}
+		case "event_truncated": {
+			if (existing.attached && entry.activeAgentAttachments.has(agentId) && ctx.getChannel(node)) {
+				const expectedLeaf =
+					typeof event.leafId === "string" && event.leafId.length > 0
+						? event.leafId
+						: (rawAgent?.leafId ?? existing.leafId);
+				if (expectedLeaf && !hasEntryId(existing.entries, expectedLeaf)) {
+					entry.agentSyncAttemptedLeaf.delete(agentId);
+					queueMicrotask(() => ctx.maybeCatchUpThread(node, agentId, expectedLeaf));
+				} else if (event.resync === true && !entry.attachingAgents.has(agentId)) {
+					const originalType = typeof event.originalType === "string" ? event.originalType : "";
+					if (
+						originalType === "entry_appended" ||
+						originalType === "message_end" ||
+						originalType === "turn_end" ||
+						originalType === "agent_end" ||
+						originalType === "agent_settled"
+					) {
+						queueMicrotask(() => ctx.resyncRotatedAgent(node, agentId));
+					}
+				}
+			}
+			return;
+		}
 		default:
 			return;
 	}

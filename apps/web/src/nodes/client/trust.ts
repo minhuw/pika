@@ -156,6 +156,7 @@ export function resetRevokedNodeEntry(
 	entry.terminals = [];
 	entry.rawAgents = [];
 	entry.agents = [];
+	entry.agentsTruncated = undefined;
 	entry.agentMutationMeta = new Map();
 	entry.ledger.clear();
 	entry.agentThreads = new Map();
@@ -221,6 +222,7 @@ export function buildNodesSnapshot(params: {
 			const learned = learnedCommands.forNode(info.id);
 			const listed = entry.link.kind === "ready" && entry.listedBy !== undefined && entry.listedBy === entry.channel;
 			const agentsListed = entry.link.kind === "ready" && entry.agentsListedBy !== undefined && entry.agentsListedBy === entry.channel;
+			const agentsTruncated = agentsListed ? Boolean(entry.agentsTruncated) : false;
 			const capabilities = entry.link.kind === "ready" ? getCapabilities(info.id) : undefined;
 			const checkoutsTruncated = entry.checkouts ? Boolean(entry.checkoutsTruncated) : undefined;
 			const botRuns = entry.botRuns.size > 0 ? entry.botRuns : undefined;
@@ -236,6 +238,7 @@ export function buildNodesSnapshot(params: {
 				cached.listed === listed &&
 				cached.view.agents === entry.agents &&
 				cached.agentsListed === agentsListed &&
+				cached.agentsTruncated === agentsTruncated &&
 				cached.view.agentThreads === entry.agentThreads &&
 				cached.view.agentMutationMeta === entry.agentMutationMeta &&
 				cached.learned === learned &&
@@ -265,6 +268,7 @@ export function buildNodesSnapshot(params: {
 				listed,
 				agents: entry.agents,
 				agentsListed,
+				agentsTruncated,
 				agentThreads: entry.agentThreads,
 				agentMutationMeta: entry.agentMutationMeta,
 				...(learned ? { learnedCommands: learned } : {}),
@@ -277,7 +281,7 @@ export function buildNodesSnapshot(params: {
 				...(botRuns ? { botRuns } : {}),
 				...(botNeeds ? { botNeeds } : {}),
 			};
-			entry.cachedView = { sourceInfo: info, view, learned, capabilities, listed, agentsListed };
+			entry.cachedView = { sourceInfo: info, view, learned, capabilities, listed, agentsListed, agentsTruncated };
 			return view;
 		}),
 	};

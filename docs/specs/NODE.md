@@ -47,8 +47,8 @@ Layers, outside in:
 | Socket considered dead after no frame for | 45 s (both sides) |
 | Node `hello` must arrive within | 10 s of the upgrade |
 | Handshake must finish within | 10 s of `open` (node side) |
-| Max WebSocket text frame (routing JSON, incl. ciphertext) | 2 MiB |
-| Max record plaintext (one inner message, UTF-8 JSON) | 1 MiB |
+| Max WebSocket text frame (routing JSON, incl. ciphertext) | 1 MiB (`NODE_MAX_FRAME_BYTES = 1,048,576`, advertised in `welcome.limits.maxFrameBytes`; closed with `4400` at server/edge adapters, `1008` in shared backend fallback) |
+| Max record plaintext (one inner message, UTF-8 JSON) | ≤ 1 MiB crypto record ceiling (`LIMITS.maxRecordBytes`); dynamic pre-seal ceiling `maxInnerJsonForFrame(maxFrameBytes)` (`778,122` B ≈ `760 KiB` for `1 MiB` frames; `LIMITS.maxChannelJsonBytes`) and `≤ 700 KiB` producer budget (`producerJsonBudgetForFrame` / `LIMITS.maxProducerJsonBytes`) so base64url + AES-GCM tag + outer routing JSON fit under `1 MiB` |
 | Server outgoing buffer per socket | 16 MiB, else closed with 1008 |
 | Records per direction per channel | 2³² (then `rekey_required`: reopen the channel) |
 | Terminal output chunk | ≤ 64 KiB, flushed at least every 16 ms |
@@ -57,8 +57,8 @@ Layers, outside in:
 | Per-client output backlog per terminal | 1 MiB, then resync with a fresh snapshot |
 | `fs.read` | ≤ 512 KiB of file content |
 | `fs.readDir` | ≤ 5,000 entries |
-| `fs.list` | ≤ 50,000 paths (20,000 without `limit`), ≤ 768 KiB of them |
-| `git.status` | ≤ 5,000 entries, ≤ 768 KiB of them |
+| `fs.list` | ≤ 50,000 paths (20,000 without `limit`), ≤ 512 KiB (`LIMITS.maxListBytes`) |
+| `git.status` | ≤ 5,000 entries, ≤ 512 KiB (`LIMITS.maxListBytes`) |
 | Checkouts per node / worktrees per checkout | 512 / 256 listed, the snapshot within one record |
 | Upload | ≤ 256 MiB total; chunks ≤ 512 KiB |
 | Watches per channel | 64 |
@@ -105,7 +105,7 @@ Server → node:
 
 **Ownership of a node id:** one socket per node. A second `hello` for the same node closes the older socket with 4410; its channels close with `node_offline`.
 
-**Routing:** the server forwards `body` verbatim, without parsing it, after checking that it is a JSON object and that the frame stays within 2 MiB. It forwards frames of one channel in order. When either socket of a channel closes, the server sends the other side `close` with `node_offline` or `client_gone`.
+**Routing:** the server forwards `body` verbatim, without parsing it, after checking that it is a JSON object and that the frame stays within 1 MiB (`NODE_MAX_FRAME_BYTES = 1,048,576`, advertised in `welcome.limits.maxFrameBytes`). It forwards frames of one channel in order. When either socket of a channel closes, the server sends the other side `close` with `node_offline` or `client_gone`.
 
 ## 2. Client ↔ server
 
@@ -151,7 +151,7 @@ Inside a channel, `body` is one of:
 **Records:** `rec.ct = AES-256-GCM(key_dir, iv, plaintext, aad)`.
 - `iv` is 4 zero bytes followed by `n` as an 8-byte big-endian integer.
 - `aad` is UTF-8 `"pika-node/1 rec|" + channel`.
-- The plaintext is one inner message as UTF-8 JSON (≤ 1 MiB).
+- The plaintext is one inner message as UTF-8 JSON (≤ 1 MiB crypto record ceiling; bounded before sealing by `maxInnerJsonForFrame(maxFrameBytes)` — `778,122` B for `1 MiB` server frames — so the base64url ciphertext and outer routing frame fit within `1 MiB`).
 - Each direction counts `n` from 0 in steps of 1.
 
 The receiver requires `n` to equal the next expected number. A smaller `n` is `replay`, a larger one `out_of_order`, and a tag that does not verify is `decrypt_failed`. Each closes the channel. The server forwards a channel's frames in order, so an honest path never produces these. Both sides drop all key material when the channel closes. A channel is never resumed: reconnecting means a new channel and a new handshake.
@@ -199,7 +199,7 @@ Requests are `{ type, id, ...params }`. The node answers each with exactly one `
 | Request | Params | Result |
 | --- | --- | --- |
 | `term.create` | `cols` (1–1000), `rows` (1–500), `cwd?`, `argv?: string[]` (default: the user's login shell), `env?: Record<string, string>` (≤ 64 entries; see "Spawning") | `{ terminal: TerminalInfo }` |
-| `term.list` | — | `{ terminals: TerminalInfo[] }`, newest first |
+| `term.list` | — | `{ terminals: TerminalInfo[], truncated?: boolean }`, newest first |
 | `term.attach` | `terminalId` | `{ terminal, snapshot: Snapshot, writerEpoch?: number }` |
 | `term.detach` | `terminalId` | `{}` |
 | `term.kill` | `terminalId`, `signal?` (`SIGTERM` default, `SIGHUP`, `SIGINT`, `SIGKILL`) | `{}` |
@@ -342,8 +342,8 @@ Paths are absolute. **Credential & daemon state path deny (RFC-004):** before ex
 - **Write if unchanged:** `fs.write` checks `expected` against the file right before writing. `{ hash }` compares content, `{ mtimeMs, size }` compares stat, and `{ absent: true }` requires that no file exists. A mismatch answers `conflict` and writes nothing; the error carries `current: Stat` (absent when the file is gone). The daemon writes to a temporary file in the same directory, keeps an existing file's mode, and renames it over the target.
 - **Watch:** `fs.changed { watch, path, kind: "change" | "rename" | "gone" }`, coalesced to at most one event per watch per 100 ms. `gone` ends the watch. Closing the channel ends its watches. A file watch follows its path, not its inode: when a rename replaces the file (as `fs.write` and most editors save), the daemon watches the new file, so the watch keeps reporting after a save.
 - **Git content:** `fs.gitShow` answers the file's content at `HEAD` or in the index (staged), for diffs: `pane.diff` with `staged: false` compares the index with the working file, and with `staged: true` compares `HEAD` with the index. The daemon resolves `path` with `realpath` (a deleted file through its parent directory), finds that real path's repository with `git rev-parse --show-toplevel`, and reads `git cat-file blob <ref>:<path inside it>`, so a symlink is read in the repository its target lives in. A path in no work tree, or absent from `ref` (a new or untracked file), answers `not_found`; content over 512 KiB answers `too_large`. Encoding is chosen as for `fs.read`. A daemon without it answers `unsupported`.
-- **Listing:** `fs.list` answers the files under `root` for a fuzzy finder (the web UI's quick open), as paths relative to `root` with `/` separators. When `root` is in a git work tree, they are `git ls-files --cached --others --exclude-standard` (tracked and untracked files, never ignored ones), sorted; otherwise a breadth-first walk, each directory sorted by name, that lists files and symlinks, does not follow symlinked directories, and skips directories named `.git` and `node_modules`. The list stops at `limit` paths (20,000 by default), at 768 KiB of path bytes, or for a walk after 10,000 directories or 5 s, and then says `truncated`. `root` must be a directory (`not_found`, `not_a_directory`). A daemon without it answers `unsupported`.
-- **Git status:** `git.status` answers the status of the work tree holding `root` (any directory inside it), for the web UI's Changes list: `top` is the tree's top level (a real path), `branch` the branch checked out (absent when `HEAD` is detached), and `entries` one per changed path, `GitStatusEntry = { path, x, y, from?, conflict?, submodule?, indexHash? }`. `path` and `from` are relative to `top` with `/` separators; `x` is the index's status against `HEAD` and `y` the working tree's against the index, each one of `.` (unchanged) `M T A D R C U`, and `?` for both in an untracked file. `from` is a rename's or copy's source; `conflict` marks an unmerged path; `indexHash` is the index's object id, so a client polling the status sees a file staged again. The daemon runs `git --no-optional-locks status --porcelain=v2 -z --branch --untracked-files=all` in `top` (never taking `index.lock`, so polling does not get in the way of the user's own git; ignored files are not listed), keeps git's order (tracked changes, then untracked files), and stops at 5,000 entries or 768 KiB of them with `truncated`. A `root` in no work tree answers `not_found`; a file answers `not_a_directory`. A daemon without it answers `unsupported`.
+- **Listing:** `fs.list` answers the files under `root` for a fuzzy finder (the web UI's quick open), as paths relative to `root` with `/` separators. When `root` is in a git work tree, they are `git ls-files --cached --others --exclude-standard` (tracked and untracked files, never ignored ones), sorted; otherwise a breadth-first walk, each directory sorted by name, that lists files and symlinks, does not follow symlinked directories, and skips directories named `.git` and `node_modules`. The list stops at `limit` paths (20,000 by default), at 512 KiB of path bytes (`LIMITS.maxListBytes`), or for a walk after 10,000 directories or 5 s, and then says `truncated`. `root` must be a directory (`not_found`, `not_a_directory`). A daemon without it answers `unsupported`.
+- **Git status:** `git.status` answers the status of the work tree holding `root` (any directory inside it), for the web UI's Changes list: `top` is the tree's top level (a real path), `branch` the branch checked out (absent when `HEAD` is detached), and `entries` one per changed path, `GitStatusEntry = { path, x, y, from?, conflict?, submodule?, indexHash? }`. `path` and `from` are relative to `top` with `/` separators; `x` is the index's status against `HEAD` and `y` the working tree's against the index, each one of `.` (unchanged) `M T A D R C U`, and `?` for both in an untracked file. `from` is a rename's or copy's source; `conflict` marks an unmerged path; `indexHash` is the index's object id, so a client polling the status sees a file staged again. The daemon runs `git --no-optional-locks status --porcelain=v2 -z --branch --untracked-files=all` in `top` (never taking `index.lock`, so polling does not get in the way of the user's own git; ignored files are not listed), keeps git's order (tracked changes, then untracked files), and stops at 5,000 entries or 512 KiB of them (`LIMITS.maxListBytes`) with `truncated`. A `root` in no work tree answers `not_found`; a file answers `not_a_directory`. A daemon without it answers `unsupported`.
 - **Upload:** chunks arrive in order (`offset` must equal `received`). The file is written as `<dir or ~/.pika-node/uploads/YYYY-MM-DD>/<name>`; on a name clash, ` (2)`, ` (3)`, … go before the extension. `path` in `uploadStart` is the final path, so the UI can paste it into a pi prompt at once. `uploadFinish` verifies the SHA-256 and renames the partial file into place; a mismatch answers `conflict` and deletes it. An upload idle for 60 s, or whose channel closes, is deleted.
 
 ### Agents (`agent.*`, RFC-004 headless `agent-host` SDK)
@@ -453,8 +453,8 @@ The daemon listens on `$PIKA_NODE_HOME/run/daemon.sock` (directory mode `0700`, 
 | Code | Meaning |
 | --- | --- |
 | 1001 | server shutting down, or silent for 45 s |
-| 1008 | outgoing buffer full (slow reader) |
-| 4400 | bad frame (invalid JSON, missing `hello`, malformed payload on a known routing frame, or binary); unknown notification `type`s are ignored without closing the socket, and frames over 2 MiB close with `1008` |
+| 1008 | outgoing buffer full (slow reader), or outer frame over `1 MiB` (`NODE_MAX_FRAME_BYTES`) in shared backend fallback |
+| 4400 | bad frame (invalid JSON, missing `hello`, malformed payload on a known routing frame, binary, or outer frame over `1 MiB` / `NODE_MAX_FRAME_BYTES` at server/edge adapters); unknown notification `type`s are ignored without closing the socket |
 | 4401 | credential or session revoked |
 | 4408 | no `hello` within 10 s (node) |
 | 4410 | replaced by a newer socket for the same node |

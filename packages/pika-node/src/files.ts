@@ -12,7 +12,7 @@ import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
 import {
-    fromBase64Url, LIMITS, timing, toBase64Url, utf8Length,
+    fromBase64Url, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
 } from "@pika/protocol/protocol";
 
@@ -26,6 +26,8 @@ export interface FilesOptions {
     nodeHome?: string;
     /** User home directory whose `.pi/agent` is protected by RFC-004 §3.2 path deny policy. */
     userHome?: string;
+    /** Optional dynamic producer inner JSON byte budget (defaults to `producerJsonBudgetForFrame()`, `<= 700 KiB`). */
+    maxJsonBytes?: (peer?: Peer) => number;
     log: (line: string) => void;
 }
 
@@ -59,10 +61,19 @@ function isText(data: Buffer): boolean {
     catch { return false; }
 }
 
-function encodeContent(content: Buffer, label: string): { encoding: Encoding; data: string } {
+const REPLY_CONTENT_SLACK = 1_024;
+const MAX_REPLY_ID_PLACEHOLDER = "x".repeat(64);
+
+function encodeContent(
+    content: Buffer,
+    label: string,
+    maxJsonBytes: number = producerJsonBudgetForFrame(),
+): { encoding: Encoding; data: string } {
     const text = isText(content);
     const data = text ? content.toString("utf8") : toBase64Url(content);
-    if (utf8Length(JSON.stringify(data)) + 1_024 > LIMITS.maxRecordBytes) throw new NodeError("too_large", `${label} does not fit one record`);
+    if (utf8Length(JSON.stringify(data)) + REPLY_CONTENT_SLACK > maxJsonBytes) {
+        throw new NodeError("too_large", `${label} does not fit one frame`);
+    }
     return { encoding: text ? "utf8" : "base64", data };
 }
 
@@ -113,14 +124,14 @@ function badGitStatusRecord(record: string): NodeError {
     return new NodeError("io", `unexpected git status record: ${JSON.stringify(record.slice(0, 80))}`);
 }
 
-function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: number): boolean {
+function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: number, maxBytes: number = LIMITS.maxListBytes): boolean {
     if (state.pendingRename) {
         if (!record) throw badGitStatusRecord(state.pendingRename.rawRecord);
         const entry = state.pendingRename.entry;
         entry.from = record;
         state.pendingRename = undefined;
-        const size = utf8Length(JSON.stringify(entry)) + 1;
-        if (state.entries.length >= cap || state.bytes + size > LIMITS.maxListBytes) {
+        const size = utf8Length(JSON.stringify(entry)) + (state.entries.length > 0 ? 1 : 0);
+        if (state.entries.length >= cap || state.bytes + size > maxBytes) {
             state.truncated = true;
             return false;
         }
@@ -132,7 +143,11 @@ function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: nu
     if (record.startsWith("# ")) {
         if (record.startsWith("# branch.head ")) {
             const head = record.slice("# branch.head ".length);
-            state.branch = head === "(detached)" ? undefined : head;
+            const nextBranch = head === "(detached)" ? undefined : head;
+            if (nextBranch && !state.branch) {
+                state.bytes += utf8Length(JSON.stringify(nextBranch)) + 10;
+            }
+            state.branch = nextBranch;
         }
         return true;
     } else if (record.startsWith("? ")) {
@@ -154,8 +169,8 @@ function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: nu
             return true;
         }
     }
-    const size = utf8Length(JSON.stringify(entry)) + 1;
-    if (state.entries.length >= cap || state.bytes + size > LIMITS.maxListBytes) {
+    const size = utf8Length(JSON.stringify(entry)) + (state.entries.length > 0 ? 1 : 0);
+    if (state.entries.length >= cap || state.bytes + size > maxBytes) {
         state.truncated = true;
         return false;
     }
@@ -167,15 +182,19 @@ function feedGitStatusRecord(state: GitStatusParseState, record: string, cap: nu
 /**
  * Parses `git status --porcelain=v2 -z --branch` (paths relative to the top level). Ordinary (`1`), renamed or copied
  * (`2`, whose source is the next NUL-separated field), unmerged (`u`), and untracked (`?`) records become entries, in
- * git's order: tracked changes first. Stops at `cap` entries or `maxListBytes` of them and says `truncated`. Output it
+ * git's order: tracked changes first. Stops at `cap` entries or `maxBytes` of them and says `truncated`. Output it
  * does not understand throws, rather than showing a wrong status.
  */
-export function parseGitStatus(text: string, cap: number = LIMITS.maxStatusEntries): { branch?: string; entries: GitStatusEntry[]; truncated: boolean } {
+export function parseGitStatus(
+    text: string,
+    cap: number = LIMITS.maxStatusEntries,
+    maxBytes: number = LIMITS.maxListBytes,
+): { branch?: string; entries: GitStatusEntry[]; truncated: boolean } {
     const records = text.split("\0");
     if (records.at(-1) === "") records.pop();
     const state: GitStatusParseState = { entries: [], bytes: 0, truncated: false };
     for (let i = 0; i < records.length; i++) {
-        if (!feedGitStatusRecord(state, records[i]!, cap)) {
+        if (!feedGitStatusRecord(state, records[i]!, cap, maxBytes)) {
             return { ...(state.branch ? { branch: state.branch } : {}), entries: state.entries, truncated: true };
         }
     }
@@ -300,15 +319,20 @@ export class Files {
         assertAllowedNodePath(path, policy);
     }
 
+    #budget(peer?: Peer): number {
+        return this.#options.maxJsonBytes?.(peer) ?? producerJsonBudgetForFrame();
+    }
+
     async request(peer: Peer, request: Request): Promise<object> {
+        const budget = this.#budget(peer);
         switch (request.type) {
-            case "fs.readDir": return this.readDir(request.path);
-            case "fs.read": return this.read(request.path);
+            case "fs.readDir": return this.readDir(request.path, budget);
+            case "fs.read": return this.read(request.path, budget);
             case "fs.write": return { stat: await this.write(request.path, decode(request.encoding, request.data), request.expected, request.mode) };
             case "fs.watch": return { watch: await this.watch(peer, request.path) };
-            case "fs.gitShow": return this.gitShow(request.path, request.ref);
-            case "fs.list": return this.list(request.root, request.limit ?? LIST_DEFAULT);
-            case "git.status": return this.gitStatus(request.root);
+            case "fs.gitShow": return this.gitShow(request.path, request.ref, budget);
+            case "fs.list": return this.list(request.root, request.limit ?? LIST_DEFAULT, budget);
+            case "git.status": return this.gitStatus(request.root, budget);
             case "fs.unwatch": {
                 const watch = this.#watches.get(request.watch);
                 if (!watch || watch.peer !== peer) throw new NodeError("not_found", `no watch ${request.watch}`);
@@ -329,12 +353,12 @@ export class Files {
     // -----------------------------------------------------------------------------------------------------------
     // Reads and writes
 
-    async readDir(path: string): Promise<{ entries: DirEntry[]; truncated: boolean }> {
+    async readDir(path: string, maxJsonBytes?: number): Promise<{ entries: DirEntry[]; truncated: boolean }> {
         this.#assertAllowed(path);
         const info = await stat(path);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${path} is not a directory`);
         const names = (await readdir(path)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-        const truncated = names.length > LIMITS.maxReadDirEntries;
+        let truncated = names.length > LIMITS.maxReadDirEntries;
         const slice = names.slice(0, LIMITS.maxReadDirEntries);
         const results = new Array<DirEntry | undefined>(slice.length);
         let cursor = 0;
@@ -352,18 +376,38 @@ export class Files {
                 }
             }),
         );
-        const entries = results.filter((entry): entry is DirEntry => entry !== undefined);
+        const budget = maxJsonBytes ?? this.#budget();
+        const envelopeBytes = utf8Length(
+            JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { entries: [], truncated: true } }),
+        );
+        const entries: DirEntry[] = [];
+        let totalBytes = envelopeBytes;
+        for (const entry of results) {
+            if (!entry) continue;
+            const itemBytes = utf8Length(JSON.stringify(entry)) + (entries.length > 0 ? 1 : 0);
+            if (totalBytes + itemBytes > budget) {
+                truncated = true;
+                break;
+            }
+            totalBytes += itemBytes;
+            entries.push(entry);
+        }
         return { entries, truncated };
     }
 
-    async read(path: string): Promise<{ encoding: Encoding; data: string; stat: Stat }> {
+    async read(path: string, maxJsonBytes?: number): Promise<{ encoding: Encoding; data: string; stat: Stat }> {
         this.#assertAllowed(path);
         const info = await stat(path);
         if (info.isDirectory()) throw new NodeError("is_a_directory", `${path} is a directory`);
         if (info.size > LIMITS.maxReadBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxReadBytes} bytes`);
         const content = await readFile(path);
         if (content.length > LIMITS.maxReadBytes) throw new NodeError("too_large", `${path} is over ${LIMITS.maxReadBytes} bytes`);
-        return { ...encodeContent(content, path), stat: { size: content.length, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) } };
+        const budget = maxJsonBytes ?? this.#budget();
+        const encoded = encodeContent(content, path, budget);
+        const result = { ...encoded, stat: { size: content.length, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) } };
+        const replyBytes = utf8Length(JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result }));
+        if (replyBytes > budget) throw new NodeError("too_large", `${path} does not fit one frame`);
+        return result;
     }
 
     async write(path: string, content: Buffer, expected: Expected, mode?: number): Promise<Stat> {
@@ -451,7 +495,7 @@ export class Files {
      * A file's content at `HEAD` or in the index, for diffs. The path's real path must lie inside its repository's real
      * top level, so a symlink cannot name another repository's file; a deleted file resolves through its parent.
      */
-    async gitShow(path: string, ref: "HEAD" | "index"): Promise<{ encoding: Encoding; data: string }> {
+    async gitShow(path: string, ref: "HEAD" | "index", maxJsonBytes?: number): Promise<{ encoding: Encoding; data: string }> {
         this.#assertAllowed(path);
         let real: string;
         try { real = await realpath(path); }
@@ -466,25 +510,34 @@ export class Files {
         const result = await execGit(["-C", top, "cat-file", "blob", object], { maxBuffer: LIMITS.maxReadBytes, timeout: 10_000 });
         if (result.errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new NodeError("too_large", `${path} at ${ref} is over ${LIMITS.maxReadBytes} bytes`);
         if (result.code !== 0) throw new NodeError("not_found", `${path} is not in ${ref}`);
-        return encodeContent(result.stdout, `${path} at ${ref}`);
+        const budget = maxJsonBytes ?? this.#budget();
+        const encoded = encodeContent(result.stdout, `${path} at ${ref}`, budget);
+        const replyBytes = utf8Length(JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: encoded }));
+        if (replyBytes > budget) throw new NodeError("too_large", `${path} at ${ref} does not fit one frame`);
+        return encoded;
     }
 
     /**
      * The status of the work tree holding `root`: `git status --porcelain=v2 -z --branch --untracked-files=all`, run
      * without optional locks so polling it never holds `index.lock` against the user's own git, and capped.
      */
-    async gitStatus(root: string): Promise<GitStatus> {
+    async gitStatus(root: string, maxJsonBytes?: number): Promise<GitStatus> {
         this.#assertAllowed(root);
         const info = await stat(root);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const top = await gitTopLevel(root);
+        const budget = maxJsonBytes ?? this.#budget();
+        const envelopeBytes = utf8Length(
+            JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { top, entries: [], truncated: true } }),
+        );
+        const entriesByteBudget = Math.min(LIMITS.maxListBytes, Math.max(0, budget - envelopeBytes));
         const state: GitStatusParseState = { entries: [], bytes: 0, truncated: false };
         const result = await streamGitNul(
             ["--no-optional-locks", "-C", top, "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"],
             {
                 timeoutMs: 10_000,
                 maxBytes: MAX_STREAM_GIT_STATUS_BYTES,
-                onRecord: (record) => feedGitStatusRecord(state, record, LIMITS.maxStatusEntries),
+                onRecord: (record) => feedGitStatusRecord(state, record, LIMITS.maxStatusEntries, entriesByteBudget),
             },
         );
         if (result.error && !result.stoppedEarly) throw result.error;
@@ -502,19 +555,24 @@ export class Files {
     /**
      * The files under `root`, relative to it, for a fuzzy finder: `git ls-files` (tracked and untracked, without
      * ignored files) when `root` is in a work tree, else a breadth-first walk that skips `.git` and `node_modules`.
-     * Cut at `limit` paths or `maxListBytes` of them, whichever comes first, so the reply fits one record.
+     * Cut at `limit` paths or serialized JSON budget (`<= min(maxListBytes, 700 KiB)`), whichever comes first.
      */
-    async list(root: string, limit: number): Promise<{ paths: string[]; truncated: boolean; source: "git" | "walk" }> {
+    async list(root: string, limit: number, maxJsonBytes?: number): Promise<{ paths: string[]; truncated: boolean; source: "git" | "walk" }> {
         this.#assertAllowed(root);
         const info = await stat(root);
         if (!info.isDirectory()) throw new NodeError("not_a_directory", `${root} is not a directory`);
         const cap = Math.min(limit, LIMITS.maxListEntries);
+        const budget = maxJsonBytes ?? this.#budget();
+        const envelopeBytes = utf8Length(
+            JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { paths: [], truncated: true, source: "walk" } }),
+        );
+        const listBudget = Math.min(LIMITS.maxListBytes, Math.max(0, budget - envelopeBytes));
         const paths: string[] = [];
         let bytes = 0;
         /** False once the list is full. */
         const add = (path: string): boolean => {
-            const size = utf8Length(path) + 3;
-            if (paths.length >= cap || bytes + size > LIMITS.maxListBytes) return false;
+            const size = utf8Length(JSON.stringify(path)) + (paths.length > 0 ? 1 : 0);
+            if (paths.length >= cap || bytes + size > listBudget) return false;
             paths.push(path);
             bytes += size;
             return true;

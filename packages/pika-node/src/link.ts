@@ -8,12 +8,14 @@ import WebSocket from "ws";
 import { answerHandshake, ChannelError, finishNodeHandshake, type Identity, type NodePending, type Session } from "@pika/protocol/crypto";
 import {
 	LIMITS,
+	maxInnerJsonForFrame,
 	parseChannelBody,
 	parseJson,
 	parseServerToNode,
 	PROTOCOL_VERSIONS,
 	timing,
 	toBase64Url,
+	utf8Length,
 	type Body,
 	type ChannelCloseCode,
 	type ClientRole,
@@ -53,10 +55,12 @@ class Channel implements Peer {
 	sealing = 0;
 	#tail: Promise<void> = Promise.resolve();
 	#link: Link;
+	#log: (line: string) => void;
 	timer: NodeJS.Timeout;
 
-	constructor(link: Link, id: string, onTimeout: () => void) {
+	constructor(link: Link, id: string, onTimeout: () => void, log: (line: string) => void) {
 		this.#link = link;
+		this.#log = log;
 		this.id = id;
 		this.channelId = id;
 		this.name = `channel ${id.slice(0, 8)}`;
@@ -67,6 +71,10 @@ class Channel implements Peer {
 		return this.phase === "closed";
 	}
 
+	maxInnerJsonBytes(): number {
+		return this.#link.effectiveMaxInnerJson();
+	}
+
 	/** Runs channel work strictly in frame order. */
 	serial(work: () => Promise<void>): void {
 		this.#tail = this.#tail.then(work, work);
@@ -74,15 +82,44 @@ class Channel implements Peer {
 
 	send(message: NodeMessage): void {
 		if (this.phase !== "open" || !this.session) return;
-		const text = JSON.stringify(message);
-		this.sealing += text.length;
+		const maxBytes = this.#link.effectiveMaxInnerJson();
+		let text = JSON.stringify(message);
+		let bytes = utf8Length(text);
+		if (bytes > maxBytes) {
+			if (message.type === "reply") {
+				this.#log(`${this.name}: reply ${message.id} exceeded max inner JSON (${bytes} > ${maxBytes} bytes); substituting too_large`);
+				const fallback: NodeMessage = {
+					type: "reply",
+					id: message.id,
+					error: {
+						code: "too_large",
+						message: `reply exceeds ${maxBytes} bytes (${bytes} bytes)`,
+					},
+				};
+				text = JSON.stringify(fallback);
+				bytes = utf8Length(text);
+			} else {
+				this.#log(`${this.name}: dropped oversized ${message.type} event (${bytes} > ${maxBytes} bytes)`);
+				const terminalId = "terminalId" in message && typeof message.terminalId === "string" ? message.terminalId : undefined;
+				const notice: NodeMessage = {
+					type: "error",
+					code: "too_large",
+					message: `${message.type} event exceeds ${maxBytes} bytes (${bytes} bytes)`,
+					...(terminalId ? { terminalId } : {}),
+				};
+				text = JSON.stringify(notice);
+				bytes = utf8Length(text);
+			}
+			if (bytes > maxBytes) return;
+		}
+		this.sealing += bytes;
 		this.session.seal(text).then(
 			(rec) => {
-				this.sealing -= text.length;
+				this.sealing -= bytes;
 				if (this.phase === "open") this.#link.sendEncryptedFrame(this.id, rec);
 			},
 			(error: unknown) => {
-				this.sealing -= text.length;
+				this.sealing -= bytes;
 				this.#link.closeChannel(this, error instanceof ChannelError ? error.code : "protocol_error", (error as Error).message);
 			},
 		);
@@ -143,6 +180,13 @@ export class Link {
 	}
 	get nodeName(): string | undefined {
 		return this.#welcome?.nodeName;
+	}
+	get maxFrameBytes(): number | undefined {
+		return this.#welcome?.limits.maxFrameBytes;
+	}
+	/** Effective pre-seal inner UTF-8 JSON ceiling derived from server `welcome.limits.maxFrameBytes`. */
+	effectiveMaxInnerJson(): number {
+		return maxInnerJsonForFrame(this.#welcome?.limits.maxFrameBytes);
 	}
 	get bufferedAmount(): number {
 		return this.#ws?.bufferedAmount ?? 0;
@@ -236,6 +280,7 @@ export class Link {
 			if (this.#ws !== ws) return;
 			this.#ws = undefined;
 			this.#welcome = undefined;
+			this.#daemon.setTransportMaxFrameBytes(undefined);
 			if (this.#dead) clearTimeout(this.#dead);
 			if (this.#pingTimer) {
 				clearInterval(this.#pingTimer);
@@ -393,6 +438,7 @@ export class Link {
 		switch (frame.type) {
 			case "welcome": {
 				this.#welcome = frame;
+				this.#daemon.setTransportMaxFrameBytes(frame.limits.maxFrameBytes);
 				this.#backoff = 1_000;
 				this.lastHubPongAt = Date.now();
 				this.#log(`server link: online as node ${frame.node} (${frame.nodeName})`);
@@ -411,7 +457,7 @@ export class Link {
 				if (!this.#welcome) return this.#fail(ws, 4400, "open before welcome");
 				if (this.#channels.has(frame.channel)) return;
 				if (this.#channels.size >= MAX_CHANNELS) return void this.sendRaw({ type: "close", channel: frame.channel, code: "too_many_channels" });
-				const channel: Channel = new Channel(this, frame.channel, () => this.closeChannel(channel, "handshake_timeout"));
+				const channel: Channel = new Channel(this, frame.channel, () => this.closeChannel(channel, "handshake_timeout"), this.#log);
 				this.#channels.set(frame.channel, channel);
 				this.state = { ...this.state, channels: this.#channels.size };
 				return;

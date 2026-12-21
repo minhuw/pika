@@ -28,6 +28,8 @@ import type { Paths } from "./paths.ts";
 import type { ServerConfig } from "./store.ts";
 
 export const MAX_RELAY_UPSERT_BATCH_BYTES = 64 * 1024;
+/** Safe per-frame budget strictly below server `RELAY_MAX_FRAME_BYTES` (65,536 B) including worst-case JSON overhead. */
+export const RELAY_SAFE_FRAME_BYTES = MAX_RELAY_UPSERT_BATCH_BYTES - 128;
 export const MAX_RELAY_DEDUPE_ENTRIES = 10_000;
 export const MAX_CHATROOMS = 32;
 export const MAX_TRACKED_CHATROOM_SESSIONS = 512;
@@ -441,21 +443,129 @@ export function toRelayAgentSyncEntry(record: CatalogAgentRecord): RelayAgentSyn
 	};
 }
 
+function fitRelayAgentSyncEntry(entry: RelayAgentSyncEntry, maxBytes: number): RelayAgentSyncEntry | undefined {
+	if (maxBytes <= 0) return undefined;
+	if (utf8Length(JSON.stringify(entry)) <= maxBytes) return entry;
+
+	// Step 1: drop non-essential display name
+	const withoutName: RelayAgentSyncEntry = { ...entry };
+	delete withoutName.name;
+	if (utf8Length(JSON.stringify(withoutName)) <= maxBytes) return withoutName;
+
+	// Step 2: drop non-essential path/project display hints
+	const minimalMeta: RelayAgentSyncEntry = { ...withoutName };
+	delete minimalMeta.projectName;
+	delete minimalMeta.projectRoot;
+	delete minimalMeta.cwd;
+	if (utf8Length(JSON.stringify(minimalMeta)) <= maxBytes) return minimalMeta;
+
+	// Step 3: trim sessionIds history while keeping currentSessionId
+	const trimmedSessions: string[] = [];
+	const baseCandidate: RelayAgentSyncEntry = { ...minimalMeta, sessionIds: trimmedSessions };
+	const seedIds = [entry.currentSessionId, ...entry.sessionIds.filter((sid) => sid !== entry.currentSessionId)];
+	for (const sid of seedIds) {
+		trimmedSessions.push(sid);
+		if (utf8Length(JSON.stringify(baseCandidate)) > maxBytes) {
+			trimmedSessions.pop();
+			break;
+		}
+	}
+	if (trimmedSessions.length > 0 && utf8Length(JSON.stringify(baseCandidate)) <= maxBytes) {
+		return baseCandidate;
+	}
+
+	// Step 4: drop projectKey and keep only currentSessionId
+	const bare: RelayAgentSyncEntry = {
+		agentId: entry.agentId,
+		currentSessionId: entry.currentSessionId,
+		sessionIds: [entry.currentSessionId],
+		kind: entry.kind,
+		archived: entry.archived,
+		updatedAt: entry.updatedAt,
+	};
+	return utf8Length(JSON.stringify(bare)) <= maxBytes ? bare : undefined;
+}
+
+function fitRelayCatalogEntry(entry: RelayCatalogEntry, maxBytes: number): RelayCatalogEntry | undefined {
+	if (maxBytes <= 0) return undefined;
+	if (utf8Length(JSON.stringify(entry)) <= maxBytes) return entry;
+
+	// Step 1: drop non-essential display name
+	const withoutName: RelayCatalogEntry = { ...entry };
+	delete withoutName.name;
+	if (utf8Length(JSON.stringify(withoutName)) <= maxBytes) return withoutName;
+
+	// Step 2: trim rooms list to fit
+	if (withoutName.rooms && withoutName.rooms.length > 0) {
+		const keptRooms: string[] = [];
+		const withRooms: RelayCatalogEntry = { ...withoutName, rooms: keptRooms };
+		for (const room of withoutName.rooms) {
+			keptRooms.push(room);
+			if (utf8Length(JSON.stringify(withRooms)) > maxBytes) {
+				keptRooms.pop();
+				break;
+			}
+		}
+		if (keptRooms.length > 0 && utf8Length(JSON.stringify(withRooms)) <= maxBytes) {
+			return withRooms;
+		}
+		delete withoutName.rooms;
+		if (utf8Length(JSON.stringify(withoutName)) <= maxBytes) return withoutName;
+	}
+
+	// Step 3: clamp cwd to fit remaining budget
+	const emptyCwd: RelayCatalogEntry = { ...withoutName, cwd: "" };
+	const baseBytes = utf8Length(JSON.stringify(emptyCwd));
+	if (baseBytes > maxBytes) return undefined;
+	let lo = 0;
+	let hi = utf8Length(withoutName.cwd);
+	let best = "";
+	while (lo <= hi) {
+		const mid = Math.floor((lo + hi) / 2);
+		const candidateCwd = clampUtf8(withoutName.cwd, mid);
+		if (utf8Length(JSON.stringify({ ...withoutName, cwd: candidateCwd })) <= maxBytes) {
+			best = candidateCwd;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	const finalEntry: RelayCatalogEntry = { ...withoutName, cwd: best };
+	return utf8Length(JSON.stringify(finalEntry)) <= maxBytes ? finalEntry : undefined;
+}
+
 function batchItemsByUtf8Bytes<T>(
 	items: readonly T[],
 	emptyFrameJson: string,
 	maxBatchBytes: number,
 	emitEmptyWhenNoItems: boolean,
+	fitItem?: (item: T, maxItemBytes: number) => T | undefined,
+	onSkip?: (item: T, rawBytes: number) => void,
 ): T[][] {
 	const capped = items.slice(0, LIMITS.maxCatalogAgents);
 	if (capped.length === 0) return emitEmptyWhenNoItems ? [[]] : [];
 	const batches: T[][] = [];
 	const overhead = utf8Length(emptyFrameJson);
+	const maxItemBytes = maxBatchBytes - overhead;
 	let current: T[] = [];
 	let currentBytes = overhead;
-	for (const item of capped) {
-		const rawBytes = utf8Length(JSON.stringify(item));
-		if (current.length > 0 && currentBytes + rawBytes + 1 > maxBatchBytes) {
+	for (const rawItem of capped) {
+		let item: T | undefined = rawItem;
+		let rawBytes = utf8Length(JSON.stringify(item));
+		if (rawBytes > maxItemBytes) {
+			item = fitItem ? fitItem(rawItem, maxItemBytes) : undefined;
+			if (item === undefined) {
+				onSkip?.(rawItem, rawBytes);
+				continue;
+			}
+			rawBytes = utf8Length(JSON.stringify(item));
+			if (rawBytes > maxItemBytes) {
+				onSkip?.(rawItem, rawBytes);
+				continue;
+			}
+		}
+		const sep = current.length > 0 ? 1 : 0;
+		if (current.length > 0 && currentBytes + rawBytes + sep > maxBatchBytes) {
 			batches.push(current);
 			current = [];
 			currentBytes = overhead;
@@ -464,15 +574,27 @@ function batchItemsByUtf8Bytes<T>(
 		currentBytes += rawBytes + (current.length > 1 ? 1 : 0);
 	}
 	if (current.length > 0) batches.push(current);
+	if (batches.length === 0 && emitEmptyWhenNoItems) return [[]];
 	return batches;
 }
 
-/** Splits root-agent sync entries into `agent.sync` JSON frames each strictly `<= 64 KiB` UTF-8. */
+/**
+ * Splits root-agent sync entries into `agent.sync` JSON frames strictly `<= maxBatchBytes` UTF-8,
+ * reserving room for `,"pruneMissing":true` in the frame envelope so a single-batch sync never overflows 64 KiB.
+ */
 export function batchAgentSync(
 	agents: readonly RelayAgentSyncEntry[],
-	maxBatchBytes = MAX_RELAY_UPSERT_BATCH_BYTES,
+	maxBatchBytes = RELAY_SAFE_FRAME_BYTES,
+	onSkip?: (entry: RelayAgentSyncEntry, rawBytes: number) => void,
 ): Array<{ type: "agent.sync"; agents: RelayAgentSyncEntry[] }> {
-	return batchItemsByUtf8Bytes(agents, '{"type":"agent.sync","agents":[]}', maxBatchBytes, true).map((batch) => ({
+	return batchItemsByUtf8Bytes(
+		agents,
+		'{"type":"agent.sync","agents":[],"pruneMissing":true}',
+		maxBatchBytes,
+		true,
+		fitRelayAgentSyncEntry,
+		onSkip,
+	).map((batch) => ({
 		type: "agent.sync",
 		agents: batch,
 	}));
@@ -502,13 +624,21 @@ export function parseWorkspaceSyncUpdates(frame: Record<string, unknown>): Works
 }
 
 /**
- * Splits up to `512` catalog sessions into `session.upsert` JSON frames each strictly `<= 64 KiB` UTF-8.
+ * Splits up to `512` catalog sessions into `session.upsert` JSON frames each strictly `<= maxBatchBytes` UTF-8.
  */
 export function batchSessionUpserts(
 	sessions: readonly RelayCatalogEntry[],
-	maxBatchBytes = MAX_RELAY_UPSERT_BATCH_BYTES,
+	maxBatchBytes = RELAY_SAFE_FRAME_BYTES,
+	onSkip?: (entry: RelayCatalogEntry, rawBytes: number) => void,
 ): Array<{ type: "session.upsert"; sessions: RelayCatalogEntry[] }> {
-	return batchItemsByUtf8Bytes(sessions, '{"type":"session.upsert","sessions":[]}', maxBatchBytes, false).map((batch) => ({
+	return batchItemsByUtf8Bytes(
+		sessions,
+		'{"type":"session.upsert","sessions":[]}',
+		maxBatchBytes,
+		false,
+		fitRelayCatalogEntry,
+		onSkip,
+	).map((batch) => ({
 		type: "session.upsert",
 		sessions: batch,
 	}));
@@ -831,7 +961,12 @@ export class RelayV2Client {
 					pinned,
 					subscribeRoomWakeups: !archived || pinned,
 				};
-				this.sendRaw({ type: "session.upsert", sessions: [entry] });
+				const fitted = fitRelayCatalogEntry(entry, RELAY_SAFE_FRAME_BYTES - utf8Length('{"type":"session.upsert","sessions":[]}'));
+				if (!fitted) {
+					this.#log(`relay: skipped oversized session.upsert entry for ${sessionId}`);
+					return;
+				}
+				this.sendRaw({ type: "session.upsert", sessions: [fitted] });
 			},
 			onSessionDeleted: (sessionId) => {
 				this.#clearBoardSession(sessionId);
@@ -847,6 +982,11 @@ export class RelayV2Client {
 
 	sendRaw(frame: Record<string, unknown>): boolean {
 		if (!this.#sendRawFn) return false;
+		const bytes = utf8Length(JSON.stringify(frame));
+		if (bytes > MAX_RELAY_UPSERT_BATCH_BYTES) {
+			this.#log(`relay: dropped oversized ${String(frame.type ?? "unknown")} frame (${bytes} > ${MAX_RELAY_UPSERT_BATCH_BYTES} bytes)`);
+			return false;
+		}
 		return this.#sendRawFn(frame);
 	}
 
@@ -933,24 +1073,40 @@ export class RelayV2Client {
 
 	/** Emits a single `agent.upsert` frame for spawn, rotation, archive/unarchive, or `projectKey` change (RFC-008 §4.2). */
 	upsertAgent(record: CatalogAgentRecord): boolean {
-		const entry = toRelayAgentSyncEntry(record);
+		const rawEntry = toRelayAgentSyncEntry(record);
+		const maxEntryBytes = RELAY_SAFE_FRAME_BYTES - utf8Length('{"type":"agent.upsert",}');
+		const entry = fitRelayAgentSyncEntry(rawEntry, maxEntryBytes);
+		if (!entry) {
+			this.#log(`relay: skipped oversized agent.upsert entry for ${rawEntry.agentId}`);
+			return false;
+		}
 		return this.sendRaw({ type: "agent.upsert", ...entry });
 	}
 
 	/** Emits full root-agent catalog `agent.sync` frame(s) on `/api/node/ws` connect/reconnect (RFC-008 §4.2). */
 	syncAgents(): void {
 		const entries = this.#options.getCatalog().slice(0, LIMITS.maxCatalogAgents).map(toRelayAgentSyncEntry);
-		const batches = batchAgentSync(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
-		const pruneMissing = batches.length === 1;
+		let skippedAny = false;
+		const batches = batchAgentSync(entries, RELAY_SAFE_FRAME_BYTES, (entry, rawBytes) => {
+			skippedAny = true;
+			this.#log(`relay: skipped oversized agent.sync entry ${entry.agentId} (${rawBytes} bytes)`);
+		});
+		const pruneMissing = !skippedAny && batches.length === 1;
 		for (const batch of batches) {
-			this.sendRaw(pruneMissing ? { ...batch, pruneMissing: true } : batch);
+			let frame: Record<string, unknown> = pruneMissing ? { ...batch, pruneMissing: true } : batch;
+			if (pruneMissing && utf8Length(JSON.stringify(frame)) > MAX_RELAY_UPSERT_BATCH_BYTES) {
+				frame = batch;
+			}
+			this.sendRaw(frame);
 		}
 	}
 
 	/** Batches all catalog coding sessions + subscribed bots into `<= 64 KiB` `session.upsert` frames over `/api/node/ws`. */
 	syncCatalog(): void {
 		const entries = [...toRelayCatalogEntries(this.#options.getCatalog()), ...(this.#options.getBotCatalog?.() ?? [])];
-		const batches = batchSessionUpserts(entries, MAX_RELAY_UPSERT_BATCH_BYTES);
+		const batches = batchSessionUpserts(entries, RELAY_SAFE_FRAME_BYTES, (entry, rawBytes) => {
+			this.#log(`relay: skipped oversized session.upsert entry ${entry.sessionId} (${rawBytes} bytes)`);
+		});
 		for (const batch of batches) {
 			this.sendRaw(batch);
 		}

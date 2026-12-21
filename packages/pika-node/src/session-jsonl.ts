@@ -7,6 +7,7 @@ import { open as openAsync, stat as statAsync } from "node:fs/promises";
 import {
 	LIMITS,
 	sanitize,
+	utf8Length,
 	type AgentAttachEntry,
 	type AgentKind,
 	type OversizedSessionEntryStub,
@@ -863,6 +864,25 @@ export function readPersistedSwarmModeFromIndexedBranch(branch: readonly Indexed
 	return (active ?? pin) === true;
 }
 
+function alignUtf8Cut(buf: Buffer, cut: number, filled: number, remaining: number): number {
+	let end = Math.min(cut, filled);
+	if (end < remaining && end < filled) {
+		let adjusted = end;
+		while (adjusted > 0 && (buf[adjusted]! & 0xc0) === 0x80) {
+			adjusted--;
+		}
+		if (adjusted > 0) end = adjusted;
+	}
+	return end;
+}
+
+function jsonEscapedByteCost(byte: number): number {
+	if (byte < 0x20) {
+		return byte === 0x08 || byte === 0x09 || byte === 0x0a || byte === 0x0c || byte === 0x0d ? 2 : 6;
+	}
+	return byte === 0x22 || byte === 0x5c ? 2 : 1;
+}
+
 /**
  * Reads a paginated slice of branch entries using the cached byte-offset index and targeted async
  * range reads — never reads the entire session file into memory.
@@ -870,7 +890,7 @@ export function readPersistedSwarmModeFromIndexedBranch(branch: readonly Indexed
 export async function readSessionBranchSliceAsync(
 	filePath: string,
 	leafId: string | null,
-	options: { limit: number; beforeEntryId?: string; afterEntryId?: string },
+	options: { limit: number; beforeEntryId?: string; afterEntryId?: string; maxEntriesBytes?: number },
 ): Promise<{
 	index: SessionFileIndex;
 	branch: IndexedSessionEntry[];
@@ -880,107 +900,241 @@ export async function readSessionBranchSliceAsync(
 }> {
 	const index = await readSessionFileIndexAsync(filePath);
 	const branch = buildIndexedBranchOrder(index, leafId);
-	let slice: IndexedSessionEntry[];
+	let candidate: IndexedSessionEntry[];
+	let candidateStartIdx = 0;
 	let hasMoreBefore = false;
 	let resync = false;
+	let isDeltaAfter = false;
 
 	if (options.beforeEntryId !== undefined) {
 		const idx = branch.findIndex((item) => item.id === options.beforeEntryId);
 		if (idx < 0) {
 			return { index, branch, entries: [], hasMoreBefore: false, resync: false };
 		}
-		const startIdx = Math.max(0, idx - options.limit);
-		slice = branch.slice(startIdx, idx);
-		hasMoreBefore = startIdx > 0;
+		candidateStartIdx = Math.max(0, idx - options.limit);
+		candidate = branch.slice(candidateStartIdx, idx);
+		hasMoreBefore = candidateStartIdx > 0;
 	} else if (options.afterEntryId !== undefined) {
 		const idx = branch.findIndex((item) => item.id === options.afterEntryId);
 		if (idx >= 0) {
-			slice = branch.slice(idx + 1);
+			candidateStartIdx = idx + 1;
+			candidate = branch.slice(candidateStartIdx);
 			hasMoreBefore = false;
 			resync = false;
+			isDeltaAfter = true;
 		} else {
 			resync = true;
-			hasMoreBefore = branch.length > options.limit;
-			slice = branch.slice(Math.max(0, branch.length - options.limit));
+			candidateStartIdx = Math.max(0, branch.length - options.limit);
+			candidate = branch.slice(candidateStartIdx);
+			hasMoreBefore = candidateStartIdx > 0;
 		}
 	} else {
-		hasMoreBefore = branch.length > options.limit;
-		slice = branch.slice(Math.max(0, branch.length - options.limit));
+		candidateStartIdx = Math.max(0, branch.length - options.limit);
+		candidate = branch.slice(candidateStartIdx);
+		hasMoreBefore = candidateStartIdx > 0;
 	}
 
-	const needRead = slice.filter((item) => !item.oversized);
-	if (needRead.length === 0) {
-		return {
-			index,
-			branch,
-			entries: slice.map((item) => item.stub!).filter(Boolean),
-			hasMoreBefore,
-			resync,
-		};
+	if (candidate.length === 0) {
+		return { index, branch, entries: [], hasMoreBefore, resync };
 	}
 
-	const entries: AgentAttachEntry[] = [];
+	const maxEntriesBytes = options.maxEntriesBytes !== undefined ? Math.max(0, Math.floor(options.maxEntriesBytes)) : undefined;
+
+	// Fast path when all entries in `candidate` are already oversized stubs in memory.
+	if (candidate.every((item) => item.oversized)) {
+		if (maxEntriesBytes === undefined) {
+			return {
+				index,
+				branch,
+				entries: candidate.map((item) => item.stub!).filter(Boolean),
+				hasMoreBefore,
+				resync,
+			};
+		}
+		const selectedReversed: AgentAttachEntry[] = [];
+		let usedBytes = 0;
+		let budgetHit = false;
+		for (let i = candidate.length - 1; i >= 0; i--) {
+			const stub = candidate[i]!.stub;
+			if (!stub) continue;
+			const entryBytes = utf8Length(JSON.stringify(stub));
+			const sep = selectedReversed.length > 0 ? 1 : 0;
+			if (usedBytes + sep + entryBytes > maxEntriesBytes) {
+				budgetHit = true;
+				break;
+			}
+			usedBytes += sep + entryBytes;
+			selectedReversed.push(stub);
+		}
+		const entries = selectedReversed.reverse();
+		if (budgetHit) {
+			const firstIncludedBranchIdx = candidateStartIdx + (candidate.length - entries.length);
+			hasMoreBefore = firstIncludedBranchIdx > 0;
+			if (isDeltaAfter) resync = true;
+		}
+		return { index, branch, entries, hasMoreBefore, resync };
+	}
+
 	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
 	try {
 		handle = await openAsync(filePath, "r");
-		// Coalesce contiguous slice reads into one syscall when span is modest (<= 2 MiB)
-		const minOff = Math.min(...needRead.map((item) => item.byteOffset));
-		const maxEnd = Math.max(...needRead.map((item) => item.byteOffset + item.byteLength));
-		const spanBytes = maxEnd - minOff;
+
+		const readEntryText = async (
+			item: IndexedSessionEntry,
+			spanBuf: Buffer | undefined,
+			spanMinOff: number,
+			spanMaxEnd: number,
+		): Promise<string> => {
+			if (spanBuf && item.byteOffset >= spanMinOff && item.byteOffset + item.byteLength <= spanMaxEnd) {
+				const relStart = item.byteOffset - spanMinOff;
+				return spanBuf.subarray(relStart, relStart + item.byteLength).toString("utf8");
+			}
+			const buf = Buffer.allocUnsafe(item.byteLength);
+			let filled = 0;
+			while (filled < item.byteLength) {
+				const { bytesRead } = await handle!.read(buf, filled, item.byteLength - filled, item.byteOffset + filled);
+				if (bytesRead <= 0) break;
+				filled += bytesRead;
+			}
+			return buf.subarray(0, filled).toString("utf8");
+		};
+
+		if (maxEntriesBytes === undefined) {
+			const needRead = candidate.filter((item) => !item.oversized);
+			const minOff = Math.min(...needRead.map((item) => item.byteOffset));
+			const maxEnd = Math.max(...needRead.map((item) => item.byteOffset + item.byteLength));
+			const spanBytes = maxEnd - minOff;
+			let spanBuf: Buffer | undefined;
+			if (needRead.length > 1 && spanBytes <= SLICE_CONTIGUOUS_READ_CAP) {
+				spanBuf = Buffer.allocUnsafe(spanBytes);
+				let filled = 0;
+				while (filled < spanBytes) {
+					const { bytesRead } = await handle.read(spanBuf, filled, spanBytes - filled, minOff + filled);
+					if (bytesRead <= 0) break;
+					filled += bytesRead;
+				}
+				if (filled < spanBytes) spanBuf = undefined;
+			}
+			const entries: AgentAttachEntry[] = [];
+			for (const item of candidate) {
+				if (item.oversized && item.stub) {
+					entries.push(item.stub);
+					continue;
+				}
+				const text = await readEntryText(item, spanBuf, minOff, maxEnd);
+				try {
+					entries.push(JSON.parse(text) as SessionEntryRecord);
+				} catch {
+					entries.push(makeOversizedEntryStub(item.id, item.type, item.parentId, text, item.byteLength));
+				}
+			}
+			return { index, branch, entries, hasMoreBefore, resync };
+		}
+
+		// Byte-budgeted mode: coalesce only a bounded tail window (<= 2 MiB and <= 2x budget raw)
+		// so huge delta tails never read megabytes of history that cannot fit.
+		const coalesceRawCap = Math.min(SLICE_CONTIGUOUS_READ_CAP, Math.max(maxEntriesBytes * 2, 256 * 1024));
+		let tailMinOff = Number.POSITIVE_INFINITY;
+		let tailMaxEnd = 0;
+		let tailCount = 0;
+		let tailRawSum = 0;
+		for (let i = candidate.length - 1; i >= 0; i--) {
+			const item = candidate[i]!;
+			if (item.oversized) continue;
+			const nextMin = Math.min(tailMinOff, item.byteOffset);
+			const nextMax = Math.max(tailMaxEnd, item.byteOffset + item.byteLength);
+			if (tailCount > 0 && (nextMax - nextMin > SLICE_CONTIGUOUS_READ_CAP || tailRawSum + item.byteLength > coalesceRawCap)) {
+				break;
+			}
+			tailMinOff = nextMin;
+			tailMaxEnd = nextMax;
+			tailRawSum += item.byteLength;
+			tailCount++;
+		}
 		let spanBuf: Buffer | undefined;
-		if (needRead.length > 1 && spanBytes <= SLICE_CONTIGUOUS_READ_CAP) {
+		if (tailCount > 1 && tailMaxEnd > tailMinOff && tailMaxEnd - tailMinOff <= SLICE_CONTIGUOUS_READ_CAP) {
+			const spanBytes = tailMaxEnd - tailMinOff;
 			spanBuf = Buffer.allocUnsafe(spanBytes);
 			let filled = 0;
 			while (filled < spanBytes) {
-				const { bytesRead } = await handle.read(spanBuf, filled, spanBytes - filled, minOff + filled);
+				const { bytesRead } = await handle.read(spanBuf, filled, spanBytes - filled, tailMinOff + filled);
 				if (bytesRead <= 0) break;
 				filled += bytesRead;
 			}
 			if (filled < spanBytes) spanBuf = undefined;
 		}
 
-		for (const item of slice) {
+		const selectedReversed: AgentAttachEntry[] = [];
+		let usedBytes = 0;
+		let budgetHit = false;
+		for (let i = candidate.length - 1; i >= 0; i--) {
+			const item = candidate[i]!;
+			let entry: AgentAttachEntry;
+			let rawText: string | undefined;
 			if (item.oversized && item.stub) {
-				entries.push(item.stub);
-				continue;
-			}
-			let text: string;
-			if (spanBuf) {
-				const relStart = item.byteOffset - minOff;
-				text = spanBuf.subarray(relStart, relStart + item.byteLength).toString("utf8");
+				entry = item.stub;
 			} else {
-				const buf = Buffer.allocUnsafe(item.byteLength);
-				let filled = 0;
-				while (filled < item.byteLength) {
-					const { bytesRead } = await handle.read(buf, filled, item.byteLength - filled, item.byteOffset + filled);
-					if (bytesRead <= 0) break;
-					filled += bytesRead;
+				rawText = await readEntryText(item, spanBuf, tailMinOff, tailMaxEnd);
+				try {
+					entry = JSON.parse(rawText) as SessionEntryRecord;
+				} catch {
+					entry = makeOversizedEntryStub(item.id, item.type, item.parentId, rawText, item.byteLength);
 				}
-				text = buf.subarray(0, filled).toString("utf8");
 			}
-			try {
-				entries.push(JSON.parse(text) as SessionEntryRecord);
-			} catch {
-				// File was modified concurrently; fall back to a lightweight stub if unparseable
-				entries.push(makeOversizedEntryStub(item.id, item.type, item.parentId, text, item.byteLength));
+			const entryBytes = utf8Length(JSON.stringify(entry));
+			const sep = selectedReversed.length > 0 ? 1 : 0;
+			if (usedBytes + sep + entryBytes > maxEntriesBytes) {
+				if (selectedReversed.length === 0 && !item.oversized) {
+					const stub = makeOversizedEntryStub(
+						item.id,
+						item.type,
+						item.parentId,
+						rawText ?? "",
+						item.byteLength,
+					);
+					const stubBytes = utf8Length(JSON.stringify(stub));
+					if (stubBytes <= maxEntriesBytes) {
+						selectedReversed.push(stub);
+						usedBytes += stubBytes;
+						continue;
+					}
+				}
+				budgetHit = true;
+				break;
+			}
+			selectedReversed.push(entry);
+			usedBytes += sep + entryBytes;
+		}
+
+		const entries = selectedReversed.reverse();
+		if (budgetHit) {
+			const omittedCount = candidate.length - entries.length;
+			const firstIncludedBranchIdx = candidateStartIdx + omittedCount;
+			hasMoreBefore = firstIncludedBranchIdx > 0;
+			if (isDeltaAfter) {
+				// Delta tail overflowed the wire budget: replace cleanly on N and N-1 Web clients
+				// with the newest contiguous entries so no silent transcript hole is left behind.
+				resync = true;
 			}
 		}
+		return { index, branch, entries, hasMoreBefore, resync };
 	} finally {
 		await handle?.close().catch(() => {});
 	}
-
-	return { index, branch, entries, hasMoreBefore, resync };
 }
 
 /**
  * Streams a UTF-8-boundary-safe byte slice of a single entry via targeted `pread` without reading
  * the rest of the session file or loading the whole oversized entry into V8 memory.
+ * When `options.maxSerializedDataBytes` is provided, dynamically shrinks the slice so
+ * JSON-escaping (e.g. `\"`, `\\`, `\n`, `\u00xx`) never inflates the serialized reply past budget.
  */
 export async function readSessionEntryChunkAsync(
 	filePath: string,
 	entryId: string,
 	offset: number,
 	maxLength: number,
+	options?: { maxSerializedDataBytes?: number },
 ): Promise<{ data: string; byteLength: number; eof: boolean } | undefined> {
 	const index = await readSessionFileIndexAsync(filePath);
 	const item = index.byId.get(entryId);
@@ -1006,15 +1160,39 @@ export async function readSessionEntryChunkAsync(
 	} finally {
 		await handle?.close().catch(() => {});
 	}
-	let end = Math.min(sliceLen, filled);
-	if (sliceLen < remaining && filled > sliceLen) {
-		let adjusted = sliceLen;
-		while (adjusted > 0 && (buf[adjusted]! & 0xc0) === 0x80) {
-			adjusted--;
+	let end = alignUtf8Cut(buf, sliceLen, filled, remaining);
+	if (options?.maxSerializedDataBytes !== undefined) {
+		const maxJsonBytes = Math.max(16, Math.floor(options.maxSerializedDataBytes));
+		let serialized = 2; // opening + closing JSON string quotes
+		let fitEnd = 0;
+		for (let i = 0; i < end; i++) {
+			const cost = jsonEscapedByteCost(buf[i]!);
+			if (serialized + cost > maxJsonBytes) break;
+			serialized += cost;
+			fitEnd = i + 1;
 		}
-		if (adjusted > 0) end = adjusted;
+		if (fitEnd < end) {
+			end = alignUtf8Cut(buf, fitEnd, filled, remaining);
+			if (end === 0 && filled > 0) {
+				end = 1;
+				while (end < filled && (buf[end]! & 0xc0) === 0x80) end++;
+			}
+		}
 	}
-	const data = buf.subarray(0, end).toString("utf8");
+	let data = buf.subarray(0, end).toString("utf8");
+	if (options?.maxSerializedDataBytes !== undefined) {
+		const maxJsonBytes = Math.max(16, Math.floor(options.maxSerializedDataBytes));
+		while (end > 1) {
+			const actual = utf8Length(JSON.stringify(data));
+			if (actual <= maxJsonBytes) break;
+			const excess = actual - maxJsonBytes;
+			const shrinkBy = Math.max(1, Math.ceil(excess / 6));
+			const nextEnd = alignUtf8Cut(buf, Math.max(1, end - shrinkBy), filled, remaining);
+			if (nextEnd >= end) break;
+			end = nextEnd;
+			data = buf.subarray(0, end).toString("utf8");
+		}
+	}
 	return { data, byteLength: total, eof: offset + end >= total };
 }
 

@@ -1,17 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
-	AGENT_KINDS, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
-	fromBase64Url, isAgentAttachResult, isAgentChatroomSummary, isAgentContextUsage, isAgentInfo, isAgentKind,
+	AGENT_KINDS, answerHandshake, CAPABILITIES, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
+	finishClientHandshake, finishNodeHandshake, fromBase64Url, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
+	isAgentContextUsage, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
 	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, LIMITS, LineDecoder, LineTooLong, matchFingerprint,
-	ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
+	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
-	PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
+	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
 	parseClientToServer, parseNodeMessage, parseNodeToServer, parseSocketHello,
-	parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, STOP_TASK_KINDS, toBase64Url, utf8Length,
+	parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, startHandshake, STOP_TASK_KINDS, toBase64Url, utf8Length,
 	verifySdpSingleFingerprint,
 	type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind,
 	type AgentOrchestrationCommand, type AgentOrchestrationStateEvent, type AgentPrewarmStatus,
@@ -1637,5 +1638,105 @@ describe("base64url fast path", () => {
 		expect(fromBase64Url("AAB")).toBeUndefined(); // rem=3, low 2 bits = 0b01 != 0
 		expect(fromBase64Url("AA")).toEqual(new Uint8Array([0]));
 		expect(fromBase64Url("AAA")).toEqual(new Uint8Array([0, 0]));
+	});
+});
+
+describe("outer frame ceiling and inner JSON budgets", () => {
+	const SERVER_MAX_FRAME_BYTES = 1_048_576; // 1 MiB (NODE_MAX_FRAME_BYTES)
+
+	async function createSessionPair(channel: string) {
+		const client = await generateIdentity();
+		const node = await generateIdentity({ extractable: true });
+		const ids = { channel, node: "node-frame-budget" };
+		const pending = await startHandshake(client, ids, "budget-test");
+		const { hs2, pending: nodePending } = await answerHandshake(node, ids, pending.hs1);
+		const finished = await finishClientHandshake(pending, hs2, node.fingerprint);
+		const nodeSide = await finishNodeHandshake(nodePending, finished.hs3);
+		return { clientSession: finished.session, nodeSession: nodeSide.session };
+	}
+
+	function outerFrameBytes(channel: string, rec: { t: "rec"; n: number; ct: string }, worstCaseCounter = false): number {
+		const body = worstCaseCounter ? { ...rec, n: LIMITS.maxRecords - 1 } : rec;
+		return utf8Length(JSON.stringify({ type: "frame", channel, body }));
+	}
+
+	it("exports additive channel/producer limits and computes exact dynamic frame budgets", () => {
+		expect(LIMITS.maxFrameBytes).toBe(2 * 1024 * 1024);
+		expect(LIMITS.maxRecordBytes).toBe(1024 * 1024);
+		expect(LIMITS.maxAgentEventBytes).toBe(768 * 1024);
+		expect(LIMITS.maxChannelJsonBytes).toBe(760 * 1024);
+		expect(LIMITS.maxProducerJsonBytes).toBe(700 * 1024);
+
+		// Default (1 MiB server cap): floor((1_048_576 - 135) * 3 / 4) - 16 - 8_192 = 778_122 B
+		expect(maxInnerJsonForFrame()).toBe(778_122);
+		expect(maxInnerJsonForFrame(SERVER_MAX_FRAME_BYTES)).toBe(778_122);
+		expect(maxInnerJsonForFrame(2 * 1024 * 1024)).toBe(LIMITS.maxRecordBytes);
+		expect(maxInnerJsonForFrame(64 * 1024)).toBe(64 * 1024);
+		expect(maxInnerJsonForFrame(0)).toBe(64 * 1024);
+		expect(maxInnerJsonForFrame(Number.NaN)).toBe(778_122);
+
+		// Producer budget leaves 60 KiB headroom below maxInnerJsonForFrame and caps at 700 KiB.
+		expect(producerJsonBudgetForFrame()).toBe(778_122 - 60 * 1024);
+		expect(producerJsonBudgetForFrame(SERVER_MAX_FRAME_BYTES)).toBe(716_682);
+		expect(producerJsonBudgetForFrame(2 * 1024 * 1024)).toBe(LIMITS.maxProducerJsonBytes);
+		expect(producerJsonBudgetForFrame(64 * 1024)).toBe(4 * 1024);
+
+		// Compile-time check for additive `truncated?: boolean` on result shapes.
+		const termList: Results["term.list"] = { terminals: [], truncated: true };
+		const botRuns: Results["bot.runs.list"] = { runs: [], truncated: true };
+		const readDir: Results["fs.readDir"] = { entries: [], truncated: true };
+		expect([termList.truncated, botRuns.truncated, readDir.truncated]).toEqual([true, true, true]);
+	});
+
+	it("keeps real Session.seal outer routing frames below 1 MiB across 760 KiB, 700 KiB, and 2x/6x JSON escaping", async () => {
+		const worstCaseChannel = "c".repeat(64);
+		const { clientSession, nodeSession } = await createSessionPair(worstCaseChannel);
+
+		// Exact-size inner JSON payloads at maxInnerJsonForFrame(1 MiB), 760 KiB, 700 KiB, and producer budget.
+		for (const targetBytes of [
+			maxInnerJsonForFrame(SERVER_MAX_FRAME_BYTES),
+			LIMITS.maxChannelJsonBytes,
+			LIMITS.maxProducerJsonBytes,
+			producerJsonBudgetForFrame(SERVER_MAX_FRAME_BYTES),
+		]) {
+			const prefix = '{"type":"reply","id":"r1","result":{"data":"';
+			const suffix = '"}}';
+			const payload = `${prefix}${"a".repeat(targetBytes - prefix.length - suffix.length)}${suffix}`;
+			expect(utf8Length(payload)).toBe(targetBytes);
+
+			const rec = await clientSession.seal(payload);
+			expect(await nodeSession.open(rec)).toBe(payload);
+			const worstOuter = outerFrameBytes(worstCaseChannel, rec, true);
+			expect(worstOuter).toBeLessThan(SERVER_MAX_FRAME_BYTES);
+		}
+
+		// 2x JSON escaping ("\n" -> "\\n"): a 400 KiB raw string inflates past 800 KiB JSON and breaches 1 MiB outer frame.
+		const unbudgeted2x = JSON.stringify({ type: "reply", id: "r2", result: { encoding: "utf8", data: "\n".repeat(400 * 1024) } });
+		expect(utf8Length(unbudgeted2x)).toBeGreaterThan(maxInnerJsonForFrame(SERVER_MAX_FRAME_BYTES));
+		const recUnbudgeted2x = await clientSession.seal(unbudgeted2x);
+		expect(await nodeSession.open(recUnbudgeted2x)).toBe(unbudgeted2x);
+		expect(outerFrameBytes(worstCaseChannel, recUnbudgeted2x, true)).toBeGreaterThan(SERVER_MAX_FRAME_BYTES);
+
+		// Budgeted 2x JSON-escaped payload within producerJsonBudgetForFrame(1 MiB) stays safely under 1 MiB outer frame.
+		const producerBudget = producerJsonBudgetForFrame(SERVER_MAX_FRAME_BYTES);
+		const budgeted2x = JSON.stringify({ type: "reply", id: "r3", result: { encoding: "utf8", data: "\n".repeat(Math.floor((producerBudget - 256) / 2)) } });
+		expect(utf8Length(budgeted2x)).toBeLessThanOrEqual(producerBudget);
+		const recBudgeted2x = await clientSession.seal(budgeted2x);
+		expect(await nodeSession.open(recBudgeted2x)).toBe(budgeted2x);
+		expect(outerFrameBytes(worstCaseChannel, recBudgeted2x, true)).toBeLessThan(SERVER_MAX_FRAME_BYTES);
+
+		// 6x JSON escaping ("\x01" -> "\\u0001"): a 135 KiB raw control-char string inflates past 810 KiB JSON and breaches 1 MiB outer frame.
+		const unbudgeted6x = JSON.stringify({ type: "reply", id: "r4", result: { encoding: "utf8", data: "\x01".repeat(135 * 1024) } });
+		expect(utf8Length(unbudgeted6x)).toBeGreaterThan(maxInnerJsonForFrame(SERVER_MAX_FRAME_BYTES));
+		const recUnbudgeted6x = await clientSession.seal(unbudgeted6x);
+		expect(await nodeSession.open(recUnbudgeted6x)).toBe(unbudgeted6x);
+		expect(outerFrameBytes(worstCaseChannel, recUnbudgeted6x, true)).toBeGreaterThan(SERVER_MAX_FRAME_BYTES);
+
+		// Budgeted 6x JSON-escaped payload within producerJsonBudgetForFrame(1 MiB) stays safely under 1 MiB outer frame.
+		const budgeted6x = JSON.stringify({ type: "reply", id: "r5", result: { encoding: "utf8", data: "\x01".repeat(Math.floor((producerBudget - 256) / 6)) } });
+		expect(utf8Length(budgeted6x)).toBeLessThanOrEqual(producerBudget);
+		const recBudgeted6x = await clientSession.seal(budgeted6x);
+		expect(await nodeSession.open(recBudgeted6x)).toBe(budgeted6x);
+		expect(outerFrameBytes(worstCaseChannel, recBudgeted6x, true)).toBeLessThan(SERVER_MAX_FRAME_BYTES);
 	});
 });

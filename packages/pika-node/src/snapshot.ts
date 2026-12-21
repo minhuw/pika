@@ -11,7 +11,7 @@
  * `vt.renderState.cursor` (`visualStyle` + `blinking`) and appends the minimal DECSCUSR sequence when non-default.
  */
 import { CursorVisualStyle, GhosttyResult, PointTag } from "@gkoreli/ghostty-vt-js";
-import { LIMITS, utf8Length } from "@pika/protocol/protocol";
+import { LIMITS, producerJsonBudgetForFrame, utf8Length, type TerminalInfo } from "@pika/protocol/protocol";
 import { GHOSTTY_ABI, type GhosttyHeadless, readWasmCString, withWasmMemory } from "./ghostty.ts";
 
 const utf8Decoder = new TextDecoder("utf-8");
@@ -198,19 +198,32 @@ export function formatScreenVt(screen: GhosttyHeadless, scrollback?: number): st
 
 /** Scrollback depths tried in turn until the snapshot fits its limits. */
 const DEPTHS = [1_000, 500, 200, 50, 0];
-/** Room for the rest of the record around `data` (type, ids, numbers). */
-const ENVELOPE = 1_024;
+/** Default room for the enclosing reply + `TerminalInfo` metadata (`title`, `cwd`, `worktreePath`, `argv`). */
+export const DEFAULT_SNAPSHOT_ENVELOPE_BYTES = 32 * 1024;
 
-function fitsSnapshotLimits(data: string): boolean {
-	return utf8Length(data) <= LIMITS.maxSnapshotBytes && utf8Length(JSON.stringify(data)) + ENVELOPE <= LIMITS.maxRecordBytes;
+export interface SnapshotLimitOptions {
+	/** Maximum serialized inner JSON bytes for the enclosing message (defaults to `producerJsonBudgetForFrame()`, `<= 700 KiB`). */
+	maxJsonBytes?: number;
+	/** Serialized byte overhead for reply framing and full `TerminalInfo` metadata including `argv` bytes. */
+	envelopeBytes?: number;
+	/** Optional terminal metadata whose full serialized byte size (including `argv`) is reserved alongside reply framing. */
+	terminalInfo?: Partial<TerminalInfo> & { argv: readonly string[] };
 }
 
-/** The screen and as much scrollback as fits 512 KiB and, JSON-escaped, one record. */
-export function serializeScreen(screen: GhosttyHeadless): string {
+export function fitsSnapshotLimits(data: string, options: SnapshotLimitOptions = {}): boolean {
+	const maxJsonBytes = options.maxJsonBytes ?? producerJsonBudgetForFrame();
+	const envelopeBytes =
+		options.envelopeBytes ??
+		(options.terminalInfo ? utf8Length(JSON.stringify(options.terminalInfo)) + 1_024 : DEFAULT_SNAPSHOT_ENVELOPE_BYTES);
+	return utf8Length(data) <= LIMITS.maxSnapshotBytes && utf8Length(JSON.stringify(data)) + envelopeBytes <= maxJsonBytes;
+}
+
+/** The screen and as much scrollback as fits 512 KiB and, JSON-escaped with terminal metadata, the producer JSON budget (`<= 700 KiB`). */
+export function serializeScreen(screen: GhosttyHeadless, options?: SnapshotLimitOptions): string {
 	const suffix = restoreSuffix(screen);
 	if (screen.isAlternateScreen()) {
 		const data = formatScreenVt(screen) + suffix;
-		if (fitsSnapshotLimits(data)) return data;
+		if (fitsSnapshotLimits(data, options)) return data;
 		throw new Error("the visible screen alone is over the snapshot limit");
 	}
 	const sbRows = screen.scrollbackRows();
@@ -221,7 +234,7 @@ export function serializeScreen(screen: GhosttyHeadless): string {
 			triedFull = true;
 		}
 		const data = formatScreenVt(screen, scrollback) + suffix;
-		if (fitsSnapshotLimits(data)) return data;
+		if (fitsSnapshotLimits(data, options)) return data;
 	}
 	throw new Error("the visible screen alone is over the snapshot limit");
 }

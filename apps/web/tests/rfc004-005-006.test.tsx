@@ -125,6 +125,52 @@ describe("RFC-004 NodesClient chunked agent.entry_read reassembly", () => {
 		expect(await client.readAgentEntry("n1", "ag-1", "entry-big")).toBe("CHUNK_ONE_CHUNK_TWO");
 		client.dispose();
 	});
+
+	it("advances offset by UTF-8 bytes of res.data (not total res.byteLength) across multi-chunk UTF-8 payloads and guards zero-progress loops", async () => {
+		const encoder = new TextEncoder();
+		const decoder = new TextDecoder("utf-8");
+		// Multi-byte UTF-8 + JSON-dense payload (> 512 KiB) where daemon sets `byteLength = totalBytes`
+		// and shrinks chunks to ~180 KiB (simulating both N-1 and N JSON-escaping daemons).
+		const raw = `{"text":"${'\\"\\\\\n😀中文'.repeat(50_000)}"}`;
+		const rawBytes = encoder.encode(raw);
+		expect(rawBytes.byteLength).toBeGreaterThan(600_000);
+
+		const seenOffsets: number[] = [];
+		const { client } = await connectFakeClient({
+			nodeId: "n1",
+			onMessage: (msg, node) => {
+				if ("id" in msg && msg.type === "agent.entry_read") {
+					if (msg.entryId === "entry-zero-progress") {
+						reply(node, msg.id, { entryId: msg.entryId, data: "", encoding: "utf8", offset: msg.offset, byteLength: 999, eof: false });
+						return true;
+					}
+					seenOffsets.push(msg.offset);
+					let end = Math.min(rawBytes.byteLength, msg.offset + 180_000);
+					while (end > msg.offset && end < rawBytes.byteLength && (rawBytes[end]! & 0xc0) === 0x80) end--;
+					const data = decoder.decode(rawBytes.subarray(msg.offset, end));
+					reply(node, msg.id, {
+						entryId: msg.entryId,
+						offset: msg.offset,
+						byteLength: rawBytes.byteLength, // Real daemon returns total entry byte length!
+						data,
+						encoding: "utf8",
+						eof: end >= rawBytes.byteLength,
+					});
+					return true;
+				}
+			},
+		});
+
+		const full = await client.readAgentEntry("n1", "ag-1", "entry-utf8-dense");
+		expect(full).toBe(raw);
+		expect(seenOffsets.length).toBeGreaterThanOrEqual(4);
+		expect(seenOffsets[0]).toBe(0);
+		expect(seenOffsets[1]!).toBeLessThanOrEqual(180_000);
+
+		// Zero-progress guard: empty data with eof=false must terminate in 1 call instead of looping.
+		expect(await client.readAgentEntry("n1", "ag-1", "entry-zero-progress")).toBe("");
+		client.dispose();
+	});
 });
 
 describe("RFC-005 BrowserTab, DesktopTab, & WebRTC rtc.ts", () => {

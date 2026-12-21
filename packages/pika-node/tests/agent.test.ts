@@ -21,6 +21,9 @@ import {
 	isAgentSlashCommand,
 	isOrchestrationStateSnapshot,
 	LIMITS,
+	parseNodeMessage,
+	producerJsonBudgetForFrame,
+	utf8Length,
 	type AgentAttachEntry,
 	type AgentInfo,
 	type AgentSlashCommand,
@@ -44,13 +47,16 @@ import { NODE_DB_SCHEMA_VERSION, openNodeDb } from "../src/node-db.ts";
 import { loadConfig } from "../src/store.ts";
 import {
 	createDaemonTestEnv,
+	makeMockEventPeer,
 	readSessionRows,
 	REAL_AGENT_WORKER as REAL_WORKER,
+	ROOT,
 	seedSessionRows,
 	tempHome,
 	tempWorkspace,
 	until,
 	writeJsonl,
+	writeMockWorkerScript,
 	type DaemonTestEnv,
 	type InnerClient,
 } from "./support.ts";
@@ -1262,4 +1268,465 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		expect(autoState.response.data?.hostConfigDefaultLanguage).toBeNull();
 	}, 15_000);
+
+	it("streams a 1.5 MiB JSON-dense entry byte-exact from real AgentManager.entryRead through real web executeReadAgentEntry within 700 KiB", async () => {
+		const budget = producerJsonBudgetForFrame();
+		// Build a 1.5 MiB JSONL entry packed with quotes, backslashes, newlines, control chars,
+		// and multi-byte UTF-8 (emoji + CJK) so JSON-escaping inflates a 512 KiB slice well past 700 KiB.
+		const pattern = String.raw`{"k":"v\"\\n\t","c":"` + "\x01\x02\n" + `😀中文"}`;
+		const repeatCount = Math.ceil((1_550_000) / Buffer.byteLength(pattern, "utf8"));
+		const denseText = pattern.repeat(repeatCount);
+		const entryObj = {
+			type: "message",
+			id: "entry-dense-1500k",
+			parentId: null,
+			timestamp: "2026-12-21T00:00:01.000Z",
+			message: { role: "toolResult", content: [{ type: "text", text: denseText }] },
+		};
+		const expectedLine = JSON.stringify(entryObj);
+		const expectedBytes = Buffer.byteLength(expectedLine, "utf8");
+		expect(expectedBytes).toBeGreaterThan(1_500_000);
+
+		const env = createEnv({
+			beforeDaemon(home, workspace) {
+				const sessDir = join(home.agentSessions, "dense-entry");
+				mkdirSync(sessDir, { recursive: true });
+				const file = join(sessDir, "sess-dense.jsonl");
+				writeJsonl(file, [
+					{ type: "session", version: 3, id: "sess_dense", timestamp: "2026-12-21T00:00:00.000Z", cwd: workspace.dir },
+					entryObj,
+				]);
+				seedSessionRows(home, [
+					{
+						agentId: "adense11111111111",
+						sessionId: "sess_dense",
+						rootSessionId: "sess_dense",
+						sessionIds: ["sess_dense"],
+						kind: "agent",
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: "Dense Entry",
+						leafId: "entry-dense-1500k",
+						sessionFile: file,
+					},
+				]);
+			},
+		});
+
+		// Import the real web `executeReadAgentEntry` implementation directly and wire it to real `AgentManager.entryRead`.
+		const webCommandsPath = join(ROOT, "..", "..", "apps", "web", "src", "nodes", "client", "agent-commands.ts");
+		const { executeReadAgentEntry } = (await import(webCommandsPath)) as {
+			executeReadAgentEntry: (
+				ctx: Record<string, unknown>,
+				node: string,
+				agentId: string,
+				entryId: string,
+				chunkSize?: number,
+			) => Promise<string>;
+		};
+
+		const replySizes: number[] = [];
+		const offsets: number[] = [];
+		const reportedByteLengths: number[] = [];
+		const threads = new Map<string, Record<string, unknown>>();
+		const recorded: Array<{ node: string; agentId: string; entryId: string; text: string }> = [];
+		const fakeEntry = {
+			agentThreads: threads,
+			threadLru: new Set<string>(),
+			activeAgentAttachments: new Set<string>(["adense11111111111"]),
+		};
+		const ctx = {
+			getEntry: () => fakeEntry,
+			ask: async (_node: string, type: string, params: { agentId: string; entryId: string; offset: number; length: number }) => {
+				expect(type).toBe("agent.entry_read");
+				offsets.push(params.offset);
+				const res = await env.daemon.agents.entryRead(params);
+				reportedByteLengths.push(res.byteLength);
+				const wireFrame = JSON.stringify({ type: "reply", id: "r".repeat(64), result: res });
+				const wireBytes = utf8Length(wireFrame);
+				replySizes.push(wireBytes);
+				expect(wireBytes).toBeLessThanOrEqual(budget);
+				return res;
+			},
+			recordLoadedEntry: (node: string, agentId: string, entryId: string, text: string) => {
+				recorded.push({ node, agentId, entryId, text });
+			},
+			emit: () => {},
+		};
+
+		const reconstructed = await executeReadAgentEntry(ctx, "n1", "adense11111111111", "entry-dense-1500k");
+		expect(reconstructed).toBe(expectedLine);
+		expect(Buffer.byteLength(reconstructed, "utf8")).toBe(expectedBytes);
+		// Multiple shrunk chunks were required due to JSON-escaping expansion, while `byteLength` remained total entry bytes.
+		expect(replySizes.length).toBeGreaterThanOrEqual(4);
+		expect(offsets[0]).toBe(0);
+		expect(offsets[1]!).toBeGreaterThan(0);
+		expect(offsets[1]!).toBeLessThan(LIMITS.maxEntryReadBytes);
+		expect(reportedByteLengths.every((n) => n === expectedBytes)).toBe(true);
+		expect(recorded).toHaveLength(1);
+		expect(recorded[0]!.text).toBe(expectedLine);
+	}, 20_000);
+
+	it("budgets agent.attach & agent.entries to <= 700 KiB, returns resync+hasMoreBefore on afterEntryId overflow, and avoids ghost attachments on failure", async () => {
+		const budget = producerJsonBudgetForFrame();
+		const chunkText = (tag: string) => `${tag}-${"A".repeat(190 * 1024)}`;
+		const env = createEnv({
+			beforeDaemon(home, workspace) {
+				const sessDir = join(home.agentSessions, "attach-budget");
+				mkdirSync(sessDir, { recursive: true });
+				const file = join(sessDir, "sess-budget.jsonl");
+				writeJsonl(file, [
+					{ type: "session", version: 3, id: "sess_budget", timestamp: "2026-12-21T00:00:00.000Z", cwd: workspace.dir },
+					{ type: "message", id: "e0", parentId: null, message: { role: "user", content: "start" } },
+					{ type: "message", id: "e1", parentId: "e0", message: { role: "assistant", content: [{ type: "text", text: chunkText("E1") }] } },
+					{ type: "message", id: "e2", parentId: "e1", message: { role: "assistant", content: [{ type: "text", text: chunkText("E2") }] } },
+					{ type: "message", id: "e3", parentId: "e2", message: { role: "assistant", content: [{ type: "text", text: chunkText("E3") }] } },
+					{ type: "message", id: "e4", parentId: "e3", message: { role: "assistant", content: [{ type: "text", text: chunkText("E4") }] } },
+					{ type: "message", id: "e5", parentId: "e4", message: { role: "user", content: "tail" } },
+				]);
+				seedSessionRows(home, [
+					{
+						agentId: "abudget1111111111",
+						sessionId: "sess_budget",
+						rootSessionId: "sess_budget",
+						sessionIds: ["sess_budget"],
+						kind: "agent",
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: "Attach Budget",
+						leafId: "e5",
+						sessionFile: file,
+					},
+				]);
+			},
+		});
+		const c = env.connect("admin", "attach-budget-peer");
+
+		// 1. Initial attach: 4 x 190 KiB + e5 exceeds 700 KiB -> stops cleanly with newest contiguous tail & hasMoreBefore: true.
+		const initial = await c.request<{
+			entries: AgentAttachEntry[];
+			hasMoreBefore: boolean;
+			resync: boolean;
+		}>("agent.attach", { agentId: "abudget1111111111", limit: 20 });
+		expect(isAgentAttachResult(initial)).toBe(true);
+		expect(utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: initial }))).toBeLessThanOrEqual(budget);
+		expect(initial.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4", "e5"]);
+		expect(initial.hasMoreBefore).toBe(true);
+		expect(initial.resync).toBe(false);
+
+		// 2. afterEntryId delta overflow (4 x 190 KiB after e0): MUST set BOTH resync: true AND hasMoreBefore: true (no transcript hole!).
+		const deltaOverflow = await c.request<{
+			entries: AgentAttachEntry[];
+			hasMoreBefore: boolean;
+			resync: boolean;
+		}>("agent.attach", { agentId: "abudget1111111111", afterEntryId: "e0", limit: 20 });
+		expect(isAgentAttachResult(deltaOverflow)).toBe(true);
+		expect(utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: deltaOverflow }))).toBeLessThanOrEqual(budget);
+		expect(deltaOverflow.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4", "e5"]);
+		expect(deltaOverflow.resync).toBe(true);
+		expect(deltaOverflow.hasMoreBefore).toBe(true);
+
+		// 3. beforeEntryId pagination hitting 700 KiB across 4 x 190 KiB entries: stops at newest 3 with hasMoreBefore: true.
+		const page1 = await c.request<{ entries: AgentAttachEntry[]; hasMoreBefore: boolean }>("agent.entries", {
+			agentId: "abudget1111111111",
+			beforeEntryId: "e5",
+			limit: 20,
+		});
+		expect(utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: page1 }))).toBeLessThanOrEqual(budget);
+		expect(page1.entries.map((e) => e.id)).toEqual(["e2", "e3", "e4"]);
+		expect(page1.hasMoreBefore).toBe(true);
+
+		const page2 = await c.request<{ entries: AgentAttachEntry[]; hasMoreBefore: boolean }>("agent.entries", {
+			agentId: "abudget1111111111",
+			beforeEntryId: "e2",
+			limit: 20,
+		});
+		expect(page2.entries.map((e) => e.id)).toEqual(["e0", "e1"]);
+		expect(page2.hasMoreBefore).toBe(false);
+
+		// 4. Oversized pendingRequests (> 700 KiB) fails attach with too_large and NEVER leaves a ghost attachment.
+		const ws = tempWorkspace();
+		try {
+			const workerPath = writeMockWorkerScript(ws.dir, "huge-ui-worker.mjs", {
+				onCommandBody: `
+					if (msg.command.message === "BIG_UI_300K") {
+						const req = {
+							id: "req-300k",
+							method: "diff_review",
+							title: "Large diff",
+							createdAt: Date.now(),
+							payload: { path: "a.ts", before: "b".repeat(150_000), after: "a".repeat(150_000) },
+						};
+						send({ type: "ui_request", request: req });
+						send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+						return;
+					}
+					if (msg.command.message === "HUGE_UI_800K") {
+						for (let i = 0; i < 3; i++) {
+							send({
+								type: "ui_request",
+								request: {
+									id: "req-huge-" + i,
+									method: "diff_review",
+									title: "Huge diff " + i,
+									createdAt: Date.now() + i,
+									payload: { path: "f" + i + ".ts", before: "x".repeat(140_000), after: "y".repeat(140_000) },
+								},
+							});
+						}
+						send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+						return;
+					}
+					if (msg.command.message.startsWith("EMIT_PING ")) {
+						const aid = msg.command.message.slice("EMIT_PING ".length);
+						send({ type: "event", event: { type: "turn_end", agentId: aid }, leafId: null });
+						send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+						return;
+					}
+					send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+				`,
+			});
+			const uiEnv = createEnv({ workerPath });
+			const uiClient = uiEnv.connect("admin", "ui-peer");
+
+			// 300 KiB pendingRequests (would have been 600 KiB duplicated) fits cleanly inside 700 KiB budget.
+			const { agent: a300 } = await uiClient.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: uiEnv.workspace.dir },
+				name: "UI300K",
+			});
+			await uiClient.request("agent.command", { agentId: a300.agentId, command: { type: "prompt", message: "BIG_UI_300K" } });
+			await until(
+				() => (uiEnv.daemon.agents.list().agents.find((a) => a.agentId === a300.agentId)?.pendingRequests.length ?? 0) === 1,
+				5_000,
+				"300k ui_request registered",
+			);
+			const peer300 = makeMockEventPeer({ name: "p300" });
+			const attach300 = await uiEnv.daemon.agents.attach(peer300, { agentId: a300.agentId });
+			expect(attach300.pendingRequests).toHaveLength(1);
+			expect(utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: attach300 }))).toBeLessThanOrEqual(budget);
+
+			// > 700 KiB pendingRequests rejects attach with too_large AND does NOT attach `ghostPeer`.
+			const { agent: a800 } = await uiClient.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: uiEnv.workspace.dir },
+				name: "UI800K",
+			});
+			await uiClient.request("agent.command", { agentId: a800.agentId, command: { type: "prompt", message: "HUGE_UI_800K" } });
+			const ghostPeer = makeMockEventPeer({ name: "ghost-peer" });
+			await expect(uiEnv.daemon.agents.attach(ghostPeer, { agentId: a800.agentId })).rejects.toMatchObject({ code: "too_large" });
+
+			// Emit a live event and assert `ghostPeer` receives NOTHING (proving no ghost attachment was leaked).
+			await uiClient.request("agent.command", { agentId: a800.agentId, command: { type: "prompt", message: `EMIT_PING ${a800.agentId}` } });
+			await new Promise((r) => setTimeout(r, 100));
+			expect(ghostPeer.events).toEqual([]);
+		} finally {
+			ws.cleanup();
+		}
+	}, 25_000);
+
+	it("caps agent.list at <= 700 KiB, prioritizes live/non-archived agents ahead of archived catalog entries, and compacts oversized single records", async () => {
+		const budget = producerJsonBudgetForFrame();
+		const bigTelemetry = {
+			telemetry: {
+				turns: Array.from({ length: 20 }, (_, i) => ({
+					id: `turn-${i}`,
+					turnIndex: i,
+					ttftMs: 50,
+					thinkingMs: 100,
+					outputMs: 200,
+					toolMs: 300,
+					toolCount: 3,
+					detail: "D".repeat(700),
+				})),
+			},
+		};
+		const env = createEnv({
+			beforeDaemon(home, workspace) {
+				const rows = [];
+				// 55 archived catalog agents with MUCH newer updatedAt timestamps (~16 KiB each => > 880 KiB total).
+				for (let i = 0; i < 55; i++) {
+					rows.push({
+						agentId: `aarch${String(i).padStart(12, "0")}`,
+						sessionId: `sess_arch_${i}`,
+						rootSessionId: `sess_arch_${i}`,
+						sessionIds: [`sess_arch_${i}`],
+						kind: "agent" as const,
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: `Archived-${i}`,
+						archived: true,
+						runState: "hibernated",
+						telemetrySummary: bigTelemetry,
+						createdAt: 10_000 + i,
+						updatedAt: 9_000_000 + i,
+					});
+				}
+				// 2 hibernated non-archived agents with medium updatedAt.
+				for (let i = 0; i < 2; i++) {
+					rows.push({
+						agentId: `ahib${String(i).padStart(13, "0")}`,
+						sessionId: `sess_hib_${i}`,
+						rootSessionId: `sess_hib_${i}`,
+						sessionIds: [`sess_hib_${i}`],
+						kind: "agent" as const,
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
+						name: `Hibernated-${i}`,
+						archived: false,
+						runState: "hibernated",
+						createdAt: 2_000 + i,
+						updatedAt: 2_000_000 + i,
+					});
+				}
+				seedSessionRows(home, rows);
+			},
+		});
+		const c = env.connect("admin", "list-budget-peer");
+
+		// Spawn 2 live active agents (updatedAt is smaller than the archived agents' 9_000_000+, or even if newer,
+		// test explicitly forces older updatedAt via seeded live non-archived + real spawned worker).
+		const { agent: live1 } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			name: "LiveWorker1",
+		});
+
+		const listed = await c.request<{ agents: AgentInfo[]; truncated?: boolean }>("agent.list", { includeArchived: true });
+		const wireBytes = utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: listed }));
+		expect(wireBytes).toBeLessThanOrEqual(budget);
+		expect(listed.truncated).toBe(true);
+
+		// Live active agent MUST come first, followed by non-archived hibernated agents, strictly ahead of archived entries.
+		expect(listed.agents[0]?.agentId).toBe(live1.agentId);
+		const hibIndexes = [
+			listed.agents.findIndex((a) => a.agentId === "ahib0000000000000"),
+			listed.agents.findIndex((a) => a.agentId === "ahib0000000000001"),
+		];
+		const firstArchivedIdx = listed.agents.findIndex((a) => a.archived);
+		expect(hibIndexes[0]).toBeGreaterThan(0);
+		expect(hibIndexes[1]).toBeGreaterThan(0);
+		expect(firstArchivedIdx).toBeGreaterThan(Math.max(...hibIndexes));
+
+		// Single oversized agent record (> 760 KiB via huge pendingRequests) MUST be compacted to stay <= 700 KiB.
+		const ws = tempWorkspace();
+		try {
+			const workerPath = writeMockWorkerScript(ws.dir, "oversized-list-record.mjs", {
+				onCommandBody: `
+					for (let i = 0; i < 3; i++) {
+						send({
+							type: "ui_request",
+							request: {
+								id: "list-huge-" + i,
+								method: "diff_review",
+								title: "Diff " + i,
+								createdAt: Date.now() + i,
+								payload: { path: "d" + i + ".ts", before: "b".repeat(140_000), after: "a".repeat(140_000) },
+							},
+						});
+					}
+					send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+				`,
+			});
+			const singleEnv = createEnv({ workerPath });
+			const sc = singleEnv.connect("admin", "single-huge-peer");
+			const { agent: huge } = await sc.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: singleEnv.workspace.dir },
+				name: "HugeSingleRecord",
+			});
+			await sc.request("agent.command", { agentId: huge.agentId, command: { type: "prompt", message: "BLOAT" } });
+			await until(() => {
+				const raw = singleEnv.daemon.agents.list();
+				return raw.agents.length === 1 && utf8Length(JSON.stringify(raw)) > 100_000;
+			}, 5_000, "oversized record registered");
+			const singleList = await sc.request<{ agents: AgentInfo[]; truncated?: boolean }>("agent.list", {});
+			expect(singleList.agents).toHaveLength(1);
+			expect(isAgentInfo(singleList.agents[0])).toBe(true);
+			expect(utf8Length(JSON.stringify({ type: "reply", id: "r".repeat(64), result: singleList }))).toBeLessThanOrEqual(budget);
+		} finally {
+			ws.cleanup();
+		}
+	}, 25_000);
+
+	it("enforces 700 KiB cap on agent.event and keeps seq strictly contiguous with zero sequence gaps", async () => {
+		const budget = producerJsonBudgetForFrame();
+		const ws = tempWorkspace();
+		try {
+			const workerPath = writeMockWorkerScript(ws.dir, "oversized-event-worker.mjs", {
+				onCommandBody: `
+					const aid = msg.command.message;
+					send({
+						type: "event",
+						event: { type: "message_update", agentId: aid, messageId: "m1", contentIndex: 0, kind: "text_delta", delta: "ok-1" },
+						leafId: "e-seq-1",
+					});
+					// 720 KiB custom event (> 700 KiB new cap, < 768 KiB old cap) -> compact event_truncated marker carrying seq.
+					send({
+						type: "event",
+						event: { type: "custom_oversized_blob", agentId: aid, blob: "Z".repeat(720 * 1024) },
+						leafId: "e-seq-2",
+					});
+					// 750 KiB message_update -> truncated message_update carrying seq.
+					send({
+						type: "event",
+						event: { type: "message_update", agentId: aid, messageId: "m1", contentIndex: 0, kind: "text_delta", delta: "M".repeat(750 * 1024) },
+						leafId: "e-seq-2",
+					});
+					// 750 KiB entry_appended -> OversizedSessionEntryStub carrying seq.
+					send({
+						type: "event",
+						event: {
+							type: "entry_appended",
+							agentId: aid,
+							entry: { id: "e-big-ev", type: "message", parentId: "e-seq-1", message: { role: "assistant", content: [{ type: "text", text: "E".repeat(750 * 1024) }] } },
+						},
+						leafId: "e-big-ev",
+					});
+					send({
+						type: "event",
+						event: { type: "turn_end", agentId: aid },
+						leafId: "e-big-ev",
+					});
+					send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+				`,
+			});
+			const env = createEnv({ workerPath });
+			const c = env.connect("admin", "event-seq-peer");
+			const { agent } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "EventCap",
+				autoAttach: true,
+			});
+
+			const turnEndWait = c.inbox.next(
+				(m) => m.type === "agent.event" && m.agentId === agent.agentId && (m.event as { type?: string }).type === "turn_end",
+				10_000,
+				"turn_end after oversized events",
+			);
+			await c.request("agent.command", { agentId: agent.agentId, command: { type: "prompt", message: agent.agentId } });
+			await turnEndWait;
+
+			const events = c.inbox.messages.filter((m) => m.type === "agent.event" && m.agentId === agent.agentId);
+			expect(events).toHaveLength(5);
+			const seqs = events.map((m) => m.seq as number);
+			expect(seqs).toEqual([1, 2, 3, 4, 5]);
+
+			for (const frame of events) {
+				expect(parseNodeMessage(frame).ok).toBe(true);
+				expect(utf8Length(JSON.stringify(frame))).toBeLessThanOrEqual(budget);
+			}
+			expect(events[1]!.event).toMatchObject({
+				type: "event_truncated",
+				agentId: agent.agentId,
+				originalType: "custom_oversized_blob",
+				resync: true,
+				leafId: "e-seq-2",
+			});
+			expect((events[2]!.event as { type: string; delta: string }).type).toBe("message_update");
+			expect((events[2]!.event as { delta: string }).delta.length).toBeLessThan(40_000);
+			expect((events[3]!.event as { type: string; entry: OversizedSessionEntryStub }).entry).toMatchObject({
+				id: "e-big-ev",
+				oversized: true,
+			});
+		} finally {
+			ws.cleanup();
+		}
+	}, 20_000);
 });

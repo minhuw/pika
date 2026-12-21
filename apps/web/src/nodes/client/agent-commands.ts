@@ -15,6 +15,7 @@ import {
 	type Results,
 	type ServiceTier,
 	type StopTaskTarget,
+	utf8Length,
 } from "../contract";
 import {
 	agentLane,
@@ -105,19 +106,24 @@ export async function executeReadAgentEntry(
 	const textParts: string[] = [];
 	const binaryParts: Uint8Array[] = [];
 	let isBinary = false;
-	const maxChunks = Math.ceil((32 * 1024 * 1024) / step) + 4;
+	// Dynamically shrunk JSON-dense chunks can be smaller than `step` (down to ~1/6 of budget for
+	// worst-case control-char escaping), so allow enough iterations for up to 32 MiB entries.
+	const minProgressUnit = Math.max(1, Math.min(step, 64 * 1024));
+	const maxChunks = Math.ceil((32 * 1024 * 1024) / minProgressUnit) + 16;
 	for (let i = 0; i < maxChunks; i++) {
 		const res = await ctx.ask(node, "agent.entry_read", { agentId, entryId, offset, length: step });
+		let advanced: number;
 		if (res.encoding === "base64") {
 			isBinary = true;
 			const decoded = decodeBase64Bytes(res.data);
 			binaryParts.push(decoded);
-			offset += res.byteLength > 0 ? res.byteLength : decoded.byteLength;
+			advanced = decoded.byteLength;
 		} else {
 			textParts.push(res.data);
-			offset += res.byteLength > 0 ? res.byteLength : res.data.length;
+			advanced = utf8Length(res.data);
 		}
-		if (res.eof || res.byteLength === 0) break;
+		offset += advanced;
+		if (res.eof || advanced === 0) break;
 	}
 	let fullText: string;
 	if (isBinary) {

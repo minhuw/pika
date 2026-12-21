@@ -47,6 +47,7 @@ import {
 	isSafeBranch,
 	isSafeId,
 	LIMITS,
+	producerJsonBudgetForFrame,
 	sanitize,
 	utf8Length,
 	type AgentImage,
@@ -89,7 +90,9 @@ const MAX_LOCAL_NEEDS = 500;
 const MAX_SUMMARY_BYTES = 16 * 1024;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_NEED_METADATA_BYTES = 32 * 1024;
-const MAX_BOT_WIRE_BYTES = LIMITS.maxAgentEventBytes - 4 * 1024;
+const MAX_BOT_LIST_WIRE_BYTES = producerJsonBudgetForFrame();
+const MAX_BOT_WIRE_BYTES = MAX_BOT_LIST_WIRE_BYTES - 4 * 1024;
+const MAX_REPLY_ID_PLACEHOLDER = "x".repeat(64);
 const MAX_PROCESSED_DELIVERIES = 2_000;
 const DEFAULT_CHATROOM_MAX_TURNS = 12;
 const DEFAULT_WEBHOOK_MAX_TURNS = 24;
@@ -208,6 +211,31 @@ function truncateUtf8(text: string, maxBytes: number): string {
 	let end = Math.min(buf.length, maxBytes);
 	while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
 	return buf.subarray(0, end).toString("utf8");
+}
+
+function truncateJsonStringToBytes(text: string, maxJsonBytes: number): string {
+	if (maxJsonBytes <= 2) return "";
+	if (utf8Length(JSON.stringify(text)) <= maxJsonBytes) return text;
+	let lo = 0;
+	let hi = text.length;
+	let best = "";
+	while (lo <= hi) {
+		const mid = Math.floor((lo + hi) / 2);
+		let end = mid;
+		// Avoid splitting a UTF-16 surrogate pair
+		if (end > 0 && end < text.length) {
+			const prev = text.charCodeAt(end - 1);
+			if (prev >= 0xd800 && prev <= 0xdbff) end--;
+		}
+		const candidate = text.slice(0, end);
+		if (utf8Length(JSON.stringify(candidate)) <= maxJsonBytes) {
+			best = candidate;
+			lo = mid + 1;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	return best;
 }
 
 function sanitizeLabel(raw: string, maxLen: number, fallback: string): string {
@@ -525,6 +553,8 @@ export interface BotManagerOptions {
 	fetchFn?: typeof fetch;
 	onBotsChanged?: () => void;
 	sendChatroomReply?: (reply: BotChatroomReply) => boolean | Promise<boolean>;
+	/** Optional dynamic producer inner JSON byte budget (defaults to `producerJsonBudgetForFrame()`, `<= 700 KiB`). */
+	maxJsonBytes?: () => number;
 	/** Optional override for deterministic unit testing of run execution without spawning workers. */
 	runExecutor?: (req: BotRunExecutionRequest) => Promise<BotRunExecutionResult>;
 }
@@ -549,7 +579,6 @@ interface MaterializedBotState {
 	lastPersistedAutomations?: Map<string, string>;
 }
 
-const MAX_BOT_LIST_WIRE_BYTES = LIMITS.maxRecordBytes - 64 * 1024;
 const WEBHOOK_DISPATCH_CONCURRENCY = 4;
 
 interface ActiveRunHandle {
@@ -651,6 +680,10 @@ export class BotManager {
 
 	#nowMs(): number {
 		return Math.max(0, Math.floor(this.#now()));
+	}
+
+	#budget(override?: number): number {
+		return Math.min(MAX_BOT_LIST_WIRE_BYTES, override ?? this.#options.maxJsonBytes?.() ?? MAX_BOT_LIST_WIRE_BYTES);
 	}
 
 	#requireBot(botId: string): MaterializedBotState {
@@ -1225,7 +1258,7 @@ export class BotManager {
 		}
 	}
 
-	#botWireSnapshot(state: MaterializedBotState): BotRecord {
+	#botWireSnapshot(state: MaterializedBotState, maxBytes: number = MAX_BOT_WIRE_BYTES): BotRecord {
 		const localOpen = state.needs.filter((n) => n.status === "open").length;
 		const openNeedsCount = state.needsSynced || state.needs.length > 0 ? localOpen : (state.bot.openNeedsCount ?? 0);
 		const safeBase = this.#normalizeBotRecord(state.bot as unknown as Record<string, unknown>);
@@ -1241,14 +1274,60 @@ export class BotManager {
 			...(safeAutomations.length > 0 ? { automations: safeAutomations } : {}),
 		};
 
-		if (utf8Length(JSON.stringify(snapshot)) > MAX_BOT_WIRE_BYTES && snapshot.automations) {
+		if (utf8Length(JSON.stringify(snapshot)) > maxBytes && snapshot.automations) {
 			delete snapshot.automations;
 		}
-		if (utf8Length(JSON.stringify(snapshot)) > MAX_BOT_WIRE_BYTES) {
+		if (utf8Length(JSON.stringify(snapshot)) > maxBytes) {
 			delete snapshot.memoryMd;
 			delete snapshot.soulMd;
 		}
+		if (utf8Length(JSON.stringify(snapshot)) > maxBytes) {
+			delete snapshot.lookAround;
+			delete snapshot.memoryUpkeep;
+			delete snapshot.description;
+			delete snapshot.chatrooms;
+		}
 		return snapshot;
+	}
+
+	#fitRunForWire(run: BotRunRecord, maxBytes: number): BotRunRecord | undefined {
+		if (utf8Length(JSON.stringify(run)) <= maxBytes) return run;
+		const trimmed: BotRunRecord = { ...run };
+		if (typeof trimmed.summary === "string") trimmed.summary = "";
+		if (typeof trimmed.error === "string") trimmed.error = "";
+		const baseBytes = utf8Length(JSON.stringify(trimmed));
+		if (baseBytes > maxBytes) return undefined;
+		let remaining = maxBytes - baseBytes;
+		if (typeof run.error === "string" && remaining > 0) {
+			const maxErr = Math.min(remaining, Math.floor(remaining / (typeof run.summary === "string" ? 2 : 1)));
+			trimmed.error = truncateJsonStringToBytes(run.error, maxErr + 2);
+			remaining = Math.max(0, maxBytes - utf8Length(JSON.stringify(trimmed)));
+		}
+		if (typeof run.summary === "string" && remaining > 0) {
+			trimmed.summary = truncateJsonStringToBytes(run.summary, remaining + 2);
+		}
+		return utf8Length(JSON.stringify(trimmed)) <= maxBytes ? trimmed : undefined;
+	}
+
+	#fitNeedForWire(need: BotNeedRecord, maxBytes: number): BotNeedRecord | undefined {
+		if (utf8Length(JSON.stringify(need)) <= maxBytes) return need;
+		const trimmed: BotNeedRecord = { ...need };
+		delete trimmed.metadata;
+		if (utf8Length(JSON.stringify(trimmed)) <= maxBytes) return trimmed;
+		if (typeof trimmed.body === "string") trimmed.body = "";
+		if (typeof trimmed.resolution === "string") trimmed.resolution = "";
+		const baseBytes = utf8Length(JSON.stringify(trimmed));
+		if (baseBytes > maxBytes) return undefined;
+		let remaining = maxBytes - baseBytes;
+		if (typeof need.resolution === "string" && remaining > 0) {
+			const maxRes = Math.min(remaining, Math.floor(remaining / (typeof need.body === "string" ? 2 : 1)));
+			trimmed.resolution = truncateJsonStringToBytes(need.resolution, maxRes + 2);
+			remaining = Math.max(0, maxBytes - utf8Length(JSON.stringify(trimmed)));
+		}
+		if (typeof need.body === "string" && remaining > 0) {
+			trimmed.body = truncateJsonStringToBytes(need.body, remaining + 2);
+		}
+		return utf8Length(JSON.stringify(trimmed)) <= maxBytes ? trimmed : undefined;
 	}
 
 	#runWireSnapshot(run: BotRunRecord): BotRunRecord | undefined {
@@ -1792,17 +1871,28 @@ export class BotManager {
 	// -----------------------------------------------------------------------------------------------------------
 	// All 11 `bot.*` Daemon RPCs (`docs/specs/BOTS.md` §6.2)
 
-	list(): Results["bot.list"] {
+	list(maxJsonBytes?: number): Results["bot.list"] {
+		const budget = this.#budget(maxJsonBytes);
 		const sorted = [...this.#bots.values()].sort(
 			(a, b) => a.bot.name.localeCompare(b.bot.name) || a.bot.id.localeCompare(b.bot.id),
 		);
 		const bots: BotRecord[] = [];
-		let wireBytes = 64;
+		const envelopeBytes = utf8Length(
+			JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { bots: [], truncated: true } }),
+		);
+		let wireBytes = envelopeBytes;
+		const maxSingleBytes = Math.max(0, budget - envelopeBytes);
 		for (const state of sorted) {
-			const snap = this.#botWireSnapshot(state);
-			const itemBytes = utf8Length(JSON.stringify(snap)) + (bots.length > 0 ? 1 : 0);
-			if (bots.length > 0 && wireBytes + itemBytes > MAX_BOT_LIST_WIRE_BYTES) {
-				break;
+			let snap = this.#botWireSnapshot(state, Math.min(MAX_BOT_WIRE_BYTES, maxSingleBytes));
+			let itemBytes = utf8Length(JSON.stringify(snap)) + (bots.length > 0 ? 1 : 0);
+			if (wireBytes + itemBytes > budget) {
+				if (bots.length === 0) {
+					snap = this.#botWireSnapshot(state, maxSingleBytes);
+					itemBytes = utf8Length(JSON.stringify(snap));
+					if (wireBytes + itemBytes > budget) break;
+				} else {
+					break;
+				}
 			}
 			wireBytes += itemBytes;
 			bots.push(snap);
@@ -1973,19 +2063,53 @@ export class BotManager {
 		return { ok: true };
 	}
 
-	listRuns(params: { botId: string; limit?: number }): Results["bot.runs.list"] {
+	listRuns(params: { botId: string; limit?: number }, maxJsonBytes?: number): Results["bot.runs.list"] {
 		const state = this.#requireBot(params.botId);
 		const limit = Math.min(Math.max(1, params.limit ?? 50), LIMITS.maxBotPageLimit);
-		const runs: BotRunRecord[] = [];
+		const budget = this.#budget(maxJsonBytes);
+		const candidates: BotRunRecord[] = [];
 		for (const r of state.runs) {
 			const safe = this.#runWireSnapshot(r);
-			if (safe) runs.push(safe);
-			if (runs.length >= limit) break;
+			if (safe) candidates.push(safe);
+			if (candidates.length >= limit) break;
 		}
-		return { runs };
+		const envelopeBytes = utf8Length(
+			JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { runs: [], truncated: true } }),
+		);
+		const runs: BotRunRecord[] = [];
+		let wireBytes = envelopeBytes;
+		let truncated = false;
+		for (const run of candidates) {
+			const sep = runs.length > 0 ? 1 : 0;
+			let item: BotRunRecord | undefined = run;
+			let itemBytes = utf8Length(JSON.stringify(item)) + sep;
+			if (wireBytes + itemBytes > budget) {
+				if (runs.length === 0) {
+					item = this.#fitRunForWire(run, Math.max(0, budget - envelopeBytes));
+					if (!item) {
+						truncated = true;
+						break;
+					}
+					itemBytes = utf8Length(JSON.stringify(item));
+					if (wireBytes + itemBytes > budget) {
+						truncated = true;
+						break;
+					}
+					truncated = true;
+				} else {
+					truncated = true;
+					break;
+				}
+			}
+			wireBytes += itemBytes;
+			runs.push(item);
+		}
+		if (runs.length < candidates.length) truncated = true;
+		return truncated ? { runs, truncated: true } : { runs };
 	}
 
-	listNeeds(params: { botId?: string; status?: BotNeedStatus } = {}): Results["bot.needs.list"] {
+	listNeeds(params: { botId?: string; status?: BotNeedStatus } = {}, maxJsonBytes?: number): Results["bot.needs.list"] {
+		const budget = this.#budget(maxJsonBytes);
 		const states = params.botId ? [this.#requireBot(params.botId)] : [...this.#bots.values()];
 		const all: BotNeedRecord[] = [];
 		for (const state of states) {
@@ -1996,17 +2120,39 @@ export class BotManager {
 			}
 		}
 		all.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+		const envelopeBytes = utf8Length(
+			JSON.stringify({ type: "reply", id: MAX_REPLY_ID_PLACEHOLDER, result: { needs: [], truncated: true } }),
+		);
 		const needs: BotNeedRecord[] = [];
-		let wireBytes = 64;
+		let wireBytes = envelopeBytes;
+		let truncated = false;
 		for (const need of all) {
-			const itemBytes = utf8Length(JSON.stringify(need)) + (needs.length > 0 ? 1 : 0);
-			if (needs.length > 0 && wireBytes + itemBytes > MAX_BOT_LIST_WIRE_BYTES) {
-				break;
+			const sep = needs.length > 0 ? 1 : 0;
+			let item: BotNeedRecord | undefined = need;
+			let itemBytes = utf8Length(JSON.stringify(item)) + sep;
+			if (wireBytes + itemBytes > budget) {
+				if (needs.length === 0) {
+					item = this.#fitNeedForWire(need, Math.max(0, budget - envelopeBytes));
+					if (!item) {
+						truncated = true;
+						break;
+					}
+					itemBytes = utf8Length(JSON.stringify(item));
+					if (wireBytes + itemBytes > budget) {
+						truncated = true;
+						break;
+					}
+					truncated = true;
+				} else {
+					truncated = true;
+					break;
+				}
 			}
 			wireBytes += itemBytes;
-			needs.push(need);
+			needs.push(item);
 		}
-		return needs.length < all.length ? { needs, truncated: true } : { needs };
+		if (needs.length < all.length) truncated = true;
+		return truncated ? { needs, truncated: true } : { needs };
 	}
 
 	async resolveNeed(params: {
@@ -2051,7 +2197,10 @@ export class BotManager {
 		return { soulMd, memoryMd, hasUndo };
 	}
 
-	async writeMemory(params: { botId: string; soulMd?: string; memoryMd?: string }): Promise<Results["bot.memory.write"]> {
+	async writeMemory(
+		params: { botId: string; soulMd?: string; memoryMd?: string },
+		maxJsonBytes?: number,
+	): Promise<Results["bot.memory.write"]> {
 		const state = this.#requireBot(params.botId);
 		if (params.soulMd === undefined && params.memoryMd === undefined) {
 			throw new NodeError("invalid", "bot.memory.write requires soulMd and/or memoryMd");
@@ -2064,6 +2213,21 @@ export class BotManager {
 		}
 
 		const current = this.readMemory({ botId: state.bot.id });
+		const nextSoulMd = params.soulMd !== undefined ? params.soulMd : (state.bot.soulMd ?? "");
+		const nextMemoryMd = params.memoryMd !== undefined ? params.memoryMd : (state.bot.memoryMd ?? "");
+		const nextHasUndo = params.memoryMd !== undefined ? true : Boolean(state.bot.hasUndo);
+		const budget = this.#budget(maxJsonBytes);
+		const replyBytes = utf8Length(
+			JSON.stringify({
+				type: "reply",
+				id: MAX_REPLY_ID_PLACEHOLDER,
+				result: { soulMd: nextSoulMd, memoryMd: nextMemoryMd, hasUndo: nextHasUndo },
+			}),
+		);
+		if (replyBytes > budget) {
+			throw new NodeError("too_large", `combined bot memory reply exceeds ${budget} bytes (${replyBytes} bytes)`);
+		}
+
 		let prevSnapshot: string | undefined;
 		if (params.soulMd !== undefined) {
 			state.bot.soulMd = params.soulMd;
@@ -2093,12 +2257,23 @@ export class BotManager {
 		};
 	}
 
-	async undoMemory(params: { botId: string }): Promise<Results["bot.memory.undo"]> {
+	async undoMemory(params: { botId: string }, maxJsonBytes?: number): Promise<Results["bot.memory.undo"]> {
 		const state = this.#requireBot(params.botId);
 		if (state.prevMemoryMd === null) {
 			throw new NodeError("not_found", `no previous memory snapshot available to undo for bot ${state.bot.id}`);
 		}
 		const restored = state.prevMemoryMd;
+		const budget = this.#budget(maxJsonBytes);
+		const replyBytes = utf8Length(
+			JSON.stringify({
+				type: "reply",
+				id: MAX_REPLY_ID_PLACEHOLDER,
+				result: { memoryMd: restored, hasUndo: false },
+			}),
+		);
+		if (replyBytes > budget) {
+			throw new NodeError("too_large", `bot.memory.undo reply exceeds ${budget} bytes (${replyBytes} bytes)`);
+		}
 		state.bot.memoryMd = restored;
 		state.bot.hasUndo = false;
 		state.bot.updatedAt = this.#nowMs();

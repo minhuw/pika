@@ -129,20 +129,23 @@ export class NodeWorkspaces {
 		extractAll: (ws: Workspace) => string[],
 		makeTab: (id: string) => WorkspaceTab,
 		autoAdd: boolean,
+		skipPrune = false,
 	): void {
 		const live = new Set(items.filter((item) => !first || item.keepOnFirst).map((item) => item.id));
 		let changed = false;
-		for (const [place, ws] of this.#layouts) {
-			const pruned = prune(ws, (id) => live.has(id));
-			if (pruned !== ws) {
-				this.#layouts.set(place, pruned);
-				changed = true;
+		if (!skipPrune) {
+			for (const [place, ws] of this.#layouts) {
+				const pruned = prune(ws, (id) => live.has(id));
+				if (pruned !== ws) {
+					this.#layouts.set(place, pruned);
+					changed = true;
+				}
 			}
-		}
-		for (const id of [...known]) {
-			if (!live.has(id)) {
-				known.delete(id);
-				changed = true;
+			for (const id of [...known]) {
+				if (!live.has(id)) {
+					known.delete(id);
+					changed = true;
+				}
 			}
 		}
 		for (const id of [...this.#layouts.values()].flatMap(extractAll)) {
@@ -170,7 +173,11 @@ export class NodeWorkspaces {
 		this.#reconcileKind(items, first, this.#known, pruneTerminals, allTerminals, (id) => terminalTab(id), this.#pending === 0);
 	}
 
-	reconcileAgents(agents: readonly { agentId: string; place: string; exited?: boolean; spawning?: boolean }[], listed: boolean): void {
+	reconcileAgents(
+		agents: readonly { agentId: string; place: string; exited?: boolean; spawning?: boolean }[],
+		listed: boolean,
+		options: { truncated?: boolean } = {},
+	): void {
 		if (!listed) return;
 		const first = !this.#agentsListed;
 		this.#agentsListed = true;
@@ -180,7 +187,16 @@ export class NodeWorkspaces {
 			keepOnFirst: !a.exited,
 			skipAutoAdd: Boolean(a.exited || a.spawning),
 		}));
-		this.#reconcileKind(items, first, this.#knownAgents, pruneAgents, allAgents, (id) => agentTab(id), true);
+		this.#reconcileKind(
+			items,
+			first,
+			this.#knownAgents,
+			pruneAgents,
+			allAgents,
+			(id) => agentTab(id),
+			true,
+			options.truncated === true,
+		);
 	}
 
 	#findPlace(match: (ws: Workspace) => unknown): string | undefined {

@@ -12,6 +12,7 @@ export interface WebSocketLike {
 }
 
 const OPEN = 1;
+const DEFAULT_MAX_FRAME_BYTES = 1024 * 1024;
 
 /** The server side of one channel, as the client sees it: frames go out, and frames and the close come in. */
 export interface ChannelRoute {
@@ -19,6 +20,8 @@ export interface ChannelRoute {
 	readonly node: string;
 	send(body: Body): void;
 	close(code: string, reason?: string): void;
+	/** Negotiated outer WebSocket frame size ceiling from the server `welcome`, when known. */
+	maxFrameBytes?(): number;
 	/** Set by the channel's owner. */
 	onFrame: (body: Body) => void;
 	/** The channel ended: the peer's or the server's close code, or `disconnected` when the browser socket went away. */
@@ -74,6 +77,7 @@ export class NodeSocket {
 	#pingTimer: ReturnType<typeof setInterval> | undefined;
 	#retryTimer: ReturnType<typeof setTimeout> | undefined;
 	#transportVersion: TransportVersion = 2;
+	#maxFrameBytes: number | undefined;
 	#disposed = false;
 	#fatalClose: SocketCloseInfo | undefined;
 	#onVisibilityChange: (() => void) | undefined;
@@ -102,6 +106,10 @@ export class NodeSocket {
 
 	get transportVersion(): TransportVersion {
 		return this.#transportVersion;
+	}
+
+	get maxFrameBytes(): number | undefined {
+		return this.#maxFrameBytes;
 	}
 
 	get fatalClose(): SocketCloseInfo | undefined {
@@ -270,6 +278,7 @@ export class NodeSocket {
 			case "welcome":
 				this.#attempt = 0;
 				this.#transportVersion = frame.transportVersion ?? 2;
+				this.#maxFrameBytes = frame.limits.maxFrameBytes;
 				this.#setStatus("open");
 				this.#startV2Ping(frame.limits.heartbeatSeconds);
 				return;
@@ -319,6 +328,7 @@ export class NodeSocket {
 				this.#routes.delete(channel);
 				this.#send({ type: "close", channel, code, ...(reason ? { reason } : {}) });
 			},
+			maxFrameBytes: () => this.#maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES,
 			onFrame: () => {},
 			onClose: () => {},
 		};
