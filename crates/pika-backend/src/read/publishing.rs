@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::{self, HIDDEN_SESSION_IDS_SQL, get_published_projects, set_published_projects};
+use pika_core::catalog::{
+    self, HIDDEN_SESSION_IDS_SQL, get_published_projects, placeholders, set_published_projects,
+};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt};
+use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, SqlVal};
 use pika_core::util;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -341,29 +343,72 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
             },
         )?);
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut items: Vec<AdoptLocalCandidate> = Vec::new();
+        let mut deduped: Vec<(String, String, String, String, Option<String>)> = Vec::new();
+        let mut unique_from_set: HashSet<String> = HashSet::new();
+        let mut unique_from_keys: Vec<String> = Vec::new();
         for (node_id, project_root, to_key, project_name) in sources {
             let from_key = util::local_project_key(&node_id, &project_root);
-            if !seen.insert((from_key.clone(), to_key.clone()))
-                || tx.exists(
-                    "SELECT 1 FROM projects WHERE key = ?1 AND rebound_to IS NOT NULL",
-                    sql_params!(&from_key),
-                )?
-            {
+            if !seen.insert((from_key.clone(), to_key.clone())) {
                 continue;
             }
-            let session_count = tx.query_count(
-                "SELECT COUNT(*) FROM sessions WHERE project_key = ?1",
-                sql_params!(&from_key),
-            )?;
-            let herder_run_count = tx.query_count(
-                "SELECT COUNT(*) FROM herder_runs WHERE project_key = ?1",
-                sql_params!(&from_key),
-            )?;
-            let has_memory = tx.exists(
-                "SELECT 1 FROM memory_scopes WHERE kind = 'project' AND key = ?1",
-                sql_params!(&from_key),
-            )?;
+            if unique_from_set.insert(from_key.clone()) {
+                unique_from_keys.push(from_key.clone());
+            }
+            deduped.push((from_key, to_key, node_id, project_root, project_name));
+        }
+        if unique_from_keys.is_empty() {
+            return Ok(json!({ "candidates": Vec::<AdoptLocalCandidate>::new() }));
+        }
+
+        let mut rebound: HashSet<String> = HashSet::new();
+        let mut session_counts: HashMap<String, i64> = HashMap::new();
+        let mut herder_counts: HashMap<String, i64> = HashMap::new();
+        let mut memory_keys: HashSet<String> = HashSet::new();
+        for chunk in unique_from_keys.chunks(400) {
+            let ph = placeholders(1, chunk.len());
+            let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+            for key in tx.query_col::<String>(
+                &format!(
+                    "SELECT key FROM projects WHERE rebound_to IS NOT NULL AND key IN ({ph})"
+                ),
+                &params,
+            )? {
+                rebound.insert(key);
+            }
+            for r in tx.query(
+                &format!(
+                    "SELECT project_key, COUNT(*) FROM sessions WHERE project_key IN ({ph}) GROUP BY project_key"
+                ),
+                &params,
+            )? {
+                session_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+            }
+            for r in tx.query(
+                &format!(
+                    "SELECT project_key, COUNT(*) FROM herder_runs WHERE project_key IN ({ph}) GROUP BY project_key"
+                ),
+                &params,
+            )? {
+                herder_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+            }
+            for key in tx.query_col::<String>(
+                &format!(
+                    "SELECT key FROM memory_scopes WHERE kind = 'project' AND key IN ({ph})"
+                ),
+                &params,
+            )? {
+                memory_keys.insert(key);
+            }
+        }
+
+        let mut items: Vec<AdoptLocalCandidate> = Vec::new();
+        for (from_key, to_key, node_id, project_root, project_name) in deduped {
+            if rebound.contains(&from_key) {
+                continue;
+            }
+            let session_count = session_counts.get(&from_key).copied().unwrap_or(0);
+            let herder_run_count = herder_counts.get(&from_key).copied().unwrap_or(0);
+            let has_memory = memory_keys.contains(&from_key);
             if session_count > 0 || herder_run_count > 0 || has_memory {
                 items.push(AdoptLocalCandidate {
                     from_key,

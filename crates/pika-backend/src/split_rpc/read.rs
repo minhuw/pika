@@ -111,6 +111,8 @@ pub struct SessionReadPlanReq {
     pub req_start_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub req_end_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_seq: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -582,6 +584,11 @@ fn fill_read_pin_collections(
                 }
             } else {
                 let published = load_published_projects_tx(rt)?;
+                let hidden_ids = if inp.scope != ReadScope::Owner {
+                    crate::read::load_hidden_session_ids_tx(rt)?
+                } else {
+                    std::collections::HashSet::new()
+                };
                 let remaining_scan = DO_MAX_SQL_LIMIT.saturating_sub(initial_scanned);
                 let batch_limit = i64::try_from(remaining_scan.min(64)).unwrap_or(64);
                 let rows = match &in_cursors.next_child_cursor {
@@ -624,12 +631,16 @@ fn fill_read_pin_collections(
                 let mut stopped_early = false;
 
                 for r in rows {
-                    let c_sid = r.get_i64(0)?;
                     let c_id = r.get_str(1)?.to_owned();
                     let raw_started = r.get_opt_i64(6)?;
                     let c_pkey = r.get_opt_str(15)?;
-                    let visible =
-                        is_row_visible_in_scope(rt, &published, c_sid, &c_id, c_pkey, inp.scope)?;
+                    let visible = crate::read::is_row_visible_in_scope_fast(
+                        &hidden_ids,
+                        &published,
+                        &c_id,
+                        c_pkey,
+                        inp.scope,
+                    );
                     if !visible {
                         scanned += 1;
                         prev_cursor = Some((raw_started.is_none(), raw_started, c_id, scanned));
@@ -836,6 +847,102 @@ pub fn do_session_read_plan<M: Meta>(
 ) -> Result<SessionReadPlanResp, ReadError> {
     let now_ms = clock.now_ms();
     let stream_key = session_stream_key(&req.session_id);
+
+    // Fast-path no-op `/updates?since=N` polls before building SessionSummary, ReadPin, or
+    // priced_chunks when no new entries have landed (`last_seq <= since_seq`).
+    if req.include_updates_summary
+        && let Some(since_seq) = req.since_seq
+    {
+        let noop_resp: Result<Option<SessionReadPlanResp>, ReadError> = meta
+            .read(|r| {
+                let rt = r.tagged(QueryTag::TraceMeta);
+                let Some(srow) = rt.query_opt(
+                    "SELECT sid, id, project_key, started_at, last_at, entry_count, price_gen \
+                     FROM sessions WHERE id = ?1",
+                    sql_params!(&req.session_id),
+                )?
+                else {
+                    return Ok(Err(ReadError::not_found()));
+                };
+                let sess_sid = srow.get_i64(0)?;
+                let sess_ext_id = srow.get_str(1)?.to_owned();
+                let sess_pkey = srow.get_opt_str(2)?;
+                let published = load_published_projects_tx(&rt)?;
+                if !is_row_visible_in_scope(
+                    &rt,
+                    &published,
+                    sess_sid,
+                    &sess_ext_id,
+                    sess_pkey,
+                    req.scope,
+                )? {
+                    return Ok(Err(ReadError::not_found()));
+                }
+                let started_at_raw = srow.get_opt_i64(3)?;
+                let last_at_raw = srow.get_i64(4)?;
+                let entry_count = srow.get_i64(5)?;
+                let initial_price_gen = srow.get_i64(6)?;
+                let last_seq = if entry_count > 0 {
+                    entry_count - 1
+                } else {
+                    -1
+                };
+                if last_seq > since_seq {
+                    return Ok(Ok(None));
+                }
+                if catalog::is_stream_deleted(&rt, &stream_key)? {
+                    return Ok(Err(ReadError::not_found()));
+                }
+                let Some(sr) = catalog::get_stream_by_key(&rt, &stream_key)? else {
+                    return Ok(Err(ReadError::not_found()));
+                };
+                let sid = u32::try_from(sr.id)
+                    .map_err(|_| anyhow!("stream id {} exceeds u32", sr.id))?;
+                let has_time = entry_count > 0 && last_at_raw != 0;
+                let started_at = if has_time { started_at_raw } else { None };
+                let last_at = has_time.then_some(last_at_raw);
+                let last_at_iso = last_at.map(pika_core::util::format_iso_ms);
+                let snapshot_end_seq = u32::try_from(sr.line_count.max(0)).unwrap_or(u32::MAX);
+                let pin = ReadPin {
+                    sid,
+                    stream_id: sr.id,
+                    stream_key: sr.key,
+                    scope: req.scope,
+                    pin_deadline_ms: now_ms + engine_cfg.pin_ttl_ms,
+                    sealed_len: 0,
+                    sealed_seq: 0,
+                    snapshot_end_off: 0,
+                    segments: Vec::new(),
+                    inline_tail: None,
+                    tail_chunks: Vec::new(),
+                    memory_calls: BTreeSet::new(),
+                };
+                Ok(Ok(Some(SessionReadPlanResp {
+                    pin,
+                    priced_chunks_b64: Vec::new(),
+                    started_at,
+                    last_at,
+                    entry_count,
+                    last_at_raw,
+                    children: Vec::new(),
+                    catalog_rev: 0,
+                    derived_gen_hex: String::new(),
+                    updates_summary: Some(UpdatesSummaryDto {
+                        last_seq,
+                        last_at: last_at_iso,
+                        summary: Value::Null,
+                    }),
+                    snapshot_end_seq,
+                    initial_price_gen,
+                    cursors: ReadPinCursors::default(),
+                })))
+            })
+            .map_err(ReadError::from_err)?;
+        if let Some(resp) = noop_resp? {
+            return Ok(resp);
+        }
+    }
+
     let updates_summary = if req.include_updates_summary {
         let (last_seq, last_at, summary) =
             load_session_summary_for_updates(meta, &req.session_id, req.scope)?;

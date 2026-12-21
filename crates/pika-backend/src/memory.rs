@@ -1663,15 +1663,30 @@ fn check_sources(
         ))
         .into());
     }
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let unique_ids: Vec<String> = sources
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut entry_counts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(400) {
+        let ph = catalog::placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+        let sql = format!("SELECT id, entry_count FROM sessions WHERE id IN ({ph})");
+        for row in r.query(&sql, &params)? {
+            entry_counts.insert(row.get_str(0)?.to_owned(), row.get_i64(1)?);
+        }
+    }
     for source in sources {
-        let found = r.query_opt(
-            "SELECT 1 FROM sessions s WHERE s.id = ?1 AND ?2 >= 0 AND ?2 < s.entry_count",
-            &[
-                SqlVal::Text(source.session_id.clone()),
-                SqlVal::Int(source.seq),
-            ],
-        )?;
-        if found.is_none() {
+        let valid = entry_counts
+            .get(&source.session_id)
+            .is_some_and(|&ec| source.seq >= 0 && source.seq < ec);
+        if !valid {
             return Err(MemoryError::bad_request(format!(
                 "changes[{change_idx}]: source {}#{} names no entry of a recorded session",
                 source.session_id, source.seq
@@ -1968,6 +1983,29 @@ pub fn handle_owner_scopes<M: Meta>(meta: &M) -> Result<Value, MemoryError> {
                  FROM memory_scopes s ORDER BY s.kind != 'user', s.label, s.key",
                 &[],
             )?;
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let pinned_sql =
+                format!("{NOTE_SELECT} WHERE n.deleted_at IS NULL AND n.tier = 'pinned' {INDEX_ORDER}");
+            let mut pinned_by_scope: std::collections::HashMap<String, Vec<MemoryNote>> =
+                std::collections::HashMap::new();
+            for note in r.query_map(&pinned_sql, &[], note_from_row)? {
+                pinned_by_scope
+                    .entry(note.scope.key.clone())
+                    .or_default()
+                    .push(note);
+            }
+            let mut archival_by_scope: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            for row in r.query(
+                "SELECT scope_key, COUNT(*) FROM memory_notes \
+                 WHERE deleted_at IS NULL AND tier = 'archival' GROUP BY scope_key",
+                &[],
+            )? {
+                archival_by_scope.insert(row.get_str(0)?.to_owned(), row.get_i64(1)?);
+            }
+
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 let scope = MemoryScope {
@@ -1976,9 +2014,9 @@ pub fn handle_owner_scopes<M: Meta>(meta: &M) -> Result<Value, MemoryError> {
                     label: row.get_str(2)?.to_owned(),
                 };
                 let updated_at = row.get_opt_i64(3)?;
-                let pinned = pinned_notes(r, &scope.key)?;
+                let pinned = pinned_by_scope.remove(&scope.key).unwrap_or_default();
                 let pinned_count = pinned.len() as i64;
-                let archival_count = archival_count(r, &scope.key)? as i64;
+                let archival_count = archival_by_scope.get(&scope.key).copied().unwrap_or(0);
                 let note_count = pinned_count + archival_count;
                 let rendered = render_index(&[(scope.clone(), pinned)]);
                 out.push(ScopeSummary {
@@ -2020,7 +2058,7 @@ pub fn handle_list_revisions<M: Meta>(meta: &M, note_id: &str) -> Result<Value, 
             }
             let revs = r.query_map(
                 "SELECT revision, action, category, title, hook, body, at, node_id, session_id, reason, provenance, sources, batch_id, tier
-                 FROM memory_revisions WHERE note_id = ?1 ORDER BY revision ASC",
+                 FROM memory_revisions WHERE note_id = ?1 ORDER BY revision ASC LIMIT 500",
                 sql_params!(note_id),
                 |row| {
                     decode_sql_row!(row => Revision {
@@ -2055,7 +2093,7 @@ pub fn handle_list_batches<M: Meta>(meta: &M, scope_key: &str) -> Result<Value, 
                 return Ok(None);
             }
             let sql = format!(
-                "{BATCH_SELECT} WHERE b.scope_key = ?1 ORDER BY b.at DESC, b.id DESC"
+                "{BATCH_SELECT} WHERE b.scope_key = ?1 ORDER BY b.at DESC, b.id DESC LIMIT 500"
             );
             r.query_map(&sql, sql_params!(scope_key), batch_from_row).map(Some)
         })

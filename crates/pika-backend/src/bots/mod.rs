@@ -15,7 +15,7 @@ use pika_core::catalog::{
 };
 use pika_core::traits::MetaRead;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub use crud::{
     CreateAutomationRequest, CreateBotRequest, MoveBotRequest, PatchAutomationRequest,
@@ -32,8 +32,9 @@ pub use node_sync::{
 pub use webhooks::{
     CreateWebhookRequest, PatchWebhookRequest, WebhookContext, WebhookIngestInput,
     WebhookIngestResult, create_bot_webhook, delete_bot_webhook, ingest_signed_webhook,
-    list_bot_webhook_deliveries, list_bot_webhooks, matches_webhook_event_filter,
-    patch_bot_webhook, rotate_bot_webhook_secret, verify_webhook_signature,
+    list_bot_webhook_deliveries, list_bot_webhook_deliveries_at, list_bot_webhooks,
+    matches_webhook_event_filter, patch_bot_webhook, rotate_bot_webhook_secret,
+    verify_webhook_signature,
 };
 
 /// Maximum accepted raw request body size for `POST /api/public/webhooks/:hookId` (`256 KiB`).
@@ -599,18 +600,42 @@ pub(crate) fn load_node_names_map(r: &dyn MetaRead) -> anyhow::Result<BTreeMap<S
     Ok(out)
 }
 
-fn parse_json_or_obj(raw: &str) -> Value {
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+/// Soft serialized JSON payload cap for `list_bots` / `get_node_bots_bundle` (`8 MiB`) to prevent
+/// unbounded memory spikes while preserving full response schemas.
+pub const MAX_BOT_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
+fn raw_json_or_obj(raw: &str) -> Box<serde_json::value::RawValue> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+        && let Ok(rv) = serde_json::value::RawValue::from_string(trimmed.to_owned())
+    {
+        return rv;
+    }
+    serde_json::value::RawValue::from_string("{}".to_owned()).expect("valid empty json object")
 }
 
-fn parse_json_or_arr(raw: &str) -> Value {
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .filter(Value::is_array)
-        .unwrap_or_else(|| json!([]))
+fn raw_json_or_arr(raw: &str) -> Box<serde_json::value::RawValue> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+        && let Ok(rv) = serde_json::value::RawValue::from_string(trimmed.to_owned())
+    {
+        return rv;
+    }
+    serde_json::value::RawValue::from_string("[]".to_owned()).expect("valid empty json array")
+}
+
+fn raw_json_obj_or_quoted_str(raw: &str) -> Box<serde_json::value::RawValue> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
+        && let Ok(rv) = serde_json::value::RawValue::from_string(trimmed.to_owned())
+    {
+        return rv;
+    }
+    let quoted = serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_owned());
+    serde_json::value::RawValue::from_string(quoted).expect("valid quoted json string")
 }
 
 pub(crate) fn webhook_ingest_url(ingest_base: &str, hook_id: &str) -> String {
@@ -620,7 +645,7 @@ pub(crate) fn webhook_ingest_url(ingest_base: &str, hook_id: &str) -> String {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotView {
+pub struct BotView {
     pub id: String,
     pub slug: String,
     pub name: String,
@@ -641,10 +666,10 @@ pub(crate) struct BotView {
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
     pub default_cwd: Option<String>,
-    pub tools: Value,
-    pub chatrooms: Value,
-    pub look_around: Value,
-    pub memory_upkeep: Value,
+    pub tools: Box<serde_json::value::RawValue>,
+    pub chatrooms: Box<serde_json::value::RawValue>,
+    pub look_around: Box<serde_json::value::RawValue>,
+    pub memory_upkeep: Box<serde_json::value::RawValue>,
     pub enabled: bool,
     pub revision: i64,
     pub created_at: i64,
@@ -691,10 +716,10 @@ impl BotView {
             default_model: row.default_model.clone(),
             default_thinking: row.default_thinking.clone(),
             default_cwd: row.default_cwd.clone(),
-            tools: parse_json_or_obj(&row.tools_json),
-            chatrooms: parse_json_or_arr(&row.chatrooms_json),
-            look_around: parse_json_or_obj(&row.look_around_json),
-            memory_upkeep: parse_json_or_obj(&row.memory_upkeep_json),
+            tools: raw_json_or_obj(&row.tools_json),
+            chatrooms: raw_json_or_arr(&row.chatrooms_json),
+            look_around: raw_json_or_obj(&row.look_around_json),
+            memory_upkeep: raw_json_or_obj(&row.memory_upkeep_json),
             enabled: row.enabled,
             revision: row.revision,
             created_at: row.created_at,
@@ -704,11 +729,23 @@ impl BotView {
             webhooks_count: counts.webhooks,
         }
     }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        512 + self.name.len()
+            + self.description.len()
+            + self.soul_md.len()
+            + self.memory_md.len()
+            + self.prev_memory_md.as_deref().map_or(0, str::len)
+            + self.tools.get().len()
+            + self.chatrooms.get().len()
+            + self.look_around.get().len()
+            + self.memory_upkeep.get().len()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotAutomationView {
+pub struct BotAutomationView {
     pub id: String,
     pub bot_id: String,
     pub name: String,
@@ -716,7 +753,7 @@ pub(crate) struct BotAutomationView {
     pub trigger_kind: String,
     pub schedule_spec: String,
     pub timezone: String,
-    pub event_filter: Value,
+    pub event_filter: Box<serde_json::value::RawValue>,
     pub permission_mode: Option<String>,
     pub cwd: Option<String>,
     pub enabled: bool,
@@ -738,7 +775,7 @@ impl From<&BotAutomationRow> for BotAutomationView {
             trigger_kind: row.trigger_kind.clone(),
             schedule_spec: row.schedule_spec.clone(),
             timezone: row.timezone.clone(),
-            event_filter: parse_json_or_obj(&row.event_filter_json),
+            event_filter: raw_json_or_obj(&row.event_filter_json),
             permission_mode: row.permission_mode.clone(),
             cwd: row.cwd.clone(),
             enabled: row.enabled,
@@ -752,16 +789,22 @@ impl From<&BotAutomationRow> for BotAutomationView {
     }
 }
 
+impl BotAutomationView {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        256 + self.name.len() + self.prompt.len() + self.event_filter.get().len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotWebhookView {
+pub struct BotWebhookView {
     pub id: String,
     pub bot_id: String,
     pub automation_id: Option<String>,
     pub name: String,
     pub provider: String,
     pub secret_preview: String,
-    pub event_filter: Value,
+    pub event_filter: Box<serde_json::value::RawValue>,
     pub enabled: bool,
     pub ingest_url: String,
     pub created_at: i64,
@@ -778,7 +821,7 @@ impl BotWebhookView {
             name: row.name.clone(),
             provider: row.provider.clone(),
             secret_preview: row.secret_preview.clone(),
-            event_filter: parse_json_or_obj(&row.event_filter_json),
+            event_filter: raw_json_or_obj(&row.event_filter_json),
             enabled: row.enabled,
             ingest_url: webhook_ingest_url(ingest_base, &row.id),
             created_at: row.created_at,
@@ -790,7 +833,7 @@ impl BotWebhookView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotWebhookDeliveryView {
+pub struct BotWebhookDeliveryView {
     pub id: String,
     pub webhook_id: String,
     pub bot_id: String,
@@ -799,8 +842,8 @@ pub(crate) struct BotWebhookDeliveryView {
     pub provider: String,
     pub event_name: String,
     pub delivery_id: String,
-    pub headers: Value,
-    pub payload: Value,
+    pub headers: Box<serde_json::value::RawValue>,
+    pub payload: Box<serde_json::value::RawValue>,
     pub status: String,
     pub error: Option<String>,
     pub received_at: i64,
@@ -811,10 +854,6 @@ pub(crate) struct BotWebhookDeliveryView {
 
 impl From<&BotWebhookDeliveryRow> for BotWebhookDeliveryView {
     fn from(row: &BotWebhookDeliveryRow) -> Self {
-        let payload = match serde_json::from_str::<Value>(&row.payload_json) {
-            Ok(val @ Value::Object(_)) => val,
-            _ => Value::String(row.payload_json.clone()),
-        };
         Self {
             id: row.id.clone(),
             webhook_id: row.webhook_id.clone(),
@@ -824,8 +863,8 @@ impl From<&BotWebhookDeliveryRow> for BotWebhookDeliveryView {
             provider: row.provider.clone(),
             event_name: row.event_name.clone(),
             delivery_id: row.delivery_id.clone(),
-            headers: parse_json_or_obj(&row.headers_json),
-            payload,
+            headers: raw_json_or_obj(&row.headers_json),
+            payload: raw_json_obj_or_quoted_str(&row.payload_json),
             status: row.status.clone(),
             error: row.error.clone(),
             received_at: row.received_at,
@@ -836,9 +875,29 @@ impl From<&BotWebhookDeliveryRow> for BotWebhookDeliveryView {
     }
 }
 
+impl BotWebhookDeliveryView {
+    pub fn from_row_at(row: &BotWebhookDeliveryRow, now_ms: i64) -> Self {
+        let mut view = Self::from(row);
+        if matches!(view.status.as_str(), "buffered" | "dispatched") && view.expires_at < now_ms {
+            view.status = "expired".to_owned();
+        }
+        view
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        256 + self.headers.get().len() + self.payload.get().len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotRunView {
+pub struct BotWebhookDeliveriesResponse {
+    pub deliveries: Vec<BotWebhookDeliveryView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotRunView {
     pub id: String,
     pub bot_id: String,
     pub automation_id: Option<String>,
@@ -878,7 +937,7 @@ impl From<&BotRunRow> for BotRunView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct BotNeedView {
+pub struct BotNeedView {
     pub id: String,
     pub bot_id: String,
     pub run_id: Option<String>,
@@ -886,7 +945,7 @@ pub(crate) struct BotNeedView {
     pub kind: String,
     pub title: String,
     pub body: String,
-    pub metadata: Value,
+    pub metadata: Box<serde_json::value::RawValue>,
     pub status: String,
     pub resolution: Option<String>,
     pub created_at: i64,
@@ -903,13 +962,34 @@ impl From<&BotNeedRow> for BotNeedView {
             kind: row.kind.clone(),
             title: row.title.clone(),
             body: row.body.clone(),
-            metadata: parse_json_or_obj(&row.metadata_json),
+            metadata: raw_json_or_obj(&row.metadata_json),
             status: row.status.clone(),
             resolution: row.resolution.clone(),
             created_at: row.created_at,
             resolved_at: row.resolved_at,
         }
     }
+}
+
+impl BotNeedView {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        256 + self.title.len() + self.body.len() + self.metadata.get().len()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotsListResponse {
+    pub bots: Vec<BotView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeBotsBundleResponse {
+    pub bots: Vec<BotView>,
+    pub automations: Vec<BotAutomationView>,
+    pub deliveries: Vec<BotWebhookDeliveryView>,
+    pub needs: Vec<BotNeedView>,
 }
 
 pub(crate) fn to_view_value<T: Serialize>(view: T) -> Value {
@@ -922,14 +1002,6 @@ pub(crate) fn bot_row_to_json(
     node_names: &BTreeMap<String, String>,
 ) -> Value {
     to_view_value(BotView::from_row(row, counts, node_names, false))
-}
-
-pub(crate) fn bot_row_to_node_sync_json(
-    row: &BotRow,
-    counts: BotCounts,
-    node_names: &BTreeMap<String, String>,
-) -> Value {
-    to_view_value(BotView::from_row(row, counts, node_names, true))
 }
 
 pub(crate) fn automation_row_to_json(row: &BotAutomationRow) -> Value {

@@ -629,3 +629,93 @@ async fn step4a_native_stage_line_truth_table_gzip_32mib_incompressible_and_8_pl
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn tenant_guard_blocks_unauthenticated_uid_exhaustion_and_respects_allowlist() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = test_config(&dir);
+    cfg.auth = AuthMode::Password;
+    let rt = ServerRuntime::open(cfg).unwrap();
+    let default_user = rt.users.get_or_open("default").unwrap();
+    set_stored_password(default_user.meta.as_ref(), &UlidIdGen, "secret-password-123").unwrap();
+    let app = router(rt.app_state());
+
+    // Arbitrary unauthenticated /u/<uid>/* probes must be rejected BEFORE opening SQLite files.
+    for uri in [
+        "/u/attacker-1/api/health",
+        "/u/attacker-2/api/v1/sessions",
+        "/u/attacker-3/api/v1/login",
+    ] {
+        let (st, _, _) = send(&app, Method::GET, uri, &[], vec![]).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "uri={uri}");
+    }
+    assert!(!rt.users.db_exists("attacker-1"));
+    assert!(!rt.users.db_exists("attacker-2"));
+    assert!(!rt.users.db_exists("attacker-3"));
+    assert_eq!(rt.users.loaded_count(), 1);
+
+    // Pre-provisioned tenant on disk IS admitted.
+    let _alice = rt.users.get_or_open("alice").unwrap();
+    let (st, _, body) = send(&app, Method::GET, "/u/alice/api/health", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(json_body(&body)["uid"], json!("alice"));
+    rt.shutdown().await;
+
+    // Explicit `allowed_uids` allowlist restricts `/u/<uid>/*` even under `AuthMode::None`.
+    let dir2 = TempDir::new().unwrap();
+    let mut cfg2 = test_config(&dir2);
+    cfg2.allowed_uids = Some(["alice".to_owned()].into_iter().collect());
+    let rt2 = ServerRuntime::open(cfg2).unwrap();
+    let app2 = router(rt2.app_state());
+
+    assert_eq!(
+        send(&app2, Method::GET, "/u/alice/api/health", &[], vec![]).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app2, Method::GET, "/u/mallory/api/health", &[], vec![]).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!rt2.users.db_exists("mallory"));
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn streaming_session_export_returns_exact_ndjson() {
+    let dir = TempDir::new().unwrap();
+    let rt = ServerRuntime::open(test_config(&dir)).unwrap();
+    let app = router(rt.app_state());
+    let (st, _, created_body) =
+        send_json(&app, Method::POST, "/api/v1/nodes", &[], &json!({ "name": "exp-node" })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    let created = json_body(&created_body);
+    let auth = format!("Bearer {}", created["token"].as_str().unwrap());
+
+    let l0 = json!({"type":"session","version":3,"id":"sess-stream-exp","timestamp":"2026-06-01T00:00:00Z","cwd":"/w/exp"}).to_string();
+    let l1 = json!({"type":"message","id":"u1","timestamp":"2026-06-01T00:00:01Z","message":{"role":"user","content":"hello streaming export","timestamp":1780272001000_i64}}).to_string();
+    let l2 = json!({"type":"message","id":"a1","timestamp":"2026-06-01T00:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"exported ok"}],"timestamp":1780272002000_i64}}).to_string();
+    let (st, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/node/ingest/batch",
+        &[("authorization", &auth)],
+        &json!({
+            "streams": [{
+                "key": "session:sess-stream-exp",
+                "kind": "session",
+                "offset": 0,
+                "lines": [&l0, &l1, &l2],
+                "meta": { "project": "exp", "host": "exp-node" }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, hdrs, body) = send(&app, Method::GET, "/api/v1/sessions/sess-stream-exp/export", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hdrs.get("content-type").unwrap().to_str().unwrap().contains("ndjson"));
+    assert_eq!(String::from_utf8(body).unwrap(), format!("{l0}\n{l1}\n{l2}\n"));
+
+    rt.shutdown().await;
+}

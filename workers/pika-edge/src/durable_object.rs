@@ -156,6 +156,7 @@ mod wasm_do {
         meta: DoMeta,
         caps: IsolateCaps,
         telemetry: TelemetryState,
+        resolved_uid: std::cell::RefCell<Option<String>>,
     }
 
     impl PikaDO {
@@ -166,6 +167,9 @@ mod wasm_do {
             let validated = validate_uid(&candidate)
                 .map_err(|e| worker::Error::RustError(format!("invalid uid: {e}")))?
                 .to_owned();
+            if self.resolved_uid.borrow().as_deref() == Some(validated.as_str()) {
+                return Ok(validated);
+            }
             self.meta
                 .tx(|tx| {
                     let existing = catalog::get_blob_setting(tx, SETTING_WORKER_UID)?
@@ -176,10 +180,14 @@ mod wasm_do {
                     Ok(())
                 })
                 .map_err(|e| worker::Error::RustError(format!("persist worker_uid: {e:#}")))?;
+            *self.resolved_uid.borrow_mut() = Some(validated.clone());
             Ok(validated)
         }
 
         fn stored_uid(&self) -> Result<String> {
+            if let Some(cached) = self.resolved_uid.borrow().clone() {
+                return Ok(cached);
+            }
             let from_db = self
                 .meta
                 .read(|r| {
@@ -190,9 +198,11 @@ mod wasm_do {
             let uid = from_db
                 .or_else(|| self.state.id().name())
                 .unwrap_or_else(|| DEFAULT_UID.to_owned());
-            validate_uid(&uid)
+            let validated = validate_uid(&uid)
                 .map(str::to_owned)
-                .map_err(|e| worker::Error::RustError(format!("invalid stored uid: {e}")))
+                .map_err(|e| worker::Error::RustError(format!("invalid stored uid: {e}")))?;
+            *self.resolved_uid.borrow_mut() = Some(validated.clone());
+            Ok(validated)
         }
 
         async fn schedule_alarm_at(&self, ts_ms: i64) -> Result<()> {
@@ -558,6 +568,7 @@ mod wasm_do {
                 meta,
                 caps: IsolateCaps::for_role(IsolateRole::PikaDo),
                 telemetry: TelemetryState::new(),
+                resolved_uid: std::cell::RefCell::new(None),
             }
         }
 

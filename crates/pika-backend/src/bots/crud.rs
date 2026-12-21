@@ -16,13 +16,13 @@ use serde_json::{Value, json};
 use crate::ws_hub::{WsTransport, push_bot_sync_to_node};
 
 use super::{
-    BotError, MAX_BOT_AUTOMATIONS, MAX_BOT_DOC_BYTES, MAX_BOT_PROMPT_BYTES, PatchField,
-    automation_row_to_json, bot_row_to_json, clean_opt_str, load_node_names_map, need_row_to_json,
-    normalize_bot_slug, run_row_to_json, truncate_utf8, valid_bot_slug, validate_abs_path_opt,
-    validate_bot_event_filter, validate_bot_look_around, validate_bot_memory_upkeep,
-    validate_bot_tools, validate_chatrooms, validate_default_model_opt,
-    validate_default_thinking_opt, validate_name, validate_need_status, validate_permission_mode,
-    validate_trigger_kind, webhook_row_to_json,
+    BotError, BotView, BotsListResponse, MAX_BOT_AUTOMATIONS, MAX_BOT_BUNDLE_BYTES,
+    MAX_BOT_DOC_BYTES, MAX_BOT_PROMPT_BYTES, PatchField, automation_row_to_json, bot_row_to_json,
+    clean_opt_str, load_node_names_map, need_row_to_json, normalize_bot_slug, run_row_to_json,
+    truncate_utf8, valid_bot_slug, validate_abs_path_opt, validate_bot_event_filter,
+    validate_bot_look_around, validate_bot_memory_upkeep, validate_bot_tools, validate_chatrooms,
+    validate_default_model_opt, validate_default_thinking_opt, validate_name, validate_need_status,
+    validate_permission_mode, validate_trigger_kind, webhook_row_to_json,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,16 +182,28 @@ struct BotUndoMutation {
     revision: i64,
 }
 
-pub fn list_bots<M: Meta>(meta: &M) -> Result<Value, BotError> {
+pub fn list_bots<M: Meta>(meta: &M) -> Result<BotsListResponse, BotError> {
     meta.read(|r| {
         let rows = cat_list_bots(r, 500)?;
         let counts = bot_counts_map(r)?;
         let node_names = load_node_names_map(r)?;
-        let bots: Vec<Value> = rows
-            .iter()
-            .map(|b| bot_row_to_json(b, counts.get(&b.id).copied().unwrap_or_default(), &node_names))
-            .collect();
-        Ok(json!({ "bots": bots }))
+        let mut bots = Vec::with_capacity(rows.len());
+        let mut budget_used = 0usize;
+        for b in &rows {
+            let view = BotView::from_row(
+                b,
+                counts.get(&b.id).copied().unwrap_or_default(),
+                &node_names,
+                false,
+            );
+            let sz = view.approx_bytes();
+            if !bots.is_empty() && budget_used.saturating_add(sz) > MAX_BOT_BUNDLE_BYTES {
+                break;
+            }
+            budget_used = budget_used.saturating_add(sz);
+            bots.push(view);
+        }
+        Ok(BotsListResponse { bots })
     })
     .map_err(BotError::internal)
 }

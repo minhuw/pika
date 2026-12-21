@@ -1,5 +1,6 @@
 //! Configuration types and parsers for the native `pika` standalone adapter.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -110,6 +111,8 @@ pub struct ServerConfig {
     pub vault_key: Option<String>,
     /// Enable Net USD estimates in `GET /api/v1/telemetry` (`PIKA_TELEMETRY_NET_USD=1`).
     pub telemetry_net_usd_enabled: bool,
+    /// Optional explicit multi-tenant UID allowlist (`PIKA_ALLOWED_UIDS`, comma-separated).
+    pub allowed_uids: Option<BTreeSet<String>>,
 }
 
 /// The price catalog `--prices` names: `off` (or `0`, `false`, `no`) for none, empty for the default.
@@ -209,6 +212,8 @@ impl ServerConfig {
             tail_ingest_secret: env_non_empty("PIKA_TAIL_INGEST_SECRET"),
             vault_key,
             telemetry_net_usd_enabled: env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
+            allowed_uids: env_non_empty("PIKA_ALLOWED_UIDS")
+                .and_then(|raw| pika_backend::auth::parse_allowed_uids(&raw)),
         }
     }
 
@@ -261,6 +266,7 @@ impl ServerConfig {
             tail_ingest_secret: self.tail_ingest_secret.clone(),
             vault_key: self.vault_key.clone(),
             telemetry_net_usd_enabled: self.telemetry_net_usd_enabled,
+            allowed_uids: self.allowed_uids.clone(),
             ..BackendConfig::default()
         }
     }

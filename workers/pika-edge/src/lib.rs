@@ -93,6 +93,8 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     cfg.tail_ingest_secret = env_opt_str(env, "PIKA_TAIL_INGEST_SECRET");
     cfg.vault_key = env_opt_str(env, "PIKA_VAULT_KEY");
     cfg.telemetry_net_usd_enabled = env_bool_default_false(env, "PIKA_TELEMETRY_NET_USD");
+    cfg.allowed_uids = env_opt_str(env, "PIKA_ALLOWED_UIDS")
+        .and_then(|raw| auth::parse_allowed_uids(&raw));
     cfg
 }
 
@@ -100,7 +102,10 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
 pub(crate) struct WorkerAssetsBackend(pub worker::Fetcher);
 
 #[cfg(target_arch = "wasm32")]
-async fn fetch_asset_url(fetcher: &worker::Fetcher, url: &str) -> Option<(Option<String>, Vec<u8>)> {
+async fn fetch_asset_http_response(
+    fetcher: &worker::Fetcher,
+    url: &str,
+) -> Option<http::Response<worker::Body>> {
     let mut init = worker::RequestInit::new();
     init.with_method(worker::Method::Get);
     let req = worker::Request::new_with_init(url, &init).ok()?;
@@ -123,9 +128,12 @@ async fn fetch_asset_url(fetcher: &worker::Fetcher, url: &str) -> Option<(Option
     } else {
         http_resp
     };
-    if resp_to_read.status().as_u16() != 200 {
-        return None;
-    }
+    (resp_to_read.status().as_u16() == 200).then_some(resp_to_read)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_asset_url(fetcher: &worker::Fetcher, url: &str) -> Option<(Option<String>, Vec<u8>)> {
+    let resp_to_read = fetch_asset_http_response(fetcher, url).await?;
     let ct = resp_to_read
         .headers()
         .get(http::header::CONTENT_TYPE)
@@ -136,6 +144,74 @@ async fn fetch_asset_url(fetcher: &worker::Fetcher, url: &str) -> Option<(Option
         .await
         .ok()?;
     Some((ct, bytes))
+}
+
+/// Streams immutable `/assets/*` directly from Cloudflare's `ASSETS` binding without buffering
+/// multi-megabyte JS/WASM bundles into WASM linear memory.
+#[cfg(target_arch = "wasm32")]
+async fn stream_immutable_asset_passthrough(
+    fetcher: &worker::Fetcher,
+    cleaned_path: &str,
+    is_head: bool,
+    nodes_enabled: bool,
+) -> worker::Result<worker::Response> {
+    let url = format!("https://assets.local/{cleaned_path}");
+    let Some(mut http_resp) = fetch_asset_http_response(fetcher, &url).await else {
+        let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+        if nodes_enabled {
+            headers.push((
+                "content-security-policy".to_owned(),
+                ui::CONTENT_SECURITY_POLICY.to_owned(),
+            ));
+        }
+        let mut resp = if is_head {
+            worker::Response::empty()?
+        } else {
+            worker::Response::ok(r#"{"error":"not_found"}"#)?
+        }
+        .with_status(404);
+        let h = resp.headers_mut();
+        for (k, v) in headers {
+            let _ = h.set(&k, &v);
+        }
+        return Ok(resp);
+    };
+
+    let upstream_ct = http_resp
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let ct = resolve_asset_content_type(cleaned_path, upstream_ct);
+
+    if is_head {
+        let mut resp = worker::Response::empty()?.with_status(200);
+        let h = resp.headers_mut();
+        let _ = h.set("content-type", &ct);
+        let _ = h.set("cache-control", "public, max-age=31536000, immutable");
+        let _ = h.set("x-content-type-options", "nosniff");
+        if nodes_enabled {
+            let _ = h.set("content-security-policy", ui::CONTENT_SECURITY_POLICY);
+        }
+        return Ok(resp);
+    }
+
+    let hdrs = http_resp.headers_mut();
+    if let Ok(v) = http::HeaderValue::from_str(&ct) {
+        hdrs.insert(http::header::CONTENT_TYPE, v);
+    }
+    hdrs.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    hdrs.insert(
+        http::header::X_CONTENT_TYPE_OPTIONS,
+        http::HeaderValue::from_static("nosniff"),
+    );
+    if nodes_enabled && let Ok(v) = http::HeaderValue::from_str(ui::CONTENT_SECURITY_POLICY) {
+        hdrs.insert(http::header::CONTENT_SECURITY_POLICY, v);
+    }
+    worker::Response::try_from(http_resp)
 }
 
 /// Resolves the `Content-Type` header for a static UI asset fetched from Cloudflare Assets.
@@ -975,50 +1051,56 @@ mod entrypoints {
                 continue;
             }
 
-            let goal = if first.has_goal {
-                match call_do_rpc_text(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/herder-run-doc",
-                    &HerderRunDocReq {
-                        run_id: req.run_id.clone(),
-                        scope: req.scope,
-                        kind: HerderDocKind::Goal,
-                    },
-                    DO_MAX_HERDER_DOC_BYTES,
-                )
-                .await
-                {
-                    Ok(s) => Some(s),
-                    Err(err) if err.status() == 404 => None,
-                    Err(e) => return Err(e),
+            // Fetch Herder `Goal` and `Plan` docs concurrently to save a sequential DO RPC RTT.
+            let goal_fut = async {
+                if first.has_goal {
+                    match call_do_rpc_text(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/herder-run-doc",
+                        &HerderRunDocReq {
+                            run_id: req.run_id.clone(),
+                            scope: req.scope,
+                            kind: HerderDocKind::Goal,
+                        },
+                        DO_MAX_HERDER_DOC_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(s) => Ok(Some(s)),
+                        Err(err) if err.status() == 404 => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(None)
                 }
-            } else {
-                None
             };
-            let plan = if first.has_plan {
-                match call_do_rpc_text(
-                    stub,
-                    uid,
-                    req_id,
-                    "/__internal/herder-run-doc",
-                    &HerderRunDocReq {
-                        run_id: req.run_id.clone(),
-                        scope: req.scope,
-                        kind: HerderDocKind::Plan,
-                    },
-                    DO_MAX_HERDER_DOC_BYTES,
-                )
-                .await
-                {
-                    Ok(s) => Some(s),
-                    Err(err) if err.status() == 404 => None,
-                    Err(e) => return Err(e),
+            let plan_fut = async {
+                if first.has_plan {
+                    match call_do_rpc_text(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/herder-run-doc",
+                        &HerderRunDocReq {
+                            run_id: req.run_id.clone(),
+                            scope: req.scope,
+                            kind: HerderDocKind::Plan,
+                        },
+                        DO_MAX_HERDER_DOC_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(s) => Ok(Some(s)),
+                        Err(err) if err.status() == 404 => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(None)
                 }
-            } else {
-                None
             };
+            let (goal, plan) = futures_util::future::try_join(goal_fut, plan_fut).await?;
 
             return Ok(AssembledHerderRunPlan {
                 run: first.run,
@@ -1871,6 +1953,18 @@ mod entrypoints {
             _ => (None, None),
         };
 
+        let updates_since_seq = if matches!(
+            matched.id,
+            RouteId::OwnerSessionUpdates | RouteId::PublicSessionUpdates
+        ) {
+            match parse_updates_since(qp) {
+                Ok(v) => Some(v),
+                Err(api) => return api_err_response(api, req_id),
+            }
+        } else {
+            None
+        };
+
         // Acquire paginated session read plan from PikaDO (`PinStale` retried <= 2; zero R2 access in DO).
         let (trace_plan, updates_summary) = match fetch_session_read_plan_paginated(
             &stub,
@@ -1879,10 +1973,7 @@ mod entrypoints {
             &SessionReadPlanReq {
                 session_id: sid.clone(),
                 scope,
-                include_updates_summary: matches!(
-                    matched.id,
-                    RouteId::OwnerSessionUpdates | RouteId::PublicSessionUpdates
-                ),
+                include_updates_summary: updates_since_seq.is_some(),
                 include_priced_chunks: matches!(
                     matched.id,
                     RouteId::OwnerSessionTurns
@@ -1902,6 +1993,7 @@ mod entrypoints {
                 ),
                 req_start_seq,
                 req_end_seq,
+                since_seq: updates_since_seq,
             },
         )
         .await
@@ -2066,10 +2158,7 @@ mod entrypoints {
                 }
             }
             RouteId::OwnerSessionUpdates | RouteId::PublicSessionUpdates => {
-                let since_seq = match parse_updates_since(qp) {
-                    Ok(v) => v,
-                    Err(api) => return api_err_response(api, req_id),
-                };
+                let since_seq = updates_since_seq.expect("updates_since_seq parsed");
                 let Some(us) = updates_summary else {
                     return json_err(404, req_id, "not_found");
                 };
@@ -2427,6 +2516,11 @@ mod entrypoints {
             return json_err(404, &req_id, "not_found");
         }
 
+        // Tenant/DO exhaustion guard: reject arbitrary `/u/<uid>/*` BEFORE touching ASSETS or PikaDO.
+        if let Err(e) = pika_backend::routing::authorize_tenant_route(&resolved, &cfg, None) {
+            return api_err_response(ApiError::from(e), &req_id);
+        }
+
         let method_str = req.method().to_string();
         let is_https = request_is_https(&req, &url)?;
         let host_hdr = request_host_header(&req, &url)?;
@@ -2441,6 +2535,16 @@ mod entrypoints {
                 if crate::ui::is_ui_candidate_request(&method_str, &resolved.rel_path)
                     && let Ok(fetcher) = env.assets("ASSETS")
                 {
+                    let trimmed = resolved.rel_path.trim_start_matches('/');
+                    if trimmed.starts_with("assets/") {
+                        return crate::stream_immutable_asset_passthrough(
+                            &fetcher,
+                            trimmed,
+                            req.method() == Method::Head,
+                            cfg.nodes_enabled,
+                        )
+                        .await;
+                    }
                     let backend = WorkerAssetsBackend(fetcher);
                     let prefetched =
                         crate::ui::prefetch_ui_assets(&backend, &method_str, &resolved.rel_path)
@@ -2592,16 +2696,18 @@ mod entrypoints {
                         return json_err(403, &req_id, "forbidden");
                     }
                     let uses_bearer = bearer_opt.is_some();
-                    if let Err(err) = auth_owner_rpc(
-                        &stub,
-                        &resolved.uid,
-                        &req_id,
-                        auth_hdr,
-                        req.headers().get("cookie")?,
-                    )
-                    .await
-                    {
-                        return do_rpc_err_response(&err, &req_id);
+                    if cfg.auth_mode == AuthMode::Password || uses_bearer {
+                        if let Err(err) = auth_owner_rpc(
+                            &stub,
+                            &resolved.uid,
+                            &req_id,
+                            auth_hdr,
+                            req.headers().get("cookie")?,
+                        )
+                        .await
+                        {
+                            return do_rpc_err_response(&err, &req_id);
+                        }
                     }
                     if let Err(e) = check_api_v1_origin_csrf(
                         &method_str,

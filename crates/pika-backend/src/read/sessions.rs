@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Page, ReadError, Tokens, bad_read, build_page, is_row_visible_in_scope, is_session_hidden_tx,
-    is_session_visible_in_scope, load_device_names_tx, load_published_projects_tx,
+    Page, ReadError, Tokens, bad_read, build_page, is_row_visible_in_scope_fast,
+    load_device_names_tx, load_hidden_session_ids_tx, load_published_projects_tx,
     map_mem_pool_err, parse_cursor_i64_str, verify_session_visible_tx,
 };
 
@@ -210,10 +210,7 @@ fn hidden_by_tx(tx: &dyn MetaRead, id: &str) -> anyhow::Result<Option<String>> {
 }
 
 fn load_hidden_id_set_tx(tx: &dyn MetaRead) -> anyhow::Result<HashSet<String>> {
-    Ok(tx
-        .query_col::<String>(HIDDEN_SESSION_IDS_SQL, &[])?
-        .into_iter()
-        .collect())
+    load_hidden_session_ids_tx(tx)
 }
 
 fn mark_summary_hidden_tx(
@@ -234,22 +231,60 @@ fn mark_summary_hidden_tx(
     Ok(())
 }
 
-fn visible_child_count_tx(
+fn batch_visible_child_counts_tx(
     tx: &dyn MetaRead,
+    hidden_ids: &HashSet<String>,
     published: &BTreeSet<String>,
-    parent_id: &str,
+    parent_ids: &[String],
     scope: ReadScope,
-) -> anyhow::Result<i64> {
-    let mut count = 0i64;
-    for r in tx.query(
-        "SELECT sid, id, project, project_key FROM sessions WHERE parent_session_id = ?1",
-        sql_params!(parent_id),
-    )? {
-        if is_row_visible_in_scope(tx, published, r.get_i64(0)?, r.get_str(1)?, r.get_opt_str(3)?, scope)? {
-            count += 1;
+) -> anyhow::Result<HashMap<String, i64>> {
+    let mut counts: HashMap<String, i64> = HashMap::new();
+    for chunk in parent_ids.chunks(400) {
+        let ph = placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+        let sql = format!(
+            "SELECT parent_session_id, id, project_key FROM sessions WHERE parent_session_id IN ({ph})"
+        );
+        for r in tx.query(&sql, &params)? {
+            let pid = r.get_str(0)?;
+            let cid = r.get_str(1)?;
+            let pkey = r.get_opt_str(2)?;
+            if is_row_visible_in_scope_fast(hidden_ids, published, cid, pkey, scope) {
+                *counts.entry(pid.to_owned()).or_insert(0) += 1;
+            }
         }
     }
-    Ok(count)
+    Ok(counts)
+}
+
+fn batch_session_visibility_tx(
+    tx: &dyn MetaRead,
+    hidden_ids: &HashSet<String>,
+    published: &BTreeSet<String>,
+    ext_ids: &[String],
+    scope: ReadScope,
+) -> anyhow::Result<HashMap<String, bool>> {
+    let mut vis: HashMap<String, bool> = HashMap::with_capacity(ext_ids.len());
+    if scope == ReadScope::Owner {
+        for id in ext_ids {
+            vis.insert(id.clone(), true);
+        }
+        return Ok(vis);
+    }
+    for chunk in ext_ids.chunks(400) {
+        let ph = placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+        let sql = format!("SELECT id, project_key FROM sessions WHERE id IN ({ph})");
+        for r in tx.query(&sql, &params)? {
+            let id = r.get_str(0)?;
+            let pkey = r.get_opt_str(1)?;
+            vis.insert(
+                id.to_owned(),
+                is_row_visible_in_scope_fast(hidden_ids, published, id, pkey, scope),
+            );
+        }
+    }
+    Ok(vis)
 }
 
 fn push_public_project_filter(
@@ -275,25 +310,6 @@ fn push_public_project_filter(
         params.push(SqlVal::Text(k.clone()));
         *idx += 1;
     }
-}
-
-fn is_session_id_visible_in_scope(
-    tx: &dyn MetaRead,
-    published: &BTreeSet<String>,
-    ext_id: &str,
-    scope: ReadScope,
-) -> anyhow::Result<bool> {
-    if scope == ReadScope::Owner {
-        return Ok(true);
-    }
-    let Some(row) = tx.query_opt(
-        "SELECT sid, project_key FROM sessions WHERE id = ?1",
-        sql_params!(ext_id),
-    )?
-    else {
-        return Ok(false);
-    };
-    is_row_visible_in_scope(tx, published, row.get_i64(0)?, ext_id, row.get_opt_str(1)?, scope)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -423,24 +439,31 @@ pub fn handle_list_sessions<M: Meta>(
                 mark_summary_hidden_tx(tx, &hidden_ids, &mut cache, s)?;
             }
         } else {
-            let mut parent_vis_cache: HashMap<String, bool> = HashMap::new();
+            let hidden_ids = load_hidden_id_set_tx(tx)?;
+            let parent_ids: Vec<String> = result
+                .items
+                .iter()
+                .filter_map(|s| s.parent_session_id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let parent_vis =
+                batch_session_visibility_tx(tx, &hidden_ids, &published, &parent_ids, scope)?;
+            let child_counts = if scope == ReadScope::Public {
+                let ids: Vec<String> = result.items.iter().map(|s| s.id.clone()).collect();
+                batch_visible_child_counts_tx(tx, &hidden_ids, &published, &ids, scope)?
+            } else {
+                HashMap::new()
+            };
             for s in &mut result.items {
-                if let Some(ref pid) = s.parent_session_id {
-                    let vis = match parent_vis_cache.get(pid).copied() {
-                        Some(cached) => cached,
-                        None => {
-                            let v = is_session_id_visible_in_scope(tx, &published, pid, scope)?;
-                            parent_vis_cache.insert(pid.clone(), v);
-                            v
-                        }
-                    };
-                    if !vis {
-                        s.parent_session_id = None;
-                    }
+                if let Some(ref pid) = s.parent_session_id
+                    && !parent_vis.get(pid).copied().unwrap_or(false)
+                {
+                    s.parent_session_id = None;
                 }
                 if scope == ReadScope::Public {
                     strip_public_summary(s);
-                    s.child_count = visible_child_count_tx(tx, &published, &s.id, scope)?;
+                    s.child_count = child_counts.get(&s.id).copied().unwrap_or(0);
                 } else {
                     s.hidden = Some(false);
                     s.hidden_by = None;
@@ -475,10 +498,11 @@ pub fn handle_get_session<M: Meta>(
         else {
             return Ok(None);
         };
-        let sid = row.get_i64(SUMMARY_AFTER_IDX)?;
         let ext_id = row.get_str(0)?.to_owned();
         let published = load_published_projects_tx(tx)?;
-        if !is_row_visible_in_scope(tx, &published, sid, &ext_id, row.get_opt_str(20)?, scope)? {
+        let hidden_ids = load_hidden_id_set_tx(tx)?;
+        if !is_row_visible_in_scope_fast(&hidden_ids, &published, &ext_id, row.get_opt_str(20)?, scope)
+        {
             return Ok(None);
         }
         let names = load_device_names_tx(tx)?;
@@ -494,16 +518,14 @@ pub fn handle_get_session<M: Meta>(
         )?;
         let mut children = Vec::new();
         for r in child_rows {
-            let c_sid = r.get_i64(SUMMARY_AFTER_IDX + 1)?;
             let c_sum = summary_from_row(&r, &names)?;
-            if !is_row_visible_in_scope(
-                tx,
+            if !is_row_visible_in_scope_fast(
+                &hidden_ids,
                 &published,
-                c_sid,
                 &c_sum.id,
                 c_sum.project_key.as_deref(),
                 scope,
-            )? {
+            ) {
                 continue;
             }
             children.push(ChildSession {
@@ -513,25 +535,35 @@ pub fn handle_get_session<M: Meta>(
         }
 
         if scope == ReadScope::Owner {
-            let hidden_ids = load_hidden_id_set_tx(tx)?;
             let mut cache = HashMap::new();
             mark_summary_hidden_tx(tx, &hidden_ids, &mut cache, &mut summary)?;
             for ch in &mut children {
                 mark_summary_hidden_tx(tx, &hidden_ids, &mut cache, &mut ch.summary)?;
             }
         } else {
-            if let Some(ref pid) = summary.parent_session_id
-                && !is_session_id_visible_in_scope(tx, &published, pid, scope)?
-            {
-                summary.parent_session_id = None;
+            if let Some(ref pid) = summary.parent_session_id {
+                let pvis = batch_session_visibility_tx(
+                    tx,
+                    &hidden_ids,
+                    &published,
+                    std::slice::from_ref(pid),
+                    scope,
+                )?;
+                if !pvis.get(pid).copied().unwrap_or(false) {
+                    summary.parent_session_id = None;
+                }
             }
             if scope == ReadScope::Public {
                 strip_public_summary(&mut summary);
                 summary.child_count = children.len() as i64;
+                let child_ids: Vec<String> =
+                    children.iter().map(|ch| ch.summary.id.clone()).collect();
+                let grand_counts =
+                    batch_visible_child_counts_tx(tx, &hidden_ids, &published, &child_ids, scope)?;
                 for ch in &mut children {
                     strip_public_summary(&mut ch.summary);
                     ch.summary.child_count =
-                        visible_child_count_tx(tx, &published, &ch.summary.id, scope)?;
+                        grand_counts.get(&ch.summary.id).copied().unwrap_or(0);
                 }
             } else {
                 summary.hidden = Some(false);
@@ -564,45 +596,63 @@ pub fn handle_get_session<M: Meta>(
 pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadError> {
     meta.read(|tx| {
         let published = load_published_projects_tx(tx)?;
+        if scope == ReadScope::Public && published.is_empty() {
+            return Ok(json!({
+                "devices": [],
+                "projects": [],
+                "projectKeys": [],
+                "models": [],
+            }));
+        }
         let names = load_device_names_tx(tx)?;
-        let mut projects = BTreeSet::new();
-        let mut project_keys = BTreeSet::new();
-        let mut models = BTreeSet::new();
-        let mut device_ids = BTreeSet::new();
-        let rows = tx.query(
-            "SELECT sid, id, project, project_key, node_id FROM sessions",
-            &[],
-        )?;
-        let mut visible_sids = BTreeSet::new();
-        for r in rows {
-            let sid = r.get_i64(0)?;
-            let ext_id = r.get_str(1)?;
-            let proj = r.get_opt_str(2)?;
-            let pkey = r.get_opt_str(3)?;
-            if scope != ReadScope::Owner
-                && (is_session_hidden_tx(tx, sid, ext_id)?
-                    || !is_session_visible_in_scope(&published, pkey, scope))
-            {
-                continue;
-            }
-            visible_sids.insert(sid);
-            if let Some(p) = proj.filter(|s| !s.is_empty()) {
-                projects.insert(p.to_owned());
-            }
-            if let Some(pk) = pkey.filter(|s| !s.is_empty()) {
-                project_keys.insert(pk.to_owned());
-            }
-            let dev = r.get_str(4)?;
-            if !dev.is_empty() {
-                device_ids.insert(dev.to_owned());
-            }
+
+        let mut where_clause = String::from("WHERE 1=1");
+        let mut params: Vec<SqlVal> = Vec::new();
+        let mut idx = 1usize;
+        if scope != ReadScope::Owner {
+            where_clause.push_str(&format!(" AND s.id NOT IN ({HIDDEN_SESSION_IDS_SQL})"));
         }
-        let m_rows = tx.query("SELECT DISTINCT model, sid FROM session_models", &[])?;
-        for mr in m_rows {
-            if visible_sids.contains(&mr.get_i64(1)?) {
-                models.insert(mr.get_str(0)?.to_owned());
-            }
+        if scope == ReadScope::Public {
+            push_public_project_filter(&mut where_clause, &mut params, &mut idx, "s", &published);
         }
+
+        let projects: BTreeSet<String> = tx
+            .query_col::<String>(
+                &format!(
+                    "SELECT DISTINCT s.project FROM sessions s {where_clause} AND s.project IS NOT NULL AND s.project <> ''"
+                ),
+                &params,
+            )?
+            .into_iter()
+            .collect();
+        let project_keys: BTreeSet<String> = tx
+            .query_col::<String>(
+                &format!(
+                    "SELECT DISTINCT s.project_key FROM sessions s {where_clause} AND s.project_key IS NOT NULL AND s.project_key <> ''"
+                ),
+                &params,
+            )?
+            .into_iter()
+            .collect();
+        let device_ids: BTreeSet<String> = tx
+            .query_col::<String>(
+                &format!(
+                    "SELECT DISTINCT s.node_id FROM sessions s {where_clause} AND s.node_id IS NOT NULL AND s.node_id <> ''"
+                ),
+                &params,
+            )?
+            .into_iter()
+            .collect();
+        let models: BTreeSet<String> = tx
+            .query_col::<String>(
+                &format!(
+                    "SELECT DISTINCT sm.model FROM session_models sm JOIN sessions s ON s.sid = sm.sid {where_clause}"
+                ),
+                &params,
+            )?
+            .into_iter()
+            .collect();
+
         let mut devices: Vec<(String, String)> = device_ids
             .into_iter()
             .map(|id| {
@@ -659,11 +709,25 @@ pub fn load_session_summary_for_updates<M: Meta>(
         let hidden_ids = load_hidden_id_set_tx(tx)?;
         if scope == ReadScope::Public {
             let published = load_published_projects_tx(tx)?;
-            summary.child_count = visible_child_count_tx(tx, &published, &summary.id, scope)?;
-            if let Some(ref pid) = summary.parent_session_id
-                && !is_session_id_visible_in_scope(tx, &published, pid, scope)?
-            {
-                summary.parent_session_id = None;
+            let counts = batch_visible_child_counts_tx(
+                tx,
+                &hidden_ids,
+                &published,
+                std::slice::from_ref(&summary.id),
+                scope,
+            )?;
+            summary.child_count = counts.get(&summary.id).copied().unwrap_or(0);
+            if let Some(ref pid) = summary.parent_session_id {
+                let pvis = batch_session_visibility_tx(
+                    tx,
+                    &hidden_ids,
+                    &published,
+                    std::slice::from_ref(pid),
+                    scope,
+                )?;
+                if !pvis.get(pid).copied().unwrap_or(false) {
+                    summary.parent_session_id = None;
+                }
             }
             strip_public_summary(&mut summary);
         } else {

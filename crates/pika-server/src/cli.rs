@@ -288,6 +288,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 tail_ingest_secret: config::env_non_empty("PIKA_TAIL_INGEST_SECRET"),
                 vault_key,
                 telemetry_net_usd_enabled: config::env_flag_enabled("PIKA_TELEMETRY_NET_USD"),
+                allowed_uids: config::env_non_empty("PIKA_ALLOWED_UIDS")
+                    .and_then(|raw| pika_backend::auth::parse_allowed_uids(&raw)),
             };
             let level = if std::env::var_os("PIKA_DEBUG").is_some() {
                 tracing::Level::DEBUG

@@ -968,12 +968,15 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
     assert_eq!(herder_segs.len(), 1);
     let sess_pjl_key = sess_segs[0].object.clone();
     let sess_pdx_key = sess_segs[0].sidecar.clone();
+    let herder_pjl_key = herder_segs[0].object.clone();
     let herder_pdx_key = herder_segs[0].sidecar.clone();
     let orig_sess_pjl = h.objs.get_bytes(&sess_pjl_key).unwrap();
     let orig_sess_pdx = h.objs.get_bytes(&sess_pdx_key).unwrap();
+    let orig_herder_pjl = h.objs.get_bytes(&herder_pjl_key).unwrap();
     let orig_herder_pdx = h.objs.get_bytes(&herder_pdx_key).unwrap();
 
-    // 1. Live stream missing `.pdx` sidecar -> 503 read_unavailable (assembly & herder).
+    // 1. Live stream missing `.pdx` sidecar -> 503 read_unavailable (assembly); Herder detail
+    //    streams `.pjl` directly (no dead `.pdx` reads), so missing `.pjl` -> 503 read_unavailable.
     h.objs.state.lock().unwrap().objects.remove(&sess_pdx_key);
     let r_trace = h.get("/api/v1/sessions/sess-err/trace").await;
     assert_eq!(r_trace.status, 503);
@@ -981,10 +984,18 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
     h.objs.insert(&sess_pdx_key, orig_sess_pdx.clone());
 
     h.objs.state.lock().unwrap().objects.remove(&herder_pdx_key);
+    let r_herder_no_pdx = h.get("/api/v1/herder/runs/run-err").await;
+    assert_eq!(
+        r_herder_no_pdx.status, 200,
+        "herder detail must stream .pjl without reading unused .pdx sidecars"
+    );
+    h.objs.insert(&herder_pdx_key, orig_herder_pdx.clone());
+
+    h.objs.state.lock().unwrap().objects.remove(&herder_pjl_key);
     let r_herder = h.get("/api/v1/herder/runs/run-err").await;
     assert_eq!(r_herder.status, 503);
     assert_eq!(json_body(&r_herder)["error"], "read_unavailable");
-    h.objs.insert(&herder_pdx_key, orig_herder_pdx.clone());
+    h.objs.insert(&herder_pjl_key, orig_herder_pjl.clone());
 
     // 2. Live stream missing `.pjl` object -> 503 read_unavailable (`map_object_miss`).
     h.objs.state.lock().unwrap().objects.remove(&sess_pjl_key);
@@ -1108,9 +1119,8 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
     .await
     .unwrap_err();
     assert_eq!(
-        (hr_err.status, hr_err.error),
-        (503, "service_unavailable"),
-        "Transient on herder .pdx sidecar must map to 503 service_unavailable"
+        hr_err.status, 503,
+        "Transient on herder .pjl read must map to 503"
     );
 
     let ent_err = handle_session_entries(
@@ -1214,12 +1224,13 @@ async fn step1_error_mapping_object_miss_transient_conflict_and_storage_inconsis
     );
     h.objs.insert(&s2_pdx_key, orig_s2_pdx.clone());
 
-    h.objs
-        .insert(&herder_pdx_key, corrupt_pdx(orig_herder_pdx.clone()));
+    let mut corrupt_herder_pjl = orig_herder_pjl.clone();
+    corrupt_herder_pjl[0] ^= 0xff;
+    h.objs.insert(&herder_pjl_key, corrupt_herder_pjl);
     let r_herder_corrupt = h.get("/api/v1/herder/runs/run-err").await;
     assert_eq!(r_herder_corrupt.status, 503);
     assert_eq!(json_body(&r_herder_corrupt)["error"], "storage_inconsistency");
-    h.objs.insert(&herder_pdx_key, orig_herder_pdx.clone());
+    h.objs.insert(&herder_pjl_key, orig_herder_pjl.clone());
 
     // 7. Corrupt inline tail missing `\n` (`pjl_cursor.rs:396` -> `StorageInconsistency`):
     //    returns `503 storage_inconsistency` on reads!

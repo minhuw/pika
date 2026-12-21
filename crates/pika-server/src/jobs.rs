@@ -1,15 +1,16 @@
 //! Thin background job scheduler delegating directly to `pika_backend::{jobs, maintenance, ws_hub}`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 use pika_backend::handlers::DispatchEffects;
-use pika_backend::jobs::{JobMessage, run_job};
+use pika_backend::jobs::{JobMessage, JobRunOutcome, run_job};
 use pika_backend::maintenance::{job_outcome_needs_followup_alarm, run_alarm_tick};
 use pika_backend::ws_hub::on_alarm_ws_with_ttl;
 use pika_core::catalog::{self, SETTING_PRICE_GEN};
+use pika_core::seal::SealOutcome;
 use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::EngineConfig;
 use tokio::sync::{Notify, mpsc, watch};
@@ -23,6 +24,31 @@ use crate::users::{UserHandle, UserRegistry};
 
 const SETTING_PRICE_SIG: &str = "price_table_sig";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const RETRY_BASE_DELAY_MS: u64 = 50;
+const RETRY_MAX_DELAY_MS: u64 = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JobKey {
+    FlushHot(String),
+    Seal(String, i64),
+    CompactSplits(String),
+    SweepGc(String),
+    RepriceChunk(String, u64),
+}
+
+fn job_key(msg: &JobMessage) -> JobKey {
+    match msg {
+        JobMessage::FlushHot { uid, .. } => JobKey::FlushHot(uid.clone()),
+        JobMessage::Seal { uid, stream_id, .. } => JobKey::Seal(uid.clone(), *stream_id),
+        JobMessage::CompactSplits { uid, .. } => JobKey::CompactSplits(uid.clone()),
+        JobMessage::SweepGc { uid, .. } => JobKey::SweepGc(uid.clone()),
+        JobMessage::RepriceChunk {
+            uid,
+            target_price_gen,
+            ..
+        } => JobKey::RepriceChunk(uid.clone(), *target_price_gen),
+    }
+}
 
 /// Ensures `uid`'s `settings.price_gen` matches the active `ModelCatalogState` price signature
 /// and returns `(target_price_gen, needs_reprice)`.
@@ -69,9 +95,31 @@ struct SchedulerInner {
     objects: LocalObjects,
     model_catalog: Arc<ModelCatalogState>,
     tx: mpsc::UnboundedSender<JobMessage>,
+    pending_keys: Mutex<HashSet<JobKey>>,
     alarm_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl SchedulerInner {
+    fn enqueue_dedup(&self, msg: JobMessage) {
+        let key = job_key(&msg);
+        {
+            let mut pending = self.pending_keys.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.insert(key.clone()) {
+                return;
+            }
+        }
+        if self.tx.send(msg).is_err() {
+            let mut pending = self.pending_keys.lock().unwrap_or_else(|e| e.into_inner());
+            pending.remove(&key);
+        }
+    }
+
+    fn release_pending(&self, key: &JobKey) {
+        let mut pending = self.pending_keys.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(key);
+    }
 }
 
 impl JobScheduler {
@@ -91,6 +139,7 @@ impl JobScheduler {
             objects,
             model_catalog,
             tx,
+            pending_keys: Mutex::new(HashSet::new()),
             alarm_wake: Notify::new(),
             shutdown_tx,
             tasks: Mutex::new(Vec::new()),
@@ -109,7 +158,7 @@ impl JobScheduler {
     }
 
     pub fn enqueue(&self, msg: JobMessage) {
-        let _ = self.inner.tx.send(msg);
+        self.inner.enqueue_dedup(msg);
     }
 
     /// Dispatches jobs and alarm hints emitted by `pika_backend::handlers::handle_http_request`.
@@ -118,10 +167,15 @@ impl JobScheduler {
             if let Some(secs) = delay_secs.filter(|s| *s > 0)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                let tx = self.inner.tx.clone();
+                let inner = Arc::clone(&self.inner);
+                let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
                 handle.spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                    let _ = tx.send(msg);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                            inner.enqueue_dedup(msg);
+                        }
+                    }
                 });
             } else {
                 self.enqueue(msg);
@@ -149,7 +203,7 @@ impl JobScheduler {
                 if let Ok((target_price_gen, true)) =
                     sync_user_price_gen(&user, &inner.model_catalog)
                 {
-                    let _ = inner.tx.send(JobMessage::RepriceChunk {
+                    inner.enqueue_dedup(JobMessage::RepriceChunk {
                         uid,
                         target_price_gen,
                         req_id: None,
@@ -178,6 +232,9 @@ async fn run_job_loop(
     mut rx: mpsc::UnboundedReceiver<JobMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let mut retry_attempts: HashMap<JobKey, u32> = HashMap::new();
+    let rt_handle = tokio::runtime::Handle::current();
+
     loop {
         let msg = tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -186,30 +243,63 @@ async fn run_job_loop(
                 None => break,
             }
         };
+        let key = job_key(&msg);
+        // Release dedup slot BEFORE executing so new arrivals during execution are not lost.
+        inner.release_pending(&key);
+
         let Ok(user) = inner.users.get_or_open_async(msg.uid()).await else {
+            retry_attempts.remove(&key);
             continue;
         };
         let prices = inner.model_catalog.price_snapshot().table;
-        let res = run_job(
-            &inner.engine_cfg,
-            user.meta.as_ref(),
-            &inner.objects,
-            &RealZstd,
-            &SystemClock,
-            &UlidIdGen,
-            &user.job_caps,
-            prices.as_ref(),
-            &msg,
-        )
+        let inner_c = Arc::clone(&inner);
+        let msg_c = msg.clone();
+        let handle_c = rt_handle.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            handle_c.block_on(run_job(
+                &inner_c.engine_cfg,
+                user.meta.as_ref(),
+                &inner_c.objects,
+                &RealZstd,
+                &SystemClock,
+                &UlidIdGen,
+                &user.job_caps,
+                prices.as_ref(),
+                &msg_c,
+            ))
+        })
         .await;
 
         match res {
-            Ok(outcome) => {
+            Ok(Ok(JobRunOutcome::Seal(SealOutcome::RetryConcurrent))) => {
+                let attempt = retry_attempts.entry(key).or_insert(0);
+                *attempt = attempt.saturating_add(1).min(8);
+                let delay_ms = (RETRY_BASE_DELAY_MS << (*attempt - 1)).min(RETRY_MAX_DELAY_MS);
+                let inner_re = Arc::clone(&inner);
+                let mut sd_rx = inner.shutdown_tx.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = sd_rx.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                            inner_re.enqueue_dedup(msg);
+                        }
+                    }
+                });
+            }
+            Ok(Ok(outcome)) => {
+                retry_attempts.remove(&key);
                 if job_outcome_needs_followup_alarm(&outcome) {
-                    let _ = inner.tx.send(msg);
+                    inner.enqueue_dedup(msg);
                 }
             }
-            Err(e) => tracing::debug!("background job {msg:?} failed: {e}"),
+            Ok(Err(e)) => {
+                retry_attempts.remove(&key);
+                tracing::debug!("background job {msg:?} failed: {e}");
+            }
+            Err(e) => {
+                retry_attempts.remove(&key);
+                tracing::warn!("background job task {msg:?} panicked: {e}");
+            }
         }
     }
 }
@@ -255,6 +345,7 @@ async fn run_ws_tick_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Re
 }
 
 async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch::Receiver<bool>) {
+    let rt_handle = tokio::runtime::Handle::current();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -273,7 +364,10 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
             .into_iter()
             .map(|h| h.uid.clone())
             .collect();
-        if let Ok(disk_uids) = inner.users.known_uids() {
+        let inner_uids = Arc::clone(&inner);
+        if let Ok(Ok(disk_uids)) =
+            tokio::task::spawn_blocking(move || inner_uids.users.known_uids()).await
+        {
             uids.extend(disk_uids);
         }
         for uid in uids {
@@ -281,21 +375,30 @@ async fn run_maintenance_loop(inner: Arc<SchedulerInner>, mut shutdown_rx: watch
                 continue;
             };
             let prices = inner.model_catalog.price_snapshot().table;
-            if let Err(e) = run_alarm_tick(
-                &inner.engine_cfg,
-                user.meta.as_ref(),
-                &inner.objects,
-                &RealZstd,
-                &SystemClock,
-                &UlidIdGen,
-                &user.job_caps,
-                prices.as_ref(),
-                &uid,
-            )
-            .await
-            {
-                tracing::debug!("maintenance tick({uid}) failed: {e}");
+            let inner_c = Arc::clone(&inner);
+            let uid_c = uid.clone();
+            let handle_c = rt_handle.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                handle_c.block_on(run_alarm_tick(
+                    &inner_c.engine_cfg,
+                    user.meta.as_ref(),
+                    &inner_c.objects,
+                    &RealZstd,
+                    &SystemClock,
+                    &UlidIdGen,
+                    &user.job_caps,
+                    prices.as_ref(),
+                    &uid_c,
+                ))
+            })
+            .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::debug!("maintenance tick({uid}) failed: {e}"),
+                Err(e) => tracing::warn!("maintenance tick({uid}) panicked: {e}"),
             }
         }
+        let inner_evict = Arc::clone(&inner);
+        let _ = tokio::task::spawn_blocking(move || inner_evict.users.evict_idle()).await;
     }
 }

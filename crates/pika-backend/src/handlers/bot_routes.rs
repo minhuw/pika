@@ -2,7 +2,7 @@
 //! (`/api/node/sync/bots/*`), and public signed webhook ingest (`/api/public/webhooks/:hookId`).
 
 use pika_core::traits::{Meta, Objects, ZstdCodec};
-use serde_json::Value;
+use serde::Serialize;
 
 use crate::api_error::ApiError;
 use crate::auth::{NodePrincipal, TurnHttpClient};
@@ -15,7 +15,8 @@ use crate::bots::{
     create_bot, create_bot_automation, create_bot_need_from_node, create_bot_run_from_node,
     create_bot_webhook, delete_bot, delete_bot_automation, delete_bot_webhook, get_bot_detail,
     get_node_bots_bundle, ingest_signed_webhook, list_bot_automations, list_bot_needs,
-    list_bot_runs, list_bot_webhook_deliveries, list_bot_webhooks, list_bots, move_bot, patch_bot,
+    list_bot_runs, list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot,
+    patch_bot,
     patch_bot_automation, patch_bot_need_from_node, patch_bot_run_from_node, patch_bot_webhook,
     resolve_bot_need, rotate_bot_webhook_secret, undo_bot_memory, update_bot_memory_from_node,
 };
@@ -32,7 +33,7 @@ fn map_bot_err(err: BotError) -> HttpResponse {
     ApiError::from(err).into_http_response()
 }
 
-fn resp_bot(status: u16, res: Result<Value, BotError>) -> HttpResponse {
+fn resp_bot<T: Serialize>(status: u16, res: Result<T, BotError>) -> HttpResponse {
     res.map_or_else(map_bot_err, |v| HttpResponse::json(status, &v).with_no_store())
 }
 
@@ -368,7 +369,10 @@ where
         ("GET", [id_raw, "webhooks", hook_raw, "deliveries"]) => {
             let id = pct_decode(id_raw);
             let hook_id = pct_decode(hook_raw);
-            Some(resp_bot(200, list_bot_webhook_deliveries(env.meta, &id, &hook_id)))
+            Some(resp_bot(
+                200,
+                list_bot_webhook_deliveries_at(env.meta, env.clock, &id, &hook_id),
+            ))
         }
         ("GET", [id_raw, "runs"]) => {
             let id = pct_decode(id_raw);

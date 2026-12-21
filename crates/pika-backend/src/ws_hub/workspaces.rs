@@ -107,23 +107,85 @@ fn build_workspace_json_tx(
 }
 
 pub fn http_workspaces_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
+    struct WsRow {
+        id: String,
+        slug: String,
+        name: String,
+        room_name: String,
+        created_at: i64,
+        updated_at: i64,
+    }
+
     meta.read(|tx| {
-        let items = tx.query_map(
+        let rows = tx.query_map(
             "SELECT id, slug, name, room_name, created_at, updated_at \
              FROM workspaces ORDER BY created_at ASC, id ASC LIMIT 200",
             &[],
             |r| {
-                build_workspace_json_tx(
-                    tx,
-                    r.get_str(0)?,
-                    r.get_str(1)?,
-                    r.get_str(2)?,
-                    r.get_str(3)?,
-                    r.get_i64(4)?,
-                    r.get_i64(5)?,
-                )
+                Ok(WsRow {
+                    id: r.get_str(0)?.to_owned(),
+                    slug: r.get_str(1)?.to_owned(),
+                    name: r.get_str(2)?.to_owned(),
+                    room_name: r.get_str(3)?.to_owned(),
+                    created_at: r.get_i64(4)?,
+                    updated_at: r.get_i64(5)?,
+                })
             },
         )?;
+        if rows.is_empty() {
+            return Ok(json!({ "items": [] }));
+        }
+
+        let ph = (1..=rows.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let id_params: Vec<pika_core::traits::SqlVal> = rows
+            .iter()
+            .map(|w| pika_core::traits::SqlVal::Text(w.id.clone()))
+            .collect();
+        let room_params: Vec<pika_core::traits::SqlVal> = rows
+            .iter()
+            .map(|w| pika_core::traits::SqlVal::Text(w.room_name.clone()))
+            .collect();
+
+        let mut member_counts = std::collections::HashMap::with_capacity(rows.len());
+        let mem_sql = format!(
+            "SELECT workspace_id, COUNT(*) FROM node_agents \
+             WHERE workspace_id IN ({ph}) AND kind = 'agent' AND archived = 0 \
+             GROUP BY workspace_id"
+        );
+        for r in tx.query(&mem_sql, &id_params)? {
+            member_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+        }
+
+        let mut unread_counts = std::collections::HashMap::with_capacity(rows.len());
+        let unread_sql = format!(
+            "SELECT room, COUNT(*) FROM relay_mailbox \
+             WHERE room IN ({ph}) \
+             GROUP BY room"
+        );
+        for r in tx.query(&unread_sql, &room_params)? {
+            unread_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+        }
+
+        let items: Vec<Value> = rows
+            .into_iter()
+            .map(|w| {
+                let member_count = member_counts.get(&w.id).copied().unwrap_or(0);
+                let unread_count = unread_counts.get(&w.room_name).copied().unwrap_or(0);
+                json!({
+                    "id": w.id,
+                    "slug": w.slug,
+                    "name": w.name,
+                    "roomName": w.room_name,
+                    "memberCount": member_count,
+                    "unreadCount": unread_count,
+                    "createdAt": format_iso_ms(w.created_at),
+                    "updatedAt": format_iso_ms(w.updated_at),
+                })
+            })
+            .collect();
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)

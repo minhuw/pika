@@ -86,37 +86,60 @@ fn load_hidden_sid_set(tx: &dyn MetaRead) -> anyhow::Result<HashSet<i64>> {
     Ok(tx.query_col::<i64>(&sql, &[])?.into_iter().collect())
 }
 
+fn push_published_visible_sql(
+    sql: &mut String,
+    params: &mut Vec<SqlVal>,
+    published: &BTreeSet<String>,
+) -> bool {
+    let keys: Vec<&String> = published.iter().filter(|k| !k.is_empty()).collect();
+    if keys.is_empty() {
+        return false;
+    }
+    let start_idx = params.len() + 1;
+    sql.push_str(&format!(
+        " AND s.id NOT IN ({}) AND s.project_key IN ({})",
+        catalog::HIDDEN_SESSION_IDS_SQL,
+        catalog::placeholders(start_idx, keys.len())
+    ));
+    for k in keys {
+        params.push(SqlVal::Text(k.clone()));
+    }
+    true
+}
+
 fn oldest_rollup_day(
     tx: &dyn MetaRead,
     published: &BTreeSet<String>,
-    hidden_sids: &HashSet<i64>,
     exclude_unpublished: bool,
     end: i64,
     today: i64,
 ) -> anyhow::Result<i64> {
     let mut min_day: Option<i64> = None;
-    for sql in [
-        "SELECT MIN(d.day), d.sid, NULLIF(s.project_key, '') \
-         FROM session_day d JOIN sessions s ON s.sid = d.sid \
-         WHERE d.day >= ?1 AND d.day < ?2 \
-         GROUP BY d.sid",
-        "SELECT MIN(a.day), a.sid, NULLIF(s.project_key, '') \
-         FROM session_activity_day a JOIN sessions s ON s.sid = a.sid \
-         WHERE a.day >= ?1 AND a.day < ?2 \
-         GROUP BY a.sid",
-    ] {
-        for r in tx.query(sql, &[SqlVal::Int(FIRST_MS), SqlVal::Int(end)])? {
-            let Some(day) = r.get_opt_i64(0)? else {
-                continue;
-            };
-            let sid = r.get_i64(1)?;
-            let pkey = r.get_opt_str(2)?;
-            let hidden = hidden_sids.contains(&sid);
-            let visible = !hidden && catalog::is_session_published(published, pkey);
-            if exclude_unpublished && !visible {
-                continue;
+    if !exclude_unpublished {
+        for sql in [
+            "SELECT MIN(day) FROM session_day WHERE day >= ?1 AND day < ?2",
+            "SELECT MIN(day) FROM session_activity_day WHERE day >= ?1 AND day < ?2",
+        ] {
+            if let Some(day) = tx
+                .query_scalar::<Option<i64>>(sql, &[SqlVal::Int(FIRST_MS), SqlVal::Int(end)])?
+                .flatten()
+            {
+                min_day = Some(min_day.map_or(day, |m| m.min(day)));
             }
-            min_day = Some(min_day.map_or(day, |m| m.min(day)));
+        }
+    } else {
+        for base_sql in [
+            "SELECT MIN(d.day) FROM session_day d JOIN sessions s ON s.sid = d.sid WHERE d.day >= ?1 AND d.day < ?2",
+            "SELECT MIN(a.day) FROM session_activity_day a JOIN sessions s ON s.sid = a.sid WHERE a.day >= ?1 AND a.day < ?2",
+        ] {
+            let mut sql = base_sql.to_owned();
+            let mut params = vec![SqlVal::Int(FIRST_MS), SqlVal::Int(end)];
+            if !push_published_visible_sql(&mut sql, &mut params, published) {
+                return Ok(today);
+            }
+            if let Some(day) = tx.query_scalar::<Option<i64>>(&sql, &params)?.flatten() {
+                min_day = Some(min_day.map_or(day, |m| m.min(day)));
+            }
         }
     }
     Ok(min_day
@@ -264,11 +287,20 @@ pub fn handle_statistics<M: Meta>(
     let end = today + DAY_MS;
 
     meta.read(|tx| {
-        let published = load_published_projects_tx(tx)?;
-        let hidden_sids = load_hidden_sid_set(tx)?;
+        let need_visibility = public || exclude_unpublished;
+        let published = if need_visibility {
+            load_published_projects_tx(tx)?
+        } else {
+            BTreeSet::new()
+        };
+        let hidden_sids = if public && !exclude_unpublished {
+            load_hidden_sid_set(tx)?
+        } else {
+            HashSet::new()
+        };
         let from = match days {
             Some(d) => today - (d - 1) * DAY_MS,
-            None => oldest_rollup_day(tx, &published, &hidden_sids, exclude_unpublished, end, today)?
+            None => oldest_rollup_day(tx, &published, exclude_unpublished, end, today)?
                 .max(today - (MAX_USAGE_DAYS - 1) * DAY_MS),
         };
 
@@ -288,35 +320,43 @@ pub fn handle_statistics<M: Meta>(
         let mut act_sids: HashSet<i64> = HashSet::new();
         let mut day_sids: HashMap<usize, HashSet<i64>> = HashMap::new();
 
-        for r in tx.query(
+        let mut act_sql = String::from(
             "SELECT a.day, a.sid, NULLIF(s.project, ''), NULLIF(s.project_key, ''), s.kind \
              FROM session_activity_day a \
              JOIN sessions s ON s.sid = a.sid \
              WHERE a.day >= ?1 AND a.day < ?2",
-            &[SqlVal::Int(from), SqlVal::Int(end)],
-        )? {
-            let day_ms = r.get_i64(0)?;
-            let sid = r.get_i64(1)?;
-            let project = r.get_opt_str(2)?.map(str::to_owned);
-            let pkey = r.get_opt_str(3)?;
-            let kind = r.get_opt_str(4)?.unwrap_or("agent");
-            let hidden = hidden_sids.contains(&sid);
-            let visible = !hidden && catalog::is_session_published(&published, pkey);
-            if exclude_unpublished && !visible {
-                continue;
-            }
-            let idx = ((day_ms - from) / DAY_MS) as usize;
-            if idx < daily.len() {
-                day_sids.entry(idx).or_default().insert(sid);
-            }
-            act_sids.insert(sid);
-            if kind != "conversation" || public {
-                let p_key = if public && !exclude_unpublished && !visible {
-                    ("unpublished", None)
+        );
+        let mut act_params = vec![SqlVal::Int(from), SqlVal::Int(end)];
+        let run_queries = !exclude_unpublished
+            || push_published_visible_sql(&mut act_sql, &mut act_params, &published);
+
+        if run_queries {
+            for r in tx.query(&act_sql, &act_params)? {
+                let day_ms = r.get_i64(0)?;
+                let sid = r.get_i64(1)?;
+                let project = r.get_opt_str(2)?.map(str::to_owned);
+                let pkey = r.get_opt_str(3)?;
+                let kind = r.get_opt_str(4)?.unwrap_or("agent");
+                let visible = if exclude_unpublished {
+                    true
+                } else if public {
+                    !hidden_sids.contains(&sid) && catalog::is_session_published(&published, pkey)
                 } else {
-                    ("project", project)
+                    true
                 };
-                projects_map.entry(p_key).or_default().sids.insert(sid);
+                let idx = ((day_ms - from) / DAY_MS) as usize;
+                if idx < daily.len() {
+                    day_sids.entry(idx).or_default().insert(sid);
+                }
+                act_sids.insert(sid);
+                if kind != "conversation" || public {
+                    let p_key = if public && !exclude_unpublished && !visible {
+                        ("unpublished", None)
+                    } else {
+                        ("project", project)
+                    };
+                    projects_map.entry(p_key).or_default().sids.insert(sid);
+                }
             }
         }
 
@@ -329,62 +369,70 @@ pub fn handle_statistics<M: Meta>(
         }
         total_counts.sessions = act_sids.len() as i64;
 
-        for r in tx.query(
+        let mut day_sql = String::from(
             "SELECT d.day, d.sid, d.bucket_kind, d.model, d.agg, NULLIF(s.project, ''), \
              NULLIF(s.project_key, ''), s.kind \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
              WHERE d.day >= ?1 AND d.day < ?2",
-            &[SqlVal::Int(from), SqlVal::Int(end)],
-        )? {
-            let day_ms = r.get_i64(0)?;
-            let sid = r.get_i64(1)?;
-            let bucket_kind = r.get_i64(2)?;
-            let model = r.get_str(3)?;
-            let agg_bytes = r.get_blob(4)?;
-            let project = r.get_opt_str(5)?.map(str::to_owned);
-            let pkey = r.get_opt_str(6)?;
-            let kind = r.get_opt_str(7)?.unwrap_or("agent");
-            let hidden = hidden_sids.contains(&sid);
-            let visible = !hidden && catalog::is_session_published(&published, pkey);
-            if exclude_unpublished && !visible {
-                continue;
-            }
+        );
+        let mut day_params = vec![SqlVal::Int(from), SqlVal::Int(end)];
+        let run_day_query = !exclude_unpublished
+            || push_published_visible_sql(&mut day_sql, &mut day_params, &published);
 
-            let agg = SessionDayAgg::decode(agg_bytes)?;
-            let idx = ((day_ms - from) / DAY_MS) as usize;
-            if idx < daily.len() {
-                daily[idx].1.add_agg(&agg);
-            }
-            total_counts.add_agg(&agg);
-            estimated_cost += agg.estimated_cost;
-            unpriced_requests += agg.unpriced_requests;
-
-            if kind != "conversation" || public {
-                let p_key = if public && !exclude_unpublished && !visible {
-                    ("unpublished", None)
+        if run_day_query {
+            for r in tx.query(&day_sql, &day_params)? {
+                let day_ms = r.get_i64(0)?;
+                let sid = r.get_i64(1)?;
+                let bucket_kind = r.get_i64(2)?;
+                let model = r.get_str(3)?;
+                let agg_bytes = r.get_blob(4)?;
+                let project = r.get_opt_str(5)?.map(str::to_owned);
+                let pkey = r.get_opt_str(6)?;
+                let kind = r.get_opt_str(7)?.unwrap_or("agent");
+                let visible = if exclude_unpublished {
+                    true
+                } else if public {
+                    !hidden_sids.contains(&sid) && catalog::is_session_published(&published, pkey)
                 } else {
-                    ("project", project)
+                    true
                 };
-                let p_entry = projects_map.entry(p_key).or_default();
-                p_entry.counts.add_agg(&agg);
-                if bucket_kind == 1 {
-                    p_entry.metrics.add_agg(&agg);
-                }
-            }
 
-            let m_key = if bucket_kind == 0 {
-                ("other-usage", None)
-            } else {
-                let m_name = (!model.trim().is_empty()).then(|| bare_model(model).to_owned());
-                ("model", m_name)
-            };
-            let m_entry = models_map.entry(m_key).or_default();
-            m_entry.sids.insert(sid);
-            m_entry.counts.add_agg(&agg);
-            if bucket_kind == 1 {
-                m_entry.metrics.add_agg(&agg);
-                total_metrics.add_agg(&agg);
+                let agg = SessionDayAgg::decode(agg_bytes)?;
+                let idx = ((day_ms - from) / DAY_MS) as usize;
+                if idx < daily.len() {
+                    daily[idx].1.add_agg(&agg);
+                }
+                total_counts.add_agg(&agg);
+                estimated_cost += agg.estimated_cost;
+                unpriced_requests += agg.unpriced_requests;
+
+                if kind != "conversation" || public {
+                    let p_key = if public && !exclude_unpublished && !visible {
+                        ("unpublished", None)
+                    } else {
+                        ("project", project)
+                    };
+                    let p_entry = projects_map.entry(p_key).or_default();
+                    p_entry.counts.add_agg(&agg);
+                    if bucket_kind == 1 {
+                        p_entry.metrics.add_agg(&agg);
+                    }
+                }
+
+                let m_key = if bucket_kind == 0 {
+                    ("other-usage", None)
+                } else {
+                    let m_name = (!model.trim().is_empty()).then(|| bare_model(model).to_owned());
+                    ("model", m_name)
+                };
+                let m_entry = models_map.entry(m_key).or_default();
+                m_entry.sids.insert(sid);
+                m_entry.counts.add_agg(&agg);
+                if bucket_kind == 1 {
+                    m_entry.metrics.add_agg(&agg);
+                    total_metrics.add_agg(&agg);
+                }
             }
         }
 
@@ -525,10 +573,19 @@ pub fn handle_usage<M: Meta>(
     };
 
     meta.read(|tx| {
-        let published = load_published_projects_tx(tx)?;
-        let hidden_sids = load_hidden_sid_set(tx)?;
+        let need_visibility = public || exclude_unpublished;
+        let published = if need_visibility {
+            load_published_projects_tx(tx)?
+        } else {
+            BTreeSet::new()
+        };
+        let hidden_sids = if public && !exclude_unpublished {
+            load_hidden_sid_set(tx)?
+        } else {
+            HashSet::new()
+        };
         let from = if use_oldest {
-            oldest_rollup_day(tx, &published, &hidden_sids, exclude_unpublished, today + DAY_MS, today)?
+            oldest_rollup_day(tx, &published, exclude_unpublished, today + DAY_MS, today)?
                 .max(today - (MAX_USAGE_DAYS - 1) * DAY_MS)
         } else {
             static_from
@@ -556,57 +613,66 @@ pub fn handle_usage<M: Meta>(
         let mut period_groups: Vec<BTreeMap<Option<String>, UsageTotals>> =
             (0..periods.len()).map(|_| BTreeMap::new()).collect();
 
-        for r in tx.query(
+        let mut sql = String::from(
             "SELECT d.day, d.bucket_kind, d.model, d.agg, s.project, s.project_key, d.sid \
              FROM session_day d \
              JOIN sessions s ON s.sid = d.sid \
              WHERE d.day >= ?1 AND d.day < ?2",
-            &[SqlVal::Int(from), SqlVal::Int(end)],
-        )? {
-            let day_ms = r.get_i64(0)?;
-            let bucket_kind = r.get_i64(1)?;
-            let model = r.get_str(2)?;
-            let agg_bytes = r.get_blob(3)?;
-            let project = r.get_opt_str(4)?.map(str::to_owned);
-            let pkey = r.get_opt_str(5)?;
-            let hidden = hidden_sids.contains(&r.get_i64(6)?);
-            let visible = !hidden && catalog::is_session_published(&published, pkey);
-            if exclude_unpublished && !visible {
-                continue;
-            }
+        );
+        let mut params = vec![SqlVal::Int(from), SqlVal::Int(end)];
+        let run_query = !exclude_unpublished
+            || push_published_visible_sql(&mut sql, &mut params, &published);
 
-            let agg = SessionDayAgg::decode(agg_bytes)?;
-            let day_idx = ((day_ms - from) / DAY_MS) as usize;
-            let Some(&p_idx) = period_of.get(day_idx) else {
-                continue;
-            };
-            let u = UsageTotals {
-                requests: agg.requests,
-                tokens: agg.input + agg.output + agg.cache_read + agg.cache_write,
-                input: agg.input,
-                output: agg.output,
-                cache_read: agg.cache_read,
-                cache_write: agg.cache_write,
-                cost: agg.cost,
-            };
-            total.add(&u);
-            periods[p_idx].2.add(&u);
+        if run_query {
+            for r in tx.query(&sql, &params)? {
+                let day_ms = r.get_i64(0)?;
+                let bucket_kind = r.get_i64(1)?;
+                let model = r.get_str(2)?;
+                let agg_bytes = r.get_blob(3)?;
+                let project = r.get_opt_str(4)?.map(str::to_owned);
+                let pkey = r.get_opt_str(5)?;
+                let visible = if exclude_unpublished {
+                    true
+                } else if public {
+                    !hidden_sids.contains(&r.get_i64(6)?)
+                        && catalog::is_session_published(&published, pkey)
+                } else {
+                    true
+                };
 
-            let Some((by_kind, _)) = by else {
-                continue;
-            };
-            let name = match by_kind {
-                UsageBy::Model => {
-                    if bucket_kind == 0 || model.trim().is_empty() {
-                        None
-                    } else {
-                        Some(bare_model(model).to_owned())
+                let agg = SessionDayAgg::decode(agg_bytes)?;
+                let day_idx = ((day_ms - from) / DAY_MS) as usize;
+                let Some(&p_idx) = period_of.get(day_idx) else {
+                    continue;
+                };
+                let u = UsageTotals {
+                    requests: agg.requests,
+                    tokens: agg.input + agg.output + agg.cache_read + agg.cache_write,
+                    input: agg.input,
+                    output: agg.output,
+                    cache_read: agg.cache_read,
+                    cache_write: agg.cache_write,
+                    cost: agg.cost,
+                };
+                total.add(&u);
+                periods[p_idx].2.add(&u);
+
+                let Some((by_kind, _)) = by else {
+                    continue;
+                };
+                let name = match by_kind {
+                    UsageBy::Model => {
+                        if bucket_kind == 0 || model.trim().is_empty() {
+                            None
+                        } else {
+                            Some(bare_model(model).to_owned())
+                        }
                     }
-                }
-                UsageBy::Project => project.filter(|n| !n.is_empty() && (visible || !public)),
-            };
-            groups.entry(name.clone()).or_default().add(&u);
-            period_groups[p_idx].entry(name).or_default().add(&u);
+                    UsageBy::Project => project.filter(|n| !n.is_empty() && (visible || !public)),
+                };
+                groups.entry(name.clone()).or_default().add(&u);
+                period_groups[p_idx].entry(name).or_default().add(&u);
+            }
         }
 
         let periods_json: Vec<Value> = periods
@@ -690,34 +756,27 @@ pub fn handle_extension_usage<M: Meta>(
             })
             .collect();
 
-        type CommandGroupKey = (String, String, Option<String>);
-        type CommandGroupAcc = (i64, BTreeSet<i64>, i64);
-        let mut groups: BTreeMap<CommandGroupKey, CommandGroupAcc> = BTreeMap::new();
-        for r in tx.query(
-            "SELECT sid, ts, command, kind, extension FROM session_commands WHERE ts >= ?1",
+        let mut cmd_list = tx.query_map(
+            "SELECT command, kind, extension, COUNT(*), COUNT(DISTINCT sid), MAX(ts) \
+             FROM session_commands WHERE ts >= ?1 \
+             GROUP BY command, kind, extension",
             sql_params!(since),
-        )? {
-            let mut c = r.cursor();
-            let (sid, ts): (i64, i64) = (c.take()?, c.take()?);
-            let group = groups.entry((c.take()?, c.take()?, c.take()?)).or_default();
-            group.0 += 1;
-            group.1.insert(sid);
-            group.2 = group.2.max(ts);
-        }
-        let mut cmd_list: Vec<_> = groups
-            .into_iter()
-            .map(|((command, kind, extension), (uses, sessions, last_at))| {
-                (
-                    command,
-                    kind,
-                    extension,
-                    uses,
-                    sessions.len() as i64,
-                    last_at,
-                )
-            })
-            .collect();
-        cmd_list.sort_by_key(|a| Reverse(a.3));
+            |r| {
+                let mut c = r.cursor();
+                Ok((
+                    c.take::<String>()?,
+                    c.take::<String>()?,
+                    c.take::<Option<String>>()?,
+                    c.take::<i64>()?,
+                    c.take::<i64>()?,
+                    c.take::<i64>()?,
+                ))
+            },
+        )?;
+        cmd_list.sort_by(|a, b| {
+            b.3.cmp(&a.3)
+                .then_with(|| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)))
+        });
         let commands: Vec<Value> = cmd_list
             .into_iter()
             .map(|(command, kind, extension, uses, sessions, last_at)| {

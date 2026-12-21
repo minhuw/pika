@@ -437,18 +437,159 @@ fn extract_entry_envelope_meta(text: &str) -> EntryEnvelopeMeta {
     }
 }
 
-fn is_image_obj_with_str_data(s: &str, obj_start: usize) -> bool {
-    let mut is_img = false;
-    let mut has_data_str = false;
-    for_each_obj_field(s, obj_start, |k, vs, ve| {
-        if k == "type" && decode_small_json_string(s, vs, ve, 32).as_deref() == Some("image") {
-            is_img = true;
-        } else if k == "data" && s.as_bytes().get(vs) == Some(&b'"') {
-            has_data_str = true;
+/// Single-pass O(N) pre-scanner that records the opening `{` byte offset of every JSON object
+/// whose direct fields include `"type":"image"` and a string `"data"` field, without ever
+/// re-scanning nested sub-objects.
+fn find_image_object_starts(text: &str) -> std::collections::HashSet<usize> {
+    let mut out = std::collections::HashSet::new();
+    let maybe_image = (text.contains("image") || text.contains("\\u"))
+        && (text.contains("data") || text.contains("\\u"));
+    if !maybe_image {
+        return out;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum KeyTag {
+        None,
+        Type,
+        Data,
+    }
+    enum ScanFrame {
+        Obj {
+            start: usize,
+            saw_type_image: bool,
+            saw_data_str: bool,
+            expect_key: bool,
+            pending_key: KeyTag,
+        },
+        Arr,
+    }
+    let bytes = text.as_bytes();
+    let mut stack: Vec<ScanFrame> = Vec::with_capacity(16);
+    let mut p = 0usize;
+    while p < bytes.len() {
+        match bytes[p] {
+            b' ' | b'\t' | b'\r' | b'\n' | b':' => {
+                p += 1;
+            }
+            b',' => {
+                if let Some(ScanFrame::Obj {
+                    expect_key,
+                    pending_key,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *expect_key = true;
+                    *pending_key = KeyTag::None;
+                }
+                p += 1;
+            }
+            b'{' => {
+                if let Some(ScanFrame::Obj {
+                    expect_key,
+                    pending_key,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *expect_key = false;
+                    *pending_key = KeyTag::None;
+                }
+                stack.push(ScanFrame::Obj {
+                    start: p,
+                    saw_type_image: false,
+                    saw_data_str: false,
+                    expect_key: true,
+                    pending_key: KeyTag::None,
+                });
+                p += 1;
+            }
+            b'}' => {
+                if let Some(ScanFrame::Obj {
+                    start,
+                    saw_type_image,
+                    saw_data_str,
+                    ..
+                }) = stack.pop()
+                    && saw_type_image
+                    && saw_data_str
+                {
+                    out.insert(start);
+                }
+                p += 1;
+            }
+            b'[' => {
+                if let Some(ScanFrame::Obj {
+                    expect_key,
+                    pending_key,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *expect_key = false;
+                    *pending_key = KeyTag::None;
+                }
+                stack.push(ScanFrame::Arr);
+                p += 1;
+            }
+            b']' => {
+                let _ = stack.pop();
+                p += 1;
+            }
+            b'"' => {
+                let end = json_end(text, p);
+                if let Some(ScanFrame::Obj {
+                    saw_type_image,
+                    saw_data_str,
+                    expect_key,
+                    pending_key,
+                    ..
+                }) = stack.last_mut()
+                {
+                    if *expect_key {
+                        *expect_key = false;
+                        *pending_key = if end - p <= 64 {
+                            match decode_small_json_string(text, p, end, 16).as_deref() {
+                                Some("type") => KeyTag::Type,
+                                Some("data") => KeyTag::Data,
+                                _ => KeyTag::None,
+                            }
+                        } else {
+                            KeyTag::None
+                        };
+                    } else {
+                        match *pending_key {
+                            KeyTag::Type => {
+                                if end - p <= 64
+                                    && decode_small_json_string(text, p, end, 32).as_deref()
+                                        == Some("image")
+                                {
+                                    *saw_type_image = true;
+                                }
+                            }
+                            KeyTag::Data => {
+                                *saw_data_str = true;
+                            }
+                            KeyTag::None => {}
+                        }
+                        *pending_key = KeyTag::None;
+                    }
+                }
+                p = end.max(p + 1);
+            }
+            _ => {
+                if let Some(ScanFrame::Obj {
+                    expect_key,
+                    pending_key,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *expect_key = false;
+                    *pending_key = KeyTag::None;
+                }
+                let end = json_end(text, p);
+                p = end.max(p + 1);
+            }
         }
-        true
-    });
-    is_img && has_data_str
+    }
+    out
 }
 
 /// Estimates projected byte size of a line for Pass 1 (subtracting stripped base64 image `"data"`
@@ -607,7 +748,6 @@ fn stream_rewrite_large_valid_json(
 ) -> Result<bool, ReadError> {
     enum Frame {
         Obj {
-            pos: usize,
             first: bool,
             is_image: bool,
             saw_src: bool,
@@ -615,13 +755,13 @@ fn stream_rewrite_large_valid_json(
             state: PikaObjState,
         },
         Arr {
-            pos: usize,
             first: bool,
             state: PikaObjState,
         },
     }
 
     let hook = PikaOmitMemoryHook::new(memory_calls);
+    let image_obj_starts = find_image_object_starts(text);
     let mut image_counter = 0usize;
     let mut truncated = false;
     let bytes = text.as_bytes();
@@ -748,8 +888,7 @@ fn stream_rewrite_large_valid_json(
         Ok(())
     };
 
-    let push_val = |v_start: usize,
-                    v_end: usize,
+    let push_val = |cursor: &mut usize,
                     key_opt: Option<&str>,
                     content_mode: bool,
                     replace_sub: Option<(usize, usize, &'static str)>,
@@ -759,9 +898,10 @@ fn stream_rewrite_large_valid_json(
                     truncated: &mut bool,
                     out: &mut Vec<u8>|
      -> Result<(), ReadError> {
+        let v_start = *cursor;
         match bytes.get(v_start) {
             Some(&b'{') => {
-                let is_img = is_image_obj_with_str_data(text, v_start);
+                let is_img = image_obj_starts.contains(&v_start);
                 let idx = if is_img {
                     let cur = *image_counter;
                     *image_counter += 1;
@@ -775,8 +915,8 @@ fn stream_rewrite_large_valid_json(
                     out.extend_from_slice(&prefix);
                     first = false;
                 }
+                *cursor = v_start + 1;
                 stack.push(Frame::Obj {
-                    pos: v_start + 1,
                     first,
                     is_image: is_img,
                     saw_src: false,
@@ -787,24 +927,28 @@ fn stream_rewrite_large_valid_json(
             }
             Some(&b'[') => {
                 out.push(b'[');
+                *cursor = v_start + 1;
                 stack.push(Frame::Arr {
-                    pos: v_start + 1,
                     first: true,
                     state: child_state,
                 });
                 Ok(())
             }
-            _ => emit_scalar(
-                text,
-                v_start,
-                v_end,
-                key_opt,
-                content_mode,
-                replace_sub,
-                scope,
-                truncated,
-                out,
-            ),
+            _ => {
+                let v_end = json_end(text, v_start);
+                *cursor = v_end.max(v_start.saturating_add(1));
+                emit_scalar(
+                    text,
+                    v_start,
+                    v_end,
+                    key_opt,
+                    content_mode,
+                    replace_sub,
+                    scope,
+                    truncated,
+                    out,
+                )
+            }
         }
     };
 
@@ -813,10 +957,8 @@ fn stream_rewrite_large_valid_json(
     } else {
         PikaObjState::None
     };
-    let root_end = json_end(text, p);
     push_val(
-        p,
-        root_end,
+        &mut p,
         None,
         true,
         None,
@@ -830,19 +972,21 @@ fn stream_rewrite_large_valid_json(
     while let Some(frame) = stack.last_mut() {
         match frame {
             Frame::Obj {
-                pos,
                 first,
                 is_image,
                 saw_src,
                 image_idx,
                 state,
             } => {
-                json_blanks(text, pos);
-                if bytes.get(*pos) == Some(&b',') {
-                    *pos += 1;
-                    json_blanks(text, pos);
+                json_blanks(text, &mut p);
+                if bytes.get(p) == Some(&b',') {
+                    p += 1;
+                    json_blanks(text, &mut p);
                 }
-                if bytes.get(*pos) == Some(&b'}') || *pos >= bytes.len() {
+                if bytes.get(p) == Some(&b'}') || p >= bytes.len() {
+                    if bytes.get(p) == Some(&b'}') {
+                        p += 1;
+                    }
                     let is_img = *is_image;
                     let had_src = *saw_src;
                     let idx = *image_idx;
@@ -869,20 +1013,19 @@ fn stream_rewrite_large_valid_json(
                     out.push(b'}');
                     continue;
                 }
-                let k_start = *pos;
+                let k_start = p;
                 let k_end = json_end(text, k_start);
                 let key = decode_small_json_string(text, k_start, k_end, 4096).unwrap_or_default();
-                *pos = k_end;
-                json_blanks(text, pos);
-                if bytes.get(*pos) == Some(&b':') {
-                    *pos += 1;
+                p = k_end.max(k_start + 1);
+                json_blanks(text, &mut p);
+                if bytes.get(p) == Some(&b':') {
+                    p += 1;
                 }
-                json_blanks(text, pos);
-                let v_start = *pos;
-                let v_end = json_end(text, v_start);
-                *pos = v_end;
+                json_blanks(text, &mut p);
+                let v_start = p;
 
                 if *is_image && key == "data" {
+                    p = json_end(text, v_start).max(v_start + 1);
                     if !*first {
                         out.push(b',');
                     }
@@ -894,6 +1037,7 @@ fn stream_rewrite_large_valid_json(
                     && key == "src"
                     && let Some(prefix) = image_url_prefix
                 {
+                    p = json_end(text, v_start).max(v_start + 1);
                     *saw_src = true;
                     if !*first {
                         out.push(b',');
@@ -916,8 +1060,12 @@ fn stream_rewrite_large_valid_json(
                     }
                 };
                 match action {
-                    FieldAction::OmitField => continue,
+                    FieldAction::OmitField => {
+                        p = json_end(text, v_start).max(v_start + 1);
+                        continue;
+                    }
                     FieldAction::ReplaceLiteral(lit) => {
+                        p = json_end(text, v_start).max(v_start + 1);
                         if !*first {
                             out.push(b',');
                         }
@@ -945,8 +1093,7 @@ fn stream_rewrite_large_valid_json(
                         }
                         out.push(b':');
                         push_val(
-                            v_start,
-                            v_end,
+                            &mut p,
                             Some(&key),
                             content_mode,
                             replace_sub,
@@ -959,24 +1106,28 @@ fn stream_rewrite_large_valid_json(
                     }
                 }
             }
-            Frame::Arr { pos, first, state } => {
-                json_blanks(text, pos);
-                if bytes.get(*pos) == Some(&b',') {
-                    *pos += 1;
-                    json_blanks(text, pos);
+            Frame::Arr { first, state } => {
+                json_blanks(text, &mut p);
+                if bytes.get(p) == Some(&b',') {
+                    p += 1;
+                    json_blanks(text, &mut p);
                 }
-                if bytes.get(*pos) == Some(&b']') || *pos >= bytes.len() {
+                if bytes.get(p) == Some(&b']') || p >= bytes.len() {
+                    if bytes.get(p) == Some(&b']') {
+                        p += 1;
+                    }
                     stack.pop();
                     out.push(b']');
                     continue;
                 }
-                let e_start = *pos;
-                let e_end = json_end(text, e_start);
-                *pos = e_end;
+                let e_start = p;
                 let child_state = if omit_mem {
                     match hook.on_array_element(state, text, e_start) {
                         ArrayElementAction::Recurse(cs) => cs,
-                        ArrayElementAction::Skip => continue,
+                        ArrayElementAction::Skip => {
+                            p = json_end(text, e_start).max(e_start + 1);
+                            continue;
+                        }
                     }
                 } else {
                     PikaObjState::None
@@ -986,8 +1137,7 @@ fn stream_rewrite_large_valid_json(
                 }
                 *first = false;
                 push_val(
-                    e_start,
-                    e_end,
+                    &mut p,
                     None,
                     true,
                     None,
@@ -2091,4 +2241,46 @@ pub async fn handle_session_export<M: Meta, O: Objects>(
     let mut out = Vec::new();
     stream_session_export(cfg, meta, objs, codec, clock, caps, session_id, scope, &mut out).await?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod single_pass_rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn stream_rewrite_large_valid_json_single_pass_handles_deep_nesting_and_images() {
+        // Construct a 50-level nested (100 containers) JSON payload containing an image block
+        // whose `"data"` comes BEFORE `"type":"image"` as well as a normal image block.
+        let mut raw = String::new();
+        for _ in 0..50 {
+            raw.push_str(r#"{"nested":["#);
+        }
+        raw.push_str(r#"{"data":"QUJDRA==","type":"image","mimeType":"image/png"},{"type":"image","data":"RVFG","src":"old"}"#);
+        for _ in 0..50 {
+            raw.push_str("]}");
+        }
+        let mut out = Vec::new();
+        let mem = BTreeSet::new();
+        let trunc = stream_rewrite_large_valid_json(
+            &raw,
+            7,
+            Some("/api/v1/sessions/s1/entries"),
+            &mem,
+            None,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        assert!(!trunc);
+        let parsed: Value = serde_json::from_slice(&out).expect("rewritten JSON must be valid");
+        let mut cur = &parsed;
+        for _ in 0..49 {
+            cur = &cur["nested"][0];
+        }
+        let leaf = &cur["nested"];
+        assert_eq!(leaf[0]["data"], "");
+        assert_eq!(leaf[0]["src"], "/api/v1/sessions/s1/entries/7/image/0");
+        assert_eq!(leaf[1]["data"], "");
+        assert_eq!(leaf[1]["src"], "/api/v1/sessions/s1/entries/7/image/1");
+    }
 }

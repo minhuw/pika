@@ -360,6 +360,7 @@ async fn step4a2_paginated_read_pin_1000_segments_8000_mem_calls_chunk0_deferral
         include_children: false,
         req_start_seq: None,
         req_end_seq: None,
+        since_seq: None,
     };
     let plan_p1 = do_session_read_plan(&h.engine_cfg, &h.meta, &h.clock, &plan_req).unwrap();
     let plan_p1_bytes = serde_json::to_vec(&plan_p1).unwrap().len();
@@ -441,6 +442,7 @@ async fn step4a2_paginated_read_pin_1000_segments_8000_mem_calls_chunk0_deferral
         include_children: true,
         req_start_seq: None,
         req_end_seq: None,
+        since_seq: None,
     };
     let (trace_plan, _) =
         assemble_paginated_session_read_plan(&h.engine_cfg, &h.meta, &h.clock, &trace_req, |_| {})
@@ -521,6 +523,7 @@ async fn step4a2_pin_stale_retries_on_concurrent_seal_and_reprice_and_exhausts_5
         include_children: false,
         req_start_seq: None,
         req_end_seq: None,
+        since_seq: None,
     };
     let repriced_once = AtomicBool::new(false);
     let (plan, _) =

@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 
 use crate::platform::IsolateCaps;
 
-use super::assembly::{load_pdx_section, open_pdx_source};
 use super::entries::{
     MAX_ENTRY_DOM_NODES, MAX_ENTRY_PREVIEW_BYTES, count_json_tokens_bounded,
 };
@@ -434,21 +433,6 @@ pub async fn handle_herder_run_detail_bytes_with_pin<M: ReadPinMeta, O: Objects>
     let mut hit_count_limit = false;
 
     if let Some(pin) = pin_opt {
-        // RFC-009 §6.1 4A.5: After acquiring the read permit, validate ONLY `.pdx` sidecars
-        // intersecting `[from_u32, to_u32]` (preserving missing/transient/corrupt `.pdx` detection
-        // without 200-subrequest `.pdx` storms on narrow 1-event pages).
-        for seg in &pin.segments {
-            if seg.end_seq <= i64::from(from_u32) || seg.start_seq > i64::from(to_u32) {
-                continue;
-            }
-            let src = open_pdx_source(objs, seg).await?;
-            for tag in [
-                pika_core::pdx::SectionTag::Entries,
-                pika_core::pdx::SectionTag::HerderEvents,
-            ] {
-                let _ = load_pdx_section(&src, codec, objs, tag).await?;
-            }
-        }
         if !redact {
             // Owner: single pass up to `MAX_HERDER_EVENTS_BYTES`.
             let mut ev_buf = Vec::with_capacity(2048);

@@ -17,11 +17,16 @@ use pika_core::pdx::{
     stream_decode_pdx_spokesman_rewrites_slice, stream_decode_pdx_tool_calls_slice,
     stream_decode_pdx_turns_slice,
 };
-use pika_core::pjl_cursor::{read_pinned_single_line_owned, stream_pinned_lines};
+use pika_core::pjl::{
+    PjlFooter, decode_single_frame, fetch_pjl_footer, plan_pjl_frames,
+};
+use pika_core::pjl_cursor::{
+    plan_pjl_frames_by_seq, read_pinned_single_line_owned, stream_pinned_lines,
+};
 use pika_core::read_pin::{PUBLIC_USER_TEXT_CHARS, ReadPin, ReadPinMeta};
 use pika_core::traits::{Clock, Objects, ZstdCodec};
 use pika_core::util::cut_chars;
-use pika_core::CoreError;
+use pika_core::{CoreError, ObjectsError};
 
 use crate::platform::IsolateCaps;
 
@@ -37,6 +42,316 @@ const MAX_SINGLE_INLINE_SPOKESMAN_BYTES: usize = 64 * 1024;
 const MAX_UPDATES_OLDER_INLINE_BYTES: usize = 2 * 1024 * 1024;
 /// Joint serialized payload cap for `GET /sessions/:id/trace` (`16 MiB`, `RFC-009` §6.1 `4A.5`).
 pub(crate) const MAX_TRACE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded concurrent R2 Range GETs for batched `.pjl` footer & block fetches (`wasm32`-clean).
+const R2_FETCH_CONCURRENCY: usize = 6;
+/// Maximum uncompressed `.pjl` frame size eligible for concurrent block prefetch (`2 MiB`).
+const MAX_BATCH_CONCURRENT_FRAME_RAW_BYTES: u32 = 2 * 1024 * 1024;
+const TRACE_TRUNCATED_STOP_SENTINEL: &str = "__pika_trace_truncated_stop__";
+
+/// Zero-dependency, `wasm32`-clean bounded-concurrency future joiner (no `Send` bound).
+async fn join_bounded<F, T>(futs: Vec<F>, max_concurrency: usize) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let total = futs.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let limit = max_concurrency.max(1).min(total);
+    let mut iter = futs.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(limit);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    for _ in 0..limit {
+        if let Some((idx, fut)) = iter.next() {
+            active.push((idx, Box::pin(fut)));
+        }
+    }
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < active.len() {
+            if let std::task::Poll::Ready(val) = active[i].1.as_mut().poll(cx) {
+                let (idx, _) = active.swap_remove(i);
+                results[idx] = Some(val);
+                if let Some((next_idx, next_fut)) = iter.next() {
+                    active.push((next_idx, Box::pin(next_fut)));
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if active.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    results
+        .into_iter()
+        .map(|r| r.expect("all bounded futures completed"))
+        .collect()
+}
+
+async fn map_batched_not_found(
+    meta: &impl ReadPinMeta,
+    stream_key: &str,
+    msg: String,
+) -> ReadError {
+    match meta.is_stream_deleted(stream_key).await {
+        Ok(true) => ReadError::not_found(),
+        Ok(false) => ReadError::with_message(503, "read_unavailable", msg),
+        Err(e) => map_mem_pool_err(e),
+    }
+}
+
+/// Batched & deduplicated `.pjl` block reader:
+/// 1. Maps sealed target seqs onto `pin.segments`, caching decoded `PjlFooter`s in `footer_cache`
+///    and fetching any missing footers concurrently (up to `R2_FETCH_CONCURRENCY = 6`).
+/// 2. Deduplicates targets sharing the same `(segment_object, frame_idx)` block so multiple lines
+///    in the same zstd frame perform ONLY 1 Range GET + 1 decompression.
+/// 3. Fetches unique `<= 2 MiB` frames concurrently (up to `6` in flight), decompressing and
+///    verifying ONE frame at a time; falls back to sequential `read_pinned_single_line_owned` for
+///    oversized `> 2 MiB` frames so `MemPermit` stays bounded.
+/// 4. Reads any unsealed tail targets in a single `stream_pinned_lines` pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn read_pinned_lines_batched<M: ReadPinMeta, O: Objects>(
+    pin: &ReadPin,
+    meta: &M,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    targets: &[(u32, Option<(u64, u64)>)],
+    footer_cache: &mut HashMap<String, PjlFooter>,
+    permit: &mut MemPermit,
+    max_total_bytes: usize,
+) -> Result<HashMap<u32, Vec<u8>>, ReadError> {
+    let mut out: HashMap<u32, Vec<u8>> = HashMap::new();
+    if targets.is_empty() {
+        return Ok(out);
+    }
+
+    if clock.now_ms() > pin.pin_deadline_ms {
+        return Err(ReadError::with_message(
+            503,
+            "read_unavailable",
+            "read pin deadline exceeded",
+        ));
+    }
+
+    type PjlLineTarget = (u32, Option<(u64, u64)>);
+    let mut sealed_by_seg: BTreeMap<usize, Vec<PjlLineTarget>> = BTreeMap::new();
+    let mut tail_targets: HashSet<u32> = HashSet::new();
+    let mut seen_seqs: HashSet<u32> = HashSet::with_capacity(targets.len());
+
+    for &(seq, off_b) in targets {
+        if !seen_seqs.insert(seq) {
+            continue;
+        }
+        let seq_i64 = i64::from(seq);
+        if let Some(seg_idx) = pin
+            .segments
+            .iter()
+            .position(|s| s.start_seq <= seq_i64 && seq_i64 < s.end_seq)
+        {
+            sealed_by_seg.entry(seg_idx).or_default().push((seq, off_b));
+        } else {
+            tail_targets.insert(seq);
+        }
+    }
+
+    // 1. Concurrently fetch missing `.pjl` footers (using `seg.pjl_bytes` to skip `head_size`!).
+    let missing_segs: Vec<usize> = sealed_by_seg
+        .keys()
+        .copied()
+        .filter(|&seg_idx| !footer_cache.contains_key(&pin.segments[seg_idx].object))
+        .collect();
+    if !missing_segs.is_empty() {
+        let futs: Vec<_> = missing_segs
+            .iter()
+            .map(|&seg_idx| {
+                let seg = &pin.segments[seg_idx];
+                let key = seg.object.as_str();
+                let known_size = seg.pjl_bytes;
+                async move {
+                    let size = if known_size > 0 {
+                        known_size
+                    } else {
+                        objs.head_size(key).await.map_err(CoreError::from)?
+                    };
+                    let footer = fetch_pjl_footer(objs, key, size)
+                        .await
+                        .map_err(CoreError::from)?;
+                    Ok::<(usize, PjlFooter), CoreError>((seg_idx, footer))
+                }
+            })
+            .collect();
+        for res in join_bounded(futs, R2_FETCH_CONCURRENCY).await {
+            match res {
+                Ok((seg_idx, footer)) => {
+                    footer_cache.insert(pin.segments[seg_idx].object.clone(), footer);
+                }
+                Err(CoreError::NotFound(m)) => {
+                    return Err(map_batched_not_found(meta, &pin.stream_key, m).await);
+                }
+                Err(e) => return Err(map_mem_pool_err(e)),
+            }
+        }
+    }
+
+    // 2. Group sealed targets by `(seg_idx, frame_idx)` to deduplicate identical `.pjl` blocks.
+    let mut small_blocks: Vec<(usize, usize, HashSet<u32>)> = Vec::new();
+    let mut block_index: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut large_fallback: Vec<(u32, Option<(u64, u64)>)> = Vec::new();
+
+    for (seg_idx, seg_targets) in sealed_by_seg {
+        let seg = &pin.segments[seg_idx];
+        let Some(footer) = footer_cache.get(&seg.object) else {
+            continue;
+        };
+        for (seq, off_b) in seg_targets {
+            let Some((f_lo, f_hi)) = plan_pjl_frames_by_seq(footer, seq, seq) else {
+                continue;
+            };
+            let (lo, hi) = if let Some((o_lo, o_hi)) = off_b
+                && let Some((ol, oh)) = plan_pjl_frames(footer, o_lo, o_hi)
+            {
+                (f_lo.max(ol), f_hi.min(oh))
+            } else {
+                (f_lo, f_hi)
+            };
+            if lo > hi {
+                continue;
+            }
+            for f_idx in lo..=hi {
+                let Some(f_entry) = footer.frames.get(f_idx) else {
+                    continue;
+                };
+                if f_entry.raw_len > MAX_BATCH_CONCURRENT_FRAME_RAW_BYTES {
+                    large_fallback.push((seq, off_b));
+                    continue;
+                }
+                let idx = *block_index.entry((seg_idx, f_idx)).or_insert_with(|| {
+                    let pos = small_blocks.len();
+                    small_blocks.push((seg_idx, f_idx, HashSet::new()));
+                    pos
+                });
+                small_blocks[idx].2.insert(seq);
+            }
+        }
+    }
+
+    // 3. Fetch unique compressed `.pjl` blocks in bounded concurrent waves, then decompress & verify
+    //    ONE frame at a time so peak RAM remains bounded.
+    let mut collected_bytes = 0usize;
+    for wave in small_blocks.chunks(R2_FETCH_CONCURRENCY) {
+        if clock.now_ms() > pin.pin_deadline_ms {
+            return Err(ReadError::with_message(
+                503,
+                "read_unavailable",
+                "read pin deadline exceeded",
+            ));
+        }
+        let futs: Vec<_> = wave
+            .iter()
+            .map(|(seg_idx, f_idx, _)| {
+                let seg = &pin.segments[*seg_idx];
+                let footer = &footer_cache[&seg.object];
+                let f = footer.frames[*f_idx];
+                let comp_end = f.comp_off.saturating_add(u64::from(f.comp_len));
+                let key = seg.object.as_str();
+                async move {
+                    let comp = objs.get_range(key, f.comp_off, comp_end).await;
+                    (*seg_idx, *f_idx, comp)
+                }
+            })
+            .collect();
+        let fetched = join_bounded(futs, R2_FETCH_CONCURRENCY).await;
+        for ((seg_idx, f_idx, comp_res), (_, _, wanted_seqs)) in fetched.into_iter().zip(wave) {
+            let comp_bytes = match comp_res {
+                Ok(b) => b,
+                Err(ObjectsError::NotFound(m)) => {
+                    return Err(map_batched_not_found(meta, &pin.stream_key, m).await);
+                }
+                Err(e) => return Err(map_mem_pool_err(CoreError::from(e))),
+            };
+            let footer = &footer_cache[&pin.segments[seg_idx].object];
+            let min_seq = *wanted_seqs.iter().min().unwrap();
+            let max_seq = *wanted_seqs.iter().max().unwrap();
+            let decoded = decode_single_frame(
+                codec,
+                footer,
+                f_idx,
+                &comp_bytes,
+                Some((min_seq, max_seq)),
+                None,
+            )
+            .map_err(|e| map_mem_pool_err(CoreError::from(e)))?;
+            for (seq, _off, bytes) in decoded.iter() {
+                if wanted_seqs.contains(&seq)
+                    && collected_bytes.saturating_add(bytes.len()) <= max_total_bytes
+                {
+                    collected_bytes = collected_bytes.saturating_add(bytes.len());
+                    out.insert(seq, bytes.to_vec());
+                }
+            }
+        }
+    }
+
+    // 4. Sequential fallback for any oversized `> 2 MiB` frames (preserving `MemPermit` upgrade).
+    for (seq, off_b) in large_fallback {
+        if out.contains_key(&seq) || collected_bytes >= max_total_bytes {
+            continue;
+        }
+        if let Some((_, _, bytes)) = read_pinned_single_line_owned(
+            pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            Some((seq, seq)),
+            off_b,
+            None,
+            Some(permit),
+        )
+        .await
+        .map_err(map_mem_pool_err)?
+            && collected_bytes.saturating_add(bytes.len()) <= max_total_bytes
+        {
+            collected_bytes = collected_bytes.saturating_add(bytes.len());
+            out.insert(seq, bytes);
+        }
+    }
+
+    // 5. Single-pass read for any unsealed tail targets.
+    if !tail_targets.is_empty() && pin.snapshot_end_off > pin.sealed_len {
+        let min_seq = *tail_targets.iter().min().unwrap();
+        let max_seq = *tail_targets.iter().max().unwrap();
+        stream_pinned_lines(
+            pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            Some((min_seq, max_seq)),
+            Some((pin.sealed_len, pin.snapshot_end_off)),
+            None,
+            Some(permit),
+            |seq, _off, bytes| {
+                if tail_targets.contains(&seq)
+                    && collected_bytes.saturating_add(bytes.len()) <= max_total_bytes
+                {
+                    collected_bytes = collected_bytes.saturating_add(bytes.len());
+                    out.insert(seq, bytes.to_vec());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(map_mem_pool_err)?;
+    }
+
+    Ok(out)
+}
 
 pub(super) struct AssemblyEnv<'a, M, O> {
     pub cfg: &'a EngineConfig,
@@ -1044,13 +1359,16 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
 
     let seg_count = pin.segments.len();
     for (seg_idx, seg) in pin.segments.iter().enumerate() {
+        if turns_truncated && records_truncated {
+            break;
+        }
         let src = open_pdx_source(env.objs, seg).await?;
 
         // 1. `OwnerTraceSummaries`: load `assistant_facts`, `compaction_tokens`, `tool_summaries`.
         let mut seg_compaction_tokens: HashMap<u32, Option<i64>> = HashMap::new();
-        if let Some(PdxSection::OwnerTraceSummaries(ot)) =
-            load_pdx_section(&src, env.codec, env.objs, SectionTag::OwnerTraceSummaries).await?
-            && !records_truncated
+        if !records_truncated
+            && let Some(PdxSection::OwnerTraceSummaries(ot)) =
+                load_pdx_section(&src, env.codec, env.objs, SectionTag::OwnerTraceSummaries).await?
         {
             for af in ot.assistant_facts {
                 assistant_facts.insert(af.seq, af);
@@ -1398,43 +1716,70 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
         }
     }
 
-    // 7. Targeted reads for `sealed_timing_seqs` (`seq_bounds = Some((seq, seq))`,
+    // 7. Batched & deduplicated `.pjl` block reads for `sealed_timing_seqs` (`seq_bounds = Some((seq, seq))`,
     //    `off_bounds = Some((off, off + 1))` — NEVER `start_off = 0`!).
-    for (t_seq, t_off) in sealed_timing_seqs {
-        if let Some((_, _, line_bytes)) = read_pinned_single_line_owned(
-            &pin,
-            env.meta,
-            env.objs,
-            env.codec,
-            env.clock,
-            Some((t_seq, t_seq)),
-            Some((t_off, t_off.saturating_add(1))),
-            None,
-            Some(&mut permit),
-        )
-        .await
-        .map_err(map_mem_pool_err)?
-            && let Ok(s) = std::str::from_utf8(&line_bytes)
-        {
-            let ex = extract_line(PdxStreamKind::Session, t_seq, t_off, s, env.cfg);
-            if let LineFactPayload::Session(SessionLineFact::Timing {
-                target_entry_id,
-                timing_json,
-                ..
-            }) = ex.facts.payload
-                && let Some(&mc_idx) = timing_by_entry.get(&target_entry_id)
-                && mc_idx != usize::MAX
-                && let Some(mc) = model_calls.get_mut(mc_idx)
-                && mc.seq < t_seq
-                && mc.timing.is_none()
-            {
-                mc.timing = Some(timing_json);
+    if !sealed_timing_seqs.is_empty() {
+        let mut footer_cache: HashMap<String, PjlFooter> = HashMap::new();
+        for chunk in sealed_timing_seqs.chunks(64) {
+            let targets: Vec<(u32, Option<(u64, u64)>)> = chunk
+                .iter()
+                .map(|&(t_seq, t_off)| (t_seq, Some((t_off, t_off.saturating_add(1)))))
+                .collect();
+            let mut fetched = Box::pin(read_pinned_lines_batched(
+                &pin,
+                env.meta,
+                env.objs,
+                env.codec,
+                env.clock,
+                &targets,
+                &mut footer_cache,
+                &mut permit,
+                4 * 1024 * 1024,
+            ))
+            .await?;
+            for &(t_seq, t_off) in chunk {
+                let line_bytes_opt = if let Some(b) = fetched.remove(&t_seq) {
+                    Some(b)
+                } else {
+                    read_pinned_single_line_owned(
+                        &pin,
+                        env.meta,
+                        env.objs,
+                        env.codec,
+                        env.clock,
+                        Some((t_seq, t_seq)),
+                        Some((t_off, t_off.saturating_add(1))),
+                        None,
+                        Some(&mut permit),
+                    )
+                    .await
+                    .map_err(map_mem_pool_err)?
+                    .map(|(_, _, b)| b)
+                };
+                if let Some(line_bytes) = line_bytes_opt
+                    && let Ok(s) = std::str::from_utf8(&line_bytes)
+                {
+                    let ex = extract_line(PdxStreamKind::Session, t_seq, t_off, s, env.cfg);
+                    if let LineFactPayload::Session(SessionLineFact::Timing {
+                        target_entry_id,
+                        timing_json,
+                        ..
+                    }) = ex.facts.payload
+                        && let Some(&mc_idx) = timing_by_entry.get(&target_entry_id)
+                        && mc_idx != usize::MAX
+                        && let Some(mc) = model_calls.get_mut(mc_idx)
+                        && mc.seq < t_seq
+                        && mc.timing.is_none()
+                    {
+                        mc.timing = Some(timing_json);
+                    }
+                }
             }
         }
     }
 
     // 8. Stream unsealed tail `[pin.sealed_len, pin.snapshot_end_off)` without `raw_by_seq`.
-    if pin.snapshot_end_off > pin.sealed_len {
+    if pin.snapshot_end_off > pin.sealed_len && !(turns_truncated && records_truncated) {
         let mut tail_reducer = SessionReducer::new_for_seal(last_checkpoint.as_ref(), 0);
         if last_checkpoint.is_none()
             && let Some((&last_idx, _)) = turns_map.iter().next_back()
@@ -1461,7 +1806,7 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             tail_reducer.turn_state.open_turn_from_prev = false;
         }
 
-        stream_pinned_lines(
+        let tail_res = stream_pinned_lines(
             &pin,
             env.meta,
             env.objs,
@@ -1472,6 +1817,11 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
             None,
             Some(&mut permit),
             |line_seq, line_offset, line_bytes| {
+                if turns_truncated && records_truncated {
+                    return Err(CoreError::BadRequest(
+                        TRACE_TRUNCATED_STOP_SENTINEL.into(),
+                    ));
+                }
                 let s = String::from_utf8_lossy(line_bytes);
                 let ex = extract_line(PdxStreamKind::Session, line_seq, line_offset, &s, env.cfg);
 
@@ -1671,8 +2021,12 @@ pub(super) async fn assemble_trace_data<M: ReadPinMeta, O: Objects>(
                 Ok(())
             },
         )
-        .await
-        .map_err(map_mem_pool_err)?;
+        .await;
+        match tail_res {
+            Ok(()) => {}
+            Err(CoreError::BadRequest(ref m)) if m == TRACE_TRUNCATED_STOP_SENTINEL => {}
+            Err(e) => return Err(map_mem_pool_err(e)),
+        }
 
         if let Some(open_pt) = tail_reducer.turn_state.open_turn.take()
             && (!turns_truncated || turns_map.contains_key(&open_pt.idx))

@@ -407,31 +407,57 @@ impl Objects for LocalObjects {
             )));
         }
         let dest = self.resolve_key(key)?;
-        let mut file = match std::fs::File::open(&dest) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(ObjectsError::NotFound(key.to_owned()));
-            }
-            Err(e) => return Err(io_err("open object range stream", e)),
-        };
+        let key_owned = key.to_owned();
         let mut remaining = end_exclusive - start;
-        if remaining == 0 {
+        let first_want = STREAM_CHUNK_BYTES.min(usize::try_from(remaining).unwrap_or(STREAM_CHUNK_BYTES));
+
+        let (mut file, mut buf, n) = tokio::task::spawn_blocking(move || -> ObjResult<(std::fs::File, Vec<u8>, usize)> {
+            let mut file = match std::fs::File::open(&dest) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(ObjectsError::NotFound(key_owned));
+                }
+                Err(e) => return Err(io_err("open object range stream", e)),
+            };
+            if first_want == 0 {
+                return Ok((file, Vec::new(), 0));
+            }
+            file.seek(SeekFrom::Start(start))
+                .map_err(|e| io_err("seek object range stream", e))?;
+            let mut buf = vec![0u8; first_want];
+            let n = file
+                .read(&mut buf[..first_want])
+                .map_err(|e| io_err("read object range stream", e))?;
+            Ok((file, buf, n))
+        })
+        .await
+        .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_range_stream open join failed: {e}")))??;
+
+        if n == 0 || remaining == 0 {
             return Ok(());
         }
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| io_err("seek object range stream", e))?;
-        let buf_len = STREAM_CHUNK_BYTES.min(usize::try_from(remaining).unwrap_or(STREAM_CHUNK_BYTES));
-        let mut buf = vec![0u8; buf_len];
+        remaining -= n as u64;
+        on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+
         while remaining > 0 {
             let want = buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
-            let n = file
-                .read(&mut buf[..want])
-                .map_err(|e| io_err("read object range stream", e))?;
-            if n == 0 {
+            let (f, b, read_n) = tokio::task::spawn_blocking(move || -> ObjResult<(std::fs::File, Vec<u8>, usize)> {
+                let mut file = file;
+                let mut buf = buf;
+                let n = file
+                    .read(&mut buf[..want])
+                    .map_err(|e| io_err("read object range stream", e))?;
+                Ok((file, buf, n))
+            })
+            .await
+            .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_range_stream read join failed: {e}")))??;
+            file = f;
+            buf = b;
+            if read_n == 0 {
                 break;
             }
-            remaining -= n as u64;
-            on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+            remaining -= read_n as u64;
+            on_chunk(&buf[..read_n]).map_err(ObjectsError::Transient)?;
         }
         Ok(())
     }
@@ -441,20 +467,46 @@ impl Objects for LocalObjects {
         F: FnMut(&[u8]) -> Result<()> + pika_core::traits::MaybeSend,
     {
         let dest = self.resolve_key(key)?;
-        let mut file = match std::fs::File::open(&dest) {
-            Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(ObjectsError::NotFound(key.to_owned())),
-            Err(e) => return Err(io_err("open object stream", e)),
-        };
-        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-        loop {
+        let key_owned = key.to_owned();
+        let (mut file, mut buf, n) = tokio::task::spawn_blocking(move || -> ObjResult<(std::fs::File, Vec<u8>, usize)> {
+            let mut file = match std::fs::File::open(&dest) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(ObjectsError::NotFound(key_owned));
+                }
+                Err(e) => return Err(io_err("open object stream", e)),
+            };
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
             let n = file
                 .read(&mut buf)
                 .map_err(|e| io_err("read object stream", e))?;
-            if n == 0 {
+            Ok((file, buf, n))
+        })
+        .await
+        .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_stream open join failed: {e}")))??;
+
+        if n == 0 {
+            return Ok(());
+        }
+        on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+
+        loop {
+            let (f, b, read_n) = tokio::task::spawn_blocking(move || -> ObjResult<(std::fs::File, Vec<u8>, usize)> {
+                let mut file = file;
+                let mut buf = buf;
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| io_err("read object stream", e))?;
+                Ok((file, buf, n))
+            })
+            .await
+            .map_err(|e| ObjectsError::Transient(anyhow::anyhow!("get_stream read join failed: {e}")))??;
+            file = f;
+            buf = b;
+            if read_n == 0 {
                 break;
             }
-            on_chunk(&buf[..n]).map_err(ObjectsError::Transient)?;
+            on_chunk(&buf[..read_n]).map_err(ObjectsError::Transient)?;
         }
         Ok(())
     }
@@ -504,21 +556,28 @@ impl Objects for LocalObjects {
 
         let keys = tokio::task::spawn_blocking(move || -> ObjResult<Vec<String>> {
             let mut start_dir = root.clone();
+            let mut start_rel = String::new();
             if let Some((dir_prefix, _)) = prefix_owned.rsplit_once('/') {
                 let candidate = root.join(dir_prefix);
                 if candidate.is_dir() {
                     start_dir = candidate;
+                    start_rel = format!("{dir_prefix}/");
                 } else if !candidate.exists() {
                     return Ok(Vec::new());
                 }
             }
-            let mut found = Vec::new();
-            collect_keys(&root, &start_dir, &prefix_owned, &mut found)
-                .map_err(|e| ObjectsError::Transient(anyhow::Error::new(e).context("list_page")))?;
-            found.sort();
-            if let Some(c) = cursor_owned.as_deref() {
-                found.retain(|k| k.as_str() > c);
-            }
+            let max_collect = limit.saturating_add(1);
+            let mut found = Vec::with_capacity(max_collect.min(1024));
+            collect_keys_sorted(
+                &root,
+                &start_dir,
+                &start_rel,
+                &prefix_owned,
+                cursor_owned.as_deref(),
+                max_collect,
+                &mut found,
+            )
+            .map_err(|e| ObjectsError::Transient(anyhow::Error::new(e).context("list_page")))?;
             Ok(found)
         })
         .await
@@ -534,35 +593,78 @@ impl Objects for LocalObjects {
     }
 }
 
-fn collect_keys(root: &Path, dir: &Path, prefix: &str, out: &mut Vec<String>) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
+/// Lexicographic depth-first traversal with prefix & cursor pruning, stopping immediately once
+/// `max_collect` (`limit + 1`) matching keys are found. Directories sort with a trailing `/` so
+/// sibling ordering matches full `/`-joined key byte order (e.g. `a-b` < `a/x` < `a0`).
+fn collect_keys_sorted(
+    root: &Path,
+    dir: &Path,
+    dir_rel: &str,
+    prefix: &str,
+    cursor: Option<&str>,
+    max_collect: usize,
+    out: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if out.len() >= max_collect {
+        return Ok(());
+    }
+    let rd = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    for entry in entries {
+
+    // (sort_key, path, is_dir) where sort_key has trailing '/' for directories.
+    let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    let is_root = dir == root;
+    for entry in rd {
         let entry = entry?;
-        let path = entry.path();
         let ft = entry.file_type()?;
-        if dir == root
-            && let Some(name) = entry.file_name().to_str()
-            && (name == TMP_DIR || name == MULTIPART_DIR)
-        {
+        let is_dir = ft.is_dir();
+        if !is_dir && !ft.is_file() {
             continue;
         }
-        if ft.is_dir() {
-            collect_keys(root, &path, prefix, out)?;
-        } else if ft.is_file()
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            let key = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            if key.starts_with(prefix) {
-                out.push(key);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_root && (name == TMP_DIR || name == MULTIPART_DIR) {
+            continue;
+        }
+        let mut sort_key = String::with_capacity(dir_rel.len() + name.len() + usize::from(is_dir));
+        sort_key.push_str(dir_rel);
+        sort_key.push_str(&name);
+        if is_dir {
+            sort_key.push('/');
+        }
+        entries.push((sort_key, entry.path(), is_dir));
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    for (entry_key, path, is_dir) in entries {
+        if out.len() >= max_collect {
+            break;
+        }
+        if is_dir {
+            // Prefix pruning: skip subtrees that can never match `prefix`.
+            if !entry_key.starts_with(prefix) && !prefix.starts_with(&entry_key) {
+                continue;
             }
+            // Cursor pruning: skip subtrees whose keys are all `<= cursor`.
+            if let Some(c) = cursor
+                && entry_key.as_str() <= c
+                && !c.starts_with(&entry_key)
+            {
+                continue;
+            }
+            collect_keys_sorted(root, &path, &entry_key, prefix, cursor, max_collect, out)?;
+        } else {
+            if !entry_key.starts_with(prefix) {
+                continue;
+            }
+            if let Some(c) = cursor
+                && entry_key.as_str() <= c
+            {
+                continue;
+            }
+            out.push(entry_key);
         }
     }
     Ok(())
@@ -653,5 +755,57 @@ mod tests {
             .unwrap();
         let page = objs.list_page("u/", None, 100).await.unwrap();
         assert!(page.keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_page_lexicographic_order_and_cursor_pruning_across_nested_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let objs = LocalObjects::new(dir.path()).unwrap();
+
+        // Includes ASCII boundary characters ('-', '.', '/', '0', '_') where raw filename
+        // order differs from full '/'-joined key order (`a-b` < `a.txt` < `a/x` < `a0` < `a_z`).
+        let mut expected = vec![
+            "u/d/a-b".to_owned(),
+            "u/d/a.txt".to_owned(),
+            "u/d/a/1".to_owned(),
+            "u/d/a/2".to_owned(),
+            "u/d/a0".to_owned(),
+            "u/d/a_z".to_owned(),
+            "u/d/b/0".to_owned(),
+            "u/d/b/1".to_owned(),
+            "u/e/z".to_owned(),
+        ];
+        for k in &expected {
+            objs.put(k, b"v".to_vec()).await.unwrap();
+        }
+        expected.sort();
+
+        // Paginate 2 keys at a time under `u/d/` and verify exact order + cursor completeness.
+        let mut got = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = objs.list_page("u/d/", cursor.as_deref(), 2).await.unwrap();
+            assert!(page.keys.len() <= 2);
+            got.extend(page.keys);
+            if let Some(next) = page.next_cursor {
+                cursor = Some(next);
+            } else {
+                break;
+            }
+        }
+        let expected_d: Vec<String> = expected
+            .iter()
+            .filter(|k| k.starts_with("u/d/"))
+            .cloned()
+            .collect();
+        assert_eq!(got, expected_d);
+
+        // Partial filename prefix (`u/d/a`) should include `a-b`, `a.txt`, `a/*`, `a0`, `a_z` only.
+        let page_a = objs.list_page("u/d/a", None, 100).await.unwrap();
+        assert_eq!(page_a.next_cursor, None);
+        assert_eq!(
+            page_a.keys,
+            vec!["u/d/a-b", "u/d/a.txt", "u/d/a/1", "u/d/a/2", "u/d/a0", "u/d/a_z"]
+        );
     }
 }

@@ -333,6 +333,19 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
     meta: &M,
     include_archived: bool,
 ) -> Result<Value, HubHttpError> {
+    struct RoomMeta {
+        name: String,
+        topic: Option<String>,
+        representative: Option<String>,
+        created_at: i64,
+        updated_at: i64,
+        next_seq: i64,
+        kind: String,
+        workspace_id: Option<String>,
+        project_key: Option<String>,
+        archived_at: Option<i64>,
+    }
+
     meta.read(|tx| {
         let dev_names = load_device_names(tx)?;
         let where_clause = if include_archived {
@@ -345,9 +358,100 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
                     r.kind, r.workspace_id, r.project_key, r.archived_at \
              FROM relay_rooms r {where_clause}ORDER BY r.updated_at DESC, r.name ASC LIMIT 600"
         );
-        let items = tx.query_map(&sql, &[], |r| {
-            build_room_summary_from_row_tx(tx, r, &dev_names)
+        let rooms = tx.query_map(&sql, &[], |r| {
+            let mut c = r.cursor();
+            Ok(RoomMeta {
+                name: c.take()?,
+                topic: c.take()?,
+                representative: c.take()?,
+                created_at: c.take()?,
+                updated_at: c.take()?,
+                next_seq: c.take::<Option<i64>>()?.unwrap_or(1),
+                kind: c.opt_str()?.unwrap_or("custom").to_owned(),
+                workspace_id: c.take()?,
+                project_key: c.take()?,
+                archived_at: c.take()?,
+            })
         })?;
+        if rooms.is_empty() {
+            return Ok(json!({ "items": [] }));
+        }
+
+        const CHUNK: usize = 200;
+        let room_names: Vec<String> = rooms.iter().map(|r| r.name.clone()).collect();
+        let mut members_by_room: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::with_capacity(rooms.len());
+        let mut last_msg_by_room: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::with_capacity(rooms.len());
+
+        for chunk in room_names.chunks(CHUNK) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<pika_core::traits::SqlVal> = chunk
+                .iter()
+                .cloned()
+                .map(pika_core::traits::SqlVal::Text)
+                .collect();
+
+            let mem_sql = format!(
+                "SELECT m.session_id, COALESCE(o.node_id, m.node_id), \
+                 COALESCE(d.name, COALESCE(o.node_id, m.node_id)), \
+                 COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
+                 COALESCE(o.project, m.project), COALESCE(o.model, m.model), \
+                 m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')), \
+                 m.room \
+                 FROM relay_room_members m \
+                 LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
+                 LEFT JOIN nodes d ON d.id = COALESCE(o.node_id, m.node_id) \
+                 WHERE m.room IN ({ph}) \
+                 ORDER BY m.room ASC, m.joined_at ASC, m.session_id ASC"
+            );
+            for mr in tx.query(&mem_sql, &params)? {
+                let rname = mr.get_str(10)?.to_owned();
+                let val = parse_room_member_row(&mr)?;
+                members_by_room.entry(rname).or_default().push(val);
+            }
+
+            let msg_sql = format!(
+                "SELECT msg.id, msg.seq, msg.from_json, msg.text, msg.mentions_json, \
+                 msg.notified_json, msg.urgent, msg.reply_to, msg.hops, msg.at, msg.room \
+                 FROM relay_room_messages msg \
+                 INNER JOIN ( \
+                     SELECT room, MAX(seq) AS max_seq \
+                     FROM relay_room_messages \
+                     WHERE room IN ({ph}) \
+                     GROUP BY room \
+                 ) latest ON latest.room = msg.room AND latest.max_seq = msg.seq"
+            );
+            for mr in tx.query(&msg_sql, &params)? {
+                let rname = mr.get_str(10)?.to_owned();
+                let val = parse_room_message_row(&mr, &rname, &dev_names)?;
+                last_msg_by_room.insert(rname, val);
+            }
+        }
+
+        let mut items = Vec::with_capacity(rooms.len());
+        for room in rooms {
+            let members = members_by_room.remove(&room.name).unwrap_or_default();
+            let last_msg = last_msg_by_room.remove(&room.name);
+            let mut obj = json!({
+                "name": room.name,
+                "kind": room.kind,
+                "createdAt": format_iso_ms(room.created_at),
+                "updatedAt": format_iso_ms(room.updated_at),
+                "messageCount": (room.next_seq - 1).max(0),
+                "members": members,
+            });
+            set_opt(&mut obj, "topic", room.topic);
+            set_opt(&mut obj, "representative", room.representative);
+            set_opt(&mut obj, "workspaceId", room.workspace_id);
+            set_opt(&mut obj, "projectKey", room.project_key);
+            set_opt(&mut obj, "archivedAt", room.archived_at.map(format_iso_ms));
+            set_opt(&mut obj, "lastMessage", last_msg);
+            items.push(obj);
+        }
         Ok(json!({ "items": items }))
     })
     .map_err(HubHttpError::from_err)

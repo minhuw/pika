@@ -360,7 +360,7 @@ fn list_registered_nodes<M: Meta>(meta: &M) -> Result<Vec<(String, String)>, Vau
 
 fn online_node_ids(transport: &dyn WsTransport) -> HashSet<String> {
     transport
-        .list_conns()
+        .list_conns_with_tag(WsKind::Node.kind_tag())
         .into_iter()
         .filter_map(|(_, att)| {
             if att.kind == WsKind::Node && att.hello_done {

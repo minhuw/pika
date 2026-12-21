@@ -3,6 +3,7 @@
 //! Handles `--base-path` stripping, `/u/<uid>/*` user namespace extraction with strict
 //! percent-decoding, and internal route (`/__internal/*`) shielding.
 
+use crate::auth::{AuthMode, WorkerConfig};
 use crate::ui;
 
 /// Trims trailing `/` characters while preserving `"/"` for root and internal `//` segments.
@@ -115,4 +116,101 @@ pub fn resolve_worker_request(
         rel_path,
         explicit_user_mount,
     })
+}
+
+/// Guards against arbitrary `/u/<uid>/*` tenant/DB/DO exhaustion BEFORE opening a SQLite DB
+/// or instantiating a Cloudflare Durable Object (`PikaDO`).
+///
+/// - Default root mounts (`!explicit_user_mount`) and `uid == cfg.single_user` are always allowed.
+/// - When `cfg.allowed_uids` is configured (`Some(set)`), explicit `/u/<uid>/*` mounts require
+///   `set.contains(&resolved.uid)`.
+/// - When `cfg.allowed_uids` is `None`:
+///   - On EdgeWorker (`uid_exists_on_disk == None`), arbitrary `/u/<uid>/*` mounts are rejected
+///     in single-user mode with `404` so unauthenticated requests cannot instantiate unbounded DOs.
+///   - On native server (`uid_exists_on_disk == Some(exists)`), `AuthMode::Password` rejects
+///     non-existent `/u/<uid>/*` DBs with `404` before creating SQLite files, while pre-provisioned
+///     multi-user DBs (`exists == true`) and local `AuthMode::None` remain accessible.
+pub fn authorize_tenant_route(
+    resolved: &ResolvedRoute,
+    cfg: &WorkerConfig,
+    uid_exists_on_disk: Option<bool>,
+) -> Result<(), RouteError> {
+    if !resolved.explicit_user_mount || resolved.uid == cfg.single_user {
+        return Ok(());
+    }
+    if let Some(ref allowed) = cfg.allowed_uids {
+        return if allowed.contains(&resolved.uid) {
+            Ok(())
+        } else {
+            Err(RouteError::NotFound)
+        };
+    }
+    match uid_exists_on_disk {
+        None => Err(RouteError::NotFound),
+        Some(true) => Ok(()),
+        Some(false) => {
+            if cfg.auth_mode == AuthMode::Password {
+                Err(RouteError::NotFound)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn authorize_tenant_route_blocks_arbitrary_uids_without_breaking_configured_multi_user() {
+        let single_cfg = WorkerConfig {
+            single_user: "default".to_owned(),
+            auth_mode: AuthMode::Password,
+            allowed_uids: None,
+            ..Default::default()
+        };
+        let root_default = resolve_worker_request("/api/health", "", "", "default").unwrap();
+        assert_eq!(authorize_tenant_route(&root_default, &single_cfg, None), Ok(()));
+        assert_eq!(
+            authorize_tenant_route(&root_default, &single_cfg, Some(false)),
+            Ok(())
+        );
+
+        let attacker = resolve_worker_request("/u/attacker-1/api/health", "", "", "default").unwrap();
+        // EdgeWorker (None) and native Password mode with non-existent DB (Some(false)) reject.
+        assert_eq!(
+            authorize_tenant_route(&attacker, &single_cfg, None),
+            Err(RouteError::NotFound)
+        );
+        assert_eq!(
+            authorize_tenant_route(&attacker, &single_cfg, Some(false)),
+            Err(RouteError::NotFound)
+        );
+        // Pre-provisioned native DB (Some(true)) is allowed.
+        assert_eq!(
+            authorize_tenant_route(&attacker, &single_cfg, Some(true)),
+            Ok(())
+        );
+
+        // Explicit allowlist gates both Edge and native regardless of auth_mode.
+        let mut allowed = BTreeSet::new();
+        allowed.insert("alice".to_owned());
+        let multi_cfg = WorkerConfig {
+            single_user: "default".to_owned(),
+            auth_mode: AuthMode::None,
+            allowed_uids: Some(allowed),
+            ..Default::default()
+        };
+        let alice = resolve_worker_request("/u/alice/api/health", "", "", "default").unwrap();
+        let bob = resolve_worker_request("/u/bob/api/health", "", "", "default").unwrap();
+        assert_eq!(authorize_tenant_route(&alice, &multi_cfg, None), Ok(()));
+        assert_eq!(authorize_tenant_route(&bob, &multi_cfg, None), Err(RouteError::NotFound));
+        assert_eq!(
+            authorize_tenant_route(&bob, &multi_cfg, Some(true)),
+            Err(RouteError::NotFound)
+        );
+    }
 }

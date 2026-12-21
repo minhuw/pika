@@ -1,18 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use pika_core::catalog::placeholders;
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
 use pika_core::redact::{PikaScope, scrub_cut_text};
 use pika_core::sql_params;
-use pika_core::traits::{Meta, MetaRead, SqlRow};
+use pika_core::traits::{Meta, MetaRead, SqlRow, SqlVal};
 use pika_core::util::cut_chars;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::sessions::{SUMMARY_AFTER_IDX, SUMMARY_COLUMNS, SessionSummary, summary_from_row_inner};
 use super::{
-    ReadError, is_row_visible_in_scope, load_device_names_tx, load_published_projects_tx,
-    map_mem_pool_err,
+    ReadError, is_row_visible_in_scope_fast, load_device_names_tx, load_hidden_session_ids_tx,
+    load_published_projects_tx, map_mem_pool_err,
 };
 
 const MAX_TREE_NODES: usize = 2000;
@@ -51,6 +52,7 @@ fn tree_node_from_row(
 
 fn query_tree_node_by_id(
     tx: &dyn MetaRead,
+    hidden_ids: &HashSet<String>,
     published: &BTreeSet<String>,
     names: &HashMap<String, String>,
     scope: ReadScope,
@@ -59,7 +61,7 @@ fn query_tree_node_by_id(
 ) -> anyhow::Result<Option<TreeNodeInternal>> {
     let Some(r) = tx.query_opt(
         &format!(
-            "SELECT {SUMMARY_COLUMNS}, l.parent_tool_call_id, s.sid \
+            "SELECT {SUMMARY_COLUMNS}, l.parent_tool_call_id \
              FROM sessions s LEFT JOIN session_links l ON l.sid = s.sid \
              WHERE s.id = ?1"
         ),
@@ -68,60 +70,139 @@ fn query_tree_node_by_id(
     else {
         return Ok(None);
     };
-    if !is_row_visible_in_scope(
-        tx,
-        published,
-        r.get_i64(SUMMARY_AFTER_IDX + 1)?,
-        r.get_str(0)?,
-        r.get_opt_str(20)?,
-        scope,
-    )? {
+    if !is_row_visible_in_scope_fast(hidden_ids, published, r.get_str(0)?, r.get_opt_str(20)?, scope)
+    {
         return Ok(None);
     }
     Ok(Some(tree_node_from_row(&r, names, depth)?))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn batch_fetch_tree_children(
+    tx: &dyn MetaRead,
+    hidden_ids: &HashSet<String>,
+    published: &BTreeSet<String>,
+    names: &HashMap<String, String>,
+    scope: ReadScope,
+    parent_ids: &[String],
+    child_depth: usize,
+    children_by_parent: &mut HashMap<String, Vec<TreeNodeInternal>>,
+) -> anyhow::Result<()> {
+    for pid in parent_ids {
+        children_by_parent.entry(pid.clone()).or_default();
+    }
+    for chunk in parent_ids.chunks(400) {
+        let ph = placeholders(1, chunk.len());
+        let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS}, l.parent_tool_call_id \
+             FROM sessions s LEFT JOIN session_links l ON l.sid = s.sid \
+             WHERE s.parent_session_id IN ({ph}) \
+             ORDER BY s.started_at IS NULL, s.started_at, s.id"
+        );
+        for r in tx.query(&sql, &params)? {
+            let cid = r.get_str(0)?;
+            let pkey = r.get_opt_str(20)?;
+            if !is_row_visible_in_scope_fast(hidden_ids, published, cid, pkey, scope) {
+                continue;
+            }
+            let node = tree_node_from_row(&r, names, child_depth)?;
+            if let Some(pid) = node.summary.parent_session_id.clone() {
+                children_by_parent.entry(pid).or_default().push(node);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct TreeWalker<'a> {
     tx: &'a dyn MetaRead,
+    hidden_ids: &'a HashSet<String>,
     published: &'a BTreeSet<String>,
     names: &'a HashMap<String, String>,
     scope: ReadScope,
     path: &'a HashSet<String>,
+    children_by_parent: HashMap<String, Vec<TreeNodeInternal>>,
     visited: HashSet<String>,
     nodes: Vec<TreeNodeInternal>,
     truncated: bool,
 }
 
 impl TreeWalker<'_> {
+    fn prefetch_levels(&mut self, root_id: &str) -> anyhow::Result<()> {
+        let mut fetched_parents: HashSet<String> = HashSet::new();
+        let mut frontier: Vec<String> = vec![root_id.to_owned()];
+        let mut depth = 0usize;
+        let max_bfs_depth = MAX_TREE_DEPTH.saturating_add(self.path.len()).saturating_add(1);
+        while !frontier.is_empty() && depth <= max_bfs_depth {
+            let to_fetch: Vec<String> = frontier
+                .into_iter()
+                .filter(|id| fetched_parents.insert(id.clone()))
+                .collect();
+            if to_fetch.is_empty() {
+                break;
+            }
+            batch_fetch_tree_children(
+                self.tx,
+                self.hidden_ids,
+                self.published,
+                self.names,
+                self.scope,
+                &to_fetch,
+                depth + 1,
+                &mut self.children_by_parent,
+            )?;
+            let mut next_frontier = Vec::new();
+            let mut non_path_queued = 0usize;
+            for pid in &to_fetch {
+                if let Some(children) = self.children_by_parent.get(pid) {
+                    for child in children {
+                        if fetched_parents.contains(&child.summary.id) {
+                            continue;
+                        }
+                        if self.path.contains(&child.summary.id) {
+                            next_frontier.push(child.summary.id.clone());
+                        } else if depth < MAX_TREE_DEPTH && non_path_queued < MAX_TREE_NODES {
+                            non_path_queued += 1;
+                            next_frontier.push(child.summary.id.clone());
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+            depth += 1;
+        }
+        Ok(())
+    }
+
     fn visit(&mut self, node: TreeNodeInternal) -> anyhow::Result<()> {
         let id = node.summary.id.clone();
         let depth = node.depth;
         self.visited.insert(id.clone());
         let idx = self.nodes.len();
         self.nodes.push(node);
-        let child_rows = self.tx.query(
-            &format!(
-                "SELECT {SUMMARY_COLUMNS}, l.parent_tool_call_id, s.sid \
-                 FROM sessions s LEFT JOIN session_links l ON l.sid = s.sid \
-                 WHERE s.parent_session_id = ?1 \
-                 ORDER BY s.started_at IS NULL, s.started_at, s.id"
-            ),
-            sql_params!(&id),
-        )?;
-        let mut visible_children = Vec::new();
-        for r in child_rows {
-            if !is_row_visible_in_scope(
-                self.tx,
-                self.published,
-                r.get_i64(SUMMARY_AFTER_IDX + 1)?,
-                r.get_str(0)?,
-                r.get_opt_str(20)?,
-                self.scope,
-            )? {
-                continue;
+        let visible_children = match self.children_by_parent.remove(&id) {
+            Some(mut list) => {
+                for ch in &mut list {
+                    ch.depth = depth + 1;
+                }
+                list
             }
-            visible_children.push(tree_node_from_row(&r, self.names, depth + 1)?);
-        }
+            None => {
+                let mut fallback = HashMap::new();
+                batch_fetch_tree_children(
+                    self.tx,
+                    self.hidden_ids,
+                    self.published,
+                    self.names,
+                    self.scope,
+                    std::slice::from_ref(&id),
+                    depth + 1,
+                    &mut fallback,
+                )?;
+                fallback.remove(&id).unwrap_or_default()
+            }
+        };
         if self.scope != ReadScope::Owner {
             self.nodes[idx].summary.child_count = visible_children.len() as i64;
         }
@@ -149,10 +230,22 @@ pub fn handle_tree<M: Meta>(
     let root_filter = session_id.map(str::to_owned);
     meta.read(|tx| {
         let published = load_published_projects_tx(tx)?;
+        let hidden_ids = if scope != ReadScope::Owner {
+            load_hidden_session_ids_tx(tx)?
+        } else {
+            HashSet::new()
+        };
         if let Some(ref target_id) = root_filter {
             let names = load_device_names_tx(tx)?;
-            let Some(mut root) =
-                query_tree_node_by_id(tx, &published, &names, scope, target_id, 0)?
+            let Some(mut root) = query_tree_node_by_id(
+                tx,
+                &hidden_ids,
+                &published,
+                &names,
+                scope,
+                target_id,
+                0,
+            )?
             else {
                 return Ok(None);
             };
@@ -162,8 +255,15 @@ pub fn handle_tree<M: Meta>(
                 if path.contains(&parent_id) {
                     break;
                 }
-                let Some(parent_node) =
-                    query_tree_node_by_id(tx, &published, &names, scope, &parent_id, 0)?
+                let Some(parent_node) = query_tree_node_by_id(
+                    tx,
+                    &hidden_ids,
+                    &published,
+                    &names,
+                    scope,
+                    &parent_id,
+                    0,
+                )?
                 else {
                     break;
                 };
@@ -177,14 +277,17 @@ pub fn handle_tree<M: Meta>(
             let root_id = root.summary.id.clone();
             let mut walker = TreeWalker {
                 tx,
+                hidden_ids: &hidden_ids,
                 published: &published,
                 names: &names,
                 scope,
                 path: &path,
+                children_by_parent: HashMap::new(),
                 visited: HashSet::new(),
                 nodes: Vec::new(),
                 truncated,
             };
+            walker.prefetch_levels(&root_id)?;
             walker.visit(root)?;
             let mut nodes = walker.nodes;
             let truncated = walker.truncated;
@@ -230,47 +333,63 @@ pub fn handle_tree<M: Meta>(
             return Ok(Some(Ok(out)));
         }
 
-        let link_rows = tx.query(
-            "SELECT sl.parent_session_id, s.sid, s.id, sl.kind, s.project, s.project_key \
-             FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
-             WHERE sl.parent_session_id IS NOT NULL",
-            &[],
-        )?;
-        let mut children_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for r in link_rows {
-            let p = r.get_str(0)?.to_owned();
-            let c_sid = r.get_i64(1)?;
-            let c_id = r.get_str(2)?.to_owned();
-            let kind = r.get_opt_str(3)?.map(str::to_owned);
-            let c_pkey = r.get_opt_str(5)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, scope)? {
-                continue;
-            }
-            children_map.entry(p).or_default().push(json!({
-                "session_id": c_id,
-                "kind": kind,
-            }));
-        }
         let rows = tx.query(
-            "SELECT sid, id, project, project_key, title, started_at FROM sessions WHERE parent_session_id IS NULL ORDER BY last_at DESC LIMIT 200",
+            "SELECT id, project, project_key, title, started_at FROM sessions WHERE parent_session_id IS NULL ORDER BY last_at DESC LIMIT 200",
             &[],
         )?;
-        let mut roots = Vec::new();
+        let mut visible_roots = Vec::with_capacity(rows.len());
+        let mut root_ids = Vec::with_capacity(rows.len());
         for r in rows {
-            let sid = r.get_i64(0)?;
-            let ext_id = r.get_str(1)?.to_owned();
-            let proj = r.get_opt_str(2)?;
-            let pkey = r.get_opt_str(3)?;
-            if !is_row_visible_in_scope(tx, &published, sid, &ext_id, pkey, scope)? {
+            let ext_id = r.get_str(0)?.to_owned();
+            let proj = r.get_opt_str(1)?.map(str::to_owned);
+            let pkey = r.get_opt_str(2)?.map(str::to_owned);
+            if !is_row_visible_in_scope_fast(&hidden_ids, &published, &ext_id, pkey.as_deref(), scope)
+            {
                 continue;
             }
+            let title = r.get_opt_str(3)?.map(|t| scrub_cut_for_scope(t, scope, 256));
+            let started_at = r.get_opt_i64(4)?;
+            root_ids.push(ext_id.clone());
+            visible_roots.push((ext_id, proj, pkey, title, started_at));
+        }
+
+        let mut children_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        if !root_ids.is_empty() {
+            let ph = placeholders(1, root_ids.len());
+            let params: Vec<SqlVal> = root_ids.into_iter().map(SqlVal::Text).collect();
+            let link_rows = tx.query(
+                &format!(
+                    "SELECT sl.parent_session_id, s.id, sl.kind, s.project_key \
+                     FROM session_links sl JOIN sessions s ON s.sid = sl.sid \
+                     WHERE sl.parent_session_id IN ({ph})"
+                ),
+                &params,
+            )?;
+            for r in link_rows {
+                let p = r.get_str(0)?.to_owned();
+                let c_id = r.get_str(1)?.to_owned();
+                let kind = r.get_opt_str(2)?.map(str::to_owned);
+                let c_pkey = r.get_opt_str(3)?;
+                if !is_row_visible_in_scope_fast(&hidden_ids, &published, &c_id, c_pkey, scope) {
+                    continue;
+                }
+                children_map.entry(p).or_default().push(json!({
+                    "session_id": c_id,
+                    "kind": kind,
+                }));
+            }
+        }
+
+        let mut roots = Vec::with_capacity(visible_roots.len());
+        for (ext_id, proj, pkey, title, started_at) in visible_roots {
+            let children = children_map.remove(&ext_id).unwrap_or_default();
             roots.push(json!({
                 "session_id": ext_id,
                 "project": proj,
                 "projectKey": pkey,
-                "title": r.get_opt_str(4)?.map(|t| scrub_cut_for_scope(t, scope, 256)),
-                "started_at": r.get_opt_i64(5)?,
-                "children": children_map.get(&ext_id).cloned().unwrap_or_default(),
+                "title": title,
+                "started_at": started_at,
+                "children": children,
             }));
         }
         Ok(Some(Ok(json!({ "roots": roots }))))

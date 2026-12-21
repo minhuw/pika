@@ -7,6 +7,8 @@ use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
 use pika_core::util::{base64url_encode, format_iso_ms, sha256_hex};
 use pika_core::ws_state::NodeChannelRow;
+use serde::Serialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::agents::{parse_session_ids_json, reconcile_project_room_tx};
@@ -27,7 +29,7 @@ fn build_nodes_list_json<M: Meta>(
     transport: &dyn WsTransport,
     exclude_conn: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let conns = transport.list_conns();
+    let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
     let mut online_by_node: BTreeMap<String, i64> = BTreeMap::new();
     for (cid, a) in conns {
         if exclude_conn.is_some_and(|ex| ex == cid) {
@@ -123,13 +125,17 @@ pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTranspor
 
 /// Broadcasts a lightweight Magpie vault revision invalidation signal to every connected node daemon.
 pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64) {
+    let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
+    if conns.is_empty() {
+        return;
+    }
     let frame = json!({
         "type": "settings_sync",
         "scope": "magpie",
         "revision": revision,
     })
     .to_string();
-    for (cid, att) in transport.list_conns() {
+    for (cid, att) in conns {
         if att.kind == WsKind::Node && att.hello_done {
             transport.send_text(&cid, &frame);
         }
@@ -172,17 +178,23 @@ pub(super) fn broadcast_nodes_to_browsers_excluding<M: Meta>(
     transport: &dyn WsTransport,
     exclude_conn: Option<&str>,
 ) {
+    let browsers: Vec<String> = transport
+        .list_conns_with_tag(WsKind::NodeBrowser.kind_tag())
+        .into_iter()
+        .filter(|(cid, att)| {
+            att.kind == WsKind::NodeBrowser && exclude_conn.is_none_or(|ex| ex != cid)
+        })
+        .map(|(cid, _)| cid)
+        .collect();
+    if browsers.is_empty() {
+        return;
+    }
     let Ok(nodes_val) = build_nodes_list_json(meta, transport, exclude_conn) else {
         return;
     };
     let frame = nodes_val.to_string();
-    for (cid, att) in transport.list_conns() {
-        if exclude_conn.is_some_and(|ex| ex == cid) {
-            continue;
-        }
-        if att.kind == WsKind::NodeBrowser {
-            transport.send_text(&cid, &frame);
-        }
+    for cid in browsers {
+        transport.send_text(&cid, &frame);
     }
 }
 
@@ -242,6 +254,58 @@ fn channel_peer<'a>(
     } else {
         None
     }
+}
+
+#[derive(Serialize)]
+struct ForwardedRawFrame<'a> {
+    #[serde(rename = "type")]
+    msg_type: &'static str,
+    channel: &'a str,
+    body: &'a RawValue,
+}
+
+/// Zero-DOM hot path for E2E `"frame"` messages: validates `body` is a JSON object without
+/// allocating a DOM tree for 1 MiB ciphertext, skips unconditional per-frame `node_channels`
+/// writes (relying on `LAST_SEEN_REFRESH_MS` throttling), and forwards `body` verbatim.
+pub(super) fn handle_node_frame_raw<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    att: &WsAttachment,
+    channel_id: Option<&str>,
+    body: Option<&RawValue>,
+) -> anyhow::Result<()> {
+    let Some(channel_id) = channel_id else {
+        return Ok(());
+    };
+    let Some(body) = body else {
+        transport.close_conn(&att.conn_id, WS_CLOSE_BAD_FRAME, "missing_body");
+        return Ok(());
+    };
+    if !body.get().trim_start().starts_with('{') {
+        transport.close_conn(&att.conn_id, WS_CLOSE_BAD_FRAME, "invalid_body");
+        return Ok(());
+    }
+    let Some(ch) = meta.read(|tx| get_node_channel(tx, channel_id))? else {
+        return Ok(());
+    };
+    let Some((target, peer_gone_code)) = channel_peer(att, &ch) else {
+        transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "not_channel_participant");
+        return Ok(());
+    };
+    let forwarded = serde_json::to_string(&ForwardedRawFrame {
+        msg_type: "frame",
+        channel: channel_id,
+        body,
+    })?;
+    if !transport.send_text(target, &forwarded) {
+        let _ = meta.tx(|tx| delete_node_channel(tx, channel_id));
+        send_json(
+            transport,
+            &att.conn_id,
+            &json!({ "type": "close", "channel": channel_id, "code": peer_gone_code }),
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn handle_node_ws_frame<M: Meta>(
@@ -381,13 +445,6 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
                 transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "not_channel_participant");
                 return Ok(());
             };
-            let _ = meta.tx(|tx| {
-                tx.execute(
-                    "UPDATE node_channels SET last_seen_at = ?1 WHERE channel = ?2",
-                    sql_params!(now, channel_id),
-                )?;
-                Ok(())
-            });
             if !send_json(
                 transport,
                 target,

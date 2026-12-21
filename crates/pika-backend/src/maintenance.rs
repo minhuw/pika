@@ -257,6 +257,25 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         now_ms.saturating_sub(ws_state::RATE_WINDOW_MS),
     )?;
 
+    // Retention pruning for expired auth sessions, expired/old bot webhook deliveries, and old bot runs.
+    const BOT_DELIVERY_RETENTION_MS: i64 = 7 * 86_400 * 1_000;
+    const BOT_RUN_RETENTION_MS: i64 = 30 * 86_400 * 1_000;
+    tx.execute(
+        "DELETE FROM auth_sessions WHERE expires_at <= ?1",
+        sql_params!(now_ms),
+    )?;
+    let _ = catalog::expire_bot_webhook_deliveries(tx, now_ms)?;
+    tx.execute(
+        "DELETE FROM bot_webhook_deliveries \
+         WHERE status IN ('acked', 'expired', 'failed') AND received_at <= ?1",
+        sql_params!(now_ms.saturating_sub(BOT_DELIVERY_RETENTION_MS)),
+    )?;
+    tx.execute(
+        "DELETE FROM bot_runs \
+         WHERE status NOT IN ('queued', 'running') AND started_at <= ?1",
+        sql_params!(now_ms.saturating_sub(BOT_RUN_RETENTION_MS)),
+    )?;
+
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
     let dead_relay_conns: Vec<String> = tx.query_col(
         "SELECT DISTINCT conn_id FROM relay_presence WHERE conn_id IS NOT NULL AND last_seen_at <= ?1 ORDER BY conn_id ASC LIMIT 500",
@@ -821,55 +840,12 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             .collect()
     })?;
 
-    struct StreamSnapshot {
-        id: i64,
-        key: String,
-        kind: String,
-        device: String,
-        meta_json: Option<String>,
-        lines: Vec<String>,
-    }
-
-    let mut stream_lines: Vec<StreamSnapshot> = Vec::with_capacity(streams.len());
-    let mut stats = ReindexStats::default();
-    for (id, key, kind, device, meta_json) in streams {
-        let now = clock.now_ms();
-        let pin = meta.read(|r| Ok(acquire_read_pin(r, cfg, &key, ReadScope::Owner, now)?))?;
-        let mut raw_lines = Vec::new();
-        stream_pinned_lines(
-            &pin,
-            meta,
-            objs,
-            codec,
-            clock,
-            None,
-            Some((0, pin.snapshot_end_off)),
-            None,
-            None,
-            |_seq, _off, bytes| {
-                let s = String::from_utf8(bytes.to_vec())
-                    .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
-                raw_lines.push(s);
-                Ok(())
-            },
-        )
-        .await?;
-        stats.streams += 1;
-        stats.lines += raw_lines.len() as u64;
-        stream_lines.push(StreamSnapshot {
-            id,
-            key,
-            kind,
-            device,
-            meta_json,
-            lines: raw_lines,
-        });
-    }
-
     let now = clock.now_ms();
     let gen_bytes = id_gen.random_u128().to_le_bytes()[..8].to_vec();
 
-    meta.tx(|tx| {
+    // Phase 1: retire old index segments, snapshot inline herder docs, and clear derived tables
+    // before streaming streams one at a time (`O(1 stream)` RAM instead of buffering all streams).
+    let saved_herder_docs: Vec<(String, Option<String>, Option<String>)> = meta.tx(|tx| {
         let seg_rows = tx.query("SELECT id FROM index_segments", &[])?;
         let delete_after = now + cfg.grace_delete_ms;
         for row in seg_rows {
@@ -881,7 +857,7 @@ pub async fn reindex_user<M: Meta, O: Objects>(
         }
 
         // Preserve inline `goal_md`/`plan_md` stored on `herder_runs` before clearing derived tables.
-        let saved_herder_docs: Vec<(String, Option<String>, Option<String>)> = tx
+        let docs: Vec<(String, Option<String>, Option<String>)> = tx
             .query(
                 "SELECT run_id, goal_md, plan_md FROM herder_runs WHERE goal_md IS NOT NULL OR plan_md IS NOT NULL",
                 &[],
@@ -920,31 +896,52 @@ pub async fn reindex_user<M: Meta, O: Objects>(
                 SqlVal::Blob(gen_bytes.clone()),
             ],
         )?;
+        Ok(docs)
+    })?;
 
-        for StreamSnapshot {
-            id: stream_id,
-            key,
-            kind: kind_str,
-            device,
-            meta_json,
-            lines,
-        } in &stream_lines
-        {
-            let (kind, prefix) = match kind_str.as_str() {
-                "session" => (PdxStreamKind::Session, "session:"),
-                "herder-journal" => (PdxStreamKind::HerderJournal, "herder:"),
-                other => anyhow::bail!("unknown stream kind {other} on {key}"),
-            };
-            let name = key.strip_prefix(prefix).unwrap_or(key).to_owned();
-            let mut extracted = Vec::with_capacity(lines.len());
-            let mut off = 0u64;
-            for (seq, raw) in lines.iter().enumerate() {
-                let mut ex = extract_line(kind, seq as u32, off, raw, cfg);
+    // Phase 2: stream-read, extract, fold, and reprice ONE stream at a time so peak memory stays
+    // bounded to a single stream rather than the entire user corpus.
+    let mut stats = ReindexStats::default();
+    for (stream_id, key, kind_str, device, meta_json) in streams {
+        let (kind, prefix) = match kind_str.as_str() {
+            "session" => (PdxStreamKind::Session, "session:"),
+            "herder-journal" => (PdxStreamKind::HerderJournal, "herder:"),
+            other => anyhow::bail!("unknown stream kind {other} on {key}"),
+        };
+        let pin_now = clock.now_ms();
+        let pin = meta.read(|r| Ok(acquire_read_pin(r, cfg, &key, ReadScope::Owner, pin_now)?))?;
+        let mut extracted = Vec::new();
+        let mut seq = 0u32;
+        let mut off = 0u64;
+        stream_pinned_lines(
+            &pin,
+            meta,
+            objs,
+            codec,
+            clock,
+            None,
+            Some((0, pin.snapshot_end_off)),
+            None,
+            None,
+            |_line_seq, _line_off, bytes| {
+                let raw = std::str::from_utf8(bytes)
+                    .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
+                let mut ex = extract_line(kind, seq, off, raw, cfg);
                 rehydrate_line_facts_for_pdx(kind, raw, &mut ex.facts, cfg);
-                off += (raw.len() + 1) as u64;
+                seq = seq.saturating_add(1);
+                off = off.saturating_add((bytes.len() + 1) as u64);
                 extracted.push(ex);
-            }
-            let refs: Vec<&_> = extracted.iter().collect();
+                Ok(())
+            },
+        )
+        .await?;
+
+        stats.streams += 1;
+        stats.lines += extracted.len() as u64;
+
+        let name = key.strip_prefix(prefix).unwrap_or(&key).to_owned();
+        let refs: Vec<&_> = extracted.iter().collect();
+        meta.tx(|tx| {
             let mut fold = match kind {
                 PdxStreamKind::Session => {
                     let mut fold = FoldState::new_session(name.clone(), device.clone());
@@ -952,7 +949,7 @@ pub async fn reindex_user<M: Meta, O: Objects>(
                         fold_session_lines(
                             tx,
                             codec,
-                            *stream_id,
+                            stream_id,
                             meta_json.as_deref(),
                             sf,
                             &refs,
@@ -964,22 +961,28 @@ pub async fn reindex_user<M: Meta, O: Objects>(
                 PdxStreamKind::HerderJournal => {
                     let mut fold = FoldState::new_herder(name.clone(), device.clone());
                     if let FoldState::Herder(ref mut hf) = fold {
-                        fold_herder_lines(tx, *stream_id, meta_json.as_deref(), hf, &refs)?;
+                        fold_herder_lines(tx, stream_id, meta_json.as_deref(), hf, &refs)?;
                     }
                     fold
                 }
             };
             if let FoldState::Session(_) = &fold {
-                let sid_u32 = u32::try_from(*stream_id)?;
+                let sid_u32 = u32::try_from(stream_id)?;
                 reprice_session(tx, codec, prices, sid_u32)?;
             }
             let fold_bytes = fold.encode_bounded()?;
             tx.execute(
                 "UPDATE streams SET fold = ?2 WHERE id = ?1",
-                &[SqlVal::Int(*stream_id), SqlVal::Blob(fold_bytes)],
+                &[SqlVal::Int(stream_id), SqlVal::Blob(fold_bytes)],
             )?;
-        }
+            Ok(())
+        })?;
+        // Explicitly drop extracted facts before moving to the next stream.
+        drop(extracted);
+    }
 
+    // Phase 3: restore saved inline herder docs and retract dream subtrees.
+    meta.tx(|tx| {
         for (run_id, goal_md, plan_md) in &saved_herder_docs {
             tx.execute(
                 "UPDATE herder_runs SET goal_md = COALESCE(?2, goal_md), plan_md = COALESCE(?3, plan_md) WHERE run_id = ?1",

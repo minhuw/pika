@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use pika_backend::platform::IsolateCaps;
@@ -14,6 +15,11 @@ use pika_core::validate_uid;
 use crate::meta::RusqliteMeta;
 use crate::ws::NativeWsTransport;
 
+/// Default cap on simultaneously open per-user SQLite handles in [`UserRegistry`].
+pub const DEFAULT_MAX_OPEN_USERS: usize = 64;
+/// Default idle TTL after which inactive per-user handles (with no open WebSockets) are evicted.
+pub const DEFAULT_USER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
 /// Isolated per-user state for a validated `uid`.
 pub struct UserHandle {
     pub uid: String,
@@ -24,17 +30,35 @@ pub struct UserHandle {
     pub telemetry: TelemetryState,
 }
 
-/// Registry managing lazy per-user SQLite DBs and native WebSocket transports.
+struct UserEntry {
+    handle: Arc<UserHandle>,
+    last_accessed: Instant,
+}
+
+/// Registry managing lazy per-user SQLite DBs and native WebSocket transports with bounded
+/// LRU + idle eviction so file descriptors and memory cannot grow unboundedly.
 pub struct UserRegistry {
     data_dir: PathBuf,
-    users: Mutex<HashMap<String, Arc<UserHandle>>>,
+    max_open_users: usize,
+    idle_ttl: Duration,
+    users: Mutex<HashMap<String, UserEntry>>,
     init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl UserRegistry {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self::with_limits(data_dir, DEFAULT_MAX_OPEN_USERS, DEFAULT_USER_IDLE_TTL)
+    }
+
+    pub fn with_limits(
+        data_dir: impl Into<PathBuf>,
+        max_open_users: usize,
+        idle_ttl: Duration,
+    ) -> Self {
         Self {
             data_dir: data_dir.into(),
+            max_open_users: max_open_users.max(1),
+            idle_ttl,
             users: Mutex::new(HashMap::new()),
             init_locks: Mutex::new(HashMap::new()),
         }
@@ -44,12 +68,79 @@ impl UserRegistry {
         self.data_dir.join("users").join(format!("{uid}.sqlite"))
     }
 
-    pub fn get_if_loaded(&self, uid: &str) -> Option<Arc<UserHandle>> {
+    pub fn db_exists(&self, uid: &str) -> bool {
+        validate_uid(uid).is_ok() && self.db_path(uid).is_file()
+    }
+
+    pub fn is_loaded(&self, uid: &str) -> bool {
         self.users
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(uid)
-            .cloned()
+            .contains_key(uid)
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.users
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn get_if_loaded(&self, uid: &str) -> Option<Arc<UserHandle>> {
+        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = users.get_mut(uid)?;
+        entry.last_accessed = Instant::now();
+        Some(Arc::clone(&entry.handle))
+    }
+
+    /// Evicts idle handles past `idle_ttl` and (if over `max_open_users`) least-recently-used
+    /// handles that have no active WebSocket connections. Drops evicted handles outside the lock.
+    pub fn evict_idle(&self) -> usize {
+        self.evict_internal(None)
+    }
+
+    fn evict_internal(&self, keep_uid: Option<&str>) -> usize {
+        let now = Instant::now();
+        let evicted: Vec<Arc<UserHandle>> = {
+            let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+            let mut to_remove: Vec<String> = users
+                .iter()
+                .filter(|(uid, entry)| {
+                    keep_uid != Some(uid.as_str())
+                        && now.saturating_duration_since(entry.last_accessed) >= self.idle_ttl
+                        && !entry.handle.ws.has_conns()
+                })
+                .map(|(uid, _)| uid.clone())
+                .collect();
+
+            let mut dropped = Vec::with_capacity(to_remove.len());
+            for uid in to_remove.drain(..) {
+                if let Some(entry) = users.remove(&uid) {
+                    dropped.push(entry.handle);
+                }
+            }
+
+            if users.len() > self.max_open_users {
+                let overflow = users.len() - self.max_open_users;
+                let mut candidates: Vec<(String, Instant)> = users
+                    .iter()
+                    .filter(|(uid, entry)| {
+                        keep_uid != Some(uid.as_str()) && !entry.handle.ws.has_conns()
+                    })
+                    .map(|(uid, entry)| (uid.clone(), entry.last_accessed))
+                    .collect();
+                candidates.sort_by_key(|(_, ts)| *ts);
+                for (uid, _) in candidates.into_iter().take(overflow) {
+                    if let Some(entry) = users.remove(&uid) {
+                        dropped.push(entry.handle);
+                    }
+                }
+            }
+            dropped
+        };
+        let count = evicted.len();
+        drop(evicted);
+        count
     }
 
     /// Synchronously gets or lazily opens/initializes the `UserHandle` for `uid`.
@@ -66,30 +157,54 @@ impl UserRegistry {
                 .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        let _init_guard = per_user_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(existing) = self.get_if_loaded(uid) {
-            return Ok(existing);
+        let result = {
+            let _init_guard = per_user_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = self.get_if_loaded(uid) {
+                Ok(existing)
+            } else {
+                let db_path = self.db_path(uid);
+                let meta = Arc::new(
+                    RusqliteMeta::open(&db_path)
+                        .with_context(|| format!("opening user store for {uid:?}"))?,
+                );
+                let handle = Arc::new(UserHandle {
+                    uid: uid.to_owned(),
+                    meta,
+                    ws: Arc::new(NativeWsTransport::new()),
+                    caps: IsolateCaps::for_role(IsolateRole::EdgeWorker),
+                    job_caps: IsolateCaps::for_role(IsolateRole::QueueWorker),
+                    telemetry: TelemetryState::new(),
+                });
+                self.users
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        uid.to_owned(),
+                        UserEntry {
+                            handle: handle.clone(),
+                            last_accessed: Instant::now(),
+                        },
+                    );
+                Ok(handle)
+            }
+        };
+
+        // Prune `init_locks` entry once no other waiter holds a clone of `per_user_lock`.
+        {
+            let mut locks = self.init_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if locks
+                .get(uid)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &per_user_lock) && Arc::strong_count(entry) == 2)
+            {
+                locks.remove(uid);
+            }
         }
 
-        let db_path = self.db_path(uid);
-        let meta = Arc::new(
-            RusqliteMeta::open(&db_path)
-                .with_context(|| format!("opening user store for {uid:?}"))?,
-        );
-        let handle = Arc::new(UserHandle {
-            uid: uid.to_owned(),
-            meta,
-            ws: Arc::new(NativeWsTransport::new()),
-            caps: IsolateCaps::for_role(IsolateRole::EdgeWorker),
-            job_caps: IsolateCaps::for_role(IsolateRole::QueueWorker),
-            telemetry: TelemetryState::new(),
-        });
-        self.users
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(uid.to_owned(), handle.clone());
-        Ok(handle)
+        if result.is_ok() {
+            self.evict_internal(Some(uid));
+        }
+        result
     }
 
     /// Async-safe wrapper around [`Self::get_or_open`] that offloads initialization to
@@ -111,7 +226,7 @@ impl UserRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|e| Arc::clone(&e.handle))
             .collect()
     }
 
@@ -147,4 +262,36 @@ pub fn list_user_db_uids(data_dir: &Path) -> Result<Vec<String>> {
     }
     uids.sort();
     Ok(uids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_and_idle_eviction_bound_open_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = UserRegistry::with_limits(dir.path(), 2, Duration::from_secs(60));
+        let _u1 = reg.get_or_open("u1").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let _u2 = reg.get_or_open("u2").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // Touch u1 so u2 becomes LRU.
+        assert!(reg.get_if_loaded("u1").is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        let _u3 = reg.get_or_open("u3").unwrap();
+
+        assert_eq!(reg.loaded_count(), 2);
+        assert!(reg.is_loaded("u1"));
+        assert!(!reg.is_loaded("u2"), "LRU user u2 should be evicted");
+        assert!(reg.is_loaded("u3"));
+        assert!(reg.init_locks.lock().unwrap().is_empty());
+
+        // Idle TTL eviction.
+        let reg_idle = UserRegistry::with_limits(dir.path(), 16, Duration::from_millis(10));
+        let _a = reg_idle.get_or_open("u1").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(reg_idle.evict_idle(), 1);
+        assert_eq!(reg_idle.loaded_count(), 0);
+    }
 }

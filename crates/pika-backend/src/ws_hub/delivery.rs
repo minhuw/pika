@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use pika_core::sql_params;
-use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx};
+use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::cut_bytes as cut_utf8_bytes;
 use serde_json::{Value, json};
 
@@ -697,6 +697,17 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
     ttl_ms: i64,
 ) -> anyhow::Result<usize> {
     let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
+    // Cheap read-only existence check avoids opening a write transaction on idle alarm ticks.
+    let has_expired = meta.read(|r| {
+        r.exists(
+            "SELECT 1 FROM relay_mailbox WHERE sent_at <= ?1 LIMIT 1",
+            sql_params!(cutoff),
+        )
+    })?;
+    if !has_expired {
+        return Ok(0);
+    }
+
     let notify_senders = transport.is_some();
     let (deleted, notices) = meta.tx(|tx| {
         let expired_ids: Vec<String> = tx.query_col(
@@ -710,30 +721,69 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
             "DELETE FROM relay_mailbox WHERE sent_at <= ?1",
             sql_params!(cutoff),
         )?;
-        let mut notices = Vec::new();
-        for msg_id in &expired_ids {
-            let updated = tx.execute(
-                "UPDATE relay_events SET status = 'expired' WHERE id = ?1 AND status = 'queued'",
-                sql_params!(msg_id),
-            )?;
-            if updated > 0
-                && notify_senders
-                && let Some(r) = tx.query_opt(
-                    "SELECT from_json, to_json FROM relay_events WHERE id = ?1",
-                    sql_params!(msg_id),
-                )?
-            {
-                let from_val: Value = serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
-                let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
-                if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
-                    let sender_conns = tx.query_col::<String>(
-                        "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL LIMIT 64",
-                        sql_params!(s_sid),
-                    )?;
-                    if !sender_conns.is_empty() {
-                        notices.push((sender_conns, msg_id.clone(), to_val));
+
+        const CHUNK: usize = 200;
+        let mut pending_notices: Vec<(String, String, Value)> = Vec::new();
+        let mut sender_sids: BTreeSet<String> = BTreeSet::new();
+
+        for chunk in expired_ids.chunks(CHUNK) {
+            let ph = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+            if notify_senders {
+                let select_sql = format!(
+                    "SELECT id, from_json, to_json FROM relay_events WHERE status = 'queued' AND id IN ({ph})"
+                );
+                for r in tx.query(&select_sql, &params)? {
+                    let msg_id = r.get_str(0)?.to_owned();
+                    let from_val: Value =
+                        serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+                    let to_val: Value =
+                        serde_json::from_str(r.get_str(2)?).unwrap_or(Value::Null);
+                    if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
+                        sender_sids.insert(s_sid.to_owned());
+                        pending_notices.push((s_sid.to_owned(), msg_id, to_val));
                     }
                 }
+            }
+            let update_sql = format!(
+                "UPDATE relay_events SET status = 'expired' WHERE status = 'queued' AND id IN ({ph})"
+            );
+            tx.execute(&update_sql, &params)?;
+        }
+
+        let mut conns_by_sid: HashMap<String, Vec<String>> = HashMap::new();
+        if notify_senders && !sender_sids.is_empty() {
+            let sids_vec: Vec<String> = sender_sids.into_iter().collect();
+            for chunk in sids_vec.chunks(CHUNK) {
+                let ph = (1..=chunk.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+                let sql = format!(
+                    "SELECT session_id, conn_id FROM relay_presence \
+                     WHERE conn_id IS NOT NULL AND session_id IN ({ph})"
+                );
+                for r in tx.query(&sql, &params)? {
+                    let sid = r.get_str(0)?.to_owned();
+                    let cid = r.get_str(1)?.to_owned();
+                    let entry = conns_by_sid.entry(sid).or_default();
+                    if entry.len() < 64 {
+                        entry.push(cid);
+                    }
+                }
+            }
+        }
+
+        let mut notices = Vec::new();
+        for (s_sid, msg_id, to_val) in pending_notices {
+            if let Some(sender_conns) = conns_by_sid.get(&s_sid)
+                && !sender_conns.is_empty()
+            {
+                notices.push((sender_conns.clone(), msg_id, to_val));
             }
         }
         Ok((deleted, notices))

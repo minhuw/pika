@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
     JoinTicketRow, OwnerTokenRow, PkceCodeRow, check_rate_limit, delete_owner_token,
@@ -43,6 +43,20 @@ pub const RTC_ICE_MAX_PER_HOUR: u32 = 30;
 pub const RTC_ICE_TTL_SECS: u32 = 3_600;
 pub const DEFAULT_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
 pub const AUTHORIZE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://127.0.0.1:*";
+pub const AUTH_LAST_SEEN_REFRESH_MS: i64 = 60_000;
+
+/// Parses a comma-separated `PIKA_ALLOWED_UIDS` allowlist into validated UIDs.
+/// Returns `None` if no valid UIDs are present.
+pub fn parse_allowed_uids(raw: &str) -> Option<BTreeSet<String>> {
+    let mut set = BTreeSet::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && pika_core::validate_uid(trimmed).is_ok() {
+            set.insert(trimmed.to_owned());
+        }
+    }
+    (!set.is_empty()).then_some(set)
+}
 
 fn random_bytes(id_gen: &dyn IdGen, out: &mut [u8]) {
     let mut offset = 0usize;
@@ -152,6 +166,7 @@ pub struct WorkerConfig {
     pub tail_ingest_secret: Option<String>,
     pub vault_key: Option<String>,
     pub telemetry_net_usd_enabled: bool,
+    pub allowed_uids: Option<BTreeSet<String>>,
 }
 
 impl Default for WorkerConfig {
@@ -182,6 +197,7 @@ impl Default for WorkerConfig {
             tail_ingest_secret: None,
             vault_key: None,
             telemetry_net_usd_enabled: false,
+            allowed_uids: None,
         }
     }
 }
@@ -243,16 +259,47 @@ impl AuthError {
 }
 
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = Sha256::digest(password);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner_base = Sha256::new();
+    inner_base.update(ipad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(opad);
+
+    let hmac_with_ctx = |data: &[u8]| -> [u8; 32] {
+        let mut inner = inner_base.clone();
+        inner.update(data);
+        let inner_hash = inner.finalize();
+        let mut outer = outer_base.clone();
+        outer.update(inner_hash);
+        let digest = outer.finalize();
+        let mut mac = [0u8; 32];
+        mac.copy_from_slice(&digest);
+        mac
+    };
+
     let mut out = Vec::with_capacity(dk_len);
     let mut block_index = 1u32;
+    let mut msg = Vec::with_capacity(salt.len() + 4);
     while out.len() < dk_len {
-        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.clear();
         msg.extend_from_slice(salt);
         msg.extend_from_slice(&block_index.to_be_bytes());
-        let mut u = hmac_sha256(password, &msg);
+        let mut u = hmac_with_ctx(&msg);
         let mut t = u;
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
+            u = hmac_with_ctx(&u);
             for (dst, src) in t.iter_mut().zip(u.iter()) {
                 *dst ^= *src;
             }
@@ -585,7 +632,13 @@ pub fn authenticate_owner<M: Meta>(
             let Some(row) = row else {
                 return Err(AuthError::new(401, "unauthorized"));
             };
-            let _ = meta.tx(|tx| touch_owner_token(tx, &row.id, now, client_ip));
+            let ip_changed = client_ip.is_some() && row.last_ip.as_deref() != client_ip;
+            let stale = row
+                .last_seen_at
+                .is_none_or(|prev| now.saturating_sub(prev) >= AUTH_LAST_SEEN_REFRESH_MS);
+            if stale || ip_changed {
+                let _ = meta.tx(|tx| touch_owner_token(tx, &row.id, now, client_ip));
+            }
             return Ok(OwnerPrincipal::OwnerToken {
                 id: row.id,
                 name: row.name,
@@ -604,30 +657,35 @@ pub fn authenticate_owner<M: Meta>(
             };
             let hash = sha256_hex(raw.as_bytes());
             let now = clock.now_ms();
-            let valid = meta
+            let session_row = meta
                 .read(|tx| {
                     let Some(row) = tx.query_opt(
-                        "SELECT expires_at FROM auth_sessions WHERE id_hash = ?1",
+                        "SELECT expires_at, last_seen_at FROM auth_sessions WHERE id_hash = ?1",
                         &[SqlVal::Text(hash.clone())],
                     )?
                     else {
-                        return Ok(false);
+                        return Ok(None);
                     };
                     let expires_at = row.get_i64(0)?;
-                    Ok(expires_at > now)
+                    let last_seen_at = row.get_opt_i64(1)?;
+                    Ok((expires_at > now).then_some(last_seen_at))
                 })
                 .map_err(|_| AuthError::new(500, "internal_error"))?;
-            if !valid {
+            let Some(last_seen_at) = session_row else {
                 return Err(AuthError::new(401, "unauthorized"));
+            };
+            let stale = last_seen_at
+                .is_none_or(|prev| now.saturating_sub(prev) >= AUTH_LAST_SEEN_REFRESH_MS);
+            if stale {
+                let hash_c = hash.clone();
+                let _ = meta.tx(|tx| {
+                    tx.execute(
+                        "UPDATE auth_sessions SET last_seen_at = ?1 WHERE id_hash = ?2",
+                        &[SqlVal::Int(now), SqlVal::Text(hash_c)],
+                    )?;
+                    Ok(())
+                });
             }
-            let hash_c = hash.clone();
-            let _ = meta.tx(|tx| {
-                tx.execute(
-                    "UPDATE auth_sessions SET last_seen_at = ?1 WHERE id_hash = ?2",
-                    &[SqlVal::Int(now), SqlVal::Text(hash_c)],
-                )?;
-                Ok(())
-            });
             Ok(OwnerPrincipal::Cookie { session_hash: hash })
         }
     }
@@ -1484,5 +1542,68 @@ mod tests {
             "A".repeat(43)
         )));
         assert!(!is_valid_owner_token_format("pko_short"));
+    }
+
+    #[test]
+    fn pbkdf2_hmac_sha256_precomputed_contexts_match_reference() {
+        fn ref_hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+            let mut k_block = [0u8; 64];
+            if key.len() > 64 {
+                k_block[..32].copy_from_slice(&Sha256::digest(key));
+            } else {
+                k_block[..key.len()].copy_from_slice(key);
+            }
+            let mut ipad = [0x36u8; 64];
+            let mut opad = [0x5cu8; 64];
+            for i in 0..64 {
+                ipad[i] ^= k_block[i];
+                opad[i] ^= k_block[i];
+            }
+            let mut inner = Sha256::new();
+            inner.update(ipad);
+            inner.update(msg);
+            let mut outer = Sha256::new();
+            outer.update(opad);
+            outer.update(inner.finalize());
+            outer.finalize().into()
+        }
+        fn ref_pbkdf2(password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(out_len);
+            let blocks = out_len.div_ceil(32);
+            for block in 1..=blocks {
+                let mut msg = Vec::with_capacity(salt.len() + 4);
+                msg.extend_from_slice(salt);
+                msg.extend_from_slice(&(block as u32).to_be_bytes());
+                let mut u = ref_hmac(password, &msg);
+                let mut t = u;
+                for _ in 1..iterations {
+                    u = ref_hmac(password, &u);
+                    for i in 0..32 {
+                        t[i] ^= u[i];
+                    }
+                }
+                let take = (out_len - out.len()).min(32);
+                out.extend_from_slice(&t[..take]);
+            }
+            out
+        }
+
+        let long_pw = b"a-very-long-password-exceeding-the-64-byte-sha256-hmac-block-size-1234567890";
+        for (pw, salt, iters, len) in [
+            (&b"password"[..], &b"salt"[..], 1, 32),
+            (&b"password"[..], &b"salt"[..], 2, 32),
+            (&b"password"[..], &b"salt"[..], 64, 48),
+            (&long_pw[..], &b"salt-long"[..], 17, 64),
+        ] {
+            assert_eq!(
+                pbkdf2_hmac_sha256(pw, salt, iters, len),
+                ref_pbkdf2(pw, salt, iters, len)
+            );
+        }
+        // RFC 6070 / SHA-256 vector (password="password", salt="salt", c=1, dkLen=32)
+        assert_eq!(
+            hex::encode(pbkdf2_hmac_sha256(b"password", b"salt", 1, 32)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
     }
 }

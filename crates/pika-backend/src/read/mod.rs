@@ -10,14 +10,14 @@ mod tree;
 mod turns;
 mod visitors;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{self, get_published_projects, list_session_priced_calls};
 use pika_core::gc::session_stream_key;
 use pika_core::read_pin::{ReadPin, ReadScope, acquire_read_pin};
 use pika_core::search_index::pipeline::is_search_busy;
 use pika_core::sql_params;
-use pika_core::traits::{Clock, Meta, MetaRead};
+use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt};
 use pika_core::util::{base64_decode, base64url_encode, format_iso_ms, parse_iso_ms};
 use pika_core::{CoreError, EngineConfig, ObjectsError};
 use serde::{Deserialize, Serialize};
@@ -270,7 +270,7 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
     }
 }
 
-fn map_mem_pool_err(err: CoreError) -> ReadError {
+pub fn map_mem_pool_err(err: CoreError) -> ReadError {
     map_read_core_error(&err)
 }
 
@@ -306,6 +306,26 @@ pub fn is_session_visible_in_scope(
 
 pub(crate) fn is_session_hidden_tx(tx: &dyn MetaRead, _sid: i64, ext_id: &str) -> anyhow::Result<bool> {
     catalog::is_session_hidden(tx, ext_id)
+}
+
+pub(crate) fn load_hidden_session_ids_tx(tx: &dyn MetaRead) -> anyhow::Result<HashSet<String>> {
+    Ok(tx
+        .query_col::<String>(catalog::HIDDEN_SESSION_IDS_SQL, &[])?
+        .into_iter()
+        .collect())
+}
+
+pub(crate) fn is_row_visible_in_scope_fast(
+    hidden_ids: &HashSet<String>,
+    published: &BTreeSet<String>,
+    ext_id: &str,
+    project_key: Option<&str>,
+    scope: ReadScope,
+) -> bool {
+    if scope == ReadScope::Owner {
+        return true;
+    }
+    !hidden_ids.contains(ext_id) && is_session_visible_in_scope(published, project_key, scope)
 }
 
 pub(crate) fn is_row_visible_in_scope(

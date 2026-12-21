@@ -511,6 +511,26 @@ pub fn list_bot_webhook_deliveries<M: Meta>(
     .map_err(BotError::internal)?
 }
 
+pub fn list_bot_webhook_deliveries_at<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    bot_id: &str,
+    hook_id: &str,
+) -> Result<super::BotWebhookDeliveriesResponse, BotError> {
+    let now_ms = clock.now_ms();
+    meta.read(|r| -> anyhow::Result<Result<super::BotWebhookDeliveriesResponse, BotError>> {
+        if get_bot_webhook(r, bot_id, hook_id)?.is_none() {
+            return Ok(Err(BotError::new(404, "not_found")));
+        }
+        let deliveries: Vec<super::BotWebhookDeliveryView> = cat_list_deliveries(r, hook_id, 50)?
+            .iter()
+            .map(|row| super::BotWebhookDeliveryView::from_row_at(row, now_ms))
+            .collect();
+        Ok(Ok(super::BotWebhookDeliveriesResponse { deliveries }))
+    })
+    .map_err(BotError::internal)?
+}
+
 // ============================================================================
 // Public Signed Webhook Ingest (`POST /api/public/webhooks/:hookId`)
 // ============================================================================

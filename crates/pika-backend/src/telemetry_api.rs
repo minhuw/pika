@@ -9,14 +9,15 @@ use pika_core::mem_cap::{current_heap_bytes, wasm_memory_mb};
 use pika_core::telemetry::{
     AnomalyDetail, AnomalyKind, AnomalyRateLimiter, HOUR_MS, HourlyBucket, LatencyHist,
     TELEMETRY_ANOMALIES_MAX_ROWS, TELEMETRY_HOURLY_RETENTION_ROWS, TelemetryBuffer,
-    flush_hourly_bucket_tx, hour_utc, is_valid_req_id, list_telemetry_anomalies,
-    load_hourly_buckets, record_rate_limited_anomaly, validate_anomaly_entry,
+    flush_hourly_bucket_tx, hour_utc, insert_telemetry_anomaly, is_valid_req_id,
+    list_telemetry_anomalies, load_hourly_buckets, prune_telemetry_anomalies,
+    validate_anomaly_entry,
 };
 use pika_core::traits::{
-    Clock, IdGen, Meta, QueryTag, SqlRowCounts, SqlTxTagExt, ZstdCodec,
+    Clock, IdGen, Meta, MetaTx, QueryTag, SqlRowCounts, SqlTxTagExt, ZstdCodec,
 };
+use pika_core::{CoreError, CoreResult, sql_params};
 use pika_core::util::{base64url_encode, constant_time_eq};
-use pika_core::{CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -70,6 +71,21 @@ struct TelemetryInner {
     buffer: TelemetryBuffer,
     anomaly_limiter: AnomalyRateLimiter,
     flush_count: u64,
+    flushing: bool,
+}
+
+struct FlushGuard<'a> {
+    inner: &'a Mutex<TelemetryInner>,
+    armed: bool,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.flushing = false;
+        }
+    }
 }
 
 impl TelemetryState {
@@ -126,64 +142,135 @@ impl TelemetryState {
     }
 
     /// Zero-timer event-end flush: writes at most once per `60 s` (or on UTC hour rollover)
-    /// and clears RAM deltas strictly AFTER SQLite commit succeeds (`<= 1,440` writes/day).
+    /// and atomically swaps pending deltas under a single-flight `flushing` guard so concurrent
+    /// callers never double-flush/double-count, while preserving deltas on SQLite error.
     pub fn maybe_flush<M: Meta>(
         &self,
         meta: &M,
         codec: &dyn ZstdCodec,
         now_ms: i64,
     ) -> CoreResult<bool> {
-        let snapshot = {
-            let guard = self.inner.lock().expect("telemetry mutex poisoned");
-            if !guard.buffer.should_flush(now_ms) {
+        let taken = {
+            let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
+            if guard.flushing || !guard.buffer.should_flush(now_ms) {
                 return Ok(false);
             }
-            guard.buffer.snapshot_for_flush(now_ms)
+            let Some((hour, delta)) = guard.buffer.snapshot_for_flush(now_ms) else {
+                return Ok(false);
+            };
+            let prev_buffer = std::mem::replace(&mut guard.buffer, TelemetryBuffer::new());
+            guard.buffer.mark_committed(now_ms);
+            guard.flushing = true;
+            (hour, delta, prev_buffer)
         };
-        let Some((hour, delta)) = snapshot else {
-            return Ok(false);
+        let (hour, delta, prev_buffer) = taken;
+        let mut flush_guard = FlushGuard {
+            inner: &self.inner,
+            armed: true,
         };
 
-        meta.tx(|tx| {
-            let mut t = tx.tagged_tx(QueryTag::TelemetryFlush);
-            flush_hourly_bucket_tx(&mut t, codec, hour, &delta).map_err(anyhow::Error::new)
-        })
-        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
+        let tx_res = meta
+            .tx(|tx| {
+                let mut t = tx.tagged_tx(QueryTag::TelemetryFlush);
+                flush_hourly_bucket_tx(&mut t, codec, hour, &delta).map_err(anyhow::Error::new)
+            })
+            .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal));
 
-        // Strictly AFTER SQLite commit succeeds: clear RAM deltas.
-        let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
-        guard.buffer.mark_committed(now_ms);
-        guard.flush_count = guard.flush_count.saturating_add(1);
-        Ok(true)
+        match tx_res {
+            Ok(()) => {
+                let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
+                guard.flush_count = guard.flush_count.saturating_add(1);
+                guard.flushing = false;
+                flush_guard.armed = false;
+                Ok(true)
+            }
+            Err(err) => {
+                // Restore unflushed delta and merge any new concurrent events so nothing is lost.
+                let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
+                let concurrent = std::mem::replace(&mut guard.buffer, prev_buffer);
+                if concurrent.is_dirty()
+                    && let Some((c_hour, c_delta)) = concurrent.snapshot_for_flush(now_ms)
+                {
+                    guard
+                        .buffer
+                        .record(c_hour.saturating_mul(HOUR_MS), |b| b.merge(&c_delta));
+                }
+                guard.flushing = false;
+                flush_guard.armed = false;
+                Err(err)
+            }
+        }
     }
 
     /// Records a rate-limited allowlisted anomaly (`<= 1` per `(kind, entry)` / `60 s`,
     /// folding bursts into `suppressed_count`, ring-pruned to `<= 200` rows).
+    /// Drops the internal mutex BEFORE opening the SQLite write transaction.
     pub fn record_anomaly<M: Meta>(
         &self,
         meta: &M,
         now_ms: i64,
         kind: AnomalyKind,
         entry: &str,
-        detail: AnomalyDetail,
+        mut detail: AnomalyDetail,
     ) -> CoreResult<bool> {
         let entry = validate_anomaly_entry(entry)?;
-        let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
-        let inserted = meta
-            .tx(|tx| {
-                let mut t = tx.tagged_tx(QueryTag::TelemetryFlush);
-                record_rate_limited_anomaly(
-                    &mut t,
-                    &mut guard.anomaly_limiter,
-                    now_ms,
-                    kind,
-                    entry,
-                    detail,
-                )
+        let suppressed = {
+            let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
+            guard.anomaly_limiter.check_and_record(kind, entry, now_ms)
+        };
+        let Some(suppressed) = suppressed else {
+            return Ok(false);
+        };
+        detail.suppressed_count = detail.suppressed_count.saturating_add(suppressed);
+        meta.tx(|tx| {
+            let mut t = tx.tagged_tx(QueryTag::TelemetryFlush);
+            insert_telemetry_anomaly(&mut t, now_ms, kind, entry, &detail)
                 .map_err(anyhow::Error::new)
-            })
-            .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
-        Ok(inserted)
+        })
+        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
+        Ok(true)
+    }
+
+    fn record_anomalies_batch<M: Meta>(
+        &self,
+        meta: &M,
+        items: Vec<(i64, AnomalyKind, String, AnomalyDetail)>,
+    ) -> CoreResult<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut to_insert: Vec<(i64, AnomalyKind, String, String)> = Vec::new();
+        {
+            let mut guard = self.inner.lock().expect("telemetry mutex poisoned");
+            for (ts, kind, entry, mut detail) in items {
+                let valid_entry = validate_anomaly_entry(&entry)?;
+                if let Some(suppressed) =
+                    guard.anomaly_limiter.check_and_record(kind, valid_entry, ts)
+                {
+                    detail.suppressed_count = detail.suppressed_count.saturating_add(suppressed);
+                    let detail_json = detail.to_bounded_json()?;
+                    to_insert.push((ts, kind, valid_entry.to_owned(), detail_json));
+                }
+            }
+        }
+        if to_insert.is_empty() {
+            return Ok(0);
+        }
+        let count = to_insert.len();
+        meta.tx(|tx| {
+            let mut t = tx.tagged_tx(QueryTag::TelemetryFlush);
+            for (ts, kind, entry, detail_json) in &to_insert {
+                t.execute(
+                    "INSERT INTO telemetry_anomalies (at_ms, kind, entry, detail) VALUES (?1, ?2, ?3, ?4)",
+                    sql_params!(*ts, kind.as_str(), entry, detail_json),
+                )?;
+            }
+            prune_telemetry_anomalies(&mut t, TELEMETRY_ANOMALIES_MAX_ROWS)
+                .map_err(anyhow::Error::new)?;
+            Ok(())
+        })
+        .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
+        Ok(count)
     }
 }
 
@@ -357,6 +444,7 @@ pub fn handle_tail_ingest<M: Meta>(
             worker_cpu_add = worker_cpu_add.saturating_add(cpu_ms);
         }
     }
+    let mut pending_anomalies = Vec::with_capacity(anomalies.len());
     for an in &anomalies {
         let kind = an
             .kind
@@ -385,9 +473,10 @@ pub fn handle_tail_ingest<M: Meta>(
             code: an.exception_name.clone().or_else(|| an.outcome.clone()),
             ..Default::default()
         };
-        if telemetry.record_anomaly(meta, ts, kind, entry, detail)? {
-            anomalies_recorded += 1;
-        }
+        pending_anomalies.push((ts, kind, entry.to_owned(), detail));
+    }
+    if !pending_anomalies.is_empty() {
+        anomalies_recorded = telemetry.record_anomalies_batch(meta, pending_anomalies)?;
     }
 
     if worker_cpu_add > 0 || queue_cpu_add > 0 {
@@ -919,4 +1008,64 @@ pub fn handle_get_telemetry<M: Meta>(
         },
         "series": series,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pika_core::traits::{MetaRead, ZstdStreamDecoder, ZstdStreamEncoder};
+
+    struct FailingMeta;
+    impl Meta for FailingMeta {
+        fn read<F, R>(&self, _f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+        {
+            anyhow::bail!("simulated read failure")
+        }
+        fn tx<F, R>(&self, _f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+        {
+            anyhow::bail!("simulated tx failure")
+        }
+    }
+
+    struct DummyCodec;
+    impl ZstdCodec for DummyCodec {
+        fn compress(&self, raw: &[u8], _level: i32) -> anyhow::Result<Vec<u8>> {
+            Ok(raw.to_vec())
+        }
+        fn decompress(&self, frame: &[u8]) -> anyhow::Result<Vec<u8>> {
+            Ok(frame.to_vec())
+        }
+        fn new_stream_encoder(&self, _level: i32) -> anyhow::Result<Box<dyn ZstdStreamEncoder>> {
+            anyhow::bail!("unused")
+        }
+        fn new_stream_decoder(&self) -> anyhow::Result<Box<dyn ZstdStreamDecoder>> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[test]
+    fn telemetry_maybe_flush_restores_deltas_on_error_and_clears_flushing_flag() {
+        let state = TelemetryState::new();
+        let t0 = 1_700_000_000_000_i64;
+        state.record(t0, |b| {
+            b.r2_class_a_ops += 5;
+            b.ws_drops_1008 += 2;
+        });
+        let err = state.maybe_flush(&FailingMeta, &DummyCodec, t0 + 61_000);
+        assert!(err.is_err());
+
+        // Deltas must be preserved after a failed flush and `flushing` must be cleared.
+        let inner = state.inner.lock().unwrap();
+        assert!(!inner.flushing);
+        drop(inner);
+        let (_, snap) = state
+            .pending_snapshot(t0 + 61_000)
+            .expect("pending snapshot should still hold restored delta");
+        assert_eq!(snap.r2_class_a_ops, 5);
+        assert_eq!(snap.ws_drops_1008, 2);
+    }
 }

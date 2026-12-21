@@ -2,10 +2,9 @@
 
 use pika_core::catalog::{
     BotNeedRow, BotRow, BotRunRow, ack_bot_webhook_delivery, bot_counts_for_id, bot_counts_map,
-    bump_bot_sync_rev, expire_bot_webhook_deliveries, get_bot_by_id, get_bot_need,
-    get_bot_need_by_id, get_bot_run, get_bot_run_by_id, get_bot_webhook_delivery,
-    list_bot_automations_for_node, list_bot_needs_for_node, list_bots_for_node,
-    list_pending_bot_deliveries_for_node,
+    bump_bot_sync_rev, get_bot_by_id, get_bot_need, get_bot_need_by_id, get_bot_run,
+    get_bot_run_by_id, get_bot_webhook_delivery, list_bot_automations_for_node,
+    list_bot_needs_for_node, list_bots_for_node, list_pending_bot_deliveries_for_node,
     touch_bot_automation_run, update_bot, update_bot_need, update_bot_run, upsert_bot_need,
     upsert_bot_run,
 };
@@ -14,12 +13,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    BotError, MAX_BOT_DOC_BYTES, MAX_BOT_NEED_BODY_BYTES, PatchField, automation_row_to_json,
-    bot_row_to_json, bot_row_to_node_sync_json, clean_opt_str, delivery_row_to_json,
-    load_node_names_map, need_row_to_json, run_row_to_json, truncate_utf8, validate_name,
-    validate_need_kind, validate_need_metadata, validate_need_status, validate_permission_mode,
-    validate_run_status, validate_safe_branch_opt, validate_safe_id_opt, validate_trigger_kind,
-    validate_unix_ms_opt,
+    BotAutomationView, BotError, BotNeedView, BotView, BotWebhookDeliveryView,
+    MAX_BOT_BUNDLE_BYTES, MAX_BOT_DOC_BYTES, MAX_BOT_NEED_BODY_BYTES, NodeBotsBundleResponse,
+    PatchField, bot_row_to_json, clean_opt_str, delivery_row_to_json, load_node_names_map,
+    need_row_to_json, run_row_to_json, truncate_utf8, validate_name, validate_need_kind,
+    validate_need_metadata, validate_need_status, validate_permission_mode, validate_run_status,
+    validate_safe_branch_opt, validate_safe_id_opt, validate_trigger_kind, validate_unix_ms_opt,
 };
 
 fn default_true() -> bool {
@@ -143,42 +142,74 @@ pub fn get_node_bots_bundle<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
     caller_node_id: &str,
-) -> Result<Value, BotError> {
+) -> Result<NodeBotsBundleResponse, BotError> {
     let now_ms = clock.now_ms();
-    meta.tx(|tx| {
-        expire_bot_webhook_deliveries(tx, now_ms)?;
-        let bot_rows = list_bots_for_node(tx, caller_node_id, 500)?;
-        let counts = bot_counts_map(tx)?;
-        let node_names = load_node_names_map(tx)?;
-        let bots: Vec<Value> = bot_rows
-            .iter()
-            .map(|b| {
-                bot_row_to_node_sync_json(
-                    b,
-                    counts.get(&b.id).copied().unwrap_or_default(),
-                    &node_names,
-                )
-            })
-            .collect();
-        let automations: Vec<Value> = list_bot_automations_for_node(tx, caller_node_id, 1000)?
-            .iter()
-            .map(automation_row_to_json)
-            .collect();
-        let deliveries: Vec<Value> =
-            list_pending_bot_deliveries_for_node(tx, caller_node_id, now_ms, 200)?
-                .iter()
-                .map(delivery_row_to_json)
-                .collect();
-        let needs: Vec<Value> = list_bot_needs_for_node(tx, caller_node_id, 1000)?
-            .iter()
-            .map(need_row_to_json)
-            .collect();
-        Ok(json!({
-            "bots": bots,
-            "automations": automations,
-            "deliveries": deliveries,
-            "needs": needs,
-        }))
+    // Read-only transaction: `list_pending_bot_deliveries_for_node` already filters
+    // `expires_at >= now_ms`, and expired delivery retention runs in `ws_maintenance_tick`.
+    meta.read(|r| {
+        let bot_rows = list_bots_for_node(r, caller_node_id, 500)?;
+        let counts = bot_counts_map(r)?;
+        let node_names = load_node_names_map(r)?;
+
+        let mut used_bytes = 64usize;
+        let mut bots = Vec::with_capacity(bot_rows.len());
+        for b in &bot_rows {
+            let view = BotView::from_row(
+                b,
+                counts.get(&b.id).copied().unwrap_or_default(),
+                &node_names,
+                true,
+            );
+            let sz = view.approx_bytes();
+            if !bots.is_empty() && used_bytes.saturating_add(sz) > MAX_BOT_BUNDLE_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(sz);
+            bots.push(view);
+        }
+
+        let auto_rows = list_bot_automations_for_node(r, caller_node_id, 1000)?;
+        let mut automations = Vec::with_capacity(auto_rows.len());
+        for a in &auto_rows {
+            let view = BotAutomationView::from(a);
+            let sz = view.approx_bytes();
+            if !automations.is_empty() && used_bytes.saturating_add(sz) > MAX_BOT_BUNDLE_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(sz);
+            automations.push(view);
+        }
+
+        let delivery_rows = list_pending_bot_deliveries_for_node(r, caller_node_id, now_ms, 200)?;
+        let mut deliveries = Vec::with_capacity(delivery_rows.len());
+        for d in &delivery_rows {
+            let view = BotWebhookDeliveryView::from(d);
+            let sz = view.approx_bytes();
+            if !deliveries.is_empty() && used_bytes.saturating_add(sz) > MAX_BOT_BUNDLE_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(sz);
+            deliveries.push(view);
+        }
+
+        let need_rows = list_bot_needs_for_node(r, caller_node_id, 1000)?;
+        let mut needs = Vec::with_capacity(need_rows.len());
+        for n in &need_rows {
+            let view = BotNeedView::from(n);
+            let sz = view.approx_bytes();
+            if !needs.is_empty() && used_bytes.saturating_add(sz) > MAX_BOT_BUNDLE_BYTES {
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(sz);
+            needs.push(view);
+        }
+
+        Ok(NodeBotsBundleResponse {
+            bots,
+            automations,
+            deliveries,
+            needs,
+        })
     })
     .map_err(BotError::internal)
 }

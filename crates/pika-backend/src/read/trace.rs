@@ -28,8 +28,8 @@ use super::assembly::{
 };
 use super::turns::SPOKESMAN_MARKER;
 use super::{
-    ReadError, Tokens, acquire_session_pin_with_priced_tx, is_row_visible_in_scope,
-    load_published_projects_tx, map_mem_pool_err,
+    ReadError, Tokens, acquire_session_pin_with_priced_tx, load_published_projects_tx,
+    map_mem_pool_err,
 };
 
 const TIMING_BEFORE_MS: i64 = 60_000;
@@ -323,6 +323,11 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
         let last_at = has_time.then_some(last_at_raw);
 
         let published = load_published_projects_tx(tx)?;
+        let hidden_ids = if scope != ReadScope::Owner {
+            super::load_hidden_session_ids_tx(tx)?
+        } else {
+            HashSet::new()
+        };
         let child_rows = tx.query(
             "SELECT s.sid, s.id, s.project, sl.parent_tool_call_id, sl.agent_type, sl.description, \
              sl.kind, s.started_at, s.last_at, s.entry_count, s.input, s.output, \
@@ -335,10 +340,9 @@ pub fn collect_trace_plan_snapshot<M: Meta>(
         )?;
         let mut children = Vec::new();
         for r in child_rows {
-            let c_sid = r.get_i64(0)?;
             let c_id = r.get_str(1)?.to_owned();
             let c_pkey = r.get_opt_str(16)?;
-            if !is_row_visible_in_scope(tx, &published, c_sid, &c_id, c_pkey, scope)? {
+            if !super::is_row_visible_in_scope_fast(&hidden_ids, &published, &c_id, c_pkey, scope) {
                 continue;
             }
             let c_ec = r.get_i64(9)?;
@@ -777,47 +781,76 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     }
 
     if !redact {
-        // Owner `/trace`: already compactly assembled with `arguments = None`, `user_text` cut to
-        // `200` chars, and `owner_trace` summaries populated.
-        let turns_dto: Vec<TraceTurnDto> = asm
-            .turns
-            .iter()
-            .map(|t| TraceTurnDto {
-                index: i64::from(t.idx),
-                start_seq: i64::from(t.start_seq),
-                end_seq: i64::from(t.end_seq),
-                at: t.at,
-                duration_ms: t.duration_ms,
-                user_text: cut_chars(&t.user_text, PUBLIC_USER_TEXT_CHARS).to_owned(),
-                model_calls: i64::from(t.model_calls),
-                tool_calls: i64::from(t.tool_calls),
-                tool_errors: i64::from(t.tool_errors),
-                cost: t.cost,
-                tokens: Tokens {
-                    input: t.tokens[0],
-                    output: t.tokens[1],
-                    cache_read: t.tokens[2],
-                    cache_write: t.tokens[3],
-                },
-                custom_type: t.start_custom_type.clone(),
+        // Owner `/trace`: move assembled fields directly into DTOs (zero double-cloning!).
+        let TraceAssembly {
+            permit,
+            turns,
+            model_calls,
+            tool_calls,
+            compactions,
+            branch_summaries,
+            tool_positions,
+            assistant_facts,
+            mut tool_summaries,
+            spokesman_by_target_seq,
+            call_costs,
+            truncated,
+            ..
+        } = asm;
+
+        let turns_dto: Vec<TraceTurnDto> = turns
+            .into_iter()
+            .map(|t| {
+                let user_text = {
+                    let cut = cut_chars(&t.user_text, PUBLIC_USER_TEXT_CHARS);
+                    if cut.len() == t.user_text.len() {
+                        t.user_text
+                    } else {
+                        cut.to_owned()
+                    }
+                };
+                TraceTurnDto {
+                    index: i64::from(t.idx),
+                    start_seq: i64::from(t.start_seq),
+                    end_seq: i64::from(t.end_seq),
+                    at: t.at,
+                    duration_ms: t.duration_ms,
+                    user_text,
+                    model_calls: i64::from(t.model_calls),
+                    tool_calls: i64::from(t.tool_calls),
+                    tool_errors: i64::from(t.tool_errors),
+                    cost: t.cost,
+                    tokens: Tokens {
+                        input: t.tokens[0],
+                        output: t.tokens[1],
+                        cache_read: t.tokens[2],
+                        cache_write: t.tokens[3],
+                    },
+                    custom_type: t.start_custom_type,
+                }
             })
             .collect();
 
-        let mut rec_meta: Vec<(i64, usize, RecKind)> = Vec::new();
-        for tc in &asm.tool_calls {
+        let mut rec_meta: Vec<(i64, usize, RecKind)> = Vec::with_capacity(
+            tool_calls.len() + model_calls.len() + compactions.len() + branch_summaries.len(),
+        );
+        for tc in tool_calls {
             let Some(seq) = tc.call_seq.or(tc.result_seq) else {
                 continue;
             };
-            let summary = asm
-                .tool_summaries
-                .get(&tc.call_id)
-                .map(|s| cut_chars(s, SUMMARY_CHARS).to_owned())
+            let summary = tool_summaries
+                .remove(&tc.call_id)
+                .map(|s| {
+                    let cut = cut_chars(&s, SUMMARY_CHARS);
+                    if cut.len() == s.len() {
+                        s
+                    } else {
+                        cut.to_owned()
+                    }
+                })
                 .unwrap_or_default();
-            let rank = asm
-                .tool_positions
-                .get(&tc.call_id)
-                .copied()
-                .unwrap_or(usize::MAX);
+            let rank = tool_positions.get(&tc.call_id).copied().unwrap_or(usize::MAX);
+            let child_session_id = child_of.get(tc.call_id.as_str()).map(|s| (*s).to_owned());
             rec_meta.push((
                 i64::from(seq),
                 rank,
@@ -825,8 +858,8 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                     seq: i64::from(seq),
                     result_seq: tc.result_seq.map(i64::from),
                     turn: tc.turn.map(i64::from),
-                    call_id: tc.call_id.clone(),
-                    name: tc.name.clone(),
+                    call_id: tc.call_id,
+                    name: tc.name,
                     start: tc.started_at,
                     end: tc.ended_at,
                     duration_ms: if tc.started_at.is_some() {
@@ -837,13 +870,13 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                     is_error: tc.is_error.unwrap_or(false),
                     summary,
                     output_size: tc.output_size,
-                    child_session_id: child_of.get(tc.call_id.as_str()).map(|s| (*s).to_owned()),
+                    child_session_id,
                 },
             ));
         }
 
-        for mc in &asm.model_calls {
-            let (text, thinking, duration_ms) = if let Some(af) = asm.assistant_facts.get(&mc.seq) {
+        for mc in model_calls {
+            let (text, thinking, duration_ms) = if let Some(af) = assistant_facts.get(&mc.seq) {
                 (
                     af.summary_160
                         .as_deref()
@@ -861,11 +894,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             };
             let (sent_at, response_at, first_token_at, first_token) =
                 parse_trace_timing(mc.timing.as_deref(), start, end);
-            let cost = asm
-                .call_costs
-                .get(&mc.seq)
-                .copied()
-                .unwrap_or(mc.recorded_cost);
+            let cost = call_costs.get(&mc.seq).copied().unwrap_or(mc.recorded_cost);
             rec_meta.push((
                 i64::from(mc.seq),
                 0,
@@ -878,24 +907,24 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                     response_at,
                     first_token_at,
                     first_token,
-                    model: mc.model.clone(),
-                    stop_reason: mc.stop_reason.clone(),
-                    error: mc.error_message.clone(),
+                    model: mc.model,
+                    stop_reason: mc.stop_reason,
+                    error: mc.error_message,
                     input: mc.tokens[0],
                     output: mc.tokens[1],
                     cache_read: mc.tokens[2],
                     cache_write: mc.tokens[3],
                     cost,
-                    request_id: mc.request_id.clone(),
+                    request_id: mc.request_id,
                     text,
                     thinking: thinking.then_some(true),
                     tool_calls: calls_per_seq.get(&mc.seq).copied().unwrap_or(0),
-                    spokesman_seq: asm.spokesman_by_target_seq.get(&mc.seq).copied(),
+                    spokesman_seq: spokesman_by_target_seq.get(&mc.seq).copied(),
                 },
             ));
         }
 
-        for c in &asm.compactions {
+        for c in compactions {
             rec_meta.push((
                 i64::from(c.seq),
                 0,
@@ -907,7 +936,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 },
             ));
         }
-        for bs in &asm.branch_summaries {
+        for bs in branch_summaries {
             rec_meta.push((
                 i64::from(bs.seq),
                 0,
@@ -921,25 +950,36 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         rec_meta.sort_by_key(|(seq, rank, _)| (*seq, *rank));
         let records_dto: Vec<RecKind> = rec_meta.into_iter().map(|(_, _, k)| k).collect();
 
+        drop(child_of);
         let children_dto: Vec<TraceChildDto> = children
-            .iter()
-            .map(|c| TraceChildDto {
-                session_id: c.id.clone(),
-                kind: c.kind.clone(),
-                entry_count: c.entry_count,
-                tokens: Tokens {
-                    input: c.tokens[0],
-                    output: c.tokens[1],
-                    cache_read: c.tokens[2],
-                    cache_write: c.tokens[3],
-                },
-                cost: c.cost,
-                title: cut_chars(&c.title, TITLE_CHARS).to_owned(),
-                parent_tool_call_id: c.parent_tool_call_id.clone(),
-                agent_type: c.agent_type.clone(),
-                description: c.description.clone(),
-                started_at: c.started_at,
-                last_at: c.last_at,
+            .into_iter()
+            .map(|c| {
+                let title = {
+                    let cut = cut_chars(&c.title, TITLE_CHARS);
+                    if cut.len() == c.title.len() {
+                        c.title
+                    } else {
+                        cut.to_owned()
+                    }
+                };
+                TraceChildDto {
+                    session_id: c.id,
+                    kind: c.kind,
+                    entry_count: c.entry_count,
+                    tokens: Tokens {
+                        input: c.tokens[0],
+                        output: c.tokens[1],
+                        cache_read: c.tokens[2],
+                        cache_write: c.tokens[3],
+                    },
+                    cost: c.cost,
+                    title,
+                    parent_tool_call_id: c.parent_tool_call_id,
+                    agent_type: c.agent_type,
+                    description: c.description,
+                    started_at: c.started_at,
+                    last_at: c.last_at,
+                }
             })
             .collect();
 
@@ -950,9 +990,9 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             turns: turns_dto,
             records: records_dto,
             children: children_dto,
-            truncated: asm.truncated.then_some(true),
+            truncated: truncated.then_some(true),
         };
-        return Ok((payload, asm.permit));
+        return Ok((payload, permit));
     }
 
     // ---- Public / Agent `/trace` (`redact == true`) --------------------------------------------
@@ -1225,10 +1265,24 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         .map_err(map_mem_pool_err)?;
     }
 
-    // Build typed Public/Agent DTOs
-    let turns_dto: Vec<TraceTurnDto> = asm
-        .turns
-        .iter()
+    // Build typed Public/Agent DTOs by moving assembled fields (zero double-cloning!).
+    let TraceAssembly {
+        pin,
+        permit,
+        turns,
+        model_calls,
+        tool_calls,
+        compactions,
+        branch_summaries,
+        tool_positions,
+        spokesman_by_target_seq,
+        call_costs,
+        truncated,
+        ..
+    } = asm;
+
+    let turns_dto: Vec<TraceTurnDto> = turns
+        .into_iter()
         .map(|t| TraceTurnDto {
             index: i64::from(t.idx),
             start_seq: i64::from(t.start_seq),
@@ -1246,27 +1300,26 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 cache_read: t.tokens[2],
                 cache_write: t.tokens[3],
             },
-            custom_type: t.start_custom_type.clone(),
+            custom_type: t.start_custom_type,
         })
         .collect();
 
-    let mut rec_meta: Vec<(i64, usize, RecKind)> = Vec::new();
-    for tc in &asm.tool_calls {
+    let mut rec_meta: Vec<(i64, usize, RecKind)> = Vec::with_capacity(
+        tool_calls.len() + model_calls.len() + compactions.len() + branch_summaries.len(),
+    );
+    for tc in tool_calls {
         let Some(seq) = tc.call_seq.or(tc.result_seq) else {
             continue;
         };
         let is_mem = tc.name.as_deref().is_some_and(is_memory_tool)
-            || asm.pin.memory_calls.contains(&tc.call_id);
+            || pin.memory_calls.contains(&tc.call_id);
         let summary = if is_mem {
             String::new()
         } else {
             final_tool_summary.remove(&tc.call_id).unwrap_or_default()
         };
-        let rank = asm
-            .tool_positions
-            .get(&tc.call_id)
-            .copied()
-            .unwrap_or(usize::MAX);
+        let rank = tool_positions.get(&tc.call_id).copied().unwrap_or(usize::MAX);
+        let child_session_id = child_of.get(tc.call_id.as_str()).map(|s| (*s).to_owned());
         rec_meta.push((
             i64::from(seq),
             rank,
@@ -1274,8 +1327,8 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 seq: i64::from(seq),
                 result_seq: tc.result_seq.map(i64::from),
                 turn: tc.turn.map(i64::from),
-                call_id: tc.call_id.clone(),
-                name: tc.name.clone(),
+                call_id: tc.call_id,
+                name: tc.name,
                 start: tc.started_at,
                 end: tc.ended_at,
                 duration_ms: if tc.started_at.is_some() {
@@ -1286,12 +1339,12 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 is_error: tc.is_error.unwrap_or(false),
                 summary,
                 output_size: tc.output_size,
-                child_session_id: child_of.get(tc.call_id.as_str()).map(|s| (*s).to_owned()),
+                child_session_id,
             },
         ));
     }
 
-    for mc in &asm.model_calls {
+    for mc in model_calls {
         let (thinking, duration_ms) = llm_scalars.get(&mc.seq).copied().unwrap_or((false, None));
         let text = final_llm_text.remove(&mc.seq);
         let error = final_llm_error.remove(&mc.seq);
@@ -1302,11 +1355,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         };
         let (sent_at, response_at, first_token_at, first_token) =
             parse_trace_timing(mc.timing.as_deref(), start, end);
-        let cost = asm
-            .call_costs
-            .get(&mc.seq)
-            .copied()
-            .unwrap_or(mc.recorded_cost);
+        let cost = call_costs.get(&mc.seq).copied().unwrap_or(mc.recorded_cost);
         rec_meta.push((
             i64::from(mc.seq),
             0,
@@ -1319,8 +1368,8 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 response_at,
                 first_token_at,
                 first_token,
-                model: mc.model.clone(),
-                stop_reason: mc.stop_reason.clone(),
+                model: mc.model,
+                stop_reason: mc.stop_reason,
                 error,
                 input: mc.tokens[0],
                 output: mc.tokens[1],
@@ -1331,12 +1380,12 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
                 text,
                 thinking: thinking.then_some(true),
                 tool_calls: calls_per_seq.get(&mc.seq).copied().unwrap_or(0),
-                spokesman_seq: asm.spokesman_by_target_seq.get(&mc.seq).copied(),
+                spokesman_seq: spokesman_by_target_seq.get(&mc.seq).copied(),
             },
         ));
     }
 
-    for c in &asm.compactions {
+    for c in compactions {
         rec_meta.push((
             i64::from(c.seq),
             0,
@@ -1348,7 +1397,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             },
         ));
     }
-    for bs in &asm.branch_summaries {
+    for bs in branch_summaries {
         rec_meta.push((
             i64::from(bs.seq),
             0,
@@ -1362,8 +1411,9 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     rec_meta.sort_by_key(|(seq, rank, _)| (*seq, *rank));
     let records_dto: Vec<RecKind> = rec_meta.into_iter().map(|(_, _, k)| k).collect();
 
+    drop(child_of);
     let mut children_dto: Vec<TraceChildDto> = Vec::with_capacity(children.len());
-    for c in &children {
+    for c in children {
         let title_cut = c.title.chars().count() >= TITLE_CHARS;
         let title_scrubbed = scope
             .apply_maybe_cut_text(&c.title, title_cut)
@@ -1382,8 +1432,8 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             None => None,
         };
         children_dto.push(TraceChildDto {
-            session_id: c.id.clone(),
-            kind: c.kind.clone(),
+            session_id: c.id,
+            kind: c.kind,
             entry_count: c.entry_count,
             tokens: Tokens {
                 input: c.tokens[0],
@@ -1393,8 +1443,8 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             },
             cost: c.cost,
             title: cut_chars(&title_scrubbed, TITLE_CHARS).to_owned(),
-            parent_tool_call_id: c.parent_tool_call_id.clone(),
-            agent_type: c.agent_type.clone(),
+            parent_tool_call_id: c.parent_tool_call_id,
+            agent_type: c.agent_type,
             description: desc_scrubbed,
             started_at: c.started_at,
             last_at: c.last_at,
@@ -1408,33 +1458,37 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         turns: turns_dto,
         records: records_dto,
         children: children_dto,
-        truncated: asm.truncated.then_some(true),
+        truncated: truncated.then_some(true),
     };
-    Ok((payload, asm.permit))
+    Ok((payload, permit))
 }
 
 /// Enforces the joint `MAX_TRACE_PAYLOAD_BYTES (16 MiB)` cap across `turns + records + children`
-/// (truncating trailing `records` first, then trailing `turns` if needed, setting `truncated = Some(true)`).
+/// in O(dropped) single-pass byte accounting (truncating trailing `records` first, then trailing
+/// `turns` if needed, setting `truncated = Some(true)`).
 fn enforce_trace_payload_cap(payload: &mut TracePayloadDto<'_>) -> usize {
     let mut sz = json_serialized_len(payload);
     if sz <= MAX_TRACE_PAYLOAD_BYTES {
         return sz;
     }
-    payload.truncated = Some(true);
-    // Binary-search / shrink trailing records first.
-    while !payload.records.is_empty() && sz > MAX_TRACE_PAYLOAD_BYTES {
-        let drop_n = (payload.records.len() / 2).max(1);
-        let new_len = payload.records.len().saturating_sub(drop_n);
-        payload.records.truncate(new_len);
-        sz = json_serialized_len(payload);
+    if payload.truncated.is_none() {
+        payload.truncated = Some(true);
+        // Adding `,"truncated":true` adds exactly 17 bytes to the serialized object.
+        sz = sz.saturating_add(17);
     }
-    // If turns + children still exceed 16 MiB, truncate trailing turns.
-    while !payload.turns.is_empty() && sz > MAX_TRACE_PAYLOAD_BYTES {
-        let drop_n = (payload.turns.len() / 2).max(1);
-        let new_len = payload.turns.len().saturating_sub(drop_n);
-        payload.turns.truncate(new_len);
-        sz = json_serialized_len(payload);
+    while sz > MAX_TRACE_PAYLOAD_BYTES
+        && let Some(rec) = payload.records.pop()
+    {
+        let delta = json_serialized_len(&rec).saturating_add(usize::from(!payload.records.is_empty()));
+        sz = sz.saturating_sub(delta);
     }
+    while sz > MAX_TRACE_PAYLOAD_BYTES
+        && let Some(turn) = payload.turns.pop()
+    {
+        let delta = json_serialized_len(&turn).saturating_add(usize::from(!payload.turns.is_empty()));
+        sz = sz.saturating_sub(delta);
+    }
+    debug_assert_eq!(sz, json_serialized_len(payload));
     sz
 }
 
@@ -1519,8 +1573,8 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
         clock,
         caps,
     };
-    let asm = assemble_trace_data(&env, pin, &priced_chunks, redact).await?;
-    let (mut payload, mut permit) = build_trace_payload_dto(
+    let asm = Box::pin(assemble_trace_data(&env, pin, &priced_chunks, redact)).await?;
+    let (mut payload, mut permit) = Box::pin(build_trace_payload_dto(
         session_id,
         started_at,
         last_at,
@@ -1531,7 +1585,7 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
         codec,
         clock,
         redact,
-    )
+    ))
     .await?;
 
     let final_size = enforce_trace_payload_cap(&mut payload);
@@ -1577,4 +1631,67 @@ pub async fn handle_session_trace_with_plan<M: ReadPinMeta, O: Objects>(
         gzip_encoded: false,
         body: raw_bytes,
     })
+}
+
+#[cfg(test)]
+mod trace_cap_tests {
+    use super::*;
+
+    #[test]
+    fn enforce_trace_payload_cap_exact_byte_accounting() {
+        let pad = "x".repeat(4000);
+        let mut records = Vec::new();
+        for i in 0..4500 {
+            records.push(RecKind::Llm {
+                seq: i,
+                turn: Some(0),
+                start: Some(1_700_000_000_000),
+                end: Some(1_700_000_001_000),
+                sent_at: None,
+                response_at: None,
+                first_token_at: None,
+                first_token: None,
+                model: Some("claude-sonnet".to_owned()),
+                stop_reason: Some("end_turn".to_owned()),
+                error: Some(pad.clone()),
+                input: 100,
+                output: 50,
+                cache_read: 0,
+                cache_write: 0,
+                cost: 0.01,
+                request_id: None,
+                text: None,
+                thinking: None,
+                tool_calls: 0,
+                spokesman_seq: None,
+            });
+        }
+        let mut payload = TracePayloadDto {
+            session_id: "sess-cap",
+            started_at: Some(1_700_000_000_000),
+            last_at: Some(1_700_000_001_000),
+            turns: vec![TraceTurnDto {
+                index: 0,
+                start_seq: 0,
+                end_seq: 4500,
+                at: Some(1_700_000_000_000),
+                duration_ms: 1000,
+                user_text: "hello".to_owned(),
+                model_calls: 4500,
+                tool_calls: 0,
+                tool_errors: 0,
+                cost: 45.0,
+                tokens: Tokens::default(),
+                custom_type: None,
+            }],
+            records,
+            children: Vec::new(),
+            truncated: None,
+        };
+        let sz = enforce_trace_payload_cap(&mut payload);
+        assert_eq!(payload.truncated, Some(true));
+        assert!(sz <= MAX_TRACE_PAYLOAD_BYTES);
+        assert_eq!(sz, json_serialized_len(&payload));
+        assert!(!payload.records.is_empty());
+    }
 }

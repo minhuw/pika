@@ -110,7 +110,7 @@ pub(super) fn send_sent_rejected(
 }
 
 pub(super) fn broadcast_relay_conns(transport: &dyn WsTransport, exclude_conn: &str, frame: &str) {
-    for (cid, other) in transport.list_conns() {
+    for (cid, other) in transport.list_conns_with_tag(WsKind::Node.kind_tag()) {
         if cid != exclude_conn && other.kind == WsKind::Node && other.hello_done {
             transport.send_text(&cid, frame);
         }

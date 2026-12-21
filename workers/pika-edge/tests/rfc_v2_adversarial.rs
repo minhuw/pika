@@ -847,6 +847,7 @@ async fn adversarial_queue_worker_seal_flush_hot_and_owner_edge_reads() {
             include_children: true,
             req_start_seq: None,
             req_end_seq: None,
+            since_seq: None,
         },
     )
     .unwrap();

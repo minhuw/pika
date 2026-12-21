@@ -1,16 +1,20 @@
+use std::borrow::Cow;
+
 use pika_core::catalog::{
     delete_node_channels_for_conn, get_bot_sync_rev, list_pending_node_deletes,
     mark_relay_conn_offline, node_has_bots_or_pending_deliveries,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use super::helpers::{delete_conn_ephemeral_tx, extract_raw_host, send_json};
 use super::nodes::{
     broadcast_nodes_to_browsers, broadcast_nodes_to_browsers_excluding,
-    build_node_browser_initial_frames, handle_node_ws_frame, replace_node_sockets,
-    update_node_hello_tx,
+    build_node_browser_initial_frames, handle_node_frame_raw, handle_node_ws_frame,
+    replace_node_sockets, update_node_hello_tx,
 };
 use super::relay::handle_relay_ws_frame;
 use super::{
@@ -129,6 +133,16 @@ fn build_node_welcome(nid: &str, node_name: &str) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+struct FastWsEnvelope<'a> {
+    #[serde(rename = "type", default)]
+    msg_type: Option<Cow<'a, str>>,
+    #[serde(default)]
+    channel: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    body: Option<&'a RawValue>,
+}
+
 pub fn on_ws_message<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -143,26 +157,33 @@ pub fn on_ws_message<M: Meta>(
     };
     let now = clock.now_ms();
     let prev_last_seen = att.last_seen_ms;
-    att.last_seen_ms = now;
+    let should_refresh_last_seen = now.saturating_sub(prev_last_seen) >= LAST_SEEN_REFRESH_MS;
 
     if raw_text.len() > NODE_MAX_FRAME_BYTES {
         transport.close_conn(conn_id, WS_CLOSE_POLICY, "frame_too_large");
         return Ok(());
     }
-    let Ok(val) = serde_json::from_str::<Value>(raw_text) else {
+    // Validate JSON syntax and inspect top-level envelope without building a DOM for 1 MiB frames.
+    let Ok(env) = serde_json::from_str::<FastWsEnvelope<'_>>(raw_text) else {
         transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "invalid_json");
         return Ok(());
     };
-    let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+    let msg_type = env.msg_type.as_deref().unwrap_or("");
 
     if msg_type == "pong" {
-        transport.update_attachment(conn_id, &att);
+        if should_refresh_last_seen {
+            att.last_seen_ms = now;
+            transport.update_attachment(conn_id, &att);
+        }
         let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, true);
         return Ok(());
     }
     if msg_type == "ping" {
-        transport.update_attachment(conn_id, &att);
-        let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
+        if should_refresh_last_seen {
+            att.last_seen_ms = now;
+            transport.update_attachment(conn_id, &att);
+            let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
+        }
         transport.send_text(conn_id, r#"{"type":"pong"}"#);
         return Ok(());
     }
@@ -172,11 +193,35 @@ pub fn on_ws_message<M: Meta>(
             transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "hello_required");
             return Ok(());
         }
+        let Ok(val) = serde_json::from_str::<Value>(raw_text) else {
+            transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "invalid_json");
+            return Ok(());
+        };
         return handle_ws_hello(meta, transport, conn_id, att, &val, now);
     }
 
-    transport.update_attachment(conn_id, &att);
-    let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
+    if should_refresh_last_seen {
+        att.last_seen_ms = now;
+        transport.update_attachment(conn_id, &att);
+        let _ = refresh_ws_last_seen_db(meta, &att, now, prev_last_seen, false);
+    }
+
+    // Fast path for E2E `"frame"` messages: forward raw JSON `body` with zero DOM round-trip
+    // and zero per-frame SQLite writes.
+    if msg_type == "frame" {
+        return handle_node_frame_raw(
+            meta,
+            transport,
+            &att,
+            env.channel.as_deref(),
+            env.body,
+        );
+    }
+
+    let Ok(val) = serde_json::from_str::<Value>(raw_text) else {
+        transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "invalid_json");
+        return Ok(());
+    };
 
     match att.kind {
         WsKind::NodeBrowser => {

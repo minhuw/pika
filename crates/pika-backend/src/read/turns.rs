@@ -4,6 +4,7 @@ use std::io::Write;
 use pika_core::EngineConfig;
 use pika_core::fold::{USER_TEXT_CHARS, for_each_obj_field};
 use pika_core::mem_cap::MemPermit;
+use pika_core::pjl::PjlFooter;
 use pika_core::pjl_cursor::read_pinned_single_line_owned;
 use pika_core::read_pin::{ReadPin, ReadPinMeta, ReadScope};
 use pika_core::redact::json::{decode_json_string_chunk, write_json_quoted};
@@ -18,7 +19,7 @@ use crate::platform::IsolateCaps;
 
 use super::assembly::{
     AssemblyEnv, SpokesmanSlot, TurnCandidate, TurnsAssemblyMode, assemble_turns_window,
-    stream_content_text_chunks,
+    read_pinned_lines_batched, stream_content_text_chunks,
 };
 use super::sessions::{SessionSummary, load_session_summary_for_updates};
 use super::{
@@ -280,6 +281,9 @@ pub struct PreparedTurnsStream<M, O, Z, C> {
     redact: bool,
     selected: Vec<SelectedTurn>,
     cache: HashMap<CacheFieldKey, String>,
+    /// Carries the already-parsed `rewrittenText` from `SpokesmanStart` to `SpokesmanMid` so
+    /// uncached/spilled spokesman lines are never fetched & decompressed twice.
+    pending_spokesman_rew: Option<(u32, String)>,
     envelope: StreamEnvelope,
     stage: TurnEmitStage,
     emitted_bytes: usize,
@@ -382,6 +386,20 @@ where
         if let Some(s) = self.cache.remove(&key) {
             return Ok((s, false));
         }
+        if is_rewritten
+            && let Some((cached_tidx, rew)) = self.pending_spokesman_rew.take()
+            && cached_tidx == tidx
+        {
+            return if self.redact && rew.len() > MAX_SPOKESMAN_FIELD_BYTES {
+                let scrubbed = self
+                    .scope
+                    .scrub_text_windowed_prefix(&rew, MAX_SPOKESMAN_FIELD_BYTES, None, false)
+                    .map_err(map_mem_pool_err)?;
+                Ok((scrubbed, true))
+            } else {
+                Ok((rew, false))
+            };
+        }
         let Some(ref slot) = self.selected[idx].cand.spokesman else {
             return Ok((String::new(), false));
         };
@@ -415,7 +433,12 @@ where
                 {
                     let line_str = String::from_utf8_lossy(&bytes);
                     if let Some((orig, rew)) = extract_spokesman_texts(&line_str) {
-                        if is_rewritten { rew } else { orig }
+                        if is_rewritten {
+                            rew
+                        } else {
+                            self.pending_spokesman_rew = Some((tidx, rew));
+                            orig
+                        }
                     } else {
                         String::new()
                     }
@@ -852,110 +875,71 @@ where
     let mut total_wire_bytes = 256usize;
     let mut hit_byte_budget = false;
     let mut redact_scope = PikaScope::new();
+    let mut footer_cache: HashMap<String, PjlFooter> = HashMap::new();
+    const SPILL_PREFETCH_WINDOW: usize = 24;
+    const SPILL_PREFETCH_MAX_LINE_BYTES: u32 = 512 * 1024;
 
-    for cand in candidates {
-        let tidx = cand.turn.idx;
+    let mut cand_iter = candidates.into_iter().peekable();
+    'window: while cand_iter.peek().is_some() {
+        let mut window: Vec<TurnCandidate> = Vec::with_capacity(SPILL_PREFETCH_WINDOW);
+        for _ in 0..SPILL_PREFETCH_WINDOW {
+            let Some(c) = cand_iter.next() else {
+                break;
+            };
+            window.push(c);
+        }
 
-        // 1. Hydrate `user_text` (one field at a time!)
-        let user_full: String = if let Some(sp) = cand.turn.user_text_spill {
-            let off_b = spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len);
-            if let Some((_, _, bytes)) = read_pinned_single_line_owned(
+        // Batch & deduplicate `.pjl` block reads for spills in this window (`<= 512 KiB` known size).
+        let mut prefetch_targets: Vec<(u32, Option<(u64, u64)>)> = Vec::new();
+        for c in &window {
+            if let Some(sp) = c.turn.user_text_spill
+                && sp.len <= SPILL_PREFETCH_MAX_LINE_BYTES
+            {
+                prefetch_targets.push((sp.seq, spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len)));
+            }
+            if let Some(sp) = c.turn.final_text_spill
+                && sp.len <= SPILL_PREFETCH_MAX_LINE_BYTES
+            {
+                prefetch_targets.push((sp.seq, spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len)));
+            }
+            if let Some(SpokesmanSlot::Spilled { seq, offset, .. }) = c.spokesman {
+                prefetch_targets.push((seq, spill_off_bounds(&pin, seq, offset, 0)));
+            }
+        }
+        let prefetched = if prefetch_targets.is_empty() {
+            HashMap::new()
+        } else {
+            Box::pin(read_pinned_lines_batched(
                 &pin,
                 &meta,
                 &objs,
                 &codec,
                 &clock,
-                Some((sp.seq, sp.seq)),
-                off_b,
-                None,
-                Some(&mut permit),
-            )
-            .await
-            .map_err(map_mem_pool_err)?
-            {
-                let line_str = String::from_utf8_lossy(&bytes);
-                extract_message_content_text(&line_str, false)
-            } else {
-                cand.turn.user_text.clone()
-            }
-        } else {
-            cand.turn.user_text.clone()
+                &prefetch_targets,
+                &mut footer_cache,
+                &mut permit,
+                4 * 1024 * 1024,
+            ))
+            .await?
         };
-        let user_cap_len = cut_chars(&user_full, USER_TEXT_CHARS).len();
 
-        // Check budget on `user_text` BEFORE even hydrating `final_text` for `k >= 1`!
-        if !selected.is_empty()
-            && total_wire_bytes
-                .saturating_add(user_cap_len)
-                .saturating_add(512)
-                > MAX_TURNS_PAGE_BYTES
-        {
-            hit_byte_budget = true;
-            break;
-        }
+        for cand in window {
+            let tidx = cand.turn.idx;
 
-        // 2. Hydrate `final_text`
-        let final_full: String = if let Some(sp) = cand.turn.final_text_spill {
-            let off_b = spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len);
-            if let Some((_, _, bytes)) = read_pinned_single_line_owned(
-                &pin,
-                &meta,
-                &objs,
-                &codec,
-                &clock,
-                Some((sp.seq, sp.seq)),
-                off_b,
-                None,
-                Some(&mut permit),
-            )
-            .await
-            .map_err(map_mem_pool_err)?
-            {
-                let line_str = String::from_utf8_lossy(&bytes);
-                extract_message_content_text(&line_str, true)
-            } else {
-                let raw = cand.turn.final_text.clone().unwrap_or_default();
-                raw.strip_prefix(SPOKESMAN_MARKER).unwrap_or(&raw).to_owned()
-            }
-        } else {
-            let raw = cand.turn.final_text.clone().unwrap_or_default();
-            raw.strip_prefix(SPOKESMAN_MARKER).unwrap_or(&raw).to_owned()
-        };
-        let final_cap_len = final_full.len();
-
-        if !selected.is_empty()
-            && total_wire_bytes
-                .saturating_add(user_cap_len)
-                .saturating_add(final_cap_len)
-                .saturating_add(512)
-                > MAX_TURNS_PAGE_BYTES
-        {
-            hit_byte_budget = true;
-            break;
-        }
-
-        // 3. Hydrate `spokesman` (if any)
-        let mut sp_texts: Option<(String, String)> = None;
-        if let Some(ref slot) = cand.spokesman {
-            match slot {
-                SpokesmanSlot::Inline {
-                    original_text,
-                    rewritten_text,
-                    ..
-                } => {
-                    if !original_text.trim().is_empty() && !rewritten_text.trim().is_empty() {
-                        sp_texts = Some((original_text.clone(), rewritten_text.clone()));
-                    }
-                }
-                SpokesmanSlot::Spilled { seq, offset, .. } => {
-                    let off_b = spill_off_bounds(&pin, *seq, *offset, 0);
+            // 1. Hydrate `user_text` (checking batched `.pjl` prefetch first!)
+            let user_full: String = if let Some(sp) = cand.turn.user_text_spill {
+                if let Some(bytes) = prefetched.get(&sp.seq) {
+                    let line_str = String::from_utf8_lossy(bytes);
+                    extract_message_content_text(&line_str, false)
+                } else {
+                    let off_b = spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len);
                     if let Some((_, _, bytes)) = read_pinned_single_line_owned(
                         &pin,
                         &meta,
                         &objs,
                         &codec,
                         &clock,
-                        Some((*seq, *seq)),
+                        Some((sp.seq, sp.seq)),
                         off_b,
                         None,
                         Some(&mut permit),
@@ -964,78 +948,182 @@ where
                     .map_err(map_mem_pool_err)?
                     {
                         let line_str = String::from_utf8_lossy(&bytes);
-                        sp_texts = extract_spokesman_texts(&line_str);
+                        extract_message_content_text(&line_str, false)
+                    } else {
+                        cand.turn.user_text.clone()
+                    }
+                }
+            } else {
+                cand.turn.user_text.clone()
+            };
+            let user_cap_len = cut_chars(&user_full, USER_TEXT_CHARS).len();
+
+            // Check budget on `user_text` BEFORE even hydrating `final_text` for `k >= 1`!
+            if !selected.is_empty()
+                && total_wire_bytes
+                    .saturating_add(user_cap_len)
+                    .saturating_add(512)
+                    > MAX_TURNS_PAGE_BYTES
+            {
+                hit_byte_budget = true;
+                break 'window;
+            }
+
+            // 2. Hydrate `final_text`
+            let final_full: String = if let Some(sp) = cand.turn.final_text_spill {
+                if let Some(bytes) = prefetched.get(&sp.seq) {
+                    let line_str = String::from_utf8_lossy(bytes);
+                    extract_message_content_text(&line_str, true)
+                } else {
+                    let off_b = spill_off_bounds(&pin, sp.seq, Some(sp.offset), sp.len);
+                    if let Some((_, _, bytes)) = read_pinned_single_line_owned(
+                        &pin,
+                        &meta,
+                        &objs,
+                        &codec,
+                        &clock,
+                        Some((sp.seq, sp.seq)),
+                        off_b,
+                        None,
+                        Some(&mut permit),
+                    )
+                    .await
+                    .map_err(map_mem_pool_err)?
+                    {
+                        let line_str = String::from_utf8_lossy(&bytes);
+                        extract_message_content_text(&line_str, true)
+                    } else {
+                        let raw = cand.turn.final_text.clone().unwrap_or_default();
+                        raw.strip_prefix(SPOKESMAN_MARKER).unwrap_or(&raw).to_owned()
+                    }
+                }
+            } else {
+                let raw = cand.turn.final_text.clone().unwrap_or_default();
+                raw.strip_prefix(SPOKESMAN_MARKER).unwrap_or(&raw).to_owned()
+            };
+            let final_cap_len = final_full.len();
+
+            if !selected.is_empty()
+                && total_wire_bytes
+                    .saturating_add(user_cap_len)
+                    .saturating_add(final_cap_len)
+                    .saturating_add(512)
+                    > MAX_TURNS_PAGE_BYTES
+            {
+                hit_byte_budget = true;
+                break 'window;
+            }
+
+            // 3. Hydrate `spokesman` (if any)
+            let mut sp_texts: Option<(String, String)> = None;
+            if let Some(ref slot) = cand.spokesman {
+                match slot {
+                    SpokesmanSlot::Inline {
+                        original_text,
+                        rewritten_text,
+                        ..
+                    } => {
+                        if !original_text.trim().is_empty() && !rewritten_text.trim().is_empty() {
+                            sp_texts = Some((original_text.clone(), rewritten_text.clone()));
+                        }
+                    }
+                    SpokesmanSlot::Spilled { seq, offset, .. } => {
+                        if let Some(bytes) = prefetched.get(seq) {
+                            let line_str = String::from_utf8_lossy(bytes);
+                            sp_texts = extract_spokesman_texts(&line_str);
+                        } else {
+                            let off_b = spill_off_bounds(&pin, *seq, *offset, 0);
+                            if let Some((_, _, bytes)) = read_pinned_single_line_owned(
+                                &pin,
+                                &meta,
+                                &objs,
+                                &codec,
+                                &clock,
+                                Some((*seq, *seq)),
+                                off_b,
+                                None,
+                                Some(&mut permit),
+                            )
+                            .await
+                            .map_err(map_mem_pool_err)?
+                            {
+                                let line_str = String::from_utf8_lossy(&bytes);
+                                sp_texts = extract_spokesman_texts(&line_str);
+                            }
+                        }
                     }
                 }
             }
-        }
-        let sp_cap_len = sp_texts.as_ref().map_or(0, |(o, r)| {
-            o.len()
-                .min(MAX_SPOKESMAN_FIELD_BYTES)
-                .saturating_add(r.len().min(MAX_SPOKESMAN_FIELD_BYTES))
-        });
+            let sp_cap_len = sp_texts.as_ref().map_or(0, |(o, r)| {
+                o.len()
+                    .min(MAX_SPOKESMAN_FIELD_BYTES)
+                    .saturating_add(r.len().min(MAX_SPOKESMAN_FIELD_BYTES))
+            });
 
-        let turn_wire_bytes = user_cap_len
-            .saturating_add(final_cap_len)
-            .saturating_add(sp_cap_len)
-            .saturating_add(512);
-        if !selected.is_empty() && total_wire_bytes.saturating_add(turn_wire_bytes) > MAX_TURNS_PAGE_BYTES {
-            hit_byte_budget = true;
-            break;
-        }
-
-        // Turn admitted! Feed FULL verbatim fields into page-scoped `PikaScope` (non-Owner).
-        if redact {
-            redact_scope
-                .discover_text(&user_full)
-                .map_err(map_mem_pool_err)?;
-            redact_scope
-                .discover_text(&final_full)
-                .map_err(map_mem_pool_err)?;
-            if let Some((ref orig, ref rew)) = sp_texts {
-                redact_scope.discover_text(orig).map_err(map_mem_pool_err)?;
-                redact_scope.discover_text(rew).map_err(map_mem_pool_err)?;
-            }
-        }
-
-        // Cache ONLY `<= 256 KiB` fields up to `4 MiB` total so Phase 2 avoids re-fetching small spills.
-        if cand.turn.user_text_spill.is_some()
-            && user_full.len() <= MAX_CACHED_FIELD_BYTES
-            && cache_bytes.saturating_add(user_full.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
-        {
-            cache_bytes = cache_bytes.saturating_add(user_full.len());
-            cache.insert(CacheFieldKey::User(tidx), user_full);
-        }
-        if cand.turn.final_text_spill.is_some()
-            && final_full.len() <= MAX_CACHED_FIELD_BYTES
-            && cache_bytes.saturating_add(final_full.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
-        {
-            cache_bytes = cache_bytes.saturating_add(final_full.len());
-            cache.insert(CacheFieldKey::Final(tidx), final_full);
-        }
-        let has_valid_spokesman = sp_texts.is_some();
-        if let Some((orig, rew)) = sp_texts
-            && matches!(cand.spokesman, Some(SpokesmanSlot::Spilled { .. }))
-        {
-            if orig.len() <= MAX_CACHED_FIELD_BYTES
-                && cache_bytes.saturating_add(orig.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
+            let turn_wire_bytes = user_cap_len
+                .saturating_add(final_cap_len)
+                .saturating_add(sp_cap_len)
+                .saturating_add(512);
+            if !selected.is_empty()
+                && total_wire_bytes.saturating_add(turn_wire_bytes) > MAX_TURNS_PAGE_BYTES
             {
-                cache_bytes = cache_bytes.saturating_add(orig.len());
-                cache.insert(CacheFieldKey::SpokesmanOrig(tidx), orig);
+                hit_byte_budget = true;
+                break 'window;
             }
-            if rew.len() <= MAX_CACHED_FIELD_BYTES
-                && cache_bytes.saturating_add(rew.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
-            {
-                cache_bytes = cache_bytes.saturating_add(rew.len());
-                cache.insert(CacheFieldKey::SpokesmanRew(tidx), rew);
-            }
-        }
 
-        total_wire_bytes = total_wire_bytes.saturating_add(turn_wire_bytes);
-        selected.push(SelectedTurn {
-            cand,
-            has_valid_spokesman,
-        });
+            // Turn admitted! Feed FULL verbatim fields into page-scoped `PikaScope` (non-Owner).
+            if redact {
+                redact_scope
+                    .discover_text(&user_full)
+                    .map_err(map_mem_pool_err)?;
+                redact_scope
+                    .discover_text(&final_full)
+                    .map_err(map_mem_pool_err)?;
+                if let Some((ref orig, ref rew)) = sp_texts {
+                    redact_scope.discover_text(orig).map_err(map_mem_pool_err)?;
+                    redact_scope.discover_text(rew).map_err(map_mem_pool_err)?;
+                }
+            }
+
+            // Cache ONLY `<= 256 KiB` fields up to `4 MiB` total so Phase 2 avoids re-fetching small spills.
+            if cand.turn.user_text_spill.is_some()
+                && user_full.len() <= MAX_CACHED_FIELD_BYTES
+                && cache_bytes.saturating_add(user_full.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
+            {
+                cache_bytes = cache_bytes.saturating_add(user_full.len());
+                cache.insert(CacheFieldKey::User(tidx), user_full);
+            }
+            if cand.turn.final_text_spill.is_some()
+                && final_full.len() <= MAX_CACHED_FIELD_BYTES
+                && cache_bytes.saturating_add(final_full.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
+            {
+                cache_bytes = cache_bytes.saturating_add(final_full.len());
+                cache.insert(CacheFieldKey::Final(tidx), final_full);
+            }
+            let has_valid_spokesman = sp_texts.is_some();
+            if let Some((orig, rew)) = sp_texts
+                && matches!(cand.spokesman, Some(SpokesmanSlot::Spilled { .. }))
+            {
+                if orig.len() <= MAX_CACHED_FIELD_BYTES
+                    && cache_bytes.saturating_add(orig.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
+                {
+                    cache_bytes = cache_bytes.saturating_add(orig.len());
+                    cache.insert(CacheFieldKey::SpokesmanOrig(tidx), orig);
+                }
+                if rew.len() <= MAX_CACHED_FIELD_BYTES
+                    && cache_bytes.saturating_add(rew.len()) <= MAX_TURNS_HYDRATION_CACHE_BYTES
+                {
+                    cache_bytes = cache_bytes.saturating_add(rew.len());
+                    cache.insert(CacheFieldKey::SpokesmanRew(tidx), rew);
+                }
+            }
+
+            total_wire_bytes = total_wire_bytes.saturating_add(turn_wire_bytes);
+            selected.push(SelectedTurn {
+                cand,
+                has_valid_spokesman,
+            });
+        }
     }
 
     if redact {
@@ -1071,6 +1159,7 @@ where
         redact,
         selected,
         cache,
+        pending_spokesman_rew: None,
         envelope,
         stage: TurnEmitStage::Header,
         emitted_bytes: 0,
@@ -1103,7 +1192,7 @@ where
 {
     let (limit, after_idx) = parse_turns_query(&query)?;
     let max_turns = usize::try_from(limit).unwrap_or(100);
-    prepare_turns_or_updates_stream(
+    Box::pin(prepare_turns_or_updates_stream(
         cfg,
         pin,
         priced_chunks,
@@ -1118,7 +1207,7 @@ where
             max_turns,
         },
         None,
-    )
+    ))
     .await
 }
 
@@ -1158,6 +1247,7 @@ where
             redact: scope != ReadScope::Owner,
             selected: Vec::new(),
             cache: HashMap::new(),
+            pending_spokesman_rew: None,
             envelope: StreamEnvelope::Updates {
                 last_seq,
                 last_at,
@@ -1174,7 +1264,7 @@ where
     }
     let summary_json =
         serde_json::to_vec(&summary).map_err(|_| ReadError::new(500, "internal_error"))?;
-    prepare_turns_or_updates_stream(
+    Box::pin(prepare_turns_or_updates_stream(
         cfg,
         pin,
         priced_chunks,
@@ -1189,7 +1279,7 @@ where
             cap: UPDATES_TURN_CAP,
         },
         Some((last_seq, last_at, summary_json)),
-    )
+    ))
     .await
 }
 
