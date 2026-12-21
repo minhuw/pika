@@ -1,3 +1,4 @@
+use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt};
 use pika_core::util::{self, format_iso_ms};
@@ -136,37 +137,43 @@ pub fn http_workspaces_list<M: Meta>(meta: &M) -> Result<Value, HubHttpError> {
             return Ok(json!({ "items": [] }));
         }
 
-        let ph = (1..=rows.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let id_params: Vec<pika_core::traits::SqlVal> = rows
-            .iter()
-            .map(|w| pika_core::traits::SqlVal::Text(w.id.clone()))
-            .collect();
-        let room_params: Vec<pika_core::traits::SqlVal> = rows
-            .iter()
-            .map(|w| pika_core::traits::SqlVal::Text(w.room_name.clone()))
-            .collect();
+        let ws_ids: Vec<String> = rows.iter().map(|w| w.id.clone()).collect();
+        let room_names: Vec<String> = rows.iter().map(|w| w.room_name.clone()).collect();
 
         let mut member_counts = std::collections::HashMap::with_capacity(rows.len());
-        let mem_sql = format!(
-            "SELECT workspace_id, COUNT(*) FROM node_agents \
-             WHERE workspace_id IN ({ph}) AND kind = 'agent' AND archived = 0 \
-             GROUP BY workspace_id"
-        );
-        for r in tx.query(&mem_sql, &id_params)? {
-            member_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+        for chunk in chunk_params(&ws_ids, 0, 1) {
+            let ph = placeholders(1, chunk.len());
+            let id_params: Vec<pika_core::traits::SqlVal> = chunk
+                .iter()
+                .cloned()
+                .map(pika_core::traits::SqlVal::Text)
+                .collect();
+            let mem_sql = format!(
+                "SELECT workspace_id, COUNT(*) FROM node_agents \
+                 WHERE workspace_id IN ({ph}) AND kind = 'agent' AND archived = 0 \
+                 GROUP BY workspace_id"
+            );
+            for r in tx.query(&mem_sql, &id_params)? {
+                member_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+            }
         }
 
         let mut unread_counts = std::collections::HashMap::with_capacity(rows.len());
-        let unread_sql = format!(
-            "SELECT room, COUNT(*) FROM relay_mailbox \
-             WHERE room IN ({ph}) \
-             GROUP BY room"
-        );
-        for r in tx.query(&unread_sql, &room_params)? {
-            unread_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+        for chunk in chunk_params(&room_names, 0, 1) {
+            let ph = placeholders(1, chunk.len());
+            let room_params: Vec<pika_core::traits::SqlVal> = chunk
+                .iter()
+                .cloned()
+                .map(pika_core::traits::SqlVal::Text)
+                .collect();
+            let unread_sql = format!(
+                "SELECT room, COUNT(*) FROM relay_mailbox \
+                 WHERE room IN ({ph}) \
+                 GROUP BY room"
+            );
+            for r in tx.query(&unread_sql, &room_params)? {
+                unread_counts.insert(r.get_str(0)?.to_owned(), r.get_i64(1)?);
+            }
         }
 
         let items: Vec<Value> = rows

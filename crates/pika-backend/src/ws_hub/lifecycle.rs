@@ -133,14 +133,25 @@ fn build_node_welcome(nid: &str, node_name: &str) -> Value {
     })
 }
 
+/// Tolerant-reader WS envelope (`COMPATIBILITY.md` §1.2): borrows raw JSON slices so
+/// non-string `"type"` / `"channel"` fields on future or unknown valid JSON frames never fail
+/// deserialization with `4400 invalid_json`, while avoiding DOM construction for 1 MiB `"frame"`s.
 #[derive(Deserialize)]
 struct FastWsEnvelope<'a> {
-    #[serde(rename = "type", default)]
-    msg_type: Option<Cow<'a, str>>,
-    #[serde(default)]
-    channel: Option<Cow<'a, str>>,
+    #[serde(rename = "type", borrow, default)]
+    msg_type: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    channel: Option<&'a RawValue>,
     #[serde(borrow, default)]
     body: Option<&'a RawValue>,
+}
+
+fn decode_raw_json_str<'a>(raw: Option<&'a RawValue>) -> Option<Cow<'a, str>> {
+    let s = raw?.get();
+    if !s.starts_with('"') {
+        return None;
+    }
+    serde_json::from_str::<Cow<'a, str>>(s).ok()
 }
 
 pub fn on_ws_message<M: Meta>(
@@ -168,7 +179,8 @@ pub fn on_ws_message<M: Meta>(
         transport.close_conn(conn_id, WS_CLOSE_BAD_FRAME, "invalid_json");
         return Ok(());
     };
-    let msg_type = env.msg_type.as_deref().unwrap_or("");
+    let msg_type_cow = decode_raw_json_str(env.msg_type);
+    let msg_type = msg_type_cow.as_deref().unwrap_or("");
 
     if msg_type == "pong" {
         if should_refresh_last_seen {
@@ -209,11 +221,12 @@ pub fn on_ws_message<M: Meta>(
     // Fast path for E2E `"frame"` messages: forward raw JSON `body` with zero DOM round-trip
     // and zero per-frame SQLite writes.
     if msg_type == "frame" {
+        let channel = decode_raw_json_str(env.channel);
         return handle_node_frame_raw(
             meta,
             transport,
             &att,
-            env.channel.as_deref(),
+            channel.as_deref(),
             env.body,
         );
     }

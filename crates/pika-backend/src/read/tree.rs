@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::placeholders;
+use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
 use pika_core::redact::{PikaScope, scrub_cut_text};
@@ -91,7 +91,7 @@ fn batch_fetch_tree_children(
     for pid in parent_ids {
         children_by_parent.entry(pid.clone()).or_default();
     }
-    for chunk in parent_ids.chunks(400) {
+    for chunk in chunk_params(parent_ids, 0, 1) {
         let ph = placeholders(1, chunk.len());
         let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
         let sql = format!(
@@ -354,9 +354,9 @@ pub fn handle_tree<M: Meta>(
         }
 
         let mut children_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        if !root_ids.is_empty() {
-            let ph = placeholders(1, root_ids.len());
-            let params: Vec<SqlVal> = root_ids.into_iter().map(SqlVal::Text).collect();
+        for chunk in chunk_params(&root_ids, 0, 1) {
+            let ph = placeholders(1, chunk.len());
+            let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
             let link_rows = tx.query(
                 &format!(
                     "SELECT sl.parent_session_id, s.id, sl.kind, s.project_key \

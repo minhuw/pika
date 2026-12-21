@@ -86,25 +86,42 @@ fn load_hidden_sid_set(tx: &dyn MetaRead) -> anyhow::Result<HashSet<i64>> {
     Ok(tx.query_col::<i64>(&sql, &[])?.into_iter().collect())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishedSqlFilter {
+    Empty,
+    PushedInSql,
+    FilterInRust,
+}
+
 fn push_published_visible_sql(
     sql: &mut String,
     params: &mut Vec<SqlVal>,
     published: &BTreeSet<String>,
-) -> bool {
+) -> PublishedSqlFilter {
     let keys: Vec<&String> = published.iter().filter(|k| !k.is_empty()).collect();
     if keys.is_empty() {
-        return false;
+        return PublishedSqlFilter::Empty;
     }
-    let start_idx = params.len() + 1;
     sql.push_str(&format!(
-        " AND s.id NOT IN ({}) AND s.project_key IN ({})",
-        catalog::HIDDEN_SESSION_IDS_SQL,
-        catalog::placeholders(start_idx, keys.len())
+        " AND s.id NOT IN ({})",
+        catalog::HIDDEN_SESSION_IDS_SQL
     ));
-    for k in keys {
-        params.push(SqlVal::Text(k.clone()));
+    let avail = pika_core::traits::MAX_BIND_PARAMS.saturating_sub(params.len());
+    if keys.len() <= avail {
+        let start_idx = params.len() + 1;
+        sql.push_str(&format!(
+            " AND s.project_key IN ({})",
+            catalog::placeholders(start_idx, keys.len())
+        ));
+        for k in keys {
+            params.push(SqlVal::Text(k.clone()));
+        }
+        PublishedSqlFilter::PushedInSql
+    } else {
+        // Above `MAX_BIND_PARAMS`, keep `HIDDEN_SESSION_IDS_SQL` in SQL and filter
+        // `catalog::is_session_published` in Rust so bind params never exceed `90`.
+        PublishedSqlFilter::FilterInRust
     }
-    true
 }
 
 fn oldest_rollup_day(
@@ -128,17 +145,31 @@ fn oldest_rollup_day(
             }
         }
     } else {
+        let keys: Vec<String> = published
+            .iter()
+            .filter(|k| !k.is_empty())
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Ok(today);
+        }
         for base_sql in [
             "SELECT MIN(d.day) FROM session_day d JOIN sessions s ON s.sid = d.sid WHERE d.day >= ?1 AND d.day < ?2",
             "SELECT MIN(a.day) FROM session_activity_day a JOIN sessions s ON s.sid = a.sid WHERE a.day >= ?1 AND a.day < ?2",
         ] {
-            let mut sql = base_sql.to_owned();
-            let mut params = vec![SqlVal::Int(FIRST_MS), SqlVal::Int(end)];
-            if !push_published_visible_sql(&mut sql, &mut params, published) {
-                return Ok(today);
-            }
-            if let Some(day) = tx.query_scalar::<Option<i64>>(&sql, &params)?.flatten() {
-                min_day = Some(min_day.map_or(day, |m| m.min(day)));
+            for chunk in catalog::chunk_params(&keys, 2, 1) {
+                let sql = format!(
+                    "{base_sql} AND s.id NOT IN ({}) AND s.project_key IN ({})",
+                    catalog::HIDDEN_SESSION_IDS_SQL,
+                    catalog::placeholders(3, chunk.len())
+                );
+                let mut params = Vec::with_capacity(2 + chunk.len());
+                params.push(SqlVal::Int(FIRST_MS));
+                params.push(SqlVal::Int(end));
+                params.extend(chunk.iter().cloned().map(SqlVal::Text));
+                if let Some(day) = tx.query_scalar::<Option<i64>>(&sql, &params)?.flatten() {
+                    min_day = Some(min_day.map_or(day, |m| m.min(day)));
+                }
             }
         }
     }
@@ -327,16 +358,24 @@ pub fn handle_statistics<M: Meta>(
              WHERE a.day >= ?1 AND a.day < ?2",
         );
         let mut act_params = vec![SqlVal::Int(from), SqlVal::Int(end)];
-        let run_queries = !exclude_unpublished
-            || push_published_visible_sql(&mut act_sql, &mut act_params, &published);
+        let act_filter = if exclude_unpublished {
+            push_published_visible_sql(&mut act_sql, &mut act_params, &published)
+        } else {
+            PublishedSqlFilter::PushedInSql
+        };
 
-        if run_queries {
+        if act_filter != PublishedSqlFilter::Empty {
             for r in tx.query(&act_sql, &act_params)? {
                 let day_ms = r.get_i64(0)?;
                 let sid = r.get_i64(1)?;
                 let project = r.get_opt_str(2)?.map(str::to_owned);
                 let pkey = r.get_opt_str(3)?;
                 let kind = r.get_opt_str(4)?.unwrap_or("agent");
+                if act_filter == PublishedSqlFilter::FilterInRust
+                    && !catalog::is_session_published(&published, pkey)
+                {
+                    continue;
+                }
                 let visible = if exclude_unpublished {
                     true
                 } else if public {
@@ -377,10 +416,13 @@ pub fn handle_statistics<M: Meta>(
              WHERE d.day >= ?1 AND d.day < ?2",
         );
         let mut day_params = vec![SqlVal::Int(from), SqlVal::Int(end)];
-        let run_day_query = !exclude_unpublished
-            || push_published_visible_sql(&mut day_sql, &mut day_params, &published);
+        let day_filter = if exclude_unpublished {
+            push_published_visible_sql(&mut day_sql, &mut day_params, &published)
+        } else {
+            PublishedSqlFilter::PushedInSql
+        };
 
-        if run_day_query {
+        if day_filter != PublishedSqlFilter::Empty {
             for r in tx.query(&day_sql, &day_params)? {
                 let day_ms = r.get_i64(0)?;
                 let sid = r.get_i64(1)?;
@@ -390,6 +432,11 @@ pub fn handle_statistics<M: Meta>(
                 let project = r.get_opt_str(5)?.map(str::to_owned);
                 let pkey = r.get_opt_str(6)?;
                 let kind = r.get_opt_str(7)?.unwrap_or("agent");
+                if day_filter == PublishedSqlFilter::FilterInRust
+                    && !catalog::is_session_published(&published, pkey)
+                {
+                    continue;
+                }
                 let visible = if exclude_unpublished {
                     true
                 } else if public {
@@ -620,10 +667,13 @@ pub fn handle_usage<M: Meta>(
              WHERE d.day >= ?1 AND d.day < ?2",
         );
         let mut params = vec![SqlVal::Int(from), SqlVal::Int(end)];
-        let run_query = !exclude_unpublished
-            || push_published_visible_sql(&mut sql, &mut params, &published);
+        let usage_filter = if exclude_unpublished {
+            push_published_visible_sql(&mut sql, &mut params, &published)
+        } else {
+            PublishedSqlFilter::PushedInSql
+        };
 
-        if run_query {
+        if usage_filter != PublishedSqlFilter::Empty {
             for r in tx.query(&sql, &params)? {
                 let day_ms = r.get_i64(0)?;
                 let bucket_kind = r.get_i64(1)?;
@@ -631,6 +681,11 @@ pub fn handle_usage<M: Meta>(
                 let agg_bytes = r.get_blob(3)?;
                 let project = r.get_opt_str(4)?.map(str::to_owned);
                 let pkey = r.get_opt_str(5)?;
+                if usage_filter == PublishedSqlFilter::FilterInRust
+                    && !catalog::is_session_published(&published, pkey)
+                {
+                    continue;
+                }
                 let visible = if exclude_unpublished {
                     true
                 } else if public {

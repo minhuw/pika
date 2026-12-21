@@ -719,3 +719,130 @@ async fn streaming_session_export_returns_exact_ndjson() {
 
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn batched_queries_exceeding_max_bind_params_succeed_under_rusqlite() {
+    use std::collections::BTreeSet;
+    use pika::runtime::SystemClock;
+    use pika_backend::read::{
+        StatisticsQuery, UsageQuery, handle_facets, handle_list_adopt_candidates,
+        handle_statistics, handle_tree, handle_usage,
+    };
+    use pika_backend::ws_hub::{http_relay_rooms_list_with_options, http_workspaces_list};
+    use pika_core::catalog::set_published_projects;
+    use pika_core::read_pin::ReadScope;
+    use pika_core::sql_params;
+    use pika_core::traits::Meta;
+
+    let dir = TempDir::new().unwrap();
+    let rt = ServerRuntime::open(test_config(&dir)).unwrap();
+    let user = rt.users.get_or_open("default").unwrap();
+    let meta = user.meta.as_ref();
+    let now_ms = SystemClock.now_ms();
+    let day_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
+
+    // Seed 120 (> MAX_BIND_PARAMS = 90) workspaces, rooms, published projects, root sessions,
+    // child links, session_day/session_activity_day rollups, and node_agents.
+    let mut published = BTreeSet::new();
+    meta.tx(|tx| {
+        tx.execute(
+            "INSERT INTO nodes (id, name, token_hash, created_at) VALUES ('n1', 'box', 'h1', ?1)",
+            sql_params!(now_ms),
+        )?;
+        for i in 0..120i64 {
+            let ws_id = format!("ws-{i:03}");
+            let slug = format!("slug-{i:03}");
+            let room = format!("ws-{slug}");
+            let pkey = format!("repo:https://github.com/org/repo-{i:03}");
+            let proj = format!("repo-{i:03}");
+            let sid_str = format!("sess-root-{i:03}");
+            let child_str = format!("sess-child-{i:03}");
+            published.insert(pkey.clone());
+
+            tx.execute(
+                "INSERT INTO relay_rooms (name, topic, created_at, updated_at, next_seq, kind, workspace_id) \
+                 VALUES (?1, '', ?2, ?2, 1, 'workspace', ?3)",
+                sql_params!(&room, now_ms, &ws_id),
+            )?;
+            tx.execute(
+                "INSERT INTO workspaces (id, slug, name, room_name, created_at, updated_at) \
+                 VALUES (?1, ?2, ?2, ?3, ?4, ?4)",
+                sql_params!(&ws_id, &slug, &room, now_ms),
+            )?;
+            tx.execute(
+                "INSERT INTO sessions (sid, id, node_id, project, project_key, cwd, title, started_at, last_at, entry_count, models, kind) \
+                 VALUES (?1, ?2, 'n1', ?3, ?4, ?5, 't', ?6, ?6, 2, '[\"claude\"]', 'agent')",
+                sql_params!(i * 2 + 1, &sid_str, &proj, &pkey, format!("/w/{proj}"), now_ms),
+            )?;
+            tx.execute(
+                "INSERT INTO session_models (sid, model) VALUES (?1, 'claude')",
+                sql_params!(i * 2 + 1),
+            )?;
+            tx.execute(
+                "INSERT INTO session_activity_day (day, sid) VALUES (?1, ?2)",
+                sql_params!(day_ms, i * 2 + 1),
+            )?;
+            tx.execute(
+                "INSERT INTO sessions (sid, id, node_id, project, project_key, cwd, title, started_at, last_at, entry_count, models, parent_session_id, kind) \
+                 VALUES (?1, ?2, 'n1', ?3, ?4, ?5, 'child', ?6, ?6, 1, '[]', ?7, 'agent')",
+                sql_params!(i * 2 + 2, &child_str, &proj, &pkey, format!("/w/{proj}"), now_ms, &sid_str),
+            )?;
+            tx.execute(
+                "INSERT INTO session_links (sid, source, parent_session_id, kind) VALUES (?1, 'header', ?2, 'subagent')",
+                sql_params!(i * 2 + 2, &sid_str),
+            )?;
+            tx.execute(
+                "INSERT INTO node_agents (node_id, agent_id, kind, project_root, project_key, project_name, workspace_id, archived, updated_at) \
+                 VALUES ('n1', ?1, 'agent', ?2, ?3, ?4, ?5, 0, ?6)",
+                sql_params!(format!("ag-{i:03}"), format!("/w/{proj}"), &pkey, &proj, &ws_id, now_ms),
+            )?;
+        }
+        set_published_projects(tx, &published)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let ws_list = http_workspaces_list(meta).unwrap();
+    assert_eq!(ws_list["items"].as_array().unwrap().len(), 120);
+
+    let rooms_list = http_relay_rooms_list_with_options(meta, true).unwrap();
+    assert_eq!(rooms_list["items"].as_array().unwrap().len(), 120);
+
+    let tree = handle_tree(meta, ReadScope::Owner, None).unwrap();
+    assert_eq!(tree["roots"].as_array().unwrap().len(), 120);
+    assert_eq!(tree["roots"][0]["children"].as_array().unwrap().len(), 1);
+
+    let facets = handle_facets(meta, ReadScope::Public).unwrap();
+    assert_eq!(facets["projectKeys"].as_array().unwrap().len(), 120);
+    assert_eq!(facets["models"], json!(["claude"]));
+
+    let stats = handle_statistics(
+        meta,
+        &SystemClock,
+        ReadScope::Public,
+        StatisticsQuery {
+            days: Some("all".into()),
+            exclude_unpublished: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(stats["totals"]["sessions"], 120);
+
+    let usage = handle_usage(
+        meta,
+        &SystemClock,
+        ReadScope::Public,
+        UsageQuery {
+            days: Some("all".into()),
+            exclude_unpublished: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(usage["excludeUnpublished"], true);
+
+    let adopt = handle_list_adopt_candidates(meta).unwrap();
+    assert!(adopt["candidates"].is_array());
+
+    rt.shutdown().await;
+}

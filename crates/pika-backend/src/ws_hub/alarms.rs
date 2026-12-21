@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 
+use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::traits::{Meta, MetaReadExt, SqlVal};
 
 use super::delivery::expire_relay_mailbox;
@@ -9,15 +10,6 @@ use super::{
     MAILBOX_TTL_MS, WS_CLOSE_HELLO_TIMEOUT, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WsKind,
     WsTransport,
 };
-
-const CRED_BATCH_CHUNK: usize = 200;
-
-fn sql_placeholders(start_idx: usize, count: usize) -> String {
-    (start_idx..start_idx + count)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 
 /// Returns `true` iff any active socket has not yet finished `hello`.
 /// All sockets use v2 client-initiated ping + `setWebSocketAutoResponse`, so once `hello`
@@ -98,8 +90,8 @@ pub fn on_alarm_ws_with_ttl<M: Meta>(
         let cred_check = meta.read(|r| {
             let mut valid_node_tokens = HashSet::new();
             let node_vec: Vec<String> = node_token_hashes.into_iter().collect();
-            for chunk in node_vec.chunks(CRED_BATCH_CHUNK) {
-                let ph = sql_placeholders(1, chunk.len());
+            for chunk in chunk_params(&node_vec, 0, 1) {
+                let ph = placeholders(1, chunk.len());
                 let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
                 let sql = format!("SELECT token_hash FROM nodes WHERE token_hash IN ({ph})");
                 for h in r.query_col::<String>(&sql, &params)? {
@@ -109,8 +101,8 @@ pub fn on_alarm_ws_with_ttl<M: Meta>(
 
             let mut valid_owner_tokens = HashSet::new();
             let otok_vec: Vec<String> = owner_token_hashes.into_iter().collect();
-            for chunk in otok_vec.chunks(CRED_BATCH_CHUNK) {
-                let ph = sql_placeholders(1, chunk.len());
+            for chunk in chunk_params(&otok_vec, 0, 1) {
+                let ph = placeholders(1, chunk.len());
                 let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
                 let sql = format!("SELECT token_hash FROM owner_tokens WHERE token_hash IN ({ph})");
                 for h in r.query_col::<String>(&sql, &params)? {
@@ -120,8 +112,8 @@ pub fn on_alarm_ws_with_ttl<M: Meta>(
 
             let mut valid_owner_sessions = HashSet::new();
             let osess_vec: Vec<String> = owner_session_hashes.into_iter().collect();
-            for chunk in osess_vec.chunks(CRED_BATCH_CHUNK) {
-                let ph = sql_placeholders(2, chunk.len());
+            for chunk in chunk_params(&osess_vec, 1, 1) {
+                let ph = placeholders(2, chunk.len());
                 let mut params = Vec::with_capacity(chunk.len() + 1);
                 params.push(SqlVal::Int(now_ms));
                 params.extend(chunk.iter().cloned().map(SqlVal::Text));

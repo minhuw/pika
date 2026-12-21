@@ -120,6 +120,7 @@ impl IdGen for FixedIdGen {
 struct RecordingTransport {
     atts: Mutex<BTreeMap<String, WsAttachment>>,
     sent: Mutex<Vec<(String, String)>>,
+    closed: Mutex<Vec<(String, u16, String)>>,
     dead_conns: Mutex<HashSet<String>>,
 }
 
@@ -135,7 +136,11 @@ impl WsTransport for RecordingTransport {
         true
     }
 
-    fn close_conn(&self, _conn_id: &str, _code: u16, _reason: &str) -> bool {
+    fn close_conn(&self, conn_id: &str, code: u16, reason: &str) -> bool {
+        self.closed
+            .lock()
+            .unwrap()
+            .push((conn_id.to_owned(), code, reason.to_owned()));
         true
     }
 
@@ -345,4 +350,58 @@ fn frame_closes_channel_immediately_when_peer_socket_send_fails() {
     assert_eq!(close_frame["type"], "close");
     assert_eq!(close_frame["channel"], "ch-live");
     assert_eq!(close_frame["code"], "node_offline");
+}
+
+#[test]
+fn fast_ws_envelope_tolerates_non_string_channel_and_type_fields() {
+    struct FixedClock(i64);
+    impl pika_core::traits::Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    let meta = StubMeta {
+        channels: vec![],
+        node_ids: vec!["node-1".to_owned()],
+    };
+    let transport = RecordingTransport::default();
+    let browser = make_att("browser-tol", WsKind::NodeBrowser);
+    transport.update_attachment("browser-tol", &browser);
+
+    // Valid JSON frames with non-string `channel` or `type` must NOT disconnect with 4400.
+    for frame in [
+        r#"{"type":"future_event","channel":{"nested":1},"extra":true}"#,
+        r#"{"type":42,"channel":[1,2,3]}"#,
+        r#"{"type":"frame","channel":123,"body":{"cipher":"x"}}"#,
+    ] {
+        on_ws_message(
+            &meta,
+            &transport,
+            &FixedClock(200),
+            &FixedIdGen,
+            "browser-tol",
+            frame,
+        )
+        .unwrap();
+        assert!(
+            transport.closed.lock().unwrap().is_empty(),
+            "tolerant reader must not close socket on valid JSON frame: {frame}"
+        );
+    }
+
+    // Genuine invalid JSON still closes the socket with 4400 invalid_json.
+    on_ws_message(
+        &meta,
+        &transport,
+        &FixedClock(200),
+        &FixedIdGen,
+        "browser-tol",
+        "{not-json",
+    )
+    .unwrap();
+    assert_eq!(
+        *transport.closed.lock().unwrap(),
+        vec![("browser-tol".to_owned(), WS_CLOSE_BAD_FRAME, "invalid_json".to_owned())]
+    );
 }

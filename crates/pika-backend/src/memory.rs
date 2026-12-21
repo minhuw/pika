@@ -1674,7 +1674,7 @@ fn check_sources(
         .collect();
     let mut entry_counts: std::collections::HashMap<String, i64> =
         std::collections::HashMap::with_capacity(unique_ids.len());
-    for chunk in unique_ids.chunks(400) {
+    for chunk in catalog::chunk_params(&unique_ids, 0, 1) {
         let ph = catalog::placeholders(1, chunk.len());
         let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
         let sql = format!("SELECT id, entry_count FROM sessions WHERE id IN ({ph})");

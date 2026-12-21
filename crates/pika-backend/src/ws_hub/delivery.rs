@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::cut_bytes as cut_utf8_bytes;
@@ -722,15 +723,11 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
             sql_params!(cutoff),
         )?;
 
-        const CHUNK: usize = 200;
         let mut pending_notices: Vec<(String, String, Value)> = Vec::new();
         let mut sender_sids: BTreeSet<String> = BTreeSet::new();
 
-        for chunk in expired_ids.chunks(CHUNK) {
-            let ph = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+        for chunk in chunk_params(&expired_ids, 0, 1) {
+            let ph = placeholders(1, chunk.len());
             let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
             if notify_senders {
                 let select_sql = format!(
@@ -757,11 +754,8 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
         let mut conns_by_sid: HashMap<String, Vec<String>> = HashMap::new();
         if notify_senders && !sender_sids.is_empty() {
             let sids_vec: Vec<String> = sender_sids.into_iter().collect();
-            for chunk in sids_vec.chunks(CHUNK) {
-                let ph = (1..=chunk.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            for chunk in chunk_params(&sids_vec, 0, 1) {
+                let ph = placeholders(1, chunk.len());
                 let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
                 let sql = format!(
                     "SELECT session_id, conn_id FROM relay_presence \

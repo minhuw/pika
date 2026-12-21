@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, placeholders};
+use pika_core::catalog::{HIDDEN_SESSION_IDS_SQL, chunk_params, placeholders};
 use pika_core::fold::TITLE_CHARS;
 use pika_core::read_pin::ReadScope;
 use pika_core::redact::PikaScope;
@@ -239,7 +239,7 @@ fn batch_visible_child_counts_tx(
     scope: ReadScope,
 ) -> anyhow::Result<HashMap<String, i64>> {
     let mut counts: HashMap<String, i64> = HashMap::new();
-    for chunk in parent_ids.chunks(400) {
+    for chunk in chunk_params(parent_ids, 0, 1) {
         let ph = placeholders(1, chunk.len());
         let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
         let sql = format!(
@@ -271,7 +271,7 @@ fn batch_session_visibility_tx(
         }
         return Ok(vis);
     }
-    for chunk in ext_ids.chunks(400) {
+    for chunk in chunk_params(ext_ids, 0, 1) {
         let ph = placeholders(1, chunk.len());
         let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
         let sql = format!("SELECT id, project_key FROM sessions WHERE id IN ({ph})");
@@ -596,7 +596,16 @@ pub fn handle_get_session<M: Meta>(
 pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadError> {
     meta.read(|tx| {
         let published = load_published_projects_tx(tx)?;
-        if scope == ReadScope::Public && published.is_empty() {
+        let canonical_pub: Vec<String> = if scope == ReadScope::Public {
+            published
+                .iter()
+                .filter(|entry| util::is_canonical_project_key(entry))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if scope == ReadScope::Public && canonical_pub.is_empty() {
             return Ok(json!({
                 "devices": [],
                 "projects": [],
@@ -606,52 +615,56 @@ pub fn handle_facets<M: Meta>(meta: &M, scope: ReadScope) -> Result<Value, ReadE
         }
         let names = load_device_names_tx(tx)?;
 
-        let mut where_clause = String::from("WHERE 1=1");
-        let mut params: Vec<SqlVal> = Vec::new();
-        let mut idx = 1usize;
-        if scope != ReadScope::Owner {
-            where_clause.push_str(&format!(" AND s.id NOT IN ({HIDDEN_SESSION_IDS_SQL})"));
-        }
-        if scope == ReadScope::Public {
-            push_public_project_filter(&mut where_clause, &mut params, &mut idx, "s", &published);
-        }
+        let mut projects: BTreeSet<String> = BTreeSet::new();
+        let mut project_keys: BTreeSet<String> = BTreeSet::new();
+        let mut device_ids: BTreeSet<String> = BTreeSet::new();
+        let mut models: BTreeSet<String> = BTreeSet::new();
 
-        let projects: BTreeSet<String> = tx
-            .query_col::<String>(
+        let mut run_facet_queries = |where_clause: &str, params: &[SqlVal]| -> anyhow::Result<()> {
+            projects.extend(tx.query_col::<String>(
                 &format!(
                     "SELECT DISTINCT s.project FROM sessions s {where_clause} AND s.project IS NOT NULL AND s.project <> ''"
                 ),
-                &params,
-            )?
-            .into_iter()
-            .collect();
-        let project_keys: BTreeSet<String> = tx
-            .query_col::<String>(
+                params,
+            )?);
+            project_keys.extend(tx.query_col::<String>(
                 &format!(
                     "SELECT DISTINCT s.project_key FROM sessions s {where_clause} AND s.project_key IS NOT NULL AND s.project_key <> ''"
                 ),
-                &params,
-            )?
-            .into_iter()
-            .collect();
-        let device_ids: BTreeSet<String> = tx
-            .query_col::<String>(
+                params,
+            )?);
+            device_ids.extend(tx.query_col::<String>(
                 &format!(
                     "SELECT DISTINCT s.node_id FROM sessions s {where_clause} AND s.node_id IS NOT NULL AND s.node_id <> ''"
                 ),
-                &params,
-            )?
-            .into_iter()
-            .collect();
-        let models: BTreeSet<String> = tx
-            .query_col::<String>(
+                params,
+            )?);
+            models.extend(tx.query_col::<String>(
                 &format!(
                     "SELECT DISTINCT sm.model FROM session_models sm JOIN sessions s ON s.sid = sm.sid {where_clause}"
                 ),
-                &params,
-            )?
-            .into_iter()
-            .collect();
+                params,
+            )?);
+            Ok(())
+        };
+
+        if scope == ReadScope::Public {
+            for chunk in chunk_params(&canonical_pub, 0, 1) {
+                let ph = placeholders(1, chunk.len());
+                let where_clause = format!(
+                    "WHERE s.id NOT IN ({HIDDEN_SESSION_IDS_SQL}) AND s.project_key IN ({ph})"
+                );
+                let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
+                run_facet_queries(&where_clause, &params)?;
+            }
+        } else {
+            let where_clause = if scope != ReadScope::Owner {
+                format!("WHERE s.id NOT IN ({HIDDEN_SESSION_IDS_SQL})")
+            } else {
+                String::from("WHERE 1=1")
+            };
+            run_facet_queries(&where_clause, &[])?;
+        }
 
         let mut devices: Vec<(String, String)> = device_ids
             .into_iter()

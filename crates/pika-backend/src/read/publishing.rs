@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{
-    self, HIDDEN_SESSION_IDS_SQL, get_published_projects, placeholders, set_published_projects,
+    self, HIDDEN_SESSION_IDS_SQL, chunk_params, get_published_projects, placeholders,
+    set_published_projects,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, SqlVal};
@@ -364,7 +365,7 @@ pub fn handle_list_adopt_candidates<M: Meta>(meta: &M) -> Result<Value, ReadErro
         let mut session_counts: HashMap<String, i64> = HashMap::new();
         let mut herder_counts: HashMap<String, i64> = HashMap::new();
         let mut memory_keys: HashSet<String> = HashSet::new();
-        for chunk in unique_from_keys.chunks(400) {
+        for chunk in chunk_params(&unique_from_keys, 0, 1) {
             let ph = placeholders(1, chunk.len());
             let params: Vec<SqlVal> = chunk.iter().cloned().map(SqlVal::Text).collect();
             for key in tx.query_col::<String>(

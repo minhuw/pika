@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
 use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
 use pika_core::util::{self, format_iso_ms};
@@ -377,18 +378,14 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
             return Ok(json!({ "items": [] }));
         }
 
-        const CHUNK: usize = 200;
         let room_names: Vec<String> = rooms.iter().map(|r| r.name.clone()).collect();
         let mut members_by_room: std::collections::HashMap<String, Vec<Value>> =
             std::collections::HashMap::with_capacity(rooms.len());
         let mut last_msg_by_room: std::collections::HashMap<String, Value> =
             std::collections::HashMap::with_capacity(rooms.len());
 
-        for chunk in room_names.chunks(CHUNK) {
-            let ph = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(", ");
+        for chunk in chunk_params(&room_names, 0, 1) {
+            let ph = placeholders(1, chunk.len());
             let params: Vec<pika_core::traits::SqlVal> = chunk
                 .iter()
                 .cloned()
