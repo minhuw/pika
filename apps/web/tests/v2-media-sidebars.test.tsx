@@ -15,7 +15,7 @@ const mockRect = (el: Element, rect: typeof BOUNDS) =>
 
 function assertHeader(root: ParentNode, heading: string, darwin: boolean, onCollapse?: ReturnType<typeof vi.fn>) {
 	const header = q(root, "[data-rail-header]");
-	has(header.className, "h-10", darwin ? "pl-7" : "pl-2.5");
+	has(header.className, "h-10", darwin ? "pl-7" : "pl-3");
 	expect([header.hasAttribute("data-electron-drag"), header.querySelector("[data-sidebar-heading]")?.textContent]).toEqual([darwin, heading]);
 	if (onCollapse) { const btn = q<HTMLButtonElement>(root, "[data-toggle-rail]"); expect(btn).not.toBeNull(); fireEvent.click(btn); expect(onCollapse).toHaveBeenCalledTimes(1); }
 }
