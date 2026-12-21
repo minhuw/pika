@@ -238,7 +238,7 @@ export async function runChecksInWorktree(specs: readonly CheckSpec[], options: 
 	} = options;
 	let path = worktreePath(vcs.commonDir(), runId, slot);
 	if (!specs.length) {
-		if (cleanWhenEmpty && !activeSlots?.has(path)) vcs.removeWorktree(path);
+		if (cleanWhenEmpty && !activeSlots?.has(path)) await vcs.removeWorktree(path);
 		return [];
 	}
 	if (activeSlots) {
@@ -247,9 +247,9 @@ export async function runChecksInWorktree(specs: readonly CheckSpec[], options: 
 		activeSlots.add(path);
 	}
 	try {
-		vcs.removeWorktree(path);
+		await vcs.removeWorktree(path);
 		try {
-			vcs.addWorktree(path, commit);
+			await vcs.addWorktree(path, commit);
 			const results: CheckResult[] = [];
 			for (const spec of specs) {
 				const r = await runCheck(spec, { cwd: path, commit, outputs: store.outputs, signal, outputLimits, onCheck, proposeOnly });
@@ -272,7 +272,7 @@ export async function runChecksInWorktree(specs: readonly CheckSpec[], options: 
 			return results;
 		} finally {
 			try {
-				vcs.removeWorktree(path);
+				await vcs.removeWorktree(path);
 			} catch {}
 		}
 	} finally {

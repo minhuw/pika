@@ -106,7 +106,7 @@ export function registerWorkerTool(
 						cardId: params.cardId?.trim() || undefined,
 						model: params.model?.trim() || undefined,
 						thinking: params.thinking as ThinkingLevel | undefined,
-						retainSession: true,
+						retainSession: !sessionFile,
 						notifyParent: background,
 						signal: background ? undefined : signal,
 						parentCtx: ctx,

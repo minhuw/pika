@@ -5,7 +5,6 @@
  */
 import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
 import {
-	countActiveOrchestrationItems,
 	createEmptyOrchestrationSnapshot,
 	isOrchestrationWorkerActive,
 	type OrchestrationBoard,
@@ -26,9 +25,10 @@ import {
 	resolveOrchestrationStopTargetId,
 } from "../../orchestration-contract.ts";
 import { WorkerRuntime } from "./runtime.ts";
-import { errorMessage } from "./types.ts";
+import { clampUtf8, errorMessage } from "./types.ts";
 
 const KERNEL_STATE_KEY = "orchestration.kernel";
+const DEFAULT_SNAPSHOT_THROTTLE_MS = 150;
 
 // Wire-contract bounds mirroring `orchestrationStateSnapshotSchema` in `@pika/protocol`.
 const KiB = 1024;
@@ -53,32 +53,6 @@ const MAX_ADVISOR_SUMMARY_BYTES = 8 * KiB;
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/g;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-
-function clampUtf8(text: string, maxBytes: number): string {
-	if (maxBytes <= 0) return "";
-	if (text.length <= maxBytes / 3 || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-	let bytes = 0;
-	let i = 0;
-	while (i < text.length) {
-		const code = text.charCodeAt(i);
-		let charBytes: number;
-		let step = 1;
-		if (code < 0x80) {
-			charBytes = 1;
-		} else if (code < 0x800) {
-			charBytes = 2;
-		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
-			charBytes = 4;
-			step = 2;
-		} else {
-			charBytes = 3;
-		}
-		if (bytes + charBytes > maxBytes) break;
-		bytes += charBytes;
-		i += step;
-	}
-	return text.slice(0, i);
-}
 
 function clampOptUtf8(text: string | undefined, maxBytes: number): string | undefined {
 	if (typeof text !== "string") return undefined;
@@ -136,10 +110,11 @@ function sanitizeNonNegInt(value: number | undefined): number | undefined {
 	return floored;
 }
 
-function sanitizeBoardCard(card: OrchestrationBoardCard): OrchestrationBoardCard {
+function sanitizeBoardCard(card: OrchestrationBoardCard, textCap?: number): OrchestrationBoardCard {
 	const workerId = sanitizeLabel(card.workerId, 160);
 	const agent = sanitizeLabel(card.agent, 256);
-	const note = clampOptUtf8(card.note, MAX_CARD_NOTE_BYTES);
+	const noteCap = textCap === undefined ? MAX_CARD_NOTE_BYTES : Math.min(textCap, MAX_CARD_NOTE_BYTES);
+	const note = noteCap > 0 ? clampOptUtf8(card.note, noteCap) : undefined;
 	const createdBy = sanitizeLabel(card.createdBy, 256);
 	const updatedBy = sanitizeLabel(card.updatedBy, 256);
 	const createdAt = sanitizeNonNegInt(card.createdAt);
@@ -158,35 +133,31 @@ function sanitizeBoardCard(card: OrchestrationBoardCard): OrchestrationBoardCard
 	};
 }
 
-function sanitizeBoard(board: OrchestrationBoard): OrchestrationBoard {
-	let cards = board.cards;
-	if (cards.length > MAX_BOARD_CARDS) {
-		const active = cards.filter((c) => c.status === "todo" || c.status === "doing" || c.status === "blocked");
-		const settled = cards
-			.filter((c) => c.status === "done" || c.status === "failed" || c.status === "dropped")
-			.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-		cards = [...active, ...settled].slice(0, MAX_BOARD_CARDS);
-	}
-	const sessionId = sanitizeSafeId(board.sessionId);
-	const updatedAt = sanitizeNonNegInt(board.updatedAt);
-	return {
-		version: 1,
-		...(sessionId !== undefined ? { sessionId } : {}),
-		...(updatedAt !== undefined ? { updatedAt } : {}),
-		cards: cards.map(sanitizeBoardCard),
-	};
+function selectBoardCards(board: OrchestrationBoard): OrchestrationBoardCard[] {
+	const cards = board.cards;
+	if (cards.length <= MAX_BOARD_CARDS) return cards;
+	const active = cards.filter((c) => c.status === "todo" || c.status === "doing" || c.status === "blocked");
+	const settled = cards
+		.filter((c) => c.status === "done" || c.status === "failed" || c.status === "dropped")
+		.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+	return [...active, ...settled].slice(0, MAX_BOARD_CARDS);
 }
 
-function sanitizeWorktree(worktree: OrchestrationWorkerWorktree | undefined): OrchestrationWorkerWorktree | undefined {
+function sanitizeWorktree(
+	worktree: OrchestrationWorkerWorktree | undefined,
+	textCap?: number,
+): OrchestrationWorkerWorktree | undefined {
 	if (!worktree) return undefined;
 	const path = sanitizeAbsPath(worktree.path);
 	if (!path) return undefined;
 	const baseHead = sanitizeLabel(worktree.baseHead, 128);
+	const maxConflicts = textCap === 0 ? 16 : MAX_CONFLICT_FILES;
 	const conflictFiles = worktree.conflictFiles
-		?.slice(0, MAX_CONFLICT_FILES)
+		?.slice(0, maxConflicts)
 		.map((f) => clampUtf8(f, MAX_PATH_BYTES))
 		.filter((f) => f.length > 0);
-	const diffStat = clampOptUtf8(worktree.diffStat, MAX_WORKTREE_DIFFSTAT_BYTES);
+	const diffCap = textCap === undefined ? MAX_WORKTREE_DIFFSTAT_BYTES : Math.min(textCap, MAX_WORKTREE_DIFFSTAT_BYTES);
+	const diffStat = diffCap > 0 ? clampOptUtf8(worktree.diffStat, diffCap) : undefined;
 	return {
 		path,
 		branch: requireLabel(worktree.branch, 255, "HEAD"),
@@ -197,20 +168,23 @@ function sanitizeWorktree(worktree: OrchestrationWorkerWorktree | undefined): Or
 	};
 }
 
-function sanitizeWorker(worker: OrchestrationWorker): OrchestrationWorker {
+function sanitizeWorker(worker: Readonly<OrchestrationWorker>, textCap?: number): OrchestrationWorker {
 	const parentId = sanitizeLabel(worker.parentId, 160);
-	const description = clampOptUtf8(worker.description, MAX_WORKER_DESCRIPTION_BYTES);
+	const descCap = textCap === undefined ? MAX_WORKER_DESCRIPTION_BYTES : Math.min(textCap, MAX_WORKER_DESCRIPTION_BYTES);
+	const description = descCap > 0 ? clampOptUtf8(worker.description, descCap) : undefined;
 	const model = sanitizeLabel(worker.model, 256);
 	const sessionId = sanitizeSafeId(worker.sessionId);
 	const sessionFile = sanitizeAbsPath(worker.sessionFile);
 	const activeTool = sanitizeLabel(worker.activeTool, 128);
-	const output = clampOptUtf8(worker.output, MAX_WORKER_OUTPUT_BYTES);
-	const error = clampOptUtf8(worker.error, MAX_WORKER_ERROR_BYTES);
+	const outputCap = textCap === undefined ? MAX_WORKER_OUTPUT_BYTES : Math.min(textCap, MAX_WORKER_OUTPUT_BYTES);
+	const output = outputCap > 0 ? clampOptUtf8(worker.output, outputCap) : undefined;
+	const errorCap = textCap === undefined ? MAX_WORKER_ERROR_BYTES : Math.max(256, Math.min(textCap, MAX_WORKER_ERROR_BYTES));
+	const error = clampOptUtf8(worker.error, errorCap);
 	const cardId = sanitizeLabel(worker.cardId, 128);
 	const runId = sanitizeSafeId(worker.runId);
 	const stepId = sanitizeLabel(worker.stepId, 160);
 	const councilId = sanitizeSafeId(worker.councilId);
-	const worktree = sanitizeWorktree(worker.worktree);
+	const worktree = sanitizeWorktree(worker.worktree, textCap);
 	const startedAt = sanitizeNonNegInt(worker.startedAt);
 	const updatedAt = sanitizeNonNegInt(worker.updatedAt);
 	const finishedAt = sanitizeNonNegInt(worker.finishedAt);
@@ -238,26 +212,24 @@ function sanitizeWorker(worker: OrchestrationWorker): OrchestrationWorker {
 	};
 }
 
-function sanitizeWorkers(workers: OrchestrationWorker[]): OrchestrationWorker[] {
-	let selected = workers;
-	if (selected.length > MAX_WORKERS) {
-		const active = selected
-			.filter((w) => isOrchestrationWorkerActive(w.status))
-			.sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0));
-		const settled = selected
-			.filter((w) => !isOrchestrationWorkerActive(w.status))
-			.sort((a, b) => (b.updatedAt ?? b.finishedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.finishedAt ?? a.startedAt ?? 0));
-		selected = [...active, ...settled].slice(0, MAX_WORKERS);
-	}
-	return selected.map(sanitizeWorker);
+function selectWorkers(workers: ReadonlyArray<Readonly<OrchestrationWorker>>): ReadonlyArray<Readonly<OrchestrationWorker>> {
+	if (workers.length <= MAX_WORKERS) return workers;
+	const active = workers
+		.filter((w) => isOrchestrationWorkerActive(w.status))
+		.sort((a, b) => (b.updatedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.startedAt ?? 0));
+	const settled = workers
+		.filter((w) => !isOrchestrationWorkerActive(w.status))
+		.sort((a, b) => (b.updatedAt ?? b.finishedAt ?? b.startedAt ?? 0) - (a.updatedAt ?? a.finishedAt ?? a.startedAt ?? 0));
+	return [...active, ...settled].slice(0, MAX_WORKERS);
 }
 
-function sanitizeHerderStep(step: OrchestrationHerderStep): OrchestrationHerderStep {
+function sanitizeHerderStep(step: OrchestrationHerderStep, textCap?: number): OrchestrationHerderStep {
 	const role = sanitizeLabel(step.role, 128);
 	const attempt = sanitizeNonNegInt(step.attempt);
 	const workerId = sanitizeLabel(step.workerId, 160);
 	const sessionId = sanitizeSafeId(step.sessionId);
-	const summary = clampOptUtf8(step.summary, MAX_STEP_SUMMARY_BYTES);
+	const summaryCap = textCap === undefined ? MAX_STEP_SUMMARY_BYTES : Math.min(textCap, MAX_STEP_SUMMARY_BYTES);
+	const summary = summaryCap > 0 ? clampOptUtf8(step.summary, summaryCap) : undefined;
 	const worktreeBranch = sanitizeLabel(step.worktreeBranch, 255);
 	return {
 		stepId: requireLabel(step.stepId, 160, "step"),
@@ -273,9 +245,10 @@ function sanitizeHerderStep(step: OrchestrationHerderStep): OrchestrationHerderS
 	};
 }
 
-function sanitizeHerderRun(run: OrchestrationHerderRun): OrchestrationHerderRun {
-	const goal = clampOptUtf8(run.goal, MAX_HERDER_DOC_BYTES);
-	const planSummary = clampOptUtf8(run.planSummary, MAX_HERDER_DOC_BYTES);
+function sanitizeHerderRun(run: OrchestrationHerderRun, textCap?: number): OrchestrationHerderRun {
+	const docCap = textCap === undefined ? MAX_HERDER_DOC_BYTES : Math.min(textCap, MAX_HERDER_DOC_BYTES);
+	const goal = docCap > 0 ? clampOptUtf8(run.goal, docCap) : undefined;
+	const planSummary = docCap > 0 ? clampOptUtf8(run.planSummary, docCap) : undefined;
 	const totalSteps = sanitizeNonNegInt(run.totalSteps);
 	let completedSteps = sanitizeNonNegInt(run.completedSteps);
 	if (completedSteps !== undefined && totalSteps !== undefined && completedSteps > totalSteps) {
@@ -291,26 +264,25 @@ function sanitizeHerderRun(run: OrchestrationHerderRun): OrchestrationHerderRun 
 		...(planSummary !== undefined ? { planSummary } : {}),
 		...(completedSteps !== undefined ? { completedSteps } : {}),
 		...(totalSteps !== undefined ? { totalSteps } : {}),
-		steps: run.steps.slice(0, MAX_HERDER_STEPS).map(sanitizeHerderStep),
+		steps: run.steps.slice(0, MAX_HERDER_STEPS).map((step) => sanitizeHerderStep(step, textCap)),
 	};
 }
 
-function sanitizeHerderRuns(runs: Iterable<OrchestrationHerderRun>): OrchestrationHerderRun[] {
-	let list = [...runs];
-	if (list.length > MAX_HERDER_RUNS) {
-		const active = list.filter((r) => r.running || r.launchActive);
-		const inactive = list.filter((r) => !r.running && !r.launchActive).reverse();
-		list = [...active, ...inactive].slice(0, MAX_HERDER_RUNS);
-	}
-	return list.map(sanitizeHerderRun);
+function selectHerderRuns(runs: Iterable<OrchestrationHerderRun>): OrchestrationHerderRun[] {
+	const list = [...runs];
+	if (list.length <= MAX_HERDER_RUNS) return list;
+	const active = list.filter((r) => r.running || r.launchActive);
+	const inactive = list.filter((r) => !r.running && !r.launchActive).reverse();
+	return [...active, ...inactive].slice(0, MAX_HERDER_RUNS);
 }
 
-function sanitizeCouncilAdvisor(advisor: OrchestrationCouncilAdvisor): OrchestrationCouncilAdvisor {
+function sanitizeCouncilAdvisor(advisor: OrchestrationCouncilAdvisor, textCap?: number): OrchestrationCouncilAdvisor {
 	const role = sanitizeLabel(advisor.role, 128);
 	const model = sanitizeLabel(advisor.model, 256);
 	const workerId = sanitizeLabel(advisor.workerId, 160);
 	const sessionId = sanitizeSafeId(advisor.sessionId);
-	const summary = clampOptUtf8(advisor.summary, MAX_ADVISOR_SUMMARY_BYTES);
+	const summaryCap = textCap === undefined ? MAX_ADVISOR_SUMMARY_BYTES : Math.min(textCap, MAX_ADVISOR_SUMMARY_BYTES);
+	const summary = summaryCap > 0 ? clampOptUtf8(advisor.summary, summaryCap) : undefined;
 	return {
 		advisorId: requireLabel(advisor.advisorId, 160, "advisor"),
 		label: requireLabel(advisor.label, 256, "Advisor"),
@@ -324,7 +296,7 @@ function sanitizeCouncilAdvisor(advisor: OrchestrationCouncilAdvisor): Orchestra
 	};
 }
 
-function sanitizeCouncil(council: OrchestrationCouncil): OrchestrationCouncil {
+function sanitizeCouncil(council: OrchestrationCouncil, textCap?: number): OrchestrationCouncil {
 	const phase = sanitizeLabel(council.phase, 128);
 	return {
 		councilId: requireSafeId(council.councilId, "council"),
@@ -332,94 +304,97 @@ function sanitizeCouncil(council: OrchestrationCouncil): OrchestrationCouncil {
 		status: requireLabel(council.status, 64, "running"),
 		running: Boolean(council.running),
 		...(phase !== undefined ? { phase } : {}),
-		advisors: council.advisors.slice(0, MAX_COUNCIL_ADVISORS).map(sanitizeCouncilAdvisor),
+		advisors: council.advisors.slice(0, MAX_COUNCIL_ADVISORS).map((adv) => sanitizeCouncilAdvisor(adv, textCap)),
 	};
 }
 
-function sanitizeCouncils(councils: Iterable<OrchestrationCouncil>): OrchestrationCouncil[] {
-	let list = [...councils];
-	if (list.length > MAX_COUNCILS) {
-		const active = list.filter((c) => c.running);
-		const inactive = list.filter((c) => !c.running).reverse();
-		list = [...active, ...inactive].slice(0, MAX_COUNCILS);
-	}
-	return list.map(sanitizeCouncil);
+function selectCouncils(councils: Iterable<OrchestrationCouncil>): OrchestrationCouncil[] {
+	const list = [...councils];
+	if (list.length <= MAX_COUNCILS) return list;
+	const active = list.filter((c) => c.running);
+	const inactive = list.filter((c) => !c.running).reverse();
+	return [...active, ...inactive].slice(0, MAX_COUNCILS);
 }
 
-function fitSnapshotBudget(snapshot: OrchestrationStateSnapshot): OrchestrationStateSnapshot {
-	if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= MAX_SNAPSHOT_BYTES) return snapshot;
-
-	const budgets = [16 * KiB, 4 * KiB, 1 * KiB, 256, 0];
-	for (const cap of budgets) {
-		for (const worker of snapshot.workers) {
-			if (worker.output !== undefined) {
-				if (cap === 0) delete worker.output;
-				else worker.output = clampUtf8(worker.output, cap);
-			}
-			if (worker.error !== undefined) {
-				if (cap === 0) worker.error = clampUtf8(worker.error, 256);
-				else worker.error = clampUtf8(worker.error, cap);
-			}
-			if (worker.description !== undefined) {
-				if (cap === 0) delete worker.description;
-				else worker.description = clampUtf8(worker.description, Math.min(cap, MAX_WORKER_DESCRIPTION_BYTES));
-			}
-			if (worker.worktree?.diffStat !== undefined) {
-				if (cap === 0) delete worker.worktree.diffStat;
-				else worker.worktree.diffStat = clampUtf8(worker.worktree.diffStat, cap);
-			}
-			if (cap === 0 && worker.worktree?.conflictFiles && worker.worktree.conflictFiles.length > 16) {
-				worker.worktree.conflictFiles = worker.worktree.conflictFiles.slice(0, 16);
-			}
-		}
-		for (const run of snapshot.herderRuns) {
-			if (run.goal !== undefined) {
-				if (cap === 0) delete run.goal;
-				else run.goal = clampUtf8(run.goal, cap);
-			}
-			if (run.planSummary !== undefined) {
-				if (cap === 0) delete run.planSummary;
-				else run.planSummary = clampUtf8(run.planSummary, cap);
-			}
-			for (const step of run.steps) {
-				if (step.summary !== undefined) {
-					if (cap === 0) delete step.summary;
-					else step.summary = clampUtf8(step.summary, cap);
-				}
-			}
-		}
-		for (const council of snapshot.councils) {
-			for (const advisor of council.advisors) {
-				if (advisor.summary !== undefined) {
-					if (cap === 0) delete advisor.summary;
-					else advisor.summary = clampUtf8(advisor.summary, cap);
-				}
-			}
-		}
-		for (const card of snapshot.board.cards) {
-			if (card.note !== undefined) {
-				if (cap === 0) delete card.note;
-				else card.note = clampUtf8(card.note, cap);
-			}
-		}
-		if (Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= MAX_SNAPSHOT_BYTES) return snapshot;
+function estimateRawTextBytes(
+	cards: readonly OrchestrationBoardCard[],
+	workers: ReadonlyArray<Readonly<OrchestrationWorker>>,
+	herderRuns: readonly OrchestrationHerderRun[],
+	councils: readonly OrchestrationCouncil[],
+): { textBytes: number; variableFields: number } {
+	let textBytes = 0;
+	let variableFields = 0;
+	const add = (value: string | undefined, fieldCap: number) => {
+		if (!value) return;
+		textBytes += Math.min(value.length * 2, fieldCap);
+		variableFields++;
+	};
+	for (const card of cards) add(card.note, MAX_CARD_NOTE_BYTES);
+	for (const worker of workers) {
+		add(worker.output, MAX_WORKER_OUTPUT_BYTES);
+		add(worker.error, MAX_WORKER_ERROR_BYTES);
+		add(worker.description, MAX_WORKER_DESCRIPTION_BYTES);
+		add(worker.worktree?.diffStat, MAX_WORKTREE_DIFFSTAT_BYTES);
 	}
-
-	// Final safety valve: drop oldest non-active entries from the tail until within wire limit.
-	while (Buffer.byteLength(JSON.stringify(snapshot), "utf8") > MAX_SNAPSHOT_BYTES) {
-		if (snapshot.workers.length > 0) {
-			snapshot.workers.pop();
-		} else if (snapshot.board.cards.length > 0) {
-			snapshot.board.cards.pop();
-		} else if (snapshot.herderRuns.length > 0) {
-			snapshot.herderRuns.pop();
-		} else if (snapshot.councils.length > 0) {
-			snapshot.councils.pop();
-		} else {
-			break;
+	for (const run of herderRuns) {
+		add(run.goal, MAX_HERDER_DOC_BYTES);
+		add(run.planSummary, MAX_HERDER_DOC_BYTES);
+		for (const step of run.steps.slice(0, MAX_HERDER_STEPS)) {
+			add(step.summary, MAX_STEP_SUMMARY_BYTES);
 		}
 	}
-	return snapshot;
+	for (const council of councils) {
+		for (const advisor of council.advisors.slice(0, MAX_COUNCIL_ADVISORS)) {
+			add(advisor.summary, MAX_ADVISOR_SUMMARY_BYTES);
+		}
+	}
+	return { textBytes, variableFields };
+}
+
+function chooseUpfrontTextCap(
+	availableBytes: number,
+	totalItems: number,
+	estimate: { textBytes: number; variableFields: number },
+): number | undefined {
+	const estimatedBase = totalItems * 320;
+	if (estimate.textBytes + estimatedBase <= availableBytes * 0.85) return undefined;
+	const textBudget = Math.max(0, availableBytes - estimatedBase);
+	if (estimate.variableFields === 0 || textBudget === 0) return 0;
+	const perField = Math.floor(textBudget / estimate.variableFields);
+	if (perField >= 16 * KiB) return 16 * KiB;
+	if (perField >= 4 * KiB) return 4 * KiB;
+	if (perField >= 1 * KiB) return 1 * KiB;
+	if (perField >= 256) return 256;
+	return 0;
+}
+
+function appendWithinBudget<T, R>(
+	items: readonly T[],
+	target: R[],
+	remainingRef: { remaining: number },
+	sanitizeItem: (item: T, cap?: number) => R,
+	initialCap: number | undefined,
+): void {
+	for (const item of items) {
+		const sepBytes = target.length > 0 ? 1 : 0;
+		const sanitized = sanitizeItem(item, initialCap);
+		const needed = Buffer.byteLength(JSON.stringify(sanitized), "utf8") + sepBytes;
+		if (needed <= remainingRef.remaining) {
+			target.push(sanitized);
+			remainingRef.remaining -= needed;
+			continue;
+		}
+		if (initialCap !== 0) {
+			const compact = sanitizeItem(item, 0);
+			const compactNeeded = Buffer.byteLength(JSON.stringify(compact), "utf8") + sepBytes;
+			if (compactNeeded <= remainingRef.remaining) {
+				target.push(compact);
+				remainingRef.remaining -= compactNeeded;
+				continue;
+			}
+		}
+		break;
+	}
 }
 
 export interface SessionControlHandlers {
@@ -427,6 +402,15 @@ export interface SessionControlHandlers {
 	clearBoard?: () => void;
 	stopHerder?: (runId: string, scope: OrchestrationHerderStopScope) => Promise<boolean> | boolean;
 	stopCouncil?: (councilId: string) => Promise<boolean> | boolean;
+}
+
+export interface OrchestrationKernelOptions {
+	snapshotThrottleMs?: number;
+}
+
+interface ActiveWorkerRef {
+	runId?: string;
+	councilId?: string;
 }
 
 interface SessionState {
@@ -437,6 +421,13 @@ interface SessionState {
 	herderRuns: Map<string, OrchestrationHerderRun>;
 	councils: Map<string, OrchestrationCouncil>;
 	handlers: SessionControlHandlers;
+	activeWorkers: Map<string, ActiveWorkerRef>;
+	activeWorkersByRun: Map<string, number>;
+	activeWorkersByCouncil: Map<string, number>;
+	activeRunIds: Set<string>;
+	activeCouncilIds: Set<string>;
+	activeCount: number;
+	flushTimer?: ReturnType<typeof setTimeout>;
 }
 
 function cloneBoard(board: OrchestrationBoard): OrchestrationBoard {
@@ -466,16 +457,29 @@ export class OrchestrationKernel {
 	readonly host: AgentHostContext;
 	readonly runtime: WorkerRuntime;
 	readonly bridge: OrchestrationHostBridge;
+	private readonly snapshotThrottleMs: number;
 	private readonly sessions = new Map<string, SessionState>();
 	private readonly listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
 	private disposeActiveDescendants?: () => void;
+	private totalActiveCount = 0;
 	private lastActiveTotal = 0;
 
-	constructor(runtime?: WorkerRuntime, host?: AgentHostContext) {
+	constructor(runtime?: WorkerRuntime, host?: AgentHostContext, options?: OrchestrationKernelOptions) {
 		this.host = host ?? runtime?.host ?? createAgentHostContext();
 		this.runtime = runtime ?? new WorkerRuntime({ host: this.host });
+		this.snapshotThrottleMs = Math.max(0, Math.floor(options?.snapshotThrottleMs ?? DEFAULT_SNAPSHOT_THROTTLE_MS));
 		this.runtime.subscribe((event) => {
-			this.touch(event.ownerSessionId);
+			const state = this.sessions.get(event.ownerSessionId);
+			if (!state) return;
+			const wasActive = state.activeWorkers.has(event.worker.id);
+			this.syncWorkerActiveState(state, event.worker);
+			const nowActive = state.activeWorkers.has(event.worker.id);
+			const immediate =
+				event.type === "started" ||
+				event.type === "settled" ||
+				wasActive !== nowActive ||
+				event.worker.status === "blocked";
+			this.touch(event.ownerSessionId, { immediate });
 		});
 
 		this.bridge = {
@@ -496,11 +500,58 @@ export class OrchestrationKernel {
 
 	/** Resets state (intended for test isolation). */
 	reset(): void {
+		for (const state of this.sessions.values()) {
+			if (state.flushTimer !== undefined) clearTimeout(state.flushTimer);
+		}
 		this.sessions.clear();
 		this.listeners.clear();
+		this.totalActiveCount = 0;
 		this.lastActiveTotal = 0;
 		this.registerHostIntegrations();
 		this.host.activeDescendants.notify();
+	}
+
+	private adjustRefCount(map: Map<string, number>, key: string | undefined, delta: number): void {
+		if (!key) return;
+		const next = (map.get(key) ?? 0) + delta;
+		if (next <= 0) map.delete(key);
+		else map.set(key, next);
+	}
+
+	private recomputeSessionActiveCount(state: SessionState): void {
+		let next = state.activeWorkers.size;
+		for (const runId of state.activeRunIds) {
+			if ((state.activeWorkersByRun.get(runId) ?? 0) === 0) next++;
+		}
+		for (const councilId of state.activeCouncilIds) {
+			if ((state.activeWorkersByCouncil.get(councilId) ?? 0) === 0) next++;
+		}
+		const delta = next - state.activeCount;
+		if (delta !== 0) {
+			state.activeCount = next;
+			this.totalActiveCount += delta;
+		}
+	}
+
+	private syncWorkerActiveState(state: SessionState, worker: Readonly<OrchestrationWorker>): void {
+		const prev = state.activeWorkers.get(worker.id);
+		const isActive = isOrchestrationWorkerActive(worker.status);
+		if (isActive) {
+			if (prev) {
+				if (prev.runId === worker.runId && prev.councilId === worker.councilId) return;
+				this.adjustRefCount(state.activeWorkersByRun, prev.runId, -1);
+				this.adjustRefCount(state.activeWorkersByCouncil, prev.councilId, -1);
+			}
+			state.activeWorkers.set(worker.id, { runId: worker.runId, councilId: worker.councilId });
+			this.adjustRefCount(state.activeWorkersByRun, worker.runId, 1);
+			this.adjustRefCount(state.activeWorkersByCouncil, worker.councilId, 1);
+			this.recomputeSessionActiveCount(state);
+		} else if (prev) {
+			state.activeWorkers.delete(worker.id);
+			this.adjustRefCount(state.activeWorkersByRun, prev.runId, -1);
+			this.adjustRefCount(state.activeWorkersByCouncil, prev.councilId, -1);
+			this.recomputeSessionActiveCount(state);
+		}
 	}
 
 	ensureSession(sessionId: string): SessionState {
@@ -516,8 +567,20 @@ export class OrchestrationKernel {
 				herderRuns: new Map(),
 				councils: new Map(),
 				handlers: {},
+				activeWorkers: new Map(),
+				activeWorkersByRun: new Map(),
+				activeWorkersByCouncil: new Map(),
+				activeRunIds: new Set(),
+				activeCouncilIds: new Set(),
+				activeCount: 0,
 			};
 			this.sessions.set(sessionId, state);
+			this.runtime.forEachWorker(sessionId, (worker) => {
+				if (isOrchestrationWorkerActive(worker.status)) {
+					this.syncWorkerActiveState(state!, worker);
+				}
+			});
+			this.syncActiveDescendants();
 		}
 		return state;
 	}
@@ -528,7 +591,12 @@ export class OrchestrationKernel {
 	}
 
 	removeSession(sessionId: string): void {
-		this.sessions.delete(sessionId);
+		const state = this.sessions.get(sessionId);
+		if (state) {
+			if (state.flushTimer !== undefined) clearTimeout(state.flushTimer);
+			this.totalActiveCount = Math.max(0, this.totalActiveCount - state.activeCount);
+			this.sessions.delete(sessionId);
+		}
 		this.syncActiveDescendants();
 	}
 
@@ -536,52 +604,93 @@ export class OrchestrationKernel {
 		const state = this.ensureSession(sessionId);
 		if (state.swarmActive === active) return;
 		state.swarmActive = active;
-		this.touch(sessionId);
+		this.touch(sessionId, { immediate: true });
 	}
 
 	setBoard(sessionId: string, board: OrchestrationBoard): void {
 		const state = this.ensureSession(sessionId);
 		state.board = cloneBoard(board);
-		this.touch(sessionId);
+		this.touch(sessionId, { immediate: true });
 	}
 
 	upsertHerderRun(sessionId: string, run: OrchestrationHerderRun): void {
 		const state = this.ensureSession(sessionId);
+		const wasActive = state.activeRunIds.has(run.runId);
+		const isActive = Boolean(run.running || run.launchActive);
 		state.herderRuns.set(run.runId, cloneHerderRun(run));
-		this.touch(sessionId);
+		if (isActive) state.activeRunIds.add(run.runId);
+		else state.activeRunIds.delete(run.runId);
+		this.recomputeSessionActiveCount(state);
+		this.touch(sessionId, { immediate: !isActive || wasActive !== isActive });
 	}
 
 	removeHerderRun(sessionId: string, runId: string): void {
 		const state = this.sessions.get(sessionId);
 		if (!state?.herderRuns.delete(runId)) return;
-		this.touch(sessionId);
+		state.activeRunIds.delete(runId);
+		this.recomputeSessionActiveCount(state);
+		this.touch(sessionId, { immediate: true });
 	}
 
 	upsertCouncil(sessionId: string, council: OrchestrationCouncil): void {
 		const state = this.ensureSession(sessionId);
+		const wasActive = state.activeCouncilIds.has(council.councilId);
+		const isActive = Boolean(council.running);
 		state.councils.set(council.councilId, cloneCouncil(council));
-		this.touch(sessionId);
+		if (isActive) state.activeCouncilIds.add(council.councilId);
+		else state.activeCouncilIds.delete(council.councilId);
+		this.recomputeSessionActiveCount(state);
+		this.touch(sessionId, { immediate: !isActive || wasActive !== isActive });
 	}
 
 	removeCouncil(sessionId: string, councilId: string): void {
 		const state = this.sessions.get(sessionId);
 		if (!state?.councils.delete(councilId)) return;
-		this.touch(sessionId);
+		state.activeCouncilIds.delete(councilId);
+		this.recomputeSessionActiveCount(state);
+		this.touch(sessionId, { immediate: true });
 	}
 
 	getSnapshot(sessionId: string): OrchestrationStateSnapshot | undefined {
 		const state = this.sessions.get(sessionId);
 		if (!state) return undefined;
-		return fitSnapshotBudget({
+
+		const rawWorkers: Readonly<OrchestrationWorker>[] = [];
+		this.runtime.forEachWorker(sessionId, (worker) => rawWorkers.push(worker));
+		const selectedWorkers = selectWorkers(rawWorkers);
+		const selectedCards = selectBoardCards(state.board);
+		const selectedRuns = selectHerderRuns(state.herderRuns.values());
+		const selectedCouncils = selectCouncils(state.councils.values());
+
+		const boardSessionId = sanitizeSafeId(state.board.sessionId);
+		const boardUpdatedAt = sanitizeNonNegInt(state.board.updatedAt);
+		const snapshot: OrchestrationStateSnapshot = {
 			version: 1,
 			sessionId: requireSafeId(state.sessionId, "session"),
 			updatedAt: sanitizeNonNegInt(state.updatedAt) ?? Date.now(),
 			swarmActive: Boolean(state.swarmActive),
-			board: sanitizeBoard(state.board),
-			workers: sanitizeWorkers(this.runtime.listWorkers(sessionId)),
-			herderRuns: sanitizeHerderRuns(state.herderRuns.values()),
-			councils: sanitizeCouncils(state.councils.values()),
-		});
+			board: {
+				version: 1,
+				...(boardSessionId !== undefined ? { sessionId: boardSessionId } : {}),
+				...(boardUpdatedAt !== undefined ? { updatedAt: boardUpdatedAt } : {}),
+				cards: [],
+			},
+			workers: [],
+			herderRuns: [],
+			councils: [],
+		};
+
+		const shellBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+		const remainingRef = { remaining: Math.max(0, MAX_SNAPSHOT_BYTES - shellBytes) };
+		const totalItems = selectedWorkers.length + selectedCards.length + selectedRuns.length + selectedCouncils.length;
+		const estimate = estimateRawTextBytes(selectedCards, selectedWorkers, selectedRuns, selectedCouncils);
+		const initialCap = chooseUpfrontTextCap(remainingRef.remaining, totalItems, estimate);
+
+		appendWithinBudget(selectedWorkers, snapshot.workers, remainingRef, sanitizeWorker, initialCap);
+		appendWithinBudget(selectedCards, snapshot.board.cards, remainingRef, sanitizeBoardCard, initialCap);
+		appendWithinBudget(selectedRuns, snapshot.herderRuns, remainingRef, sanitizeHerderRun, initialCap);
+		appendWithinBudget(selectedCouncils, snapshot.councils, remainingRef, sanitizeCouncil, initialCap);
+		return snapshot;
 	}
 
 	subscribe(listener: (snapshot: OrchestrationStateSnapshot) => void): () => void {
@@ -592,26 +701,10 @@ export class OrchestrationKernel {
 	}
 
 	countActive(sessionId?: string): number {
-		const countSession = (state: SessionState): number =>
-			countActiveOrchestrationItems({
-				version: 1,
-				sessionId: state.sessionId,
-				updatedAt: state.updatedAt,
-				swarmActive: state.swarmActive,
-				board: state.board,
-				workers: this.runtime.listWorkers(state.sessionId),
-				herderRuns: [...state.herderRuns.values()],
-				councils: [...state.councils.values()],
-			});
 		if (sessionId !== undefined) {
-			const state = this.sessions.get(sessionId);
-			return state ? countSession(state) : 0;
+			return this.sessions.get(sessionId)?.activeCount ?? 0;
 		}
-		let total = 0;
-		for (const state of this.sessions.values()) {
-			total += countSession(state);
-		}
-		return total;
+		return this.totalActiveCount;
 	}
 
 	async dispatchCommand(sessionId: string, command: OrchestrationControlCommand): Promise<OrchestrationCommandResult> {
@@ -745,11 +838,7 @@ export class OrchestrationKernel {
 		}
 	}
 
-	private touch(sessionId: string): void {
-		const state = this.sessions.get(sessionId);
-		if (!state) return;
-		state.updatedAt = Math.max(Date.now(), state.updatedAt + 1);
-		this.syncActiveDescendants();
+	private broadcastSnapshot(sessionId: string): void {
 		if (this.listeners.size === 0) return;
 		const snapshot = this.getSnapshot(sessionId);
 		if (!snapshot) return;
@@ -762,8 +851,33 @@ export class OrchestrationKernel {
 		}
 	}
 
+	private touch(sessionId: string, options?: { immediate?: boolean }): void {
+		const state = this.sessions.get(sessionId);
+		if (!state) return;
+		state.updatedAt = Math.max(Date.now(), state.updatedAt + 1);
+		this.syncActiveDescendants();
+		if (this.listeners.size === 0) return;
+		if (options?.immediate !== false || this.snapshotThrottleMs <= 0) {
+			if (state.flushTimer !== undefined) {
+				clearTimeout(state.flushTimer);
+				state.flushTimer = undefined;
+			}
+			this.broadcastSnapshot(sessionId);
+			return;
+		}
+		if (state.flushTimer === undefined) {
+			state.flushTimer = setTimeout(() => {
+				state.flushTimer = undefined;
+				if (this.sessions.has(sessionId) && this.listeners.size > 0) {
+					this.broadcastSnapshot(sessionId);
+				}
+			}, this.snapshotThrottleMs);
+			state.flushTimer.unref?.();
+		}
+	}
+
 	private syncActiveDescendants(): void {
-		const next = this.countActive();
+		const next = this.totalActiveCount;
 		if (next !== this.lastActiveTotal) {
 			this.lastActiveTotal = next;
 			this.host.activeDescendants.notify();

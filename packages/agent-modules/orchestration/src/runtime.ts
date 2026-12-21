@@ -43,6 +43,7 @@ import {
 	structuredReminder,
 } from "./structured.ts";
 import {
+	clampUtf8,
 	classifyProviderError,
 	clip,
 	type ExecuteSessionContext,
@@ -65,7 +66,7 @@ import {
 	type WorkerSpawnRequest,
 	type WorkerUsage,
 } from "./types.ts";
-import { acquireWorkerWorktree, finalizeWorkerWorktree, type WorkerWorktreeLease } from "./worktree.ts";
+import { acquireWorkerWorktree, type FinalizeWorkerWorktreeOptions, finalizeWorkerWorktree, type WorkerWorktreeLease } from "./worktree.ts";
 
 type Model = NonNullable<CreateAgentSessionOptions["model"]>;
 type Settings = ReturnType<SettingsManager["getGlobalSettings"]>;
@@ -73,6 +74,12 @@ type Settings = ReturnType<SettingsManager["getGlobalSettings"]>;
 const SHUTDOWN_TIMEOUT_MS = 3_000;
 const ABORT_GRACE_MS = 5_000;
 const DEFAULT_MAX_DEPTH = 2;
+const DEFAULT_MAX_CONCURRENT_WORKERS = 8;
+const DEFAULT_MAX_SETTLED_RECORDS = 200;
+const DEFAULT_MAX_RETAINED_SESSIONS = 4;
+const DEFAULT_RETAINED_SESSION_TTL_MS = 90_000;
+const MAX_STORED_WORKER_OUTPUT_BYTES = 64 * 1024;
+const MAX_STORED_WORKER_ERROR_BYTES = 16 * 1024;
 const CHILD_SETTINGS_KEYS: (keyof Settings)[] = [
 	"defaultProvider",
 	"defaultModel",
@@ -95,11 +102,39 @@ export type WorkerLifecycleEvent =
 
 export interface WorkerRuntimeOptions {
 	maxDepth?: number;
+	/** Max concurrently executing workers per nesting depth (prevents OOM bursts without deadlocking nested workers). */
+	maxConcurrentWorkers?: number;
+	/** Max settled worker records retained in memory (ring/FIFO eviction). */
+	maxSettledRecords?: number;
+	/** Max live in-memory child sessions retained when no disk sessionFile exists (LRU eviction). */
+	maxRetainedSessions?: number;
+	/** Idle TTL (ms) before a retained in-memory child session is evicted and shut down. */
+	retainedSessionTtlMs?: number;
 	host?: AgentHostContext;
 	executor?: WorkerSessionExecutor;
 	/** Optional custom worktree handlers for deterministic unit testing. */
-	acquireWorktree?: (repoCwd: string, workerId: string) => WorkerWorktreeLease;
-	finalizeWorktree?: typeof finalizeWorkerWorktree;
+	acquireWorktree?: (repoCwd: string, workerId: string) => WorkerWorktreeLease | Promise<WorkerWorktreeLease>;
+	finalizeWorktree?: (
+		lease: WorkerWorktreeLease,
+		options: FinalizeWorkerWorktreeOptions,
+	) => OrchestrationWorkerWorktree | Promise<OrchestrationWorkerWorktree>;
+}
+
+interface SemaphoreWaiter {
+	resolve: () => void;
+	reject: (error: Error) => void;
+	signal: AbortSignal;
+	onAbort: () => void;
+}
+
+interface DepthSemaphoreSlot {
+	active: number;
+	waiters: SemaphoreWaiter[];
+}
+
+interface RetainedSessionEntry {
+	session: AgentSession;
+	timer: ReturnType<typeof setTimeout>;
 }
 
 export interface ResumeWorkerOptions {
@@ -367,22 +402,180 @@ function cloneWorker(w: OrchestrationWorker): OrchestrationWorker {
 
 export class WorkerRuntime {
 	readonly maxDepth: number;
+	readonly maxConcurrentWorkers: number;
+	readonly maxSettledRecords: number;
+	readonly maxRetainedSessions: number;
+	readonly retainedSessionTtlMs: number;
 	readonly host?: AgentHostContext;
 	private readonly records = new Map<string, WorkerRecord>();
+	private readonly recordsBySession = new Map<string, Set<string>>();
+	private readonly settledOrder = new Set<string>();
+	private readonly retainedSessions = new Map<string, RetainedSessionEntry>();
+	private readonly depthSemaphores = new Map<number, DepthSemaphoreSlot>();
 	private readonly listeners = new Set<(event: WorkerLifecycleEvent) => void>();
 	private readonly channels = new Map<string, SessionNotificationChannel>();
 	private executor: WorkerSessionExecutor;
-	private readonly acquireWorktreeFn: (repoCwd: string, workerId: string) => WorkerWorktreeLease;
-	private readonly finalizeWorktreeFn: typeof finalizeWorkerWorktree;
+	private readonly acquireWorktreeFn: (repoCwd: string, workerId: string) => WorkerWorktreeLease | Promise<WorkerWorktreeLease>;
+	private readonly finalizeWorktreeFn: (
+		lease: WorkerWorktreeLease,
+		options: FinalizeWorkerWorktreeOptions,
+	) => OrchestrationWorkerWorktree | Promise<OrchestrationWorkerWorktree>;
 	private blockedChecker?: (workerId: string) => boolean;
 	private seq = 0;
 
 	constructor(options: WorkerRuntimeOptions = {}) {
 		this.maxDepth = options.maxDepth ?? DEFAULT_MAX_DEPTH;
+		this.maxConcurrentWorkers = Math.max(1, Math.floor(options.maxConcurrentWorkers ?? DEFAULT_MAX_CONCURRENT_WORKERS));
+		this.maxSettledRecords = Math.max(1, Math.floor(options.maxSettledRecords ?? DEFAULT_MAX_SETTLED_RECORDS));
+		this.maxRetainedSessions = Math.max(0, Math.floor(options.maxRetainedSessions ?? DEFAULT_MAX_RETAINED_SESSIONS));
+		this.retainedSessionTtlMs = Math.max(0, Math.floor(options.retainedSessionTtlMs ?? DEFAULT_RETAINED_SESSION_TTL_MS));
 		this.host = options.host;
 		this.executor = options.executor ?? ((ctx) => this.executePiSession(ctx));
 		this.acquireWorktreeFn = options.acquireWorktree ?? acquireWorkerWorktree;
 		this.finalizeWorktreeFn = options.finalizeWorktree ?? finalizeWorkerWorktree;
+	}
+
+	private tryAcquireSlot(depth: number): boolean {
+		let slot = this.depthSemaphores.get(depth);
+		if (!slot) {
+			slot = { active: 0, waiters: [] };
+			this.depthSemaphores.set(depth, slot);
+		}
+		if (slot.active < this.maxConcurrentWorkers) {
+			slot.active++;
+			return true;
+		}
+		return false;
+	}
+
+	private acquireSlot(depth: number, signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.reject(new WorkerExecutionError("fatal", "aborted"));
+		if (this.tryAcquireSlot(depth)) return Promise.resolve();
+		let slot = this.depthSemaphores.get(depth);
+		if (!slot) {
+			slot = { active: 0, waiters: [] };
+			this.depthSemaphores.set(depth, slot);
+		}
+		const targetSlot = slot;
+		return new Promise<void>((resolvePromise, rejectPromise) => {
+			const waiter: SemaphoreWaiter = {
+				resolve: resolvePromise,
+				reject: rejectPromise,
+				signal,
+				onAbort: () => {
+					const idx = targetSlot.waiters.indexOf(waiter);
+					if (idx >= 0) targetSlot.waiters.splice(idx, 1);
+					if (targetSlot.active === 0 && targetSlot.waiters.length === 0) {
+						this.depthSemaphores.delete(depth);
+					}
+					rejectPromise(new WorkerExecutionError("fatal", "aborted"));
+				},
+			};
+			signal.addEventListener("abort", waiter.onAbort, { once: true });
+			targetSlot.waiters.push(waiter);
+		});
+	}
+
+	private releaseSlot(depth: number): void {
+		const slot = this.depthSemaphores.get(depth);
+		if (!slot) return;
+		while (slot.waiters.length > 0) {
+			const next = slot.waiters.shift()!;
+			next.signal.removeEventListener("abort", next.onAbort);
+			if (next.signal.aborted) continue;
+			next.resolve();
+			return;
+		}
+		slot.active = Math.max(0, slot.active - 1);
+		if (slot.active === 0 && slot.waiters.length === 0) {
+			this.depthSemaphores.delete(depth);
+		}
+	}
+
+	private indexRecord(record: WorkerRecord): void {
+		this.records.set(record.worker.id, record);
+		let set = this.recordsBySession.get(record.ownerSessionId);
+		if (!set) {
+			set = new Set();
+			this.recordsBySession.set(record.ownerSessionId, set);
+		}
+		set.add(record.worker.id);
+	}
+
+	private unindexRecord(workerId: string): WorkerRecord | undefined {
+		const rec = this.records.get(workerId);
+		if (!rec) return undefined;
+		this.records.delete(workerId);
+		this.settledOrder.delete(workerId);
+		const set = this.recordsBySession.get(rec.ownerSessionId);
+		if (set) {
+			set.delete(workerId);
+			if (set.size === 0) this.recordsBySession.delete(rec.ownerSessionId);
+		}
+		return rec;
+	}
+
+	private takeRetainedSession(workerId: string): AgentSession | undefined {
+		const entry = this.retainedSessions.get(workerId);
+		if (!entry) return undefined;
+		clearTimeout(entry.timer);
+		this.retainedSessions.delete(workerId);
+		return entry.session;
+	}
+
+	private async retainIdleSession(record: WorkerRecord, session: AgentSession): Promise<void> {
+		const workerId = record.worker.id;
+		this.takeRetainedSession(workerId);
+		if (this.maxRetainedSessions <= 0 || this.retainedSessionTtlMs <= 0) {
+			record.liveSession = undefined;
+			await shutdownSession(session);
+			return;
+		}
+		record.liveSession = session;
+		const timer = setTimeout(() => {
+			const entry = this.retainedSessions.get(workerId);
+			if (!entry || entry.session !== session) return;
+			this.retainedSessions.delete(workerId);
+			if (record.liveSession === session && !isOrchestrationWorkerActive(record.worker.status)) {
+				record.liveSession = undefined;
+				void shutdownSession(session);
+			}
+		}, this.retainedSessionTtlMs);
+		timer.unref?.();
+		this.retainedSessions.set(workerId, { session, timer });
+
+		const evictions: Promise<void>[] = [];
+		while (this.retainedSessions.size > this.maxRetainedSessions) {
+			let oldestId: string | undefined;
+			for (const candidateId of this.retainedSessions.keys()) {
+				if (candidateId !== workerId) {
+					oldestId = candidateId;
+					break;
+				}
+			}
+			if (oldestId === undefined) break;
+			const evictedSession = this.takeRetainedSession(oldestId);
+			const evictedRec = this.records.get(oldestId);
+			if (evictedRec && evictedRec.liveSession === evictedSession) {
+				evictedRec.liveSession = undefined;
+			}
+			if (evictedSession) evictions.push(shutdownSession(evictedSession));
+		}
+		if (evictions.length > 0) await Promise.allSettled(evictions);
+	}
+
+	private evictSettledRecordsIfNeeded(): void {
+		while (this.settledOrder.size > this.maxSettledRecords) {
+			const oldestId = this.settledOrder.values().next().value;
+			if (oldestId === undefined) break;
+			this.settledOrder.delete(oldestId);
+			const rec = this.records.get(oldestId);
+			if (!rec || isOrchestrationWorkerActive(rec.worker.status)) continue;
+			const retained = this.takeRetainedSession(oldestId) ?? rec.liveSession;
+			rec.liveSession = undefined;
+			this.unindexRecord(oldestId);
+			if (retained) void shutdownSession(retained);
+		}
 	}
 
 	/** Registers a predicate that reports whether `workerId` marked itself blocked (e.g. via Swarm board). */
@@ -485,10 +678,28 @@ export class WorkerRuntime {
 		return this.records.get(workerId);
 	}
 
+	/** Iterates live worker views for `ownerSessionId` without intermediate cloning. */
+	forEachWorker(ownerSessionId: string, fn: (worker: Readonly<OrchestrationWorker>) => void): void {
+		const ids = this.recordsBySession.get(ownerSessionId);
+		if (!ids) return;
+		for (const id of ids) {
+			const rec = this.records.get(id);
+			if (rec) fn(rec.worker);
+		}
+	}
+
 	listWorkers(ownerSessionId?: string): OrchestrationWorker[] {
 		const out: OrchestrationWorker[] = [];
+		if (ownerSessionId !== undefined) {
+			const ids = this.recordsBySession.get(ownerSessionId);
+			if (!ids) return out;
+			for (const id of ids) {
+				const rec = this.records.get(id);
+				if (rec) out.push(cloneWorker(rec.worker));
+			}
+			return out;
+		}
 		for (const rec of this.records.values()) {
-			if (ownerSessionId !== undefined && rec.ownerSessionId !== ownerSessionId) continue;
 			out.push(cloneWorker(rec.worker));
 		}
 		return out;
@@ -496,8 +707,16 @@ export class WorkerRuntime {
 
 	countActive(ownerSessionId?: string): number {
 		let count = 0;
+		if (ownerSessionId !== undefined) {
+			const ids = this.recordsBySession.get(ownerSessionId);
+			if (!ids) return 0;
+			for (const id of ids) {
+				const rec = this.records.get(id);
+				if (rec && isOrchestrationWorkerActive(rec.worker.status)) count++;
+			}
+			return count;
+		}
 		for (const rec of this.records.values()) {
-			if (ownerSessionId !== undefined && rec.ownerSessionId !== ownerSessionId) continue;
 			if (isOrchestrationWorkerActive(rec.worker.status)) count++;
 		}
 		return count;
@@ -531,13 +750,14 @@ export class WorkerRuntime {
 		const executionId = `exec-${randomUUID().slice(0, 8)}`;
 		const now = Date.now();
 
+		const hasSlotNow = this.tryAcquireSlot(depth);
 		const worker: OrchestrationWorker = {
 			id: workerId,
 			...(request.parentWorkerId ? { parentId: request.parentWorkerId } : {}),
 			kind: request.kind,
 			role: roleDef.name,
 			...(request.description ? { description: request.description } : {}),
-			status: "running",
+			status: hasSlotNow ? "running" : "queued",
 			...(effectiveModel ? { model: effectiveModel } : {}),
 			...(request.cardId ? { cardId: request.cardId } : {}),
 			...(request.runId ? { runId: request.runId } : {}),
@@ -556,7 +776,9 @@ export class WorkerRuntime {
 			cwd: request.cwd,
 			agentDir,
 			sessionDir: request.sessionDir,
-			retainSession: request.retainSession ?? (request.kind === "agent" || request.kind === "swarm"),
+			retainSession:
+				request.retainSession ??
+				(!request.ownerSessionFile && !request.sessionDir && (request.kind === "agent" || request.kind === "swarm")),
 			notifyParent: request.notifyParent ?? Boolean(request.background),
 			pendingSteers: [],
 			usage: { input: 0, output: 0 },
@@ -566,7 +788,7 @@ export class WorkerRuntime {
 			roleDefinition: roleDef,
 		};
 
-		this.records.set(workerId, record);
+		this.indexRecord(record);
 
 		const normalizedRequest: WorkerSpawnRequest = {
 			...request,
@@ -576,7 +798,7 @@ export class WorkerRuntime {
 			...(effectiveModel ? { model: effectiveModel } : {}),
 		};
 
-		const promise = this.runExecution(record, normalizedRequest, executionId, undefined);
+		const promise = this.runExecution(record, normalizedRequest, executionId, undefined, hasSlotNow);
 		record.activePromise = promise;
 		return { workerId, executionId, promise };
 	}
@@ -592,13 +814,18 @@ export class WorkerRuntime {
 			throw new Error(`Model overrides are not permitted on pinned council role "${record.roleDefinition.name}".`);
 		}
 
+		const retainedSession = this.takeRetainedSession(workerId) ?? record.liveSession;
+		this.settledOrder.delete(workerId);
+		const hasSlotNow = this.tryAcquireSlot(record.depth);
+
 		const executionId = `exec-${randomUUID().slice(0, 8)}`;
 		const now = Date.now();
 		record.executionId = executionId;
 		record.retainSession = options.retainSession ?? record.retainSession;
 		record.notifyParent = options.notifyParent ?? Boolean(options.background);
 		record.pendingSteers = [];
-		record.worker.status = "running";
+		record.parentCtx = options.parentCtx ?? record.parentCtx;
+		record.worker.status = hasSlotNow ? "running" : "queued";
 		record.worker.error = undefined;
 		record.worker.finishedAt = undefined;
 		record.worker.activeTool = undefined;
@@ -631,10 +858,16 @@ export class WorkerRuntime {
 			modelRuntime: record.modelRuntime,
 		};
 
-		const promise = this.runExecution(record, request, executionId, {
-			session: record.liveSession,
-			sessionFile: record.worker.sessionFile,
-		});
+		const promise = this.runExecution(
+			record,
+			request,
+			executionId,
+			{
+				session: retainedSession,
+				sessionFile: record.worker.sessionFile,
+			},
+			hasSlotNow,
+		);
 		record.activePromise = promise;
 		return { workerId, executionId, promise };
 	}
@@ -747,20 +980,21 @@ export class WorkerRuntime {
 
 	/** Stops and disposes all workers owned by `ownerSessionId` (called on session shutdown). */
 	async disposeSession(ownerSessionId: string): Promise<void> {
-		const ids = [...this.records.values()].filter((r) => r.ownerSessionId === ownerSessionId).map((r) => r.worker.id);
+		const ids = [...(this.recordsBySession.get(ownerSessionId) ?? [])];
 		for (const id of ids) {
 			this.stop(id, "Session shutdown");
 		}
 		const disposals: Promise<void>[] = [];
 		for (const id of ids) {
-			const rec = this.records.get(id);
-			if (!rec) continue;
-			if (rec.liveSession) {
-				const sess = rec.liveSession;
+			const rec = this.unindexRecord(id);
+			const retained = this.takeRetainedSession(id);
+			const sess = retained ?? rec?.liveSession;
+			if (rec) {
 				rec.liveSession = undefined;
-				disposals.push(shutdownSession(sess));
+				rec.parentCtx = undefined;
+				rec.data = undefined;
 			}
-			this.records.delete(id);
+			if (sess) disposals.push(shutdownSession(sess));
 		}
 		const channel = this.channels.get(ownerSessionId);
 		if (channel) {
@@ -772,10 +1006,11 @@ export class WorkerRuntime {
 
 	/** Disposes retained session for a worker once no longer needed (e.g. after Council finishes). */
 	async releaseSession(workerId: string): Promise<void> {
+		const retained = this.takeRetainedSession(workerId);
 		const rec = this.records.get(workerId);
-		if (!rec?.liveSession) return;
-		const sess = rec.liveSession;
-		rec.liveSession = undefined;
+		const sess = retained ?? rec?.liveSession;
+		if (rec) rec.liveSession = undefined;
+		if (!sess) return;
 		await shutdownSession(sess);
 	}
 
@@ -802,6 +1037,7 @@ export class WorkerRuntime {
 		request: WorkerSpawnRequest,
 		executionId: string,
 		resumeInfo: { session?: AgentSession; sessionFile?: string } | undefined,
+		preAcquiredSlot: boolean,
 	): Promise<WorkerExecutionResult> {
 		const startedAt = Date.now();
 		const abortController = new AbortController();
@@ -813,12 +1049,35 @@ export class WorkerRuntime {
 			else request.signal.addEventListener("abort", onParentAbort, { once: true });
 		}
 
+		let holdsSlot = preAcquiredSlot;
 		let worktreeLease: WorkerWorktreeLease | undefined;
 		let effectiveCwd = request.cwd;
 
 		try {
+			this.emit({
+				type: "started",
+				ownerSessionId: record.ownerSessionId,
+				worker: cloneWorker(record.worker),
+				executionId,
+			});
+
+			if (!holdsSlot) {
+				await this.acquireSlot(record.depth, abortController.signal);
+				holdsSlot = true;
+				if (record.worker.status === "queued") {
+					record.worker.status = "running";
+					record.worker.updatedAt = Date.now();
+					this.emit({
+						type: "updated",
+						ownerSessionId: record.ownerSessionId,
+						worker: cloneWorker(record.worker),
+						executionId,
+					});
+				}
+			}
+
 			if (!resumeInfo && request.isolation === "worktree") {
-				worktreeLease = this.acquireWorktreeFn(request.cwd, record.worker.id);
+				worktreeLease = await this.acquireWorktreeFn(request.cwd, record.worker.id);
 				effectiveCwd = worktreeLease.path;
 				record.cwd = effectiveCwd;
 				record.worktreeRepoCwd = request.cwd;
@@ -828,14 +1087,14 @@ export class WorkerRuntime {
 					baseHead: worktreeLease.baseHead,
 					status: "active",
 				};
+				record.worker.updatedAt = Date.now();
+				this.emit({
+					type: "updated",
+					ownerSessionId: record.ownerSessionId,
+					worker: cloneWorker(record.worker),
+					executionId,
+				});
 			}
-
-			this.emit({
-				type: "started",
-				ownerSessionId: record.ownerSessionId,
-				worker: cloneWorker(record.worker),
-				executionId,
-			});
 
 			const execResult = await this.executor({
 				workerId: record.worker.id,
@@ -894,9 +1153,13 @@ export class WorkerRuntime {
 					/^###\s*Status\s*\r?\n\s*BLOCKED\b/im.test(execResult.text));
 			const finalStatus: OrchestrationWorkerStatus = wasAborted ? "stopped" : wasBlocked ? "blocked" : "done";
 			record.worker.status = finalStatus;
-			record.worker.output = execResult.text;
+			record.worker.output = clampUtf8(execResult.text, MAX_STORED_WORKER_OUTPUT_BYTES);
+			if (record.worker.error !== undefined) {
+				record.worker.error = clampUtf8(record.worker.error, MAX_STORED_WORKER_ERROR_BYTES);
+			}
 			record.worker.activeTool = undefined;
-			record.data = execResult.data;
+			record.data = undefined;
+			record.parentCtx = undefined;
 			record.usage = {
 				input: record.usage.input + execResult.usage.input,
 				output: record.usage.output + execResult.usage.output,
@@ -907,19 +1170,22 @@ export class WorkerRuntime {
 			if (execResult.sessionId) record.worker.sessionId = execResult.sessionId;
 			if (execResult.sessionFile) record.worker.sessionFile = execResult.sessionFile;
 
-			if (execResult.session) {
-				if (record.retainSession && !wasAborted) {
-					record.liveSession = execResult.session;
+			const liveSession = execResult.session ?? record.liveSession;
+			if (liveSession) {
+				const canReopenFromDisk = Boolean(record.worker.sessionFile && existsSync(record.worker.sessionFile));
+				if (record.retainSession && !wasAborted && !canReopenFromDisk) {
+					await this.retainIdleSession(record, liveSession);
 				} else {
+					this.takeRetainedSession(record.worker.id);
 					record.liveSession = undefined;
 					request.onLiveSession?.(undefined);
-					await shutdownSession(execResult.session);
+					await shutdownSession(liveSession);
 				}
 			}
 
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
 			if (worktreeLease) {
-				worktreeResult = this.finalizeWorktreeFn(worktreeLease, {
+				worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
 					succeeded: finalStatus === "done",
 					proposeOnly: this.host?.proposeOnly,
 				});
@@ -954,21 +1220,23 @@ export class WorkerRuntime {
 			const finalStatus: OrchestrationWorkerStatus = aborted ? "stopped" : "failed";
 
 			record.worker.status = finalStatus;
-			record.worker.error = errMsg;
+			record.worker.error = clampUtf8(errMsg, MAX_STORED_WORKER_ERROR_BYTES);
 			record.worker.activeTool = undefined;
 			record.errorClass = errClass;
+			record.data = undefined;
+			record.parentCtx = undefined;
 
-			if (record.liveSession) {
-				const sess = record.liveSession;
+			const liveSession = this.takeRetainedSession(record.worker.id) ?? record.liveSession;
+			if (liveSession) {
 				record.liveSession = undefined;
 				request.onLiveSession?.(undefined);
-				await shutdownSession(sess);
+				await shutdownSession(liveSession);
 			}
 
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
 			if (worktreeLease) {
 				try {
-					worktreeResult = this.finalizeWorktreeFn(worktreeLease, {
+					worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
 						succeeded: false,
 						proposeOnly: this.host?.proposeOnly,
 					});
@@ -1000,6 +1268,10 @@ export class WorkerRuntime {
 			this.settleWorker(record, outcome);
 			return outcome;
 		} finally {
+			if (holdsSlot) {
+				holdsSlot = false;
+				this.releaseSlot(record.depth);
+			}
 			if (request.signal) request.signal.removeEventListener("abort", onParentAbort);
 			if (record.abortController === abortController) record.abortController = undefined;
 			if (record.executionId === executionId) record.activePromise = undefined;
@@ -1024,6 +1296,12 @@ export class WorkerRuntime {
 					build: () => message,
 				});
 			}
+		}
+
+		if (this.records.has(record.worker.id) && !isOrchestrationWorkerActive(record.worker.status)) {
+			this.settledOrder.delete(record.worker.id);
+			this.settledOrder.add(record.worker.id);
+			this.evictSettledRecordsIfNeeded();
 		}
 	}
 

@@ -234,6 +234,32 @@ export function clip(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 
+export function clampUtf8(text: string, maxBytes: number): string {
+	if (maxBytes <= 0) return "";
+	if (text.length <= maxBytes / 3 || Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let bytes = 0;
+	let i = 0;
+	while (i < text.length) {
+		const code = text.charCodeAt(i);
+		let charBytes: number;
+		let step = 1;
+		if (code < 0x80) {
+			charBytes = 1;
+		} else if (code < 0x800) {
+			charBytes = 2;
+		} else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+			charBytes = 4;
+			step = 2;
+		} else {
+			charBytes = 3;
+		}
+		if (bytes + charBytes > maxBytes) break;
+		bytes += charBytes;
+		i += step;
+	}
+	return text.slice(0, i);
+}
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }

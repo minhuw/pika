@@ -1,12 +1,20 @@
-import { existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentHostContext } from "../../host-context.ts";
 import { hashGoal } from "../src/herder/artifacts.ts";
 import { baseRef, integrationRef } from "../src/herder/config.ts";
 import { createIntegrator, deliver, runHerderDag } from "../src/herder/engine.ts";
 import { openRun, registerHerder } from "../src/herder/index.ts";
-import { createRun } from "../src/herder/journal.ts";
+import {
+	acquireLock,
+	activeRun,
+	createRun,
+	journalFs,
+	readLock,
+	runStatusMarkerPath,
+	unfinishedRuns,
+} from "../src/herder/journal.ts";
 import { PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE } from "../src/herder/ui.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
 import { loadRoles } from "../src/roles.ts";
@@ -45,7 +53,7 @@ afterEach(() => {});
 describe("Herder unified engine on WorkerRuntime", () => {
 	it("executes a multi-step DAG with dependencies, verifies via verifier gate, delivers atomically, and cleans up worktrees/refs", async () => {
 		const repo = fixtures.create({ "README.md": "# demo\n", "src/.keep": "" });
-		const vcs = openVcs(repo.dir);
+		const vcs = await openVcs(repo.dir);
 		const roles = loadRoles({ cwd: repo.dir });
 		const observedWorkers: string[] = [];
 
@@ -78,8 +86,8 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		const base = repo.head();
 		const store = createRun(vcs.commonDir(), { title: "Add greeting helper", base, repo: repo.dir, goal: SAMPLE_GOAL });
 		writeFileSync(store.paths.plan, SAMPLE_PLAN);
-		vcs.updateRef(baseRef(store.runId), base, null);
-		vcs.updateRef(integrationRef(store.runId), base, null);
+		await vcs.updateRef(baseRef(store.runId), base, null);
+		await vcs.updateRef(integrationRef(store.runId), base, null);
 		store.journal.append({
 			t: "goal.approved",
 			sha256: hashGoal(SAMPLE_GOAL),
@@ -146,7 +154,7 @@ describe("Herder unified engine on WorkerRuntime", () => {
 		expect(repo.read("src/greet.ts")).toContain("export function greet");
 		expect(repo.read("README.md")).toContain("Includes greet helper");
 		expect(existsSync(store.paths.worktrees)).toBe(false);
-		expect(vcs.readRef(integrationRef(store.runId))).toBeNull();
+		expect(await vcs.readRef(integrationRef(store.runId))).toBeNull();
 		expect(repo.worktreeCount()).toBe(1);
 	});
 
@@ -262,5 +270,61 @@ describe("Herder unified engine on WorkerRuntime", () => {
 
 		await h.emitLifecycle("session_shutdown");
 		await runtime.disposeSession("herder-tool-1");
+	});
+
+	it("caches RunState incrementally, skips finished runs via terminal status marker without parsing journal.jsonl, and supports async heartbeat/progress", async () => {
+		const repo = fixtures.create({ "README.md": "# cache\n" });
+		const vcs = await openVcs(repo.dir);
+		const base = repo.head();
+		const run = createRun(vcs.commonDir(), { title: "Cached run", base, repo: repo.dir, goal: SAMPLE_GOAL });
+
+		// Initial fold populates cache; subsequent appends update O(1) without re-reading journal.jsonl.
+		expect(run.state().status).toBe("drafting");
+		const readSpy = vi.spyOn(journalFs, "readFileSync");
+		try {
+			run.journal.append({
+				t: "goal.approved",
+				sha256: hashGoal(SAMPLE_GOAL),
+				checks: [],
+				approvedBy: "user",
+			});
+			expect(run.state().status).toBe("approved");
+			expect(readSpy).not.toHaveBeenCalled();
+
+			// Async progress rendering writes progress.md without blocking.
+			await run.renderProgressAsync([{ id: "T1", text: "First task" }], run.state());
+			expect(readFileSync(run.paths.progress, "utf8")).toContain("Status: approved");
+
+			// Async lock heartbeat updates heartbeatAt atomically.
+			const lock = acquireLock(run.paths.lock, "sess-async-lock");
+			const beforeHb = lock.info.heartbeatAt;
+			await new Promise((r) => setTimeout(r, 5));
+			await lock.heartbeatAsync();
+			expect(lock.info.heartbeatAt).not.toBe(beforeHb);
+			expect(readLock(run.paths.lock)?.heartbeatAt).toBe(lock.info.heartbeatAt);
+			lock.release();
+
+			// External append invalidates cached state cleanly.
+			const externalDecision = JSON.stringify({
+				v: 1,
+				t: "decision.recorded",
+				at: new Date().toISOString(),
+				question: "q1",
+				answer: "a1",
+			});
+			appendFileSync(run.paths.journal, `${externalDecision}\n`, "utf8");
+			expect(run.state().decisions).toHaveLength(1);
+			expect(readSpy).toHaveBeenCalledTimes(1);
+
+			// Finishing the run writes terminal status.json marker so unfinishedRuns/activeRun skip reading journal.jsonl.
+			run.journal.append({ t: "run.finished", status: "abandoned", reason: "done" });
+			expect(existsSync(runStatusMarkerPath(run.paths.dir))).toBe(true);
+			readSpy.mockClear();
+			expect(unfinishedRuns(vcs.commonDir())).toEqual([]);
+			expect(activeRun(vcs.commonDir())).toBeNull();
+			expect(readSpy).not.toHaveBeenCalled();
+		} finally {
+			readSpy.mockRestore();
+		}
 	});
 });

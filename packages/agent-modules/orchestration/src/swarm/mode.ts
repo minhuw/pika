@@ -19,6 +19,7 @@ import type { OrchestrationKernel } from "../kernel.ts";
 import {
 	formatBoard,
 	getBoard,
+	invalidateCoordinatorCache,
 	isConversationEntry,
 	isCoordinator,
 	pruneSettled,
@@ -134,8 +135,16 @@ function handleBoardSubcommand(rest: string, ctx: ExtensionContext, active: bool
 export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel): (ctx: ExtensionContext) => boolean {
 	let configured = true;
 	let currentCtx: ExtensionContext | undefined;
+	let cachedSwarm: { sessionId: string; coordinator: boolean; active: boolean } | undefined;
 	const refreshDefault = async () => {
 		configured = await readDefault();
+	};
+	const invalidateCache = (ctx?: ExtensionContext) => {
+		cachedSwarm = undefined;
+		invalidateCoordinatorCache(ctx);
+	};
+	const setCachedSwarm = (ctx: ExtensionContext, coordinator: boolean, active: boolean) => {
+		cachedSwarm = { sessionId: ctx.sessionManager.getSessionId(), coordinator, active };
 	};
 
 	function readBranch(ctx: ExtensionContext): SwarmState {
@@ -158,18 +167,29 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 		} catch {}
 	};
 
+	const isOn = (ctx: ExtensionContext): boolean => {
+		const sid = ctx.sessionManager.getSessionId();
+		if (cachedSwarm && cachedSwarm.sessionId === sid) {
+			return cachedSwarm.coordinator && cachedSwarm.active;
+		}
+		const coordinator = isCoordinator(ctx);
+		const active = coordinator && readBranch(ctx).active;
+		cachedSwarm = { sessionId: sid, coordinator, active };
+		return active;
+	};
+
 	const onBoard = (board: StoredBoard) => {
 		if (!currentCtx) return;
 		try {
 			if (board.sessionId !== currentCtx.sessionManager.getSessionId()) return;
-			const { active } = readBranch(currentCtx);
-			if (active) setStatus(currentCtx, active);
+			if (isOn(currentCtx)) setStatus(currentCtx, true);
 		} catch {}
 	};
 	const unsubBoard = subscribeBoards(onBoard);
 
 	function applyState(ctx: ExtensionContext, active: boolean): void {
 		currentCtx = ctx;
+		setCachedSwarm(ctx, true, active);
 		const sid = ctx.sessionManager.getSessionId();
 		setStatus(ctx, active);
 		kernel.host.sessionModes.set(sid, NAME, active);
@@ -194,13 +214,18 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		invalidateCache(ctx);
 		if (isCoordinator(ctx)) {
 			await refreshDefault();
 			showBranch(ctx);
+		} else {
+			setCachedSwarm(ctx, false, false);
 		}
 	});
 	pi.on("session_tree", async (_event, ctx) => {
+		invalidateCache(ctx);
 		if (isCoordinator(ctx)) showBranch(ctx);
+		else setCachedSwarm(ctx, false, false);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -212,6 +237,7 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 			pi.appendEntry<SwarmEntry>(NAME, { base: pinned });
 			state = readBranch(ctx);
 		}
+		setCachedSwarm(ctx, true, state.active);
 		if (state.base) event.systemPromptOptions.sections[NAME] = SECTION_TEXT;
 		const base = state.base ?? false;
 		const seen = readSeen(ctx, base);
@@ -221,6 +247,7 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 
 	pi.on("session_shutdown", async (_event, ctx) => {
 		unsubBoard();
+		invalidateCache(ctx);
 		currentCtx = undefined;
 		const sid = ctx.sessionManager.getSessionId();
 		kernel.host.sessionModes.set(sid, NAME, false);
@@ -272,5 +299,5 @@ export function registerSwarmMode(pi: ExtensionAPI, kernel: OrchestrationKernel)
 		},
 	});
 
-	return (ctx) => isCoordinator(ctx) && readBranch(ctx).active;
+	return isOn;
 }

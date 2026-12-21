@@ -543,8 +543,8 @@ export const isFinishedStatus = (status: string): boolean => status === "deliver
 export const cleanupWarning = (runId: string, error: unknown): string =>
 	`cleanup failed (refs/herder/${runId}/ or the run's worktrees may remain): ${errorMessage(error)}`;
 
-export function requireIntegrationHead(vcs: Vcs, runId: string, message = `run ${runId} has no integration ref`): string {
-	const head = vcs.readRef(integrationRef(runId));
+export async function requireIntegrationHead(vcs: Vcs, runId: string, message = `run ${runId} has no integration ref`): Promise<string> {
+	const head = await vcs.readRef(integrationRef(runId));
 	if (!head) throw new Error(message);
 	return head;
 }

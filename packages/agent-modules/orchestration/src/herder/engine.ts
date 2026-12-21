@@ -175,9 +175,8 @@ type StepLookup =
 	| { kind: "adopt"; commit: string; changed: boolean }
 	| { kind: "miss"; changed: boolean; staleRef: boolean };
 
-function adoptableCommit(vcs: Vcs, commit: string, key: string, fingerprint: string, base: string): boolean {
-	const parents = vcs.parentsOf(commit);
-	const trailers = vcs.trailers(commit);
+async function adoptableCommit(vcs: Vcs, commit: string, key: string, fingerprint: string, base: string): Promise<boolean> {
+	const [parents, trailers] = await Promise.all([vcs.parentsOf(commit), vcs.trailers(commit)]);
 	return (
 		parents.length === 1 &&
 		parents[0] === base &&
@@ -186,16 +185,23 @@ function adoptableCommit(vcs: Vcs, commit: string, key: string, fingerprint: str
 	);
 }
 
-function lookupStep(state: RunState, vcs: Vcs, ref: string, key: string, identity: StepIdentity, fresh: boolean): StepLookup {
+async function lookupStep(
+	state: RunState,
+	vcs: Vcs,
+	ref: string,
+	key: string,
+	identity: StepIdentity,
+	fresh: boolean,
+): Promise<StepLookup> {
 	const { fingerprint, base } = identity;
-	const current = vcs.readRef(ref);
+	const current = await vcs.readRef(ref);
 	const record = state.steps.get(key);
 	const latest = record?.completed ?? record?.started ?? record?.failed;
 	const changed = latest !== undefined && latest.fingerprint !== fingerprint;
 	if (fresh) return { kind: "miss", changed, staleRef: current !== null };
 	const completion = findCompletion(state, key, fingerprint);
 	if (completion && (completion.commit === undefined || current === completion.commit)) return { kind: "hit", completion };
-	if (current !== null && !completion && adoptableCommit(vcs, current, key, fingerprint, base)) {
+	if (current !== null && !completion && (await adoptableCommit(vcs, current, key, fingerprint, base))) {
 		return { kind: "adopt", commit: current, changed };
 	}
 	return { kind: "miss", changed, staleRef: current !== null };
@@ -328,7 +334,8 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 	};
 	const progress = () => {
 		try {
-			deps.onProgress ? deps.onProgress() : store.renderProgress();
+			if (deps.onProgress) deps.onProgress();
+			else void store.renderProgressAsync().catch(() => {});
 		} catch {}
 	};
 	const emitUpdate = (update: HerderStepUpdate) => {
@@ -371,9 +378,9 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		return results;
 	};
 
-	const readReply = (commit: string): StoredReply | undefined => {
+	const readReply = async (commit: string): Promise<StoredReply | undefined> => {
 		try {
-			const ref = vcs.trailers(commit)[TRAILER_REPLY.toLowerCase()];
+			const ref = (await vcs.trailers(commit))[TRAILER_REPLY.toLowerCase()];
 			const reply = ref ? (JSON.parse(store.outputs.read(ref)) as StoredReply) : undefined;
 			return typeof reply?.text === "string" ? reply : undefined;
 		} catch {
@@ -443,7 +450,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		const label = opts.label ?? key;
 		const phase = opts.phase ?? ctx.phase?.();
 		if (identity.gates.length > 0) {
-			const lease = acquireWriteWorktree(vcs, runId, commit);
+			const lease = await acquireWriteWorktree(vcs, runId, commit);
 			let status: StepStatus = "failed";
 			try {
 				checks = await runGates(identity.gates, lease.path, commit, key, signal, (id) =>
@@ -475,7 +482,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 					status,
 					running: false,
 				});
-				lease.release();
+				await lease.release();
 			}
 		}
 		const status = checks?.some((c) => !c.passed) ? "gate_failed" : "ok";
@@ -542,15 +549,15 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		async function runAttempt(attemptNumber: number): Promise<StepResult | StepFailure> {
 			let session: StepSessionInfo | undefined;
 			let workerId: string | undefined;
-			const writeLease = useWriteSlot ? acquireWriteWorktree(vcs, runId, base) : undefined;
-			const lease = writeLease ?? acquireReadOnlyWorktree(vcs, runId, base);
+			const writeLease = useWriteSlot ? await acquireWriteWorktree(vcs, runId, base) : undefined;
+			const lease = writeLease ?? (await acquireReadOnlyWorktree(vcs, runId, base));
 			const { path } = lease;
 
-			const keepQuarantined = (error: unknown, commit: string | null): StepFailure => {
+			const keepQuarantined = async (error: unknown, commit: string | null): Promise<StepFailure> => {
 				const result = failureOf(error, session);
 				const where = `${path}${commit ? `, commit ${commit}` : ""}`;
 				try {
-					writeLease!.quarantine(`step ${key} attempt ${attemptNumber}: ${result.message}${commit ? `\ncommit ${commit}` : ""}`);
+					await writeLease!.quarantine(`step ${key} attempt ${attemptNumber}: ${result.message}${commit ? `\ncommit ${commit}` : ""}`);
 					return { ...result, message: `${result.message}; work kept at ${where} (slot quarantined)` };
 				} catch (quarantineError) {
 					return {
@@ -670,19 +677,19 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 				if (write) {
 					try {
 						const replyRef = store.outputs.put(JSON.stringify({ text: execResult.output, data: execResult.data, usage: execResult.usage }));
-						commit = vcs.snapshot(path, stepCommitMessage(key, fingerprint, replyRef), base);
+						commit = await vcs.snapshot(path, stepCommitMessage(key, fingerprint, replyRef), base);
 						if (commit) {
 							hit("after-commit", key);
-							vcs.updateRef(ref, commit, null);
+							await vcs.updateRef(ref, commit, null);
 							hit("after-ref", key);
 						}
 					} catch (error) {
 						if (error instanceof Crash) throw error;
-						return keepQuarantined(error, commit);
+						return await keepQuarantined(error, commit);
 					}
-				} else if (!vcs.isClean(path) || vcs.worktreeHead(path) !== base) {
+				} else if (!(await vcs.isClean(path)) || (await vcs.worktreeHead(path)) !== base) {
 					warning = READ_ONLY_WARNING;
-					if (gates.length > 0) resetOrRecreateWorktree(vcs, path, base);
+					if (gates.length > 0) await resetOrRecreateWorktree(vcs, path, base);
 				}
 
 				const checks =
@@ -745,7 +752,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 				if (error instanceof Crash) throw error;
 				return failureOf(error, session);
 			} finally {
-				lease.release();
+				await lease.release();
 			}
 		}
 
@@ -799,7 +806,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 	): Promise<StepResult> {
 		const signal = combineSignals(deps.signal, ctx.signal) ?? new AbortController().signal;
 		const ref = stepRef(runId, key);
-		const found = lookupStep(store.state(), vcs, ref, key, identity, opts.fresh === true);
+		const found = await lookupStep(store.state(), vcs, ref, key, identity, opts.fresh === true);
 		const stats = ctx.stats;
 		const label = opts.label ?? key;
 		const phase = opts.phase ?? ctx.phase?.();
@@ -820,7 +827,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 			});
 			return res;
 		}
-		const reply = found.kind === "adopt" ? readReply(found.commit) : undefined;
+		const reply = found.kind === "adopt" ? await readReply(found.commit) : undefined;
 		if (found.kind === "adopt" && (reply || opts.schema === undefined)) {
 			if (stats) stats.reused++;
 			return adopt(key, identity, found.commit, reply, signal, opts, ctx);
@@ -831,7 +838,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 		}
 		if (ctx.launch !== undefined && usageLimited.has(ctx.launch)) return failedStepResult(key, "usage_limit", USAGE_LIMITED);
 		if (signal.aborted) return stoppedStepResult(key);
-		if (found.kind === "adopt" || found.staleRef) vcs.deleteRefs(ref);
+		if (found.kind === "adopt" || found.staleRef) await vcs.deleteRefs(ref);
 
 		let finalStatus: StepStatus | undefined;
 		let finalSummary: string | undefined;
@@ -857,7 +864,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 
 	return {
 		async run(prompt, opts = {}, ctx = {}) {
-			const base = opts.base !== undefined ? vcs.resolve(opts.base) : (ctx.base?.() ?? requireIntegrationHead(vcs, runId));
+			const base = opts.base !== undefined ? await vcs.resolve(opts.base) : (ctx.base?.() ?? (await requireIntegrationHead(vcs, runId)));
 			const identity = resolveStepIdentity(prompt, opts, deps.roles, deps.checks, base);
 			if (ctx.occurrences) {
 				let ids = launchIds.get(ctx.occurrences);
@@ -915,7 +922,7 @@ export interface IntegrateContext {
 
 export interface Integrator {
 	integrate(source: StepResult | string, opts: IntegrateOptions, ctx?: IntegrateContext): Promise<IntegrateResult>;
-	head(): string;
+	head(): Promise<string>;
 }
 
 const INTEGRATION_SLOT = "integration";
@@ -973,11 +980,10 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		const recorded = findIntegration(store.state(), key);
 		if (recorded) return { status: "integrated", head: recorded.head, checks: recorded.checks };
 
-		const current = realHead();
-		const parents = vcs.parentsOf(current);
-		if (parents.length === 1 && parents[0] === logicalFrom && vcs.message(current).trimEnd() === message.trimEnd()) {
-			const expected = vcs.mergeTree(logicalFrom, source);
-			const tree = vcs.treeOf(current);
+		const current = await realHead();
+		const parents = await vcs.parentsOf(current);
+		if (parents.length === 1 && parents[0] === logicalFrom && (await vcs.message(current)).trimEnd() === message.trimEnd()) {
+			const [expected, tree] = await Promise.all([vcs.mergeTree(logicalFrom, source), vcs.treeOf(current)]);
 			if (expected.clean && expected.tree === tree) {
 				append({ t: "integrate.completed", key, from: logicalFrom, source, head: current, tree, message, task, checks: [] });
 				return { status: "integrated", head: current, checks: [] };
@@ -986,16 +992,16 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 
 		signal?.throwIfAborted();
 		const from = current;
-		const merged = vcs.mergeTree(from, source);
+		const merged = await vcs.mergeTree(from, source);
 		if (!merged.clean) {
 			append({ t: "integrate.failed", key, from, source, reason: "conflict", conflicts: merged.conflicts, message, task });
 			return { status: "conflict", conflicts: merged.conflicts };
 		}
-		if (merged.tree === vcs.treeOf(from)) {
+		if (merged.tree === (await vcs.treeOf(from))) {
 			append({ t: "integrate.completed", key, from, source, head: from, tree: merged.tree, message, task, checks: [] });
 			return { status: "integrated", head: from, checks: [] };
 		}
-		const commit = vcs.commitTree(merged.tree, [from], message);
+		const commit = await vcs.commitTree(merged.tree, [from], message);
 		faults.hit("after-merge-commit", key);
 		const checks = await runChecksInWorktree(specs, {
 			runId,
@@ -1017,7 +1023,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		}
 		signal?.throwIfAborted();
 		faults.hit("before-ref-advance", key);
-		vcs.updateRef(ref, commit, from);
+		await vcs.updateRef(ref, commit, from);
 		faults.hit("after-ref-advance", key);
 		append({ t: "integrate.completed", key, from, source, head: commit, tree: merged.tree, message, task, checks });
 		return { status: "integrated", head: commit, checks };
@@ -1030,7 +1036,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			const specs = selectIntegrateChecks(deps.checks, opts.checks);
 			let commit: string;
 			if (typeof source === "string") {
-				commit = vcs.resolve(source);
+				commit = await vcs.resolve(source);
 			} else if (source === null || typeof source !== "object") {
 				throw new Error("integrate: source must be a step result or a commit");
 			} else if (source.status === "failed" || source.status === "stopped") {
@@ -1040,16 +1046,17 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 				const failed = failedCheckIds(source.checks);
 				throw gateFailedError(source.key, failed.length ? failed : recorded?.failedChecks, source.commit, true);
 			} else if (source.commit !== undefined) {
-				commit = vcs.resolve(source.commit);
+				commit = await vcs.resolve(source.commit);
 			} else if (source.status === "no_changes") {
-				return { status: "integrated", head: ctx.from ?? realHead() };
+				return { status: "integrated", head: ctx.from ?? (await realHead()) };
 			} else {
 				throw new Error(`integrate: step ${source.key} has no commit (read-only steps cannot be integrated)`);
 			}
 			const refused = findGateFailedCommit(store.state(), commit);
 			if (refused) throw gateFailedError(refused.key, refused.failedChecks, refused.commit, true);
+			const logicalFrom = ctx.from ?? (await realHead());
 			return serializeIntegration(store.paths.dir, () =>
-				integrateLocked(commit, opts, specs, ctx.from ?? realHead(), combineSignals(ctx.signal, deps.signal), ctx.onCheck),
+				integrateLocked(commit, opts, specs, logicalFrom, combineSignals(ctx.signal, deps.signal), ctx.onCheck),
 			);
 		},
 	};
@@ -1312,7 +1319,7 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 	}
 	const goal = parseGoal(goalText);
 	const base = state.base;
-	const head = vcs.readRef(integrationRef(runId)) ?? state.integrationHead;
+	const head = (await vcs.readRef(integrationRef(runId))) ?? state.integrationHead;
 	if (!base || !head) throw new Error("cannot verify: the run has no base commit");
 	const limits = deps.limits ?? LIMITS;
 	const signal = deps.signal ?? new AbortController().signal;
@@ -1334,7 +1341,7 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 	let verifier: VerifierOutcome;
 	let verifierRan = false;
 	const range = `${base}..${head}`;
-	if (verifierNeeded({ integrations: state.integrations, changedLines: vcs.changedLines(range), criteria: goal.criteria })) {
+	if (verifierNeeded({ integrations: state.integrations, changedLines: await vcs.changedLines(range), criteria: goal.criteria })) {
 		deps.onStage?.("verifier");
 		verifierRan = true;
 		const role = resolveRole(deps.roles, "verifier");
@@ -1346,12 +1353,12 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 			specs: deps.checks,
 			base,
 			head,
-			diffStat: vcs.diffStat(range),
+			diffStat: await vcs.diffStat(range),
 			plan,
 		});
 		try {
 			if (!role) throw new Error("the verifier role is not defined");
-			const lease = acquireReadOnlyWorktree(vcs, runId, head);
+			const lease = await acquireReadOnlyWorktree(vcs, runId, head);
 			try {
 				const handle = deps.runtime.spawn({
 					ownerSessionId: deps.ownerSessionId,
@@ -1401,7 +1408,7 @@ export async function verifyRun(deps: VerifyDeps): Promise<VerifyOutcome> {
 				}
 				verifier = parseVerifierReport(res.data);
 			} finally {
-				lease.release();
+				await lease.release();
 			}
 		} catch (error) {
 			if (signal.aborted) throw error;
@@ -1627,10 +1634,10 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 		if (!prev) throw new Error(`cannot resume launch ${request.resume}: run ${runId} has no such launch`);
 		startHead = prev.launched.head;
 	} else {
-		startHead = requireIntegrationHead(vcs, runId);
+		startHead = await requireIntegrationHead(vcs, runId);
 	}
 
-	healRunWorktrees(vcs, runId);
+	await healRunWorktrees(vcs, runId);
 	const { launch } = store.writeLaunchSpec({
 		steps: steps.map(({ id, role, task, dependsOn, gate, integrate, message }) => ({
 			id,
@@ -1693,7 +1700,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 		return step.write ?? role?.write ?? true;
 	};
 
-	const resolveBaseForStep = (step: HerderDagStep): string => {
+	const resolveBaseForStep = async (step: HerderDagStep): Promise<string> => {
 		if (step.base !== undefined) return vcs.resolve(step.base);
 		const depIds = step.dependsOn ?? [];
 		if (depIds.length > 0) {
@@ -1711,7 +1718,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 	const runOneStep = async (step: HerderDagStep): Promise<void> => {
 		const writer = isWriterStep(step);
 		try {
-			const stepBase = resolveBaseForStep(step);
+			const stepBase = await resolveBaseForStep(step);
 			const opts: AgentOptions = {
 				id: step.id,
 				...(step.label !== undefined ? { label: step.label } : {}),
@@ -1784,7 +1791,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 					!signal.aborted &&
 					resolveRole(deps.roles, "resolver")
 				) {
-					const resolveBase = integrator.head();
+					const resolveBase = await integrator.head();
 					deps.onStage?.(`${step.task ? `${step.task} ` : ""}resolving conflict`);
 					resolvedBy = await executor.run(
 						buildResolverPrompt(step, stepBase, result.commit, integration.conflicts ?? []),
@@ -1938,7 +1945,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 			: "completed";
 
 	const stepRecord = Object.fromEntries(topoOrder.map((id) => [id, settled.get(id)!]));
-	const currentHead = vcs.readRef(integrationRef(runId)) ?? logicalHead;
+	const currentHead = (await vcs.readRef(integrationRef(runId))) ?? logicalHead;
 	const firstStepErr = [...settled.values()].find((o) => o.error)?.error;
 	const errorSummary = fatalError ?? (launchStatus === "failed" ? firstStepErr : undefined);
 
@@ -1975,7 +1982,8 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 		...(errorSummary ? { error: errorSummary } : {}),
 	});
 	try {
-		deps.onProgress ? deps.onProgress() : store.renderProgress();
+		if (deps.onProgress) deps.onProgress();
+		else await store.renderProgressAsync();
 	} catch {}
 
 	return {
@@ -2045,11 +2053,13 @@ const reviewBranch = (runId: string) => `herder/${runId}`;
 const commitSubject = (message: string) => message.split("\n", 1)[0]!;
 
 /** Accepts a curated series only with the same tip tree, linear history above base, and no Herder trailers. */
-export function acceptCuration(vcs: Vcs, base: string, head: string, tip: string): { ok: boolean; reason?: string } {
+export async function acceptCuration(vcs: Vcs, base: string, head: string, tip: string): Promise<{ ok: boolean; reason?: string }> {
 	if (tip === base) return { ok: false, reason: "the curator left HEAD at the base" };
-	if (vcs.treeOf(tip) !== vcs.treeOf(head)) return { ok: false, reason: "the curated tip's tree differs from the verified tree" };
+	if ((await vcs.treeOf(tip)) !== (await vcs.treeOf(head))) {
+		return { ok: false, reason: "the curated tip's tree differs from the verified tree" };
+	}
 	for (let commit = tip; commit !== base; ) {
-		const parents = vcs.parentsOf(commit);
+		const parents = await vcs.parentsOf(commit);
 		if (parents.length !== 1) {
 			return {
 				ok: false,
@@ -2058,17 +2068,17 @@ export function acceptCuration(vcs: Vcs, base: string, head: string, tip: string
 					: "the curated series does not descend from the base",
 			};
 		}
-		if (hasHerderTrailer(vcs.message(commit))) return { ok: false, reason: `commit ${commit} carries a Herder trailer` };
+		if (hasHerderTrailer(await vcs.message(commit))) return { ok: false, reason: `commit ${commit} carries a Herder trailer` };
 		commit = parents[0]!;
 	}
 	return { ok: true };
 }
 
-export function cleanupRun(vcs: Vcs, commonDir: string, runId: string): void {
+export async function cleanupRun(vcs: Vcs, commonDir: string, runId: string): Promise<void> {
 	const errors: unknown[] = [];
 	for (const step of [() => vcs.deleteRefs(refPrefix(runId)), () => vcs.removeWorktree(runPaths(commonDir, runId).worktrees)]) {
 		try {
-			step();
+			await step();
 		} catch (error) {
 			errors.push(error);
 		}
@@ -2082,35 +2092,40 @@ interface ExpectedCheckout {
 	branch: string | null;
 }
 
-function checkoutGuard(vcs: Vcs, mode: DeliveryMode, expected?: ExpectedCheckout): string | undefined {
+async function checkoutGuard(vcs: Vcs, mode: DeliveryMode, expected?: ExpectedCheckout): Promise<string | undefined> {
 	if (mode === "branch") return undefined;
-	const branch = vcs.currentBranch();
+	const branch = await vcs.currentBranch();
 	if (mode !== "uncommitted" && branch === null) {
 		return "the checkout is on a detached HEAD; check out the branch to deliver to";
 	}
-	if (!vcs.isClean()) return "the checkout has uncommitted or untracked changes; commit or stash them first";
+	if (!(await vcs.isClean())) return "the checkout has uncommitted or untracked changes; commit or stash them first";
 	if (!expected) return undefined;
 	if (mode !== "uncommitted" && branch !== expected.branch) {
 		return `the checkout switched from ${expected.branch} to ${branch} after the delivery was prepared; deliver again`;
 	}
-	const head = vcs.head();
+	const head = await vcs.head();
 	return head !== expected.head
 		? `HEAD moved from ${shortSha12(expected.head)} to ${shortSha12(head)} after the delivery was prepared; deliver again`
 		: undefined;
 }
 
-function ignoredInTheWay(vcs: Vcs, mode: DeliveryMode, onto: string, tip: string): string | undefined {
+async function ignoredInTheWay(vcs: Vcs, mode: DeliveryMode, onto: string, tip: string): Promise<string | undefined> {
 	if (mode !== "series" && mode !== "squash") return undefined;
-	const paths = vcs.ignoredCollisions(onto, tip);
+	const paths = await vcs.ignoredCollisions(onto, tip);
 	if (!paths.length) return undefined;
 	const listed = paths.length > 10 ? `${paths.slice(0, 10).join(", ")}, and ${paths.length - 10} more` : paths.join(", ");
 	return `the delivery would overwrite files the checkout ignores (${listed}); move or delete them, then deliver again`;
 }
 
-function buildCuratorPrompt(vcs: Vcs, runId: string, base: string, head: string): string {
-	const series = vcs
-		.revList(`${base}..${head}`)
-		.map((commit) => `### ${commit}\n${vcs.message(commit).trimEnd()}\n\n${vcs.diffStat(`${vcs.parentsOf(commit)[0]}..${commit}`)}`);
+async function buildCuratorPrompt(vcs: Vcs, runId: string, base: string, head: string): Promise<string> {
+	const commits = await vcs.revList(`${base}..${head}`);
+	const series = await Promise.all(
+		commits.map(async (commit) => {
+			const [msg, parents] = await Promise.all([vcs.message(commit), vcs.parentsOf(commit)]);
+			const stat = await vcs.diffStat(`${parents[0]}..${commit}`);
+			return `### ${commit}\n${msg.trimEnd()}\n\n${stat}`;
+		}),
+	);
 	return [
 		`Curate the commit series of Herder run ${runId} into a clean, logical series.`,
 		`Base: ${base}`,
@@ -2126,15 +2141,16 @@ async function runCurator(deps: DeliverDeps, base: string, head: string, signal:
 	if (!role) return { reason: "no curator role is defined" };
 	const repo = resolveRepoLabel(vcs, deps.repo);
 	const path = worktreePath(vcs.commonDir(), runId, CURATE_SLOT);
-	vcs.removeWorktree(path);
+	await vcs.removeWorktree(path);
 	try {
-		vcs.addWorktree(path, base);
+		await vcs.addWorktree(path, base);
+		const prompt = await buildCuratorPrompt(vcs, runId, base, head);
 		const handle = deps.runtime.spawn({
 			ownerSessionId: deps.ownerSessionId,
 			ownerSessionFile: deps.ownerSessionFile,
 			kind: "herder",
 			role: role.name,
-			prompt: buildCuratorPrompt(vcs, runId, base, head),
+			prompt,
 			description: `curate ${runId}`,
 			cwd: path,
 			agentDir: deps.agentDir,
@@ -2170,32 +2186,32 @@ async function runCurator(deps: DeliverDeps, base: string, head: string, signal:
 		const res = await handle.promise;
 		if (signal.aborted || res.status === "stopped") throw signal.reason ?? new Error("curation aborted");
 		if (res.status === "failed") return { reason: `curation failed: ${res.error ?? "curator worker failed"}` };
-		const tip = vcs.worktreeHead(path);
-		const verdict = acceptCuration(vcs, base, head, tip);
+		const tip = await vcs.worktreeHead(path);
+		const verdict = await acceptCuration(vcs, base, head, tip);
 		if (!verdict.ok) return { reason: `curation rejected: ${verdict.reason}` };
-		vcs.updateRef(curatedRef(runId), tip);
+		await vcs.updateRef(curatedRef(runId), tip);
 		return { tip };
 	} catch (error) {
 		if (signal.aborted) throw error;
 		return { reason: `curation failed: ${errorMessage(error)}` };
 	} finally {
 		try {
-			vcs.removeWorktree(path);
+			await vcs.removeWorktree(path);
 		} catch {}
 	}
 }
 
-function finishDelivery(
+async function finishDelivery(
 	deps: DeliverDeps,
 	event: JournalInput<DeliveryCompletedEvent>,
 	journaled: boolean,
 	extra: Partial<DeliveryOutcome> = {},
-): DeliveryOutcome {
+): Promise<DeliveryOutcome> {
 	const { store, vcs, runId } = deps;
 	if (!journaled) store.journal.append(event);
 	let warning: string | undefined;
 	try {
-		cleanupRun(vcs, vcs.commonDir(), runId);
+		await cleanupRun(vcs, vcs.commonDir(), runId);
 	} catch (error) {
 		warning = cleanupWarning(runId, error);
 	}
@@ -2218,10 +2234,10 @@ function replayDeliverChecks(deps: DeliverDeps): CheckResult[] {
 	return latest;
 }
 
-function recoverInterruptedDelivery(
+async function recoverInterruptedDelivery(
 	deps: DeliverDeps,
 	started: DeliveryStartedEvent,
-): { done?: JournalInput<DeliveryCompletedEvent>; refuse?: string } {
+): Promise<{ done?: JournalInput<DeliveryCompletedEvent>; refuse?: string }> {
 	const { vcs } = deps;
 	const { mode, target, tip, onto, commits, rebasedOnto, curated } = started;
 	const done = (at = tip) => ({
@@ -2238,7 +2254,7 @@ function recoverInterruptedDelivery(
 	});
 	const prefix = `a ${mode} delivery to ${target} was interrupted`;
 	if (mode === "branch") {
-		const at = vcs.readRef(`refs/heads/${target}`);
+		const at = await vcs.readRef(`refs/heads/${target}`);
 		return at === tip
 			? done()
 			: at === null
@@ -2247,19 +2263,23 @@ function recoverInterruptedDelivery(
 						refuse: `${prefix}, and branch ${target} now points at ${shortSha12(at)} instead of ${shortSha12(tip)}; delete or rename it to deliver again`,
 					};
 	}
-	const head = vcs.head();
-	const reaches = (from: string, to: string) => from === to || !vcs.revList(`${from}..${to}`).length;
+	const head = await vcs.head();
+	const reaches = async (from: string, to: string) => from === to || (await vcs.revList(`${from}..${to}`)).length === 0;
 	const offLine = {
 		refuse: `${prefix}, and HEAD is now ${shortSha12(head)}, which does not contain the HEAD it wrote onto (${shortSha12(onto)}); check whether the changes arrived, then reset to ${shortSha12(onto)} to deliver again or abort the run`,
 	};
-	if (mode === "series") return reaches(head, tip) ? done() : reaches(head, onto) ? {} : offLine;
+	if (mode === "series") return (await reaches(head, tip)) ? done() : (await reaches(head, onto)) ? {} : offLine;
 	if (mode === "squash") {
-		if (!reaches(head, onto)) return offLine;
-		const tree = vcs.treeOf(tip);
-		const written = vcs.revList(`${onto}..${head}`).find((c) => {
-			const p = vcs.parentsOf(c);
-			return p.length === 1 && p[0] === onto && vcs.treeOf(c) === tree;
-		});
+		if (!(await reaches(head, onto))) return offLine;
+		const tree = await vcs.treeOf(tip);
+		let written: string | undefined;
+		for (const c of await vcs.revList(`${onto}..${head}`)) {
+			const p = await vcs.parentsOf(c);
+			if (p.length === 1 && p[0] === onto && (await vcs.treeOf(c)) === tree) {
+				written = c;
+				break;
+			}
+		}
 		if (written === undefined) return {};
 		return written === tip
 			? done()
@@ -2268,16 +2288,16 @@ function recoverInterruptedDelivery(
 				};
 	}
 	if (head !== onto) {
-		return vcs.isClean()
+		return (await vcs.isClean())
 			? {}
 			: {
 					refuse: `${prefix}, HEAD moved from ${shortSha12(onto)} to ${shortSha12(head)}, and the checkout has uncommitted changes; check whether the changes arrived, then commit or clean them to deliver again or abort the run`,
 				};
 	}
-	if (vcs.isClean()) return {};
-	const tree = vcs.checkoutTree();
-	if (tree === vcs.treeOf(tip)) return done();
-	return tree === vcs.treeOf(onto)
+	if (await vcs.isClean()) return {};
+	const tree = await vcs.checkoutTree();
+	if (tree === (await vcs.treeOf(tip))) return done();
+	return tree === (await vcs.treeOf(onto))
 		? {}
 		: {
 				refuse: `${prefix}, and the checkout has other changes than the delivered ones; inspect them, then clean the checkout to deliver again or abort the run`,
@@ -2302,12 +2322,12 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 	if (state.finished) return refuse(`run ${runId} is already finished (${state.finished.status})`);
 	if (state.delivery) return finishDelivery(deps, state.delivery, true);
 	if (state.deliveryStarted) {
-		const { done, refuse: refused } = recoverInterruptedDelivery(deps, state.deliveryStarted);
+		const { done, refuse: refused } = await recoverInterruptedDelivery(deps, state.deliveryStarted);
 		if (done) return finishDelivery(deps, done, false);
 		if (refused) return refuse(refused);
 	}
 	const base = state.base;
-	const head = vcs.readRef(integrationRef(runId));
+	const head = await vcs.readRef(integrationRef(runId));
 	if (base === undefined || head === null) return refuse(`run ${runId} has no base or integration head`);
 	const verification = state.verification;
 	if (!verification) return refuse("the run has not been verified; verify it before delivery");
@@ -2318,9 +2338,9 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 		);
 	}
 	if (head === base) return refuse("nothing to deliver: no changes were integrated");
-	const blocked = checkoutGuard(vcs, mode);
+	const blocked = await checkoutGuard(vcs, mode);
 	if (blocked) return refuse(blocked);
-	if (mode === "branch" && vcs.readRef(`refs/heads/${reviewBranch(runId)}`) !== null) {
+	if (mode === "branch" && (await vcs.readRef(`refs/heads/${reviewBranch(runId)}`)) !== null) {
 		return refuse(`branch ${reviewBranch(runId)} already exists`);
 	}
 	const title = deps.title.trim() || `Herder run ${runId}`;
@@ -2342,23 +2362,26 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 	}
 	const extra = (): Partial<DeliveryOutcome> => ({ curated, ...(curation ? { curation } : {}) });
 
-	const onto = mode === "branch" ? base : vcs.head();
-	const expected: ExpectedCheckout = { head: onto, branch: vcs.currentBranch() };
+	const onto = mode === "branch" ? base : await vcs.head();
+	const expected: ExpectedCheckout = { head: onto, branch: await vcs.currentBranch() };
 	let tip = series;
 	let rebasedOnto: string | undefined;
 	let checks: CheckResult[] | undefined;
 
 	if (onto !== base) {
 		let parent = onto;
-		for (const commit of vcs.revList(`${base}..${series}`)) {
-			const merged = vcs.mergeTree(parent, commit, vcs.parentsOf(commit)[0]);
+		for (const commit of await vcs.revList(`${base}..${series}`)) {
+			const parents = await vcs.parentsOf(commit);
+			const merged = await vcs.mergeTree(parent, commit, parents[0]);
 			if (!merged.clean) {
 				return refuse(
-					`replaying ${shortSha12(commit)} (${commitSubject(vcs.message(commit))}) onto ${shortSha12(onto)} conflicts in ${merged.conflicts.join(", ")}; deliver with mode "branch" (a review branch on the run's base, no replay), or resolve the conflict on your branch and deliver again`,
+					`replaying ${shortSha12(commit)} (${commitSubject(await vcs.message(commit))}) onto ${shortSha12(onto)} conflicts in ${merged.conflicts.join(", ")}; deliver with mode "branch" (a review branch on the run's base, no replay), or resolve the conflict on your branch and deliver again`,
 					{ ...extra(), conflicts: merged.conflicts },
 				);
 			}
-			if (merged.tree !== vcs.treeOf(parent)) parent = vcs.commitTree(merged.tree, [parent], vcs.message(commit));
+			if (merged.tree !== (await vcs.treeOf(parent))) {
+				parent = await vcs.commitTree(merged.tree, [parent], await vcs.message(commit));
+			}
 		}
 		tip = parent;
 		rebasedOnto = onto;
@@ -2383,14 +2406,17 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 				checks,
 			});
 		}
-	} else if (vcs.treeOf(tip) !== vcs.treeOf(head)) {
+	} else if ((await vcs.treeOf(tip)) !== (await vcs.treeOf(head))) {
 		return refuse("the delivery tip's tree differs from the verified tree", extra());
 	}
 
-	const commits = vcs.revList(`${onto}..${tip}`);
-	const marked = commits.find((c) => hasHerderTrailer(vcs.message(c)));
-	if (marked) return refuse(`commit ${shortSha12(marked)} carries a Herder trailer; it cannot be delivered`, extra());
-	const ignored = ignoredInTheWay(vcs, mode, onto, tip);
+	const commits = await vcs.revList(`${onto}..${tip}`);
+	const commitMessages = await Promise.all(commits.map((c) => vcs.message(c)));
+	const markedIdx = commitMessages.findIndex((msg) => hasHerderTrailer(msg));
+	if (markedIdx >= 0) {
+		return refuse(`commit ${shortSha12(commits[markedIdx]!)} carries a Herder trailer; it cannot be delivered`, extra());
+	}
+	const ignored = await ignoredInTheWay(vcs, mode, onto, tip);
 	if (ignored) return refuse(ignored, extra());
 
 	const target = mode === "uncommitted" ? vcs.topLevel() : mode === "branch" ? reviewBranch(runId) : expected.branch!;
@@ -2409,18 +2435,19 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 	} else if (mode === "uncommitted") {
 		lines.push(`The changes of ${commits.length} commit(s) are applied to the working tree, unstaged.`);
 	}
-	const stat = vcs.diffStat(`${onto}..${tip}`);
-	lines.push("Commits (oldest first):", ...commits.map((c) => `  ${shortSha12(c)} ${commitSubject(vcs.message(c))}`));
+	const stat = await vcs.diffStat(`${onto}..${tip}`);
+	lines.push("Commits (oldest first):", ...commits.map((c, idx) => `  ${shortSha12(c)} ${commitSubject(commitMessages[idx]!)}`));
 	if (stat) lines.push("Changes:", stat);
 	if (!(await deps.confirm(lines.join("\n")))) {
 		return { status: "cancelled", reason: "the user declined the delivery", mode, ...extra() };
 	}
 
-	const moved = checkoutGuard(vcs, mode, expected) ?? ignoredInTheWay(vcs, mode, onto, tip);
+	const moved = (await checkoutGuard(vcs, mode, expected)) ?? (await ignoredInTheWay(vcs, mode, onto, tip));
 	if (moved) return refuse(moved, extra());
 	let delivered = mode === "uncommitted" ? [] : commits;
 	if (mode === "squash") {
-		if (vcs.treeOf(tip) === vcs.treeOf(onto)) {
+		const [tipTree, ontoTree] = await Promise.all([vcs.treeOf(tip), vcs.treeOf(onto)]);
+		if (tipTree === ontoTree) {
 			return finishDelivery(
 				deps,
 				{ t: "delivery.completed", mode, target, tip: onto, commits: [], rebasedOnto, checks, curated },
@@ -2428,24 +2455,24 @@ export async function deliver(deps: DeliverDeps, request: DeliveryRequest): Prom
 				extra(),
 			);
 		}
-		tip = vcs.commitTree(vcs.treeOf(tip), [onto], title);
+		tip = await vcs.commitTree(tipTree, [onto], title);
 		delivered = [tip];
 	}
 
 	store.journal.append({ t: "delivery.started", mode, target, tip, onto, commits: delivered, rebasedOnto, curated });
 	if (mode === "series" || mode === "squash") {
 		try {
-			vcs.fastForward(tip);
+			await vcs.fastForward(tip);
 		} catch (error) {
-			const late = error instanceof GitError ? ignoredInTheWay(vcs, mode, onto, tip) : undefined;
+			const late = error instanceof GitError ? await ignoredInTheWay(vcs, mode, onto, tip) : undefined;
 			if (late) return refuse(late, extra());
 			throw error;
 		}
 	} else if (mode === "uncommitted") {
-		vcs.applyDiff(onto, tip);
+		await vcs.applyDiff(onto, tip);
 	} else {
 		try {
-			vcs.updateRef(`refs/heads/${target}`, tip, null);
+			await vcs.updateRef(`refs/heads/${target}`, tip, null);
 		} catch (error) {
 			if (error instanceof RefConflictError) return refuse(`branch ${target} already exists`, extra());
 			throw error;

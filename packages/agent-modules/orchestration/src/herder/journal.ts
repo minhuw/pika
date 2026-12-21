@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -29,6 +30,7 @@ import {
 	type OutputStore,
 	type RunFinishedEvent,
 	type RunPaths,
+	type RunStatus,
 	runPaths,
 	runsDir,
 	type ScriptLaunchedEvent,
@@ -100,6 +102,27 @@ export function writeSynced(path: string, data: string | Uint8Array, flag = "w")
 	syncDir(dirname(path));
 }
 
+export async function writeAtomicAsync(path: string, data: string | Uint8Array, options?: { sync?: boolean }): Promise<void> {
+	const temp = siblingPath(path, "tmp");
+	let handle: fsp.FileHandle | undefined;
+	try {
+		handle = await fsp.open(temp, "wx", 0o644);
+		await handle.writeFile(data);
+		if (options?.sync) await handle.sync();
+		await handle.close();
+		handle = undefined;
+		await fsp.rename(temp, path);
+	} catch (error) {
+		if (handle) {
+			try {
+				await handle.close();
+			} catch {}
+		}
+		await fsp.rm(temp, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Run Lock (`lock`)
 
@@ -114,6 +137,7 @@ export interface LockInfo {
 export interface RunLock {
 	readonly info: LockInfo;
 	heartbeat(): void;
+	heartbeatAsync(): Promise<void>;
 	release(): void;
 }
 
@@ -251,8 +275,81 @@ function replaceLock(path: string, expected: string, next: LockInfo, hook?: Lock
 	}
 }
 
+async function readLockTextAsync(path: string): Promise<string | undefined> {
+	try {
+		return await fsp.readFile(path, "utf8");
+	} catch (error) {
+		if (isMissing(error)) return undefined;
+		throw error;
+	}
+}
+
+async function restoreLockAsync(aside: string, path: string): Promise<void> {
+	try {
+		await fsp.link(aside, path);
+	} catch (error) {
+		if (!isExist(error)) throw error;
+	}
+	await fsp.rm(aside, { force: true });
+}
+
+async function takeAsideLockAsync(path: string, matches: (text: string | undefined) => boolean): Promise<string | null> {
+	const aside = siblingPath(path, "aside");
+	try {
+		await fsp.rename(path, aside);
+	} catch (error) {
+		if (isMissing(error)) return null;
+		throw error;
+	}
+	if (!matches(await readLockTextAsync(aside))) {
+		await restoreLockAsync(aside, path);
+		return null;
+	}
+	return aside;
+}
+
+async function replaceLockAsync(path: string, expected: string, next: LockInfo, hook?: LockHook): Promise<boolean> {
+	const temp = siblingPath(path, "tmp");
+	let aside: string | null = null;
+	let handle: fsp.FileHandle | undefined;
+	try {
+		handle = await fsp.open(temp, "wx", 0o644);
+		await handle.writeFile(serializeLock(next));
+		await handle.sync();
+		await handle.close();
+		handle = undefined;
+	} catch (error) {
+		if (handle) await handle.close().catch(() => {});
+		await fsp.rm(temp, { force: true }).catch(() => {});
+		throw error;
+	}
+	try {
+		hook?.("replace");
+		aside = await takeAsideLockAsync(path, (text) => text === expected);
+		if (!aside) return false;
+		hook?.("install");
+		try {
+			await fsp.link(temp, path);
+		} catch (error) {
+			if (isExist(error)) return false;
+			await restoreLockAsync(aside, path);
+			throw error;
+		}
+		return true;
+	} finally {
+		await fsp.rm(temp, { force: true }).catch(() => {});
+		if (aside) await fsp.rm(aside, { force: true }).catch(() => {});
+	}
+}
+
 function lockLostError(path: string): Error {
 	const current = readLock(path);
+	return new Error(`run lock lost${current ? ` to session ${current.sessionId} (pid ${current.pid} on ${current.host})` : ""}`);
+}
+
+async function lockLostErrorAsync(path: string): Promise<Error> {
+	const text = await readLockTextAsync(path);
+	const current = text !== undefined ? parseLock(text) : null;
 	return new Error(`run lock lost${current ? ` to session ${current.sessionId} (pid ${current.pid} on ${current.host})` : ""}`);
 }
 
@@ -267,6 +364,13 @@ function createLockHandle(path: string, initial: LockInfo, now: () => Date, hook
 			if (text === undefined || !ownsLock(parseLock(text), info)) throw lockLostError(path);
 			const next = { ...info, heartbeatAt: now().toISOString() };
 			if (!replaceLock(path, text, next, hook)) throw lockLostError(path);
+			info = next;
+		},
+		async heartbeatAsync() {
+			const text = await readLockTextAsync(path);
+			if (text === undefined || !ownsLock(parseLock(text), info)) throw await lockLostErrorAsync(path);
+			const next = { ...info, heartbeatAt: now().toISOString() };
+			if (!(await replaceLockAsync(path, text, next, hook))) throw await lockLostErrorAsync(path);
 			info = next;
 		},
 		release() {
@@ -410,13 +514,80 @@ export function readJournal(path: string): JournalEvent[] {
 	return data ? parseJournalBytes(path, data).events : [];
 }
 
+export interface JournalStatSignature {
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+	ino: number;
+}
+
+function statSignatureOf(st: fs.Stats): JournalStatSignature {
+	return { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino };
+}
+
+function readJournalStat(path: string): JournalStatSignature | undefined {
+	try {
+		return statSignatureOf(statSync(path));
+	} catch {
+		return undefined;
+	}
+}
+
+function sameJournalStat(a: JournalStatSignature | undefined, b: JournalStatSignature | undefined): boolean {
+	return a !== undefined && b !== undefined && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.ino === b.ino;
+}
+
+export const runStatusMarkerPath = (runDir: string): string => join(runDir, "status.json");
+
+interface TerminalStatusMarker {
+	v: 1;
+	status: RunStatus;
+	journalSize: number;
+	at: string;
+}
+
+function writeTerminalMarker(runDir: string, status: RunStatus, journalSize: number, at: string): void {
+	const payload: TerminalStatusMarker = { v: 1, status, journalSize, at };
+	try {
+		writeAtomic(runStatusMarkerPath(runDir), `${JSON.stringify(payload)}\n`);
+	} catch {
+		// Marker is a read optimization; journal.jsonl remains the durable source of truth.
+	}
+}
+
+function readTerminalMarker(runDir: string): TerminalStatusMarker | undefined {
+	try {
+		const parsed = JSON.parse(readFileSync(runStatusMarkerPath(runDir), "utf8")) as Partial<TerminalStatusMarker> | null;
+		if (
+			parsed &&
+			parsed.v === 1 &&
+			typeof parsed.status === "string" &&
+			isFinishedStatus(parsed.status) &&
+			typeof parsed.journalSize === "number" &&
+			Number.isFinite(parsed.journalSize) &&
+			parsed.journalSize >= 0 &&
+			typeof parsed.at === "string"
+		) {
+			return parsed as TerminalStatusMarker;
+		}
+	} catch {
+		// Missing or unreadable marker falls back to folding journal.jsonl.
+	}
+	return undefined;
+}
+
 export class Journal {
 	readonly path: string;
 	#repaired = false;
+	#lastStat: JournalStatSignature | undefined;
 	readonly #listeners = new Set<(event: JournalEvent) => void>();
 
 	constructor(path: string) {
 		this.path = path;
+	}
+
+	get lastStat(): JournalStatSignature | undefined {
+		return this.#lastStat;
 	}
 
 	onAppend(listener: (event: JournalEvent) => void): () => void {
@@ -432,18 +603,32 @@ export class Journal {
 		if (!this.#repaired) this.#repairTail();
 		const created = !journalFs.existsSync(this.path);
 		const fd = journalFs.openSync(this.path, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT, 0o644);
+		let appendedStat: JournalStatSignature | undefined;
 		try {
 			for (let offset = 0; offset < line.length; ) {
 				offset += journalFs.writeSync(fd, line, offset, line.length - offset);
 			}
 			journalFs.fsyncSync(fd);
+			try {
+				appendedStat = statSignatureOf(fs.fstatSync(fd));
+			} catch {}
 		} catch (error) {
 			this.#repaired = false;
+			this.#lastStat = undefined;
 			throw error;
 		} finally {
 			journalFs.closeSync(fd);
 		}
 		if (created) syncDir(dirname(this.path));
+		this.#lastStat = appendedStat ?? readJournalStat(this.path);
+		const typedEvent = event as JournalEvent;
+		if (typedEvent.t === "run.finished" || typedEvent.t === "delivery.completed") {
+			const markerStatus: RunStatus = typedEvent.t === "run.finished" ? typedEvent.status : "delivered";
+			const size = this.#lastStat?.size;
+			if (size !== undefined) {
+				writeTerminalMarker(dirname(this.path), markerStatus, size, typedEvent.at);
+			}
+		}
 		for (const listener of [...this.#listeners]) {
 			try {
 				listener(event);
@@ -574,7 +759,12 @@ export const findGateFailedCommit = (state: RunState, commit: string): GateFaile
 export const findIntegration = (state: RunState, key: string): IntegrateCompletedEvent | undefined =>
 	state.integrations.findLast((event) => event.key === key);
 
-export function fold(events: readonly JournalEvent[]): RunState {
+interface FoldAccumulator {
+	readonly state: RunState;
+	apply(event: JournalEvent): void;
+}
+
+function createFoldAccumulator(): FoldAccumulator {
 	const state: RunState = {
 		status: "drafting",
 		launches: new Map(),
@@ -598,147 +788,10 @@ export function fold(events: readonly JournalEvent[]): RunState {
 		}
 		return record;
 	};
-	const settleTask = (key: string, ok: boolean) => {
-		const id = state.steps.get(key)?.task;
-		if (id !== undefined) outcomes.set(id, ok);
-	};
-	const matchStarted = (key: string, fingerprint: string) => {
-		const previous = state.steps.get(key);
-		return { previous, started: previous?.started?.fingerprint === fingerprint ? previous.started : undefined };
-	};
-
-	for (const event of events) {
-		switch (event.t) {
-			case "run.started":
-				if (state.runId === undefined) {
-					Object.assign(state, {
-						runId: event.runId,
-						title: event.title,
-						base: event.base,
-						repo: event.repo,
-						runtime: event.runtime,
-					});
-					if (event.sessionId !== undefined) state.sessionId = event.sessionId;
-				}
-				break;
-			case "goal.approved":
-				state.goal = { sha256: event.sha256, checks: event.checks, event };
-				break;
-			case "plan.updated":
-				state.planSha256 = event.sha256;
-				break;
-			case "script.launched":
-				state.launches.set(event.launch, { launch: event.launch, launched: event });
-				break;
-			case "script.settled": {
-				const record = state.launches.get(event.launch);
-				if (record) record.settled = event;
-				state.history.push(event);
-				break;
-			}
-			case "step.started": {
-				if (event.attempt === 1) state.liveAgentStarts++;
-				const previous = state.steps.get(event.key);
-				state.steps.set(event.key, {
-					key: event.key,
-					status: "running",
-					started: event,
-					task: event.task ?? previous?.task,
-					...sessionOf(event),
-				});
-				if (event.task !== undefined) {
-					const record = task(event.task);
-					record.lastStep = event.key;
-					if (!record.steps.includes(event.key)) record.steps.push(event.key);
-				}
-				break;
-			}
-			case "step.completed": {
-				const { previous, started } = matchStarted(event.key, event.fingerprint);
-				state.steps.set(event.key, {
-					key: event.key,
-					status: event.status,
-					started,
-					completed: event,
-					task: previous?.task,
-					...sessionOf(event, started),
-				});
-				state.completions.set(completionId(event.key, event.fingerprint), event);
-				if (event.status === "gate_failed" && event.commit !== undefined) {
-					const existing = state.gateFailedCommits.get(event.commit);
-					const failedChecks = [...new Set([...(existing?.failedChecks ?? []), ...failedCheckIds(event.checks)])];
-					const id = started?.id ?? existing?.id;
-					state.gateFailedCommits.set(event.commit, {
-						commit: event.commit,
-						key: event.key,
-						...(id !== undefined ? { id } : {}),
-						failedChecks,
-					});
-				}
-				settleTask(event.key, event.status !== "gate_failed");
-				state.history.push(event);
-				break;
-			}
-			case "step.failed": {
-				const { previous, started } = matchStarted(event.key, event.fingerprint);
-				state.steps.set(event.key, {
-					key: event.key,
-					status: event.errorClass === "stopped" ? "stopped" : "failed",
-					started,
-					failed: event,
-					task: previous?.task,
-					...sessionOf(event, started),
-				});
-				if (event.final || event.errorClass === "stopped") settleTask(event.key, false);
-				state.history.push(event);
-				break;
-			}
-			case "check.completed":
-				state.checks.push(event);
-				state.history.push(event);
-				break;
-			case "integrate.completed":
-				state.integrations.push(event);
-				state.integrationHead = event.head;
-				if (event.task !== undefined) {
-					task(event.task).integratedCommit = event.head;
-					outcomes.set(event.task, true);
-				}
-				state.history.push(event);
-				break;
-			case "integrate.failed":
-				state.integrationFailures.push(event);
-				if (event.task !== undefined) {
-					task(event.task);
-					outcomes.set(event.task, false);
-				}
-				state.history.push(event);
-				break;
-			case "verify.completed":
-				state.verification = event;
-				state.history.push(event);
-				break;
-			case "decision.recorded":
-				state.decisions.push(event);
-				state.history.push(event);
-				break;
-			case "delivery.started":
-				state.deliveryStarted = event;
-				break;
-			case "delivery.completed":
-				state.delivery = event;
-				state.history.push(event);
-				break;
-			case "run.finished":
-				state.finished = event;
-				state.history.push(event);
-				break;
-		}
-	}
-
-	state.integrationHead ??= state.base;
-	state.status = state.finished?.status ?? (state.delivery ? "delivered" : state.goal ? "approved" : "drafting");
-	for (const record of state.tasks.values()) {
+	const refreshTaskStatus = (id: string | undefined) => {
+		if (id === undefined) return;
+		const record = state.tasks.get(id);
+		if (!record) return;
 		const outcome = outcomes.get(record.id);
 		record.status =
 			record.integratedCommit !== undefined
@@ -750,8 +803,169 @@ export function fold(events: readonly JournalEvent[]): RunState {
 						: outcome
 							? "ready"
 							: "failed";
-	}
-	return state;
+	};
+	const refreshOverallStatus = () => {
+		state.integrationHead ??= state.base;
+		state.status = state.finished?.status ?? (state.delivery ? "delivered" : state.goal ? "approved" : "drafting");
+	};
+	const matchStarted = (key: string, fingerprint: string) => {
+		const previous = state.steps.get(key);
+		return { previous, started: previous?.started?.fingerprint === fingerprint ? previous.started : undefined };
+	};
+
+	return {
+		state,
+		apply(event: JournalEvent): void {
+			switch (event.t) {
+				case "run.started":
+					if (state.runId === undefined) {
+						Object.assign(state, {
+							runId: event.runId,
+							title: event.title,
+							base: event.base,
+							repo: event.repo,
+							runtime: event.runtime,
+						});
+						if (event.sessionId !== undefined) state.sessionId = event.sessionId;
+					}
+					refreshOverallStatus();
+					break;
+				case "goal.approved":
+					state.goal = { sha256: event.sha256, checks: event.checks, event };
+					refreshOverallStatus();
+					break;
+				case "plan.updated":
+					state.planSha256 = event.sha256;
+					break;
+				case "script.launched":
+					state.launches.set(event.launch, { launch: event.launch, launched: event });
+					break;
+				case "script.settled": {
+					const record = state.launches.get(event.launch);
+					if (record) record.settled = event;
+					state.history.push(event);
+					break;
+				}
+				case "step.started": {
+					if (event.attempt === 1) state.liveAgentStarts++;
+					const previous = state.steps.get(event.key);
+					const taskId = event.task ?? previous?.task;
+					state.steps.set(event.key, {
+						key: event.key,
+						status: "running",
+						started: event,
+						task: taskId,
+						...sessionOf(event),
+					});
+					if (event.task !== undefined) {
+						const record = task(event.task);
+						record.lastStep = event.key;
+						if (!record.steps.includes(event.key)) record.steps.push(event.key);
+					}
+					refreshTaskStatus(taskId);
+					break;
+				}
+				case "step.completed": {
+					const { previous, started } = matchStarted(event.key, event.fingerprint);
+					const taskId = previous?.task;
+					state.steps.set(event.key, {
+						key: event.key,
+						status: event.status,
+						started,
+						completed: event,
+						task: taskId,
+						...sessionOf(event, started),
+					});
+					state.completions.set(completionId(event.key, event.fingerprint), event);
+					if (event.status === "gate_failed" && event.commit !== undefined) {
+						const existing = state.gateFailedCommits.get(event.commit);
+						const failedChecks = [...new Set([...(existing?.failedChecks ?? []), ...failedCheckIds(event.checks)])];
+						const id = started?.id ?? existing?.id;
+						state.gateFailedCommits.set(event.commit, {
+							commit: event.commit,
+							key: event.key,
+							...(id !== undefined ? { id } : {}),
+							failedChecks,
+						});
+					}
+					if (taskId !== undefined) {
+						outcomes.set(taskId, event.status !== "gate_failed");
+						refreshTaskStatus(taskId);
+					}
+					state.history.push(event);
+					break;
+				}
+				case "step.failed": {
+					const { previous, started } = matchStarted(event.key, event.fingerprint);
+					const taskId = previous?.task;
+					state.steps.set(event.key, {
+						key: event.key,
+						status: event.errorClass === "stopped" ? "stopped" : "failed",
+						started,
+						failed: event,
+						task: taskId,
+						...sessionOf(event, started),
+					});
+					if (taskId !== undefined) {
+						if (event.final || event.errorClass === "stopped") outcomes.set(taskId, false);
+						refreshTaskStatus(taskId);
+					}
+					state.history.push(event);
+					break;
+				}
+				case "check.completed":
+					state.checks.push(event);
+					state.history.push(event);
+					break;
+				case "integrate.completed":
+					state.integrations.push(event);
+					state.integrationHead = event.head;
+					if (event.task !== undefined) {
+						task(event.task).integratedCommit = event.head;
+						outcomes.set(event.task, true);
+						refreshTaskStatus(event.task);
+					}
+					state.history.push(event);
+					break;
+				case "integrate.failed":
+					state.integrationFailures.push(event);
+					if (event.task !== undefined) {
+						task(event.task);
+						outcomes.set(event.task, false);
+						refreshTaskStatus(event.task);
+					}
+					state.history.push(event);
+					break;
+				case "verify.completed":
+					state.verification = event;
+					state.history.push(event);
+					break;
+				case "decision.recorded":
+					state.decisions.push(event);
+					state.history.push(event);
+					break;
+				case "delivery.started":
+					state.deliveryStarted = event;
+					break;
+				case "delivery.completed":
+					state.delivery = event;
+					state.history.push(event);
+					refreshOverallStatus();
+					break;
+				case "run.finished":
+					state.finished = event;
+					state.history.push(event);
+					refreshOverallStatus();
+					break;
+			}
+		},
+	};
+}
+
+export function fold(events: readonly JournalEvent[]): RunState {
+	const acc = createFoldAccumulator();
+	for (const event of events) acc.apply(event);
+	return acc.state;
 }
 
 // ---------------------------------------------------------------------------
@@ -869,12 +1083,53 @@ export interface RunStore {
 	readonly journal: Journal;
 	readonly outputs: OutputStore;
 	state(): RunState;
-	renderProgress(tasks?: readonly ProgressPlanTask[]): void;
+	renderProgress(tasks?: readonly ProgressPlanTask[], prefolded?: RunState): void;
+	renderProgressAsync(tasks?: readonly ProgressPlanTask[], prefolded?: RunState): Promise<void>;
 	writeLaunchSpec(spec: unknown): { launch: number; path: string };
 }
 
 function createStore(runId: string, paths: RunPaths): RunStore {
 	const journal = new Journal(paths.journal);
+	let cachedAcc: FoldAccumulator | undefined;
+	let cachedStat: JournalStatSignature | undefined;
+	let progressWriteInFlight: Promise<void> | undefined;
+	let pendingProgressMarkdown: string | undefined;
+
+	journal.onAppend((event) => {
+		if (!cachedAcc) return;
+		cachedAcc.apply(event);
+		cachedStat = journal.lastStat ?? readJournalStat(paths.journal);
+	});
+
+	const getState = (): RunState => {
+		const currentStat = readJournalStat(paths.journal);
+		if (!currentStat) {
+			cachedAcc = undefined;
+			cachedStat = undefined;
+			return createFoldAccumulator().state;
+		}
+		if (cachedAcc && sameJournalStat(cachedStat, currentStat)) {
+			return cachedAcc.state;
+		}
+		const acc = createFoldAccumulator();
+		for (const event of journal.read()) acc.apply(event);
+		cachedAcc = acc;
+		cachedStat = readJournalStat(paths.journal) ?? currentStat;
+		return acc.state;
+	};
+
+	const drainProgressWrites = async (): Promise<void> => {
+		try {
+			while (pendingProgressMarkdown !== undefined) {
+				const markdown = pendingProgressMarkdown;
+				pendingProgressMarkdown = undefined;
+				await writeAtomicAsync(paths.progress, markdown);
+			}
+		} finally {
+			progressWriteInFlight = undefined;
+		}
+	};
+
 	const allocateLaunchFile = (content: string): { launch: number; path: string } => {
 		mkdirSync(paths.scripts, { recursive: true });
 		let launch = 1;
@@ -882,7 +1137,7 @@ function createStore(runId: string, paths: RunPaths): RunStore {
 			const m = /^(\d+)\.json$/.exec(name);
 			if (m) launch = Math.max(launch, Number(m[1]) + 1);
 		}
-		for (const n of self.state().launches.keys()) launch = Math.max(launch, n + 1);
+		for (const n of getState().launches.keys()) launch = Math.max(launch, n + 1);
 		for (; ; launch++) {
 			const path = join(paths.scripts, `${launch}.json`);
 			try {
@@ -899,9 +1154,16 @@ function createStore(runId: string, paths: RunPaths): RunStore {
 		paths,
 		journal,
 		outputs: createOutputStore(paths.outputs),
-		state: () => fold(journal.read()),
-		renderProgress(tasks) {
-			writeAtomic(paths.progress, renderProgress(self.state(), tasks));
+		state: getState,
+		renderProgress(tasks, prefolded) {
+			writeAtomic(paths.progress, renderProgress(prefolded ?? getState(), tasks));
+		},
+		renderProgressAsync(tasks, prefolded) {
+			pendingProgressMarkdown = renderProgress(prefolded ?? getState(), tasks);
+			if (!progressWriteInFlight) {
+				progressWriteInFlight = drainProgressWrites();
+			}
+			return progressWriteInFlight;
 		},
 		writeLaunchSpec(spec) {
 			return allocateLaunchFile(`${JSON.stringify(spec, null, 2)}\n`);
@@ -965,7 +1227,12 @@ export function listRuns(commonDir: string): string[] {
 
 function unfinishedState(commonDir: string, runId: string, onError?: (runId: string, error: Error) => void): RunState | undefined {
 	const paths = runPaths(commonDir, runId);
-	if (!existsSync(paths.journal)) return undefined;
+	const journalStat = readJournalStat(paths.journal);
+	if (!journalStat) return undefined;
+	const marker = readTerminalMarker(paths.dir);
+	if (marker && marker.journalSize === journalStat.size) {
+		return undefined;
+	}
 	let state: RunState;
 	try {
 		state = fold(new Journal(paths.journal).read());
@@ -973,7 +1240,16 @@ function unfinishedState(commonDir: string, runId: string, onError?: (runId: str
 		onError?.(runId, error instanceof Error ? error : new Error(String(error)));
 		return undefined;
 	}
-	return state.runId !== undefined && !isFinishedStatus(state.status) ? state : undefined;
+	if (state.runId !== undefined && isFinishedStatus(state.status)) {
+		writeTerminalMarker(
+			paths.dir,
+			state.status as RunStatus,
+			journalStat.size,
+			state.finished?.at ?? state.delivery?.at ?? new Date().toISOString(),
+		);
+		return undefined;
+	}
+	return state.runId !== undefined ? state : undefined;
 }
 
 export function activeRun(commonDir: string, onError?: (runId: string, error: Error) => void): string | null {

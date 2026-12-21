@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -580,6 +581,12 @@ interface ActiveLaunchHandle {
 	stop(reason: string, waitMs: number, silence: "always" | "if-settled"): Promise<HerderDagOutcome | undefined>;
 }
 
+interface CachedPlanTasks {
+	size: number;
+	mtimeMs: number;
+	tasks: PlanTask[];
+}
+
 interface HeldRun {
 	runId: string;
 	run: RunStore;
@@ -593,6 +600,7 @@ interface HeldRun {
 	closing?: boolean;
 	launch?: ActiveLaunchHandle;
 	launching?: boolean;
+	cachedPlanTasks?: CachedPlanTasks;
 	unannounce?: () => void;
 	announceNow?: () => void;
 }
@@ -604,7 +612,24 @@ interface HerderSession {
 	vcs?: { cwd: string; vcs: Vcs };
 	held?: HeldRun;
 	timer?: ReturnType<typeof setInterval>;
+	heartbeatInFlight?: boolean;
 	statusText?: string;
+}
+
+function cachedPlanTasksOf(held: HeldRun): PlanTask[] {
+	try {
+		const st = statSync(held.run.paths.plan);
+		const cached = held.cachedPlanTasks;
+		if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+			return cached.tasks;
+		}
+		const tasks = planTasks(held.run);
+		held.cachedPlanTasks = { size: st.size, mtimeMs: st.mtimeMs, tasks };
+		return tasks;
+	} catch {
+		held.cachedPlanTasks = undefined;
+		return [];
+	}
 }
 
 const activeCheckSlots = new Set<string>();
@@ -713,9 +738,11 @@ function buildFollowUpMessage(outcome: HerderDagOutcome, run: RunStore): string 
 	return `${summary}${refNote}\n\n${next}`;
 }
 
-function buildHerderSnapshot(held: HeldRun): OrchestrationHerderRun {
-	const state = held.run.state();
-	const tasks = planTasks(held.run);
+function buildHerderSnapshot(
+	held: HeldRun,
+	state: RunState = held.run.state(),
+	tasks: readonly PlanTask[] = cachedPlanTasksOf(held),
+): OrchestrationHerderRun {
 	const { done, total } = taskCounts(state, tasks);
 	const stepsByKey = new Map<string, OrchestrationHerderStep>();
 
@@ -762,8 +789,11 @@ function buildHerderSnapshot(held: HeldRun): OrchestrationHerderRun {
 	};
 }
 
-function buildStatusLine(held: HeldRun): string | undefined {
-	const state = held.run.state();
+function buildStatusLine(
+	held: HeldRun,
+	state: RunState = held.run.state(),
+	tasks: readonly PlanTask[] = cachedPlanTasksOf(held),
+): string | undefined {
 	if (state.runId === undefined || isFinished(state)) return undefined;
 	const parts: string[] = [];
 	if (held.liveStage) parts.push(statusPart(held.liveStage));
@@ -777,7 +807,7 @@ function buildStatusLine(held: HeldRun): string | undefined {
 	if (!parts.length) {
 		parts.push(state.status === "drafting" ? "drafting goal" : verified ? `verified ${verified.verdict}` : "ready");
 	}
-	const { done, total } = taskCounts(state, planTasks(held.run));
+	const { done, total } = taskCounts(state, tasks);
 	return `herder: ${parts.join(" · ")}${total ? ` · ${done}/${total} tasks` : ""}`;
 }
 
@@ -823,15 +853,15 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 	const lockId = (s: HerderSession) => `${s.id}#${nonce}`;
 
-	function vcsOf(s: HerderSession): Vcs {
-		if (s.vcs?.cwd !== s.ctx.cwd) s.vcs = { cwd: s.ctx.cwd, vcs: openVcs(s.ctx.cwd) };
+	async function vcsOf(s: HerderSession): Promise<Vcs> {
+		if (s.vcs?.cwd !== s.ctx.cwd) s.vcs = { cwd: s.ctx.cwd, vcs: await openVcs(s.ctx.cwd) };
 		return s.vcs.vcs;
 	}
 
-	function proposeOnlyOf(s: HerderSession): ProposeOnlyPolicy | undefined {
+	async function proposeOnlyOf(s: HerderSession): Promise<ProposeOnlyPolicy | undefined> {
 		if (!kernel.host.proposeOnly.hasActive()) return undefined;
 		try {
-			return proposeOnlyPolicyFor(vcsOf(s).commonDir(), kernel.host.proposeOnly);
+			return proposeOnlyPolicyFor((await vcsOf(s)).commonDir(), kernel.host.proposeOnly);
 		} catch {
 			return undefined;
 		}
@@ -847,21 +877,29 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		return count;
 	}
 
-	function publishSnapshot(s: HerderSession, held?: HeldRun): void {
+	function publishSnapshot(s: HerderSession, held?: HeldRun, state?: RunState, tasks?: readonly PlanTask[]): void {
 		const target = held ?? s.held;
 		if (!target) return;
 		try {
-			kernel.upsertHerderRun(s.id, buildHerderSnapshot(target));
+			kernel.upsertHerderRun(s.id, buildHerderSnapshot(target, state, tasks));
 		} catch {}
 	}
 
-	function refreshUi(s: HerderSession): void {
+	function refreshUi(s: HerderSession, prefolded?: RunState, preTasks?: readonly PlanTask[]): void {
 		if (s.closed) return;
 		const held = s.held;
-		if (held) publishSnapshot(s, held);
+		let state = prefolded;
+		let tasks = preTasks;
+		if (held) {
+			try {
+				state ??= held.run.state();
+				tasks ??= cachedPlanTasksOf(held);
+			} catch {}
+			publishSnapshot(s, held, state, tasks);
+		}
 		let nextStatus: string | undefined;
 		try {
-			nextStatus = held ? buildStatusLine(held) : undefined;
+			nextStatus = held ? buildStatusLine(held, state, tasks) : undefined;
 		} catch {
 			nextStatus = held ? `herder: ${held.runId}` : undefined;
 		}
@@ -912,25 +950,25 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		};
 	}
 
-	function releaseHeldResources(held: HeldRun | undefined): void {
+	async function releaseHeldResources(held: HeldRun | undefined): Promise<void> {
 		if (!held) return;
 		held.unannounce?.();
 		try {
-			releaseRunPoolWorktrees(held.vcs, held.runId);
+			await releaseRunPoolWorktrees(held.vcs, held.runId);
 		} catch {}
 		try {
 			held.lock.release();
 		} catch {}
 	}
 
-	function releaseSessionHold(s: HerderSession): void {
+	async function releaseSessionHold(s: HerderSession): Promise<void> {
 		const held = s.held;
 		clearTimer(s);
 		s.held = undefined;
 		kernel.host.sessionModes.set(s.id, "herder", false);
 		if (held) publishSnapshot(s, held);
 		refreshUi(s);
-		releaseHeldResources(held);
+		await releaseHeldResources(held);
 	}
 
 	function handleLockLost(s: HerderSession, held: HeldRun, error: unknown): void {
@@ -964,19 +1002,23 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		clearTimer(s);
 		s.timer = setInterval(() => {
 			const held = s.held;
-			if (!held || s.closed) return;
-			try {
-				held.lock.heartbeat();
-			} catch (error) {
-				handleLockLost(s, held, error);
-			}
+			if (!held || s.closed || s.heartbeatInFlight) return;
+			s.heartbeatInFlight = true;
+			void held.lock
+				.heartbeatAsync()
+				.catch((error) => {
+					handleLockLost(s, held, error);
+				})
+				.finally(() => {
+					s.heartbeatInFlight = false;
+				});
 		}, LOCK_HEARTBEAT_MS);
 		s.timer.unref?.();
 	}
 
-	function checkLock(s: HerderSession, held: HeldRun): HeldRun {
+	async function checkLock(s: HerderSession, held: HeldRun): Promise<HeldRun> {
 		try {
-			held.lock.heartbeat();
+			await held.lock.heartbeatAsync();
 		} catch (error) {
 			handleLockLost(s, held, error);
 			throw new Error(`Herder lost run ${held.runId}: ${errorMessage(error)}`, { cause: error });
@@ -1003,25 +1045,25 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		return s.held && !isFinished(s.held.run.state()) ? s.held : undefined;
 	}
 
-	function listUnfinished(s: HerderSession, onError?: (runId: string, error: Error) => void): RunEntry[] {
-		return unfinishedRuns(vcsOf(s).commonDir(), onError);
+	async function listUnfinished(s: HerderSession, onError?: (runId: string, error: Error) => void): Promise<RunEntry[]> {
+		return unfinishedRuns((await vcsOf(s)).commonDir(), onError);
 	}
 
-	function impliedRunId(s: HerderSession): string | undefined {
+	async function impliedRunId(s: HerderSession): Promise<string | undefined> {
 		const active = activeHeld(s);
 		if (active) return active.runId;
 		const unreadable: Error[] = [];
-		const runs = listUnfinished(s, (id, error) => unreadable.push(unreadableRunError(id, error)));
+		const runs = await listUnfinished(s, (id, error) => unreadable.push(unreadableRunError(id, error)));
 		if (runs.length > 1) throw new Error(severalRunsText(runs));
 		if (runs.length === 1) return runs[0]!.runId;
 		if (unreadable.length) throw unreadable.at(-1)!;
 		return undefined;
 	}
 
-	function holdRun(s: HerderSession, runId: string, run?: RunStore): HeldRun {
+	async function holdRun(s: HerderSession, runId: string, run?: RunStore): Promise<HeldRun> {
 		if (s.held?.runId === runId) return checkLock(s, s.held);
 		if (s.held && isHeldBusy(s.held)) throw new Error(`Run ${s.held.runId} still has a launch or tool call running; stop it first.`);
-		const vcs = vcsOf(s);
+		const vcs = await vcsOf(s);
 		const store = run ?? openRun(vcs.commonDir(), runId);
 		const state = store.state();
 		if (isFinished(state)) throw new Error(`Herder run ${runId} is ${state.status}.`);
@@ -1034,7 +1076,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				{ cause: error },
 			);
 		}
-		if (s.held) releaseSessionHold(s);
+		if (s.held) await releaseSessionHold(s);
 		const held: HeldRun = {
 			runId,
 			run: store,
@@ -1051,15 +1093,15 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		s.held = held;
 		startHeartbeat(s);
 		kernel.host.sessionModes.set(s.id, "herder", true);
-		refreshUi(s);
+		refreshUi(s, state);
 		return held;
 	}
 
-	function currentHeld(s: HerderSession): HeldRun {
+	async function currentHeld(s: HerderSession): Promise<HeldRun> {
 		const active = activeHeld(s);
 		if (active) return checkLock(s, active);
-		if (s.held && !isHeldBusy(s.held)) releaseSessionHold(s);
-		const runId = impliedRunId(s);
+		if (s.held && !isHeldBusy(s.held)) await releaseSessionHold(s);
+		const runId = await impliedRunId(s);
 		if (!runId) {
 			throw new Error(
 				"No active Herder run in this repository. Start one with /herder <goal> or continue one with /herder resume <runId>.",
@@ -1068,13 +1110,13 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		return holdRun(s, runId);
 	}
 
-	function selectHeld(s: HerderSession, runId?: string): HeldRun {
+	function selectHeld(s: HerderSession, runId?: string): Promise<HeldRun> {
 		return runId ? holdRun(s, runId) : currentHeld(s);
 	}
 
-	function peekRun(s: HerderSession, runId?: string): RunStore | undefined {
+	async function peekRun(s: HerderSession, runId?: string): Promise<RunStore | undefined> {
 		if (!runId && s.held) return s.held.run;
-		const commonDir = vcsOf(s).commonDir();
+		const commonDir = (await vcsOf(s)).commonDir();
 		const id = runId ?? unfinishedRunId(commonDir) ?? listRuns(commonDir).at(-1);
 		return id ? openRun(commonDir, id) : undefined;
 	}
@@ -1109,11 +1151,11 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		return promise;
 	}
 
-	function assertStartable(s: HerderSession): { head: string; commonDir: string } {
-		const vcs = vcsOf(s);
+	async function assertStartable(s: HerderSession): Promise<{ head: string; commonDir: string }> {
+		const vcs = await vcsOf(s);
 		let head: string;
 		try {
-			head = vcs.head();
+			head = await vcs.head();
 		} catch {
 			throw new Error("Herder needs a repository with at least one commit.");
 		}
@@ -1128,21 +1170,21 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			} catch (error) {
 				throw unreadableRunError(s.held.runId, error);
 			}
-			if (!isFinished(state) && !isParked(state) && !(proposeOnlyOf(s) !== undefined && isBlocked(state))) {
+			if (!isFinished(state) && !isParked(state) && !((await proposeOnlyOf(s)) !== undefined && isBlocked(state))) {
 				throw new Error(
 					`Herder run ${s.held.runId} is unfinished in this session. Continue it with /herder resume ${s.held.runId}, abandon it with /herder abort ${s.held.runId}, or start another run in a separate session.`,
 				);
 			}
 		}
 		const unreadable: Error[] = [];
-		listUnfinished(s, (id, error) => unreadable.push(unreadableRunError(id, error)));
+		await listUnfinished(s, (id, error) => unreadable.push(unreadableRunError(id, error)));
 		if (unreadable.length) throw unreadable.at(-1)!;
 		return { head, commonDir };
 	}
 
-	function startNewRun(s: HerderSession, goal: string, fromTool = false): { runId: string; prompt: string; run: RunStore } {
-		const { head, commonDir } = assertStartable(s);
-		const vcs = vcsOf(s);
+	async function startNewRun(s: HerderSession, goal: string, fromTool = false): Promise<{ runId: string; prompt: string; run: RunStore }> {
+		const { head, commonDir } = await assertStartable(s);
+		const vcs = await vcsOf(s);
 		const title = titleOfGoal(goal);
 		const run = createRun(commonDir, {
 			title,
@@ -1153,16 +1195,16 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		});
 		let held: HeldRun | undefined;
 		try {
-			held = holdRun(s, run.runId, run);
-			vcs.updateRef(baseRef(run.runId), head, null);
-			vcs.updateRef(integrationRef(run.runId), head, null);
+			held = await holdRun(s, run.runId, run);
+			await vcs.updateRef(baseRef(run.runId), head, null);
+			await vcs.updateRef(integrationRef(run.runId), head, null);
 		} catch (error) {
 			run.journal.append({ t: "run.finished", status: "failed", reason: `could not start: ${errorMessage(error)}` });
-			if (held) releaseSessionHold(s);
+			if (held) await releaseSessionHold(s);
 			throw error;
 		}
 		const skill = readSkillText();
-		const prompt = buildStartPrompt(run, goal, skill, fromTool, proposeOnlyOf(s) !== undefined);
+		const prompt = buildStartPrompt(run, goal, skill, fromTool, (await proposeOnlyOf(s)) !== undefined);
 		return { runId: run.runId, prompt, run };
 	}
 
@@ -1202,10 +1244,14 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 	function makeProgressHandler(s: HerderSession, held: HeldRun): () => void {
 		return () => {
+			let state: RunState | undefined;
+			let tasks: PlanTask[] | undefined;
 			try {
-				held.run.renderProgress(planTasks(held.run));
+				state = held.run.state();
+				tasks = cachedPlanTasksOf(held);
+				void held.run.renderProgressAsync(tasks, state).catch(() => {});
 			} catch {}
-			if (s.held === held && !held.closing) refreshUi(s);
+			if (s.held === held && !held.closing) refreshUi(s, state, tasks);
 		};
 	}
 
@@ -1311,10 +1357,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			silenced: false,
 			settled: rawDone
 				.catch(
-					(error: unknown): HerderDagOutcome => ({
+					async (error: unknown): Promise<HerderDagOutcome> => ({
 						launch: launchNumber,
 						status: controller.signal.aborted ? "stopped" : "failed",
-						head: held.vcs.readRef(integrationRef(held.runId)) ?? held.run.state().integrationHead ?? "",
+						head: (await held.vcs.readRef(integrationRef(held.runId))) ?? held.run.state().integrationHead ?? "",
 						reused: 0,
 						changed: 0,
 						new: 0,
@@ -1408,7 +1454,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			);
 		} finally {
 			if (s.held === held && !held.launch && !held.launching && isFinished(held.run.state())) {
-				releaseSessionHold(s);
+				await releaseSessionHold(s);
 			} else {
 				refreshUi(s);
 			}
@@ -1420,13 +1466,13 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		runId?: string,
 		reason = "aborted by the user",
 	): Promise<{ runId: string; warning?: string }> {
-		const commonDir = vcsOf(s).commonDir();
-		const id = runId ?? impliedRunId(s);
+		const commonDir = (await vcsOf(s)).commonDir();
+		const id = runId ?? (await impliedRunId(s));
 		if (!id) throw new Error("No unfinished Herder run to abort.");
 		const run = s.held?.runId === id ? s.held.run : openRun(commonDir, id);
 		const state = run.state();
 		if (isFinished(state)) throw new Error(`Herder run ${id} is already ${state.status}.`);
-		const held = holdRun(s, id, run);
+		const held = await holdRun(s, id, run);
 		held.closing = true;
 		held.controller.abort(new Error("run aborted"));
 		stopWorkersForRun(s.id, id, "run aborted");
@@ -1442,16 +1488,16 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		try {
 			held.run.journal.append({ t: "run.finished", status: "abandoned", reason });
 			try {
-				cleanupRun(held.vcs, held.vcs.commonDir(), id);
+				await cleanupRun(held.vcs, held.vcs.commonDir(), id);
 			} catch (error) {
 				warning = cleanupWarning(id, error);
 			}
 			try {
-				held.run.renderProgress(planTasks(held.run));
+				await held.run.renderProgressAsync(cachedPlanTasksOf(held), held.run.state());
 			} catch {}
 			return warning ? { runId: id, warning } : { runId: id };
 		} finally {
-			if (s.held === held) releaseSessionHold(s);
+			if (s.held === held) await releaseSessionHold(s);
 			else {
 				publishSnapshot(s, held);
 				kernel.host.sessionModes.set(s.id, "herder", false);
@@ -1478,22 +1524,27 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		// scope === "run"
 		const ownsRun =
 			s.held?.runId === runId ||
-			(() => {
+			(await (async () => {
 				try {
-					return listUnfinished(s).some((entry) => entry.runId === runId);
+					return (await listUnfinished(s)).some((entry) => entry.runId === runId);
 				} catch {
 					return false;
 				}
-			})();
+			})());
 		if (!ownsRun) return false;
 		await executeAbort(s, runId, "aborted by host");
 		return true;
 	}
 
-	function buildStatusReport(s: HerderSession, runId: string | undefined, unfinished: readonly RunEntry[] = listUnfinished(s)): string {
-		const run = peekRun(s, runId);
+	async function buildStatusReport(
+		s: HerderSession,
+		runId: string | undefined,
+		unfinished?: readonly RunEntry[],
+	): Promise<string> {
+		const resolvedUnfinished = unfinished ?? (await listUnfinished(s));
+		const run = await peekRun(s, runId);
 		if (!run) return "No Herder runs in this repository.";
-		const commonDir = vcsOf(s).commonDir();
+		const commonDir = (await vcsOf(s)).commonDir();
 		const sid = lockId(s);
 		const text = describeRun(run, run.state(), planTasks(run), {
 			lock: readLock(run.paths.lock),
@@ -1503,8 +1554,8 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		});
 		return [
 			text,
-			...parkedLines(unfinished),
-			...otherUnfinishedLines(unfinished, run.runId, (id) => readLock(runPaths(commonDir, id).lock), sid),
+			...parkedLines(resolvedUnfinished),
+			...otherUnfinishedLines(resolvedUnfinished, run.runId, (id) => readLock(runPaths(commonDir, id).lock), sid),
 		].join("\n");
 	}
 
@@ -1542,9 +1593,11 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 		const finalizeApproval = (event: JournalInput<GoalApprovedEvent>, text: string, details: Record<string, unknown>) => {
 			held.run.journal.append(event);
-			held.run.renderProgress(planTasks(held.run));
+			const nextState = held.run.state();
+			const tasks = cachedPlanTasksOf(held);
+			void held.run.renderProgressAsync(tasks, nextState).catch(() => {});
 			held.announceNow?.();
-			refreshUi(s);
+			refreshUi(s, nextState, tasks);
 			return reply(text, details);
 		};
 
@@ -1668,8 +1721,8 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		try {
 			ctx.ui.setStatus(STATUS_KEY, undefined);
 		} catch {}
-		if (settled) releaseHeldResources(held);
-		else void work.finally(() => releaseHeldResources(held));
+		if (settled) await releaseHeldResources(held);
+		else void work.finally(() => void releaseHeldResources(held));
 	});
 
 	// -----------------------------------------------------------------------
@@ -1691,7 +1744,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				case "start": {
 					const goal = params.goal?.trim();
 					if (!goal) throw new Error("herder start requires a non-empty goal.");
-					const { runId, prompt, run } = startNewRun(s, goal, true);
+					const { runId, prompt, run } = await startNewRun(s, goal, true);
 					return reply(prompt, {
 						runId,
 						action: "start",
@@ -1702,17 +1755,17 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "status": {
-					const run = peekRun(s, params.runId);
+					const run = await peekRun(s, params.runId);
 					if (!run) return reply("No Herder runs in this repository.", { runId: undefined });
 					const state = run.state();
-					const unfinished = listUnfinished(s);
+					const unfinished = await listUnfinished(s);
 					const parked = unfinished
 						.filter((e) => isParked(e.state))
 						.map(({ runId, state: o }) => ({ runId, title: o.title, head: o.verification!.head }));
 					const otherUnfinished = unfinished
 						.filter((e) => e.runId !== run.runId && !isParked(e.state))
 						.map(({ runId, state: o }) => ({ runId, title: o.title, status: o.status }));
-					return reply(buildStatusReport(s, params.runId, unfinished), {
+					return reply(await buildStatusReport(s, params.runId, unfinished), {
 						...runDetails(run, state, planTasks(run)),
 						parked,
 						...(otherUnfinished.length ? { otherUnfinished } : {}),
@@ -1720,7 +1773,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "plan": {
-					const held = selectHeld(s, params.runId);
+					const held = await selectHeld(s, params.runId);
 					const state = held.run.state();
 					if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
 
@@ -1737,11 +1790,14 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					let planUpdated = false;
 					if (params.planMarkdown !== undefined) {
 						writeAtomic(held.run.paths.plan, params.planMarkdown);
+						held.cachedPlanTasks = undefined;
 						const sha256 = sha256Hex(params.planMarkdown);
 						if (sha256 !== state.planSha256) held.run.journal.append({ t: "plan.updated", sha256 });
-						held.run.renderProgress(planTasks(held.run));
+						const nextState = held.run.state();
+						const tasks = cachedPlanTasksOf(held);
+						void held.run.renderProgressAsync(tasks, nextState).catch(() => {});
 						held.announceNow?.();
-						refreshUi(s);
+						refreshUi(s, nextState, tasks);
 						planUpdated = true;
 					}
 
@@ -1751,8 +1807,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						const answer = params.decision.answer.trim();
 						if (!question || !answer) throw new Error("plan decision requires non-empty question and answer.");
 						held.run.journal.append({ t: "decision.recorded", question, answer });
-						held.run.renderProgress(planTasks(held.run));
-						refreshUi(s);
+						const nextState = held.run.state();
+						const tasks = cachedPlanTasksOf(held);
+						void held.run.renderProgressAsync(tasks, nextState).catch(() => {});
+						refreshUi(s, nextState, tasks);
 						recordedDecision = { question, answer };
 					}
 
@@ -1763,12 +1821,13 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 
 					if (!shouldApprove) {
 						const parts: string[] = [];
+						const tasks = cachedPlanTasksOf(held);
 						if (params.goalMarkdown !== undefined) parts.push(`Updated goal.md (${held.run.paths.goal}).`);
-						if (planUpdated) parts.push(`Updated plan.md (${planTasks(held.run).length} task(s)).`);
+						if (planUpdated) parts.push(`Updated plan.md (${tasks.length} task(s)).`);
 						if (recordedDecision) parts.push("Decision recorded.");
 						return reply(parts.join(" ") || "Plan updated.", {
 							runId: held.runId,
-							...(planUpdated ? { planUpdated: true, tasks: planTasks(held.run) } : {}),
+							...(planUpdated ? { planUpdated: true, tasks } : {}),
 							...(recordedDecision ? { question: recordedDecision.question, answer: recordedDecision.answer } : {}),
 						});
 					}
@@ -1784,7 +1843,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "launch": {
-					const held = selectHeld(s, params.runId);
+					const held = await selectHeld(s, params.runId);
 					if (params.stop === true) {
 						const launch = held.launch;
 						if (!launch) throw new Error("No launch is running.");
@@ -1813,8 +1872,8 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 								)
 							: allChecks;
 						const commit = params.commit
-							? held.vcs.resolve(params.commit)
-							: requireIntegrationHead(held.vcs, held.runId, `Herder run ${held.runId} has no integration ref.`);
+							? await held.vcs.resolve(params.commit)
+							: await requireIntegrationHead(held.vcs, held.runId, `Herder run ${held.runId} has no integration ref.`);
 						const results = await runOp(
 							s,
 							held,
@@ -1883,10 +1942,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "deliver": {
-					const policy = proposeOnlyOf(s);
+					const policy = await proposeOnlyOf(s);
 					if (policy) throw new Error(PROPOSE_ONLY_DELIVER_BLOCKED_MESSAGE);
 					if (!ctx.hasUI) throw new Error("herder deliver needs an interactive session (TUI or RPC) so the user can confirm delivery.");
-					const held = selectHeld(s, params.runId);
+					const held = await selectHeld(s, params.runId);
 					const outcome = await executeDeliver(
 						s,
 						held,
@@ -1897,7 +1956,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}
 
 				case "abort": {
-					const held = selectHeld(s, params.runId);
+					const held = await selectHeld(s, params.runId);
 					const state = held.run.state();
 					if (isFinished(state)) throw new Error(`Herder run ${held.runId} is ${state.status}.`);
 					const policy = proposeOnlyPolicyFor(held.vcs.commonDir(), kernel.host.proposeOnly);
@@ -1920,7 +1979,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					if (!ctx.hasUI) {
 						throw new Error("abort needs an interactive session (TUI or RPC) so the user can confirm abandoning the run.");
 					}
-					const summary = describeRun(held.run, state, planTasks(held.run), {
+					const summary = describeRun(held.run, state, cachedPlanTasksOf(held), {
 						lock: readLock(held.run.paths.lock),
 						sessionId: lockId(s),
 						launch: s.held?.runId === held.runId ? s.held.launch?.launch : undefined,
@@ -1968,7 +2027,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					if (!findings || findings.length === 0) throw new Error("herder findings requires at least one finding.");
 					const details = await pickFindings(ctx, title, findings, {
 						signal,
-						proposeOnly: proposeOnlyOf(s),
+						proposeOnly: await proposeOnlyOf(s),
 						structuredUi: kernel.host.structuredUi,
 					});
 					return pickResult(findings.length, details);
@@ -1985,9 +2044,9 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		pi.sendMessage({ customType: PROMPT_TYPE, display: true, content, details }, { triggerTurn: true, deliverAs: "followUp" });
 	}
 
-	function handleResumeCommand(s: HerderSession, runId: string | undefined): string {
-		const commonDir = vcsOf(s).commonDir();
-		const id = runId ?? impliedRunId(s);
+	async function handleResumeCommand(s: HerderSession, runId: string | undefined): Promise<string> {
+		const commonDir = (await vcsOf(s)).commonDir();
+		const id = runId ?? (await impliedRunId(s));
 		if (!id) throw new Error("nothing to resume: no unfinished Herder run in this repository");
 		const run = s.held?.runId === id ? s.held.run : openRun(commonDir, id);
 		const state = run.state();
@@ -1997,18 +2056,19 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				`Launch ${s.held.launch.launch} of run ${id} is still running in this session; its follow-up message will report the result.`,
 			);
 		}
-		const held = holdRun(s, id, run);
-		const tasks = planTasks(held.run);
-		held.run.renderProgress(tasks);
-		sendPromptMessage(buildResumePrompt(held.run, held.run.state(), tasks, readSkillText(), proposeOnlyOf(s) !== undefined), {
+		const held = await holdRun(s, id, run);
+		const tasks = cachedPlanTasksOf(held);
+		const heldState = held.run.state();
+		await held.run.renderProgressAsync(tasks, heldState);
+		sendPromptMessage(buildResumePrompt(held.run, heldState, tasks, readSkillText(), (await proposeOnlyOf(s)) !== undefined), {
 			runId: id,
 			action: "resume",
 		});
 		return `Resumed Herder run ${id}.`;
 	}
 
-	function handleCleanCommand(s: HerderSession, runId: string | undefined): string {
-		const vcs = vcsOf(s);
+	async function handleCleanCommand(s: HerderSession, runId: string | undefined): Promise<string> {
+		const vcs = await vcsOf(s);
 		const commonDir = vcs.commonDir();
 		const deleted: string[] = [];
 		const now = new Date();
@@ -2041,10 +2101,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			}
 			if (s.held?.runId === id) {
 				if (isHeldBusy(s.held)) throw new Error(`Run ${id} still has a Herder tool call running; clean it once that finishes.`);
-				releaseSessionHold(s);
+				await releaseSessionHold(s);
 			}
-			cleanupRun(vcs, commonDir, id);
-			rmSync(run.paths.dir, { recursive: true, force: true });
+			await cleanupRun(vcs, commonDir, id);
+			await rm(run.paths.dir, { recursive: true, force: true });
 			deleted.push(id);
 		}
 		return deleted.length ? `Deleted ${deleted.length} Herder run(s): ${deleted.join(", ")}.` : "No finished Herder runs to delete.";
@@ -2065,16 +2125,16 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				const s = ensureSession(ctx);
 				switch (command.action) {
 					case "start": {
-						const { runId, prompt } = startNewRun(s, command.goal);
+						const { runId, prompt } = await startNewRun(s, command.goal);
 						sendPromptMessage(prompt, { runId, action: "start" });
 						ctx.ui.notify(`Started Herder run ${runId}.`, "info");
 						break;
 					}
 					case "status":
-						ctx.ui.notify(buildStatusReport(s, command.runId), "info");
+						ctx.ui.notify(await buildStatusReport(s, command.runId), "info");
 						break;
 					case "resume":
-						ctx.ui.notify(handleResumeCommand(s, command.runId), "info");
+						ctx.ui.notify(await handleResumeCommand(s, command.runId), "info");
 						break;
 					case "abort": {
 						const { runId, warning } = await executeAbort(s, command.runId);
@@ -2082,10 +2142,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						break;
 					}
 					case "clean":
-						ctx.ui.notify(handleCleanCommand(s, command.runId), "info");
+						ctx.ui.notify(await handleCleanCommand(s, command.runId), "info");
 						break;
 					case "deliver": {
-						const outcome = await executeDeliver(s, selectHeld(s, command.runId), { mode: command.mode, curate: command.curate });
+						const outcome = await executeDeliver(s, await selectHeld(s, command.runId), { mode: command.mode, curate: command.curate });
 						ctx.ui.notify(describeDelivery(outcome), outcome.status === "delivered" ? "info" : "warning");
 						break;
 					}
@@ -2114,9 +2174,9 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						throw new Error(`/herder-${kind} needs an interactive session (TUI or RPC): the audit ends in a run you approve.`);
 					}
 					const s = ensureSession(ctx);
-					assertStartable(s);
+					await assertStartable(s);
 					const invocation = parseAudit(args);
-					sendPromptMessage(buildAuditPrompt(kind, invocation, vcsOf(s).topLevel(), proposeOnlyOf(s) !== undefined), {
+					sendPromptMessage(buildAuditPrompt(kind, invocation, (await vcsOf(s)).topLevel(), (await proposeOnlyOf(s)) !== undefined), {
 						action: kind,
 						invocation,
 						skillDir: auditSkillDir(kind),

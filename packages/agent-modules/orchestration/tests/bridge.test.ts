@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentHostContext } from "../../host-context.ts";
 import type { OrchestrationStateSnapshot } from "../../orchestration-contract.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
@@ -9,6 +9,7 @@ import { createMockPiHarness } from "./support/git-fixture.ts";
 
 afterEach(() => {
 	clearSwarmBoardsForTests();
+	vi.useRealTimers();
 });
 
 describe("OrchestrationHostBridge & activeDescendants", () => {
@@ -269,5 +270,87 @@ describe("OrchestrationHostBridge & activeDescendants", () => {
 		}
 
 		await runtime.disposeSession("bounds-s1");
+	});
+
+	it("coalesces rapid non-terminal worker updates via trailing timer, flushes immediately on terminal transitions, and tracks active counts incrementally", async () => {
+		vi.useFakeTimers();
+		let triggerTool!: (name: string | undefined) => void;
+		let finishWorker!: () => void;
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) => {
+				triggerTool = (name) => ctx.onActiveTool(name);
+				await new Promise<void>((resolve) => {
+					finishWorker = resolve;
+				});
+				return { text: "done", usage: { input: 1, output: 1 } };
+			},
+		});
+		const host = createAgentHostContext();
+		const kernel = new OrchestrationKernel(runtime, host, { snapshotThrottleMs: 150 });
+		kernel.ensureSession("throttle-s1");
+
+		const broadcasts: OrchestrationStateSnapshot[] = [];
+		const unsub = kernel.subscribe((snap) => broadcasts.push(snap));
+
+		const handle = runtime.spawn({
+			ownerSessionId: "throttle-s1",
+			kind: "agent",
+			role: "worker",
+			prompt: "work",
+			cwd: "/tmp",
+			background: true,
+		});
+		// "started" flushes immediately.
+		expect(broadcasts).toHaveLength(1);
+		expect(kernel.countActive("throttle-s1")).toBe(1);
+		expect(kernel.countActive()).toBe(1);
+
+		// Burst of 20 non-terminal tool updates must NOT broadcast synchronously.
+		for (let i = 0; i < 20; i++) {
+			triggerTool(`tool-${i}`);
+		}
+		expect(broadcasts).toHaveLength(1);
+
+		// One trailing broadcast after throttle window with latest tool state.
+		await vi.advanceTimersByTimeAsync(150);
+		expect(broadcasts).toHaveLength(2);
+		expect(broadcasts[1]!.workers[0]?.activeTool).toBe("tool-19");
+
+		// Another burst followed immediately by settlement flushes right away without waiting 150ms.
+		triggerTool("final-tool");
+		expect(broadcasts).toHaveLength(2);
+		finishWorker();
+		await handle.promise;
+		expect(broadcasts).toHaveLength(3);
+		expect(broadcasts[2]!.workers[0]?.status).toBe("done");
+		expect(kernel.countActive("throttle-s1")).toBe(0);
+		expect(kernel.countActive()).toBe(0);
+
+		// No stray duplicate broadcast when the cancelled timer window passes.
+		await vi.advanceTimersByTimeAsync(200);
+		expect(broadcasts).toHaveLength(3);
+
+		// Verify deduplicated active counting across herderRuns and councils with/without active workers.
+		kernel.upsertHerderRun("throttle-s1", {
+			runId: "run-1",
+			title: "Run 1",
+			status: "running",
+			running: true,
+			launchActive: true,
+			steps: [],
+		});
+		expect(kernel.countActive("throttle-s1")).toBe(1);
+		kernel.upsertHerderRun("throttle-s1", {
+			runId: "run-1",
+			title: "Run 1",
+			status: "delivered",
+			running: false,
+			launchActive: false,
+			steps: [],
+		});
+		expect(kernel.countActive("throttle-s1")).toBe(0);
+
+		unsub();
+		await runtime.disposeSession("throttle-s1");
 	});
 });

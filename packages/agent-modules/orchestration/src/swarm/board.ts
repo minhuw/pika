@@ -75,6 +75,7 @@ const boards = new Map<string, StoredBoard>();
 const boardListeners = new Set<(board: StoredBoard) => void>();
 const members = new Map<string, string>();
 const coordinators = new Set<SwarmCoordinatorInstance>();
+let coordinatorCache = new WeakMap<object, { sessionId: string; mode: string; value: boolean }>();
 let boundKernel: OrchestrationKernel | undefined;
 let boundHost: AgentHostContext | undefined;
 
@@ -262,8 +263,28 @@ const sessionLink = (ctx: ExtensionContext): SessionLink | undefined => {
 	return entry ? ((entry.data ?? {}) as SessionLink) : undefined;
 };
 
-export const isCoordinator = (ctx: ExtensionContext): boolean =>
-	(ctx.mode === "tui" || ctx.mode === "rpc") && sessionLink(ctx) === undefined;
+export function invalidateCoordinatorCache(ctx?: ExtensionContext): void {
+	if (!ctx) {
+		coordinatorCache = new WeakMap();
+		return;
+	}
+	const sm = ctx.sessionManager as object | undefined;
+	if (sm) coordinatorCache.delete(sm);
+}
+
+export const isCoordinator = (ctx: ExtensionContext): boolean => {
+	const sm = ctx.sessionManager as object | undefined;
+	if (!sm) return false;
+	const sid = typeof ctx.sessionManager.getSessionId === "function" ? ctx.sessionManager.getSessionId() : "";
+	const mode = ctx.mode;
+	const cached = coordinatorCache.get(sm);
+	if (cached && cached.sessionId === sid && cached.mode === mode) {
+		return cached.value;
+	}
+	const value = (mode === "tui" || mode === "rpc") && sessionLink(ctx) === undefined;
+	coordinatorCache.set(sm, { sessionId: sid, mode, value });
+	return value;
+};
 
 export const isConversationEntry = (entry: SessionEntry): boolean =>
 	entry.type === "message"
@@ -541,6 +562,7 @@ export function clearSwarmBoardsForTests(host?: AgentHostContext): void {
 	boardListeners.clear();
 	members.clear();
 	coordinators.clear();
+	coordinatorCache = new WeakMap();
 	syncChildHook(host ?? boundHost);
 }
 
@@ -608,10 +630,11 @@ export function registerSwarmBoard(
 
 	// Direct WorkerRuntime integration (zero EventBus RPC!).
 	const unsubRuntime = kernel.runtime.subscribe((event) => {
-		const ctx = current;
-		if (!ctx || sessionId === undefined || event.ownerSessionId !== sessionId || !isOn(ctx)) return;
+		if (event.type !== "started" && event.type !== "steered" && event.type !== "settled") return;
 		const worker = event.worker;
 		if (worker.kind === "herder" || worker.kind === "council") return;
+		const ctx = current;
+		if (!ctx || sessionId === undefined || event.ownerSessionId !== sessionId || !isOn(ctx)) return;
 
 		if (event.type === "started") {
 			mutate(sessionId, (cards, now, allocateId) => {
@@ -676,6 +699,7 @@ export function registerSwarmBoard(
 
 	function restore(_event: unknown, ctx: ExtensionContext): void {
 		clearTimer();
+		invalidateCoordinatorCache(ctx);
 		current = undefined;
 		if (!isCoordinator(ctx)) {
 			detachCoordinator();
@@ -749,6 +773,7 @@ export function registerSwarmBoard(
 			}
 		}
 		detachCoordinator();
+		invalidateCoordinatorCache(current);
 		current = undefined;
 		sessionId = undefined;
 		syncChildHook();

@@ -170,4 +170,70 @@ describe("Swarm mode, board, coach & WorkerRuntime direct integration", () => {
 		await parent.emitLifecycle("session_shutdown");
 		await runtime.disposeSession("coord-1");
 	});
+
+	it("short-circuits non-lifecycle worker updates before calling isOn(ctx) and caches coordinator/swarm state per session", async () => {
+		const dir = makeTempDir();
+		let emitToolUpdate!: (tool: string | undefined) => void;
+		let finish!: () => void;
+		const runtime = new WorkerRuntime({
+			executor: async (ctx) => {
+				emitToolUpdate = (tool) => ctx.onActiveTool(tool);
+				await new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+				return { text: "ok", usage: { input: 1, output: 1 } };
+			},
+		});
+		const host = createAgentHostContext();
+		const kernel = new OrchestrationKernel(runtime, host);
+		const h = createMockPiHarness({ sessionId: "swarm-cache-1", cwd: dir });
+		const getEntriesSpy = vi.spyOn(h.ctx.sessionManager, "getEntries");
+		const getBranchSpy = vi.spyOn(h.ctx.sessionManager, "getBranch");
+
+		let isOnCalls = 0;
+		const rawIsOn = registerSwarmMode(h.pi, kernel);
+		const countedIsOn = (ctx: any) => {
+			isOnCalls++;
+			return rawIsOn(ctx);
+		};
+		registerSwarmBoard(h.pi, kernel, countedIsOn);
+		await h.emitLifecycle("session_start", { reason: "startup" });
+
+		// Repeated isOn(ctx) calls hit the per-session cache without scanning entries/branch.
+		getEntriesSpy.mockClear();
+		getBranchSpy.mockClear();
+		for (let i = 0; i < 10; i++) {
+			expect(rawIsOn(h.ctx)).toBe(true);
+		}
+		expect(getEntriesSpy).not.toHaveBeenCalled();
+		expect(getBranchSpy).not.toHaveBeenCalled();
+
+		// Toggling swarm off updates the cache immediately.
+		await h.commands.get("swarm").handler("off", h.ctx);
+		getEntriesSpy.mockClear();
+		getBranchSpy.mockClear();
+		expect(rawIsOn(h.ctx)).toBe(false);
+		expect(getEntriesSpy).not.toHaveBeenCalled();
+		expect(getBranchSpy).not.toHaveBeenCalled();
+
+		// Worker "updated" events must short-circuit BEFORE calling isOn(ctx) in board.ts.
+		const handle = runtime.spawn({
+			ownerSessionId: "swarm-cache-1",
+			kind: "agent",
+			role: "worker",
+			prompt: "work",
+			cwd: dir,
+			background: true,
+		});
+		isOnCalls = 0;
+		for (let i = 0; i < 15; i++) {
+			emitToolUpdate(`tool-${i}`);
+		}
+		expect(isOnCalls).toBe(0);
+
+		finish();
+		await handle.promise;
+		await h.emitLifecycle("session_shutdown");
+		await runtime.disposeSession("swarm-cache-1");
+	});
 });
