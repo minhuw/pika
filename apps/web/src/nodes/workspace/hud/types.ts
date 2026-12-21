@@ -24,6 +24,14 @@ export const TIER_META: Readonly<Record<ServiceTier, { name: string; mult: numbe
 	fast: { name: "Fast", mult: 2.0, tag: "2×" },
 };
 
+/** Canonical left-to-right phase order shared across Waterfall and Tool Stats HUD popovers. */
+export const TURN_WALL_PHASES = [
+	{ key: "ttftMs", label: "TTFT", color: "var(--color-yellow)", opacity: 0.85 },
+	{ key: "thinkingMs", label: "Thinking", color: "var(--color-hud-think)", opacity: 0.85 },
+	{ key: "outputMs", label: "Output", color: "var(--color-ink)", opacity: 0.78 },
+	{ key: "toolMs", label: "Tools", color: "var(--color-signal)", opacity: 0.9 },
+] as const;
+
 const THINKING_TO_EFFORT: Readonly<Record<AgentThinkingLevel, ChartEffort>> = { off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
 const THINKING_BARS: Readonly<Record<AgentThinkingLevel, number>> = { off: 0, minimal: 1, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
 const THINKING_LABELS: Readonly<Record<AgentThinkingLevel, string>> = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };

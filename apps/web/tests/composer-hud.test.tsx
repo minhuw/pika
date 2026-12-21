@@ -8,6 +8,7 @@ import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock, HUD_CLICK_AFTER_HOVER_GUARD_MS, HUD_HOVER_OPEN_DELAY_MS, HUD_POPOVER_LEAVE_CLOSE_DELAY_MS, HUD_UPWARD_TRAVEL_GRACE_MS } from "../src/nodes/workspace/ComposerDock";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ContextTelemetryTrigger, HUD_STRIP_HOVER_OPEN_DELAY_MS, HUD_STRIP_LEAVE_CLOSE_DELAY_MS } from "../src/nodes/workspace/hud/HudBezel";
+import { cleanHotspotSummary } from "../src/nodes/workspace/hud/ToolStatsPopover";
 import { HudTelemetryContext } from "../src/nodes/workspace/hud/HudTelemetryContext";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../src/nodes/workspace/hud/types";
 import { addTab, agentTab, createWorkspace } from "../src/nodes/workspace/model";
@@ -182,9 +183,16 @@ describe("Serene Single-Layer ComposerDock, on-demand Telemetry popover, and ada
 		const toolsPop = q(document, "[data-hud-tools-popover]");
 		expect(toolsPop).not.toBeNull();
 		expect(container.contains(toolsPop)).toBe(false);
-		expect(txt(toolsPop, "[data-tool-wall-split]")).toContain("Session Wall Time Split");
-		expect(txt(toolsPop, "[data-tool-stat-row='Bash']")).toContain("(1 err)");
-		expect(txt(toolsPop, "[data-tool-hotspot='c-2']")).toContain("Bash (err)");
+		const wallSplitTxt = txt(toolsPop, "[data-tool-wall-split]") ?? "";
+		expect(wallSplitTxt).toContain("Wall time");
+		expect(wallSplitTxt.indexOf("TTFT")).toBeLessThan(wallSplitTxt.indexOf("Thinking"));
+		expect(wallSplitTxt.indexOf("Thinking")).toBeLessThan(wallSplitTxt.indexOf("Output"));
+		expect(wallSplitTxt.indexOf("Output")).toBeLessThan(wallSplitTxt.indexOf("Tools"));
+		expect(txt(toolsPop, "[data-tool-stat-row='Bash']")).toContain("1 err");
+		expectContains(txt(toolsPop, "[data-tool-hotspot='c-2']"), ["Bash err", "pnpm lint"]);
+		expect(cleanHotspotSummary("bash", "cd /Users/minhuw/Code/carrel && ls docs/ 2>/dev/null")).toBe("ls docs/ 2>/dev/null");
+		expect(cleanHotspotSummary("Bash", 'cd "/Users/me/My Repo" && pnpm test')).toBe("pnpm test");
+		expect(cleanHotspotSummary("read", "cd /tmp && keep")).toBe("cd /tmp && keep");
 
 		fireEvent.keyDown(q(container, "[data-composer-dock]"), { key: "Escape" });
 		expect(document.querySelector("[data-hud-tools-popover]")).toBeNull();

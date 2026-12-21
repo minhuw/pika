@@ -9,8 +9,9 @@
  */
 
 [data-workspace] {
-	/* Workspace v2 flat tiled shell, full-bleed canvas pane, hairline-divided sections, and restrained overlay elevation. */
+	/* Workspace v2 Industrial flat tiled shell, anodized rail step, and crisp hairline separation. */
 	--ws-shell: var(--color-sidebar);
+	--ws-rail: #e6e6e3;
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
@@ -20,8 +21,8 @@
 	--ws-subtle: rgb(23 23 22 / 0.045);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(23 23 22 / 0.075);
-	--ws-nav-active-bg: var(--color-page);
-	--ws-nav-active-shadow: 0 1px 2px rgb(23 23 22 / 0.06), 0 0.5px 1px rgb(23 23 22 / 0.04);
+	--ws-nav-active-bg: rgb(23 23 22 / 0.085);
+	--ws-nav-active-shadow: none;
 	--ws-line: rgb(23 23 22 / 0.08);
 	--ws-line-strong: rgb(23 23 22 / 0.14);
 	--ws-float-shadow: var(--shadow-float);
@@ -40,6 +41,7 @@
 [data-theme="dark"] [data-workspace],
 [data-theme="dark"][data-workspace] {
 	--ws-shell: var(--color-sidebar);
+	--ws-rail: #070706;
 	--ws-card: transparent;
 	--ws-card-shadow: none;
 	--ws-pill: var(--color-raised);
@@ -49,8 +51,8 @@
 	--ws-subtle: rgb(248 246 240 / 0.05);
 	--ws-hover: var(--color-hover);
 	--ws-active: rgb(248 246 240 / 0.1);
-	--ws-nav-active-bg: var(--color-raised);
-	--ws-nav-active-shadow: 0 1px 2px rgb(0 0 0 / 0.28);
+	--ws-nav-active-bg: rgb(248 246 240 / 0.11);
+	--ws-nav-active-shadow: none;
 	--ws-line: rgb(248 246 240 / 0.085);
 	--ws-line-strong: rgb(248 246 240 / 0.145);
 	--ws-float-shadow: var(--shadow-float);
@@ -137,6 +139,11 @@
 	[data-workspace] .ws-card + .ws-card {
 		border-top: 1px solid var(--ws-line);
 		padding-top: 6px;
+	}
+
+	[data-workspace] .ws-card.ws-tree-group + .ws-card.ws-tree-group {
+		border-top: none;
+		padding-top: 0;
 	}
 
 	[data-workspace] .ws-pill-cta {

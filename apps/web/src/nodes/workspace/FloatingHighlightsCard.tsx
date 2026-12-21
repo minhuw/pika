@@ -390,7 +390,7 @@ export function FloatingHighlightsCard({
 			data-floating-highlights=""
 			data-inspector-floating=""
 			className={cx(
-				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] w-[256px] flex-col overflow-hidden surface-inspector text-[12px] text-ink select-none",
+				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] w-[256px] flex-col overflow-hidden surface-inspector text-[12px] text-ink select-none xl:w-[272px] 2xl:w-[288px] min-[1920px]:w-[312px]",
 				className,
 			)}
 		>

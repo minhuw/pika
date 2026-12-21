@@ -1,5 +1,5 @@
 import {
-	Bell, BookMarked, ChevronDown, ChevronRight, Ellipsis, Folder, FolderPlus, GitBranch, Layers,
+	Bell, ChevronDown, ChevronRight, Ellipsis, Folder, FolderGit2, FolderPlus, GitBranch, Layers,
 	MessageSquare, Monitor, Plus, SquarePen, X,
 } from "lucide-react";
 import {
@@ -43,12 +43,15 @@ import { OTHER } from "./store";
 const RAIL_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const SECTION_HEADING_LABELS: Record<AgentGroupBy, string> = { workspace: "Workspaces", machine: "Machines", directory: "Directories", recents: "Recents", project: "Projects" };
 const VIEW_FOLD_PREFIX: Record<AgentGroupBy, string | null> = { workspace: "ws:", machine: "machine:", directory: "dir:", project: "proj:", recents: null };
-const CARD_HEADING_BTN = "flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent";
-const CARD_TITLE = "min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink";
-const PROP_STRIP = "mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle";
+const CARD_HEADING_BTN =
+	"flex h-[28px] min-w-0 flex-1 items-center gap-1.5 rounded-[6px] px-1.5 text-left outline-none transition-colors duration-[120ms] hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent";
+const CARD_TITLE = "min-w-0 flex-1 truncate text-[13px] font-medium tracking-[-0.01em] text-ink";
+const PROP_STRIP = "mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[22px] text-[11px] text-subtle";
+const TREE_BRANCH_LIST = "mt-0.5 ml-[11px] border-l border-[var(--ws-line,var(--color-line))] pl-2";
+const isDefaultBranch = (branch: string | undefined): boolean => !branch || branch === "main" || branch === "master";
 const ROW_TAG_PILL = "shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle";
 const PROP_BADGE = "rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[11px] font-medium text-muted";
-const HOVER_HIDE = "group-focus-within:hidden group-hover:hidden";
+const HOVER_HIDE = "group-has-[:focus-visible]:hidden group-hover:hidden";
 const QUICK_NAV_BTN = "group flex h-[30px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium transition-colors duration-[120ms] ws-nav-row";
 
 function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
@@ -826,7 +829,7 @@ export function AgentRail(props: AgentRailProps) {
 						{!newAgentEnabled ? (
 							<span className="shrink-0 text-[11px] text-subtle">Offline</span>
 						) : newThreadShortcut ? (
-							<ShortcutKeys chord={newThreadShortcut} tone="ghost" size="xs" />
+							<ShortcutKeys chord={newThreadShortcut} tone="plain" size="xs" />
 						) : null}
 					</button>
 				</div>
@@ -938,7 +941,7 @@ function ToolbarButton({
 }
 
 function Chevron({ open }: { open: boolean }) {
-	return <ChevronRight size={12} {...RAIL_ICON} className={cx("shrink-0 text-subtle transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
+	return <ChevronRight size={11} {...RAIL_ICON} className={cx("shrink-0 text-subtle/80 transition-transform duration-[140ms] motion-reduce:transition-none", open && "rotate-90")} />;
 }
 
 function BranchTag({ branch, attr }: { branch: string; attr?: string | undefined }) {
@@ -965,13 +968,16 @@ function GroupCard({
 	headerOverride, headerExtra, right, restRight, hoverActions, properties, propertiesAttrs, propertiesClassName,
 	sectionClassName, sectionAttrs, buttonAttrs, buttonClassName, children,
 }: GroupCardProps) {
+	const floatingHoverActions = Boolean(hoverActions && !right);
+	const inlineRestRight = Boolean(restRight && !right && !headerOverride);
 	return (
-		<section aria-label={label} className={cx("overflow-hidden ws-card", sectionClassName)} {...sectionAttrs} {...(onMenu ? contextMenuOnly(onMenu) : {})}>
-			<div className="group relative px-1.5 py-1">
-				<div className="flex items-center gap-1.5">
+		<section aria-label={label} className={cx("ws-card", sectionClassName)} {...sectionAttrs} {...(onMenu ? contextMenuOnly(onMenu) : {})}>
+			<div className="group relative">
+				<div className="relative flex items-center gap-1">
 					{headerOverride ?? (
 						<button
-							type="button" aria-expanded={open} className={cx(CARD_HEADING_BTN, buttonClassName)}
+							type="button" aria-expanded={open}
+							className={cx(CARD_HEADING_BTN, floatingHoverActions && "group-has-[:focus-visible]:pr-[52px] group-hover:pr-[52px]", buttonClassName)}
 							{...(tipText ? tip(tipText) : {})} onClick={onToggle} {...(onMenu ? menuEvents(onMenu) : {})}
 							data-sidebar-row={row} data-sidebar-parent={parent} {...buttonAttrs}
 						>
@@ -979,15 +985,17 @@ function GroupCard({
 							{icon}
 							<span className={titleClassName} {...titleAttrs}>{title}</span>
 							{headerExtra}
+							{inlineRestRight && <span className={cx("ml-auto shrink-0", hoverActions && HOVER_HIDE)}>{restRight}</span>}
 						</button>
 					)}
-					{(right || restRight || hoverActions) && (
-						<div className="flex shrink-0 items-center gap-0.5">
+					{(right || (!inlineRestRight && restRight) || (hoverActions && !floatingHoverActions)) && (
+						<div className="flex shrink-0 items-center gap-0.5 pr-1">
 							{right}
-							{restRight && <span className={cx(hoverActions && HOVER_HIDE)}>{restRight}</span>}
-							{hoverActions && <span className={cx("shrink-0", HOVER_ACTIONS_CLASS)}>{hoverActions}</span>}
+							{!inlineRestRight && restRight && <span className={cx(hoverActions && HOVER_HIDE)}>{restRight}</span>}
+							{hoverActions && !floatingHoverActions && <span className={cx("shrink-0", HOVER_ACTIONS_CLASS)}>{hoverActions}</span>}
 						</div>
 					)}
+					{floatingHoverActions && <span className={cx("absolute inset-y-0 right-1", HOVER_ACTIONS_CLASS)}>{hoverActions}</span>}
 				</div>
 				{properties && <div className={cx(PROP_STRIP, propertiesClassName)} {...propertiesAttrs}>{properties}</div>}
 			</div>
@@ -1160,7 +1168,7 @@ function PinnedNeedsYou(props: ViewProps) {
 						<li key={key} className="ws-row group relative">
 							<button
 								type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-								className={cx("flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left ws-nav-row", current && "bg-[var(--ws-pill,var(--color-raised))] shadow-[var(--ws-pill-shadow)]")}
+								className="flex h-[28px] w-full items-center gap-2 rounded-[6px] px-2 text-left ws-nav-row"
 								{...tip([attention, agent.where, agent.node.info.name].filter(Boolean).join(" · "))}
 								onClick={() => onAgent(key)} {...menuEvents((at) => onRowMenu(key, at))}
 								data-sidebar-row={`needs:${key}`} data-pinned-needs-row={railItemId(agent)}
@@ -1399,7 +1407,8 @@ function DirectoryGroupView(props: ViewProps) {
 				return (
 					<GroupCard
 						key={group.key} label={group.label} open={open} row={row}
-						icon={<Folder size={14} {...RAIL_ICON} className="shrink-0 text-muted" />}
+						sectionClassName="ws-tree-group"
+						icon={<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />}
 						title={group.label} titleClassName="min-w-0 flex-1 truncate font-mono text-[12px] font-medium text-ink"
 						titleAttrs={{ "data-directory-label": "" }} tipText={`${group.cwd} · ${group.nodeName}`}
 						onToggle={() => fold(row)} onMenu={(at) => props.onDirectoryMenu(group, at)}
@@ -1429,7 +1438,9 @@ function DirectoryGroupView(props: ViewProps) {
 							)
 						}
 					>
-						<AgentRowList viewProps={props} agents={group.agents} parent={row} ariaLabel={`Agents in ${group.label}`} />
+						<div className={TREE_BRANCH_LIST}>
+							<AgentRowList viewProps={props} agents={group.agents} parent={row} ariaLabel={`Agents in ${group.label}`} className="space-y-0.5" />
+						</div>
 					</GroupCard>
 				);
 			})}
@@ -1674,17 +1685,26 @@ function ProjectGroupView(props: ViewProps) {
 type ProjectCardProps = Omit<GroupCardProps, "icon" | "title" | "titleAttrs" | "buttonAttrs" | "headerExtra" | "restRight" | "propertiesAttrs"> & {
 	isGitRepo: boolean;
 	qualifier?: string | undefined;
+	metaBadge?: ReactNode;
 	list: readonly RailAgent[];
 	inbox: Inbox;
-	running: number;
 	hideRight?: boolean | undefined;
 };
 
-function ProjectCard({ isGitRepo, qualifier, list, inbox, running, hideRight, hoverActions, ...card }: ProjectCardProps) {
+function ProjectCard({ isGitRepo, qualifier, metaBadge, list, inbox, hideRight, hoverActions, sectionClassName, ...card }: ProjectCardProps) {
 	return (
 		<GroupCard
-			{...card} title={card.label} titleAttrs={{ "data-project-name": "" }}
-			icon={isGitRepo ? <BookMarked size={14} {...RAIL_ICON} className="shrink-0 text-muted" /> : <Folder size={14} {...RAIL_ICON} className="shrink-0 text-muted" />}
+			{...card}
+			title={card.label}
+			titleAttrs={{ "data-project-name": "" }}
+			sectionClassName={cx("ws-tree-group", sectionClassName)}
+			icon={
+				isGitRepo ? (
+					<FolderGit2 size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
+				) : (
+					<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle transition-colors group-hover:text-muted" />
+				)
+			}
 			buttonAttrs={{ "data-project-heading": "" }}
 			headerExtra={
 				<>
@@ -1692,7 +1712,7 @@ function ProjectCard({ isGitRepo, qualifier, list, inbox, running, hideRight, ho
 					<FoldedSummary list={list} inbox={inbox} open={card.open} />
 				</>
 			}
-			restRight={!hideRight && card.open && running > 0 ? <RunningCountPill count={running} /> : undefined}
+			restRight={!hideRight && card.open ? metaBadge : undefined}
 			hoverActions={!hideRight ? hoverActions : undefined}
 			propertiesAttrs={{ "data-project-properties": "" }}
 		/>
@@ -1748,12 +1768,24 @@ function CanonicalProjectBlock(
 		return candidates.find((c) => c.nodeId === currentNode) ?? candidates[0];
 	})();
 
+	const canonicalMetaBadge =
+		group.nodeIds.length > 1 ? (
+			<span className="shrink-0 text-[11px] text-subtle tnum">{group.nodeIds.length} machines</span>
+		) : totalWorktrees > 1 ? (
+			<span className="shrink-0 text-[11px] text-subtle tnum">{totalWorktrees} wt</span>
+		) : firstWorktree?.branch && !isDefaultBranch(firstWorktree.branch) ? (
+			<span className="max-w-[84px] shrink-0 truncate font-mono text-[11px] text-subtle" data-project-branch="">
+				{sanitize(firstWorktree.branch)}
+			</span>
+		) : undefined;
+	const canonicalTip = [group.displayName, firstWorktree?.branch, shortRoot, cleanRepoSlug].filter(Boolean).join(" · ") || group.projectKey;
+
 	return (
 		<ProjectCard
 			label={group.displayName} open={open} row={row}
 			isGitRepo={group.projectKey.startsWith("repo:") || Boolean(group.repository)}
-			qualifier={group.qualifier} list={list} inbox={inbox} running={countRunning(list, inbox)}
-			tipText={group.repository ? `${group.displayName} (${group.repository})` : (group.projectRoot ?? group.projectKey)}
+			qualifier={group.qualifier} metaBadge={canonicalMetaBadge} list={list} inbox={inbox}
+			tipText={canonicalTip}
 			onToggle={() => fold(row)} onMenu={(at) => props.onCanonicalProjectMenu(group, at)}
 			sectionAttrs={{ "data-project": group.projectKey, "data-project-key": group.projectKey }}
 			hoverActions={
@@ -1769,21 +1801,9 @@ function CanonicalProjectBlock(
 					<CardMoreButton label={`${group.displayName} actions`} rowKey={row} onClick={(btn) => props.onCanonicalProjectMenu(group, menuBelow(btn))} />
 				</>
 			}
-			properties={
-				<>
-					{firstWorktree?.branch && <BranchTag branch={firstWorktree.branch} attr="data-project-branch" />}
-					{totalWorktrees > 1 && <span className="tnum">{totalWorktrees} worktrees</span>}
-					{group.nodeIds.length > 1 ? (
-						<span className={cx(PROP_BADGE, "tnum")}>{group.nodeIds.length} machines</span>
-					) : shortRoot ? (
-						<span className="max-w-full truncate font-mono opacity-75">{shortRoot}</span>
-					) : null}
-					{group.nodeIds.length > 1 && cleanRepoSlug && <span className="max-w-[150px] truncate font-mono opacity-80">{cleanRepoSlug}</span>}
-				</>
-			}
 		>
 			{(flatAgents.length > 0 || matchingWorktreeCards.length > 0) && (
-				<div className="space-y-0.5 p-1">
+				<div className={cx(TREE_BRANCH_LIST, "space-y-0.5")}>
 					{flatAgents.length > 0 && (
 						<AgentRowList viewProps={props} agents={flatAgents} parent={row} ariaLabel={`Threads in ${group.displayName}`} className="space-y-0.5" showNodeBadge={showNodeBadge} />
 					)}
@@ -1809,7 +1829,7 @@ function FoldedSummary({ list, inbox, open }: { list: readonly RailAgent[]; inbo
 	if (open) return null;
 	const strongest = strongestSection(list.map((agent) => inbox.placements.get(agent.key)?.section ?? "quiet"));
 	return (
-		<span className="flex shrink-0 items-center gap-1.5 group-focus-within:invisible group-hover:invisible">
+		<span className="flex shrink-0 items-center gap-1.5 group-has-[:focus-visible]:hidden group-hover:hidden">
 			{strongest && <ThreadGlyph mark={STRONGEST_MARK[strongest]} />}
 			{list.length > 0 && <span className="text-[11px] text-subtle tnum">{list.length}</span>}
 		</span>
@@ -1837,17 +1857,31 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 	const singleWorktreeAgents = singleWorktree ? (byPlace.get(singleWorktree.place) ?? []).filter((a) => !filter || projectHit || shownByFilter(props, a)) : [];
 	const nodeLabel = showNodeBadge ? nodes.find((v) => v.info.id === node)?.info.name : undefined;
 
+	const projectMetaBadge =
+		totalWorktrees > 1 ? (
+			<span className="shrink-0 text-[11px] text-subtle tnum" data-project-worktrees="">{totalWorktrees} wt</span>
+		) : project.checkouts.length > 1 ? (
+			<span className="shrink-0 text-[11px] text-subtle tnum">{project.checkouts.length} checkouts</span>
+		) : primaryWorktree?.branch && !isDefaultBranch(primaryWorktree.branch) ? (
+			<span className="max-w-[84px] shrink-0 truncate font-mono text-[11px] text-subtle" data-project-branch="">
+				{sanitize(primaryWorktree.branch)}
+			</span>
+		) : nodeLabel ? (
+			<span className={PROP_BADGE}>{nodeLabel}</span>
+		) : undefined;
+	const projectTip = [headingLabel, primaryWorktree?.branch, shortPath, project.repository].filter(Boolean).join(" · ") || undefined;
+
 	return (
 		<ProjectCard
 			label={headingLabel} open={open} row={row} parent={parent}
 			isGitRepo={project.checkouts.some(({ checkout }) => checkout.kind === "git")}
-			qualifier={qualifier} list={list} inbox={inbox} running={countRunning(list, inbox)}
-			tipText={project.repository ? `${headingLabel} (${project.repository})` : shortPath}
+			qualifier={qualifier} metaBadge={projectMetaBadge} list={list} inbox={inbox}
+			tipText={projectTip}
 			onToggle={() => toggleProject(node, project)} onMenu={ops && !editing ? (at) => onProjectMenu(node, project, at) : undefined}
 			sectionAttrs={{ "data-project": project.id, ...(projectKey ? { "data-project-key": projectKey } : {}) }} hideRight={editing}
 			headerOverride={
 				editing && ops ? (
-					<div className="flex h-[24px] min-w-0 flex-1 items-center pl-4">
+					<div className="flex h-[28px] min-w-0 flex-1 items-center pl-4">
 						<InlineRename
 							initial={renaming === row && project.serverKey ? project.name : sanitize(only?.name ?? project.name)}
 							label={`Rename ${headingLabel}`} onCommit={(next) => commitRename(renaming, next)} onCancel={() => setRenaming(undefined)}
@@ -1865,22 +1899,10 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 					</>
 				)
 			}
-			properties={
-				<>
-					{primaryWorktree?.branch && <BranchTag branch={primaryWorktree.branch} attr="data-project-branch" />}
-					{totalWorktrees > 1 && <span className="tnum" data-project-worktrees="">{totalWorktrees} worktrees</span>}
-					{shortPath ? (
-						<span className="max-w-full truncate font-mono opacity-75" data-project-path="">{shortPath}</span>
-					) : project.checkouts.length > 1 ? (
-						<span className="tnum">{project.checkouts.length} checkouts</span>
-					) : null}
-					{nodeLabel && <span className={PROP_BADGE}>{nodeLabel}</span>}
-				</>
-			}
 		>
 			{singleWorktree ? (
 				(singleWorktreeAgents.length > 0 || Boolean(onlyEntry?.checkout.truncated)) && (
-					<div className="p-1">
+					<div className={TREE_BRANCH_LIST}>
 						{singleWorktreeAgents.length > 0 && (
 							<AgentRowList viewProps={props} agents={singleWorktreeAgents} parent={row} ariaLabel={`Threads in ${headingLabel}`} className="space-y-0.5" showNodeBadge={showNodeBadge} />
 						)}
@@ -1888,7 +1910,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 					</div>
 				)
 			) : (
-				<div className="space-y-0.5 p-1">
+				<div className={cx(TREE_BRANCH_LIST, "space-y-0.5")}>
 					{project.checkouts.map(({ checkout, worktrees }) => (
 						<CheckoutBlock key={checkout.id} {...props} checkout={checkout} worktrees={worktrees} showPath={project.showPaths} parent={row} projectHit={projectHit} />
 					))}
@@ -1913,7 +1935,7 @@ function CheckoutBlock(props: BlockProps & { checkout: Checkout; worktrees: read
 						</div>
 					) : (
 						<button
-							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] text-subtle ws-nav-row", ops && "group-hover:pr-8 group-focus-within:pr-8")}
+							type="button" className={cx("flex h-6 w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] text-subtle ws-nav-row", ops && "group-has-[:focus-visible]:pr-8 group-hover:pr-8")}
 							{...tip(checkout.path)} onClick={() => main && onPlace(node, main.place)}
 							onDoubleClick={() => ops?.connected(node) && setRenaming(row)}
 							{...(ops ? menuEvents((at) => onCheckoutMenu(node, checkout, at)) : {})}
@@ -1946,7 +1968,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 	if (filter && !projectHit && list.length === 0 && ![worktree.title, worktree.meta ?? ""].some((t) => t.toLowerCase().includes(filter.toLowerCase()))) return null;
 	const current = worktree.place === active;
 	const canStartThread = Boolean(ops?.connected(node) && ops.can(node, "agent") && ops.newRpcAgent && !worktree.prunable);
-	const hoverRightPad = ops ? (canStartThread ? "group-hover:pr-13 group-focus-within:pr-13" : "group-hover:pr-8 group-focus-within:pr-8") : undefined;
+	const hoverRightPad = ops ? (canStartThread ? "group-has-[:focus-visible]:pr-13 group-hover:pr-13" : "group-has-[:focus-visible]:pr-8 group-hover:pr-8") : undefined;
 	return (
 		<section aria-label={worktree.title} data-worktree-card={worktree.path} className="space-y-0.5" {...(ops ? contextMenuOnly((at) => onWorktreeMenu(node, checkout, worktree, at)) : {})}>
 			<div className="group relative flex items-center">
@@ -1989,8 +2011,9 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 	return (
 		<GroupCard
 			label="Other" open={open} row={row} parent={parent} title="Other"
-			icon={<Folder size={14} {...RAIL_ICON} className="shrink-0 text-muted opacity-65" />}
-			titleClassName="min-w-0 flex-1 truncate text-[13px] font-medium text-muted" buttonClassName="rounded-[5px] text-[13px]"
+			sectionClassName="ws-tree-group"
+			icon={<Folder size={13} {...RAIL_ICON} className="shrink-0 text-subtle opacity-75" />}
+			titleClassName="min-w-0 flex-1 truncate text-[13px] font-medium text-muted"
 			tipText="Threads outside listed repositories" onToggle={() => fold(foldKey)} onMenu={ops ? (at) => onOtherMenu(node, at) : undefined}
 			sectionAttrs={{ "data-worktree-card": OTHER }}
 			buttonAttrs={{ "aria-current": active ? "true" : undefined, "data-active": active ? "true" : undefined, "data-worktree-open": "" }}
@@ -2004,7 +2027,11 @@ function OtherCard(props: BlockProps & { list: readonly RailAgent[] }) {
 				)
 			}
 		>
-			{list.length > 0 && <AgentRowList viewProps={props} agents={list} parent={row} ariaLabel="Threads in Other" showNodeBadge={props.showNodeBadge} />}
+			{list.length > 0 && (
+				<div className={TREE_BRANCH_LIST}>
+					<AgentRowList viewProps={props} agents={list} parent={row} ariaLabel="Threads in Other" className="space-y-0.5" showNodeBadge={props.showNodeBadge} />
+				</div>
+			)}
 		</GroupCard>
 	);
 }
@@ -2024,9 +2051,10 @@ const MARK_DOT_CLASS: Partial<Record<PaneMark, string>> = {
 };
 
 function ThreadGlyph({ mark, unread = false }: { mark: PaneMark; unread?: boolean }) {
+	if (mark === "idle" || mark === "exited") return null;
 	return (
 		<span className="inline-flex size-3 shrink-0 items-center justify-center" role="img" aria-label={unread ? "Unread" : markLabel(mark)} data-pane-mark={mark} {...(unread ? { "data-unread": "" } : {})}>
-			{mark === "working" ? <WorkingRing size={11} /> : <span className={cx("block rounded-full", MARK_DOT_CLASS[mark] ?? "size-[5px] bg-subtle/35")} />}
+			{mark === "working" ? <WorkingRing size={11} /> : <span className={cx("block rounded-full", MARK_DOT_CLASS[mark])} />}
 		</span>
 	);
 }
@@ -2068,7 +2096,7 @@ function AgentRow({
 				className={cx(
 					"flex h-[28px] w-full items-center gap-2 rounded-[6px] text-left ws-nav-row",
 					ROW_INDENT_CLASS[indent],
-					closable || showKillAction ? "group-focus-within:pr-[54px] group-hover:pr-[54px]" : "group-focus-within:pr-8 group-hover:pr-8",
+					closable || showKillAction ? "group-has-[:focus-visible]:pr-[54px] group-hover:pr-[54px]" : "group-has-[:focus-visible]:pr-8 group-hover:pr-8",
 					state !== "online" && "opacity-60",
 				)}
 				{...tip(tooltipText)} onClick={() => onAgent(key)}

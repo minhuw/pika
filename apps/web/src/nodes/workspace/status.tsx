@@ -85,7 +85,7 @@ export function WorkingRing({ size = 12, className }: WorkingRingProps) {
 			fill="none"
 			aria-hidden="true"
 			data-working-ring=""
-			className={cx("ws-working-ring block shrink-0 text-blue-glyph motion-reduce:animate-none", className)}
+			className={cx("ws-working-ring block shrink-0 text-signal motion-reduce:animate-none", className)}
 			onAnimationStart={syncPhase}
 		>
 			<circle cx="6" cy="6" r="4.4" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" className="motion-reduce:opacity-45" />
@@ -189,14 +189,14 @@ export function AgentStatusBadge({ agent, runState }: { agent: AgentInfo; runSta
 		waiting: "text-yellow",
 		error: "text-red",
 		done: "text-green",
-		working: "text-blue",
+		working: "rounded-[5px] bg-signal-soft px-2 text-signal",
 	};
 	const label = mark === "waiting" ? "Needs approval" : mark === "error" ? "Interrupted" : AGENT_HEADER_STATUS_LABELS[runState];
 
 	return (
 		<span
 			role="status"
-			className={cx("inline-flex h-7 shrink-0 items-center gap-1.5 px-1.5 text-[12px] font-medium", ink[mark] ?? "text-muted")}
+			className={cx("inline-flex h-[24px] shrink-0 items-center gap-1.5 px-1.5 text-[12px] font-medium", ink[mark] ?? "text-muted")}
 			data-pane-badge={mark}
 			data-agent-header-status={runState}
 		>

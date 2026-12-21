@@ -497,13 +497,26 @@ export function ModelPickerPopover({
 			}
 		}
 
+		const pinnedKeys = new Set<string>();
+		const pinnedProviderFamilies = new Set<string>();
+		for (const row of favoriteRows) {
+			pinnedKeys.add(row.canonicalKey);
+			if (row.catalog) pinnedProviderFamilies.add(`${row.providerId}\0${row.catalog.familyId}`);
+		}
+		for (const row of recentRows) {
+			pinnedKeys.add(row.canonicalKey);
+			if (row.catalog) pinnedProviderFamilies.add(`${row.providerId}\0${row.catalog.familyId}`);
+		}
+
 		const configuredGroups: Array<{ provider: HarnessModelProvider; rows: FlatModelRow[]; overflowRows: FlatModelRow[] }> = [];
 		const unconfiguredGroups: Array<{ provider: HarnessModelProvider; rows: FlatModelRow[] }> = [];
 
 		for (const entry of providers) {
-			const matching = entry.models.filter((m) =>
-				matchesSearch(tokens, entry.providerId, entry.name, m, matchCatalogEntry(catalog.models, entry.providerId, m.id)),
-			);
+			const matching = entry.models.filter((m) => {
+				const key = formatModelKey(entry.providerId, m.id);
+				if (pinnedKeys.has(key)) return false;
+				return matchesSearch(tokens, entry.providerId, entry.name, m, matchCatalogEntry(catalog.models, entry.providerId, m.id));
+			});
 			if (matching.length === 0) continue;
 			const indexed = matching.map((m, originalIndex) => ({
 				originalIndex,
@@ -537,11 +550,38 @@ export function ModelPickerPopover({
 				return a.originalIndex - b.originalIndex;
 			});
 			const allSorted = indexed.map((i) => i.row);
-			configuredGroups.push(
-				!isSearching && allSorted.length > CURATED_PROVIDER_THRESHOLD
-					? { provider: entry, ...curateProviderRows(allSorted, activeEquippedKey) }
-					: { provider: entry, rows: allSorted, overflowRows: [] },
-			);
+			if (!isSearching && allSorted.length > CURATED_PROVIDER_THRESHOLD) {
+				const curated = curateProviderRows(allSorted, activeEquippedKey);
+				const rows: FlatModelRow[] = [];
+				const overflowRows: FlatModelRow[] = [...curated.overflowRows];
+				for (const row of curated.rows) {
+					if (row.catalog && pinnedProviderFamilies.has(`${row.providerId}\0${row.catalog.familyId}`)) {
+						overflowRows.unshift(row);
+					} else {
+						rows.push(row);
+					}
+				}
+				if (rows.length > 0 || overflowRows.length > 0) configuredGroups.push({ provider: entry, rows, overflowRows });
+			} else if (!isSearching) {
+				const rows: FlatModelRow[] = [];
+				const overflowRows: FlatModelRow[] = [];
+				const seenFamilyInProvider = new Set<string>();
+				for (const row of allSorted) {
+					const familyId = row.catalog?.familyId;
+					if (
+						familyId &&
+						(pinnedProviderFamilies.has(`${row.providerId}\0${familyId}`) || seenFamilyInProvider.has(familyId))
+					) {
+						overflowRows.push(row);
+					} else {
+						if (familyId) seenFamilyInProvider.add(familyId);
+						rows.push(row);
+					}
+				}
+				if (rows.length > 0 || overflowRows.length > 0) configuredGroups.push({ provider: entry, rows, overflowRows });
+			} else {
+				configuredGroups.push({ provider: entry, rows: allSorted, overflowRows: [] });
+			}
 		}
 		return { favoriteRows, recentRows, configuredGroups, unconfiguredGroups };
 	}, [activeEquippedKey, catalog.models, favoriteSet, isSearching, makeRow, prefs.favorites, prefs.recents, providers, tokens]);
@@ -782,7 +822,10 @@ export function ModelPickerPopover({
 	);
 	const hasSelection = Boolean(modelId?.trim());
 	const triggerMaker = equippedCatalog?.maker ?? inferMaker(provider, modelId);
-	const showProviderGroupHeaders = sections.configuredGroups.length > 1;
+	const configuredProviderIds = useMemo(() => providers.filter((p) => p.configured).map((p) => p.providerId), [providers]);
+	const soleConfiguredProviderId = configuredProviderIds.length === 1 ? configuredProviderIds[0] : undefined;
+	const showProviderGroupHeaders =
+		sections.configuredGroups.length > 1 || sections.favoriteRows.length > 0 || sections.recentRows.length > 0;
 
 	const renderRow = (row: FlatModelRow, showProviderHint: boolean) => {
 		const flatIdx = rowIndexByKey.get(row.rowKey) ?? -1;
@@ -1056,7 +1099,7 @@ export function ModelPickerPopover({
 										<ComboboxGroupLabel className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-medium text-subtle">
 											{sec.label}
 										</ComboboxGroupLabel>
-										{sec.rows.map((row) => renderRow(row, true))}
+										{sec.rows.map((row) => renderRow(row, !soleConfiguredProviderId || row.providerId !== soleConfiguredProviderId))}
 									</ComboboxGroup>
 								),
 						)}

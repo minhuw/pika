@@ -7,7 +7,7 @@ import { tip } from "../chrome/Tooltips";
 import type { PageCommands } from "../keys";
 
 export const HOVER_ACTIONS_CLASS =
-	"pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100";
+	"pointer-events-none flex items-center gap-0.5 opacity-0 transition-opacity duration-[120ms] group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100";
 
 /** Shared expand-on-demand sidebar filter state + `rail.filter`/`rail.find` shortcut wiring (`AgentRail`, `ConversationsSidebar`). */
 export function useSidebarSearch(commands?: MutableRefObject<PageCommands>) {

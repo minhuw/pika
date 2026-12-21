@@ -711,7 +711,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 					<RunReceiptBar receipt={runSummary.receipt} />
 				</div>
 			)}
-			{!streaming && runSummary && <div className="mt-2 border-t border-line/60" aria-hidden="true" />}
+			{!streaming && runSummary && <div className="mt-2 border-t border-line/45" aria-hidden="true" />}
 			<div className="relative mt-1 flex h-[16px] items-center justify-between gap-2" data-assistant-footer-slot={streaming ? "streaming" : "settled"}>
 				<span
 					aria-hidden={!streaming}
@@ -725,8 +725,7 @@ export const AssistantMessageSurface = memo(function AssistantMessageSurface({
 				{!streaming && (
 					<div className="absolute inset-0 flex items-center justify-between gap-2">
 						{runSummary ? (
-							<div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] leading-none text-subtle/85 tnum" data-run-checkpoint={entryId ?? surfaceId}>
-								<span className="size-1.5 shrink-0 rounded-full bg-line-strong" aria-hidden="true" />
+							<div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] leading-none text-subtle/80 tnum" data-run-checkpoint={entryId ?? surfaceId}>
 								<span>Run #{runSummary.runIndex}</span>
 								{metaParts.length > 0 && (
 									<>
@@ -790,15 +789,15 @@ export const UserPromptBubble = memo(function UserPromptBubble({
 		>
 			<div
 				className={cx(
-					"flex items-start gap-2.5 rounded-[6px] border border-line/80 bg-[var(--ws-subtle,var(--color-sidebar))]/70 transition-colors",
-					compact ? "px-2.5 py-1.5" : "px-3 py-2",
+					"flex items-start gap-2.5 rounded-[7px] border border-line/70 bg-soft transition-colors",
+					compact ? "px-2.5 py-1.5" : "px-3.5 py-2",
 				)}
 			>
 				{runIndex !== undefined && (
 					<span
 						className={cx(
-							"mt-[3px] inline-flex h-[18px] shrink-0 items-center rounded-[4px] border border-line/80 bg-page px-1.5 font-mono text-[11px] font-medium leading-none text-muted tnum",
-							optimistic && "border-blue/35 bg-blue/10 text-blue",
+							"mt-[3px] shrink-0 font-mono text-[11px] font-medium leading-none text-subtle tnum",
+							optimistic && "text-signal",
 						)}
 					>
 						#{runIndex}
@@ -1991,7 +1990,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					className={isConversation ? "shrink-0 px-5 pb-2" : "shrink-0 border-b border-line bg-red/5 px-5 py-2.5"}
 					{...(isConversation ? { "data-conversation-interrupted": "" } : { "data-agent-interrupted": "" })}
 				>
-					<div className={cx("mx-auto w-full", isConversation ? "max-w-[720px]" : "max-w-[720px]")}>
+					<div className="mx-auto w-full max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
 						<Callout tone="red" title={isConversation ? "Conversation worker exited unexpectedly" : "Agent worker exited unexpectedly (interrupted)"}>
 							<div className={cx("flex flex-wrap items-center justify-between gap-2", isConversation ? "text-[13px]" : "text-[12.5px]")}>
 								<span>
@@ -2042,7 +2041,7 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[720px] gap-2.5" : compact ? "gap-2" : "max-w-[720px] gap-3")}>
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[720px] gap-2.5 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]" : compact ? "gap-2" : "max-w-[720px] gap-3 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
 							{liveThread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<LoadEarlierEntriesButton
 									disabled={!connected || loadingMore}
@@ -2278,7 +2277,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 								className="min-h-0 flex-1 overflow-y-auto px-5 pt-6 pb-10 select-text"
 								{...(isConversation ? { "data-conversation-stream": "" } : {})}
 							>
-								<div className="mx-auto flex w-full max-w-[720px] flex-col gap-3">
+								<div className="mx-auto flex w-full max-w-[720px] flex-col gap-3 xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]">
 									{draft?.content}
 								</div>
 							</div>
@@ -2287,7 +2286,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 
 					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
-							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[720px]")}>
+							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
 								<ComposerAlertBanner
 									message={activeError}
 									onDismiss={clearActiveError}

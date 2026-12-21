@@ -53,14 +53,14 @@ export interface ActivityRailProps {
 }
 
 const RAIL_DOMAIN_BUTTON =
-	"group/rail relative flex size-10 items-center justify-center rounded-[8px] text-muted transition-[background-color,color,scale] duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent motion-reduce:transition-none";
+	"group/rail relative flex size-9 items-center justify-center rounded-[7px] text-muted transition-[background-color,color,scale] duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent motion-reduce:transition-none";
 
-const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-active,var(--color-hover))] text-ink";
+const RAIL_DOMAIN_ACTIVE = "text-page hover:bg-transparent hover:text-page";
 
 function ActiveRailPill() {
 	return (
 		<span
-			className="pointer-events-none absolute top-2 bottom-2 -left-[8px] w-[3px] rounded-r-full bg-ink"
+			className="pointer-events-none absolute inset-0 rounded-[7px] bg-ink"
 			data-rail-active-pill=""
 			aria-hidden="true"
 		/>
@@ -113,7 +113,7 @@ export function ActivityRail({
 			aria-label="Activity"
 			data-activity-rail=""
 			className={cx(
-				"flex w-[56px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))] select-none",
+				"flex w-[56px] shrink-0 flex-col bg-[var(--ws-rail,var(--color-sidebar))] select-none",
 				!darwinDesktop && "border-r border-[var(--ws-line,var(--color-line))] pt-2.5 pb-2.5",
 				className,
 			)}
@@ -138,7 +138,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "agents" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "agents" && <ActiveRailPill />}
-						<KubaiAgentsIcon active={domain === "agents"} />
+						<span className="relative z-10 flex items-center justify-center"><KubaiAgentsIcon active={domain === "agents"} /></span>
 					</button>
 
 					<button
@@ -152,7 +152,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "conversations" && <ActiveRailPill />}
-						<KubaiConversationsIcon active={domain === "conversations"} />
+						<span className="relative z-10 flex items-center justify-center"><KubaiConversationsIcon active={domain === "conversations"} /></span>
 					</button>
 
 					<button
@@ -166,10 +166,10 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "bots" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "bots" && <ActiveRailPill />}
-						<KubaiBotsIcon active={domain === "bots"} />
+						<span className="relative z-10 flex items-center justify-center"><KubaiBotsIcon active={domain === "bots"} /></span>
 						{botNeeds > 0 && (
 							<span
-								className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-yellow-glyph ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
+								className="pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full bg-yellow-glyph ring-2 ring-[var(--ws-rail,var(--color-sidebar))]"
 								data-rail-dot="bots"
 								aria-hidden="true"
 							/>
@@ -188,10 +188,10 @@ export function ActivityRail({
 							className={cx(RAIL_DOMAIN_BUTTON, domain === "chatrooms" && RAIL_DOMAIN_ACTIVE)}
 						>
 							{domain === "chatrooms" && <ActiveRailPill />}
-							<KubaiChatroomsIcon active={domain === "chatrooms"} />
+							<span className="relative z-10 flex items-center justify-center"><KubaiChatroomsIcon active={domain === "chatrooms"} /></span>
 							{unreadChatrooms && (
 								<span
-									className="pointer-events-none absolute top-2 right-2 size-[6px] rounded-full bg-accent ring-2 ring-[var(--ws-shell,var(--color-sidebar))]"
+									className="pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full bg-signal ring-2 ring-[var(--ws-rail,var(--color-sidebar))]"
 									data-rail-dot="chatrooms"
 									aria-hidden="true"
 								/>
@@ -210,7 +210,7 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "pika" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "pika" && <ActiveRailPill />}
-						<KubaiArchiveIcon active={domain === "pika"} />
+						<span className="relative z-10 flex items-center justify-center"><KubaiArchiveIcon active={domain === "pika"} /></span>
 					</button>
 				</nav>
 
@@ -229,12 +229,12 @@ export function ActivityRail({
 						className={cx(RAIL_DOMAIN_BUTTON, domain === "fleet" && RAIL_DOMAIN_ACTIVE)}
 					>
 						{domain === "fleet" && <ActiveRailPill />}
-						<KubaiFleetIcon active={domain === "fleet"} />
+						<span className="relative z-10 flex items-center justify-center"><KubaiFleetIcon active={domain === "fleet"} /></span>
 						<span
 							className={cx(
-								"pointer-events-none absolute top-2 right-2 size-[6px] rounded-full ring-2 ring-[var(--ws-shell,var(--color-sidebar))] transition-colors duration-[140ms]",
+								"pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full ring-2 ring-[var(--ws-rail,var(--color-sidebar))] transition-colors duration-[140ms]",
 								healthTone === "reconnecting"
-									? "border-[1.5px] border-dashed border-subtle bg-[var(--ws-shell,var(--color-sidebar))]"
+									? "border-[1.5px] border-dashed border-subtle bg-[var(--ws-rail,var(--color-sidebar))]"
 									: healthTone === "failed"
 										? "bg-red-glyph"
 										: healthTone === "needs"
@@ -258,7 +258,8 @@ export function ActivityRail({
 						{...tip(settingsShortcut ? `Settings (${settingsShortcut})` : "Settings")}
 						className={cx(RAIL_DOMAIN_BUTTON, settingsOpen && RAIL_DOMAIN_ACTIVE)}
 					>
-						<KubaiSettingsIcon size={19} active={Boolean(settingsOpen)} />
+						{settingsOpen && <span className="pointer-events-none absolute inset-0 rounded-[7px] bg-ink" aria-hidden="true" />}
+						<span className="relative z-10 flex items-center justify-center"><KubaiSettingsIcon size={19} active={Boolean(settingsOpen)} /></span>
 					</button>
 				</div>
 			</div>

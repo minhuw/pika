@@ -698,7 +698,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 			)}
 			data-draft-thread=""
 		>
-			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[720px]")}>
+			<div className={cx("mx-auto flex w-full flex-col gap-3", !compact && "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]")}>
 				<DraftTargetHeader
 					nodeId={props.nodeId}
 					nodeName={nodeName}

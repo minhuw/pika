@@ -718,7 +718,7 @@ export function ConversationCanvas({
 			}
 			{...(actionError ? { composerError: actionError } : {})}
 			onDismissComposerError={() => setActionError(undefined)}
-			composerClassName="max-w-[760px]"
+			composerClassName="max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]"
 			hideHeader
 		/>
 	);

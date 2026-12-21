@@ -510,7 +510,7 @@ describe("the rail's operations", () => {
 		const onAddNode = vi.fn();
 
 		const single = mountRail({ nodes: [macNode], onNewThread: vi.fn(), onAddNode, onManageNodes: vi.fn(), onCreateWorkspace: vi.fn() });
-		const projMenu = openMenuFor(q(single.container, "[data-project-properties]"), "data-project-menu", HEADING);
+		const projMenu = openMenuFor(q(single.container, "[data-project-heading]"), "data-project-menu", HEADING);
 		expect(document.querySelector("[data-sidebar-bg-menu]")).toBeNull();
 		clickItem(projMenu, /New Agent/);
 		expect(calls.newRpcAgent).toEqual([["mac", MAIN]]);
@@ -531,7 +531,7 @@ describe("the rail's operations", () => {
 
 		localStorage.clear();
 		const multi = mountRail({ nodes: [macNode, linuxNode], railNodeOf: (id) => (id === "linux" ? linuxRail : RAIL) });
-		expectMenu(q(multi.container, "[data-project-properties]"), "data-canonical-project-menu", ["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path", "remove"]);
+		expectMenu(q(multi.container, "[data-project-heading]"), "data-canonical-project-menu", ["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path", "remove"]);
 		multi.unmount();
 	});
 });

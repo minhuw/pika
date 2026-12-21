@@ -168,10 +168,20 @@ describe("the agent rail", () => {
 
 		const single = mount([onlineNode]);
 		const projectCard = single.q("[data-project]")!;
-		expect([projectCard.className.includes("ws-card"), single.q("[data-project-properties] [data-project-branch]", projectCard)?.textContent, single.q("[data-project-properties] [data-project-path]", projectCard)?.textContent]).toEqual([
-			true, "main", "~/repo",
-		]);
+		const projectHeading = single.q("[data-project-heading]", projectCard)!;
+		expect([
+			projectCard.className.includes("ws-card"),
+			single.q("[data-project-properties]", projectCard),
+			projectHeading.getAttribute("data-tip")?.includes("~/repo"),
+			projectHeading.getAttribute("data-tip")?.includes("main"),
+		]).toEqual([true, null, true, true]);
 		single.unmount();
+
+		const featRail = rail("mac", [gitCheckout("a", DEFAULT_REPO, { worktrees: [worktree(DEFAULT_REPO, "feat/tree", { isMain: true })] })]);
+		const feat = mount([node("mac", [agent("a", { runState: "idle" })])], { railNode: featRail });
+		expect(feat.q("[data-project] [data-project-branch]")?.textContent).toBe("feat/tree");
+		expect(feat.q("[data-agent-row='agent:a'] [data-pane-mark]")).toBeNull();
+		feat.unmount();
 
 		const { container, q } = mount([onlineNode, offlineNode]);
 		switchView(container, "machine");

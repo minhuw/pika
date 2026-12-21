@@ -372,4 +372,33 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it("separates Recent/Favorites from a single configured provider with a header and never duplicates the same model or same-provider family alias", () => {
+		const singleMagpie: HarnessModelProvider[] = [{
+			providerId: "magpie", name: "Magpie", configured: true,
+			models: [
+				{ id: "claude-fable-5-2", name: "Claude Fable 5.2", reasoning: true, contextWindow: 1_000_000 },
+				{ id: "claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true, contextWindow: 1_000_000 },
+				{ id: "~claude-opus-latest", name: "Claude Opus 5.5", reasoning: true, contextWindow: 1_000_000 },
+			],
+		}];
+
+		const { popover } = openPicker({
+			providers: singleMagpie,
+			provider: "magpie",
+			modelId: "claude-opus-5-5",
+			preferences: { favorites: [], recents: ["magpie/claude-opus-5-5"] },
+		});
+
+		const recentSection = q(popover, "[data-model-section='recent']");
+		const magpieSection = q(popover, "[data-model-section='provider:magpie']");
+		expect(recentSection.textContent).toContain("Claude Opus 5.5");
+		expect(recentSection.textContent).not.toContain("Magpie");
+		expect(magpieSection.textContent).toContain("Magpie");
+		expect(magpieSection.querySelector("[data-model-row='magpie/claude-opus-5-5']")).toBeNull();
+		expect(magpieSection.querySelector("[data-model-row='magpie/~claude-opus-latest']")).toBeNull();
+		const list = q(popover, "[data-model-picker-list]");
+		const allVisibleTitles = [...list.querySelectorAll<HTMLElement>(".hud-model-title")].map((el) => el.textContent);
+		expect(allVisibleTitles.filter((t) => t === "Claude Opus 5.5")).toHaveLength(1);
+	});
 });

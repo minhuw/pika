@@ -132,46 +132,49 @@
 	 * - `--font-mono`: Self-hosted Google Sans Code for code, diffs, paths, and terminals.
 	 */
 	--font-sans: "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-	--font-reading: "Google Sans", "PingFang SC", "Hiragino Sans GB", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+	--font-reading: "SF Pro Text", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Google Sans", "Segoe UI", Roboto, sans-serif;
 	--font-display: "SF Pro Display", "SF Pro", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Subtle Warm Graphite surface ladder, 3-step ink contrast, and translucent alpha hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
+	/* Industrial Instrument matte-neutral surface ladder, crisp ink hierarchy, and single-point signal accent. */
 	--color-page: #ffffff;
-	--color-sidebar: #f3f3f1;
-	--color-soft: #f9f9f7;
-	--color-hover: rgb(23 23 22 / 0.055);
-	--color-code: #eeeff2;
+	--color-sidebar: #eeeeec;
+	--color-soft: #f5f5f2;
+	--color-hover: rgb(14 14 13 / 0.05);
+	--color-code: #f0f0ed;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
-	--color-ink: #1f1f1d;
-	--color-ink-strong: #121211;
-	--color-muted: #5c5954;
-	--color-subtle: #87837c;
-	--color-line: #eae9e5;
-	--color-line-strong: rgb(23 23 22 / 0.14);
-	--color-menu-line: rgb(23 23 22 / 0.09);
-	--color-menu-hi: rgb(23 23 22 / 0.06);
-	--color-tip: #1c1b1a;
-	--color-tip-ink: #f5f5f3;
-	--color-chip: #1f1f1d;
-	--color-skeleton: #e6e5e0;
+	--color-ink: #111110;
+	--color-ink-strong: #090908;
+	--color-muted: #575753;
+	--color-subtle: #85857f;
+	--color-line: #e6e5e1;
+	--color-line-strong: rgb(14 14 13 / 0.155);
+	--color-menu-line: rgb(14 14 13 / 0.1);
+	--color-menu-hi: rgb(14 14 13 / 0.06);
+	--color-tip: #111110;
+	--color-tip-ink: #f5f5f2;
+	--color-chip: #111110;
+	--color-skeleton: #e4e4e0;
 
-	/* App masthead band aligned with the recessed Graphite shell. */
-	--color-band: #f3f3f1;
-	--color-band-ink: #1f1f1d;
-	--color-band-muted: #5c5954;
-	--color-band-hover: rgb(23 23 22 / 0.06);
+	/* App masthead band aligned with the anodized matte shell. */
+	--color-band: #eeeeec;
+	--color-band-ink: #111110;
+	--color-band-muted: #575753;
+	--color-band-hover: rgb(14 14 13 / 0.055);
 
-	/* 95% monochrome Graphite Ink accent for primary CTAs, selections, and focus; 4 reserved status hues. */
-	--color-accent: #1c1b1a;
+	/* 95% monochrome architectural ink accent + Leica/Industrial single-point signal orange + 4 status hues. */
+	--color-accent: #111110;
 	--color-on-accent: #ffffff;
-	--color-accent-soft: rgb(28 27 25 / 0.08);
+	--color-accent-soft: rgb(17 17 16 / 0.08);
 
-	--color-blue: #225cc4;
-	--color-blue-glyph: #2563eb;
-	--color-blue-soft: rgb(37 99 235 / 0.1);
+	--color-signal: #e54d2e;
+	--color-signal-soft: rgb(229 77 46 / 0.1);
+
+	--color-blue: #1f58c4;
+	--color-blue-glyph: #2360d4;
+	--color-blue-soft: rgb(35 96 212 / 0.1);
 
 	--color-green: #156e39;
 	--color-green-glyph: #167a3e;
@@ -202,19 +205,19 @@
 	--color-cli-blue: #215ab8;
 	--color-cli-blue-bg: rgb(37 99 235 / 0.1);
 
-	/* Telemetry & frosted chart tooltip glass surfaces, plus strict ambient-only elevation shadows (no 1px border rings). */
+	/* Telemetry & frosted chart tooltip glass surfaces, plus tight architectural elevation shadows (no 1px border rings). */
 	--color-hud: #ffffff;
-	--color-hud-bezel: #f7f6f3;
+	--color-hud-bezel: #f5f5f2;
 	--color-hud-float: #ffffff;
-	--color-hud-think: #894a99;
-	--color-hud-think-soft: rgb(137 74 153 / 0.12);
+	--color-hud-think: #6e56cf;
+	--color-hud-think-soft: rgb(110 86 207 / 0.11);
 	--color-hud-agent: #d95d1e;
-	--color-tip-glass: rgb(255 255 255 / 0.76);
-	--color-tip-head: rgb(244 243 239 / 0.64);
-	--shadow-composer: 0 2px 6px -1px rgb(23 23 22 / 0.045), 0 12px 30px -6px rgb(23 23 22 / 0.075);
-	--shadow-popover: 0 4px 12px -2px rgb(23 23 22 / 0.07), 0 16px 38px -8px rgb(23 23 22 / 0.14);
-	--shadow-float: 0 4px 12px -2px rgb(23 23 22 / 0.06), 0 14px 32px -8px rgb(23 23 22 / 0.12);
-	--shadow-inset: 0 1px 3px rgb(23 23 22 / 0.04), 0 6px 20px -8px rgb(23 23 22 / 0.05);
+	--color-tip-glass: rgb(255 255 255 / 0.78);
+	--color-tip-head: rgb(244 243 239 / 0.66);
+	--shadow-composer: 0 1px 2px rgb(14 14 13 / 0.04), 0 10px 26px -10px rgb(14 14 13 / 0.11);
+	--shadow-popover: 0 4px 12px -2px rgb(14 14 13 / 0.08), 0 16px 36px -10px rgb(14 14 13 / 0.15);
+	--shadow-float: 0 3px 10px -2px rgb(14 14 13 / 0.07), 0 12px 28px -8px rgb(14 14 13 / 0.12);
+	--shadow-inset: 0 1px 2px rgb(14 14 13 / 0.035);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -324,38 +327,41 @@
 }
 
 [data-theme="dark"] {
-	--color-page: #181817;
-	--color-sidebar: #121211;
-	--color-soft: #1d1d1b;
-	--color-hover: rgb(248 246 240 / 0.068);
-	--color-code: #242528;
-	--color-raised: #22221f;
-	--color-float: #21211e;
-	--color-ink: #ecebe5;
-	--color-ink-strong: #f6f5f0;
-	--color-muted: #a3a098;
-	--color-subtle: #7a776f;
-	--color-line: #2b2b28;
-	--color-line-strong: rgb(248 246 240 / 0.145);
-	--color-menu-line: rgb(248 246 240 / 0.105);
-	--color-menu-hi: rgb(248 246 240 / 0.085);
-	--color-tip: #f0efe9;
-	--color-tip-ink: #141413;
-	--color-chip: #ecebe5;
-	--color-skeleton: #262623;
+	--color-page: #111110;
+	--color-sidebar: #0b0b0a;
+	--color-soft: #181816;
+	--color-hover: rgb(255 255 255 / 0.06);
+	--color-code: #1f1f1d;
+	--color-raised: #161614;
+	--color-float: #1a1a18;
+	--color-ink: #f2f2ee;
+	--color-ink-strong: #fafafa;
+	--color-muted: #9a9a94;
+	--color-subtle: #6e6e68;
+	--color-line: #262624;
+	--color-line-strong: rgb(255 255 255 / 0.145);
+	--color-menu-line: rgb(255 255 255 / 0.11);
+	--color-menu-hi: rgb(255 255 255 / 0.085);
+	--color-tip: #f2f2ee;
+	--color-tip-ink: #0b0b0a;
+	--color-chip: #f0f0ec;
+	--color-skeleton: #222220;
 
-	--color-band: #121211;
-	--color-band-ink: #ecebe5;
-	--color-band-muted: #a3a098;
-	--color-band-hover: rgb(248 246 240 / 0.07);
+	--color-band: #0b0b0a;
+	--color-band-ink: #f2f2ee;
+	--color-band-muted: #9a9a94;
+	--color-band-hover: rgb(255 255 255 / 0.065);
 
-	--color-accent: #f5f4ef;
-	--color-on-accent: #141413;
-	--color-accent-soft: rgb(245 244 239 / 0.14);
+	--color-accent: #fafafa;
+	--color-on-accent: #0b0b0a;
+	--color-accent-soft: rgb(250 250 250 / 0.14);
 
-	--color-blue: #68aaf7;
-	--color-blue-glyph: #68aaf7;
-	--color-blue-soft: rgb(104 170 247 / 0.14);
+	--color-signal: #ff5c38;
+	--color-signal-soft: rgb(255 92 56 / 0.15);
+
+	--color-blue: #6aa8f8;
+	--color-blue-glyph: #6aa8f8;
+	--color-blue-soft: rgb(106 168 248 / 0.14);
 
 	--color-green: #52d183;
 	--color-green-glyph: #52d183;
@@ -385,18 +391,18 @@
 	--color-cli-blue: #75b2f8;
 	--color-cli-blue-bg: rgb(117 178 248 / 0.14);
 
-	--color-hud: #191917;
-	--color-hud-bezel: #141412;
-	--color-hud-float: #1e1e1b;
-	--color-hud-think: #c78fd4;
-	--color-hud-think-soft: rgb(199 143 212 / 0.16);
-	--color-hud-agent: #f48449;
-	--color-tip-glass: rgb(24 24 21 / 0.72);
-	--color-tip-head: rgb(16 16 14 / 0.58);
-	--shadow-composer: 0 2px 8px -2px rgb(0 0 0 / 0.35), 0 14px 32px -6px rgb(0 0 0 / 0.48);
-	--shadow-popover: 0 4px 14px -2px rgb(0 0 0 / 0.4), 0 20px 44px -10px rgb(0 0 0 / 0.64);
-	--shadow-float: 0 4px 12px -2px rgb(0 0 0 / 0.36), 0 16px 36px -10px rgb(0 0 0 / 0.58);
-	--shadow-inset: 0 2px 14px -4px rgb(0 0 0 / 0.45);
+	--color-hud: #151513;
+	--color-hud-bezel: #181816;
+	--color-hud-float: #1c1c1a;
+	--color-hud-think: #9e8cfc;
+	--color-hud-think-soft: rgb(158 140 252 / 0.15);
+	--color-hud-agent: #ff7849;
+	--color-tip-glass: rgb(22 22 20 / 0.78);
+	--color-tip-head: rgb(14 14 13 / 0.64);
+	--shadow-composer: 0 2px 8px -2px rgb(0 0 0 / 0.45), 0 14px 34px -8px rgb(0 0 0 / 0.65);
+	--shadow-popover: 0 4px 14px -2px rgb(0 0 0 / 0.48), 0 20px 44px -10px rgb(0 0 0 / 0.72);
+	--shadow-float: 0 4px 12px -2px rgb(0 0 0 / 0.44), 0 16px 36px -10px rgb(0 0 0 / 0.64);
+	--shadow-inset: 0 1px 4px rgb(0 0 0 / 0.35);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -537,9 +543,9 @@
 }
 
 @layer components {
-	/* Canonical single-layer Graphite surface primitives (strict shadow-vs-border separation). */
+	/* Canonical single-layer Industrial surface primitives (strict shadow-vs-border separation). */
 	.surface-composer {
-		border-radius: var(--radius-lg);
+		border-radius: 10px;
 		border: 1px solid var(--color-line-strong);
 		background: var(--color-raised);
 		box-shadow: var(--shadow-composer);
@@ -548,18 +554,18 @@
 			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	.surface-composer:focus-within {
-		border-color: color-mix(in srgb, var(--color-ink) 24%, transparent);
+		border-color: color-mix(in srgb, var(--color-ink) 28%, transparent);
 	}
 
 	.surface-popover {
-		border-radius: var(--radius-lg);
+		border-radius: 10px;
 		border: 1px solid var(--color-menu-line);
 		background: var(--color-float);
 		box-shadow: var(--shadow-popover);
 	}
 
 	.surface-inspector {
-		border-radius: var(--radius-md);
+		border-radius: 10px;
 		border: 1px solid var(--color-menu-line);
 		background: color-mix(in srgb, var(--color-float) 94%, transparent);
 		backdrop-filter: blur(12px);
@@ -567,16 +573,30 @@
 	}
 
 	/*
-	 * Reserve right clearance beside the floating 256px Inspector card only when the
-	 * transcript viewport isn't already wide enough to keep the centered 720px prose column
-	 * 20px clear of the card (zero shift on >=1620px screens; zero text overlap on 1440px).
+	 * Reserve right clearance beside the adaptive Inspector card only when the transcript viewport
+	 * isn't already wide enough to keep the centered prose column clear (laptop -> desktop -> 4K).
 	 */
 	.inspector-safe-stream {
 		padding-right: 1.25rem;
 	}
 	@media (min-width: 1024px) {
 		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1316px - 100cqi), 288px);
+			padding-right: clamp(20px, calc(1288px - 100cqi), 288px);
+		}
+	}
+	@media (min-width: 1280px) {
+		.inspector-safe-stream {
+			padding-right: clamp(20px, calc(1420px - 100cqi), 304px);
+		}
+	}
+	@media (min-width: 1536px) {
+		.inspector-safe-stream {
+			padding-right: clamp(20px, calc(1532px - 100cqi), 320px);
+		}
+	}
+	@media (min-width: 1920px) {
+		.inspector-safe-stream {
+			padding-right: clamp(20px, calc(1660px - 100cqi), 344px);
 		}
 	}
 
@@ -589,15 +609,18 @@
 	.code-chip {
 		font-family: var(--font-mono);
 		font-size: 0.86em;
-		padding: 0.06em 0.36em;
+		padding: 0.06em 0.34em;
 		margin: 0 1px;
-		border-radius: 5px;
-		border: 1px solid var(--color-line);
-		background: color-mix(in srgb, var(--color-code) 74%, transparent);
+		border-radius: 4px;
+		border: 1px solid transparent;
+		background: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
 		color: var(--color-chip);
 		font-variant-numeric: normal;
 		box-decoration-break: clone;
 		-webkit-box-decoration-break: clone;
+	}
+	[data-theme="dark"] .code-chip {
+		background: rgb(255 255 255 / 0.08);
 	}
 
 	.code-chip-file {

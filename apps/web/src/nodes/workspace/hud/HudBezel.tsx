@@ -97,7 +97,7 @@ function HudPopoverCard(props: {
 				onMouseEnter={props.onMouseEnter}
 				onMouseLeave={props.onMouseLeave}
 				className={cx(
-					"surface-popover max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float font-sans text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
+					"surface-popover max-w-[calc(100vw-24px)] rounded-[10px] border border-menu-line bg-float font-sans text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
 					props.paddingClass ?? "p-3.5",
 					props.widthClass,
 					!props.open && "pointer-events-none",
@@ -123,10 +123,10 @@ function HudBreakdownRow(props: { color: string; opacity?: number; label: string
 
 function HudProportionalBar({ items, total, className }: { items: readonly { key: string; val: number; color: string }[]; total: number; className?: string }) {
 	return (
-		<div className={cx("mt-2.5 flex h-[6px] w-full gap-[1.5px] overflow-hidden rounded-full bg-soft", className)}>
+		<div className={cx("mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-[2px] bg-soft", className)}>
 			{items.map((row) =>
 				row.val > 0 && total > 0 ? (
-					<div key={row.key} className="h-full rounded-full" style={{ width: `${Math.max(2, (row.val / total) * 100).toFixed(1)}%`, background: row.color }} />
+					<div key={row.key} className="h-full min-w-[2px]" style={{ width: `${((row.val / total) * 100).toFixed(2)}%`, background: row.color }} />
 				) : null,
 			)}
 		</div>
@@ -407,8 +407,8 @@ export function ContextTelemetryTrigger({
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
 			className={cx(
-				"group/hud relative flex h-[26px] items-center justify-between gap-2 rounded-t-[13px] border-b border-line/60 bg-sidebar/35 px-3 font-sans text-[11px] text-muted transition-opacity duration-[150ms] select-none hover:opacity-100 focus-within:opacity-100",
-				hudActive ? "opacity-100" : "opacity-60",
+				"group/hud relative flex h-[28px] items-center justify-between gap-2 rounded-t-[9px] border-b border-line/80 bg-hud-bezel px-3 font-sans text-[11px] text-muted transition-opacity duration-[150ms] select-none hover:opacity-100 focus-within:opacity-100",
+				hudActive ? "opacity-100" : "opacity-75",
 			)}
 		>
 			<button ref={wfTriggerRef} {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
@@ -424,7 +424,7 @@ export function ContextTelemetryTrigger({
 							strokeLinejoin="round"
 							points={spark.points}
 						/>
-						<circle cx={spark.lastX} cy={spark.lastY} r={1.85} fill={running ? "var(--color-blue)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 0.9 : 0.4} />
+						<circle cx={spark.lastX} cy={spark.lastY} r={1.85} fill={running ? "var(--color-signal)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 0.92 : 0.4} />
 					</svg>
 					<span className="font-mono text-[11px] tnum">
 						<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tps="">
@@ -459,11 +459,11 @@ export function ContextTelemetryTrigger({
 					</>
 				) : (
 					<>
-						<span className="relative flex h-[3.5px] w-full max-w-[112px] min-w-[44px] gap-[1px] overflow-hidden rounded-full bg-line/70">
+						<span className="relative flex h-[4px] w-full max-w-[112px] min-w-[44px] gap-px overflow-hidden rounded-[1.5px] bg-line/70 xl:max-w-[144px] 2xl:max-w-[172px]">
 							{contextMap.segments.map((seg) => (
 								<span
 									key={seg.key}
-									className="h-full rounded-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+									className="h-full min-w-[1.5px] first:rounded-l-[1.5px] last:rounded-r-[1.5px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 									style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 								/>
 							))}
@@ -516,8 +516,7 @@ export function ContextTelemetryTrigger({
 				open={activePanel === "waterfall"}
 				anchor={wfTriggerRef}
 				align="start"
-				widthClass="w-[min(540px,calc(100vw-24px))]"
-				paddingClass="p-4"
+				widthClass="w-[min(420px,calc(100vw-24px))]"
 				ariaLabel="Live Turn Waterfall"
 				dialogAttrs={{ "data-hud-waterfall-popover": "" }}
 				wrapRef={wrapRef}
@@ -578,11 +577,11 @@ export function ContextTelemetryTrigger({
 
 					{contextMap.hasData ? (
 						<>
-							<div className="relative mt-2.5 flex h-[7px] w-full gap-[1.5px] overflow-hidden rounded-full bg-soft">
+							<div className="relative mt-2.5 flex h-[6px] w-full gap-px overflow-hidden rounded-[2px] bg-soft">
 								{contextMap.segments.map((seg) => (
 									<div
 										key={seg.key}
-										className="h-full rounded-full transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
+										className="h-full min-w-[2px] first:rounded-l-[2px] last:rounded-r-[2px] transition-[width] duration-(--dur-meter) ease-(--ease-out-quint) motion-reduce:transition-none"
 										style={{ width: `${seg.width.toFixed(1)}%`, background: seg.color, opacity: seg.opacity }}
 									/>
 								))}
@@ -627,8 +626,7 @@ export function ContextTelemetryTrigger({
 				open={activePanel === "tools"}
 				anchor={toolsTriggerRef}
 				align="end"
-				widthClass="w-[min(480px,calc(100vw-24px))]"
-				paddingClass="p-4"
+				widthClass="w-[min(368px,calc(100vw-24px))]"
 				ariaLabel="Tool Execution and Latency"
 				dialogAttrs={{ "data-hud-tools-popover": "" }}
 				wrapRef={wrapRef}

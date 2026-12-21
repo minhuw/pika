@@ -1001,7 +1001,7 @@ export const ComposerDock = memo(function ComposerDock({
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[720px]", className)}
+			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[720px] xl:max-w-[820px] 2xl:max-w-[900px] min-[1920px]:max-w-[980px]", className)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -1495,7 +1495,7 @@ export const ComposerDock = memo(function ComposerDock({
 									? { "data-conversation-abort": "", ...(isAborting ? { "data-conversation-aborting": "true" } : {}) }
 									: {})}
 								className={cx(
-									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-full transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
+									"inline-flex h-[28px] items-center justify-center gap-1.5 rounded-[6px] transition-[background-color,color,opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent active:scale-[var(--scale-press)] disabled:opacity-45 motion-reduce:transition-none",
 									isAborting ? "bg-soft px-2.5 text-[12px] font-medium text-muted" : "size-[28px] bg-ink text-page hover:opacity-85",
 								)}
 							>
@@ -1513,7 +1513,7 @@ export const ComposerDock = memo(function ComposerDock({
 								data-composer-send=""
 								{...(isConversation ? { "data-conversation-send": "" } : { "data-agent-send": "" })}
 								className={cx(
-									"inline-flex h-[28px] items-center justify-center gap-1 rounded-full bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-25 motion-reduce:transition-none",
+									"inline-flex h-[28px] items-center justify-center gap-1 rounded-[6px] bg-ink text-page transition-[opacity,scale] duration-(--dur-micro) ease-(--ease-standard) outline-none not-disabled:hover:opacity-85 not-disabled:active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:opacity-25 motion-reduce:transition-none",
 									running && hasDraft ? "px-2.5 text-[12px] font-medium" : "size-[28px]",
 								)}
 							>
