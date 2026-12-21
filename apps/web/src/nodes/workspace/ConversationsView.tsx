@@ -20,7 +20,7 @@ import type { AgentStreamSource } from "./AgentStreamContext";
 import { AgentThreadView, UserPromptBubble, type AgentThreadDraftControls } from "./AgentThreadView";
 import type { ComposerSubmitPayload } from "./ComposerDock";
 import { shortAgo } from "./inbox";
-import { isThinkingLevel, loadModelPreferences, type HarnessModelProvider } from "./modelPreferences";
+import { isThinkingLevel, loadDefaultLanguage, loadModelPreferences, type HarnessModelProvider } from "./modelPreferences";
 import { SidebarSearch } from "./SidebarSearch";
 import { HOVER_ACTIONS_CLASS, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
@@ -317,7 +317,7 @@ export interface ConversationCanvasProps {
 	onConnectProvider?: (providerId?: string, nodeId?: string) => void;
 	onSpawnConversation: (
 		nodeId: string,
-		input: { message: string; provider?: string; model?: string; thinking?: AgentThinkingLevel; serviceTier?: ServiceTier; conversationTools: ConversationTools },
+		input: { message: string; provider?: string; model?: string; thinking?: AgentThinkingLevel; serviceTier?: ServiceTier; language?: string; conversationTools: ConversationTools },
 	) => Promise<void>;
 	onChangeServiceTier?: (nodeId: string, agentId: string, tier: ServiceTier) => void | Promise<void>;
 	onToggleTool?: (nodeId: string, agentId: string, tool: keyof ConversationTools) => Promise<void>;
@@ -484,12 +484,14 @@ export function ConversationCanvas({
 		const nextPending = { id: draftOptId, text: trimmed };
 		draftPendingRef.current = nextPending;
 		setDraftPending(nextPending);
+		const defaultLanguage = loadDefaultLanguage();
 		void onSpawnConversation(effectiveNodeId, {
 			message: trimmed,
 			...(draftModel.provider ? { provider: draftModel.provider } : {}),
 			...(draftModel.modelId ? { model: draftModel.modelId } : {}),
 			...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
 			...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+			...(defaultLanguage ? { language: defaultLanguage } : {}),
 			conversationTools: draftTools,
 		}).catch((failure) => {
 			if (awaitingPendingBindSeqRef.current === spawnSeq) awaitingPendingBindSeqRef.current = null;

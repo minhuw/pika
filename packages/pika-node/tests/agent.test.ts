@@ -1230,4 +1230,36 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(hibernatedSwarm?.runState).toBe("hibernated");
 		expect(hibernatedSwarm?.sessionModes).toEqual(["swarm"]);
 	}, 45_000);
+
+	it("forwards optional spawn language to worker hostConfig.defaultLanguage for coding and conversation sessions", async () => {
+		const env = createEnv({ idleHibernateMs: 500 });
+		const c = env.connect("admin", "lang-peer");
+
+		const { agent: coding } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
+			language: " 简体中文 ",
+		});
+		const codingState = await c.request<{ response: { data?: { hostConfigDefaultLanguage?: string | null } } }>("agent.command", {
+			agentId: coding.agentId,
+			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
+		});
+		expect(codingState.response.data?.hostConfigDefaultLanguage).toBe("简体中文");
+
+		// Wait for hibernation before any real conversation turn, then wake and confirm defaultLanguage is still forwarded.
+		await until(() => env.daemon.agents.liveCount === 0, 5_000, "coding worker hibernated");
+		const wokenState = await c.request<{ response: { data?: { hostConfigDefaultLanguage?: string | null } } }>("agent.command", {
+			agentId: coding.agentId,
+			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
+		});
+		expect(wokenState.response.data?.hostConfigDefaultLanguage).toBe("简体中文");
+
+		const { agent: autoConv } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "conversation" },
+		});
+		const autoState = await c.request<{ response: { data?: { hostConfigDefaultLanguage?: string | null } } }>("agent.command", {
+			agentId: autoConv.agentId,
+			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
+		});
+		expect(autoState.response.data?.hostConfigDefaultLanguage).toBeNull();
+	}, 15_000);
 });

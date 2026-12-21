@@ -585,6 +585,15 @@ export const isAgentThinkingLevel = s.guard(agentThinkingLevel);
 const serviceTierSchema = s.lit(...SERVICE_TIERS);
 export type ServiceTier = Infer<typeof serviceTierSchema>;
 export const isServiceTier = s.guard(serviceTierSchema);
+/** Validates and trims an agent response language name (mirrors `packages/agent-modules/language/index.ts`). */
+export function normalizeAgentLanguage(value: unknown): string | undefined {
+	if (typeof value !== "string" || /\p{Cc}/u.test(value)) return undefined;
+	const name = value.trim();
+	const length = [...name].length;
+	return length >= 1 && length <= 40 && !/^(?:reset|default)$/i.test(name) ? name : undefined;
+}
+const agentLanguageName = s.str((v): v is string => normalizeAgentLanguage(v) !== undefined);
+export const isAgentLanguage = s.guard(agentLanguageName);
 const agentKindSchema = s.lit(...AGENT_KINDS);
 export type AgentKind = Infer<typeof agentKindSchema>;
 export const isAgentKind = s.guard(agentKindSchema);
@@ -1436,7 +1445,8 @@ export const isAgentSpawnProfile = s.guard(agentSpawnProfileSchema);
 const spawnBase = {
 	agentId: s.opt(id),
 	name: s.opt(label(LIMITS.maxAgentName)), provider: s.opt(agentIdent), model: s.opt(agentModelId),
-	thinking: s.opt(agentThinkingLevel), serviceTier: s.opt(serviceTierSchema), clientNonce: s.opt(safeId),
+	thinking: s.opt(agentThinkingLevel), serviceTier: s.opt(serviceTierSchema), language: s.opt(agentLanguageName),
+	clientNonce: s.opt(safeId),
 	autoAttach: s.opt(s.bool), initialPrompt: s.opt(agentInitialPromptSchema), deferHydration: s.opt(s.bool),
 };
 const providerRequiresModel = (m: { provider?: string; model?: string }) => m.provider === undefined || m.model !== undefined;

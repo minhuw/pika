@@ -234,12 +234,20 @@ async function changeDefault(value: string, ctx: ExtensionContext, host?: AgentH
 /** `/language`: hidden messages switch the response language, so a switch never touches the cached prompt. */
 export function createModule(host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
 	return function languageExtension(pi: ExtensionAPI): void {
+		const spawnDefault = typeof host.config.defaultLanguage === "string" ? validName(host.config.defaultLanguage) : undefined;
+		let spawnDefaultOverridden = false;
+
+		async function resolveDefault(ctx: ExtensionContext): Promise<string | undefined> {
+			if (!spawnDefaultOverridden && spawnDefault !== undefined) return spawnDefault;
+			return readDefault(ctx, host);
+		}
+
 		async function writePin({ base, fallback }: LanguageState, ctx: ExtensionContext): Promise<void> {
 			if (base !== undefined) {
 				pi.appendEntry<LanguageEntry>(ENTRY, fallback ? { base, fallback } : { base });
 				return;
 			}
-			const configured = await readDefault(ctx, host);
+			const configured = await resolveDefault(ctx);
 		// The pin holds across the session, so conversation on any branch counts.
 		if (!ctx.sessionManager.getEntries().some(isConversation)) {
 			pi.appendEntry<LanguageEntry>(ENTRY, { base: configured ?? null });
@@ -291,7 +299,7 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (!isEligible(ctx)) return;
-		if (readBranch(ctx).base === undefined) await readDefault(ctx, host);
+		if (readBranch(ctx).base === undefined) await resolveDefault(ctx);
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
@@ -343,7 +351,15 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 			// Names stay untrimmed for `validName`. Whatever follows the one separator belongs to the name.
 			const defaultArgs = /^\s*default(?:\s([\s\S]*))?$/i.exec(args);
 			const value = defaultArgs?.[1]?.trim() ? defaultArgs[1] : undefined;
-			const configured = value ? await changeDefault(value, ctx, host) : await readDefault(ctx, host);
+			let configured: string | undefined;
+			if (value) {
+				const isValidChange = value.trim().toLowerCase() === "off" || validName(value) !== undefined;
+				if (isValidChange) spawnDefaultOverridden = true;
+				configured = await changeDefault(value, ctx, host);
+				if (!isValidChange && !spawnDefaultOverridden && spawnDefault !== undefined) configured = spawnDefault;
+			} else {
+				configured = await resolveDefault(ctx);
+			}
 			if (defaultArgs) {
 				if (!value) ctx.ui.notify(`Default for new sessions: ${configured ?? "none"}.`, "info");
 			} else if (!text) report(ctx, configured);

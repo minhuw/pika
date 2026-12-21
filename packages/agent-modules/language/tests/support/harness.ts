@@ -11,6 +11,8 @@ import {
 	ModelRuntime, SessionManager, SettingsManager,
 	type CreateAgentSessionRuntimeFactory, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
+import { createAgentHostContext, type AgentHostConfig } from "../../../host-context.ts";
+import { createModule as createLanguageModule } from "../../index.ts";
 
 export const LANGUAGE_EXTENSION_PATH = fileURLToPath(new URL("../../index.ts", import.meta.url));
 export const section = (base: string) => `<language>\nDefault response language: ${base}. A later language message overrides it. Keep code, identifiers, commands, and file paths unchanged.\n</language>`;
@@ -98,7 +100,7 @@ export function recordingUi() {
 
 export interface LanguageSessionRuntimeOptions {
 	api?: string; provider?: string; sessionManager?: SessionManager; mode?: ExtensionContext["mode"];
-	extension?: boolean; register?: (pi: ExtensionAPI) => void; bindAsChild?: boolean; configureFaux?: (faux: FauxProviderHandle) => void;
+	extension?: boolean; hostConfig?: AgentHostConfig; register?: (pi: ExtensionAPI) => void; bindAsChild?: boolean; configureFaux?: (faux: FauxProviderHandle) => void;
 }
 export async function createLanguageSessionRuntime(env: LanguageTestEnv, options: LanguageSessionRuntimeOptions = {}) {
 	const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
@@ -107,12 +109,16 @@ export async function createLanguageSessionRuntime(env: LanguageTestEnv, options
 	const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false, keepRecentTokens: 1 } });
 	const ui = recordingUi();
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd: runtimeCwd, agentDir: runtimeAgentDir, sessionManager, sessionStartEvent }) => {
+		const useHostModule = options.extension !== false && options.hostConfig !== undefined;
 		const services = await createAgentSessionServices({
 			cwd: runtimeCwd, agentDir: runtimeAgentDir, settingsManager, modelRuntime,
 			resourceLoaderOptions: {
 				noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-				additionalExtensionPaths: options.extension === false ? [] : [LANGUAGE_EXTENSION_PATH],
-				extensionFactories: [(pi) => { pi.registerProvider(faux.provider); options.register?.(pi); }],
+				additionalExtensionPaths: options.extension === false || useHostModule ? [] : [LANGUAGE_EXTENSION_PATH],
+				extensionFactories: [
+					(pi) => { pi.registerProvider(faux.provider); options.register?.(pi); },
+					...(useHostModule ? [createLanguageModule(createAgentHostContext({ config: { agentDir: runtimeAgentDir, ...options.hostConfig } }))] : []),
+				],
 			},
 		});
 		expect(services.resourceLoader.getExtensions().errors).toEqual([]);

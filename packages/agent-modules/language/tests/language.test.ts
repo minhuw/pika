@@ -18,13 +18,15 @@ const RESET_EN_NOTE = "Language reset to English. Takes effect with the next pro
 beforeEach(() => env.setup());
 afterEach(() => env.teardown());
 
-type StartOpts = { defaultLang?: string; sessionManager?: SessionManager; mode?: ExtensionContext["mode"]; extension?: boolean; register?: (pi: ExtensionAPI) => void; bindAsChild?: boolean };
+type StartOpts = { defaultLang?: string; hostDefaultLang?: string; sessionManager?: SessionManager; mode?: ExtensionContext["mode"]; extension?: boolean; register?: (pi: ExtensionAPI) => void; bindAsChild?: boolean };
 async function start(options: StartOpts = {}) {
 	if (options.defaultLang !== undefined) await writeConfig({ default: options.defaultLang });
 	const requests: Captured[] = [];
 	const respond: FauxResponseFactory = ({ messages }) => { requests.push(capture(messages)); return fauxAssistantMessage("ok"); };
 	const { runtime, faux, ui, errors, dispose } = await createLanguageSessionRuntime(env, {
-		...options, configureFaux: (p) => p.setResponses(Array.from({ length: 40 }, () => respond)),
+		...options,
+		...(options.hostDefaultLang !== undefined ? { hostConfig: { defaultLanguage: options.hostDefaultLang } } : {}),
+		configureFaux: (p) => p.setResponses(Array.from({ length: 40 }, () => respond)),
 	});
 	const sm = () => runtime.session.sessionManager;
 	const visibleMessages = () => sm().buildSessionProjection().messages.flatMap((m) => m.role === "custom" && m.customType === "language" ? [textOf(m as Message)] : []);
@@ -916,6 +918,44 @@ describe("control characters in a name", () => {
 	it.each([["/language    \tEnglish"], ["/language English\n   "], ["/language English\r\n   "], ["/language    English\t   "], ["/language   default   \tEnglish"], ["/language default English\n   "], ["/language default \t English"], ["/language default\tEnglish\t"], [`/language ${"x".repeat(40)}\n`], [`/language default ${"x".repeat(40)}\n`], ["/language default reset\n"]])("AC-13 finds a control character behind spaces in %j", async (command) => {
 		const h = await start({ defaultLang: "Italiano" }); h.notes.length = 0; await h.command(command);
 		expect([h.notes.map((n) => n.type), h.entries(), await readCfg()]).toEqual([["warning"], [], { default: "Italiano" }]);
+	});
+});
+
+describe("host defaultLanguage", () => {
+	it("pins host.config.defaultLanguage into the system prompt without language.json and preserves prompt cache", async () => {
+		const h = await start({ hostDefaultLang: "简体中文" });
+		const first = await h.run("one");
+		expect(first.system).toContain(section("简体中文"));
+		expect([h.entries(), h.errors]).toEqual([[{ base: "简体中文" }], []]);
+		expectSamePrefix(await h.run("two"), first);
+	});
+	it("enforces script checks and supports mid-session /language switch and reset for host.config.defaultLanguage", async () => {
+		const h = await start({ hostDefaultLang: "简体中文" });
+		const englishLong = "This is a full English response with far more than forty letters of Latin prose.";
+		const chineseReply = "这是一段完整且准确的简体中文回复，用来验证语言扩展在默认语言下自动纠偏。";
+		h.script((call) => fauxAssistantMessage(call === 1 ? englishLong : chineseReply));
+		await h.session.prompt("Explain the patch");
+		expect(h.requests.length).toBe(2);
+		expect(afterPrompt(h.requests[1]!, "Explain the patch")).toContain(
+			"Your last answer was not in 简体中文. Write it again in 简体中文, in full; keep code, identifiers, commands, and paths unchanged.",
+		);
+		h.script(() => fauxAssistantMessage("Switched ok."));
+		await h.command("/language English");
+		await h.expectAfter("switch turn", [switchMessage("English")]);
+		await h.command("/language reset");
+		await h.expectAfter("reset turn", [resetMessage("简体中文")]);
+	});
+	it("allows /language default off or a valid name before first run to override host.config.defaultLanguage, while rejecting invalid names", async () => {
+		const h = await start({ hostDefaultLang: "简体中文" });
+		h.notes.length = 0;
+		await h.command("/language default reset");
+		expect(h.lastNote?.type).toBe("warning");
+		await h.command("/language default");
+		expect(h.lastNote?.message).toBe("Default for new sessions: 简体中文.");
+
+		await h.command("/language default off");
+		expectUntouched(await h.run("after off"));
+		expect(h.entries()).toEqual([{ base: null }]);
 	});
 });
 

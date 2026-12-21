@@ -14,7 +14,7 @@ import {
 } from "../src/lib/desktop";
 import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
 import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
-import { loadModelPreferences } from "../src/nodes/workspace/modelPreferences";
+import { loadDefaultLanguage, loadModelPreferences, saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { firstRender, renderApp, renderWithApi } from "./support/render";
 import { createFakeServer } from "./support/server";
 import { jsonResponse, makeNodeView, MULTI_PROVIDER_CATALOG } from "./support/workspace";
@@ -199,7 +199,44 @@ describe("ClientSettingsView", () => {
 		fireEvent.change(searchInput, { target: { value: "magpie" } });
 		fireEvent.click(await waitEl<HTMLButtonElement>("[data-settings-search-hit='magpie']"));
 		expect(onSelectSection).toHaveBeenCalledWith("models");
+		fireEvent.change(searchInput, { target: { value: "简体中文" } });
+		fireEvent.click(await waitEl<HTMLButtonElement>("[data-settings-search-hit='response-language']"));
+		expect(onSelectSection).toHaveBeenCalledWith("general");
 		expect(searchInput.value).toBe("");
+	});
+
+	it("configures default response language presets, custom values, validation, and persists independently from model preferences", () => {
+		renderWithApi(<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/settings");
+		expect(q("[data-client-language-section]")).not.toBeNull();
+		expect(q("[data-default-language-value]")?.textContent).toBe("Auto");
+		expect(loadDefaultLanguage()).toBeUndefined();
+
+		fireEvent.click(q("[data-default-language-option='简体中文']")!);
+		expect(loadDefaultLanguage()).toBe("简体中文");
+		expect(q("[data-default-language-value]")?.textContent).toBe("简体中文");
+
+		// Model preference updates must never clobber the configured response language.
+		saveLastSelection({ provider: "openai", modelId: "gpt-5", thinking: "high" }, { favorites: [], recents: [] });
+		expect(loadDefaultLanguage()).toBe("简体中文");
+
+		// Custom language validation + apply
+		fireEvent.click(q("[data-default-language-custom-toggle]")!);
+		const customInput = document.querySelector<HTMLInputElement>("[data-default-language-custom-input]")!;
+		fireEvent.change(customInput, { target: { value: "reset" } });
+		fireEvent.click(q("[data-default-language-custom-apply]")!);
+		expect(q("[data-default-language-custom-error]")).not.toBeNull();
+		expect(loadDefaultLanguage()).toBe("简体中文");
+
+		fireEvent.change(customInput, { target: { value: "Français" } });
+		fireEvent.click(q("[data-default-language-custom-apply]")!);
+		expect(q("[data-default-language-custom-error]")).toBeNull();
+		expect(loadDefaultLanguage()).toBe("Français");
+		expect(q("[data-default-language-value]")?.textContent).toBe("Français");
+
+		// Reset back to Auto
+		fireEvent.click(q("[data-default-language-option='auto']")!);
+		expect(loadDefaultLanguage()).toBeUndefined();
+		expect(q("[data-default-language-value]")?.textContent).toBe("Auto");
 	});
 
 	it("supports interactive Default Model selection and Favorites starring inside Models & Providers", async () => {

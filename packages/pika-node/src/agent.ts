@@ -37,6 +37,7 @@ import {
 	isBotTriggerKind,
 	isServiceTier,
 	LIMITS,
+	normalizeAgentLanguage,
 	timing,
 	utf8Length,
 	type AgentAttachEntry,
@@ -363,6 +364,7 @@ interface ManagedSession {
 	sessionModes?: string[];
 	availableCommands?: AgentSlashCommand[];
 	botMetadata?: BotSessionMetadata;
+	initialLanguage?: string;
 	worker?: LiveWorker;
 	hydrating?: Promise<void>;
 	toolsUpdatePromise?: Promise<void>;
@@ -1803,6 +1805,7 @@ export class AgentManager {
 			...(sessionKind === "agent" && cfg.optionalModules?.length ? { optionalModules: cfg.optionalModules } : {}),
 			...(memoryConfig ? { memory: memoryConfig } : {}),
 			...(cfg.relay ? { relay: { ...cfg.relay } } : {}),
+			...(session.initialLanguage ? { defaultLanguage: session.initialLanguage } : {}),
 		};
 
 		const init: WorkerInitMessage = {
@@ -2922,6 +2925,7 @@ export class AgentManager {
 			model?: string;
 			thinking?: string;
 			serviceTier?: ServiceTier;
+			language?: string;
 			clientNonce?: string;
 			autoAttach?: boolean;
 			initialPrompt?: AgentInitialPrompt;
@@ -2966,6 +2970,8 @@ export class AgentManager {
 			runState: deferHydration && params.initialPrompt ? "running" : "hibernated",
 		};
 		const session = this.#makeSession(record, setup.placed);
+		const normalizedLanguage = normalizeAgentLanguage(params.language);
+		if (normalizedLanguage) session.initialLanguage = normalizedLanguage;
 		if (setup.botMetadata) session.botMetadata = setup.botMetadata;
 		this.#sessions.set(setup.agentId, session);
 		this.#recordSessionLink(session, setup.sessionId);
@@ -3117,6 +3123,7 @@ export class AgentManager {
 			model?: string;
 			thinking?: string;
 			serviceTier?: ServiceTier;
+			language?: string;
 			clientNonce?: string;
 			autoAttach?: boolean;
 			initialPrompt?: AgentInitialPrompt;
@@ -3183,6 +3190,7 @@ export class AgentManager {
 			model?: string;
 			thinking?: string;
 			serviceTier?: ServiceTier;
+			language?: string;
 			conversationTools?: ConversationTools;
 			clientNonce?: string;
 			autoAttach?: boolean;

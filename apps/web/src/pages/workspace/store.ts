@@ -270,12 +270,14 @@ export function optionalModelFields(params: {
 	model?: string;
 	thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 	serviceTier?: ServiceTier;
+	language?: string;
 }) {
 	return {
 		...(params.provider ? { provider: params.provider } : {}),
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+		...(params.language ? { language: params.language } : {}),
 	};
 }
 

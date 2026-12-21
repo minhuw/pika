@@ -18,7 +18,7 @@ import { normalizeFileListRoot } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
 import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
-import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
+import { findModelMetadata, loadDefaultLanguage, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import type { SurfaceContextChip } from "./surfaceContext";
 import { errorMessage, useWorkspaceFilePaths } from "./threadCanvasHooks";
@@ -32,6 +32,7 @@ export interface DraftThreadSubmitParams {
 	model?: string;
 	thinking?: AgentThinkingLevel;
 	serviceTier?: ServiceTier;
+	language?: string;
 	message: string;
 	images: AgentImage[];
 }
@@ -324,6 +325,7 @@ export function useDraftTargetController({
 			...(serviceTier ? { serviceTier } : {}),
 		}, prefs));
 
+		const defaultLanguage = loadDefaultLanguage();
 		const params: DraftThreadSubmitParams = {
 			cwd: resolvedCwd,
 			...(checkoutId ? { checkoutId } : {}),
@@ -332,6 +334,7 @@ export function useDraftTargetController({
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
 			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
+			...(defaultLanguage ? { language: defaultLanguage } : {}),
 			message: payload.message,
 			images: payload.images,
 		};

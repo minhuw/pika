@@ -1,8 +1,9 @@
-import { readLocal, writeLocal } from "../../lib/storage";
-import type { AgentModelCost, AgentThinkingLevel } from "../contract";
+import { readLocal, removeLocal, writeLocal } from "../../lib/storage";
+import { type AgentModelCost, type AgentThinkingLevel, normalizeAgentLanguage } from "../contract";
 import { isServiceTier, type ServiceTier } from "./hud/types";
 
 export const MODEL_PREFS_STORAGE_KEY = "pika.workspace.modelPrefs.v1";
+export const RESPONSE_LANGUAGE_STORAGE_KEY = "pika.workspace.responseLanguage.v1";
 export const MAX_FAVORITE_MODELS = 24;
 export const MAX_RECENT_MODELS = 8;
 
@@ -151,6 +152,20 @@ export function recordRecentModel(provider: string, modelId: string, current?: M
 	const key = formatModelKey(provider, modelId);
 	if (!key || !parseModelKey(key)) return base;
 	return persistModelPreferences({ ...base, recents: [key, ...base.recents.filter((item) => item !== key)].slice(0, MAX_RECENT_MODELS) });
+}
+
+/** Reads the client-configured default response language (`undefined` = Auto). */
+export function loadDefaultLanguage(): string | undefined {
+	const raw = readLocal(RESPONSE_LANGUAGE_STORAGE_KEY);
+	return raw ? normalizeAgentLanguage(raw) : undefined;
+}
+
+/** Saves (or clears when `undefined` / invalid) the client-configured default response language. */
+export function saveDefaultLanguage(language: string | undefined): string | undefined {
+	const normalized = normalizeAgentLanguage(language);
+	if (normalized) writeLocal(RESPONSE_LANGUAGE_STORAGE_KEY, normalized);
+	else removeLocal(RESPONSE_LANGUAGE_STORAGE_KEY);
+	return normalized;
 }
 
 export function findModelMetadata(

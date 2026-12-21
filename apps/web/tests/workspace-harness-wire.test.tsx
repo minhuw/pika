@@ -9,7 +9,7 @@ import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentSpawnDialog } from "../src/nodes/workspace/AgentSpawnDialog";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { activate, addTab, agentTab, createWorkspace, draftTab, fileTab, replaceTab, splitTab, storeWorkspace } from "../src/nodes/workspace/model";
-import { loadModelPreferences, MODEL_PREFS_STORAGE_KEY } from "../src/nodes/workspace/modelPreferences";
+import { loadModelPreferences, MODEL_PREFS_STORAGE_KEY, saveDefaultLanguage } from "../src/nodes/workspace/modelPreferences";
 import { WorkspaceView, type AgentThreadActions, type WorkspaceActions } from "../src/nodes/workspace/WorkspaceView";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { gitCheckout } from "./support/checkouts";
@@ -497,6 +497,8 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-new-rpc-agent]"));
 		const mainDraft = await waitForEl("[data-tab-body] [data-draft-thread]");
+		// Set response language AFTER DraftThreadView mounted to verify fresh read on submit (no stale state).
+		saveDefaultLanguage("简体中文");
 		fireEvent.click(q("[data-model-picker-trigger]", mainDraft)!);
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-switch-tier='flex']"));
 		fireEvent.click(q("[data-model-row='openai/gpt-6.2-astra']")!);
@@ -505,7 +507,9 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		await waitFor(() => {
 			const spawnCall = rpcCalls.find((m): m is Extract<ClientMessage, { type: "agent.spawn" }> => m.type === "agent.spawn");
 			expect(spawnCall?.serviceTier).toBe("flex");
+			expect(spawnCall?.language).toBe("简体中文");
 		});
+		saveDefaultLanguage(undefined);
 		await waitFor(() => expect(q("[data-agent-thread='ag-spawned-1']")).not.toBeNull());
 
 		fireEvent.click(q("[data-mode-switcher-trigger]")!);
@@ -528,8 +532,9 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.click(q("[data-composer-send]", companionDraft)!);
 
 		await waitFor(() => {
-			const tiers = rpcCalls.filter((m): m is Extract<ClientMessage, { type: "agent.spawn" }> => m.type === "agent.spawn").map((m) => m.serviceTier);
-			expect(tiers).toEqual(["flex", "fast"]);
+			const spawns = rpcCalls.filter((m): m is Extract<ClientMessage, { type: "agent.spawn" }> => m.type === "agent.spawn");
+			expect(spawns.map((m) => m.serviceTier)).toEqual(["flex", "fast"]);
+			expect(spawns.map((m) => m.language)).toEqual(["简体中文", undefined]);
 		});
 
 		view.unmount();

@@ -113,6 +113,8 @@ export interface AgentHostConfig {
 	botPermissionMode?: BotPermissionMode;
 	memory?: RuntimeHostMemoryConfig;
 	relay?: RuntimeHostRelayConfig;
+	/** Optional client-selected default response language for brand-new sessions (overrides `<agentDir>/language.json` until `/language default ...` changes it). */
+	defaultLanguage?: string;
 }
 
 // ---------------------------------------------------------------------------

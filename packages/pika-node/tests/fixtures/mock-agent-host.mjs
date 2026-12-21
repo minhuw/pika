@@ -225,10 +225,12 @@ function handlePrompt(text, reqId) {
 			conversationTools: currentConversationTools,
 			hostConfigSessionKind: init?.hostConfig?.sessionKind ?? null,
 			hostConfigConversationTools: init?.hostConfig?.conversationTools ?? null,
+			hostConfigDefaultLanguage: init?.hostConfig?.defaultLanguage ?? null,
 			cwd: init?.cwd ?? null,
 			sessionDir: init?.sessionDir ?? null,
 			sessionId: currentSessionId,
 		});
+		armIdleHibernate();
 		return;
 	}
 	if (text.startsWith("EMIT_DELTAS")) {

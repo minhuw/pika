@@ -11,6 +11,7 @@ import { ScrollRootContext } from "../../components/Layout";
 import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
+import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
 import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
 import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
@@ -77,6 +78,7 @@ interface SearchEntry {
 
 const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "theme", section: "appearance", title: "Color theme", description: "Light, Dark, or System appearance", keywords: "appearance dark light system color theme" },
+	{ id: "response-language", section: "general", title: "Response language", description: "Default reply language for new Agent, Conversation, and Bot threads", keywords: "language locale response reply chinese english japanese korean 简体中文 繁體中文 中文 语言" },
 	{ id: "notifications", section: "general", title: "Attention alerts", description: "Desktop notifications when agents wait for approval", keywords: "notifications alerts bell desktop" },
 	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
@@ -113,7 +115,7 @@ const SERVICE_SUCCESS_MSG: Readonly<Record<"start" | "stop" | "install", string>
 };
 
 const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; subtitle: string }>> = {
-	general: { title: "General", subtitle: "Desktop notification preferences for this client." },
+	general: { title: "General", subtitle: "Response language and desktop notification preferences for this client." },
 	appearance: { title: "Appearance", subtitle: "Color theme and display preferences for this client." },
 	shortcuts: { title: "Keyboard Shortcuts", subtitle: "Click any keybinding to record a new shortcut, or toggle raw JSON." },
 	desktop: { title: "Desktop & Local Node", subtitle: "Managed local pika-node daemon and remote desktop permissions." },
@@ -130,9 +132,11 @@ const NAV_ROW_CLS =
 function ClientGeneralSection({
 	notificationPermission,
 	onEnableNotifications,
+	onFeedback,
 }: {
 	notificationPermission?: NotificationPermission | "unsupported";
 	onEnableNotifications?: () => void;
+	onFeedback?: (message: string) => void;
 }) {
 	const perm: NotificationPermission | "unsupported" =
 		notificationPermission ?? (typeof Notification !== "undefined" ? Notification.permission : "unsupported");
@@ -140,6 +144,8 @@ function ClientGeneralSection({
 
 	return (
 		<div className="space-y-8" data-client-settings-panel="general">
+			<ResponseLanguageSection onFeedback={onFeedback} />
+
 			<section aria-labelledby="client-notifications-title" data-client-notifications-section="">
 				<h2 id="client-notifications-title" className="text-[14px] font-semibold text-ink">
 					Notifications
@@ -915,6 +921,7 @@ export function ClientSettingsView({
 									<ClientGeneralSection
 										{...(notificationPermission ? { notificationPermission } : {})}
 										{...(onEnableNotifications ? { onEnableNotifications } : {})}
+										onFeedback={showFeedback}
 									/>
 								) : activeSection === "appearance" ? (
 									<div className="space-y-8" data-client-settings-panel="appearance">

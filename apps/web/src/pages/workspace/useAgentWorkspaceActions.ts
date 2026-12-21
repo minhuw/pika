@@ -582,6 +582,7 @@ export function useAgentWorkspaceActions(params: {
 				model?: string;
 				thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 				serviceTier?: ServiceTier;
+				language?: string;
 				conversationTools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean };
 			},
 		) => {

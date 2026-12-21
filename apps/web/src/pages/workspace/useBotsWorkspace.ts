@@ -474,6 +474,7 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				...(input.model ? { model: input.model } : {}),
 				...(input.thinking ? { thinking: input.thinking } : {}),
 				...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
+				...(input.language ? { language: input.language } : {}),
 			});
 			if (!res.attached) {
 				await client.attachAgent(nodeId, res.agent.agentId).catch(() => {});

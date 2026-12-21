@@ -25,6 +25,7 @@ import { ComposerDock, type ComposerSubmitPayload } from "../ComposerDock";
 import {
 	type HarnessModelProvider,
 	isThinkingLevel,
+	loadDefaultLanguage,
 	loadModelPreferences,
 	type ModelSelection,
 	parseModelKey,
@@ -41,6 +42,7 @@ export interface BotChatSpawnInput {
 	model?: string;
 	thinking?: AgentThinkingLevel;
 	serviceTier?: ServiceTier;
+	language?: string;
 }
 
 export interface BotChatTabProps {
@@ -226,12 +228,14 @@ export function BotChatTab({
 		setSpawning(true);
 		setSpawnError(undefined);
 		try {
+			const defaultLanguage = loadDefaultLanguage();
 			await onSpawnChat({
 				message: payload.message,
 				...(payload.images.length > 0 ? { images: payload.images } : {}),
 				...(effectiveProvider && modelId ? { provider: effectiveProvider, model: modelId } : modelId ? { model: modelId } : {}),
 				...(thinking ? { thinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
+				...(defaultLanguage ? { language: defaultLanguage } : {}),
 			});
 		} catch (failure) {
 			setSpawnError(errorText(failure));

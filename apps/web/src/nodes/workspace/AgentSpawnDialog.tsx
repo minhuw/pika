@@ -7,7 +7,7 @@ import { homePath } from "../client";
 import { LIMITS, type AgentThinkingLevel, type Requests, type ServiceTier } from "../contract";
 import { expandHome } from "../files";
 import { ModelPickerPopover } from "./ModelPickerPopover";
-import { findModelMetadata, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
+import { findModelMetadata, loadDefaultLanguage, loadModelPreferences, saveLastSelection, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { ThinkingEffortPicker } from "./ThinkingEffortPicker";
 import { errorMessage } from "./threadCanvasHooks";
 
@@ -77,6 +77,7 @@ export function AgentSpawnDialog({
 		setBusy(true);
 		setError(undefined);
 		try {
+			const defaultLanguage = loadDefaultLanguage();
 			await onSpawn({
 				profile: { kind: "coding", cwd: expanded!.length > 1 ? expanded!.replace(/\/+$/, "") : expanded! },
 				...(trimmedName ? { name: trimmedName } : {}),
@@ -84,6 +85,7 @@ export function AgentSpawnDialog({
 				...(trimmedModel ? { model: trimmedModel } : {}),
 				...(effectiveThinking ? { thinking: effectiveThinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
+				...(defaultLanguage ? { language: defaultLanguage } : {}),
 			});
 		} catch (failure) {
 			setError(errorMessage(failure));
