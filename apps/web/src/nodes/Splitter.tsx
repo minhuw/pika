@@ -14,6 +14,7 @@ export function Splitter({
 	onChange,
 	onCommit,
 	name,
+	subtle = false,
 }: {
 	label: string;
 	value: number;
@@ -25,6 +26,8 @@ export function Splitter({
 	/** After a drag or a key: the value to keep. */
 	onCommit: (value: number) => void;
 	name: string;
+	/** Keeps the divider line transparent at rest when adjacent to a bordered inset sheet. */
+	subtle?: boolean;
 }) {
 	const drag = useRef<{ x: number; start: number; last: number } | null>(null);
 	const clamp = (next: number) => Math.round(Math.min(max, Math.max(min, next)));
@@ -78,7 +81,9 @@ export function Splitter({
 			className={cx(
 				// A 1px rule with a wider hit area over it.
 				"relative z-10 -mx-[3px] w-[7px] shrink-0 cursor-col-resize touch-none outline-none",
-				"before:absolute before:inset-y-0 before:left-[3px] before:w-px before:bg-line hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent",
+				subtle
+					? "before:absolute before:inset-y-3 before:left-[3px] before:w-px before:bg-transparent before:transition-colors hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent"
+					: "before:absolute before:inset-y-0 before:left-[3px] before:w-px before:bg-line hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent",
 			)}
 			data-splitter={name}
 		/>

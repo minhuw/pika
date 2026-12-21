@@ -110,19 +110,23 @@ export function WorkspaceFrame({
 				{liftTopStripToTitlebar ? (
 					<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 						{topStrip ?? <div className="h-10 shrink-0" data-electron-drag="" aria-hidden="true" />}
-						<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))]">
-							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+						<div className="flex min-h-0 min-w-0 flex-1 flex-col md:px-2 md:pb-2">
+							<div className="ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] md:rounded-[10px] md:border">
+								<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+							</div>
 						</div>
 					</div>
 				) : (
-					<div
-						className={cx(
-							"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-							hasSidebar && "border-l border-[var(--ws-line,var(--color-line))]",
-						)}
-					>
-						{topStrip}
-						<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", hasSidebar ? "md:py-2 md:pr-2 md:pl-0" : "md:p-2")}>
+						<div
+							className={cx(
+								"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[10px] md:border md:border-[var(--ws-line,var(--color-line))]",
+								hasSidebar && "max-md:border-l max-md:border-[var(--ws-line,var(--color-line))]",
+							)}
+						>
+							{topStrip}
+							<div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{children}</div>
+						</div>
 					</div>
 				)}
 				{overlays}

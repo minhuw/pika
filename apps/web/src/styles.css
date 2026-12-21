@@ -137,31 +137,32 @@
 	--font-brand: "Aileron", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 	--font-mono: "Google Sans Code", "Symbols Nerd Font Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
-	/* Subtle Warm Graphite surface ladder, 3-step ink contrast, and clean single-layer hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
+	/* Subtle Warm Graphite surface ladder, 3-step ink contrast, and translucent alpha hairlines (`docs/specs/DESIGN_SYSTEM.md`). */
 	--color-page: #ffffff;
-	--color-sidebar: #f5f5f3;
-	--color-soft: #fbfbfa;
-	--color-hover: rgb(28 27 25 / 0.06);
+	--color-sidebar: #f3f3f1;
+	--color-soft: #f9f9f7;
+	--color-hover: rgb(23 23 22 / 0.055);
 	--color-code: #eeeff2;
 	--color-raised: #ffffff;
 	--color-float: #ffffff;
-	--color-ink: #171716;
-	--color-muted: #57544f;
-	--color-subtle: #827e78;
-	--color-line: #e7e6e2;
-	--color-line-strong: #d8d6d0;
-	--color-menu-line: rgb(28 27 25 / 0.09);
-	--color-menu-hi: rgb(28 27 25 / 0.065);
+	--color-ink: #1f1f1d;
+	--color-ink-strong: #121211;
+	--color-muted: #5c5954;
+	--color-subtle: #87837c;
+	--color-line: #eae9e5;
+	--color-line-strong: rgb(23 23 22 / 0.14);
+	--color-menu-line: rgb(23 23 22 / 0.09);
+	--color-menu-hi: rgb(23 23 22 / 0.06);
 	--color-tip: #1c1b1a;
 	--color-tip-ink: #f5f5f3;
-	--color-chip: #171716;
+	--color-chip: #1f1f1d;
 	--color-skeleton: #e6e5e0;
 
 	/* App masthead band aligned with the recessed Graphite shell. */
-	--color-band: #f5f5f3;
-	--color-band-ink: #171716;
-	--color-band-muted: #57544f;
-	--color-band-hover: rgb(28 27 25 / 0.065);
+	--color-band: #f3f3f1;
+	--color-band-ink: #1f1f1d;
+	--color-band-muted: #5c5954;
+	--color-band-hover: rgb(23 23 22 / 0.06);
 
 	/* 95% monochrome Graphite Ink accent for primary CTAs, selections, and focus; 4 reserved status hues. */
 	--color-accent: #1c1b1a;
@@ -210,9 +211,10 @@
 	--color-hud-agent: #d95d1e;
 	--color-tip-glass: rgb(255 255 255 / 0.76);
 	--color-tip-head: rgb(244 243 239 / 0.64);
-	--shadow-composer: 0 2px 10px -2px rgb(28 27 25 / 0.05), 0 1px 2px rgb(28 27 25 / 0.03);
-	--shadow-popover: 0 12px 32px -8px rgb(28 27 25 / 0.14), 0 2px 8px -2px rgb(28 27 25 / 0.06);
-	--shadow-float: 0 12px 28px -8px rgb(28 27 25 / 0.12), 0 2px 6px -2px rgb(28 27 25 / 0.05);
+	--shadow-composer: 0 2px 6px -1px rgb(23 23 22 / 0.045), 0 12px 30px -6px rgb(23 23 22 / 0.075);
+	--shadow-popover: 0 4px 12px -2px rgb(23 23 22 / 0.07), 0 16px 38px -8px rgb(23 23 22 / 0.14);
+	--shadow-float: 0 4px 12px -2px rgb(23 23 22 / 0.06), 0 14px 32px -8px rgb(23 23 22 / 0.12);
+	--shadow-inset: 0 1px 3px rgb(23 23 22 / 0.04), 0 6px 20px -8px rgb(23 23 22 / 0.05);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -318,28 +320,29 @@
 }
 
 [data-theme="dark"] {
-	--color-page: #171715;
-	--color-sidebar: #141413;
-	--color-soft: #1b1b19;
+	--color-page: #181817;
+	--color-sidebar: #121211;
+	--color-soft: #1d1d1b;
 	--color-hover: rgb(248 246 240 / 0.068);
 	--color-code: #242528;
-	--color-raised: #242421;
-	--color-float: #20201d;
-	--color-ink: #f0efe9;
-	--color-muted: #a6a39b;
-	--color-subtle: #7d7a72;
-	--color-line: #2a2a27;
-	--color-line-strong: #383733;
-	--color-menu-line: rgb(248 246 240 / 0.10);
+	--color-raised: #22221f;
+	--color-float: #21211e;
+	--color-ink: #ecebe5;
+	--color-ink-strong: #f6f5f0;
+	--color-muted: #a3a098;
+	--color-subtle: #7a776f;
+	--color-line: #2b2b28;
+	--color-line-strong: rgb(248 246 240 / 0.145);
+	--color-menu-line: rgb(248 246 240 / 0.105);
 	--color-menu-hi: rgb(248 246 240 / 0.085);
 	--color-tip: #f0efe9;
 	--color-tip-ink: #141413;
-	--color-chip: #f0efe9;
+	--color-chip: #ecebe5;
 	--color-skeleton: #262623;
 
-	--color-band: #141413;
-	--color-band-ink: #f0efe9;
-	--color-band-muted: #a6a39b;
+	--color-band: #121211;
+	--color-band-ink: #ecebe5;
+	--color-band-muted: #a3a098;
 	--color-band-hover: rgb(248 246 240 / 0.07);
 
 	--color-accent: #f5f4ef;
@@ -386,9 +389,10 @@
 	--color-hud-agent: #f48449;
 	--color-tip-glass: rgb(24 24 21 / 0.72);
 	--color-tip-head: rgb(16 16 14 / 0.58);
-	--shadow-composer: 0 4px 16px -4px rgb(0 0 0 / 0.36), 0 1px 2px rgb(0 0 0 / 0.24);
-	--shadow-popover: 0 18px 42px -10px rgb(0 0 0 / 0.62), 0 2px 8px -2px rgb(0 0 0 / 0.35);
-	--shadow-float: 0 16px 36px -10px rgb(0 0 0 / 0.56), 0 2px 6px -2px rgb(0 0 0 / 0.3);
+	--shadow-composer: 0 2px 8px -2px rgb(0 0 0 / 0.35), 0 14px 32px -6px rgb(0 0 0 / 0.48);
+	--shadow-popover: 0 4px 14px -2px rgb(0 0 0 / 0.4), 0 20px 44px -10px rgb(0 0 0 / 0.64);
+	--shadow-float: 0 4px 12px -2px rgb(0 0 0 / 0.36), 0 16px 36px -10px rgb(0 0 0 / 0.58);
+	--shadow-inset: 0 2px 14px -4px rgb(0 0 0 / 0.45);
 	--shadow-hud: var(--shadow-composer);
 	--shadow-hud-float: var(--shadow-popover);
 
@@ -523,7 +527,7 @@
 @layer components {
 	/* Canonical single-layer Graphite surface primitives (strict shadow-vs-border separation). */
 	.surface-composer {
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
 		border: 1px solid var(--color-line-strong);
 		background: var(--color-raised);
 		box-shadow: var(--shadow-composer);
@@ -532,7 +536,7 @@
 			box-shadow var(--dur-fast, 120ms) var(--ease-standard, ease);
 	}
 	.surface-composer:focus-within {
-		border-color: color-mix(in srgb, var(--color-ink) 25%, transparent);
+		border-color: color-mix(in srgb, var(--color-ink) 24%, transparent);
 	}
 
 	.surface-popover {
@@ -552,15 +556,15 @@
 
 	/*
 	 * Reserve right clearance beside the floating 256px Inspector card only when the
-	 * transcript viewport isn't already wide enough to keep the centered 780px prose column
-	 * 20px clear of the card (zero shift on >=1680px screens; zero text overlap on 1440px).
+	 * transcript viewport isn't already wide enough to keep the centered 720px prose column
+	 * 20px clear of the card (zero shift on >=1620px screens; zero text overlap on 1440px).
 	 */
 	.inspector-safe-stream {
 		padding-right: 1.25rem;
 	}
 	@media (min-width: 1024px) {
 		.inspector-safe-stream {
-			padding-right: clamp(20px, calc(1376px - 100cqi), 288px);
+			padding-right: clamp(20px, calc(1316px - 100cqi), 288px);
 		}
 	}
 
@@ -573,9 +577,11 @@
 	.code-chip {
 		font-family: var(--font-mono);
 		font-size: 0.86em;
-		padding: 0.08em 0.36em;
-		border-radius: var(--radius-xs);
-		background: var(--color-code);
+		padding: 0.06em 0.36em;
+		margin: 0 1px;
+		border-radius: 5px;
+		border: 1px solid var(--color-line);
+		background: color-mix(in srgb, var(--color-code) 74%, transparent);
 		color: var(--color-chip);
 		font-variant-numeric: normal;
 		box-decoration-break: clone;
@@ -587,17 +593,20 @@
 		align-items: center;
 		gap: 0.32em;
 		vertical-align: -0.17em;
-		padding: 0.05em 0.38em 0.05em 0.28em;
+		padding: 0.04em 0.38em 0.04em 0.28em;
 		line-height: 1.35;
 	}
 	button.code-chip-file-openable {
 		cursor: pointer;
-		border: 0;
 		text-align: left;
-		transition: background-color var(--dur-fast) var(--ease-standard), color var(--dur-fast) var(--ease-standard);
+		transition:
+			background-color var(--dur-fast) var(--ease-standard),
+			border-color var(--dur-fast) var(--ease-standard),
+			color var(--dur-fast) var(--ease-standard);
 	}
 	button.code-chip-file-openable:hover {
 		background: var(--color-blue-soft);
+		border-color: color-mix(in srgb, var(--color-blue) 22%, transparent);
 		color: var(--color-blue);
 	}
 	button.code-chip-file-openable:focus-visible {
@@ -806,6 +815,8 @@
 		outline-offset: 1px;
 	}
 	.file-ref-link .code-chip {
+		border: 0;
+		margin: 0;
 		background: transparent;
 		padding: 0;
 		color: inherit;
@@ -861,7 +872,7 @@
 		font-variant-numeric: proportional-nums;
 	}
 	.prose-pika > * + * {
-		margin-top: 0.6em;
+		margin-top: 0.72em;
 	}
 	.prose-pika h1,
 	.prose-pika h2,
@@ -869,10 +880,17 @@
 	.prose-pika h4 {
 		font-family: var(--font-reading);
 		font-weight: 600;
+		color: var(--color-ink-strong, var(--color-ink));
 		line-height: 1.32;
-		letter-spacing: -0.016em;
-		margin-top: 1.15em;
-		margin-bottom: 0.3em;
+		letter-spacing: -0.018em;
+		margin-top: 1.45em;
+		margin-bottom: 0.4em;
+	}
+	.prose-pika > h1:first-child,
+	.prose-pika > h2:first-child,
+	.prose-pika > h3:first-child,
+	.prose-pika > h4:first-child {
+		margin-top: 0.15em;
 	}
 	.prose-pika h1 + *,
 	.prose-pika h2 + *,
@@ -881,16 +899,20 @@
 		margin-top: 0;
 	}
 	.prose-pika h1 {
-		font-size: 1.3em;
+		font-size: 1.38em;
 	}
 	.prose-pika h2 {
-		font-size: 1.14em;
+		font-size: 1.2em;
 	}
 	.prose-pika h3 {
-		font-size: 1.04em;
+		font-size: 1.09em;
+	}
+	.prose-pika h4 {
+		font-size: 1.02em;
 	}
 	.prose-pika strong {
 		font-weight: 600;
+		color: var(--color-ink-strong, var(--color-ink));
 	}
 	.prose-pika ul {
 		list-style: disc;
@@ -907,7 +929,7 @@
 		color: var(--color-subtle);
 	}
 	.prose-pika li + li {
-		margin-top: 0.25em;
+		margin-top: 0.34em;
 	}
 	.prose-pika ul ul,
 	.prose-pika ol ol,

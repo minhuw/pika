@@ -140,10 +140,10 @@ describe("RFC-004 AgentThreadView: paged DAG, oversized entry_read, host_exit, n
 		expect(onCommand).toHaveBeenLastCalledWith("ag-1", { type: "prompt", message: "/compact" });
 	});
 
-	it("renders full-width 14px reading prose aligned to 780px while preserving compact 13px sidebar density", () => {
+	it("renders full-width 14px reading prose aligned to 720px while preserving compact 13px sidebar density", () => {
 		const entries = [makeEntry("e-u1", "user", "Compare typography"), makeEntry("e-a1", "assistant", "Pika uses clean reading typography.")];
 		const { rerender } = render(threadView({ runState: "idle" }, { runState: "idle", entries }));
-		expect(document.querySelector<HTMLElement>("[data-agent-stream] > div")!.className).toContain("max-w-[780px]");
+		expect(document.querySelector<HTMLElement>("[data-agent-stream] > div")!.className).toContain("max-w-[720px]");
 		const fullAssistant = document.querySelector<HTMLElement>("[data-agent-assistant]")!;
 		expect(fullAssistant.className).toContain("text-[14px]");
 		expect(fullAssistant.className).toContain("leading-[1.65]");

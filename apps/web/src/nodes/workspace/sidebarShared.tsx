@@ -92,7 +92,7 @@ export function SidebarHeader({
 }) {
 	return (
 		<div
-			className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
+			className={cx("flex h-10 shrink-0 items-center gap-1 pr-2.5", darwinDesktop ? "pl-7" : "pl-3")}
 			{...{ [headerAttr]: "" }}
 			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 		>
@@ -103,7 +103,7 @@ export function SidebarHeader({
 					{onCollapse && (
 						<button
 							type="button"
-							className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
+							className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
 							aria-label="Hide sidebar"
 							aria-pressed={true}
 							onClick={onCollapse}

@@ -43,13 +43,13 @@ import { OTHER } from "./store";
 const RAIL_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const SECTION_HEADING_LABELS: Record<AgentGroupBy, string> = { workspace: "Workspaces", machine: "Machines", directory: "Directories", recents: "Recents", project: "Projects" };
 const VIEW_FOLD_PREFIX: Record<AgentGroupBy, string | null> = { workspace: "ws:", machine: "machine:", directory: "dir:", project: "proj:", recents: null };
-const CARD_HEADING_BTN = "flex min-w-0 flex-1 items-center gap-1.5 rounded-[4px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent";
+const CARD_HEADING_BTN = "flex min-w-0 flex-1 items-center gap-1.5 rounded-[6px] py-0.5 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent";
 const CARD_TITLE = "min-w-0 flex-1 truncate text-[13px] font-semibold tracking-[-0.01em] text-ink";
 const PROP_STRIP = "mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-[18px] text-[11px] text-subtle";
 const ROW_TAG_PILL = "shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.5 text-[11px] text-subtle";
 const PROP_BADGE = "rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-0.2 text-[11px] font-medium text-muted";
 const HOVER_HIDE = "group-focus-within:hidden group-hover:hidden";
-const QUICK_NAV_BTN = "group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[13px] font-medium transition-colors duration-[120ms] ws-nav-row";
+const QUICK_NAV_BTN = "group flex h-[30px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] font-medium transition-colors duration-[120ms] ws-nav-row";
 
 function opt<T extends object>(obj: T): { [K in keyof T]?: Exclude<T[K], undefined> } {
 	const out: Record<string, unknown> = {};
@@ -728,7 +728,7 @@ export function AgentRail(props: AgentRailProps) {
 				right={
 					hasOptionsItems ? (
 						<button
-							type="button" className="flex size-7 shrink-0 items-center justify-center rounded-[4px] ws-ghost"
+							type="button" className="flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
 							aria-label="Sidebar options" aria-haspopup="menu" aria-expanded={rowMenu.openFor === "Sidebar"}
 							data-rail-view={prefs.view} data-rail-menu="" {...tip("Sidebar options")}
 							onClick={(e) => (rowMenu.openFor === "Sidebar" ? rowMenu.close() : onOptionsMenu(e.currentTarget))}
@@ -1697,7 +1697,7 @@ function CanonicalProjectBlock(
 					{group.nodeIds.length > 1 ? (
 						<span className={cx(PROP_BADGE, "tnum")}>{group.nodeIds.length} machines</span>
 					) : shortRoot ? (
-						<span className="max-w-[160px] truncate font-mono opacity-80">{shortRoot}</span>
+						<span className="max-w-full truncate font-mono opacity-75">{shortRoot}</span>
 					) : null}
 					{group.nodeIds.length > 1 && cleanRepoSlug && <span className="max-w-[150px] truncate font-mono opacity-80">{cleanRepoSlug}</span>}
 				</>
@@ -1791,7 +1791,7 @@ function ProjectBlock(props: BlockProps & { project: RailProject; displayName?: 
 					{primaryWorktree?.branch && <BranchTag branch={primaryWorktree.branch} attr="data-project-branch" />}
 					{totalWorktrees > 1 && <span className="tnum" data-project-worktrees="">{totalWorktrees} worktrees</span>}
 					{shortPath ? (
-						<span className="max-w-[160px] truncate font-mono opacity-80" data-project-path="">{shortPath}</span>
+						<span className="max-w-full truncate font-mono opacity-75" data-project-path="">{shortPath}</span>
 					) : project.checkouts.length > 1 ? (
 						<span className="tnum">{project.checkouts.length} checkouts</span>
 					) : null}
@@ -1873,7 +1873,7 @@ function WorktreeCard(props: BlockProps & { checkout: Checkout; worktree: RailWo
 			<div className="group relative flex items-center">
 				<button
 					type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
-					className={cx("flex h-[28px] w-full items-center gap-1.5 rounded-[4px] px-2 text-left text-[12px] ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
+					className={cx("flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2 text-left text-[12px] ws-nav-row", hoverRightPad, worktree.prunable && "text-subtle")}
 					{...tip(`${worktree.title} · ${homePath(sanitize(worktree.path), home)}`)} onClick={() => onPlace(node, worktree.place)}
 					{...(ops ? menuEvents((at) => onWorktreeMenu(node, checkout, worktree, at)) : {})}
 					data-sidebar-row={row} data-sidebar-parent={parent} data-worktree-open="" data-main={worktree.isMain ? "" : undefined}
@@ -1986,7 +1986,7 @@ function AgentRow({
 			<button
 				type="button" aria-current={current ? "true" : undefined} data-active={current ? "true" : undefined}
 				className={cx(
-					"flex h-[28px] w-full items-center gap-2 rounded-[4px] text-left ws-nav-row",
+					"flex h-[28px] w-full items-center gap-2 rounded-[6px] text-left ws-nav-row",
 					ROW_INDENT_CLASS[indent],
 					closable || showKillAction ? "group-focus-within:pr-[54px] group-hover:pr-[54px]" : "group-focus-within:pr-8 group-hover:pr-8",
 					state !== "online" && "opacity-60",

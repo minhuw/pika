@@ -53,7 +53,7 @@ export interface ActivityRailProps {
 }
 
 const RAIL_DOMAIN_BUTTON =
-	"group/rail relative flex size-10 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+	"group/rail relative flex size-10 items-center justify-center rounded-[8px] text-muted transition-[background-color,color,scale] duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink active:scale-[var(--scale-press)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent motion-reduce:transition-none";
 
 const RAIL_DOMAIN_ACTIVE = "bg-[var(--ws-active,var(--color-hover))] text-ink";
 

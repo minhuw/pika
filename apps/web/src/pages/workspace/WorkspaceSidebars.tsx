@@ -247,6 +247,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 				name="rail"
 				label="Resize sidebar"
 				side="left"
+				subtle
 				value={layout.rail}
 				min={LAYOUT_BOUNDS.rail[0]}
 				max={LAYOUT_BOUNDS.rail[1]}

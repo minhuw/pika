@@ -848,7 +848,7 @@ export function ComposerDock({
 	return (
 		<div
 			ref={dockWrapRef}
-			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[780px]", className)}
+			className={cx("relative mx-auto w-full", compact ? "max-w-[680px]" : "max-w-[720px]", className)}
 			onKeyDown={handleDockKeyDown}
 			data-composer-dock=""
 		>
@@ -912,7 +912,7 @@ export function ComposerDock({
 					}
 				}}
 				className={cx(
-					"surface-composer rounded-[12px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25",
+					"surface-composer rounded-[14px] border border-line-strong bg-raised shadow-[var(--shadow-composer,var(--shadow-hud))] transition-colors duration-[120ms] focus-within:border-ink/25",
 					dragActive && "ring-2 ring-accent/40",
 				)}
 				data-composer-frame=""

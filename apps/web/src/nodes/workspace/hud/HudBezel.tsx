@@ -383,13 +383,17 @@ export function ContextTelemetryTrigger({
 	};
 
 	const rightBtnClass = "gap-1 font-mono text-[11px] text-muted tnum";
+	const hudActive = running || compacting || activePanel !== null || toolErrors > 0 || contextMap.pct >= 75;
 
 	return (
 		<div
 			ref={wrapRef}
 			data-hud-bezel=""
 			data-hud-telemetry-wrap=""
-			className="relative flex h-[30px] items-center justify-between gap-2 rounded-t-[11px] border-b border-line/70 bg-soft/45 px-2.5 font-sans text-[11px] text-muted select-none"
+			className={cx(
+				"group/hud relative flex h-[26px] items-center justify-between gap-2 rounded-t-[13px] border-b border-line/60 bg-sidebar/35 px-3 font-sans text-[11px] text-muted transition-opacity duration-[150ms] select-none hover:opacity-100 focus-within:opacity-100",
+				hudActive ? "opacity-100" : "opacity-60",
+			)}
 		>
 			<button {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
 				<span className="inline-flex items-center gap-1.5">
@@ -397,17 +401,17 @@ export function ContextTelemetryTrigger({
 						<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
 						<polyline
 							fill="none"
-							stroke={spark.hasData ? "var(--color-ink)" : "var(--color-subtle)"}
-							strokeOpacity={spark.hasData ? 0.85 : 0.35}
-							strokeWidth={1.35}
+							stroke={spark.hasData ? "var(--color-muted)" : "var(--color-subtle)"}
+							strokeOpacity={spark.hasData ? 0.8 : 0.35}
+							strokeWidth={1.3}
 							strokeLinecap="round"
 							strokeLinejoin="round"
 							points={spark.points}
 						/>
-						<circle cx={spark.lastX} cy={spark.lastY} r={2} fill={running || spark.hasData ? "var(--color-blue)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 1 : 0.4} />
+						<circle cx={spark.lastX} cy={spark.lastY} r={1.85} fill={running ? "var(--color-blue)" : "var(--color-subtle)"} opacity={spark.hasData || running ? 0.9 : 0.4} />
 					</svg>
 					<span className="font-mono text-[11px] tnum">
-						<span className="font-medium text-ink" data-hud-tps="">
+						<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tps="">
 							{liveTps ?? "—"}
 						</span>{" "}
 						<span className="text-subtle">tok/s</span>
@@ -418,7 +422,7 @@ export function ContextTelemetryTrigger({
 				</span>
 			</button>
 
-			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
+			<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
 			<button
 				{...triggerProps(
@@ -438,7 +442,7 @@ export function ContextTelemetryTrigger({
 					</>
 				) : (
 					<>
-						<span className="relative flex h-[4px] w-full max-w-[116px] min-w-[44px] gap-[1px] overflow-hidden rounded-full bg-line/80">
+						<span className="relative flex h-[3.5px] w-full max-w-[112px] min-w-[44px] gap-[1px] overflow-hidden rounded-full bg-line/70">
 							{contextMap.segments.map((seg) => (
 								<span
 									key={seg.key}
@@ -456,12 +460,12 @@ export function ContextTelemetryTrigger({
 				)}
 			</button>
 
-			<span className="h-3 w-px shrink-0 bg-line" aria-hidden="true" />
+			<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
 			<div className="flex shrink-0 items-center gap-0.5">
 				<button {...triggerProps("tools", "Inspect tool call count and execution latency", rightBtnClass)} data-hud-tools-trigger="">
 					<WrenchToolIcon size={11} />
-					<span className="font-medium text-ink" data-hud-tool-count="">
+					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tool-count="">
 						{toolCalls}
 					</span>
 					{toolDurationMs > 0 && (
@@ -478,14 +482,14 @@ export function ContextTelemetryTrigger({
 
 				<button {...triggerProps("tokens", "Inspect session token breakdown", rightBtnClass)} data-hud-tokens-trigger="">
 					<CubeTokensIcon size={11} />
-					<span className="font-medium text-ink" data-hud-total-tokens="">
+					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-total-tokens="">
 						{usageStats ? fmtTok(usageStats.totalTok) : "—"}
 					</span>
 				</button>
 
 				<button {...triggerProps("cost", "Inspect session cost breakdown", rightBtnClass)} data-hud-cost-trigger="">
 					<ReceiptCostIcon size={11} />
-					<span className="font-medium text-ink" data-hud-cost="">
+					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-cost="">
 						{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
 					</span>
 				</button>

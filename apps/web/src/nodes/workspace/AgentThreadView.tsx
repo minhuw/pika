@@ -1614,7 +1614,7 @@ export function AgentThreadTranscriptBody({
 					className={isConversation ? "shrink-0 px-5 pb-2" : "shrink-0 border-b border-line bg-red/5 px-5 py-2.5"}
 					{...(isConversation ? { "data-conversation-interrupted": "" } : { "data-agent-interrupted": "" })}
 				>
-					<div className={cx("mx-auto w-full", isConversation ? "max-w-[760px]" : "max-w-[780px]")}>
+					<div className={cx("mx-auto w-full", isConversation ? "max-w-[720px]" : "max-w-[720px]")}>
 						<Callout tone="red" title={isConversation ? "Conversation worker exited unexpectedly" : "Agent worker exited unexpectedly (interrupted)"}>
 							<div className={cx("flex flex-wrap items-center justify-between gap-2", isConversation ? "text-[13px]" : "text-[12.5px]")}>
 								<span>
@@ -1646,19 +1646,26 @@ export function AgentThreadTranscriptBody({
 
 			<div className="relative flex min-h-0 flex-1">
 				<div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
+					{!compact && (
+						<div
+							aria-hidden="true"
+							data-stream-fade-top=""
+							className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-5 bg-gradient-to-b from-[var(--ws-inset,var(--color-page))] to-transparent"
+						/>
+					)}
 					<div
 						ref={scrollRef}
 						className={cx(
 							"min-h-0 flex-1 overflow-y-auto select-text",
 							isConversation
-								? "px-5 py-4"
+								? "px-5 pt-5 pb-8"
 								: compact
 									? "px-3 py-3"
-									: cx("py-4 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
+									: cx("pt-6 pb-10 pl-5 duration-[180ms] ease-(--ease-standard) motion-reduce:transition-none lg:transition-[padding-right]", effectiveHighlightsOpen ? "inspector-safe-stream" : "pr-5"),
 						)}
 						{...(isConversation ? { "data-conversation-stream": "" } : { "data-agent-stream": "" })}
 					>
-						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[740px] gap-2.5" : compact ? "gap-2" : "max-w-[780px] gap-2.5")}>
+						<div ref={contentRef} className={cx("mx-auto flex w-full flex-col", isConversation ? "max-w-[720px] gap-2.5" : compact ? "gap-2" : "max-w-[720px] gap-3")}>
 							{thread?.hasMoreBefore && entries.length > 0 && onLoadMore && (
 								<LoadEarlierEntriesButton
 									disabled={!connected || loadingMore}
@@ -1711,6 +1718,13 @@ export function AgentThreadTranscriptBody({
 							{notices.map((n) => <Callout key={n.id} tone={n.tone === "error" ? "red" : undefined} title={n.title}>{n.message}</Callout>)}
 						</div>
 					</div>
+					{!compact && (
+						<div
+							aria-hidden="true"
+							data-stream-fade-bottom=""
+							className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] h-8 bg-gradient-to-t from-[var(--ws-inset,var(--color-page))] to-transparent"
+						/>
+					)}
 					<JumpToBottomChip visible={isDetached} hasUnread={hasUnread} onClick={() => scrollToBottom()} />
 				</div>
 				{renderInspector && !compact && !isConversation && (
@@ -1882,19 +1896,19 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							</>
 						) : (
 							<div
-								className="min-h-0 flex-1 overflow-y-auto px-5 py-4 select-text"
+								className="min-h-0 flex-1 overflow-y-auto px-5 pt-6 pb-10 select-text"
 								{...(isConversation ? { "data-conversation-stream": "" } : {})}
 							>
-								<div className={cx("mx-auto flex w-full flex-col gap-2.5", isConversation ? "max-w-[740px]" : "max-w-[780px]")}>
+								<div className="mx-auto flex w-full max-w-[720px] flex-col gap-3">
 									{draft?.content}
 								</div>
 							</div>
 						)}
 					</div>
 
-					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-2 pb-4")}>
+					<div className={cx("shrink-0 bg-[var(--ws-inset,var(--color-page))]", compact ? "px-3 pt-1.5 pb-3" : "px-5 pt-1 pb-5")}>
 						{activeError && (
-							<div className={cx("mx-auto mb-2 w-full", isConversation ? "max-w-[760px]" : !compact && "max-w-[780px]")}>
+							<div className={cx("mx-auto mb-2 w-full", !compact && "max-w-[720px]")}>
 								<ComposerAlertBanner
 									message={activeError}
 									onDismiss={clearActiveError}

@@ -152,10 +152,10 @@ export function WorkspaceTopStrip({
 	return (
 		<header
 			className={cx(
-				"flex h-11 shrink-0 items-center gap-1.5 pr-3",
+				"flex h-11 shrink-0 items-center gap-1.5 pr-3.5",
 				inShellTitlebar
 					? "border-b border-transparent bg-transparent pl-7"
-					: "border-b border-line bg-[var(--ws-inset,var(--color-page))] pl-3",
+					: "border-b border-line bg-[var(--ws-inset,var(--color-page))] pl-4",
 			)}
 			data-workspace-bar=""
 			data-borderless={borderless ? "true" : "false"}
@@ -267,14 +267,22 @@ export function WorkspaceTopStrip({
 				)}
 
 				{domain === "agents" && onSelectMajorMode && (
-					<ModeArcSwitcher
-						mode={majorMode}
-						onSelectMode={onSelectMajorMode}
-						className="rounded-[6px] px-2"
-						{...(modeActivity ? { activity: modeActivity } : {})}
-						{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
-						{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}
-					/>
+					<>
+						{(renderQuickOpen || Boolean(codeTerminal) || Boolean(studioActions)) && (
+							<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
+						)}
+						<ModeArcSwitcher
+							mode={majorMode}
+							onSelectMode={onSelectMajorMode}
+							className="rounded-[7px] border border-line bg-sidebar/70 px-2.5 hover:border-line-strong"
+							{...(modeActivity ? { activity: modeActivity } : {})}
+							{...(modeSwitcherOpen !== undefined ? { open: modeSwitcherOpen } : {})}
+							{...(onModeSwitcherOpenChange ? { onOpenChange: onModeSwitcherOpenChange } : {})}
+						/>
+						{(Boolean(highlights) || Boolean(companion) || Boolean(overflowMenu)) && (
+							<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
+						)}
+					</>
 				)}
 
 				{domain === "agents" && majorMode !== "agent" && companion && (

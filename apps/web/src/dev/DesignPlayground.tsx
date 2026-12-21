@@ -1460,7 +1460,7 @@ export function DesignPlayground() {
 
 					{sidebarOpen && domain !== "fleet" && (
 						<aside
-							className="flex w-[240px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
+							className="flex w-[264px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
 							aria-label={domain === "bots" ? "Bots" : "Agents"}
 						>
 							{domain === "bots" ? (
@@ -1497,13 +1497,14 @@ export function DesignPlayground() {
 						</aside>
 					)}
 
-					<div
-						ref={stageRef}
-						className={cx(
-							"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-							sidebarOpen && domain !== "fleet" && "border-l border-[var(--ws-line,var(--color-line))]",
-						)}
-					>
+					<div className={cx("flex min-h-0 min-w-0 flex-1 flex-col", sidebarOpen && domain !== "fleet" ? "md:py-2 md:pr-2 md:pl-0" : "md:p-2")}>
+						<div
+							ref={stageRef}
+							className={cx(
+								"ws-inset-sheet flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[10px] md:border md:border-[var(--ws-line,var(--color-line))]",
+								sidebarOpen && domain !== "fleet" && "max-md:border-l max-md:border-[var(--ws-line,var(--color-line))]",
+							)}
+						>
 						{domain === "bots" ? (
 							<BotsCanvas
 								bots={botsList}
@@ -1637,6 +1638,7 @@ export function DesignPlayground() {
 								</div>
 							</>
 						)}
+						</div>
 					</div>
 					{settingsSection && (
 						<ClientSettingsView
