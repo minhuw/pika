@@ -1,12 +1,14 @@
 import { fireEvent, render } from "@testing-library/react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { StrictMode, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NodeChannel } from "../src/nodes/channel";
 import { changeMode, ChangesStore, diffSpec, groupChanges } from "../src/nodes/changes";
 import type { GitStatus, GitStatusEntry } from "../src/nodes/contract";
 import { EditorStore, type DiffTab } from "../src/nodes/editor";
-import { ChangesPanel, EditorTabBody, useChanges } from "../src/nodes/FilePanel";
+import { ChangesPanel, EditorTabBody, Explorer, useChanges } from "../src/nodes/FilePanel";
 import { NodeFiles } from "../src/nodes/files";
+import { loadLayout } from "../src/nodes/layout";
+import { EMPTY_EDITORS_SNAPSHOT, usePlaceChanges } from "../src/pages/workspace/useNodeWorkspaceHooks";
 import { FakeFs } from "./support/fakeFs";
 import { FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import { DEFAULT_HOME, pinFakeNode, waitUntil } from "./support/workspace";
@@ -262,5 +264,45 @@ describe("the Changes list", () => {
 		expect([renamed.q("[data-diff-empty]")!.textContent, renamed.q("[data-diff-labels]")!.textContent]).toEqual([
 			"Renamed from /repo/old.ts, with the same content.", "HEAD → Index, renamed from /repo/old.ts",
 		]);
+	});
+
+	it("loads Explorer and usePlaceChanges under React StrictMode without getting stuck on Loading", async () => {
+		fs.put("/repo/README.md", "# hello\n");
+		fs.put("/repo/src/index.ts", "export const x = 1;\n");
+		fs.status = status([entry("README.md", ".", "M", { indexHash: "1" })]);
+		const store = openStore();
+
+		function PlaceChangesProbe() {
+			const layout = { ...loadLayout(), domain: "agents" as const, majorMode: "code" as const, railOpen: true, sidebar: "changes" as const };
+			const { changesView } = usePlaceChanges({
+				readyFiles: files,
+				editors: store,
+				root: "/repo",
+				domain: "agents",
+				layout,
+				editorSnapshot: EMPTY_EDITORS_SNAPSHOT,
+				resolvedBoundAgentId: undefined,
+			});
+			return <ChangesPanel connected root="/repo" view={changesView} home={DEFAULT_HOME} onOpen={() => {}} onRefresh={() => {}} />;
+		}
+
+		const { container } = render(
+			<StrictMode>
+				<Explorer
+					files={files}
+					home={DEFAULT_HOME}
+					root="/repo"
+					roots={[{ path: "/repo", label: "repo" }]}
+					onRoot={() => {}}
+					hidden={false}
+					onHidden={() => {}}
+					onOpenFile={() => {}}
+				/>
+				<PlaceChangesProbe />
+			</StrictMode>,
+		);
+
+		await waitUntil(() => container.querySelector("[data-tree-entry='/repo/README.md']") !== null, "Explorer loaded in StrictMode");
+		await waitUntil(() => container.querySelector("[data-change='/repo/README.md']") !== null, "Changes loaded in StrictMode");
 	});
 });

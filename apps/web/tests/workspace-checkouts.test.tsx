@@ -2,14 +2,14 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { Route, Routes } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { NodesClient } from "../src/nodes/client";
-import type { Checkout, ClientMessage, NodeMessage, TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, Checkout, ClientMessage, NodeMessage, TerminalInfo } from "../src/nodes/contract";
 import { placeKey } from "../src/nodes/workspace/places";
 import { WORKSPACE_KEY_PREFIX } from "../src/nodes/workspace/store";
 import { NodesClientFactory, WorkspacePage } from "../src/pages/Workspace";
 import { fakeKey, gitCheckout, placed, worktree } from "./support/checkouts";
 import { FakeNode, nodeCrypto, settle, socketTo } from "./support/fakeNode";
 import { renderWithApi } from "./support/render";
-import { DEFAULT_HOME, jsonResponse, makeTerminal, pinFakeNode, reply, replyError, wireFakeNodeRpc } from "./support/workspace";
+import { DEFAULT_HOME, jsonResponse, makeAgent, makeTerminal, pinFakeNode, reply, replyError, wireFakeNodeRpc } from "./support/workspace";
 
 beforeAll(() => { vi.stubGlobal("crypto", nodeCrypto); Element.prototype.scrollIntoView = () => {}; });
 
@@ -43,11 +43,13 @@ describe("Deck on checkouts", () => {
 
 	afterEach(() => { client?.dispose(); client = undefined; });
 
-	async function open(opts: { repo?: Checkout; terminals?: TerminalInfo[]; capabilities?: string[]; onMessage?: (msg: ClientMessage, fake: FakeNode) => boolean | undefined } = {}) {
+	async function open(opts: { repo?: Checkout; checkouts?: Checkout[]; agents?: AgentInfo[]; terminals?: TerminalInfo[]; capabilities?: string[]; onMessage?: (msg: ClientMessage, fake: FakeNode) => boolean | undefined } = {}) {
 		const [repo, server] = [opts.repo ?? baseRepo(), deckServer()];
+		const checkouts = opts.checkouts ?? [repo];
 		node = await FakeNode.create("node-1");
 		wireFakeNodeRpc(node, {
-			home: DEFAULT_HOME, capabilities: ["terminal", "files", ...(opts.capabilities ?? [])], checkouts: [repo],
+			home: DEFAULT_HOME, capabilities: ["terminal", "files", ...(opts.capabilities ?? [])], checkouts,
+			...(opts.agents ? { agents: opts.agents } : {}),
 			terminals: opts.terminals ?? [shell("t1", placed(repo, repo.path)), shell("t2", { cwd: "/srv" })],
 			onMessage: (msg, fake) => opts.onMessage?.(msg, fake) === true || msg.type === "fs.list" || msg.type === "git.status",
 		});
@@ -226,5 +228,139 @@ describe("Deck on checkouts", () => {
 		fireEvent.click(q("[data-undo]")!);
 		await waitRec("checkout.unhide", 1);
 		await waitFor(() => expect(q("[data-project-heading]")).not.toBeNull());
+	});
+
+	it("archives idle threads with the checkout so a removed project does not reappear, and Undo restores both", async () => {
+		const repo = baseRepo();
+		const idleThread = makeAgent("ag-idle", {
+			name: "Check assistant availability",
+			cwd: repo.path,
+			runState: "idle",
+			checkoutId: repo.id,
+			worktreePath: repo.path,
+			projectKey: `repo:${repo.repository}`,
+			projectName: "repo",
+			projectRoot: repo.path,
+		});
+		const hidden: string[] = [];
+		const archivedCalls: Array<{ agentId: string; archived: boolean }> = [];
+		await open({
+			repo,
+			capabilities: ["agent"],
+			agents: [idleThread],
+			onMessage: (msg, fake) => {
+				if (msg.type === "checkout.hide") return hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true;
+				if (msg.type === "checkout.unhide") return reply(fake, msg.id, { checkout: repo }), true;
+				if (msg.type === "agent.archive") {
+					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
+					return reply(fake, msg.id, { agent: { ...idleThread, archived: msg.archived } }), true;
+				}
+			},
+		});
+		expect(q("[data-agent-row='agent:ag-idle']")).not.toBeNull();
+
+		openMenu(q("[data-project-heading]")!, "data-project-menu", "hide");
+		await waitFor(() => expect(hidden).toEqual([repo.id]));
+		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-idle", archived: true }]));
+		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
+		expect(q("[data-agent-row='agent:ag-idle']")).toBeNull();
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 thread");
+
+		fireEvent.click(q("[data-undo]")!);
+		await waitRec("checkout.unhide", 1);
+		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-idle", archived: true }, { agentId: "ag-idle", archived: false }]));
+		await waitFor(() => expect(q("[data-project-heading]")).not.toBeNull());
+		await waitFor(() => expect(q("[data-agent-row='agent:ag-idle']")).not.toBeNull());
+	});
+
+	it("confirms before removing a project with an active thread, then archives on confirm with Undo", async () => {
+		const repo = baseRepo();
+		const runningThread = makeAgent("ag-run", {
+			name: "Refactor router",
+			cwd: repo.path,
+			runState: "running",
+			checkoutId: repo.id,
+			worktreePath: repo.path,
+			projectKey: `repo:${repo.repository}`,
+			projectName: "repo",
+			projectRoot: repo.path,
+		});
+		const hidden: string[] = [];
+		const archivedCalls: Array<{ agentId: string; archived: boolean }> = [];
+		await open({
+			repo,
+			capabilities: ["agent"],
+			agents: [runningThread],
+			onMessage: (msg, fake) => {
+				if (msg.type === "checkout.hide") return hidden.push(msg.checkoutId), reply(fake, msg.id, {}), true;
+				if (msg.type === "checkout.unhide") return reply(fake, msg.id, { checkout: repo }), true;
+				if (msg.type === "agent.archive") {
+					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
+					return reply(fake, msg.id, { agent: { ...runningThread, archived: msg.archived } }), true;
+				}
+			},
+		});
+
+		openMenu(q("[data-project-heading]")!, "data-project-menu", "hide");
+		const dialog = await waitFor(() => {
+			const el = q("[data-dialog='remove-project']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		expect(hidden).toEqual([]);
+		expect(archivedCalls).toEqual([]);
+		expect(dialog.textContent).toContain("1 thread is currently running or waiting for approval");
+
+		fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+		await waitFor(() => expect(q("[data-dialog='remove-project']")).toBeNull());
+		expect(q("[data-project-heading]")).not.toBeNull();
+
+		openMenu(q("[data-project-heading]")!, "data-project-menu", "hide");
+		const confirmDialog = await waitFor(() => {
+			const el = q("[data-dialog='remove-project']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		fireEvent.click(confirmDialog.querySelector("[data-confirm]")!);
+		await waitFor(() => expect(hidden).toEqual([repo.id]));
+		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-run", archived: true }]));
+		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed repo from Workspace and archived 1 thread");
+	});
+
+	it("lets a checkout-less canonical project be removed from Workspace by archiving its threads, with Undo", async () => {
+		const repo = baseRepo();
+		const orphanThread = makeAgent("ag-orphan", {
+			name: "Check assistant availability",
+			cwd: `${DEFAULT_HOME}/tokenzhang.com`,
+			runState: "idle",
+			projectKey: "repo:https://github.com/me/tokenzhang.com",
+			projectName: "tokenzhang.com",
+			projectRoot: `${DEFAULT_HOME}/tokenzhang.com`,
+		});
+		const archivedCalls: Array<{ agentId: string; archived: boolean }> = [];
+		await open({
+			repo,
+			checkouts: [],
+			capabilities: ["agent"],
+			agents: [orphanThread],
+			terminals: [],
+			onMessage: (msg, fake) => {
+				if (msg.type === "agent.archive") {
+					archivedCalls.push({ agentId: msg.agentId, archived: msg.archived });
+					return reply(fake, msg.id, { agent: { ...orphanThread, archived: msg.archived } }), true;
+				}
+			},
+		});
+		expect(q("[data-project-name]")!.textContent).toBe("tokenzhang.com");
+
+		openMenu(q("[data-project-heading]")!, "data-canonical-project-menu", "remove");
+		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-orphan", archived: true }]));
+		await waitFor(() => expect(q("[data-project-heading]")).toBeNull());
+		expect(q("[data-undo-notice]")!.textContent).toContain("Removed tokenzhang.com from Workspace and archived 1 thread");
+
+		fireEvent.click(q("[data-undo]")!);
+		await waitFor(() => expect(archivedCalls).toEqual([{ agentId: "ag-orphan", archived: true }, { agentId: "ag-orphan", archived: false }]));
+		await waitFor(() => expect(q("[data-project-name]")?.textContent).toBe("tokenzhang.com"));
 	});
 });

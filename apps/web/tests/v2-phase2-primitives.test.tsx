@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PortalContainer } from "../src/components/ui-shadcn/portal";
-import { ARC_HOLD_THRESHOLD_MS, ARC_MODE_ORDER, type ModeActivityMap, ModeArcSwitcher } from "../src/nodes/chrome/ModeArcSwitcher";
+import { ARC_HOLD_THRESHOLD_MS, ARC_MODE_ORDER, CTRL_HOLD_THRESHOLD_MS, type ModeActivityMap, ModeArcSwitcher } from "../src/nodes/chrome/ModeArcSwitcher";
 import { LIMITS } from "../src/nodes/contract";
 import { CompanionAgentPane, type CompanionSessionOption, DEFAULT_COMPANION_WIDTH } from "../src/nodes/workspace/CompanionAgentPane";
 import { computeDiffHunks, formatReviewCommentsPrompt, type ReviewComment, revertSingleHunk } from "../src/nodes/workspace/reviewComments";
@@ -47,7 +47,7 @@ describe("ModeArcSwitcher", () => {
 		expect(otherDot?.className).toContain("bg-yellow-glyph");
 	});
 
-	it("opens via quick click, renders 5 pure iconic cards in left-to-right arc order with zero subtitle/emoji clutter", () => {
+	it("opens via quick click as a compact centered arc fan (no full-screen blur) with 1–5 keycap badges", () => {
 		const onSelectMode = vi.fn();
 		render(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} activity={{ browser: { active: true, tone: "accent" }, desktop: { active: true, tone: "ok" } }} />);
 
@@ -59,18 +59,20 @@ describe("ModeArcSwitcher", () => {
 		expect(trigger.getAttribute("aria-expanded")).toBe("true");
 		const overlay = overlayEl()!;
 		expect(overlay).not.toBeNull();
+		expect(overlay.style.backdropFilter).toBe("");
+		expect(overlay.getAttribute("aria-modal")).toBeNull();
 		expect(onSelectMode).not.toHaveBeenCalled();
 
 		const cards = Array.from(overlay.querySelectorAll<HTMLButtonElement>("[data-major-mode]"));
 		expect(cards.map((c) => c.dataset.majorMode)).toEqual([...ARC_MODE_ORDER]);
-		expect(cards.map((c) => c.textContent)).toEqual(["Browser", "Code", "Agent", "Write", "Desktop"]);
-		expect(overlay.textContent).toBe("BrowserCodeAgentWriteDesktop");
+		expect(cards.map((c) => c.dataset.modeHotkey)).toEqual(["1", "2", "3", "4", "5"]);
+		expect(cards.map((c) => c.textContent)).toEqual(["1Browser", "2Code", "3Agent", "4Write", "5Desktop"]);
 		expect(overlay.textContent).not.toMatch(/idle|ctx|enter|release|active|mode/i);
 		expect(overlay.textContent).not.toMatch(FORBIDDEN_GLYPHS);
 
 		expect([cards[2]?.dataset.arcFocused, cards[2]?.dataset.arcCurrent]).toEqual(["true", "true"]);
-		expect(cards[2]?.style.transform).toContain("scale(1.14)");
-		expect(cards[2]?.style.transform).toContain("translateY(-16px)");
+		expect(cards[2]?.style.transform).toContain("scale(1.08)");
+		expect(cards[2]?.style.transform).toContain("translateY(-10px)");
 
 		expect(q('[data-mode-activity-dot="browser"]', cards[0]!)).not.toBeNull();
 		expect(q("[data-mode-activity-dot]", cards[1]!)).toBeNull();
@@ -82,17 +84,22 @@ describe("ModeArcSwitcher", () => {
 		expect(overlayEl()).toBeNull();
 	});
 
-	it("tracks left/right pointer sweep magnetically and cancels on backdrop click", () => {
+	it("ignores passive background mouse movement, updates focus on direct card hover, and cancels on outside click", () => {
 		const onSelectMode = vi.fn();
 		render(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} />);
 		fireEvent.click(triggerEl());
 		mockArcRowRect(500, 100);
 		const overlay = overlayEl()!;
 
-		for (const [clientX, mode] of [[140, "browser"], [250, "code"], [560, "desktop"]] as const) {
+		// Passive pointermove on window while not dragging must not hijack focus away from Agent.
+		for (const clientX of [140, 250, 560]) {
 			fireEvent.pointerMove(window, { clientX });
-			expect(isFocused(mode, overlay)).toBe("true");
+			expect(isFocused("agent", overlay)).toBe("true");
 		}
+		// Hovering a specific card updates focus cleanly.
+		fireEvent.pointerEnter(q('[data-major-mode="code"]', overlay)!);
+		expect(isFocused("code", overlay)).toBe("true");
+
 		fireEvent.click(overlay);
 		expect(onSelectMode).not.toHaveBeenCalled();
 		expect(overlayEl()).toBeNull();
@@ -212,9 +219,81 @@ describe("ModeArcSwitcher", () => {
 			const overlay = overlayEl(portalRoot)!;
 			expect(overlay).not.toBeNull();
 			const writeCard = q<HTMLButtonElement>('[data-major-mode="writing"]', overlay)!;
-			expect([writeCard.dataset.arcFocused, writeCard.style.transition]).toEqual(["true", "none"]);
+			expect([writeCard.dataset.arcFocused, writeCard.dataset.modeHotkey, writeCard.style.transition]).toEqual(["true", "4", "none"]);
 		} finally {
 			portalRoot.remove();
+		}
+	});
+
+	it("opens on solo Ctrl hold (>=250ms), switches on 1–5 or arrow+release, and never hijacks Ctrl+C or modal dialogs", () => {
+		vi.useFakeTimers();
+		const onSelectMode = vi.fn();
+		render(<ModeArcSwitcher mode="agent" onSelectMode={onSelectMode} />);
+
+		// Quick Ctrl+C (<250ms) cancels the hold timer and never opens the switcher.
+		fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+		advance(100);
+		fireEvent.keyDown(window, { key: "c", code: "KeyC", ctrlKey: true });
+		advance(CTRL_HOLD_THRESHOLD_MS + 50);
+		expect(overlayEl()).toBeNull();
+		fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+
+		// Solo Ctrl hold >=250ms opens the compact bar; pressing 2 while holding Ctrl commits Code immediately.
+		fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+		advance(CTRL_HOLD_THRESHOLD_MS - 10);
+		expect(overlayEl()).toBeNull();
+		advance(20);
+		expect(overlayEl()).not.toBeNull();
+		fireEvent.keyDown(window, { key: "2", code: "Digit2", ctrlKey: true });
+		expect(onSelectMode).toHaveBeenCalledTimes(1);
+		expect(onSelectMode).toHaveBeenCalledWith("code");
+		expect(overlayEl()).toBeNull();
+		fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+
+		// Solo Ctrl hold -> release without choosing dismisses without switching.
+		onSelectMode.mockClear();
+		fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+		advance(CTRL_HOLD_THRESHOLD_MS + 10);
+		expect(overlayEl()).not.toBeNull();
+		fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+		expect(onSelectMode).not.toHaveBeenCalled();
+		expect(overlayEl()).toBeNull();
+
+		// Solo Ctrl hold -> ArrowRight -> release commits the focused mode (writing).
+		fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+		advance(CTRL_HOLD_THRESHOLD_MS + 10);
+		expect(overlayEl()).not.toBeNull();
+		fireEvent.keyDown(window, { key: "ArrowRight", ctrlKey: true });
+		expect(isFocused("writing")).toBe("true");
+		fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+		expect(onSelectMode).toHaveBeenCalledWith("writing");
+		expect(overlayEl()).toBeNull();
+
+		// Slow Ctrl+C after 250ms closes the bar without preventing the keystroke from reaching terminals/editors.
+		onSelectMode.mockClear();
+		fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+		advance(CTRL_HOLD_THRESHOLD_MS + 10);
+		expect(overlayEl()).not.toBeNull();
+		const ctrlC = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, cancelable: true });
+		act(() => {
+			window.dispatchEvent(ctrlC);
+		});
+		expect(ctrlC.defaultPrevented).toBe(false);
+		expect(overlayEl()).toBeNull();
+		expect(onSelectMode).not.toHaveBeenCalled();
+		fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+
+		// Does not open when an aria-modal dialog is active.
+		const modal = document.createElement("div");
+		modal.setAttribute("aria-modal", "true");
+		document.body.appendChild(modal);
+		try {
+			fireEvent.keyDown(window, { key: "Control", ctrlKey: true });
+			advance(CTRL_HOLD_THRESHOLD_MS + 50);
+			expect(overlayEl()).toBeNull();
+			fireEvent.keyUp(window, { key: "Control", ctrlKey: false });
+		} finally {
+			modal.remove();
 		}
 	});
 });

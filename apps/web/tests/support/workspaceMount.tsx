@@ -134,6 +134,7 @@ export function makeRailOps(calls: RailOpCalls, capabilities: readonly string[])
 		checkoutSettings: rec("checkoutSettings"),
 		keepCheckout: rec("keepCheckout"),
 		hideCheckout: rec("hideCheckout"),
+		removeProject: rec("removeProject"),
 		removeWorktree: rec("removeWorktree"),
 		repair: rec("repair"),
 	};

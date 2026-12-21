@@ -35,6 +35,12 @@ export interface RemovingWorktreeTarget {
 	worktree: RailWorktree;
 }
 
+export interface RemovingProjectTarget {
+	label: string;
+	checkouts: ReadonlyArray<{ node: string; checkout: Checkout }>;
+	agents: ReadonlyArray<{ node: string; agent: AgentInfo }>;
+}
+
 export interface WorkspaceShellSnapshot {
 	readonly layout: NodesLayout;
 	readonly domain: ShellDomain;
@@ -49,6 +55,7 @@ export interface WorkspaceShellSnapshot {
 	readonly addNodeOpen: boolean;
 	readonly creatingWorktree: { node: string; checkoutId: string } | null;
 	readonly removingWorktree: RemovingWorktreeTarget | null;
+	readonly removingProject: RemovingProjectTarget | null;
 	readonly editingSettings: { node: string; checkoutId: string } | null;
 	readonly spawningAgent: { node: string; place: string } | null;
 	readonly clientSettingsSection: ClientSettingsSection | null;
@@ -107,6 +114,7 @@ export class WorkspaceShellStore {
 			addNodeOpen: false,
 			creatingWorktree: null,
 			removingWorktree: null,
+			removingProject: null,
 			editingSettings: null,
 			spawningAgent: null,
 			clientSettingsSection: null,
@@ -173,6 +181,7 @@ export class WorkspaceShellStore {
 	setAddNodeOpen = (addNodeOpen: boolean): void => this.patch({ addNodeOpen });
 	setCreatingWorktree = (creatingWorktree: { node: string; checkoutId: string } | null): void => this.patch({ creatingWorktree });
 	setRemovingWorktree = (removingWorktree: RemovingWorktreeTarget | null): void => this.patch({ removingWorktree });
+	setRemovingProject = (removingProject: RemovingProjectTarget | null): void => this.patch({ removingProject });
 	setEditingSettings = (editingSettings: { node: string; checkoutId: string } | null): void => this.patch({ editingSettings });
 	setSpawningAgent = (spawningAgent: { node: string; place: string } | null): void => this.patch({ spawningAgent });
 	setDeletingAgent = (deletingAgent: { node: string; agent: AgentInfo } | null): void => this.patch({ deletingAgent });
@@ -240,6 +249,10 @@ export const agentWorkspaceUrl = (node: string, agentId: string): string => work
 
 export const isAgentRunning = (runState: AgentInfo["runState"] | undefined): boolean =>
 	runState === "running" || runState === "waiting_approval" || runState === "queued";
+
+/** Whether an agent is actively running, awaiting input, or owns live background subtasks. */
+export const isAgentActiveForRemoval = (agent: AgentInfo): boolean =>
+	isAgentRunning(agent.runState) || agent.pendingRequests.length > 0 || (agent.activeDescendants ?? 0) > 0;
 
 export const resolvePromotedPlace = (createWorktreeBranch: string | undefined, daemonPlace: string, fallbackPlace: string): string =>
 	createWorktreeBranch ? fallbackPlace : daemonPlace !== OTHER ? daemonPlace : fallbackPlace;

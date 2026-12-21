@@ -798,6 +798,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 						refreshWorkspaces={serverWorkspaces.refreshWorkspaces}
 						workspaceSyncSeqRef={serverWorkspaces.workspaceSyncSeqRef}
 						setAgentWorkspaceOverrides={serverWorkspaces.setAgentWorkspaceOverrides}
+						onConfirmRemoveProject={terminalCtrl.executeRemoveProject}
 					/>
 				}
 			>

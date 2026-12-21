@@ -44,15 +44,17 @@ export function pruneCodeEditorModels(scope: string, open: ReadonlySet<string>):
 
 const noop = () => () => {};
 const EMPTY_TREE: TreeSnapshot = { root: "", expanded: new Set(), dirs: new Map() };
+const getEmptyTree = (): TreeSnapshot => EMPTY_TREE;
 
 function useTree(tree: FileTree | undefined): TreeSnapshot {
-	return useSyncExternalStore(tree?.subscribe ?? noop, tree?.getSnapshot ?? (() => EMPTY_TREE));
+	return useSyncExternalStore(tree?.subscribe ?? noop, tree?.getSnapshot ?? getEmptyTree);
 }
 
 const LOADING_CHANGES: ChangesSnapshot = { status: "loading" };
+const getLoadingChanges = (): ChangesSnapshot => LOADING_CHANGES;
 
 export function useChanges(changes: ChangesStore | undefined): ChangesSnapshot {
-	return useSyncExternalStore(changes?.subscribe ?? noop, changes?.getSnapshot ?? (() => LOADING_CHANGES));
+	return useSyncExternalStore(changes?.subscribe ?? noop, changes?.getSnapshot ?? getLoadingChanges);
 }
 
 export function usePageVisible(): boolean {
@@ -93,13 +95,26 @@ export interface ExplorerProps {
 export function Explorer(props: ExplorerProps) {
 	const { files, root, hidden } = props;
 	const expandedRef = useRef<{ root: string; dirs: ReadonlySet<string> }>({ root, dirs: new Set() });
-	const tree = useMemo(
-		() => (files ? new FileTree(files, root, expandedRef.current.root === root ? expandedRef.current.dirs : []) : undefined),
-		[files, root],
-	);
-	useEffect(() => () => tree?.dispose(), [tree]);
-	const treeView = useTree(tree);
-	expandedRef.current = { root, dirs: treeView.root === root ? treeView.expanded : expandedRef.current.dirs };
+	const [tree, setTree] = useState<FileTree | undefined>(undefined);
+	useEffect(() => {
+		if (!files) {
+			setTree(undefined);
+			return;
+		}
+		const initialExpanded = expandedRef.current.root === root ? expandedRef.current.dirs : [];
+		const next = new FileTree(files, root, initialExpanded);
+		setTree(next);
+		return () => {
+			next.dispose();
+		};
+	}, [files, root]);
+	const activeTree = tree && tree.files === files && tree.root === root ? tree : undefined;
+	const treeView = useTree(activeTree);
+	useEffect(() => {
+		if (treeView.root === root) {
+			expandedRef.current = { root, dirs: treeView.expanded };
+		}
+	}, [root, treeView]);
 
 	const entryMenu = useMenu();
 	const rootMenu = useMenu();
@@ -108,20 +123,20 @@ export function Explorer(props: ExplorerProps) {
 		const relative = path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
 		const items: MenuEntry[] = [
 			folder
-				? { id: "toggle", label: treeView.expanded.has(path) ? "Collapse" : "Expand", icon: "fold", run: () => void tree?.toggle(path) }
+				? { id: "toggle", label: treeView.expanded.has(path) ? "Collapse" : "Expand", icon: "fold", run: () => void activeTree?.toggle(path) }
 				: { id: "open", label: "Open", icon: "file", run: () => void openEntry(path, kind, "open") },
 			"separator",
 			{ id: "copy-path", label: "Copy Path", icon: "copy", run: () => void copyText(path) },
 			{ id: "copy-relative", label: "Copy Relative Path", icon: "copy", run: () => void copyText(relative) },
-			...(folder ? (["separator", { id: "refresh", label: "Refresh", icon: "restart", run: () => void tree?.refresh(path) }] as MenuEntry[]) : []),
+			...(folder ? (["separator", { id: "refresh", label: "Refresh", icon: "restart", run: () => void activeTree?.refresh(path) }] as MenuEntry[]) : []),
 		];
 		entryMenu.open({ ...at, items, label: baseName(path), attrs: { "data-tree-menu": path } });
 	};
 
 	const openEntry = async (path: string, kind: string, how: OpenHow) => {
-		if (kind === "dir") return how === "preview" ? tree?.toggle(path) : undefined;
+		if (kind === "dir") return how === "preview" ? activeTree?.toggle(path) : undefined;
 		// A symlink may name a directory: list it if it is one.
-		if (kind === "symlink" && files && (await files.readDir(path).then(() => true, () => false))) return how === "preview" ? tree?.toggle(path) : undefined;
+		if (kind === "symlink" && files && (await files.readDir(path).then(() => true, () => false))) return how === "preview" ? activeTree?.toggle(path) : undefined;
 		props.onOpenFile(path, how);
 	};
 
@@ -172,7 +187,7 @@ export function Explorer(props: ExplorerProps) {
 			</div>
 			<div className="min-h-0 flex-1 overflow-auto" role="tree" aria-label={`Files in ${baseName(root)}`} data-file-tree={root}>
 				{files ? (
-					<TreeLevel tree={tree} view={treeView} dir={root} depth={0} hidden={hidden} activePath={props.activePath} onOpen={(path, kind, how) => void openEntry(path, kind, how)} onMenu={onEntryMenu} />
+					<TreeLevel tree={activeTree} view={treeView} dir={root} depth={0} hidden={hidden} activePath={props.activePath} onOpen={(path, kind, how) => void openEntry(path, kind, how)} onMenu={onEntryMenu} />
 				) : (
 					<p className="p-3 text-[12.5px] text-muted">Not connected.</p>
 				)}

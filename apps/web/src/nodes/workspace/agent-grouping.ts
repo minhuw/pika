@@ -1,8 +1,8 @@
 import type { WorkspaceSummary } from "../../lib/types";
 import { homePath, type NodeView } from "../client";
-import { sanitize } from "../contract";
+import { type AgentInfo, type Checkout, sanitize, type TerminalInfo } from "../contract";
 import type { RailAgent } from "./AgentRail";
-import type { RailNode, RailProject } from "./places";
+import { type RailNode, type RailProject, splitPlace } from "./places";
 import { OTHER } from "./store";
 
 export const AGENT_GROUP_BY_VALUES = ["workspace", "project", "machine", "directory", "recents"] as const;
@@ -272,6 +272,63 @@ export function groupAgentsByProject(
 			a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase()) ||
 			a.projectKey.localeCompare(b.projectKey),
 	);
+}
+
+const normalizeAbsPath = (value: string | undefined): string => {
+	if (!value) return "";
+	const normalized = sanitize(value).replace(/\\/g, "/").replace(/\/+$/, "");
+	return normalized || (value.startsWith("/") ? "/" : "");
+};
+
+const isPathWithin = (candidate: string, root: string): boolean => {
+	if (!candidate || !root) return false;
+	if (root === "/") return candidate.startsWith("/");
+	return candidate === root || candidate.startsWith(`${root}/`);
+};
+
+/**
+ * Unarchived coding agents on `nodeView` that belong to `checkout` and should be archived when `checkout`
+ * is removed from Workspace so the project card does not reappear as a checkout-less `CanonicalProjectBlock`.
+ */
+export function agentsForCheckoutRemoval(
+	nodeView: NodeView | undefined,
+	checkout: Checkout,
+	railNode: RailNode | undefined,
+	placeOf: (item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => string,
+): AgentInfo[] {
+	if (!nodeView?.agents?.length) return [];
+	const checkoutRoots = new Set<string>();
+	const mainRoot = normalizeAbsPath(checkout.path);
+	if (mainRoot) checkoutRoots.add(mainRoot);
+	for (const wt of checkout.worktrees) {
+		const wtPath = normalizeAbsPath(wt.path);
+		if (wtPath) checkoutRoots.add(wtPath);
+	}
+	const ownerProject = railNode?.projects.find((p) => p.checkouts.some((entry) => entry.checkout.id === checkout.id));
+	const isSoleCheckoutOfProject = ownerProject ? ownerProject.checkouts.length === 1 : true;
+	const repoKey = isSoleCheckoutOfProject && checkout.repository ? normalizeRepoProjectKey(checkout.repository) : "";
+
+	return nodeView.agents.filter((agent) => {
+		if (agent.archived || agent.kind === "conversation" || agent.kind === "bot") return false;
+		if (agent.checkoutId === checkout.id) return true;
+		const placed = placeOf(agent);
+		const placedCheckoutId = placed !== OTHER ? splitPlace(placed)?.checkoutId : undefined;
+		if (placedCheckoutId === checkout.id) return true;
+		if (placedCheckoutId !== undefined) return false;
+		const agentRoot = normalizeAbsPath(agent.projectRoot);
+		if (mainRoot && agentRoot && agentRoot === mainRoot) return true;
+		if (!agentRoot || checkoutRoots.has(agentRoot)) {
+			const cwd = normalizeAbsPath(agent.cwd);
+			for (const root of checkoutRoots) {
+				if (isPathWithin(cwd, root)) return true;
+			}
+		}
+		if (repoKey && agent.projectKey) {
+			const normalized = agent.projectKey.startsWith("repo:") ? normalizeRepoProjectKey(agent.projectKey) : "";
+			if (normalized === repoKey) return true;
+		}
+		return false;
+	});
 }
 
 export interface WorkspaceGroupItem {

@@ -430,11 +430,27 @@ export function usePlaceChanges({
 	editorSnapshot: EditorSnapshot;
 	resolvedBoundAgentId: string | undefined;
 }) {
-	const changes = useMemo(
-		() => (readyFiles && editors ? new ChangesStore(readyFiles, root, { onChanged: (paths) => editors.refreshDiffs(paths) }) : undefined),
-		[readyFiles, editors, root],
-	);
-	useEffect(() => () => changes?.dispose(), [changes]);
+	const [changesState, setChangesState] = useState<{
+		store: ChangesStore;
+		files: NonNullable<ReturnType<NodesClient["files"]>>;
+		editors: EditorStore;
+		root: string;
+	}>();
+	useEffect(() => {
+		if (!readyFiles || !editors) {
+			setChangesState(undefined);
+			return;
+		}
+		const store = new ChangesStore(readyFiles, root, { onChanged: (paths) => editors.refreshDiffs(paths) });
+		setChangesState({ store, files: readyFiles, editors, root });
+		return () => {
+			store.dispose();
+		};
+	}, [readyFiles, editors, root]);
+	const changes =
+		changesState && changesState.files === readyFiles && changesState.editors === editors && changesState.root === root
+			? changesState.store
+			: undefined;
 	const changesView = useChanges(changes);
 	const visible = usePageVisible();
 	const diffOpen = editorSnapshot.tabs.some((tab) => tab.kind === "diff");

@@ -88,6 +88,7 @@ function makeDialogsProps(
 		refreshWorkspaces: vi.fn(async () => {}),
 		workspaceSyncSeqRef: { current: 0 },
 		setAgentWorkspaceOverrides: vi.fn(),
+		onConfirmRemoveProject: vi.fn(),
 		...overrides,
 	};
 }

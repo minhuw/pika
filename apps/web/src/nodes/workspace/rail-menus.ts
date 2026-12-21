@@ -410,7 +410,14 @@ export interface CanonicalProjectTarget {
 
 export function canonicalProjectMenu(
 	state: { folded: boolean; repository?: string; projectRoot?: string; targets: readonly CanonicalProjectTarget[] },
-	run: { newRpcAgent?: (nodeId: string, place: string) => void; newTerminal?: (nodeId: string, place: string) => void; fold: () => void; copyRepository?: () => void; copyPath?: () => void },
+	run: {
+		newRpcAgent?: (nodeId: string, place: string) => void;
+		newTerminal?: (nodeId: string, place: string) => void;
+		fold: () => void;
+		copyRepository?: () => void;
+		copyPath?: () => void;
+		remove?: () => void;
+	},
 ): MenuEntry[] {
 	const targetSub = (t: CanonicalProjectTarget) => ({ id: t.nodeId, label: t.nodeName });
 	return groups(
@@ -424,6 +431,7 @@ export function canonicalProjectMenu(
 			state.repository !== undefined && run.copyRepository && copyItem("copy-repository", "Copy Repository URL", run.copyRepository),
 			state.projectRoot !== undefined && run.copyPath && copyItem("copy-path", "Copy Path", run.copyPath),
 		],
+		[run.remove && item("remove", "Remove from Workspace", run.remove, { danger: true, icon: "close", ...shortcut("rail.remove") })],
 	);
 }
 

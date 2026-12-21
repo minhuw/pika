@@ -210,6 +210,7 @@ export interface RailOps {
 	checkoutSettings: (node: string, checkout: Checkout) => void;
 	keepCheckout: (node: string, checkout: Checkout) => void;
 	hideCheckout: (node: string, checkout: Checkout) => void;
+	removeProject?: (group: ProjectGroupItem) => void;
 	removeWorktree: (node: string, checkout: Checkout, worktree: RailWorktree) => void;
 	repair: (node: string) => void;
 }
@@ -378,6 +379,10 @@ export function AgentRail(props: AgentRailProps) {
 			seen.add(nodeId);
 			targets.push({ nodeId, nodeName: nodeName(nodeId), place: wt.place, canAgent: can(nodeId, "agent") });
 		}
+		const canRemove = Boolean(
+			ops?.removeProject &&
+				(group.railProjects?.some(({ nodeId }) => connected(nodeId)) || group.agents.some((agent) => connected(agent.node.info.id))),
+		);
 		openMenu(
 			at,
 			canonicalProjectMenu(
@@ -389,6 +394,7 @@ export function AgentRail(props: AgentRailProps) {
 						newTerminal: ops ? (n: string, p: string) => ops.newTerminal(n, p, false) : undefined,
 						copyRepository: group.repository ? copy(group.repository) : undefined,
 						copyPath: group.projectRoot ? copy(group.projectRoot) : undefined,
+						remove: canRemove ? () => ops!.removeProject!(group) : undefined,
 					}),
 				},
 			),
@@ -647,8 +653,21 @@ export function AgentRail(props: AgentRailProps) {
 			setRenaming(id);
 		},
 		remove: () => {
-			const parsed = parseRow(focusedRow()?.dataset.sidebarRow ?? "");
-			if (!ops || !parsed || !connected(parsed.node)) return false;
+			const rowId = focusedRow()?.dataset.sidebarRow ?? "";
+			if (!ops || !rowId) return false;
+			if (rowId.startsWith("proj:")) {
+				if (!ops.removeProject) return false;
+				const projectKey = rowId.slice("proj:".length);
+				const group = groupAgentsByProject(nodes, [...agents.values()], railNodeOf, new Map()).find((g) => g.projectKey === projectKey);
+				if (!group) return false;
+				const canRemove =
+					group.railProjects?.some(({ nodeId }) => connected(nodeId)) || group.agents.some((agent) => connected(agent.node.info.id));
+				if (!canRemove) return false;
+				ops.removeProject(group);
+				return;
+			}
+			const parsed = parseRow(rowId);
+			if (!parsed || !connected(parsed.node)) return false;
 			if (parsed.kind === "project") {
 				const project = findProject(parsed.node, parsed.rest);
 				if (project?.checkouts.length !== 1) return false;

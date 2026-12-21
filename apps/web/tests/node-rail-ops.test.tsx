@@ -1,12 +1,13 @@
 import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanTerminal, paneLabel } from "../src/nodes/client";
-import type { AgentInfo, TerminalInfo } from "../src/nodes/contract";
+import type { AgentInfo, Checkout, TerminalInfo } from "../src/nodes/contract";
 import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import { AddCheckoutDialog, completionParts, expandHome, matchFolders, UNDO_MS, UndoToast } from "../src/nodes/chrome/RailDialogs";
 import { buildKeymap, focusOf, resolveKey, type PageCommands } from "../src/nodes/keys";
 import { agentMatches } from "../src/nodes/workspace/AgentRail";
-import { placeKey, type RailNode } from "../src/nodes/workspace/places";
+import { agentsForCheckoutRemoval } from "../src/nodes/workspace/agent-grouping";
+import { placeKey, placeOfTerminal, type RailNode } from "../src/nodes/workspace/places";
 import { addMenu, agentMenu, canonicalProjectMenu, checkoutMenu, directoryMenu, nodeMenu, otherMenu, projectMenu, sidebarBackgroundMenu, worktreeMenu, type AddMenuState } from "../src/nodes/workspace/rail-menus";
 import { OTHER } from "../src/nodes/workspace/store";
 import { folderCheckout, gitCheckout, rail, worktree } from "./support/checkouts";
@@ -152,6 +153,12 @@ describe("the rail's menus as data", () => {
 			{ newRpcAgent: (n, p) => picked.push(["agent", n, p]), newTerminal: (n, p) => picked.push(["shell", n, p]), fold: noop, copyRepository: noop, copyPath: noop },
 		);
 		expect(menuIds(canonical)).toEqual(["new-rpc-agent", "new-terminal", "|", "fold", "|", "copy-repository", "copy-path"]);
+		const canonicalWithRemove = canonicalProjectMenu(
+			{ folded: false, repository: "https://github.com/me/repo", projectRoot: DEFAULT_REPO, targets: [] },
+			{ fold: noop, copyRepository: noop, copyPath: noop, remove: noop },
+		);
+		expect(menuIds(canonicalWithRemove)).toEqual(["fold", "|", "copy-repository", "copy-path", "|", "remove"]);
+		expect(findEntry(canonicalWithRemove, "remove")).toMatchObject({ label: "Remove from Workspace", danger: true });
 		const sub = findEntry(canonical, "new-rpc-agent")!.submenu!;
 		expect(menuIds(sub)).toEqual(["new-rpc-agent:mac", "new-rpc-agent:linux"]);
 		menuItems(sub)[1]!.run!();
@@ -351,6 +358,55 @@ describe("the rail's operations", () => {
 		expectMenu(q(container, "[data-project-heading]"), "data-project-menu", ["new-worktree", "rename", "fold", "copy-repository"], HEADING);
 	});
 
+	it("routes Remove from Workspace and rail.remove on a checkout-less canonical project to ops.removeProject", () => {
+		const orphan = ag("orphan-1", {
+			cwd: `${DEFAULT_HOME}/tokenzhang.com`,
+			checkoutId: undefined,
+			worktreePath: undefined,
+			projectKey: "repo:https://github.com/me/tokenzhang.com",
+			projectName: "tokenzhang.com",
+			projectRoot: `${DEFAULT_HOME}/tokenzhang.com`,
+		});
+		const { container, run } = mountRail({ nodes: [node("mac", [orphan])], railNode: rail("mac", []) });
+		const heading = q(container, "[data-project-heading]");
+		clickItem(expectMenu(heading, "data-canonical-project-menu", ["fold", "copy-repository", "copy-path", "remove"], "repo:https://github.com/me/tokenzhang.com"), /Remove from Workspace/);
+		expect(calls.removeProject).toHaveLength(1);
+		expect((calls.removeProject![0]![0] as { projectKey: string }).projectKey).toBe("repo:https://github.com/me/tokenzhang.com");
+
+		heading.focus();
+		run("rail.remove");
+		expect(calls.removeProject).toHaveLength(2);
+	});
+
+	it("matches only the removed checkout's unarchived coding agents without leaking to sibling or nested checkouts", () => {
+		const parentFolder: Checkout = { id: "c-code", kind: "folder", path: `${DEFAULT_HOME}/Code`, project: "Code", name: "Code", source: "configured", settings: {}, worktrees: [] };
+		const childRepo = gitCheckout("c-app", `${DEFAULT_HOME}/Code/app`, { repository: "https://github.com/me/app" });
+		const cloneRepo = gitCheckout("c-clone", `${DEFAULT_HOME}/src/app`, { repository: "https://github.com/me/app" });
+
+		const inChild = ag("a-child", { cwd: childRepo.path, checkoutId: childRepo.id, worktreePath: childRepo.path, projectKey: `repo:${childRepo.repository}`, projectRoot: childRepo.path });
+		const inClone = ag("a-clone", { cwd: cloneRepo.path, checkoutId: cloneRepo.id, worktreePath: cloneRepo.path, projectKey: `repo:${cloneRepo.repository}`, projectRoot: cloneRepo.path });
+		const unplacedSameRepo = ag("a-deleted-wt", { cwd: `${DEFAULT_HOME}/Code/app-old`, checkoutId: undefined, worktreePath: undefined, projectKey: `repo:${childRepo.repository}`, projectRoot: childRepo.path });
+		const archivedSame = ag("a-archived", { archived: true, cwd: childRepo.path, checkoutId: childRepo.id, worktreePath: childRepo.path, projectKey: `repo:${childRepo.repository}`, projectRoot: childRepo.path });
+		const conv = ag("a-conv", { kind: "conversation", cwd: childRepo.path });
+		const inParent = ag("a-parent", { cwd: parentFolder.path, checkoutId: parentFolder.id, worktreePath: parentFolder.path, projectRoot: parentFolder.path });
+		const inOtherRepo = ag("a-other", { cwd: `${DEFAULT_HOME}/Code/other`, checkoutId: undefined, worktreePath: undefined, projectKey: "repo:https://github.com/me/other", projectRoot: `${DEFAULT_HOME}/Code/other` });
+
+		const allAgents = [inChild, inClone, unplacedSameRepo, archivedSame, conv, inParent, inOtherRepo];
+		const view = node("mac", allAgents);
+
+		const singleRail = rail("mac", [parentFolder, childRepo]);
+		const singlePlaceOf = (item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => placeOfTerminal(singleRail.places, item);
+		// Removing parent folder ~/Code must NOT touch ~/Code/app's or other repos' agents.
+		expect(agentsForCheckoutRemoval(view, parentFolder, singleRail, singlePlaceOf).map((a) => a.agentId)).toEqual(["a-parent"]);
+		// Removing sole listed checkout ~/Code/app matches every unarchived coding agent that would otherwise keep the same repo project card alive, excluding archived, conversations, and other repos.
+		expect(agentsForCheckoutRemoval(view, childRepo, singleRail, singlePlaceOf).map((a) => a.agentId)).toEqual(["a-child", "a-clone", "a-deleted-wt"]);
+
+		// When two checkouts share the same repository on one node, removing only the second clone must NOT archive the first checkout's threads.
+		const multiRail = rail("mac", [childRepo, cloneRepo]);
+		const multiPlaceOf = (item: Pick<TerminalInfo, "checkoutId" | "worktreePath">) => placeOfTerminal(multiRail.places, item);
+		expect(agentsForCheckoutRemoval(view, cloneRepo, multiRail, multiPlaceOf).map((a) => a.agentId)).toEqual(["a-clone"]);
+	});
+
 	it("hides filter at rest with no persistent toggle, reveals and focuses via shortcut, filters cleanly, and collapses on Escape or empty blur", () => {
 		const nodes = [node("mac", [ag("alpha"), ag("beta", { runState: "waiting_approval", cwd: "/srv/data" })]), node("node01", [ag("gamma", { cwd: DEFAULT_REPO })])];
 		const { container, run } = mountRail({ nodes });
@@ -475,7 +531,7 @@ describe("the rail's operations", () => {
 
 		localStorage.clear();
 		const multi = mountRail({ nodes: [macNode, linuxNode], railNodeOf: (id) => (id === "linux" ? linuxRail : RAIL) });
-		expectMenu(q(multi.container, "[data-project-properties]"), "data-canonical-project-menu", ["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path"]);
+		expectMenu(q(multi.container, "[data-project-properties]"), "data-canonical-project-menu", ["new-rpc-agent", "new-terminal", "fold", "copy-repository", "copy-path", "remove"]);
 		multi.unmount();
 	});
 });

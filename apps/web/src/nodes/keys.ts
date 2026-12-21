@@ -126,6 +126,7 @@ const SPECS = new Map(ACTIONS.map((spec) => [spec.id, spec]));
 
 /** Keys that are not the registry's: listed in the help, not rebindable. */
 export const BUILT_IN: readonly { label: string; mac: string; other: string }[] = [
+	{ label: "Peek mode switcher and press 1–5 to switch", mac: "Hold ⌃, 1–5", other: "Hold Ctrl, 1–5" },
 	{ label: "Save the file", mac: "⌘S", other: "Ctrl+S" },
 	{ label: "Find in the editor", mac: "⌘F", other: "Ctrl+F" },
 	{ label: "Open a path printed in the terminal", mac: "⌘-click", other: "Ctrl-click" },

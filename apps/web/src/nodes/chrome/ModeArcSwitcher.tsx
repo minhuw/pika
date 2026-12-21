@@ -1,18 +1,21 @@
 /**
- * Game-style Left ↔ Right Magnetic Arc Fan Mode Switcher for Workspace v2 (`docs/specs/DESIGN.workspace.v2.md` §2.3).
+ * Compact Left ↔ Right Magnetic Arc Fan Mode Switcher for Workspace v2 (`docs/specs/DESIGN.workspace.v2.md` §2.3).
  *
- * Renders a single compact resting trigger pill in the 40 px top strip (`Agent` / `Code` / `Write` / `Browser` /
- * `Desktop`), freeing >200 px of horizontal chrome. Clicking (`<=180 ms`) opens a frosted-glass horizontal arc fan
- * ordered `Browser ← Code ← Agent → Write → Desktop` where sweeping the pointer left or right magnetically lifts
- * and magnifies cards (`1.14×`, `-16 px`, `±3.5°` gentle arc tilt). Press-holding (`>180 ms`), sweeping, and
- * releasing commits immediately like a game weapon wheel. Pure iconic craft: crisp 1.5 px stroke vector icon,
- * 1-word label, and optional live activity dot only — zero subtitles, zero instruction hints, zero emojis.
+ * Renders a single compact resting trigger pill in the top strip (`Agent` / `Code` / `Write` / `Browser` /
+ * `Desktop`). Opens as a compact centered floating arc fan (no full-screen blur backdrop) ordered
+ * `Browser ← Code ← Agent → Write → Desktop` with `1`–`5` `<Keycap>` badges via:
+ * - Solo-holding `Ctrl` (`>= 250 ms` without other keys/pointer actions): press `1`–`5` while holding `Ctrl` to
+ *   switch immediately, arrow left/right + release `Ctrl` to commit, or release `Ctrl` alone to dismiss.
+ * - Quick-clicking the trigger pill or pressing `mode.switcher` (`⌘⌃M` / `Ctrl+Shift+Alt+M`): press `1`–`5`,
+ *   arrow + `Enter`/`Space`, hover/click a card, or press `Esc` / click outside to close.
+ * - Press-holding (`> 180 ms`) the trigger pill, sweeping left/right, and releasing to commit.
  */
 
 import { Code, Globe, Monitor, PencilLine, Sparkles } from "lucide-react";
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { UI_ICON_STROKE } from "../../components/icons";
+import { Keycap } from "../../components/Keycap";
 import { cx } from "../../components/ui";
 import { usePortalContainer } from "../../components/ui-shadcn/portal";
 import { getMajorModeMeta, type MajorMode } from "../workspace/majorMode";
@@ -31,7 +34,7 @@ export interface ModeArcSwitcherProps {
 	mode: MajorMode;
 	onSelectMode: (mode: MajorMode) => void;
 	activity?: ModeActivityMap;
-	/** Controlled open state so external keyboard shortcuts can summon the arc fan. */
+	/** Controlled open state so external keyboard shortcuts can summon the switcher. */
 	open?: boolean;
 	onOpenChange?: (open: boolean) => void;
 	/** Optional explicit portal mount target; defaults to Workspace's `PortalContainer` or `document.body`. */
@@ -39,14 +42,17 @@ export interface ModeArcSwitcherProps {
 	className?: string;
 }
 
-/** Balanced left-to-right arc order with `agent` centered for symmetric left/right sweeping. */
+/** Balanced left-to-right mode order with `agent` centered (`1`–`5` hotkeys match this order). */
 export const ARC_MODE_ORDER: readonly MajorMode[] = ["browser", "code", "agent", "writing", "desktop"] as const;
 
 /** Hold duration threshold (ms) separating quick-click toggle from press-hold-drag-release commit. */
 export const ARC_HOLD_THRESHOLD_MS = 180;
 
+/** Solo `Control` hold duration (ms) before peeking the compact arc fan, avoiding `Ctrl+C`/`Ctrl+R` combos. */
+export const CTRL_HOLD_THRESHOLD_MS = 250;
+
 const SPRING_TRANSITION =
-	"transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease, background-color 160ms ease, border-color 160ms ease, box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+	"transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1)";
 
 function prefersReducedMotion(): boolean {
 	if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -55,6 +61,12 @@ function prefersReducedMotion(): boolean {
 	} catch {
 		return false;
 	}
+}
+
+function digitSlotOfEvent(event: KeyboardEvent): number | undefined {
+	if (/^[1-5]$/.test(event.key)) return Number(event.key) - 1;
+	const match = /^Digit([1-5])$/.exec(event.code ?? "");
+	return match ? Number(match[1]) - 1 : undefined;
 }
 
 function ModeGlyph({ mode, size }: { mode: MajorMode; size: number }) {
@@ -113,6 +125,11 @@ export function ModeArcSwitcher({
 
 	const [focusedMode, setFocusedMode] = useState<MajorMode>(mode);
 	const focusedModeRef = useRef<MajorMode>(mode);
+	const isOpenRef = useRef(isOpen);
+	isOpenRef.current = isOpen;
+	const modeRef = useRef(mode);
+	modeRef.current = mode;
+
 	const triggerRef = useRef<HTMLButtonElement | null>(null);
 	const arcRowRef = useRef<HTMLDivElement | null>(null);
 	const draggingRef = useRef(false);
@@ -120,9 +137,10 @@ export function ModeArcSwitcher({
 	const downTimeRef = useRef(0);
 	const downXRef = useRef(0);
 	const dragStartIdxRef = useRef(2);
-	const openClientXRef = useRef<number | null>(null);
 	const suppressClickRef = useRef(false);
 	const prevOpenRef = useRef(false);
+	const ctrlHeldOpenRef = useRef(false);
+	const ctrlNavigatedRef = useRef(false);
 
 	const contextPortal = usePortalContainer();
 	const mountTarget =
@@ -143,7 +161,7 @@ export function ModeArcSwitcher({
 		setFocusedMode(next);
 	}, []);
 
-	// Sync focused card to current mode whenever the overlay opens (including externally controlled opens).
+	// Sync focused item to current mode whenever the switcher opens (including externally controlled opens).
 	useEffect(() => {
 		if (isOpen && !prevOpenRef.current) {
 			updateFocused(mode);
@@ -151,7 +169,8 @@ export function ModeArcSwitcher({
 		if (!isOpen) {
 			draggingRef.current = false;
 			dragMovedRef.current = false;
-			openClientXRef.current = null;
+			ctrlHeldOpenRef.current = false;
+			ctrlNavigatedRef.current = false;
 		}
 		prevOpenRef.current = isOpen;
 	}, [isOpen, mode, updateFocused]);
@@ -160,6 +179,8 @@ export function ModeArcSwitcher({
 		(nextMode: MajorMode) => {
 			draggingRef.current = false;
 			dragMovedRef.current = false;
+			ctrlHeldOpenRef.current = false;
+			ctrlNavigatedRef.current = false;
 			setOpenState(false);
 			onSelectMode(nextMode);
 		},
@@ -169,50 +190,136 @@ export function ModeArcSwitcher({
 	const cancelAndClose = useCallback(() => {
 		draggingRef.current = false;
 		dragMovedRef.current = false;
+		ctrlHeldOpenRef.current = false;
+		ctrlNavigatedRef.current = false;
 		setOpenState(false);
 	}, [setOpenState]);
 
-	// Track left/right magnetic sweep, drag-release commit, and keyboard navigation while open.
+	// Solo Ctrl-hold trigger: hold bare Control for CTRL_HOLD_THRESHOLD_MS to peek the switcher;
+	// any other key, modifier, pointer action, or blur cancels before opening.
+	useEffect(() => {
+		let holdTimer: ReturnType<typeof setTimeout> | undefined;
+		let ctrlPending = false;
+
+		const cancelPending = () => {
+			ctrlPending = false;
+			if (holdTimer !== undefined) {
+				clearTimeout(holdTimer);
+				holdTimer = undefined;
+			}
+		};
+
+		const onKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Control") {
+				if (event.repeat || event.metaKey || event.altKey || event.shiftKey) {
+					cancelPending();
+					return;
+				}
+				if (isOpenRef.current) return;
+				if (document.querySelector("[aria-modal='true']") || document.querySelector("[data-client-settings]")) {
+					return;
+				}
+				cancelPending();
+				ctrlPending = true;
+				holdTimer = setTimeout(() => {
+					holdTimer = undefined;
+					if (!ctrlPending || isOpenRef.current) return;
+					ctrlPending = false;
+					if (document.querySelector("[aria-modal='true']") || document.querySelector("[data-client-settings]")) {
+						return;
+					}
+					ctrlHeldOpenRef.current = true;
+					ctrlNavigatedRef.current = false;
+					updateFocused(modeRef.current);
+					setOpenState(true);
+				}, CTRL_HOLD_THRESHOLD_MS);
+				return;
+			}
+			// Any other key pressed while waiting cancels the solo Ctrl hold (protects Ctrl+C, Ctrl+R, Cmd+Ctrl+M, etc.).
+			if (ctrlPending) {
+				cancelPending();
+			}
+		};
+
+		const onKeyUp = (event: KeyboardEvent) => {
+			if (event.key !== "Control") return;
+			cancelPending();
+			if (!ctrlHeldOpenRef.current) return;
+			const shouldCommit = ctrlNavigatedRef.current;
+			ctrlHeldOpenRef.current = false;
+			ctrlNavigatedRef.current = false;
+			if (shouldCommit) {
+				commitMode(focusedModeRef.current);
+			} else {
+				cancelAndClose();
+			}
+		};
+
+		const onPointerDown = () => {
+			if (ctrlPending) cancelPending();
+		};
+
+		const onBlurOrHide = () => {
+			cancelPending();
+			if (ctrlHeldOpenRef.current) {
+				cancelAndClose();
+			}
+		};
+
+		const onVisibilityChange = () => {
+			if (document.visibilityState !== "visible") onBlurOrHide();
+		};
+
+		window.addEventListener("keydown", onKeyDown, true);
+		window.addEventListener("keyup", onKeyUp, true);
+		window.addEventListener("pointerdown", onPointerDown, true);
+		window.addEventListener("blur", onBlurOrHide);
+		document.addEventListener("visibilitychange", onVisibilityChange);
+		return () => {
+			cancelPending();
+			window.removeEventListener("keydown", onKeyDown, true);
+			window.removeEventListener("keyup", onKeyUp, true);
+			window.removeEventListener("pointerdown", onPointerDown, true);
+			window.removeEventListener("blur", onBlurOrHide);
+			document.removeEventListener("visibilitychange", onVisibilityChange);
+		};
+	}, [cancelAndClose, commitMode, setOpenState, updateFocused]);
+
+	// Track left/right pointer sweep, drag-release commit, click-outside dismissal, and keyboard navigation while open.
 	useEffect(() => {
 		if (!isOpen) return;
 		let clearSuppressTimer: ReturnType<typeof setTimeout> | undefined;
 
+		const handlePointerDownOutside = (event: PointerEvent) => {
+			const target = event.target as Node | null;
+			if (!target) return;
+			if (arcRowRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+			cancelAndClose();
+		};
+
 		const handlePointerMove = (event: PointerEvent) => {
+			// Only track global pointer sweep while actively press-hold-dragging from the trigger;
+			// passive mouse movement outside the cards must never hijack the focused mode.
+			if (!draggingRef.current) return;
 			const row = arcRowRef.current;
 			if (!row) return;
 			const rect = row.getBoundingClientRect();
 			if (rect.width <= 0) return;
 
-			if (draggingRef.current) {
-				const dx = event.clientX - downXRef.current;
-				if (!dragMovedRef.current && Math.abs(dx) < 10) return;
-				dragMovedRef.current = true;
-				if (event.clientX >= rect.left && event.clientX <= rect.right) {
-					const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
-					const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
-					const next = ARC_MODE_ORDER[idx];
-					if (next && next !== focusedModeRef.current) updateFocused(next);
-				} else {
-					// Sweeping left/right directly from the top-right trigger pill moves smoothly from the starting mode.
-					const deltaSteps = Math.round(dx / 64);
-					const idx = Math.max(0, Math.min(ARC_MODE_ORDER.length - 1, dragStartIdxRef.current + deltaSteps));
-					const next = ARC_MODE_ORDER[idx];
-					if (next && next !== focusedModeRef.current) updateFocused(next);
-				}
-				return;
-			}
-
-			// After opening via click, ignore tiny hand tremor over the top-right trigger pill until
-			// the pointer enters the arc row or moves deliberately.
-			if (openClientXRef.current !== null && Math.abs(event.clientX - openClientXRef.current) < 10) {
-				if (event.clientX < rect.left || event.clientX > rect.right) return;
-			}
-			openClientXRef.current = null;
-			const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
-			const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
-			const next = ARC_MODE_ORDER[idx];
-			if (next && next !== focusedModeRef.current) {
-				updateFocused(next);
+			const dx = event.clientX - downXRef.current;
+			if (!dragMovedRef.current && Math.abs(dx) < 10) return;
+			dragMovedRef.current = true;
+			if (event.clientX >= rect.left && event.clientX <= rect.right) {
+				const ratio = Math.max(0, Math.min(0.9999, (event.clientX - rect.left) / rect.width));
+				const idx = Math.floor(ratio * ARC_MODE_ORDER.length);
+				const next = ARC_MODE_ORDER[idx];
+				if (next && next !== focusedModeRef.current) updateFocused(next);
+			} else {
+				// Sweeping left/right directly from the top-right trigger pill moves smoothly from the starting mode.
+				const deltaSteps = Math.round(dx / 64);
+				const idx = Math.max(0, Math.min(ARC_MODE_ORDER.length - 1, dragStartIdxRef.current + deltaSteps));
+				const next = ARC_MODE_ORDER[idx];
+				if (next && next !== focusedModeRef.current) updateFocused(next);
 			}
 		};
 
@@ -223,7 +330,7 @@ export function ModeArcSwitcher({
 			draggingRef.current = false;
 			dragMovedRef.current = false;
 			// Only commit on release when the user actually swept while holding — a deliberate
-			// click (>180 ms without dragging on a trackpad) keeps the arc fan open for selection.
+			// click (>180 ms without dragging on a trackpad) keeps the bar open for selection.
 			if (heldMs > ARC_HOLD_THRESHOLD_MS && didDrag) {
 				commitMode(focusedModeRef.current);
 			}
@@ -240,13 +347,19 @@ export function ModeArcSwitcher({
 		};
 
 		const handleKeyDown = (event: KeyboardEvent) => {
-			if (event.metaKey || event.ctrlKey || event.altKey) return;
+			if (event.key === "Control") return;
+			const ctrlHeld = ctrlHeldOpenRef.current;
+			if (event.metaKey || event.altKey) {
+				if (ctrlHeld) cancelAndClose();
+				return;
+			}
+			if (event.ctrlKey && !ctrlHeld) return;
 
 			if (event.key === "Escape") {
 				event.preventDefault();
 				event.stopPropagation();
 				cancelAndClose();
-				triggerRef.current?.focus();
+				if (!ctrlHeld) triggerRef.current?.focus();
 				return;
 			}
 
@@ -258,21 +371,26 @@ export function ModeArcSwitcher({
 				const delta = event.key === "ArrowRight" ? 1 : -1;
 				const nextIdx = (baseIdx + delta + ARC_MODE_ORDER.length) % ARC_MODE_ORDER.length;
 				const next = ARC_MODE_ORDER[nextIdx];
-				if (next) updateFocused(next);
+				if (next) {
+					if (ctrlHeld) ctrlNavigatedRef.current = true;
+					updateFocused(next);
+				}
 				return;
 			}
 
 			if (event.key === "Home") {
 				event.preventDefault();
 				event.stopPropagation();
-				updateFocused(ARC_MODE_ORDER[0]);
+				if (ctrlHeld) ctrlNavigatedRef.current = true;
+				updateFocused(ARC_MODE_ORDER[0]!);
 				return;
 			}
 
 			if (event.key === "End") {
 				event.preventDefault();
 				event.stopPropagation();
-				updateFocused(ARC_MODE_ORDER[ARC_MODE_ORDER.length - 1]);
+				if (ctrlHeld) ctrlNavigatedRef.current = true;
+				updateFocused(ARC_MODE_ORDER[ARC_MODE_ORDER.length - 1]!);
 				return;
 			}
 
@@ -283,23 +401,32 @@ export function ModeArcSwitcher({
 				return;
 			}
 
-			if (/^[1-5]$/.test(event.key)) {
-				const idx = Number(event.key) - 1;
-				const target = ARC_MODE_ORDER[idx];
+			const slot = digitSlotOfEvent(event);
+			if (slot !== undefined) {
+				const target = ARC_MODE_ORDER[slot];
 				if (target) {
 					event.preventDefault();
 					event.stopPropagation();
 					commitMode(target);
+					return;
 				}
+			}
+
+			// If opened via Ctrl-hold and the user presses an unrelated Ctrl+<key> (e.g. slow Ctrl+C),
+			// dismiss quietly without swallowing the keystroke so it still reaches the terminal/editor.
+			if (ctrlHeld) {
+				cancelAndClose();
 			}
 		};
 
+		window.addEventListener("pointerdown", handlePointerDownOutside, true);
 		window.addEventListener("pointermove", handlePointerMove);
 		window.addEventListener("pointerup", handlePointerUp);
 		window.addEventListener("pointercancel", handlePointerCancel);
 		window.addEventListener("keydown", handleKeyDown, true);
 		return () => {
 			if (clearSuppressTimer !== undefined) clearTimeout(clearSuppressTimer);
+			window.removeEventListener("pointerdown", handlePointerDownOutside, true);
 			window.removeEventListener("pointermove", handlePointerMove);
 			window.removeEventListener("pointerup", handlePointerUp);
 			window.removeEventListener("pointercancel", handlePointerCancel);
@@ -312,7 +439,6 @@ export function ModeArcSwitcher({
 		event.preventDefault();
 		downTimeRef.current = Date.now();
 		downXRef.current = event.clientX;
-		openClientXRef.current = event.clientX;
 		dragMovedRef.current = false;
 		const startIdx = ARC_MODE_ORDER.indexOf(mode);
 		dragStartIdxRef.current = startIdx >= 0 ? startIdx : 2;
@@ -353,21 +479,16 @@ export function ModeArcSwitcher({
 			? createPortal(
 					<div
 						role="dialog"
-						aria-modal="true"
 						aria-label="Mode switcher"
 						data-mode-arc-overlay=""
 						onClick={cancelAndClose}
-						className="fixed inset-0 z-50 flex items-center justify-center px-4 select-none"
-						style={{
-							background: "color-mix(in srgb, var(--ws-inset, var(--color-page)) 78%, transparent)",
-							backdropFilter: "blur(8px)",
-							WebkitBackdropFilter: "blur(8px)",
-						}}
+						className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center px-4 select-none"
 					>
 						<div
 							ref={arcRowRef}
 							data-mode-arc-row=""
-							className="relative flex h-[132px] w-full max-w-[520px] items-end justify-center gap-2.5"
+							onClick={(event) => event.stopPropagation()}
+							className="relative flex h-[96px] items-end justify-center gap-2"
 						>
 							{ARC_MODE_ORDER.map((id, idx) => {
 								const meta = getMajorModeMeta(id);
@@ -375,17 +496,19 @@ export function ModeArcSwitcher({
 								const isFocus = idx === focusIdx;
 								const isCurrent = id === mode;
 								const cardActivity = activity?.[id];
-								const scale = isFocus ? 1.14 : dist === 1 ? 0.96 : 0.86;
-								const lift = isFocus ? -16 : dist === 1 ? -4 : 6;
-								const rot = isFocus ? 0 : (idx - 2) * 3.5;
-								const opacity = isFocus ? 1 : dist === 1 ? 0.84 : 0.62;
-								const dotRingColor = isFocus ? "var(--color-ink)" : "var(--ws-inset, var(--color-raised))";
+								const hotkey = String(idx + 1);
+								const scale = isFocus ? 1.08 : dist === 1 ? 0.97 : 0.9;
+								const lift = isFocus ? -10 : dist === 1 ? -2 : 5;
+								const rot = isFocus ? 0 : (idx - 2) * 3;
+								const opacity = isFocus ? 1 : dist === 1 ? 0.92 : 0.78;
+								const dotRingColor = isFocus ? "var(--color-ink)" : "var(--color-float)";
 
 								return (
 									<button
 										key={id}
 										type="button"
 										data-major-mode={id}
+										data-mode-hotkey={hotkey}
 										data-arc-focused={isFocus ? "true" : "false"}
 										data-arc-current={isCurrent ? "true" : "false"}
 										aria-current={isCurrent ? "true" : undefined}
@@ -395,21 +518,32 @@ export function ModeArcSwitcher({
 											commitMode(id);
 										}}
 										className={cx(
-											"relative flex h-[88px] w-[84px] shrink-0 flex-col items-center justify-center gap-1.5 rounded-2xl border outline-none motion-reduce:transition-none",
+											"pointer-events-auto relative flex h-[68px] w-[70px] shrink-0 flex-col items-center justify-center gap-1 rounded-[12px] border pt-2.5 pb-1.5 outline-none motion-reduce:transition-none",
 											"focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent",
 										)}
 										style={{
 											transform: `translateY(${lift}px) scale(${scale}) rotate(${rot}deg)`,
 											opacity,
 											transition: reducedMotion ? "none" : SPRING_TRANSITION,
-											background: isFocus ? "var(--color-ink)" : "var(--ws-inset, var(--color-raised))",
+											background: isFocus ? "var(--color-ink)" : "var(--color-float)",
 											color: isFocus ? "var(--color-page)" : "var(--color-ink)",
-											borderColor: isFocus ? "var(--color-ink)" : "var(--ws-line, var(--color-line))",
-											boxShadow: isFocus ? "0 12px 28px rgb(15 17 21 / 0.22)" : "0 2px 8px rgb(15 17 21 / 0.06)",
+											borderColor: isFocus
+												? "var(--color-ink)"
+												: isCurrent
+													? "var(--color-line-strong)"
+													: "var(--color-menu-line)",
+											boxShadow: isFocus ? "var(--shadow-popover)" : "var(--shadow-float)",
 										}}
 									>
+										<Keycap
+											token={hotkey}
+											size="xs"
+											tone={isFocus ? "solid" : "subtle"}
+											as="span"
+											className="absolute top-1 left-1"
+										/>
 										<span className="relative inline-flex items-center justify-center">
-											<ModeGlyph mode={id} size={20} />
+											<ModeGlyph mode={id} size={17} />
 											{cardActivity?.active && (
 												<span
 													data-mode-activity-dot={id}
@@ -419,7 +553,7 @@ export function ModeArcSwitcher({
 												/>
 											)}
 										</span>
-										<span className="text-[12px] leading-none font-medium tracking-tight">{meta.shortLabel}</span>
+										<span className="text-[12px] leading-none font-medium tracking-[-0.01em]">{meta.shortLabel}</span>
 									</button>
 								);
 							})}
@@ -442,7 +576,7 @@ export function ModeArcSwitcher({
 				aria-expanded={isOpen}
 				onPointerDown={handleTriggerPointerDown}
 				onClick={handleTriggerClick}
-				{...tip("Switch mode")}
+				{...tip("Switch mode (hold Ctrl)")}
 				className={cx(
 					"relative inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-ink ws-ghost",
 					"focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",

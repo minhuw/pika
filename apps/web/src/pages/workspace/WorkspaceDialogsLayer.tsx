@@ -27,7 +27,7 @@ import { placeKey, placePath, type RailNode, worktreeCards } from "../../nodes/w
 import { agentMark } from "../../nodes/workspace/status";
 import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../../nodes/workspace/WorkspaceDialogs";
-import { agentWorkspaceUrl, closeAgentTabInWorkspace, workspaceUrl } from "./store";
+import { agentWorkspaceUrl, closeAgentTabInWorkspace, isAgentActiveForRemoval, type RemovingProjectTarget, workspaceUrl } from "./store";
 import { EMPTY_MODEL_PROVIDERS, type NotificationPermissionState } from "./useNodeWorkspaceHooks";
 import { selectClientSettingsOverlay, selectWorkspaceDialogs } from "./shellSelectors";
 import { useWorkspaceShell, useWorkspaceShellSelector } from "./WorkspaceContext";
@@ -144,6 +144,7 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 	refreshWorkspaces: () => Promise<void>;
 	workspaceSyncSeqRef: MutableRefObject<number>;
 	setAgentWorkspaceOverrides: Dispatch<SetStateAction<Map<string, string | null>>>;
+	onConfirmRemoveProject: (target: RemovingProjectTarget) => void;
 }
 
 /** Modal, dialog, popover, toast, and dev HUD layer extracted out of `NodesWorkspace`. */
@@ -178,6 +179,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		refreshWorkspaces,
 		workspaceSyncSeqRef,
 		setAgentWorkspaceOverrides,
+		onConfirmRemoveProject,
 	} = props;
 
 	const finishCheckoutMutation = (node: string, added: Checkout, close: () => void) => {
@@ -196,6 +198,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		addingCheckout,
 		creatingWorktree,
 		removingWorktree,
+		removingProject,
 		editingSettings,
 		repairing,
 		creatingWorkspace,
@@ -468,6 +471,30 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					onCancel={() => shell.setRemovingWorktree(null)}
 				/>
 			)}
+			{removingProject && (() => {
+				const activeCount = removingProject.agents.filter(({ agent }) => isAgentActiveForRemoval(agent)).length;
+				const totalCount = removingProject.agents.length;
+				const activeText = activeCount === 1 ? "1 thread is" : `${activeCount} threads are`;
+				const archiveText = totalCount === 1 ? "this thread" : `all ${totalCount} threads`;
+				const pronoun = totalCount === 1 ? "it" : "them";
+				return (
+					<ConfirmDialog
+						label="remove-project"
+						title={`Remove ${removingProject.label} from Workspace?`}
+						confirmLabel="Remove & Archive"
+						busy={busy}
+						onCancel={() => shell.setRemovingProject(null)}
+						onConfirm={() => {
+							const target = removingProject;
+							shell.setRemovingProject(null);
+							onConfirmRemoveProject(target);
+						}}
+					>
+						{activeText} currently running or waiting for approval. Removing {removingProject.label} archives {archiveText} from the sidebar
+						(you can undo or resume {pronoun} later).
+					</ConfirmDialog>
+				);
+			})()}
 			{editingSettings && checkoutOf(editingSettings.node, editingSettings.checkoutId) && (
 				<CheckoutSettingsDialog
 					checkoutName={sanitize(checkoutOf(editingSettings.node, editingSettings.checkoutId)!.name)}

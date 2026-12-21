@@ -17,11 +17,13 @@ import {
 	splitPane,
 } from "../../nodes/panes/actions";
 import type { OpenAgentDraftOptions, RailOps } from "../../nodes/workspace/AgentRail";
+import { agentsForCheckoutRemoval, type ProjectGroupItem } from "../../nodes/workspace/agent-grouping";
 import { agentIdOfKey, splitKey } from "../../nodes/workspace/inbox";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import {
 	activate,
 	addTab,
+	type AgentTab,
 	closeOthers,
 	closeTab,
 	type DiffTab as DiffTabSpec,
@@ -50,7 +52,7 @@ import { OTHER, type WorkspaceHub } from "../../nodes/workspace/store";
 import { type LayerTerminal, layerKey } from "../../nodes/workspace/TerminalLayer";
 import type { WorkspaceActions } from "../../nodes/workspace/WorkspaceView";
 import type { WorkspaceProjects } from "../../nodes/workspace-projects";
-import { errorMessage, type WorkspaceShellStore, workspaceUrl } from "./store";
+import { errorMessage, isAgentActiveForRemoval, type RemovingProjectTarget, type WorkspaceShellStore, workspaceUrl } from "./store";
 import type { LatestWorkspaceRefs } from "./useAgentWorkspaceActions";
 import { byData, focusWhenShown, shown } from "./useNodeWorkspaceHooks";
 
@@ -486,21 +488,147 @@ export function useTerminalPaneActions(params: {
 	};
 
 	const report = (change: Promise<unknown>) => void change.catch((error: unknown) => shell.setActionError(errorMessage(error)));
-	const hideCheckout = (node: string, checkout: Checkout) =>
+
+	const executeRemoveProject = (target: RemovingProjectTarget) =>
 		void shell.runOptimistic(async () => {
-			await nodeClient().hideCheckout(node, checkout.id);
-			const nodeWs = hub.get(node);
-			const wasActive = nodeWs.active && splitPlace(nodeWs.active)?.checkoutId === checkout.id ? nodeWs.active : undefined;
-			if (wasActive) nodeWs.setActive(OTHER);
-			shell.setNotice({
-				id: Date.now(),
-				message: `Removed ${sanitize(checkout.name)} from Workspace`,
-				undo: async () => {
-					await nodeClient().unhideCheckout(node, checkout.id);
-					if (wasActive) hub.get(node).setActive(wasActive);
-				},
+			const checkoutWork = target.checkouts.map(async ({ node, checkout }) => {
+				await nodeClient().hideCheckout(node, checkout.id);
+				const nodeWs = hub.get(node);
+				const wasActive = nodeWs.active && splitPlace(nodeWs.active)?.checkoutId === checkout.id ? nodeWs.active : undefined;
+				if (wasActive) nodeWs.setActive(OTHER);
+				return { node, checkout, ...(wasActive ? { wasActive } : {}) };
 			});
+			const agentWork = target.agents.map(async ({ node, agent }) => {
+				if (client?.isSpawningAgent(node, agent.agentId)) {
+					cancelSpawningTab(node, agent.agentId);
+					return undefined;
+				}
+				const nodeWs = hub.get(node);
+				const owner = nodeWs.placeOfAgent(agent.agentId);
+				const tab = owner ? tabOfAgent(nodeWs.layout(owner), agent.agentId) : undefined;
+				await archiveAgent(node, agent.agentId, true);
+				return { node, agentId: agent.agentId, ...(owner && tab ? { closed: { owner, tab } } : {}) };
+			});
+			const [checkoutResults, agentResults] = await Promise.all([Promise.allSettled(checkoutWork), Promise.allSettled(agentWork)]);
+
+			const hiddenCheckouts: Array<{ node: string; checkout: Checkout; wasActive?: string }> = [];
+			let firstCheckoutError: unknown;
+			for (const result of checkoutResults) {
+				if (result.status === "fulfilled") hiddenCheckouts.push(result.value);
+				else if (firstCheckoutError === undefined) firstCheckoutError = result.reason;
+			}
+
+			const archivedAgents: Array<{ node: string; agentId: string; closed?: { owner: string; tab: AgentTab } }> = [];
+			let firstArchiveError: unknown;
+			for (const result of agentResults) {
+				if (result.status === "fulfilled") {
+					if (result.value) archivedAgents.push(result.value);
+				} else if (firstArchiveError === undefined) {
+					firstArchiveError = result.reason;
+				}
+			}
+
+			if (target.checkouts.length > 0 && hiddenCheckouts.length === 0) {
+				if (archivedAgents.length > 0) {
+					await Promise.allSettled(
+						archivedAgents.map(async ({ node, agentId, closed }) => {
+							await archiveAgent(node, agentId, false);
+							if (closed) {
+								const nodeWs = hub.get(node);
+								if (!nodeWs.placeOfAgent(agentId)) nodeWs.update(closed.owner, (current) => addTab(current, closed.tab));
+							}
+						}),
+					);
+				}
+				throw firstCheckoutError ?? firstArchiveError;
+			}
+
+			if (hiddenCheckouts.length > 0 || archivedAgents.length > 0) {
+				const count = archivedAgents.length;
+				const message =
+					count > 0
+						? `Removed ${target.label} from Workspace and archived ${count === 1 ? "1 thread" : `${count} threads`}`
+						: `Removed ${target.label} from Workspace`;
+				shell.setNotice({
+					id: Date.now(),
+					message,
+					undo: async () => {
+						const restoreCheckouts = await Promise.allSettled(
+							hiddenCheckouts.map(async ({ node, checkout, wasActive }) => {
+								await nodeClient().unhideCheckout(node, checkout.id);
+								if (wasActive) hub.get(node).setActive(wasActive);
+							}),
+						);
+						const restoreAgents = await Promise.allSettled(
+							archivedAgents.map(async ({ node, agentId, closed }) => {
+								await archiveAgent(node, agentId, false);
+								if (closed) {
+									const nodeWs = hub.get(node);
+									if (!nodeWs.placeOfAgent(agentId)) nodeWs.update(closed.owner, (current) => addTab(current, closed.tab));
+								}
+							}),
+						);
+						const undoFailure = [...restoreCheckouts, ...restoreAgents].find(
+							(result): result is PromiseRejectedResult => result.status === "rejected",
+						);
+						if (undoFailure) throw undoFailure.reason;
+					},
+				});
+			}
+
+			if (firstCheckoutError !== undefined) throw firstCheckoutError;
+			if (firstArchiveError !== undefined) throw firstArchiveError;
 		});
+
+	const requestRemoveProject = (target: RemovingProjectTarget) => {
+		if (target.checkouts.length === 0 && target.agents.length === 0) return;
+		if (target.agents.some(({ agent }) => isAgentActiveForRemoval(agent))) {
+			shell.setRemovingProject(target);
+			return;
+		}
+		executeRemoveProject(target);
+	};
+
+	const hideCheckout = (node: string, checkout: Checkout) => {
+		const matched = agentsForCheckoutRemoval(viewOf(node), checkout, latest.current.railNodes.get(node), (item) => placeFor(node, item));
+		requestRemoveProject({
+			label: sanitize(checkout.name),
+			checkouts: [{ node, checkout }],
+			agents: matched.map((agent) => ({ node, agent })),
+		});
+	};
+
+	const removeProject = (group: ProjectGroupItem) => {
+		const checkouts: Array<{ node: string; checkout: Checkout }> = [];
+		const seenCheckouts = new Set<string>();
+		for (const { nodeId, project } of group.railProjects ?? []) {
+			if (!client?.channel(nodeId)) continue;
+			for (const { checkout } of project.checkouts) {
+				const key = `${nodeId}\n${checkout.id}`;
+				if (seenCheckouts.has(key)) continue;
+				seenCheckouts.add(key);
+				checkouts.push({ node: nodeId, checkout });
+			}
+		}
+		const agentsByKey = new Map<string, { node: string; agent: AgentInfo }>();
+		for (const item of group.agents) {
+			const node = item.node.info.id;
+			if (!client?.channel(node)) continue;
+			const current = viewOf(node)?.agents?.find((a) => a.agentId === item.agent.agentId) ?? item.agent;
+			if (current.archived) continue;
+			agentsByKey.set(`${node}\n${current.agentId}`, { node, agent: current });
+		}
+		for (const { node, checkout } of checkouts) {
+			for (const agent of agentsForCheckoutRemoval(viewOf(node), checkout, latest.current.railNodes.get(node), (item) => placeFor(node, item))) {
+				agentsByKey.set(`${node}\n${agent.agentId}`, { node, agent });
+			}
+		}
+		requestRemoveProject({
+			label: group.displayName,
+			checkouts,
+			agents: [...agentsByKey.values()],
+		});
+	};
 
 	const ops: RailOps = {
 		can: (node, capability) => client?.capabilities(node).has(capability) ?? false,
@@ -534,6 +662,7 @@ export function useTerminalPaneActions(params: {
 		checkoutSettings: (node, checkout) => shell.setEditingSettings({ node, checkoutId: checkout.id }),
 		keepCheckout: (node, checkout) => void shell.runOptimistic(() => nodeClient().addCheckout(node, checkout.path)),
 		hideCheckout,
+		removeProject,
 		removeWorktree: (node, checkout, worktree) => shell.setRemovingWorktree({ node, checkout, worktree }),
 		repair: (node) => shell.setRepairing(node),
 	};
@@ -582,6 +711,7 @@ export function useTerminalPaneActions(params: {
 		newCodeDrawerTerminal,
 		actions,
 		paneTabOf,
+		executeRemoveProject,
 		ops,
 		layerTerminals,
 		onLayerFocus,
