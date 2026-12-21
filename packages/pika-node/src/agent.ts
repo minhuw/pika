@@ -16,7 +16,7 @@
 import { execFile, fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { readFile as readFileAsync } from "node:fs/promises";
+import { readFile as readFileAsync, stat as statAsync } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
@@ -525,6 +525,19 @@ export class AgentManager {
 	#deletedIndex = new Set<string>();
 	#dirtyLineage: Array<{ parentId: string; childId: string; childFile?: string }> = [];
 	#deletedLineageSids = new Set<string>();
+	#lineageScannedFiles = new Map<
+		string,
+		{
+			mtimeNs: bigint;
+			ctimeNs: bigint;
+			ino: bigint;
+			size: bigint;
+			headerId?: string;
+			parentSession?: string;
+			links: Array<{ childId: string; childFile?: string }>;
+		}
+	>();
+	#lineageDiskScanCount = 0;
 	#catalogFlushTimer: NodeJS.Timeout | undefined;
 	#sessions = new Map<string, ManagedSession>();
 	#bySessionId = new Map<string, ManagedSession>();
@@ -620,6 +633,10 @@ export class AgentManager {
 	#markSessionDirty(agentId: string): void {
 		this.#deletedSessions.delete(agentId);
 		this.#dirtySessions.add(agentId);
+	}
+
+	get lineageDiskScanCount(): number {
+		return this.#lineageDiskScanCount;
 	}
 
 	#markSessionDeleted(agentId: string): void {
@@ -2418,6 +2435,23 @@ export class AgentManager {
 						this.#options.relayBridge?.onBoardUpdate?.(snap.sessionId || session.record.sessionId, snap.board.cards);
 					}
 				}
+				if (msg.event.type === "entry_appended" && msg.event.entry && typeof msg.event.entry === "object") {
+					const rawEntry = msg.event.entry as {
+						type?: unknown;
+						customType?: unknown;
+						data?: { sessionId?: unknown; sessionFile?: unknown };
+					};
+					if (
+						rawEntry.type === "custom" &&
+						rawEntry.customType === "pi-extensions.session-link" &&
+						typeof rawEntry.data?.sessionId === "string" &&
+						rawEntry.data.sessionId
+					) {
+						const childFile = typeof rawEntry.data.sessionFile === "string" ? rawEntry.data.sessionFile : undefined;
+						this.#markLineageEdge(session.record.sessionId, rawEntry.data.sessionId, childFile);
+						this.#scheduleCatalogFlush();
+					}
+				}
 				this.#deliverEvent(session, msg.event);
 				return;
 			}
@@ -3788,6 +3822,7 @@ export class AgentManager {
 	}
 
 	async #deleteBatch(rootSessionIds: readonly string[]): Promise<{ sessionId: string; deleted: boolean; deletedFiles: number }[]> {
+		this.#flushDirtyCatalog();
 		const lineageGraph = await this.#buildLineageGraphAsync(rootSessionIds);
 		const allDeletedSessionIds = new Set<string>();
 		const removedConversationDirs = new Set<string>();
@@ -3869,6 +3904,7 @@ export class AgentManager {
 			let deletedFiles = 0;
 			for (const filePath of targetFiles) {
 				invalidateSessionFileIndex(filePath);
+				this.#lineageScannedFiles.delete(filePath);
 				try {
 					if (existsSync(filePath)) {
 						unlinkSync(filePath);
@@ -4116,29 +4152,87 @@ export class AgentManager {
 			}
 		}
 
-		// 3. Single-pass bounded-concurrency streaming disk scan (discovers externally created subagent/child files once for the whole batch)
+		// 3. Incremental bounded-concurrency disk scan: only read new or modified `.jsonl` files
+		//    (unchanged files reuse their stat-verified cached header/links and already-persisted `session_lineage` rows).
 		const allFiles = this.#allSessionJsonlFiles();
+		const currentFileSet = new Set(allFiles);
+		for (const cachedPath of this.#lineageScannedFiles.keys()) {
+			if (!currentFileSet.has(cachedPath)) {
+				this.#lineageScannedFiles.delete(cachedPath);
+			}
+		}
 		const fileToId = new Map<string, string>();
-		const pendingParentFiles: Array<{ parentFile: string; childId: string }> = [];
+		const pendingParentFiles: Array<{ parentFile: string; childId: string; childFile: string; newlyDiscovered: boolean }> = [];
 		await mapLimit(allFiles, DELETE_SCAN_CONCURRENCY, async (file) => {
+			const st = await statAsync(file, { bigint: true }).catch(() => undefined);
+			if (!st) {
+				this.#lineageScannedFiles.delete(file);
+				return;
+			}
+			const cached = this.#lineageScannedFiles.get(file);
+			if (
+				cached &&
+				cached.mtimeNs === st.mtimeNs &&
+				cached.ctimeNs === st.ctimeNs &&
+				cached.ino === st.ino &&
+				cached.size === st.size
+			) {
+				if (cached.headerId) {
+					fileById.set(cached.headerId, file);
+					fileToId.set(file, cached.headerId);
+					if (cached.parentSession) {
+						pendingParentFiles.push({
+							parentFile: cached.parentSession,
+							childId: cached.headerId,
+							childFile: file,
+							newlyDiscovered: false,
+						});
+					}
+					for (const edge of cached.links) {
+						addChild(cached.headerId, edge.childId);
+						if (edge.childFile) fileById.set(edge.childId, edge.childFile);
+					}
+				}
+				return;
+			}
+			this.#lineageDiskScanCount++;
 			const { header, links } = await readSessionHeaderAndLinksAsync(file);
+			this.#lineageScannedFiles.set(file, {
+				mtimeNs: st.mtimeNs,
+				ctimeNs: st.ctimeNs,
+				ino: st.ino,
+				size: st.size,
+				...(header?.id ? { headerId: header.id } : {}),
+				...(header?.parentSession ? { parentSession: header.parentSession } : {}),
+				links,
+			});
 			if (!header) return;
 			fileById.set(header.id, file);
 			fileToId.set(file, header.id);
 			if (header.parentSession) {
-				pendingParentFiles.push({ parentFile: header.parentSession, childId: header.id });
+				pendingParentFiles.push({
+					parentFile: header.parentSession,
+					childId: header.id,
+					childFile: file,
+					newlyDiscovered: true,
+				});
 			}
 			for (const edge of links) {
 				addChild(header.id, edge.childId);
 				if (edge.childFile) fileById.set(edge.childId, edge.childFile);
+				this.#markLineageEdge(header.id, edge.childId, edge.childFile);
 			}
 		});
-		for (const { parentFile, childId } of pendingParentFiles) {
+		for (const { parentFile, childId, childFile, newlyDiscovered } of pendingParentFiles) {
 			let parentId = fileToId.get(parentFile);
 			if (!parentId && existsSync(parentFile)) {
 				parentId = (await readSessionFileHeaderAsync(parentFile))?.id;
 			}
-			addChild(parentId ?? parentFile, childId);
+			const resolvedParent = parentId ?? parentFile;
+			addChild(resolvedParent, childId);
+			if (newlyDiscovered) {
+				this.#markLineageEdge(resolvedParent, childId, childFile);
+			}
 		}
 
 		return { fileById, childrenByParent };

@@ -4,8 +4,8 @@
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { rmSync } from "node:fs";
-import { rename, unlink, writeFile } from "node:fs/promises";
+import { renameSync, rmSync } from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type ClientRole,
@@ -90,6 +90,7 @@ export interface RtcManagerOptions {
 	onTerminalDataChannel?: (peer: RtcPeer, rtcId: string, data: Buffer) => void;
 	onKeysReleased?: (event: RtcKeysReleasedEvent) => void;
 	spawnHelper?: () => RtcHelperTransport;
+	leaseDiskRefreshMs?: number;
 	log?: (line: string) => void;
 }
 
@@ -995,8 +996,9 @@ export class RtcManager {
 			expiresAt,
 		};
 		this.#armDesktopLeaseExpiry(lease);
+		const refreshMs = this.#options.leaseDiskRefreshMs ?? DESKTOP_LEASE_DISK_REFRESH_MS;
 		const elapsed = now - lease.lastDiskWriteAt;
-		if (elapsed >= DESKTOP_LEASE_DISK_REFRESH_MS) {
+		if (elapsed >= refreshMs) {
 			if (lease.diskRefreshTimer !== undefined) {
 				clearTimeout(lease.diskRefreshTimer);
 				lease.diskRefreshTimer = undefined;
@@ -1008,7 +1010,7 @@ export class RtcManager {
 				if (this.#desktopLease && this.#desktopLease.nonce === lease.nonce) {
 					this.#persistDesktopLeaseAsync(this.#desktopLease);
 				}
-			}, DESKTOP_LEASE_DISK_REFRESH_MS - elapsed);
+			}, refreshMs - elapsed);
 			timer.unref?.();
 			lease.diskRefreshTimer = timer;
 		}
@@ -1028,7 +1030,9 @@ export class RtcManager {
 					await unlink(tmp).catch(() => {});
 					return;
 				}
-				await rename(tmp, lease.leasePath);
+				// Perform the final rename synchronously right after the nonce check so `#releaseDesktopLease`
+				// / `#acquireDesktopLease` cannot interleave and resurrect or overwrite a released/newer lease.
+				renameSync(tmp, lease.leasePath);
 			} catch {
 				await unlink(tmp).catch(() => {});
 			} finally {

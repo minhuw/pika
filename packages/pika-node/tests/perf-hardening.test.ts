@@ -11,7 +11,7 @@
  *    list RPC wire byte caps, and `loadConfig` cache isolation.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
@@ -21,6 +21,7 @@ import { DeltaCoalescer, projectSessionEvent, SessionEntrySyncer } from "../src/
 import { AgentManager, isAutomatedBotRecord } from "../src/agent.ts";
 import { nextCronOccurrence, prevCronOccurrence } from "../src/bot-scheduler.ts";
 import { BotManager } from "../src/bot.ts";
+import { BrowserManager } from "../src/browser.ts";
 import { listOf } from "../src/checkouts.ts";
 import { IngestService, readLines, type IngestStreamWire, type IngestTransport } from "../src/ingest.ts";
 import { LogFile } from "../src/logfile.ts";
@@ -781,5 +782,258 @@ process.on("message", (msg) => {
 
 		// Oversized non-degradable custom event was dropped rather than killing delivery
 		expect(agentEvents.some((m) => (m.event as Record<string, unknown>).type === "custom_unbounded")).toBe(false);
+	});
+
+	it("prevents browser and desktop lease resurrection or nonce overwrite when released during async disk refresh", async () => {
+		const home = tempHome();
+		cleanups.push(() => home.cleanup());
+		ensureDirs(home);
+
+		// 1. Browser lease release-vs-refresh race
+		const browser = new BrowserManager({
+			paths: home,
+			resolveAgent: (agentId) => (agentId === "a-browser" ? { agentId: "a-browser", sessionId: "sess-lease-race", cdpUrl: "ws://127.0.0.1:9222/devtools/page/1" } : undefined),
+			drainAgentBrowserCalls: async () => {},
+			connectCdp: async () => ({
+				send: async () => ({}),
+				onEvent: () => () => {},
+				close: () => {},
+			}),
+			leaseDiskRefreshMs: 0,
+			log: () => {},
+		});
+		cleanups.push(() => browser.dispose());
+
+		const peer = {
+			name: "browser-admin",
+			closed: false,
+			role: "admin" as const,
+			channelId: "ch-1",
+			clientFingerprint: "fp-admin-1",
+			send: () => {},
+		};
+		await browser.attach(peer, { agentId: "a-browser" });
+		await browser.control(peer, { agentId: "a-browser", mode: "interactive" });
+		const browserLeasePath = join(home.leasesDir, "browser-sess-lease-race.json");
+		expect(existsSync(browserLeasePath)).toBe(true);
+
+		// Trigger async lease disk refresh via input, then synchronously release BEFORE the async writeFile completes!
+		await browser.input(peer, "a-browser", { kind: "mouse", action: "move", x: 10, y: 20 });
+		await browser.control(peer, { agentId: "a-browser", mode: "view_only" });
+		expect(existsSync(browserLeasePath)).toBe(false);
+
+		// Wait for in-flight async writeFile to finish; lease MUST stay deleted with zero leftover .tmp files!
+		await new Promise((r) => setTimeout(r, 80));
+		expect(existsSync(browserLeasePath)).toBe(false);
+		expect(readdirSync(home.leasesDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+
+		// Re-acquire after triggering an async refresh and verify the newer lease nonce is preserved (never overwritten)
+		await browser.control(peer, { agentId: "a-browser", mode: "interactive" });
+		await browser.input(peer, "a-browser", { kind: "mouse", action: "move", x: 30, y: 40 });
+		await browser.control(peer, { agentId: "a-browser", mode: "view_only" });
+		await browser.control(peer, { agentId: "a-browser", mode: "interactive" });
+		const newestLease = JSON.parse(readFileSync(browserLeasePath, "utf8")) as { nonce: string };
+		await new Promise((r) => setTimeout(r, 80));
+		const afterSettle = JSON.parse(readFileSync(browserLeasePath, "utf8")) as { nonce: string };
+		expect(afterSettle.nonce).toBe(newestLease.nonce);
+		expect(readdirSync(home.leasesDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+
+		// 2. Desktop RTC lease release-vs-refresh race
+		const rtc = new RtcManager({
+			paths: home,
+			config: () => ({ version: 1, desktop: "control" }),
+			lastHubPongAt: () => Date.now(),
+			drainAgentDesktopCalls: async () => {},
+			leaseDiskRefreshMs: 0,
+			spawnHelper: () => ({
+				pid: 99999,
+				send: () => {},
+				buffered: () => 0,
+				onMessage: () => () => {},
+				onExit: () => () => {},
+				kill: () => {},
+			}),
+			log: () => {},
+		});
+		cleanups.push(() => rtc.dispose());
+
+		const rtcPeer = {
+			name: "rtc-admin",
+			closed: false,
+			role: "admin" as const,
+			channelId: "ch-rtc-1",
+			clientFingerprint: "fp-rtc-admin",
+			send: () => {},
+		};
+		const { rtcId } = await rtc.open(rtcPeer, {
+			targets: [{ kind: "desktop" }],
+		});
+		await rtc.control(rtcPeer, { rtcId, mode: "interactive" });
+		const desktopLeasePath = join(home.leasesDir, "desktop.json");
+		expect(existsSync(desktopLeasePath)).toBe(true);
+
+		// Trigger async desktop lease disk refresh via clipboard, then synchronously release via mode="view_only"
+		rtc.clipboard(rtcPeer, { rtcId, text: "refresh-lease" });
+		await rtc.control(rtcPeer, { rtcId, mode: "view_only" });
+		expect(existsSync(desktopLeasePath)).toBe(false);
+
+		await new Promise((r) => setTimeout(r, 80));
+		expect(existsSync(desktopLeasePath)).toBe(false);
+		expect(readdirSync(home.leasesDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+
+		// Re-acquire after triggering an async refresh and verify newer desktop lease nonce is never overwritten
+		await rtc.control(rtcPeer, { rtcId, mode: "interactive" });
+		rtc.clipboard(rtcPeer, { rtcId, text: "refresh-lease-2" });
+		await rtc.control(rtcPeer, { rtcId, mode: "view_only" });
+		await rtc.control(rtcPeer, { rtcId, mode: "interactive" });
+		const newestDesktop = JSON.parse(readFileSync(desktopLeasePath, "utf8")) as { nonce: string };
+		await new Promise((r) => setTimeout(r, 80));
+		const afterDesktopSettle = JSON.parse(readFileSync(desktopLeasePath, "utf8")) as { nonce: string };
+		expect(afterDesktopSettle.nonce).toBe(newestDesktop.nonce);
+		expect(readdirSync(home.leasesDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+	});
+
+	it("skips unchanged .jsonl files across repeated agent.delete() calls and persists live session-link edges", async () => {
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(() => {
+			home.cleanup();
+			ws.cleanup();
+		});
+		ensureDirs(home);
+
+		// Seed 4 unrelated session files on disk
+		for (let i = 1; i <= 4; i++) {
+			writeFileSync(
+				join(home.agentSessions, `sess-keep-${i}.jsonl`),
+				`${JSON.stringify({ type: "session", version: 3, id: `sess-keep-${i}`, cwd: ws.dir })}\n`,
+				"utf8",
+			);
+		}
+		// Seed a child file that will be linked via live `entry_appended` `pi-extensions.session-link`
+		const linkedChildFile = join(home.agentSessions, "sess-linked-child.jsonl");
+		writeFileSync(
+			linkedChildFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "sess-linked-child", cwd: ws.dir })}\n`,
+			"utf8",
+		);
+
+		const workerDir = tempWorkspace();
+		cleanups.push(() => workerDir.cleanup());
+		const linkWorker = join(workerDir.dir, "link-worker.mjs");
+		writeFileSync(
+			linkWorker,
+			`
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+const send = (m, cb) => typeof process.send === "function" && process.connected ? process.send(m, undefined, undefined, cb) : cb?.();
+let agentId = "";
+process.on("message", (msg) => {
+	if (msg.type === "init") {
+		agentId = msg.agentId;
+		const sf = join(msg.sessionDir, msg.sessionId + ".jsonl");
+		writeFileSync(sf, JSON.stringify({ type: "session", version: 3, id: msg.sessionId, cwd: msg.cwd }) + "\\n");
+		send({ type: "ready", sessionId: msg.sessionId, sessionFile: sf, leafId: null, provider: "mock", model: "mock-1", tools: [], chdirDisabled: true });
+	} else if (msg.type === "command") {
+		send({
+			type: "event",
+			event: {
+				type: "entry_appended",
+				agentId,
+				entry: {
+					id: "link-1",
+					parentId: null,
+					type: "custom",
+					customType: "pi-extensions.session-link",
+					data: { sessionId: "sess-linked-child", sessionFile: ${JSON.stringify(linkedChildFile)} },
+				},
+			},
+		});
+		send({ type: "command_reply", reqId: msg.reqId, ok: true, data: {} });
+	} else if (msg.type === "hibernate" || msg.type === "shutdown") {
+		send({ type: "hibernating" }, () => process.exit(0));
+	}
+});
+`,
+			"utf8",
+		);
+
+		const agents = new AgentManager({
+			paths: home,
+			config: () => loadConfig(home),
+			place: () => undefined,
+			broadcast: () => {},
+			log: () => {},
+			workerPath: linkWorker,
+			memoryProvider: () => ({ free: 16 * 1024 ** 3, total: 32 * 1024 ** 3 }),
+		});
+		cleanups.push(() => agents.shutdown());
+
+		const { agent: parent } = await agents.spawn(undefined, { profile: { kind: "coding", cwd: ws.dir }, name: "Parent" });
+		await agents.command(parent.agentId, { type: "prompt", message: "emit-link" });
+
+		// 1st delete: scans the files currently on disk once
+		await agents.delete("nonexistent-1");
+		const scansAfterFirst = agents.lineageDiskScanCount;
+		expect(scansAfterFirst).toBe(6); // 4 keep + 1 linked child + 1 parent
+
+		// 2nd delete with zero file changes: MUST perform 0 additional disk scans!
+		await agents.delete("nonexistent-2");
+		expect(agents.lineageDiskScanCount).toBe(scansAfterFirst);
+
+		// Modify 1 file on disk -> 3rd delete scans ONLY that 1 modified file
+		appendFileSync(join(home.agentSessions, "sess-keep-1.jsonl"), `${JSON.stringify({ type: "message", id: "m1" })}\n`, "utf8");
+		await agents.delete("nonexistent-3");
+		expect(agents.lineageDiskScanCount).toBe(scansAfterFirst + 1);
+
+		// Live `pi-extensions.session-link` edge persisted into SQLite `session_lineage` and cascades deletion to child!
+		const db = openNodeDb(home.db);
+		cleanups.push(() => db.close());
+		const edges = db
+			.prepare("SELECT parent_session_id, child_session_id FROM session_lineage WHERE parent_session_id = ?")
+			.all(parent.sessionId) as Array<{ parent_session_id: string; child_session_id: string }>;
+		expect(edges).toContainEqual({ parent_session_id: parent.sessionId, child_session_id: "sess-linked-child" });
+
+		await agents.delete(parent.sessionId);
+		expect(existsSync(linkedChildFile)).toBe(false);
+	});
+
+	it("keeps exact oversizedEntryThreshold CRLF lines non-oversized and invalidates sessionIndexCache on same-ms replacement", async () => {
+		const ws = tempWorkspace();
+		cleanups.push(() => ws.cleanup());
+		const file = join(ws.dir, "crlf-boundary.jsonl");
+		const header = JSON.stringify({ type: "session", version: 3, id: "s-crlf", cwd: ws.dir });
+		const prefix = '{"type":"message","id":"e-exact","parentId":null,"message":{"role":"user","content":"';
+		const suffix = '"}}';
+		const exactPadLen = LIMITS.oversizedEntryThreshold - Buffer.byteLength(prefix + suffix, "utf8");
+		const exactLine = `${prefix}${"A".repeat(exactPadLen)}${suffix}`;
+		expect(Buffer.byteLength(exactLine, "utf8")).toBe(LIMITS.oversizedEntryThreshold);
+
+		const overPrefix = '{"type":"message","id":"e-over","parentId":"e-exact","message":{"role":"user","content":"';
+		const overPadLen = LIMITS.oversizedEntryThreshold + 1 - Buffer.byteLength(overPrefix + suffix, "utf8");
+		const overLine = `${overPrefix}${"B".repeat(overPadLen)}${suffix}`;
+		expect(Buffer.byteLength(overLine, "utf8")).toBe(LIMITS.oversizedEntryThreshold + 1);
+
+		writeFileSync(file, `${header}\r\n${exactLine}\r\n${overLine}\r\n`, "utf8");
+		const idx1 = await readSessionFileIndexAsync(file);
+		expect(idx1.byId.get("e-exact")?.oversized).toBe(false);
+		expect(idx1.byId.get("e-over")?.oversized).toBe(true);
+
+		const slice = await readSessionBranchSliceAsync(file, "e-over", { limit: 5 });
+		expect((slice.entries[0] as { oversized?: boolean; id?: string }).oversized).toBeUndefined();
+		expect((slice.entries[0] as { id?: string }).id).toBe("e-exact");
+		expect((slice.entries[1] as { oversized?: boolean; id?: string }).oversized).toBe(true);
+
+		// Atomic replacement with same byte size in the same millisecond changes inode -> cache MUST invalidate!
+		const tmp = `${file}.replace`;
+		const sameSizeReplacement = `${header}\r\n${exactLine.replace("e-exact", "e-newid")}\r\n${overLine}\r\n`;
+		expect(Buffer.byteLength(sameSizeReplacement, "utf8")).toBe(statSync(file).size);
+		writeFileSync(tmp, sameSizeReplacement, "utf8");
+		renameSync(tmp, file);
+
+		const idx2 = await readSessionFileIndexAsync(file);
+		expect(idx2.byId.has("e-newid")).toBe(true);
+		expect(idx2.byId.has("e-exact")).toBe(false);
+		invalidateSessionFileIndex(file);
 	});
 });

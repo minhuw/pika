@@ -2,7 +2,7 @@
  * Shared JSONL session-file readers, branch traversal, oversized-entry stubbing, and
  * lightweight metadata scanners used by `agent.ts`, `agent-host.ts`, and `agent-telemetry.ts`.
  */
-import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, type BigIntStats } from "node:fs";
 import { open as openAsync, stat as statAsync } from "node:fs/promises";
 import {
 	LIMITS,
@@ -72,6 +72,9 @@ export interface IndexedSessionEntry {
 export interface SessionFileIndex {
 	filePath: string;
 	mtimeMs: number;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+	ino: bigint;
 	size: number;
 	headerId?: string;
 	parentSession?: string;
@@ -588,7 +591,7 @@ class LineAccumulator {
 			this.trailWsCount = effective.length - nonWsEnd;
 		}
 
-		const contentBytesSoFar = this.rawLength - this.leadTrimmed;
+		const contentBytesSoFar = this.rawLength - this.leadTrimmed - this.trailWsCount;
 		if (!this.oversized && contentBytesSoFar > LIMITS.oversizedEntryThreshold) {
 			// Transition to bounded head/tail capture mode so multi-MB lines never buffer whole payload in memory.
 			const prev = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks);
@@ -642,25 +645,36 @@ class LineAccumulator {
 
 /**
  * Builds or returns a cached lightweight byte-offset index for a JSONL session file keyed by
- * `(filePath, mtimeMs, size)`. Never retains full line text in memory and scans in 128 KiB chunks.
+ * `(filePath, mtimeNs, ctimeNs, ino, size)`. Never retains full line text in memory and scans in 128 KiB chunks.
  */
 export async function readSessionFileIndexAsync(filePath: string): Promise<SessionFileIndex> {
-	let st: Awaited<ReturnType<typeof statAsync>>;
+	let st: BigIntStats;
 	try {
-		st = await statAsync(filePath);
+		st = await statAsync(filePath, { bigint: true });
 	} catch {
 		sessionIndexCache.delete(filePath);
 		return {
 			filePath,
 			mtimeMs: 0,
+			mtimeNs: 0n,
+			ctimeNs: 0n,
+			ino: 0n,
 			size: 0,
 			links: [],
 			entries: [],
 			byId: new Map(),
 		};
 	}
+	const sizeNum = Number(st.size);
+	const mtimeMsNum = Number(st.mtimeMs);
 	const cached = sessionIndexCache.get(filePath);
-	if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+	if (
+		cached &&
+		cached.mtimeNs === st.mtimeNs &&
+		cached.ctimeNs === st.ctimeNs &&
+		cached.ino === st.ino &&
+		cached.size === sizeNum
+	) {
 		cacheSessionFileIndex(cached);
 		return cached;
 	}
@@ -790,8 +804,11 @@ export async function readSessionFileIndexAsync(filePath: string): Promise<Sessi
 	} catch {
 		return {
 			filePath,
-			mtimeMs: st.mtimeMs,
-			size: st.size,
+			mtimeMs: mtimeMsNum,
+			mtimeNs: st.mtimeNs,
+			ctimeNs: st.ctimeNs,
+			ino: st.ino,
+			size: sizeNum,
 			links: [],
 			entries: [],
 			byId: new Map(),
@@ -802,8 +819,11 @@ export async function readSessionFileIndexAsync(filePath: string): Promise<Sessi
 
 	const index: SessionFileIndex = {
 		filePath,
-		mtimeMs: st.mtimeMs,
-		size: st.size,
+		mtimeMs: mtimeMsNum,
+		mtimeNs: st.mtimeNs,
+		ctimeNs: st.ctimeNs,
+		ino: st.ino,
+		size: sizeNum,
 		...(headerId ? { headerId } : {}),
 		...(parentSession ? { parentSession } : {}),
 		...(sessionName !== undefined ? { sessionName } : {}),
@@ -1053,11 +1073,17 @@ export async function readLatestAssistantTextAsync(
 export async function readSessionHeaderAndLinksAsync(
 	filePath: string,
 ): Promise<{ header?: SessionFileHeader; links: SessionLinkEdge[] }> {
-	// Fast path: reuse cached index if stat matches
+	// Fast path: reuse cached index if bigint stat signature matches
 	try {
-		const st = await statAsync(filePath);
+		const st = await statAsync(filePath, { bigint: true });
 		const cached = sessionIndexCache.get(filePath);
-		if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+		if (
+			cached &&
+			cached.mtimeNs === st.mtimeNs &&
+			cached.ctimeNs === st.ctimeNs &&
+			cached.ino === st.ino &&
+			cached.size === Number(st.size)
+		) {
 			return {
 				...(cached.headerId
 					? {

@@ -7,8 +7,8 @@
  * windows and non-blocking `Page.screencastFrameAck` timeouts, and enforces full-surface drain-then-fence
  * takeover privacy via atomic `$PIKA_NODE_HOME/run/leases/browser-<sessionId>.json` lease files.
  */
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { rename, unlink, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	type BrowserInputEvent,
@@ -83,6 +83,7 @@ export interface BrowserManagerOptions {
 	sendRtcBrowserFrame?: (peer: BrowserPeer, frame: Extract<NodeEvent, { type: "browser.frame" }>) => boolean;
 	connectCdp?: (wsUrl: string) => Promise<BrowserCdpClient>;
 	discoverCdpTarget?: (sessionId: string) => Promise<{ wsUrl: string; url?: string; title?: string } | undefined>;
+	leaseDiskRefreshMs?: number;
 	log?: (line: string) => void;
 }
 
@@ -1094,8 +1095,9 @@ export class BrowserManager {
 			expiresAt: nextExpiry,
 		};
 		this.#armLeaseExpiry(lease);
+		const refreshMs = this.#options.leaseDiskRefreshMs ?? BROWSER_LEASE_DISK_REFRESH_MS;
 		const elapsed = now - lease.lastDiskWriteAt;
-		if (elapsed >= BROWSER_LEASE_DISK_REFRESH_MS) {
+		if (elapsed >= refreshMs) {
 			if (lease.diskRefreshTimer !== undefined) {
 				clearTimeout(lease.diskRefreshTimer);
 				lease.diskRefreshTimer = undefined;
@@ -1108,7 +1110,7 @@ export class BrowserManager {
 				if (current && current.nonce === lease.nonce) {
 					this.#persistLeaseAsync(current);
 				}
-			}, BROWSER_LEASE_DISK_REFRESH_MS - elapsed);
+			}, refreshMs - elapsed);
 			timer.unref?.();
 			lease.diskRefreshTimer = timer;
 		}
@@ -1130,7 +1132,9 @@ export class BrowserManager {
 					await unlink(tmp).catch(() => {});
 					return;
 				}
-				await rename(tmp, lease.leasePath);
+				// Perform the final rename synchronously right after the nonce check so `#releaseLease`
+				// / `#acquireLease` cannot interleave and resurrect or overwrite a released/newer lease.
+				renameSync(tmp, lease.leasePath);
 			} catch {
 				await unlink(tmp).catch(() => {});
 			} finally {
