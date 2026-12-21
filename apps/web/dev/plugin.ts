@@ -264,7 +264,7 @@ export function devPreview(mode: string): Plugin {
 				},
 				{
 					detail: fx.summary("s-deck-pty", {
-						title: "Fix Unicode grapheme cluster width sync in pika-node xterm headless",
+						title: "Fix Unicode grapheme cluster width sync in pika-node Ghostty headless",
 						device: "macbook-air",
 						deviceName: "macbook-air",
 						project: "pika-node",
@@ -277,7 +277,7 @@ export function devPreview(mode: string): Plugin {
 						tokens: { input: 64_000, output: 11_200, cacheRead: 690_000, cacheWrite: 16_000 },
 						cost: 0.76,
 					}),
-					entries: [fx.entry(0, fx.header("s-deck-pty")), fx.entry(1, fx.userMessage("Align Nerd Font and CJK grapheme widths between daemon and Deck")), fx.entry(2, fx.assistantMessage([{ type: "text", text: "Synced `@xterm/addon-unicode-graphemes` table." }]))],
+					entries: [fx.entry(0, fx.header("s-deck-pty")), fx.entry(1, fx.userMessage("Align Nerd Font and CJK grapheme widths between daemon and Deck")), fx.entry(2, fx.assistantMessage([{ type: "text", text: "Synced `@gkoreli/ghostty-vt-js` mode 2027 width table." }]))],
 					turns: [fx.turn(0, 1, 2, { userText: "Align Nerd Font and CJK grapheme widths", durationMs: 31_000, cost: 0.76 })],
 				},
 				{

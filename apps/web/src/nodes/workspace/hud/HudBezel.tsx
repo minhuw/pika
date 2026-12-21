@@ -1,5 +1,6 @@
-import { type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { cx } from "../../../components/ui";
+import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
 import type { HarnessContextUsage } from "../ComposerDock";
 import { formatContextWindow } from "../modelPreferences";
@@ -58,37 +59,53 @@ function buildSparklinePoints(samples: readonly number[] | undefined) {
 
 function HudPopoverCard(props: {
 	open: boolean;
-	align: "center" | "right";
+	anchor: RefObject<HTMLButtonElement | null>;
+	align: "start" | "center" | "end";
 	widthClass: string;
+	paddingClass?: string;
 	ariaLabel: string;
 	dialogAttrs: Record<string, string>;
+	wrapRef: RefObject<HTMLDivElement | null>;
+	onDismiss: () => void;
 	onMouseEnter: () => void;
 	onMouseLeave: (event: ReactMouseEvent<HTMLDivElement>) => void;
 	children: ReactNode;
 }) {
 	return (
-		<div
-			onMouseEnter={props.onMouseEnter}
-			onMouseLeave={props.onMouseLeave}
-			className={cx(
-				"absolute bottom-full z-40 pb-2 font-sans transition-[opacity,translate] duration-(--dur-enter) ease-(--ease-out-expo) motion-reduce:transition-none",
-				props.align === "center" ? "left-1/2 -translate-x-1/2" : "right-0",
-				props.open ? "visible pointer-events-auto translate-y-0 opacity-100" : "invisible pointer-events-none translate-y-1 opacity-0",
-			)}
+		<Popover
+			open={props.open}
+			modal={false}
+			onOpenChange={(next, details) => {
+				if (next) return;
+				if (details.reason === "outside-press" && props.wrapRef.current?.contains(details.event.target as Node)) return;
+				props.onDismiss();
+			}}
 		>
-			<div
+			<PopoverContent
+				anchor={props.anchor}
+				side="top"
+				align={props.align}
+				sideOffset={8}
+				collisionPadding={12}
+				initialFocus={false}
+				finalFocus={false}
 				role="dialog"
 				aria-label={props.ariaLabel}
 				data-open={props.open ? "true" : "false"}
 				{...props.dialogAttrs}
+				onMouseDown={(e) => e.nativeEvent.stopPropagation()}
+				onMouseEnter={props.onMouseEnter}
+				onMouseLeave={props.onMouseLeave}
 				className={cx(
-					"surface-popover max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float p-3.5 text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
+					"surface-popover max-w-[calc(100vw-24px)] rounded-[14px] border border-menu-line bg-float font-sans text-[12px] leading-[1.45] text-ink shadow-[var(--shadow-popover,var(--shadow-float))]",
+					props.paddingClass ?? "p-3.5",
 					props.widthClass,
+					!props.open && "pointer-events-none",
 				)}
 			>
 				{props.children}
-			</div>
-		</div>
+			</PopoverContent>
+		</Popover>
 	);
 }
 
@@ -148,6 +165,11 @@ export function ContextTelemetryTrigger({
 	const pinnedRef = useRef(false);
 	const hoverTimers = useHoverTimers();
 	const wrapRef = useRef<HTMLDivElement>(null);
+	const wfTriggerRef = useRef<HTMLButtonElement>(null);
+	const contextTriggerRef = useRef<HTMLButtonElement>(null);
+	const toolsTriggerRef = useRef<HTMLButtonElement>(null);
+	const tokensTriggerRef = useRef<HTMLButtonElement>(null);
+	const costTriggerRef = useRef<HTMLButtonElement>(null);
 
 	useEffect(() => {
 		if (activePanel === null) pinnedRef.current = false;
@@ -175,21 +197,12 @@ export function ContextTelemetryTrigger({
 		setActivePanel(null);
 	}, [hoverTimers, setActivePanel]);
 
-	useEffect(() => {
-		if (activePanel === null) return;
-		const onPointerDown = (e: MouseEvent) => {
-			if (!wrapRef.current?.contains(e.target as Node)) closePopover();
-		};
-		const onKeyDown = (e: KeyboardEvent) => {
-			if (e.key === "Escape") closePopover();
-		};
-		document.addEventListener("mousedown", onPointerDown);
-		document.addEventListener("keydown", onKeyDown);
-		return () => {
-			document.removeEventListener("mousedown", onPointerDown);
-			document.removeEventListener("keydown", onKeyDown);
-		};
-	}, [activePanel, closePopover]);
+	const dismissPanel = useCallback(
+		(panel: Exclude<HudStripPopover, null>) => {
+			if (activePanel === panel) closePopover();
+		},
+		[activePanel, closePopover],
+	);
 
 	const scheduleClose = useCallback(
 		(delayMs: number) => hoverTimers.scheduleClose(delayMs, () => !pinnedRef.current && setActivePanel(null)),
@@ -236,8 +249,11 @@ export function ContextTelemetryTrigger({
 		(e?: ReactMouseEvent<HTMLDivElement>) => {
 			if (activePanel === null || pinnedRef.current) return;
 			const rect = e?.currentTarget.getBoundingClientRect();
-			const movingDown = Boolean(e && rect && rect.height > 0 && e.clientY >= rect.bottom - 4);
-			scheduleClose(movingDown ? HUD_STRIP_UPWARD_GRACE_MS : HUD_STRIP_LEAVE_CLOSE_DELAY_MS);
+			const side = e?.currentTarget.dataset.side;
+			const movingTowardStrip = Boolean(
+				e && rect && rect.height > 0 && (side === "bottom" ? e.clientY <= rect.top + 4 : e.clientY >= rect.bottom - 4),
+			);
+			scheduleClose(movingTowardStrip ? HUD_STRIP_UPWARD_GRACE_MS : HUD_STRIP_LEAVE_CLOSE_DELAY_MS);
 		},
 		[activePanel, scheduleClose],
 	);
@@ -395,7 +411,7 @@ export function ContextTelemetryTrigger({
 				hudActive ? "opacity-100" : "opacity-60",
 			)}
 		>
-			<button {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
+			<button ref={wfTriggerRef} {...triggerProps("waterfall", "Inspect live turn waterfall", "min-w-0 gap-2")} data-hud-wf-trigger="" data-hud-speed-meter="">
 				<span className="inline-flex items-center gap-1.5">
 					<svg width="34" height="12" viewBox="0 0 44 14" aria-hidden="true" className="shrink-0 overflow-visible">
 						<line x1="0" y1="12.5" x2="44" y2="12.5" stroke="var(--color-line)" strokeWidth={1} />
@@ -425,6 +441,7 @@ export function ContextTelemetryTrigger({
 			<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
 			<button
+				ref={contextTriggerRef}
 				{...triggerProps(
 					"context",
 					compacting ? "Compacting context…" : contextMap.hasData ? `Context ${contextMap.pct}% used — hover or click for context breakdown` : "Inspect context usage details",
@@ -463,7 +480,7 @@ export function ContextTelemetryTrigger({
 			<span className="h-2.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
 			<div className="flex shrink-0 items-center gap-0.5">
-				<button {...triggerProps("tools", "Inspect tool call count and execution latency", rightBtnClass)} data-hud-tools-trigger="">
+				<button ref={toolsTriggerRef} {...triggerProps("tools", "Inspect tool call count and execution latency", rightBtnClass)} data-hud-tools-trigger="">
 					<WrenchToolIcon size={11} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-tool-count="">
 						{toolCalls}
@@ -480,14 +497,14 @@ export function ContextTelemetryTrigger({
 					)}
 				</button>
 
-				<button {...triggerProps("tokens", "Inspect session token breakdown", rightBtnClass)} data-hud-tokens-trigger="">
+				<button ref={tokensTriggerRef} {...triggerProps("tokens", "Inspect session token breakdown", rightBtnClass)} data-hud-tokens-trigger="">
 					<CubeTokensIcon size={11} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-total-tokens="">
 						{usageStats ? fmtTok(usageStats.totalTok) : "—"}
 					</span>
 				</button>
 
-				<button {...triggerProps("cost", "Inspect session cost breakdown", rightBtnClass)} data-hud-cost-trigger="">
+				<button ref={costTriggerRef} {...triggerProps("cost", "Inspect session cost breakdown", rightBtnClass)} data-hud-cost-trigger="">
 					<ReceiptCostIcon size={11} />
 					<span className="font-medium text-muted transition-colors group-hover/hud:text-ink" data-hud-cost="">
 						{usageStats?.totalCost !== undefined ? fmtCost(usageStats.totalCost) : "—"}
@@ -495,16 +512,31 @@ export function ContextTelemetryTrigger({
 				</button>
 			</div>
 
-			{activePanel === "waterfall" && (
-				<WaterfallPopover turns={telemetry?.turns} onClose={closePopover} onMouseEnter={handlePopoverEnter} onMouseLeave={() => handlePopoverLeave()} />
-			)}
+			<HudPopoverCard
+				open={activePanel === "waterfall"}
+				anchor={wfTriggerRef}
+				align="start"
+				widthClass="w-[min(540px,calc(100vw-24px))]"
+				paddingClass="p-4"
+				ariaLabel="Live Turn Waterfall"
+				dialogAttrs={{ "data-hud-waterfall-popover": "" }}
+				wrapRef={wrapRef}
+				onDismiss={() => dismissPanel("waterfall")}
+				onMouseEnter={handlePopoverEnter}
+				onMouseLeave={handlePopoverLeave}
+			>
+				<WaterfallPopover turns={telemetry?.turns} onClose={closePopover} />
+			</HudPopoverCard>
 
 			<HudPopoverCard
 				open={activePanel === "context"}
+				anchor={contextTriggerRef}
 				align="center"
 				widthClass="w-[308px]"
 				ariaLabel="Context window breakdown"
 				dialogAttrs={{ "data-hud-telemetry-popover": "", "data-hud-context-popover": "" }}
+				wrapRef={wrapRef}
+				onDismiss={() => dismissPanel("context")}
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
@@ -591,23 +623,31 @@ export function ContextTelemetryTrigger({
 				</div>
 			</HudPopoverCard>
 
-			{activePanel === "tools" && (
-				<ToolStatsPopover
-					toolStats={telemetry?.toolStats}
-					turns={telemetry?.turns}
-					onSelectHotspot={onSelectHotspot}
-					onClose={closePopover}
-					onMouseEnter={handlePopoverEnter}
-					onMouseLeave={() => handlePopoverLeave()}
-				/>
-			)}
+			<HudPopoverCard
+				open={activePanel === "tools"}
+				anchor={toolsTriggerRef}
+				align="end"
+				widthClass="w-[min(480px,calc(100vw-24px))]"
+				paddingClass="p-4"
+				ariaLabel="Tool Execution and Latency"
+				dialogAttrs={{ "data-hud-tools-popover": "" }}
+				wrapRef={wrapRef}
+				onDismiss={() => dismissPanel("tools")}
+				onMouseEnter={handlePopoverEnter}
+				onMouseLeave={handlePopoverLeave}
+			>
+				<ToolStatsPopover toolStats={telemetry?.toolStats} turns={telemetry?.turns} onSelectHotspot={onSelectHotspot} onClose={closePopover} />
+			</HudPopoverCard>
 
 			<HudPopoverCard
 				open={activePanel === "tokens"}
-				align="right"
+				anchor={tokensTriggerRef}
+				align="end"
 				widthClass="w-[264px]"
 				ariaLabel="Session token breakdown"
 				dialogAttrs={{ "data-hud-token-popover": "", "data-hud-token-breakdown": "" }}
+				wrapRef={wrapRef}
+				onDismiss={() => dismissPanel("tokens")}
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>
@@ -645,10 +685,13 @@ export function ContextTelemetryTrigger({
 
 			<HudPopoverCard
 				open={activePanel === "cost"}
-				align="right"
+				anchor={costTriggerRef}
+				align="end"
 				widthClass="w-[268px]"
 				ariaLabel="Session cost breakdown"
 				dialogAttrs={{ "data-hud-cost-popover": "", "data-hud-cost-breakdown": "" }}
+				wrapRef={wrapRef}
+				onDismiss={() => dismissPanel("cost")}
 				onMouseEnter={handlePopoverEnter}
 				onMouseLeave={handlePopoverLeave}
 			>

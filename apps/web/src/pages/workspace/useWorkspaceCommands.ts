@@ -365,10 +365,10 @@ export function useWorkspaceCommands(params: {
 	page["focus.terminal"] = () => {
 		const id = onScreen;
 		if (ready && id) {
-			const textarea = byData("data-layer-terminal", layerKey(ready.info.id, id))?.querySelector<HTMLElement>(".xterm-helper-textarea");
+			const textarea = byData("data-layer-terminal", layerKey(ready.info.id, id))?.querySelector<HTMLElement>("[data-terminal-host] textarea");
 			if (textarea && shown(textarea.closest("[data-layer-terminal]"))) return void textarea.focus();
 		}
-		return focusFirst("[data-layer-terminal][data-visible] .xterm-helper-textarea");
+		return focusFirst("[data-layer-terminal][data-visible] [data-terminal-host] textarea");
 	};
 	page["focus.files"] = () => {
 		if (!ready) return false;

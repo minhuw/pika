@@ -393,7 +393,7 @@ export interface KeyFocus {
 
 export function focusOf(target: EventTarget | null): KeyFocus {
 	if (!(target instanceof Element)) return { terminal: false, text: false, diff: false, rail: false };
-	const terminal = target.closest(".xterm") !== null;
+	const terminal = target.closest("[data-terminal-host]") !== null;
 	const element = target as HTMLElement;
 	const text =
 		!terminal &&

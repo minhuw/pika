@@ -1,10 +1,13 @@
-import { useId, useRef, useState, type FormEvent } from "react";
+import { useForm, useSelector } from "@tanstack/react-form";
+import { useId, useMemo, useRef, useState } from "react";
+import * as v from "valibot";
 import { Segmented } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
 import { Checkbox } from "../components/ui-shadcn/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../components/ui-shadcn/dialog";
+import { FormField, firstFieldError, firstFormError } from "../components/ui-shadcn/form-field";
 import { Input } from "../components/ui-shadcn/input";
-import { FolderPathField, formatDisplayPath, type FolderQuickRoot } from "./chrome/FolderPathField";
+import { FolderPathField, type FolderQuickRoot, formatDisplayPath } from "./chrome/FolderPathField";
 import { isCloneUrl, type Requests } from "./contract";
 import { expandHome } from "./files";
 
@@ -26,6 +29,50 @@ const MODES = [
 ] as const;
 
 type Mode = (typeof MODES)[number][0];
+
+interface CloneCheckoutFormValues {
+	mode: Mode;
+	url: string;
+	targetPath: string;
+	branch: string;
+	name: string;
+	initGit: boolean;
+}
+
+function createCloneCheckoutSchema(home: string) {
+	return v.pipe(
+		v.object({
+			mode: v.picklist(["clone", "create"]),
+			url: v.string(),
+			targetPath: v.pipe(
+				v.string(),
+				v.check((val) => {
+					const expanded = expandHome(val.trim(), home);
+					return Boolean(expanded && expanded !== "/");
+				}, "Target path must be an absolute directory path (or start with ~)."),
+			),
+			branch: v.string(),
+			name: v.string(),
+			initGit: v.boolean(),
+		}),
+		v.forward(
+			v.partialCheck(
+				[["mode"], ["url"]],
+				(input) => input.mode !== "clone" || isCloneUrl(input.url.trim()),
+				"Invalid clone URL. Use https://, ssh://, or SCP-style host:path without embedded credentials, leading '-', file://, or ext::.",
+			),
+			["url"],
+		),
+		v.forward(
+			v.partialCheck(
+				[["mode"], ["branch"]],
+				(input) => input.mode !== "clone" || !input.branch.trim().startsWith("-"),
+				"Branch name cannot start with '-'.",
+			),
+			["branch"],
+		),
+	);
+}
 
 /**
  * Extract a safe repository folder name from a valid clone URL (`https://`, `ssh://`, or SCP-style).
@@ -89,14 +136,7 @@ export function CloneCheckoutDialog({
 	onCancel,
 }: CloneCheckoutDialogProps) {
 	const initialBase = initialTargetBase(defaultDir, home);
-	const [mode, setMode] = useState<Mode>("clone");
-	const [url, setUrl] = useState("");
-	const [targetPath, setTargetPath] = useState(initialBase);
-	const [branch, setBranch] = useState("");
-	const [name, setName] = useState("");
-	const [initGit, setInitGit] = useState(true);
-	const [busy, setBusy] = useState(false);
-	const [error, setError] = useState<string | null>(null);
+	const [submitError, setSubmitError] = useState<string | null>(null);
 
 	// Track whether the user manually typed Target path so URL changes never overwrite manual edits.
 	const baseParentRef = useRef(initialBase);
@@ -108,107 +148,124 @@ export function CloneCheckoutDialog({
 	const nameId = useId();
 	const initGitId = useId();
 
+	const schema = useMemo(() => createCloneCheckoutSchema(home), [home]);
+	const defaultValues = useMemo<CloneCheckoutFormValues>(
+		() => ({
+			mode: "clone",
+			url: "",
+			targetPath: initialBase,
+			branch: "",
+			name: "",
+			initGit: true,
+		}),
+		[initialBase],
+	);
+
+	const form = useForm({
+		defaultValues,
+		validators: { onSubmit: schema },
+		listeners: {
+			onChange: () => {
+				setSubmitError(null);
+			},
+		},
+		onSubmitInvalid: () => {
+			setSubmitError(null);
+		},
+		onSubmit: async ({ value }) => {
+			setSubmitError(null);
+			const expanded = expandHome(value.targetPath.trim(), home);
+			if (!expanded || expanded === "/") return;
+			const cleanPath = expanded.replace(/\/+$/, "");
+			try {
+				if (value.mode === "clone") {
+					const cleanBranch = value.branch.trim();
+					await onClone({
+						url: value.url.trim(),
+						targetPath: cleanPath,
+						...(cleanBranch ? { branch: cleanBranch } : {}),
+					});
+					return;
+				}
+				const cleanName = value.name.trim();
+				await onCreate({
+					targetPath: cleanPath,
+					...(cleanName ? { name: cleanName } : {}),
+					initGit: value.initGit,
+				});
+			} catch (cause) {
+				setSubmitError(cause instanceof Error ? cause.message : String(cause));
+			}
+		},
+	});
+
+	const mode = useSelector(form.store, (s) => s.values.mode);
+	const busy = useSelector(form.store, (s) => s.isSubmitting);
+	const validationError = useSelector(form.store, (s) => firstFormError(s.errors, s.fieldMeta));
+	const error = submitError ?? validationError;
+
+	const clearFieldSubmitErrors = () => {
+		form.setErrorMap({ onSubmit: undefined });
+		for (const fieldName of ["url", "targetPath", "branch", "name"] as const) {
+			const meta = form.getFieldMeta(fieldName);
+			if (meta?.errorMap?.onSubmit !== undefined) {
+				form.setFieldMeta(fieldName, (prev) => ({
+					...prev,
+					errorMap: { ...prev.errorMap, onSubmit: undefined },
+				}));
+			}
+		}
+	};
+
 	const handleUrlChange = (nextUrl: string) => {
-		setUrl(nextUrl);
-		setError(null);
-		const canAutoDerive = !manualPathEditRef.current || (targetPath.length > 1 && targetPath.endsWith("/"));
+		form.setFieldValue("url", nextUrl);
+		const currentTargetPath = form.getFieldValue("targetPath");
+		const canAutoDerive = !manualPathEditRef.current || (currentTargetPath.length > 1 && currentTargetPath.endsWith("/"));
 		if (!canAutoDerive) return;
-		if (targetPath.length > 1 && targetPath.endsWith("/")) {
-			const trimmedBase = targetPath.replace(/\/+$/, "");
+		if (currentTargetPath.length > 1 && currentTargetPath.endsWith("/")) {
+			const trimmedBase = currentTargetPath.replace(/\/+$/, "");
 			if (!trimmedBase) return;
 			baseParentRef.current = trimmedBase;
 		}
 		const repo = repoNameFromUrl(nextUrl);
 		if (repo) {
 			manualPathEditRef.current = false;
-			setTargetPath(joinDisplayPath(baseParentRef.current, repo));
+			form.setFieldValue("targetPath", joinDisplayPath(baseParentRef.current, repo));
 		} else if (!manualPathEditRef.current) {
-			setTargetPath(baseParentRef.current);
+			form.setFieldValue("targetPath", baseParentRef.current);
 		}
 	};
 
 	const handleTargetPathChange = (nextPath: string) => {
-		setTargetPath(nextPath);
 		manualPathEditRef.current = true;
-		setError(null);
+		form.setFieldValue("targetPath", nextPath);
 	};
 
 	const handleBrowseSelect = (selectedAbsPath: string) => {
 		const pickedDisplay = formatDisplayPath(selectedAbsPath, home) || selectedAbsPath;
-		setError(null);
-		if (mode === "clone") {
-			const repo = repoNameFromUrl(url);
+		setSubmitError(null);
+		if (form.getFieldValue("mode") === "clone") {
+			const repo = repoNameFromUrl(form.getFieldValue("url"));
 			if (repo) {
 				const alreadyHasRepo = pickedDisplay === repo || pickedDisplay.endsWith(`/${repo}`);
 				if (alreadyHasRepo) {
 					manualPathEditRef.current = true;
-					setTargetPath(pickedDisplay);
+					form.setFieldValue("targetPath", pickedDisplay);
 				} else {
 					baseParentRef.current = pickedDisplay;
 					manualPathEditRef.current = false;
-					setTargetPath(joinDisplayPath(pickedDisplay, repo));
+					form.setFieldValue("targetPath", joinDisplayPath(pickedDisplay, repo));
 				}
 				return;
 			}
 			baseParentRef.current = pickedDisplay;
 			manualPathEditRef.current = false;
-			setTargetPath(pickedDisplay);
+			form.setFieldValue("targetPath", pickedDisplay);
 			return;
 		}
 		baseParentRef.current = pickedDisplay;
 		manualPathEditRef.current = true;
-		setTargetPath(pickedDisplay);
-	};
-
-	const submit = async (event: FormEvent) => {
-		event.preventDefault();
-		const expanded = expandHome(targetPath.trim(), home);
-		if (!expanded || expanded === "/") {
-			setError("Target path must be an absolute directory path (or start with ~).");
-			return;
-		}
-		const cleanPath = expanded.replace(/\/+$/, "");
-
-		if (mode === "clone") {
-			const cleanUrl = url.trim();
-			if (!isCloneUrl(cleanUrl)) {
-				setError(
-					"Invalid clone URL. Use https://, ssh://, or SCP-style host:path without embedded credentials, leading '-', file://, or ext::.",
-				);
-				return;
-			}
-			const cleanBranch = branch.trim();
-			if (cleanBranch.startsWith("-")) {
-				setError("Branch name cannot start with '-'.");
-				return;
-			}
-			setBusy(true);
-			setError(null);
-			try {
-				await onClone({
-					url: cleanUrl,
-					targetPath: cleanPath,
-					...(cleanBranch ? { branch: cleanBranch } : {}),
-				});
-			} catch (cause) {
-				setError(cause instanceof Error ? cause.message : String(cause));
-				setBusy(false);
-			}
-			return;
-		}
-
-		setBusy(true);
-		setError(null);
-		try {
-			await onCreate({
-				targetPath: cleanPath,
-				...(name.trim() ? { name: name.trim() } : {}),
-				initGit,
-			});
-		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
-			setBusy(false);
-		}
+		form.setFieldValue("targetPath", pickedDisplay);
 	};
 
 	return (
@@ -216,9 +273,7 @@ export function CloneCheckoutDialog({
 			<DialogContent className="max-w-[480px]" data-clone-checkout-dialog="">
 				<DialogTitle>{mode === "clone" ? `Clone a repository on ${nodeName}` : `Create a folder on ${nodeName}`}</DialogTitle>
 				<DialogDescription>
-					{mode === "clone"
-						? `Clone a git repository directly onto ${nodeName}.`
-						: `Create a new project folder on ${nodeName}.`}
+					{mode === "clone" ? `Clone a git repository directly onto ${nodeName}.` : `Create a new project folder on ${nodeName}.`}
 				</DialogDescription>
 				<div className="mt-3">
 					<Segmented
@@ -226,95 +281,130 @@ export function CloneCheckoutDialog({
 						value={mode}
 						options={MODES}
 						onChange={(next) => {
-							setMode(next);
-							setError(null);
+							form.setFieldValue("mode", next);
+							setSubmitError(null);
+							clearFieldSubmitErrors();
 						}}
 					/>
 				</div>
-				<form onSubmit={(event) => void submit(event)} className="mt-3 space-y-3">
+				<form
+					noValidate
+					onSubmit={(event) => {
+						event.preventDefault();
+						void form.handleSubmit();
+					}}
+					className="mt-3 space-y-3"
+				>
 					{mode === "clone" && (
-						<div>
-							<label htmlFor={urlId} className="block text-[12px] font-medium text-muted">
-								Repository URL
-							</label>
-							<Input
-								id={urlId}
-								value={url}
-								onChange={(e) => handleUrlChange(e.target.value)}
-								placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
-								disabled={busy}
-								autoFocus
-								className="mt-1 font-mono text-[12px]"
-								data-clone-url=""
-							/>
-						</div>
+						<form.Field name="url">
+							{(field) => (
+								<FormField label="Repository URL" htmlFor={urlId} labelClassName="font-medium">
+									<Input
+										id={urlId}
+										value={field.state.value}
+										onBlur={field.handleBlur}
+										onChange={(e) => handleUrlChange(e.target.value)}
+										placeholder="https://github.com/org/repo.git or git@github.com:org/repo.git"
+										disabled={busy}
+										autoFocus
+										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
+										className="font-mono text-[12px]"
+										data-clone-url=""
+									/>
+								</FormField>
+							)}
+						</form.Field>
 					)}
-					<div>
-						<label htmlFor={pathId} className="block text-[12px] font-medium text-muted">
-							Target path
-						</label>
-						<FolderPathField
-							id={pathId}
-							className="mt-1"
-							value={targetPath}
-							onChange={handleTargetPathChange}
-							onBrowseSelect={handleBrowseSelect}
-							home={home}
-							nodeName={nodeName}
-							{...(listFolders ? { listFolders } : {})}
-							{...(quickRoots ? { quickRoots } : {})}
-							{...(onPickNative ? { onPickNative } : {})}
-							placeholder={mode === "clone" ? "~/code/my-project" : "~/code/new-project"}
-							disabled={busy}
-							invalid={Boolean(error)}
-							browseTitle={mode === "clone" ? `Choose parent folder on ${nodeName}` : `Choose folder on ${nodeName}`}
-							browseConfirmLabel="Select Folder"
-							inputProps={{ "data-clone-target-path": "" }}
-						/>
-					</div>
+					<form.Field name="targetPath">
+						{(field) => (
+							<FormField label="Target path" htmlFor={pathId} labelClassName="font-medium">
+								<FolderPathField
+									id={pathId}
+									value={field.state.value}
+									onChange={handleTargetPathChange}
+									onBrowseSelect={handleBrowseSelect}
+									home={home}
+									nodeName={nodeName}
+									{...(listFolders ? { listFolders } : {})}
+									{...(quickRoots ? { quickRoots } : {})}
+									{...(onPickNative ? { onPickNative } : {})}
+									placeholder={mode === "clone" ? "~/code/my-project" : "~/code/new-project"}
+									disabled={busy}
+									invalid={Boolean(firstFieldError(field.state.meta.errors) || error)}
+									browseTitle={mode === "clone" ? `Choose parent folder on ${nodeName}` : `Choose folder on ${nodeName}`}
+									browseConfirmLabel="Select Folder"
+									inputProps={{ "data-clone-target-path": "", onBlur: field.handleBlur }}
+								/>
+							</FormField>
+						)}
+					</form.Field>
 					{mode === "clone" ? (
-						<div>
-							<label htmlFor={branchId} className="block text-[12px] font-medium text-muted">
-								Branch <span className="font-normal text-subtle">(optional)</span>
-							</label>
-							<Input
-								id={branchId}
-								value={branch}
-								onChange={(e) => {
-									setBranch(e.target.value);
-									if (error) setError(null);
-								}}
-								placeholder="main"
-								disabled={busy}
-								className="mt-1 font-mono text-[12px]"
-								data-clone-branch=""
-							/>
-						</div>
+						<form.Field name="branch">
+							{(field) => (
+								<FormField
+									label={
+										<>
+											Branch <span className="font-normal text-subtle">(optional)</span>
+										</>
+									}
+									htmlFor={branchId}
+									labelClassName="font-medium"
+								>
+									<Input
+										id={branchId}
+										value={field.state.value}
+										onBlur={field.handleBlur}
+										onChange={(e) => field.handleChange(e.target.value)}
+										placeholder="main"
+										disabled={busy}
+										aria-invalid={Boolean(firstFieldError(field.state.meta.errors)) || undefined}
+										className="font-mono text-[12px]"
+										data-clone-branch=""
+									/>
+								</FormField>
+							)}
+						</form.Field>
 					) : (
 						<>
-							<div>
-								<label htmlFor={nameId} className="block text-[12px] font-medium text-muted">
-									Display name <span className="font-normal text-subtle">(optional)</span>
-								</label>
-								<Input
-									id={nameId}
-									value={name}
-									onChange={(e) => {
-										setName(e.target.value);
-										if (error) setError(null);
-									}}
-									placeholder="My Project"
-									disabled={busy}
-									className="mt-1"
-									data-create-name=""
-								/>
-							</div>
-							<label htmlFor={initGitId} className="flex w-fit cursor-pointer items-center gap-2 text-[13px] text-ink">
-								<Checkbox id={initGitId} checked={initGit} onCheckedChange={setInitGit} disabled={busy} data-create-init-git="" />
-								<span>
-									Initialize git repository (<code className="code-chip">git init</code>)
-								</span>
-							</label>
+							<form.Field name="name">
+								{(field) => (
+									<FormField
+										label={
+											<>
+												Display name <span className="font-normal text-subtle">(optional)</span>
+											</>
+										}
+										htmlFor={nameId}
+										labelClassName="font-medium"
+									>
+										<Input
+											id={nameId}
+											value={field.state.value}
+											onBlur={field.handleBlur}
+											onChange={(e) => field.handleChange(e.target.value)}
+											placeholder="My Project"
+											disabled={busy}
+											data-create-name=""
+										/>
+									</FormField>
+								)}
+							</form.Field>
+							<form.Field name="initGit">
+								{(field) => (
+									<label htmlFor={initGitId} className="flex w-fit cursor-pointer items-center gap-2 text-[13px] text-ink">
+										<Checkbox
+											id={initGitId}
+											checked={field.state.value}
+											onCheckedChange={(checked) => field.handleChange(checked)}
+											disabled={busy}
+											data-create-init-git=""
+										/>
+										<span>
+											Initialize git repository (<code className="code-chip">git init</code>)
+										</span>
+									</label>
+								)}
+							</form.Field>
 						</>
 					)}
 					{error && (

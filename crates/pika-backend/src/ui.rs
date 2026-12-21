@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use pika_core::util::escape_html;
 
 /// The Content-Security-Policy of every UI response while nodes are on (see "Server hardening" in `docs/specs/NODE.md`).
-pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 pub const PLACEHOLDER_HTML: &str = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>pika</title></head>\n<body style=\"font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; color: #37352f\">\n<div id=\"root\"></div>\n<h1 style=\"font-weight: 600\">pika</h1>\n<p>The server is running, but this build does not include the web UI. Build <code>apps/web</code> and rebuild the binary.</p>\n</body>\n</html>\n";
 
@@ -457,6 +457,11 @@ mod tests {
             "application/javascript; charset=utf-8",
             b"console.log(1);".to_vec(),
         );
+        store.insert(
+            "assets/terminal.wasm",
+            content_type_for_path("assets/terminal.wasm"),
+            vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+        );
 
         let resp = serve_ui("GET", "/", "/u/alice", true, Some(&store));
         assert_eq!(resp.status, 200);
@@ -466,10 +471,10 @@ mod tests {
         assert!(html.contains(r#"src="/u/alice/assets/app.js""#));
         assert!(html.contains(r#"href="/u/alice/assets/app.css""#));
         assert!(html.contains(r#"href="data:image/png;base64,AAA""#));
-        assert_eq!(
-            resp.header("content-security-policy"),
-            Some(CONTENT_SECURITY_POLICY)
-        );
+        let csp = resp.header("content-security-policy");
+        assert_eq!(csp, Some(CONTENT_SECURITY_POLICY));
+        assert!(CONTENT_SECURITY_POLICY.contains("script-src 'self' 'wasm-unsafe-eval';"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("'unsafe-eval'"));
 
         let missing_asset = serve_ui("GET", "/assets/missing.js", "/u/alice", true, Some(&store));
         assert_eq!(missing_asset.status, 404);
@@ -482,6 +487,23 @@ mod tests {
         assert_eq!(
             existing_asset.header("cache-control"),
             Some("public, max-age=31536000, immutable")
+        );
+
+        let wasm_asset = serve_ui("GET", "/assets/terminal.wasm", "/u/alice", true, Some(&store));
+        assert_eq!(wasm_asset.status, 200);
+        assert_eq!(wasm_asset.header("content-type"), Some("application/wasm"));
+        assert_eq!(
+            wasm_asset.header("cache-control"),
+            Some("public, max-age=31536000, immutable")
+        );
+        assert_eq!(wasm_asset.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(
+            wasm_asset.header("content-security-policy"),
+            Some(CONTENT_SECURITY_POLICY)
+        );
+        assert_eq!(
+            wasm_asset.body,
+            vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
         );
     }
 

@@ -6,7 +6,7 @@
  * macOS installer (`apps/desktop/scripts/install-mac.mjs`).
  *
  * INVARIANT: This module and its entire transitive import graph MUST NEVER import native addons
- * or heavy daemon runtime packages (`node-pty`, `@xterm/headless`, `@xterm/addon-serialize`,
+ * or heavy daemon runtime packages (`node-pty`, `@gkoreli/ghostty-vt-js`,
  * `@earendil-works/*`, `@pika/agent-modules`, `ws`).
  */
 export * from "./drain-probe.ts";

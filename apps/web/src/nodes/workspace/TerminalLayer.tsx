@@ -1,7 +1,7 @@
 /**
  * The terminal layer: every terminal any workspace shows is drawn here once, keyed by its node and id, and placed
  * over the slot its pane registered (`SlotRegistry`). Moving a tab between groups, splitting, switching tabs or
- * places only moves (or hides) the drawn terminal; its xterm is never built again. A terminal without a slot on
+ * places only moves (or hides) the drawn terminal; its emulator is never built again. A terminal without a slot on
  * screen is hidden, which gives back its WebGL context (`TerminalView`'s `visible`). Each drawn terminal registers its
  * commands (find, upload, kill) and, while shown, its renderer with the registry, for the tab strip and the status bar.
  *
@@ -9,8 +9,9 @@
  * (c) 2026 Lovecast Inc.; see ORCA-LICENSE); the code is pika's own, and places terminals with measured boxes rather
  * than CSS anchor positioning.
  *
- * `TerminalView` (xterm and its addons, most of Workspace's code by size) is its own chunk: Workspace's frame, rail and tabs
- * paint without it, and Deck starts loading it as it mounts (`preloadTerminalView`), while the node's channel opens.
+ * `TerminalView` (`@gkoreli/ghostty-vt-js` and its WASM engine) is its own chunk: Workspace's frame, rail and tabs
+ * paint without it, and Workspace starts loading it and its WASM as it mounts (`preloadTerminalView`), while the node's
+ * channel opens.
  */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -27,8 +28,9 @@ import type { SlotRegistry } from "./slots";
 // Until it loads, an empty view's space, so an exited setup terminal's footer stays at the bottom.
 const TerminalView = onDemand(() => import("../TerminalView").then((module) => module.TerminalView), <div className="min-h-0 flex-1" data-terminal-loading="" />);
 
-/** Starts loading the terminal view's chunk, so a terminal shows as soon as its node's channel is open. */
-export const preloadTerminalView = (): Promise<unknown> => TerminalView.preload();
+/** Starts loading the terminal view's chunk and Ghostty WASM, so a terminal shows as soon as its node's channel is open. */
+export const preloadTerminalView = (): Promise<unknown> =>
+	Promise.all([TerminalView.preload(), import("../ghostty").then((module) => module.ensureGhostty())]);
 
 export interface LayerTerminal {
 	node: string;

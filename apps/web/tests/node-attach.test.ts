@@ -1,6 +1,7 @@
-import { Terminal } from "@xterm/xterm";
+import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { describe, expect, it } from "vitest";
 import { AttachStream } from "../src/nodes/attach";
+import { ensureGhostty } from "../src/nodes/ghostty";
 import { claimsSize, splitInput } from "../src/nodes/input";
 
 const snap = (outputSequence: number, data = "SCREEN") => ({ data, cols: 80, rows: 24, outputSequence });
@@ -52,15 +53,16 @@ describe("input frames", () => {
 		for (const typed of ["a", "ls\r", "\x1b", "\x1b[A", "\x1bOA", "\x1b[200~paste\x1b[201~", "\x1b[I typed"]) expect(claimsSize(typed), JSON.stringify(typed)).toBe(true);
 		for (const report of ["", "\x1b[I", "\x1b[O", "\x1b[O\x1b[I", "\x1b[<35;10;4M", "\x1b[<0;120;40m", "\x1b[32;10;4M", "\x1b[M#!!"]) expect(claimsSize(report), JSON.stringify(report)).toBe(false);
 	});
-	it("matches the focus reports a real xterm.js sends", async () => {
-		const host = document.createElement("div"), term = new Terminal({ cols: 20, rows: 4 }), sent: string[] = [];
+	it("matches the focus reports a real Ghostty terminal sends", async () => {
+		const ghostty = await ensureGhostty();
+		const host = document.createElement("div"), term = new Terminal({ ghostty, cols: 20, rows: 4, renderer: "canvas" }), sent: string[] = [];
 		document.body.append(host);
 		term.open(host);
 		term.onData((data) => sent.push(data));
 		await new Promise<void>((resolve) => term.write("\x1b[?1004h", resolve));
-		term.textarea!.dispatchEvent(new FocusEvent("focus"));
-		term.textarea!.dispatchEvent(new FocusEvent("blur"));
-		expect([sent, sent.some(claimsSize)]).toEqual([["\x1b[O", "\x1b[I", "\x1b[O"], false]);
+		term.textarea!.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+		term.textarea!.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+		expect([sent, sent.some(claimsSize)]).toEqual([["\x1b[I", "\x1b[O"], false]);
 		term.dispose();
 		host.remove();
 	});

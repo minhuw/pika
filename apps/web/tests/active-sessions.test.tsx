@@ -199,7 +199,8 @@ describe("message composer", () => {
 	it("sends with Ctrl+Enter and shows that the message was delivered", async () => {
 		const { server, dialog, text } = await openAlpha();
 		const send = btn("Send", dialog);
-		expect([document.activeElement, send.disabled]).toEqual([text, true]);
+		expect(send.disabled).toBe(true);
+		await waitFor(() => expect(document.activeElement).toBe(text));
 		fireEvent.change(text, { target: { value: "Please rebase onto main." } });
 		expect(send.disabled).toBe(false);
 		fireEvent.keyDown(text, { key: "Enter", ctrlKey: true });

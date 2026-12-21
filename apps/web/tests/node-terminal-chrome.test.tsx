@@ -1,8 +1,7 @@
+import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon } from "@xterm/addon-search";
 import { createRef } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import { menuItems, type MenuEntry } from "../src/nodes/chrome/Menu";
 import type { NodeEvent, TerminalInfo } from "../src/nodes/contract";
@@ -18,14 +17,13 @@ import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 const info = (id: string, extra: Partial<TerminalInfo> = {}) =>
 	makeTerminal(id, { title: "", cwd: "/p", pid: 1, createdAt: 1, argv: ["bash"], ...extra });
 
-beforeEach(() => { vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe("the terminal view's chrome", () => {
 	async function mount(fit = { cols: 80, rows: 24 }, extra: Partial<TerminalInfo> = {}) {
 		vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
 		vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(480);
-		vi.spyOn(FitAddon.prototype, "proposeDimensions").mockReturnValue(fit);
+		vi.spyOn(Terminal.prototype, "proposal", "get").mockReturnValue(fit);
 		const listeners = new Set<(event: NodeEvent) => void>();
 		const notices: Record<string, unknown>[] = [];
 		const channel = {
@@ -50,7 +48,11 @@ describe("the terminal view's chrome", () => {
 		expect([...root.children].filter((c) => !(c instanceof HTMLInputElement))).toEqual([root.querySelector("[data-terminal-host]")!.parentElement]);
 	});
 	it("opens a find widget floating over the grid, which finds next and previous and closes with Escape", async () => {
-		const [next, prev, clear] = [vi.spyOn(SearchAddon.prototype, "findNext").mockReturnValue(true), vi.spyOn(SearchAddon.prototype, "findPrevious").mockReturnValue(true), vi.spyOn(SearchAddon.prototype, "clearDecorations")];
+		const [next, prev, clear] = [
+			vi.spyOn(Terminal.prototype, "findNext").mockReturnValue(true),
+			vi.spyOn(Terminal.prototype, "findPrevious").mockReturnValue(true),
+			vi.spyOn(Terminal.prototype, "clearSearch"),
+		];
 		const { handle, q } = await mount();
 		act(() => handle.current!.find());
 		const widget = q("[data-terminal-search]")!;
@@ -59,9 +61,9 @@ describe("the terminal view's chrome", () => {
 		const input = within(widget).getByRole("textbox", { name: "Find in the terminal" });
 		expect([document.activeElement, widget.querySelector<HTMLButtonElement>("[data-find-next]")!.disabled]).toEqual([input, true]);
 		fireEvent.change(input, { target: { value: "error" } });
-		expect(next).toHaveBeenLastCalledWith("error", expect.objectContaining({ incremental: true }));
+		expect(next).toHaveBeenLastCalledWith("error");
 		fireEvent.keyDown(input, { key: "Enter" });
-		expect(next).toHaveBeenLastCalledWith("error", expect.objectContaining({ incremental: false }));
+		expect(next).toHaveBeenLastCalledWith("error");
 		fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
 		fireEvent.click(within(widget).getByRole("button", { name: "Next match" }));
 		fireEvent.click(within(widget).getByRole("button", { name: "Previous match" }));
@@ -293,7 +295,7 @@ describe("the tab strip's terminal actions", () => {
 		act(() => flush());
 		expect(document.activeElement).toBe(tabWrapper().querySelector("[role='tab']"));
 
-		// Click-away blur into an external control (e.g. xterm / editor) commits without stealing focus on RAF.
+		// Click-away blur into an external control (e.g. terminal / editor) commits without stealing focus on RAF.
 		const external = document.createElement("textarea");
 		document.body.appendChild(external);
 		try {

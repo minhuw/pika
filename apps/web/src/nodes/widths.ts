@@ -1,16 +1,11 @@
-import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
-import type { Terminal } from "@xterm/xterm";
+import type { ITerminalOptions } from "@gkoreli/ghostty-vt-js";
 
 /**
- * NODE.md, "One version": the daemon's headless screen measures characters with the grapheme provider of
- * @xterm/addon-unicode-graphemes 0.4.0, as pi-tui does (emoji two cells, VS16 and ZWJ sequences one emoji). A browser
- * terminal on xterm's default Unicode 6 table would draw emoji one cell narrower than the snapshot and pi laid them
- * out, so it loads the same addon and version (`packages/pika-node/src/widths.ts`).
+ * NODE.md, "One version": both the daemon's headless screen (`packages/pika-node/src/widths.ts`) and the browser
+ * terminal run the same pinned `@gkoreli/ghostty-vt-js` (`libghostty-vt`) engine with Ghostty's `"unicode"`
+ * grapheme-cluster width method (DEC mode 2027), matching pi-tui on emoji, VS16, skin tones, ZWJ sequences, flags,
+ * CJK, and Private Use Area icons.
  */
-export const UNICODE_VERSION = "15-graphemes";
+export const GRAPHEME_WIDTH_METHOD = "unicode" satisfies NonNullable<ITerminalOptions["graphemeWidthMethod"]>;
 
-/** Switches a terminal (with `allowProposedApi`) to the daemon's widths, before anything is written to it. */
-export function applyWidths(term: Terminal): void {
-	term.loadAddon(new UnicodeGraphemesAddon());
-	term.unicode.activeVersion = UNICODE_VERSION;
-}
+export const UNICODE_VERSION = GRAPHEME_WIDTH_METHOD;

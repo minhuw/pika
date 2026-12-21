@@ -526,8 +526,11 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 		expect(q("[data-model-connect-provider]")).toBeNull();
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 
-		fireEvent.change(document.querySelector<HTMLSelectElement>("[data-conversation-node-select]")!, { target: { value: "node-b" } });
-		expect(q("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-b");
+		fireEvent.click(q("[data-conversation-node-select]")!);
+		const nodeBOption = await screen.findByRole("option", { name: "Studio B" });
+		fireEvent.pointerDown(nodeBOption);
+		fireEvent.click(nodeBOption);
+		await waitFor(() => expect(q("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-b"));
 		fireEvent.click(q("[data-model-picker-trigger]")!);
 		await waitFor(() => expect(q("[data-model-picker-list]")?.textContent).toContain("Beta Model"));
 		expect(q("[data-model-picker-list]")?.textContent).not.toContain("Alpha Model");

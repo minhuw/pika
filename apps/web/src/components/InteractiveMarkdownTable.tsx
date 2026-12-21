@@ -1,8 +1,22 @@
+import {
+	columnFilteringFeature,
+	createColumnHelper,
+	createFilteredRowModel,
+	createSortedRowModel,
+	type FilterFn,
+	globalFilteringFeature,
+	metaHelper,
+	rowSortingFeature,
+	type SortFn,
+	type SortingState,
+	tableFeatures,
+	useTable,
+} from "@tanstack/react-table";
 import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import { Children, isValidElement, type ReactElement, type ReactNode, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount } from "../lib/format";
-import { Icon } from "./icons";
+import { Icon, UI_ICON_STROKE } from "./icons";
 import { cx } from "./ui";
 
 interface ParsedCell {
@@ -95,7 +109,10 @@ function parseSortableNumber(raw: string): number | null {
 		const mult = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000;
 		return Number.isFinite(n) ? n * mult : null;
 	}
-	const cleaned = trimmed.replace(/^[$€£¥+]/, "").replace(/[%x,]$/g, "").replace(/,/g, "");
+	const cleaned = trimmed
+		.replace(/^[$€£¥+]/, "")
+		.replace(/[%x,]$/g, "")
+		.replace(/,/g, "");
 	if (/^-?\d+(?:\.\d+)?$/.test(cleaned)) {
 		const n = Number(cleaned);
 		return Number.isFinite(n) ? n : null;
@@ -137,52 +154,89 @@ function formatTableAsMarkdown(headers: readonly ParsedCell[], rows: readonly Pa
 	return [head, sep, ...body].join("\n");
 }
 
-/**
- * Enhances settled GFM Markdown tables with local client-side column sorting, optional row filtering,
- * and 1-click Copy CSV / Copy Markdown while preserving all rich React cell children (file chips, links, code).
- */
-export function InteractiveMarkdownTable({ children }: { children: ReactNode }) {
-	const parsed = useMemo(() => parseReactTableChildren(children), [children]);
-	const [sort, setSort] = useState<{ col: number; dir: "asc" | "desc" } | null>(null);
+interface MarkdownColumnMeta {
+	readonly colIdx: number;
+	readonly header: ParsedCell;
+}
+
+const markdownTableFeatures = tableFeatures({
+	columnFilteringFeature,
+	globalFilteringFeature,
+	rowSortingFeature,
+	filteredRowModel: createFilteredRowModel(),
+	sortedRowModel: createSortedRowModel(),
+	columnMeta: metaHelper<MarkdownColumnMeta>(),
+});
+
+const markdownCellSortFn: SortFn<typeof markdownTableFeatures, ParsedRow> = (rowA, rowB, columnId) =>
+	compareMarkdownCells(String(rowA.getValue(columnId) ?? ""), String(rowB.getValue(columnId) ?? ""));
+
+const markdownGlobalFilterFn: FilterFn<typeof markdownTableFeatures, ParsedRow> = (row, columnId, filterValue) => {
+	const needle = String(filterValue ?? "")
+		.trim()
+		.toLowerCase();
+	if (!needle) return true;
+	return String(row.getValue(columnId) ?? "")
+		.toLowerCase()
+		.includes(needle);
+};
+
+const markdownColumnHelper = createColumnHelper<typeof markdownTableFeatures, ParsedRow>();
+
+function InteractiveMarkdownTableView({ parsed }: { parsed: ParsedTable }) {
+	"use no memo";
+	const [sorting, setSorting] = useState<SortingState>([]);
 	const [filterOpen, setFilterOpen] = useState(false);
 	const [query, setQuery] = useState("");
 	const filterInputRef = useRef<HTMLInputElement>(null);
 	const { copied: copiedCsv, copy: copyCsv } = useCopyFeedback();
 	const { copied: copiedMd, copy: copyMd } = useCopyFeedback();
 
-	const filteredRows = useMemo(() => {
-		if (!parsed) return [];
-		const needle = query.trim().toLowerCase();
-		if (!needle) return parsed.rows;
-		return parsed.rows.filter((row) => row.cells.some((cell) => cell.text.toLowerCase().includes(needle)));
-	}, [parsed, query]);
+	const columns = useMemo(
+		() =>
+			markdownColumnHelper.columns(
+				parsed.headers.map((header, colIdx) =>
+					markdownColumnHelper.accessor((row) => row.cells[colIdx]?.text ?? "", {
+						id: String(colIdx),
+						header: () => header.node,
+						sortDescFirst: false,
+						sortFn: markdownCellSortFn,
+						enableGlobalFilter: true,
+						meta: { colIdx, header },
+						cell: ({ row }) => row.original.cells[colIdx]?.node ?? null,
+					}),
+				),
+			),
+		[parsed.headers],
+	);
 
-	const displayRows = useMemo(() => {
-		if (!sort) return filteredRows;
-		const { col, dir } = sort;
-		return [...filteredRows].sort((a, b) => {
-			const cmp = compareMarkdownCells(a.cells[col]?.text ?? "", b.cells[col]?.text ?? "");
-			return dir === "asc" ? cmp : -cmp;
-		});
-	}, [filteredRows, sort]);
+	const data = useMemo(() => [...parsed.rows], [parsed.rows]);
 
-	if (!parsed || parsed.rows.length < 2) {
-		return (
-			<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-markdown-table="">
-				<div className="max-w-full overflow-x-auto">
-					<table className="!my-0 !w-full">{children}</table>
-				</div>
-			</div>
-		);
-	}
+	const table = useTable({
+		features: markdownTableFeatures,
+		data,
+		columns,
+		getRowId: (row, index) => `${String(row.key)}:${index}`,
+		enableMultiSort: false,
+		enableSortingRemoval: true,
+		sortDescFirst: false,
+		globalFilterFn: markdownGlobalFilterFn,
+		getColumnCanGlobalFilter: () => true,
+		state: {
+			sorting,
+			globalFilter: query,
+		},
+		onSortingChange: setSorting,
+		onGlobalFilterChange: (updater) => {
+			setQuery((prev) => String(typeof updater === "function" ? updater(prev) : (updater ?? "")));
+		},
+	});
 
-	const toggleSort = (col: number) => {
-		setSort((prev) => {
-			if (!prev || prev.col !== col) return { col, dir: "asc" };
-			if (prev.dir === "asc") return { col, dir: "desc" };
-			return null;
-		});
-	};
+	const tableRows = table.getRowModel().rows;
+	const displayRows = tableRows.map((row) => row.original);
+	const hasActiveSort = sorting.length > 0;
+	const hasActiveFilter = query.trim().length > 0;
+	const keepToolbarVisible = filterOpen || hasActiveFilter || hasActiveSort || copiedCsv || copiedMd;
 
 	const toggleFilter = () => {
 		setFilterOpen((open) => {
@@ -190,14 +244,11 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 			if (next) {
 				queueMicrotask(() => filterInputRef.current?.focus());
 			} else {
-				setQuery("");
+				table.setGlobalFilter("");
 			}
 			return next;
 		});
 	};
-
-	const hasActiveFilter = query.trim().length > 0;
-	const keepToolbarVisible = filterOpen || hasActiveFilter || sort !== null || copiedCsv || copiedMd;
 
 	return (
 		<div
@@ -216,11 +267,11 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 							ref={filterInputRef}
 							type="text"
 							value={query}
-							onChange={(e) => setQuery(e.target.value)}
+							onChange={(e) => table.setGlobalFilter(e.target.value)}
 							onKeyDown={(e) => {
 								if (e.key === "Escape") {
 									e.preventDefault();
-									setQuery("");
+									table.setGlobalFilter("");
 									setFilterOpen(false);
 								}
 							}}
@@ -236,10 +287,10 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 						)}
 					</div>
 					<div className="flex shrink-0 items-center gap-1">
-						{sort && (
+						{hasActiveSort && (
 							<button
 								type="button"
-								onClick={() => setSort(null)}
+								onClick={() => table.resetSorting()}
 								className="inline-flex h-5 cursor-pointer items-center rounded-[4px] px-1.5 font-sans text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 							>
 								Reset
@@ -276,7 +327,7 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 						<button
 							type="button"
 							onClick={() => {
-								setQuery("");
+								table.setGlobalFilter("");
 								setFilterOpen(false);
 							}}
 							aria-label="Close table filter"
@@ -300,10 +351,10 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 					)}
 					data-md-table-actions=""
 				>
-					{sort && (
+					{hasActiveSort && (
 						<button
 							type="button"
-							onClick={() => setSort(null)}
+							onClick={() => table.resetSorting()}
 							className="inline-flex h-5 cursor-pointer items-center rounded-[4px] px-1.5 font-sans text-[11px] text-subtle transition-colors hover:bg-hover hover:text-ink"
 						>
 							Reset
@@ -354,62 +405,82 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 			<div className="max-w-full overflow-x-auto">
 				<table className="!my-0 !w-full">
 					<thead>
-						<tr>
-							{parsed.headers.map((header, colIdx) => {
-								const activeSort = sort?.col === colIdx ? sort.dir : null;
-								return (
-									<th
-										key={colIdx}
-										style={header.align ? { textAlign: header.align } : undefined}
-										className="!p-0"
-										aria-sort={activeSort === "asc" ? "ascending" : activeSort === "desc" ? "descending" : "none"}
-									>
-										<button
-											type="button"
-											onClick={() => toggleSort(colIdx)}
-											data-md-table-sort={String(colIdx)}
-											className={cx(
-												"group/th flex w-full cursor-pointer items-center gap-1.5 px-[14px] py-[10px] text-left font-semibold text-ink transition-colors hover:bg-hover/40",
-												header.align === "right" && "justify-end",
-												header.align === "center" && "justify-center",
-											)}
+						{table.getHeaderGroups().map((headerGroup) => (
+							<tr key={headerGroup.id}>
+								{headerGroup.headers.map((header) => {
+									const meta = header.column.columnDef.meta;
+									const colIdx = meta?.colIdx ?? 0;
+									const align = meta?.header.align;
+									const activeSort = header.column.getIsSorted();
+									return (
+										<th
+											key={header.id}
+											style={align ? { textAlign: align } : undefined}
+											className="!p-0"
+											aria-sort={activeSort === "asc" ? "ascending" : activeSort === "desc" ? "descending" : "none"}
 										>
-											<span>{header.node}</span>
-											{activeSort === "asc" ? (
-												<ArrowUp size={11} strokeWidth={1.7} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />
-											) : activeSort === "desc" ? (
-												<ArrowDown size={11} strokeWidth={1.7} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />
-											) : (
-												<ArrowUpDown
-													size={11}
-													strokeWidth={1.55}
-													absoluteStrokeWidth
-													className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-55"
-													aria-hidden="true"
-												/>
-											)}
-										</button>
-									</th>
-								);
-							})}
-						</tr>
+											<button
+												type="button"
+												onClick={header.column.getToggleSortingHandler()}
+												data-md-table-sort={String(colIdx)}
+												className={cx(
+													"group/th flex w-full cursor-pointer items-center gap-1.5 px-[14px] py-[10px] text-left font-semibold text-ink transition-colors hover:bg-hover/40",
+													align === "right" && "justify-end",
+													align === "center" && "justify-center",
+												)}
+											>
+												<span>
+													<table.FlexRender header={header} />
+												</span>
+												{activeSort === "asc" ? (
+													<ArrowUp
+														size={11}
+														strokeWidth={UI_ICON_STROKE}
+														absoluteStrokeWidth
+														className="shrink-0 text-ink"
+														aria-hidden="true"
+													/>
+												) : activeSort === "desc" ? (
+													<ArrowDown
+														size={11}
+														strokeWidth={UI_ICON_STROKE}
+														absoluteStrokeWidth
+														className="shrink-0 text-ink"
+														aria-hidden="true"
+													/>
+												) : (
+													<ArrowUpDown
+														size={11}
+														strokeWidth={UI_ICON_STROKE}
+														absoluteStrokeWidth
+														className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-55"
+														aria-hidden="true"
+													/>
+												)}
+											</button>
+										</th>
+									);
+								})}
+							</tr>
+						))}
 					</thead>
 					<tbody>
-						{displayRows.length === 0 ? (
+						{tableRows.length === 0 ? (
 							<tr>
 								<td colSpan={parsed.headers.length} className="!py-3 text-[12px] italic text-subtle">
 									No rows match “{query.trim()}”.
 								</td>
 							</tr>
 						) : (
-							displayRows.map((row) => (
-								<tr key={row.key}>
-									{parsed.headers.map((header, colIdx) => {
-										const cell = row.cells[colIdx];
-										const align = cell?.align ?? header.align;
+							tableRows.map((row) => (
+								<tr key={row.id}>
+									{row.getAllCells().map((cell) => {
+										const meta = cell.column.columnDef.meta;
+										const colIdx = meta?.colIdx ?? 0;
+										const align = row.original.cells[colIdx]?.align ?? meta?.header.align;
 										return (
-											<td key={colIdx} style={align ? { textAlign: align } : undefined}>
-												{cell?.node}
+											<td key={cell.id} style={align ? { textAlign: align } : undefined}>
+												<table.FlexRender cell={cell} />
 											</td>
 										);
 									})}
@@ -421,4 +492,24 @@ export function InteractiveMarkdownTable({ children }: { children: ReactNode }) 
 			</div>
 		</div>
 	);
+}
+
+/**
+ * Enhances settled GFM Markdown tables with local client-side column sorting, optional row filtering,
+ * and 1-click Copy CSV / Copy Markdown while preserving all rich React cell children (file chips, links, code).
+ */
+export function InteractiveMarkdownTable({ children }: { children: ReactNode }) {
+	const parsed = useMemo(() => parseReactTableChildren(children), [children]);
+
+	if (!parsed || parsed.rows.length < 2) {
+		return (
+			<div className="overflow-hidden rounded-[6px] border border-line bg-page" data-markdown-table="">
+				<div className="max-w-full overflow-x-auto">
+					<table className="!my-0 !w-full">{children}</table>
+				</div>
+			</div>
+		);
+	}
+
+	return <InteractiveMarkdownTableView parsed={parsed} />;
 }

@@ -104,7 +104,7 @@ describe("slots & layout", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Close shell b" }));
 		expect([(value.onSplit as ReturnType<typeof vi.fn>).mock.calls, (value.onClose as ReturnType<typeof vi.fn>).mock.calls]).toEqual([[["row"], ["column"]], [["b"]]]);
 	});
-	it("renames an unfocused split pane across animation frames without focusing its xterm or dismissing InlineRename, and resets when split collapses", () => {
+	it("renames an unfocused split pane across animation frames without focusing its terminal or dismissing InlineRename, and resets when split collapses", () => {
 		const onFocus = vi.fn();
 		const onRename = vi.fn();
 		const { slots, rerender } = mountView(ab, "a", { label: (id) => `shell ${id}`, onFocus, onRename });

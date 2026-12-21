@@ -1,9 +1,10 @@
 import { AppWindow, Bookmark, Ellipsis, Globe, Pin, Plug, Search, SquarePen } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { copyText } from "../../lib/clipboard";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
@@ -353,7 +354,9 @@ export function ConversationCanvas({
 	onLoadMore, onReadEntry, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
 	onQuickOpen, streamSource, storeOwnedOptimistic = false,
 }: ConversationCanvasProps) {
+	const nodeSelectId = useId();
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
+	const connectedNodeItems = useMemo(() => connectedNodes.map((n) => ({ value: n.info.id, label: n.info.name })), [connectedNodes]);
 
 	const [draftNodeId, setDraftNodeId] = useState<string>(() => connectedNodes[0]?.info.id ?? "");
 	const [draftTools, setDraftTools] = useState<ConversationTools>(() => ({ ...DEFAULT_CONVERSATION_TOOLS }));
@@ -551,18 +554,33 @@ export function ConversationCanvas({
 
 			<div className="flex shrink-0 items-center gap-1.5">
 				{!active && connectedNodes.length > 1 && (
-					<label className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
-						<span>Node</span>
-						<select
+					<div className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
+						<label htmlFor={nodeSelectId}>Node</label>
+						<Select
+							items={connectedNodeItems}
 							value={effectiveNodeId}
-							onChange={(event) => setDraftNodeId(event.target.value)}
-							aria-label="Conversation node"
-							data-conversation-node-select=""
-							className="h-6 rounded-[6px] border border-line bg-page px-2 text-[12px] text-ink outline-none focus-visible:border-accent"
+							onValueChange={(next) => {
+								if (next) setDraftNodeId(next);
+							}}
 						>
-							{connectedNodes.map((n) => <option key={n.info.id} value={n.info.id}>{n.info.name}</option>)}
-						</select>
-					</label>
+							<SelectTrigger
+								id={nodeSelectId}
+								size="sm"
+								aria-label="Conversation node"
+								data-conversation-node-select=""
+								className="w-auto min-w-[104px] border-line bg-page px-2"
+							>
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{connectedNodes.map((n) => (
+									<SelectItem key={n.info.id} value={n.info.id}>
+										{n.info.name}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					</div>
 				)}
 
 				{onQuickOpen && (

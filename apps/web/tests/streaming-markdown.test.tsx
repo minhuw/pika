@@ -4,6 +4,7 @@ import {
 	alignRevealIndex,
 	healStreamingMarkdownTail,
 	StreamingMarkdown,
+	splitMarkdownBlocks,
 	useSmoothStreamText,
 } from "../src/components/StreamingMarkdown";
 
@@ -11,6 +12,165 @@ function SmoothHarness({ text, streaming }: { text: string; streaming: boolean }
 	const displayed = useSmoothStreamText(text, { streaming, reducedMotion: false });
 	return <div data-smooth-out="">{displayed}</div>;
 }
+
+describe("splitMarkdownBlocks", () => {
+	it("splits and classifies ATX/setext headings, fences, tables, lists (including nested fences), blockquotes, thematic breaks, and paragraphs", () => {
+		expect(splitMarkdownBlocks("")).toEqual([]);
+		expect(splitMarkdownBlocks("   \n\n\t  ")).toEqual([]);
+
+		const doc = [
+			"# ATX Heading",
+			"",
+			"Setext Heading",
+			"===",
+			"",
+			"A paragraph with **bold** text.",
+			"",
+			"| Col A | Col B |",
+			"| --- | ---: |",
+			"| 1 | 2 |",
+			"",
+			"- item 1",
+			"",
+			"  ```ts",
+			"  const nested = true;",
+			"  ```",
+			"",
+			"- item 2",
+			"",
+			"> quoted line",
+			"> second line",
+			"",
+			"---",
+			"",
+			"```ts",
+			"const x = 1;",
+			"```",
+			"",
+			"~~~py",
+			"y = 2",
+			"~~~",
+			"",
+			"    indentedCode()",
+		].join("\n");
+
+		const blocks = splitMarkdownBlocks(doc);
+		expect(blocks.map((b) => b.kind)).toEqual([
+			"heading",
+			"heading",
+			"paragraph",
+			"table",
+			"list",
+			"blockquote",
+			"thematic_break",
+			"fence",
+			"fence",
+			"paragraph",
+		]);
+		expect(blocks[0]).toMatchObject({ kind: "heading", raw: "# ATX Heading", closed: true });
+		expect(blocks[1]).toMatchObject({ kind: "heading", raw: "Setext Heading\n===", closed: true });
+		expect(blocks[3]?.raw).toBe("| Col A | Col B |\n| --- | ---: |\n| 1 | 2 |");
+		// Loose list containing an indented fenced code block remains one single list block.
+		expect(blocks[4]?.raw).toContain("```ts\n  const nested = true;\n  ```");
+		expect(blocks[4]?.raw).toContain("- item 2");
+		expect(blocks[5]?.raw).toBe("> quoted line\n> second line");
+		expect(blocks[6]?.raw).toBe("---");
+		expect(blocks[7]).toMatchObject({ kind: "fence", raw: "```ts\nconst x = 1;\n```", closed: true });
+		expect(blocks[8]).toMatchObject({ kind: "fence", raw: "~~~py\ny = 2\n~~~", closed: true });
+		// 4-space indented code block is classified as paragraph (not fence).
+		expect(blocks[9]).toMatchObject({ kind: "paragraph", raw: "    indentedCode()", closed: false });
+	});
+
+	it("handles unclosed streaming fences, partial tables, loose lists, and leading block indentation cleanly", () => {
+		expect(splitMarkdownBlocks("```ts")).toEqual([{ kind: "fence", raw: "```ts", startOffset: 0, endOffset: 5, closed: false }]);
+		expect(splitMarkdownBlocks("```ts\nconst x = 1;\n")).toEqual([
+			{ kind: "fence", raw: "```ts\nconst x = 1;", startOffset: 0, endOffset: 18, closed: false },
+		]);
+		expect(splitMarkdownBlocks("```ts\nconst x = 1;\n``")).toEqual([
+			{ kind: "fence", raw: "```ts\nconst x = 1;\n``", startOffset: 0, endOffset: 21, closed: false },
+		]);
+		expect(splitMarkdownBlocks("```ts\nconst x = 1;\n```")).toEqual([
+			{ kind: "fence", raw: "```ts\nconst x = 1;\n```", startOffset: 0, endOffset: 22, closed: true },
+		]);
+		expect(splitMarkdownBlocks("````md\n```ts\nx\n```")).toEqual([
+			{ kind: "fence", raw: "````md\n```ts\nx\n```", startOffset: 0, endOffset: 18, closed: false },
+		]);
+
+		// Incomplete GFM table delimiter stays a paragraph so healStreamingMarkdownTail completes it.
+		const partialTable = splitMarkdownBlocks("| Col A | Col B |\n| -");
+		expect(partialTable).toHaveLength(1);
+		expect(partialTable[0]?.kind).toBe("paragraph");
+		expect(healStreamingMarkdownTail(partialTable[0]!.raw, partialTable[0]!.kind)).toBe("| Col A | Col B |\n| --- | --- |");
+
+		// Leading 2-space indentation is preserved so sibling list items do not turn into nested sublists.
+		const indentedList = splitMarkdownBlocks("  - first\n  - second");
+		expect(indentedList).toHaveLength(1);
+		expect(indentedList[0]).toMatchObject({ kind: "list", raw: "  - first\n  - second", startOffset: 0 });
+
+		// Loose list with trailing blank line stays open and keeps identical raw once a paragraph follows.
+		const openList = splitMarkdownBlocks("- item 1\n\n");
+		expect(openList).toEqual([{ kind: "list", raw: "- item 1", startOffset: 0, endOffset: 8, closed: false }]);
+		const continuedList = splitMarkdownBlocks("- item 1\n\n- item 2");
+		expect(continuedList).toEqual([{ kind: "list", raw: "- item 1\n\n- item 2", startOffset: 0, endOffset: 18, closed: false }]);
+		const listThenPara = splitMarkdownBlocks("- item 1\n\nFollowing paragraph");
+		expect(listThenPara.map((b) => ({ kind: b.kind, raw: b.raw, closed: b.closed }))).toEqual([
+			{ kind: "list", raw: "- item 1", closed: true },
+			{ kind: "paragraph", raw: "Following paragraph", closed: false },
+		]);
+	});
+
+	it("keeps completed prefix blocks stable across streaming increments and matches full parses across tricky boundaries", () => {
+		const prefix = [
+			"# Report",
+			"",
+			"Summary paragraph with [link](https://example.com).",
+			"",
+			"| Metric | Value |",
+			"| --- | --- |",
+			"| P99 | 12ms |",
+			"",
+			"```ts",
+			"const ok = true;",
+			"```",
+			"",
+			"- loose item 1",
+			"",
+			"- loose item 2",
+			"",
+			"",
+		].join("\n");
+
+		const initial = splitMarkdownBlocks(`${prefix}Tail start`);
+		expect(initial).toHaveLength(6);
+		const frozenPrefixRaws = initial.slice(0, -1).map((b) => b.raw);
+		const frozenPrefixOffsets = initial.slice(0, -1).map((b) => [b.startOffset, b.endOffset, b.kind, b.closed]);
+
+		for (const suffix of [
+			"Tail start with **bold",
+			"Tail start with **bold** and more",
+			"Tail start with **bold** and more\n\nSecond tail para",
+		]) {
+			const next = splitMarkdownBlocks(`${prefix}${suffix}`);
+			expect(next.slice(0, frozenPrefixRaws.length).map((b) => b.raw)).toEqual(frozenPrefixRaws);
+			expect(next.slice(0, frozenPrefixRaws.length).map((b) => [b.startOffset, b.endOffset, b.kind, b.closed])).toEqual(
+				frozenPrefixOffsets,
+			);
+		}
+
+		// Tricky incremental transitions where adjacent blocks without blank lines or loose ordered lists can re-merge.
+		const trickyStream = ["# H1\n\n> quote\n--", "1. first\n\n2. second\n\nAfter", 'Para 1\n\n[a]:\nhttps://example.com\n"title"\n\n[a]'];
+		for (const doc of trickyStream) {
+			for (let len = 1; len <= doc.length; len++) {
+				const slice = doc.slice(0, len);
+				const inc = splitMarkdownBlocks(slice);
+				// Evict all 4 cache slots so the second call performs a cold full-document parse.
+				for (let slot = 0; slot < 5; slot++) splitMarkdownBlocks(`__cache_bust_${len}_${slot}__`);
+				const fresh = splitMarkdownBlocks(slice);
+				expect(inc).toEqual(fresh);
+			}
+		}
+	});
+});
 
 describe("healStreamingMarkdownTail", () => {
 	it("closes unclosed bold, strikethrough, italic, and inline code in LIFO order including trailing whitespace", () => {
@@ -32,9 +192,7 @@ describe("healStreamingMarkdownTail", () => {
 		expect(healStreamingMarkdownTail("See [schema.rs](file:///Users/minhuw/Code/pi", "paragraph")).toBe(
 			"See [schema.rs](pika-streaming-file://schema.rs)",
 		);
-		expect(healStreamingMarkdownTail("See [schema.rs](fi", "paragraph")).toBe(
-			"See [schema.rs](pika-streaming-file://schema.rs)",
-		);
+		expect(healStreamingMarkdownTail("See [schema.rs](fi", "paragraph")).toBe("See [schema.rs](pika-streaming-file://schema.rs)");
 		expect(healStreamingMarkdownTail("Read [OpenAI Post](https://openai.com/index/how", "paragraph")).toBe(
 			"Read [OpenAI Post](pika-streaming-link://pending)",
 		);
@@ -70,20 +228,10 @@ describe("alignRevealIndex", () => {
 
 describe("StreamingMarkdown & useSmoothStreamText", () => {
 	it("renders healed file links, web links, tables, and an inline CSS cursor with zero extra sibling cursor node", () => {
-		const partial = [
-			"核对 [schema.rs](file:///Users/minhuw/Code/pika/crates/pika-co",
-			"",
-			"| Key | Value |",
-			"| -",
-		].join("\n");
+		const partial = ["核对 [schema.rs](file:///Users/minhuw/Code/pika/crates/pika-co", "", "| Key | Value |", "| -"].join("\n");
 		// Note: first block is closed paragraph? Let's test single active tail for link and separate render for table.
 		const linkView = render(
-			<StreamingMarkdown
-				text="核对 [schema.rs](file:///Users/minhuw/Code/pika/crates/pika-co"
-				streaming
-				showCursor
-				reducedMotion
-			/>,
+			<StreamingMarkdown text="核对 [schema.rs](file:///Users/minhuw/Code/pika/crates/pika-co" streaming showCursor reducedMotion />,
 		);
 		const fileSpan = linkView.container.querySelector<HTMLElement>("[data-streaming-file-link='schema.rs']");
 		expect(fileSpan).not.toBeNull();
@@ -92,9 +240,7 @@ describe("StreamingMarkdown & useSmoothStreamText", () => {
 		expect(linkView.container.querySelector("[data-streaming-markdown='live']")?.getAttribute("data-streaming-cursor")).toBe("true");
 		expect(linkView.container.querySelector("[data-stream-cursor]")).toBeNull();
 
-		const tableView = render(
-			<StreamingMarkdown text={"| Key | Value |\n| -"} streaming reducedMotion />,
-		);
+		const tableView = render(<StreamingMarkdown text={"| Key | Value |\n| -"} streaming reducedMotion />);
 		expect(tableView.container.querySelector("table")).not.toBeNull();
 		expect(partial.length).toBeGreaterThan(0);
 	});
@@ -129,7 +275,8 @@ describe("StreamingMarkdown & useSmoothStreamText", () => {
 
 			// Simulate a long 500ms network pause, then a 100-char burst arrives.
 			now += 500;
-			const burst2 = "这是一段一百字左右的中文流式输出内容用来验证在网络停顿半秒后新数据包到达的第一帧不会出现大幅度瞬间跳跃而是平稳匀速地滑行展开出来非常丝滑。";
+			const burst2 =
+				"这是一段一百字左右的中文流式输出内容用来验证在网络停顿半秒后新数据包到达的第一帧不会出现大幅度瞬间跳跃而是平稳匀速地滑行展开出来非常丝滑。";
 			rerender(<SmoothHarness text={firstBurst + burst2} streaming />);
 
 			// First frame after idle must advance gently (<= 22% of burst2), NOT a 45%+ spike from lastTimeRef = 0.

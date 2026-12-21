@@ -40,7 +40,7 @@ async function assertLockedWhileDeleting(dialog: HTMLElement, backdrop: Element,
 	await waitFor(() => expect(cancel.disabled).toBe(true));
 	if (confirmBtn) expect((within(dialog).getByRole("button", { name: confirmBtn }) as HTMLButtonElement).disabled).toBe(true);
 	fireEvent.click(cancel);
-	fireEvent.keyDown(window, { key: "Escape" });
+	fireEvent.keyDown(dialog, { key: "Escape" });
 	fireEvent.click(backdrop);
 	expect(screen.getByRole("dialog")).toBe(dialog);
 	release();
@@ -83,7 +83,8 @@ describe("deleting a session", () => {
 		renderApp("/s/c1", server.fetch);
 		const dialog = await openDeleteSessionDialog();
 		await waitFor(() => expect(dialog.textContent).toMatch(/This deletes 2 sessions: this one and the 1 session it started/));
-		expect([dialog.textContent, document.activeElement?.textContent]).toEqual([expect.stringMatching(/It cannot be undone/), "Cancel"]);
+		expect(dialog.textContent).toMatch(/It cannot be undone/);
+		await waitFor(() => expect(document.activeElement?.textContent).toBe("Cancel"));
 		fireEvent.click(within(dialog).getByRole("button", { name: "Delete 2 sessions" }));
 		expect([Boolean(await findFixH1()), mutPairs(server), qDialog()]).toEqual([true, [["DELETE", "/api/v1/sessions/c1"]], null]);
 	});
@@ -163,7 +164,8 @@ describe("deleting a project", () => {
 		await waitFor(() => expect(dialog.textContent).toMatch(/This deletes 1 session, .* and 0 Herder runs, and makes the project private\. It cannot be undone\./));
 		const confirm = within(dialog).getByRole("button", { name: "Delete project" }) as HTMLButtonElement;
 		const input = within(dialog).getByLabelText(/to confirm/);
-		expect([confirm.disabled, document.activeElement]).toEqual([true, input]);
+		expect(confirm.disabled).toBe(true);
+		await waitFor(() => expect(document.activeElement).toBe(input));
 		fireEvent.change(input, { target: { value: "my widget" } });
 		expect(confirm.disabled).toBe(true);
 		fireEvent.change(input, { target: { value: "my widgets" } });
@@ -184,8 +186,8 @@ describe("deleting a project", () => {
 	});
 	it("closes on Escape without deleting", async () => {
 		const server = settingsServer();
-		await openProjectDialog("pika", server.fetch);
-		fireEvent.keyDown(window, { key: "Escape" });
+		const dialog = await openProjectDialog("pika", server.fetch);
+		fireEvent.keyDown(dialog, { key: "Escape" });
 		expect([qDialog(), server.source.mutations]).toEqual([null, []]);
 	});
 });

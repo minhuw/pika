@@ -27,7 +27,7 @@ import { SettingsPage } from "./pages/Settings";
 const DocsPage = lazy(() => import("./pages/Docs").then((module) => ({ default: module.DocsPage })));
 const StatisticsPage = lazy(() => import("./pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
 const SessionViewPage = lazy(() => import("./pages/SessionView").then((module) => ({ default: module.SessionViewPage })));
-// Workspace bundles xterm.js and its renderers; it loads on demand too.
+// Workspace bundles Ghostty VT and its renderers; it loads on demand too.
 const WorkspacePage = lazy(() => import("./pages/Workspace").then((module) => ({ default: module.WorkspacePage })));
 // Dev-only Live Design Studio (`/ __design`); strictly dead-code eliminated in production builds.
 const DevDesignPlayground = import.meta.env.DEV

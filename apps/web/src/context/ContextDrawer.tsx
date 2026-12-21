@@ -1,9 +1,10 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { Icon } from "../components/icons";
 import { JsonTree } from "../components/JsonTree";
 import { BUTTON, Callout, cx, ErrorState, Pill, SkeletonLines, Toggle } from "../components/ui";
+import { Drawer, DrawerContent, DrawerTitle } from "../components/ui-shadcn/drawer";
 import { useApi, type PikaApi } from "../lib/api";
 import { useCopyFeedback } from "../lib/clipboard";
 import { formatCount, formatDateTime, plural } from "../lib/format";
@@ -687,32 +688,44 @@ export function ContextView({ target, scrollPane }: { target: ContextTarget; scr
 export function ContextDrawer({ target, onClose }: { target: ContextTarget; onClose: () => void }) {
 	const [scrollPane, setScrollPane] = useState<HTMLElement | null>(null);
 
-	useEffect(() => {
-		const onKey = (event: KeyboardEvent) => {
-			// A dialog above the drawer, like the message composer, takes its own Escape.
-			if (event.key === "Escape" && !event.defaultPrevented) onClose();
-		};
-		window.addEventListener("keydown", onKey);
-		return () => window.removeEventListener("keydown", onKey);
-	}, [onClose]);
-
 	return (
-		<aside
-			className="fixed inset-y-0 right-0 z-30 flex w-[min(680px,100vw)] flex-col border-l border-line-strong bg-page shadow-float"
-			aria-label="What the model saw"
-			role="dialog"
-			data-context-drawer={String(target.seq)}
+		<Drawer
+			open
+			modal={false}
+			disablePointerDismissal
+			onOpenChange={(open, details) => {
+				if (open) return;
+				// A dialog above the drawer, like the message composer, takes its own Escape.
+				if (
+					details.reason === "escape-key" &&
+					(details.event?.defaultPrevented || Boolean(document.querySelector('[aria-modal="true"]')))
+				) {
+					details.cancel();
+					return;
+				}
+				onClose();
+			}}
 		>
-			<div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-5">
-				<Icon name="eye" className="text-muted" />
-				<h2 className="text-[16px] font-semibold">What the model saw</h2>
-				<button type="button" onClick={onClose} className={cx(BUTTON.quiet, "ml-auto")} aria-label="Close">
-					Close
-				</button>
-			</div>
-			<div ref={setScrollPane} className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-16" data-scroll-pane="">
-				<ContextView target={target} scrollPane={scrollPane} />
-			</div>
-		</aside>
+			<DrawerContent
+				side="right"
+				showBackdrop={false}
+				viewportClassName="z-30"
+				className="w-[min(680px,100vw)]"
+				role="dialog"
+				aria-label="What the model saw"
+				data-context-drawer={String(target.seq)}
+			>
+				<div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-5">
+					<Icon name="eye" className="text-muted" />
+					<DrawerTitle className="text-[16px] font-semibold">What the model saw</DrawerTitle>
+					<button type="button" onClick={onClose} className={cx(BUTTON.quiet, "ml-auto")} aria-label="Close">
+						Close
+					</button>
+				</div>
+				<div ref={setScrollPane} className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-16" data-scroll-pane="">
+					<ContextView target={target} scrollPane={scrollPane} />
+				</div>
+			</DrawerContent>
+		</Drawer>
 	);
 }

@@ -6,6 +6,7 @@ import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
 import { InlineRename } from "../chrome/InlineRename";
 import { tip } from "../chrome/Tooltips";
 import { paneLabel } from "../client";
@@ -57,60 +58,70 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 	if (codeTabs.length === 0) return <div className="flex min-w-0 flex-1 items-center gap-1.5">{fallback}</div>;
 
 	return (
-		<div role="tablist" aria-label="Open files" data-code-top-tabs="" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
-			{codeTabs.map((tab) => {
-				if (tab.kind !== "file" && tab.kind !== "diff") return null;
-				const active = tab.id === activeTabId;
-				const name = sanitize(baseName(tab.path));
-				const detail = tab.kind === "diff" ? diffKind(tab) : undefined;
-				const editorTab = tab.kind === "file" ? editorSnapshot.tabs.find((item) => item.key === tab.id) : undefined;
-				const dirty = editorTab ? isDirty(editorTab) : false;
+		<Tabs
+			value={activeTabId ?? null}
+			onValueChange={(value) => {
+				if (typeof value === "string") onActivate(value);
+			}}
+			className="flex min-w-0 flex-1"
+		>
+			<TabsList
+				variant="bare"
+				aria-label="Open files"
+				data-code-top-tabs=""
+				className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
+			>
+				{codeTabs.map((tab) => {
+					if (tab.kind !== "file" && tab.kind !== "diff") return null;
+					const active = tab.id === activeTabId;
+					const name = sanitize(baseName(tab.path));
+					const detail = tab.kind === "diff" ? diffKind(tab) : undefined;
+					const editorTab = tab.kind === "file" ? editorSnapshot.tabs.find((item) => item.key === tab.id) : undefined;
+					const dirty = editorTab ? isDirty(editorTab) : false;
 
-				return (
-					<div
-						key={tab.id}
-						data-tab-id={tab.id}
-						data-tab-kind={tab.kind}
-						data-active={active ? "true" : undefined}
-						data-dirty={dirty ? "" : undefined}
-						onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
-						className={cx(
-							"group relative flex h-7 max-w-[210px] shrink-0 items-center rounded-[6px] pr-1 pl-2 text-[12px] transition-colors",
-							active ? "bg-[var(--ws-active,var(--color-hover))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
-						)}
-					>
-						<button
-							type="button"
-							role="tab"
-							aria-selected={active}
-							onClick={() => onActivate(tab.id)}
-							{...tip(sanitize(tab.path))}
-							className="flex h-full min-w-0 items-center gap-1.5 pr-1 text-left outline-none focus-visible:outline-2 focus-visible:outline-accent"
-						>
-							{tab.kind === "diff" ? <GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" /> : <FileTypeIcon path={tab.path} size={13} />}
-							<span className={cx("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
-							{detail && <span className="shrink-0 text-[11px] font-normal text-subtle">{detail}</span>}
-							{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}
-						</button>
-						<button
-							type="button"
-							aria-label={`Close ${name}`}
-							data-tab-close={tab.id}
-							onClick={(e) => {
-								e.stopPropagation();
-								onClose(tab.id);
-							}}
+					return (
+						<div
+							key={tab.id}
+							data-tab-id={tab.id}
+							data-tab-kind={tab.kind}
+							data-active={active ? "true" : undefined}
+							data-dirty={dirty ? "" : undefined}
+							onAuxClick={(e) => e.button === 1 && onClose(tab.id)}
 							className={cx(
-								"inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink",
-								!active && "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100",
+								"group relative flex h-7 max-w-[210px] shrink-0 items-center rounded-[6px] pr-1 pl-2 text-[12px] transition-colors",
+								active ? "bg-[var(--ws-active,var(--color-hover))] font-medium text-ink" : "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
 							)}
 						>
-							<X size={10.5} {...ICON_PROPS} className="shrink-0" />
-						</button>
-					</div>
-				);
-			})}
-		</div>
+							<TabsTab
+								value={tab.id}
+								{...tip(sanitize(tab.path))}
+								className="flex h-full min-w-0 shrink items-center gap-1.5 pr-1 text-left"
+							>
+								{tab.kind === "diff" ? <GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" /> : <FileTypeIcon path={tab.path} size={13} />}
+								<span className={cx("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
+								{detail && <span className="shrink-0 text-[11px] font-normal text-subtle">{detail}</span>}
+								{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}
+							</TabsTab>
+							<button
+								type="button"
+								aria-label={`Close ${name}`}
+								data-tab-close={tab.id}
+								onClick={(e) => {
+									e.stopPropagation();
+									onClose(tab.id);
+								}}
+								className={cx(
+									"inline-flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink",
+									!active && "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 focus-visible:opacity-100",
+								)}
+							>
+								<X size={10.5} {...ICON_PROPS} className="shrink-0" />
+							</button>
+						</div>
+					);
+				})}
+			</TabsList>
+		</Tabs>
 	);
 }
 

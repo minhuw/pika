@@ -121,12 +121,12 @@ describe("CSP builder", () => {
 				"connect-src 'self' https://pika.example.com:8443 wss://pika.example.com:8443;",
 			],
 		],
-	])("builds strict CSP with media-src 'self' blob: and zero unsafe-eval (%s)", (_label, origin, required) => {
+	])("builds strict CSP with wasm-unsafe-eval, media-src 'self' blob:, and zero JS 'unsafe-eval' (%s)", (_label, origin, required) => {
 		const csp = buildCspHeader(origin);
-		for (const part of ["script-src 'self'", "media-src 'self' blob:;", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", ...required]) {
+		for (const part of ["script-src 'self' 'wasm-unsafe-eval';", "media-src 'self' blob:;", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", ...required]) {
 			expect(csp).toContain(part);
 		}
-		expect(csp).not.toContain("unsafe-eval");
+		expect(csp).not.toContain("'unsafe-eval'");
 	});
 });
 
@@ -333,6 +333,8 @@ describe("app://pika protocol & SPA fallback", () => {
 		mkdirSync(join(dist, "assets"), { recursive: true });
 		writeFileSync(join(dist, "index.html"), "<!doctype html><html><head><title>pika</title></head><body></body></html>");
 		writeFileSync(join(dist, "assets", "app.js"), "console.log('ok');");
+		const minimalWasm = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+		writeFileSync(join(dist, "assets", "terminal.wasm"), minimalWasm);
 
 		expect(resolveSafeDistFile(dist, "/../../etc/passwd")).toBeNull();
 		expect(resolveSafeDistFile(dist, "/%2e%2e/secret")).toBeNull();
@@ -349,6 +351,13 @@ describe("app://pika protocol & SPA fallback", () => {
 		const assetResp = await handleAppProtocolRequest(new Request("app://pika/assets/app.js"), dist, cfg);
 		expect(assetResp.status).toBe(200);
 		expect(await assetResp.text()).toBe("console.log('ok');");
+
+		const wasmResp = await handleAppProtocolRequest(new Request("app://pika/assets/terminal.wasm"), dist, cfg);
+		expect(wasmResp.status).toBe(200);
+		expect(wasmResp.headers.get("content-type")).toBe("application/wasm");
+		expect(wasmResp.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+		expect(wasmResp.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(new Uint8Array(await wasmResp.arrayBuffer())).toEqual(new Uint8Array(minimalWasm));
 
 		for (const [req, status] of [
 			[new Request("app://pika/assets/missing.js"), 404],

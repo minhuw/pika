@@ -1485,7 +1485,7 @@ describe("@pika/node/setup zero-native-dependency export boundary", () => {
 		const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { exports?: Record<string, string> };
 		expect(pkg.exports?.["./setup"]).toBe("./src/setup.ts");
 
-		const forbidden = ["node-pty", "@xterm/", "@earendil-works/", "@pika/agent-modules", "ws", "daemon.ts", "terminal.ts", "agent.ts", "agent-host.ts"];
+		const forbidden = ["node-pty", "@gkoreli/ghostty-vt-js", "ghostty.ts", "@earendil-works/", "@pika/agent-modules", "ws", "daemon.ts", "terminal.ts", "agent.ts", "agent-host.ts"];
 		const visited = new Set<string>();
 		const queue = [resolve(ROOT, "src/setup.ts")];
 		const importRe = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']/g;

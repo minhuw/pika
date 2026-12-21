@@ -1,13 +1,33 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
+import {
+	elementScroll,
+	measureElement as defaultMeasureElement,
+	observeElementOffset as defaultObserveElementOffset,
+	useVirtualizer,
+} from "@tanstack/react-virtual";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import {
+	lazy,
+	Suspense,
+	useCallback,
+	useEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	useSyncExternalStore,
+	type KeyboardEvent,
+	type MutableRefObject,
+	type ReactNode,
+} from "react";
 import { FileTypeIcon } from "../components/FileTypeIcon";
-import { Icon } from "../components/icons";
+import { Icon, UI_ICON_STROKE } from "../components/icons";
 import { copyText } from "../lib/clipboard";
 import { BUTTON, Callout, cx, Segmented } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { CHANGE_GROUPS, changeMode, type Change, type ChangesSnapshot, type ChangesStore } from "./changes";
 import { homePath } from "./client";
 import type { CodeEditorSelection, DiffControl } from "./CodeEditor";
-import { sanitize } from "./contract";
+import { sanitize, type DirEntry } from "./contract";
 import { type DiffTab, type EditorStore, type EditorTab, type FileTab } from "./editor";
 import { baseName, dirName, joinPath, READ_LIMIT_LABEL, type NodeFiles } from "./files";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./chrome/Menu";
@@ -91,9 +111,95 @@ export interface ExplorerProps {
 	onOpenFile: (path: string, how: OpenHow) => void;
 }
 
+export type FlatTreeRow =
+	| { kind: "unwatched"; key: string; dir: string; depth: number }
+	| { kind: "loading"; key: string; dir: string; depth: number }
+	| { kind: "error"; key: string; dir: string; depth: number; error: string }
+	| { kind: "empty"; key: string; dir: string; depth: number; onlyDotfiles: boolean }
+	| { kind: "dir"; key: string; dir: string; depth: number; path: string; entry: DirEntry; open: boolean }
+	| { kind: "file"; key: string; dir: string; depth: number; path: string; entry: DirEntry; open: false }
+	| { kind: "truncated"; key: string; dir: string; depth: number; count: number };
+
+const TREE_ROW_HEIGHT = 26;
+const TREE_NOTICE_HEIGHT = 40;
+const TREE_OVERSCAN = 12;
+
+function estimateTreeRow(row: FlatTreeRow | undefined): number {
+	if (!row) return TREE_ROW_HEIGHT;
+	if (row.kind === "unwatched" || row.kind === "error" || row.kind === "truncated") return TREE_NOTICE_HEIGHT;
+	return TREE_ROW_HEIGHT;
+}
+
+/** Flattens the currently expanded visible tree entries under `root` in deterministic display order. */
+export function flattenFileTree(view: TreeSnapshot, root: string, hidden: boolean): FlatTreeRow[] {
+	const rows: FlatTreeRow[] = [];
+	const visited = new Set<string>();
+
+	const visit = (dir: string, depth: number) => {
+		if (visited.has(dir)) return;
+		visited.add(dir);
+
+		const listing = view.dirs.get(dir);
+		if (!listing || listing.status === "loading") {
+			rows.push({ kind: "loading", key: `loading:${dir}`, dir, depth });
+			return;
+		}
+		if (listing.status === "failed") {
+			rows.push({ kind: "error", key: `error:${dir}`, dir, depth, error: listing.error ?? "" });
+			return;
+		}
+		if (depth === 0 && !listing.watched) {
+			rows.push({ kind: "unwatched", key: `unwatched:${dir}`, dir, depth });
+		}
+		const entries = visibleEntries(listing.entries, hidden);
+		if (entries.length === 0) {
+			rows.push({ kind: "empty", key: `empty:${dir}`, dir, depth, onlyDotfiles: listing.entries.length > 0 });
+		}
+		for (const entry of entries) {
+			const path = joinPath(dir, entry.name);
+			const open = view.expanded.has(path);
+			const folder = entry.kind === "dir" || (entry.kind === "symlink" && open);
+			if (folder) {
+				rows.push({ kind: "dir", key: `entry:${path}`, dir, depth, path, entry, open });
+			} else {
+				rows.push({ kind: "file", key: `entry:${path}`, dir, depth, path, entry, open: false });
+			}
+			if (open) {
+				visit(path, depth + 1);
+			}
+		}
+		if (listing.truncated) {
+			rows.push({ kind: "truncated", key: `truncated:${dir}`, dir, depth, count: listing.entries.length });
+		}
+	};
+
+	visit(root, 0);
+	return rows;
+}
+
+type ViewportMode = "pending" | "virtualized" | "fallback";
+
+function useViewportMode(element: HTMLElement | null): ViewportMode {
+	const [mode, setMode] = useState<ViewportMode>("pending");
+	useLayoutEffect(() => {
+		if (!element) return;
+		const measure = () => {
+			const next: ViewportMode = element.clientHeight > 0 && element.clientWidth > 0 ? "virtualized" : "fallback";
+			setMode((current) => (current === next ? current : next));
+		};
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, [element]);
+	return mode;
+}
+
 /** The explorer: a folder picker over the node's worktrees, and the tree under the folder picked. */
 export function Explorer(props: ExplorerProps) {
 	const { files, root, hidden } = props;
+	const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
 	const expandedRef = useRef<{ root: string; dirs: ReadonlySet<string> }>({ root, dirs: new Set() });
 	const [tree, setTree] = useState<FileTree | undefined>(undefined);
 	useEffect(() => {
@@ -108,6 +214,9 @@ export function Explorer(props: ExplorerProps) {
 			next.dispose();
 		};
 	}, [files, root]);
+	useEffect(() => {
+		if (scrollEl) scrollEl.scrollTop = 0;
+	}, [root, scrollEl]);
 	const activeTree = tree && tree.files === files && tree.root === root ? tree : undefined;
 	const treeView = useTree(activeTree);
 	useEffect(() => {
@@ -145,7 +254,7 @@ export function Explorer(props: ExplorerProps) {
 			<div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-line px-2">
 				<button
 					type="button"
-					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[12.5px] font-medium hover:bg-hover"
+					className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-[4px] px-1.5 text-left text-[13px] font-medium hover:bg-hover"
 					aria-haspopup="menu"
 					aria-expanded={rootMenu.openFor === "Folder"}
 					aria-label={`Folder: ${homePath(sanitize(root), props.home)}`}
@@ -169,9 +278,7 @@ export function Explorer(props: ExplorerProps) {
 				>
 					<Icon name="folder" size={13} className="shrink-0 text-muted" />
 					<span className="min-w-0 flex-1 truncate">{homePath(sanitize(root), props.home)}</span>
-					<svg width="9" height="9" viewBox="0 0 10 10" className="shrink-0 text-subtle" aria-hidden="true">
-						<path d="M2.5 3.75 5 6.25l2.5-2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-					</svg>
+					<ChevronDown size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-subtle" aria-hidden="true" />
 				</button>
 				<button
 					type="button"
@@ -185,11 +292,27 @@ export function Explorer(props: ExplorerProps) {
 					<span className="sr-only">Show dotfiles</span>
 				</button>
 			</div>
-			<div className="min-h-0 flex-1 overflow-auto" role="tree" aria-label={`Files in ${baseName(root)}`} data-file-tree={root}>
+			<div
+				ref={setScrollEl}
+				className="min-h-0 flex-1 overflow-auto"
+				role="tree"
+				aria-label={`Files in ${baseName(root)}`}
+				data-file-tree={root}
+				data-scroll-pane=""
+			>
 				{files ? (
-					<TreeLevel tree={activeTree} view={treeView} dir={root} depth={0} hidden={hidden} activePath={props.activePath} onOpen={(path, kind, how) => void openEntry(path, kind, how)} onMenu={onEntryMenu} />
+					<VirtualizedFileTree
+						scrollEl={scrollEl}
+						tree={activeTree}
+						view={treeView}
+						root={root}
+						hidden={hidden}
+						activePath={props.activePath}
+						onOpen={(path, kind, how) => void openEntry(path, kind, how)}
+						onMenu={onEntryMenu}
+					/>
 				) : (
-					<p className="p-3 text-[12.5px] text-muted">Not connected.</p>
+					<p className="p-3 text-[13px] text-muted">Not connected.</p>
 				)}
 			</div>
 			{entryMenu.menu}
@@ -218,7 +341,7 @@ export function ChangesPanel({
 }) {
 	return (
 		<div className="min-h-0 flex-1 overflow-auto" data-changes={root}>
-			{connected ? <ChangesList view={view} home={home} activeKey={activeKey} onOpen={onOpen} onRefresh={onRefresh} /> : <p className="p-3 text-[12.5px] text-muted">Not connected.</p>}
+			{connected ? <ChangesList view={view} home={home} activeKey={activeKey} onOpen={onOpen} onRefresh={onRefresh} /> : <p className="p-3 text-[13px] text-muted">Not connected.</p>}
 		</div>
 	);
 }
@@ -298,112 +421,288 @@ export function EditorTabBody(props: EditorTabBodyProps) {
 	);
 }
 
-function TreeLevel({
+function VirtualizedFileTree({
+	scrollEl,
 	tree,
 	view,
-	dir,
-	depth,
+	root,
 	hidden,
 	activePath,
 	onOpen,
 	onMenu,
 }: {
+	scrollEl: HTMLDivElement | null;
 	tree: FileTree | undefined;
 	view: TreeSnapshot;
-	dir: string;
-	depth: number;
+	root: string;
 	hidden: boolean;
 	activePath?: string;
 	onOpen: (path: string, kind: string, how: OpenHow) => void;
 	onMenu: (path: string, kind: string, folder: boolean, at: { anchor: MenuAnchor }) => void;
 }) {
-	const listing = view.dirs.get(dir);
-	const indent = { paddingLeft: 8 + depth * 14 };
-	if (!listing || listing.status === "loading") {
-		return (
-			<div className="py-1 text-[12px] text-muted" style={indent} role="status">
-				Loading…
-			</div>
-		);
-	}
-	if (listing.status === "failed") {
-		return (
-			<div className="py-1 pr-2 text-[12px] text-red" style={indent} data-tree-error={dir}>
-				{sanitize(listing.error)}{" "}
-				<button type="button" className="underline" onClick={() => void tree?.refresh(dir)}>
-					Retry
-				</button>
-			</div>
-		);
-	}
-	const entries = visibleEntries(listing.entries, hidden);
-	return (
-		<>
-			{depth === 0 && !listing.watched && (
-				<div className="px-2 py-1 text-[11.5px] text-muted" data-tree-unwatched="">
-					Not watched: changes on the node show after a refresh.{" "}
-					<button type="button" className="underline" onClick={() => void tree?.refresh(dir)}>
-						Refresh
-					</button>
-				</div>
-			)}
-			{entries.length === 0 && (
-				<div className="py-1 text-[12px] text-muted" style={indent}>
-					{listing.entries.length ? "Only dotfiles" : "Empty"}
-				</div>
-			)}
-			{entries.map((entry) => {
-				const path = joinPath(dir, entry.name);
-				const open = view.expanded.has(path);
-				const folder = entry.kind === "dir" || (entry.kind === "symlink" && open);
+	"use no memo";
+	const rows = useMemo(() => flattenFileTree(view, root, hidden), [view, root, hidden]);
+	const mode = useViewportMode(scrollEl);
+	const virtualized = mode === "virtualized";
+
+	const virtualizer = useVirtualizer({
+		count: rows.length,
+		getScrollElement: () => scrollEl,
+		estimateSize: (index) => estimateTreeRow(rows[index]),
+		overscan: TREE_OVERSCAN,
+		getItemKey: (index) => rows[index]?.key ?? index,
+		initialOffset: () => scrollEl?.scrollTop ?? 0,
+		observeElementOffset: (instance, cb) => {
+			const el = instance.scrollElement;
+			if (el) {
+				const maxOffset = Math.max(0, el.scrollHeight - el.clientHeight);
+				const current = Math.min(el.scrollTop, maxOffset);
+				if (current > 0) cb(current, false);
+			}
+			return defaultObserveElementOffset(instance, cb);
+		},
+		scrollToFn: (offset, options, instance) => {
+			const el = instance.scrollElement;
+			const target = offset + (options.adjustments ?? 0);
+			if (el && Math.abs(el.scrollTop - target) < 0.5) return;
+			elementScroll(offset, options, instance);
+		},
+		measureElement: (element, entry, instance) => {
+			const measured = defaultMeasureElement(element, entry, instance);
+			if (measured > 0) return measured;
+			return estimateTreeRow(rows[instance.indexFromElement(element)]);
+		},
+		enabled: virtualized,
+	});
+	const virtualItems = virtualized ? virtualizer.getVirtualItems() : [];
+
+	const focusEntryIndex = useCallback(
+		(targetIndex: number) => {
+			const target = rows[targetIndex];
+			if (!target || (target.kind !== "dir" && target.kind !== "file")) return;
+			if (virtualized) virtualizer.scrollToIndex(targetIndex, { align: "auto" });
+			const focusNow = () => {
+				if (!scrollEl) return false;
+				const match = [...scrollEl.querySelectorAll<HTMLElement>("[data-tree-entry]")].find(
+					(node) => node.getAttribute("data-tree-entry") === target.path,
+				);
+				match?.focus();
+				return Boolean(match);
+			};
+			if (!focusNow()) {
+				requestAnimationFrame(() => {
+					focusNow();
+				});
+			}
+		},
+		[rows, scrollEl, virtualized, virtualizer],
+	);
+
+	const findNextEntryIndex = (from: number, delta: 1 | -1): number => {
+		for (let i = from + delta; i >= 0 && i < rows.length; i += delta) {
+			const candidate = rows[i];
+			if (candidate && (candidate.kind === "dir" || candidate.kind === "file")) return i;
+		}
+		return -1;
+	};
+
+	const handleTreeKeyDown = (
+		event: KeyboardEvent<HTMLButtonElement>,
+		row: Extract<FlatTreeRow, { kind: "dir" | "file" }>,
+		index: number,
+	) => {
+		const folder = row.kind === "dir";
+		if (isMenuKey(event)) {
+			event.preventDefault();
+			onMenu(row.path, row.entry.kind, folder, menuBelow(event.currentTarget));
+			return;
+		}
+		switch (event.key) {
+			case "ArrowDown": {
+				const next = findNextEntryIndex(index, 1);
+				if (next >= 0) {
+					event.preventDefault();
+					focusEntryIndex(next);
+				}
+				break;
+			}
+			case "ArrowUp": {
+				const prev = findNextEntryIndex(index, -1);
+				if (prev >= 0) {
+					event.preventDefault();
+					focusEntryIndex(prev);
+				}
+				break;
+			}
+			case "ArrowRight": {
+				if (!folder) break;
+				event.preventDefault();
+				if (!row.open) {
+					tree?.expand(row.path);
+				} else {
+					const next = findNextEntryIndex(index, 1);
+					const nextRow = next >= 0 ? rows[next] : undefined;
+					if (nextRow && (nextRow.kind === "dir" || nextRow.kind === "file") && nextRow.depth > row.depth) {
+						focusEntryIndex(next);
+					}
+				}
+				break;
+			}
+			case "ArrowLeft": {
+				if (folder && row.open) {
+					event.preventDefault();
+					tree?.collapse(row.path);
+					break;
+				}
+				if (row.depth > 0) {
+					const parentIndex = rows.findIndex(
+						(candidate) => candidate.kind === "dir" && candidate.path === row.dir,
+					);
+					if (parentIndex >= 0) {
+						event.preventDefault();
+						focusEntryIndex(parentIndex);
+					}
+				}
+				break;
+			}
+			case "Home": {
+				const first = findNextEntryIndex(-1, 1);
+				if (first >= 0) {
+					event.preventDefault();
+					focusEntryIndex(first);
+				}
+				break;
+			}
+			case "End": {
+				const last = findNextEntryIndex(rows.length, -1);
+				if (last >= 0) {
+					event.preventDefault();
+					focusEntryIndex(last);
+				}
+				break;
+			}
+		}
+	};
+
+	const renderRow = (row: FlatTreeRow, index: number) => {
+		const indent = { paddingLeft: 8 + row.depth * 14 };
+		switch (row.kind) {
+			case "loading":
 				return (
-					<div key={entry.name} role="none">
-						<button
-							type="button"
-							role="treeitem"
-							aria-expanded={folder ? open : undefined}
-							aria-selected={path === activePath}
-							data-active={path === activePath ? "true" : undefined}
-							className={cx(
-								"flex h-[24px] w-full items-center gap-1.5 rounded-[5px] pr-2 text-left text-[12.5px] ws-nav-row",
-								path === activePath && "font-medium",
-							)}
-							style={indent}
-							{...tip(sanitize(path))}
-							onClick={() => onOpen(path, entry.kind, "preview")}
-							onContextMenu={(event) => {
-								event.preventDefault();
-								onMenu(path, entry.kind, folder, menuAtPointer(event));
-							}}
-							onKeyDown={(event) => {
-								if (!isMenuKey(event)) return;
-								event.preventDefault();
-								onMenu(path, entry.kind, folder, menuBelow(event.currentTarget));
-							}}
-							onDoubleClick={() => entry.kind !== "dir" && onOpen(path, entry.kind, "open")}
-							data-tree-entry={path}
-							data-kind={entry.kind}
-						>
-							<span className="flex w-2.5 shrink-0 justify-center text-muted" aria-hidden="true">
-								{folder && (
-									<svg width="9" height="9" viewBox="0 0 10 10" className={cx("motion-safe:transition-transform", open && "rotate-90")}>
-										<path d="M3.5 2 6.5 5l-3 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-									</svg>
-								)}
-							</span>
-							<FileTypeIcon path={path} isDir={entry.kind === "dir"} size={14} />
-							<span className={cx("min-w-0 truncate", entry.kind === "symlink" && "italic")}>{sanitize(entry.name)}</span>
+					<div className="flex h-[26px] items-center text-[12px] text-muted" style={indent} role="status">
+						Loading…
+					</div>
+				);
+			case "error":
+				return (
+					<div className="py-1 pr-2 text-[12px] text-red" style={indent} data-tree-error={row.dir}>
+						{sanitize(row.error)}{" "}
+						<button type="button" className="underline" onClick={() => void tree?.refresh(row.dir)}>
+							Retry
 						</button>
-						{open && <TreeLevel tree={tree} view={view} dir={path} depth={depth + 1} hidden={hidden} activePath={activePath} onOpen={onOpen} onMenu={onMenu} />}
+					</div>
+				);
+			case "unwatched":
+				return (
+					<div className="px-2 py-1 text-[12px] text-muted" data-tree-unwatched="">
+						Not watched: changes on the node show after a refresh.{" "}
+						<button type="button" className="underline" onClick={() => void tree?.refresh(row.dir)}>
+							Refresh
+						</button>
+					</div>
+				);
+			case "empty":
+				return (
+					<div className="flex h-[26px] items-center text-[12px] text-muted" style={indent}>
+						{row.onlyDotfiles ? "Only dotfiles" : "Empty"}
+					</div>
+				);
+			case "truncated":
+				return (
+					<div className="py-1 pr-2 text-[12px] text-muted" style={indent} data-tree-truncated={row.dir}>
+						Showing the first {row.count.toLocaleString("en")} entries; the node lists no more of a directory.
+					</div>
+				);
+			case "dir":
+			case "file": {
+				const folder = row.kind === "dir";
+				return (
+					<button
+						type="button"
+						role="treeitem"
+						aria-level={row.depth + 1}
+						aria-expanded={folder ? row.open : undefined}
+						aria-selected={row.path === activePath}
+						data-active={row.path === activePath ? "true" : undefined}
+						className={cx(
+							"flex h-[26px] w-full items-center gap-1.5 rounded-[4px] pr-2 text-left text-[13px] ws-nav-row",
+							row.path === activePath && "font-medium",
+						)}
+						style={indent}
+						{...tip(sanitize(row.path))}
+						onClick={() => onOpen(row.path, row.entry.kind, "preview")}
+						onContextMenu={(event) => {
+							event.preventDefault();
+							onMenu(row.path, row.entry.kind, folder, menuAtPointer(event));
+						}}
+						onKeyDown={(event) => handleTreeKeyDown(event, row, index)}
+						onDoubleClick={() => row.entry.kind !== "dir" && onOpen(row.path, row.entry.kind, "open")}
+						data-tree-entry={row.path}
+						data-kind={row.entry.kind}
+					>
+						<span className="flex w-3 shrink-0 justify-center text-muted" aria-hidden="true">
+							{folder && (
+								<ChevronRight
+									size={12}
+									strokeWidth={UI_ICON_STROKE}
+									absoluteStrokeWidth
+									className={cx("motion-safe:transition-transform", row.open && "rotate-90")}
+								/>
+							)}
+						</span>
+						<FileTypeIcon path={row.path} isDir={row.entry.kind === "dir"} size={14} />
+						<span className={cx("min-w-0 truncate", row.entry.kind === "symlink" && "italic")}>{sanitize(row.entry.name)}</span>
+					</button>
+				);
+			}
+		}
+	};
+
+	if (mode === "pending") {
+		return <div data-virtual-list="" role="none" />;
+	}
+
+	if (!virtualized) {
+		return (
+			<div data-virtual-list="" role="none">
+				{rows.map((row, index) => (
+					<div key={row.key} role="none">
+						{renderRow(row, index)}
+					</div>
+				))}
+			</div>
+		);
+	}
+
+	return (
+		<div className="relative" style={{ height: virtualizer.getTotalSize() }} data-virtual-list="" role="none">
+			{virtualItems.map((virtual) => {
+				const row = rows[virtual.index];
+				if (!row) return null;
+				return (
+					<div
+						key={virtual.key}
+						ref={virtualizer.measureElement}
+						data-index={virtual.index}
+						role="none"
+						className="absolute top-0 left-0 w-full"
+						style={{ transform: `translateY(${virtual.start}px)` }}
+					>
+						{renderRow(row, virtual.index)}
 					</div>
 				);
 			})}
-			{listing.truncated && (
-				<div className="py-1 pr-2 text-[11.5px] text-muted" style={indent} data-tree-truncated={dir}>
-					Showing the first {listing.entries.length.toLocaleString("en")} entries; the node lists no more of a directory.
-				</div>
-			)}
-		</>
+		</div>
 	);
 }
 
@@ -529,7 +828,7 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 	return (
 		// Focus anywhere in here counts as being in the diff, for its shortcuts.
 		<div className="flex min-h-0 flex-1 flex-col" data-diff-view={tab.key} data-diff-node={props.node}>
-			<div className="flex shrink-0 flex-col border-b border-line px-3 py-1 text-[11.5px] text-muted" data-diff-header={tab.path}>
+			<div className="flex shrink-0 flex-col border-b border-line px-3 py-1 text-[12px] text-muted" data-diff-header={tab.path}>
 				<div className="flex min-h-7 items-center gap-2">
 					<div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
 						<span className="max-w-[180px] shrink-0 truncate font-medium text-ink" {...tip(homePath(sanitize(tab.path), props.home))}>
@@ -582,7 +881,7 @@ function DiffBody(props: EditorTabBodyProps & { tab: DiffTab; editor: ReactNode;
 								/>
 							</>
 						)}
-						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-[11.5px]")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
+						<button type="button" className={cx(BUTTON.quiet, "h-6 px-1.5 text-[12px]")} onClick={() => void store.refreshDiff(tab.key)} data-diff-refresh="">
 							Refresh
 						</button>
 					</span>
@@ -680,7 +979,7 @@ export function ChangesList({
 			</p>
 		);
 	}
-	if (view.status === "not_repo") return <p className="px-3 py-2 text-[12.5px] text-muted" data-changes-state="not_repo">This folder is not in a git work tree.</p>;
+	if (view.status === "not_repo") return <p className="px-3 py-2 text-[13px] text-muted" data-changes-state="not_repo">This folder is not in a git work tree.</p>;
 	if (view.status === "failed") {
 		return (
 			<div className="px-3 py-2 text-[12px] text-red" data-changes-state="failed">
@@ -702,7 +1001,7 @@ export function ChangesList({
 					Refresh
 				</button>
 			</div>
-			{view.count === 0 && <p className="px-3 py-2 text-[12.5px] text-muted" data-changes-state="clean">No changes.</p>}
+			{view.count === 0 && <p className="px-3 py-2 text-[13px] text-muted" data-changes-state="clean">No changes.</p>}
 			{CHANGE_GROUPS.map(([group, title]) => {
 				const items = view.groups[group];
 				if (items.length === 0) return null;
@@ -721,7 +1020,7 @@ export function ChangesList({
 										<button
 											type="button"
 											className={cx(
-												"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-[12.5px] hover:bg-hover disabled:cursor-default disabled:opacity-60",
+												"flex w-full items-center gap-2 py-[3px] pr-2 pl-3 text-left text-[13px] hover:bg-hover disabled:cursor-default disabled:opacity-60",
 												key === activeKey && "bg-hover font-medium",
 											)}
 											{...tip(change.submodule ? `${sanitize(change.relative)} is a submodule; open it as a project of its own` : sanitize(change.relative))}
@@ -731,12 +1030,12 @@ export function ChangesList({
 											data-change={change.path}
 											data-change-code={change.code}
 										>
-											<span className="w-3 shrink-0 text-center font-mono text-[11.5px] text-muted" aria-label={codeName(change.code)}>
+											<span className="w-3 shrink-0 text-center font-mono text-[11px] text-muted" aria-label={codeName(change.code)}>
 												{change.code}
 											</span>
 											<FileTypeIcon path={change.path} size={13} />
 											<span className={cx("min-w-0 shrink truncate", change.code === "D" && "line-through")}>{sanitize(baseName(change.relative))}</span>
-											{dir && <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted">{sanitize(dir)}</span>}
+											{dir && <span className="min-w-0 flex-1 truncate text-[11px] text-muted">{sanitize(dir)}</span>}
 										</button>
 									</li>
 								);
@@ -746,7 +1045,7 @@ export function ChangesList({
 				);
 			})}
 			{view.truncated && (
-				<p className="px-3 py-2 text-[11.5px] text-muted" data-changes-truncated="">
+				<p className="px-3 py-2 text-[12px] text-muted" data-changes-truncated="">
 					Showing the first {view.count.toLocaleString("en")} changes; the node lists no more.
 				</p>
 			)}
@@ -764,7 +1063,7 @@ function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore
 	return (
 		<>
 			{disk && (
-				<div className="shrink-0 border-b border-ink bg-soft px-3 py-2 text-[12.5px]" role="alert" data-disk-change={disk.kind}>
+				<div className="shrink-0 border-b border-ink bg-soft px-3 py-2 text-[13px]" role="alert" data-disk-change={disk.kind}>
 					<p>
 						{disk.kind === "deleted"
 							? `${name} was deleted on ${nodeName}. Saving writes it again.`
@@ -786,7 +1085,7 @@ function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore
 						</div>
 					)}
 					{tab.compare && disk.kind !== "deleted" && (
-						<div className="mt-1 text-[11.5px] text-muted">Left: the file on {nodeName}. Right: your buffer, still editable.</div>
+						<div className="mt-1 text-[12px] text-muted">Left: the file on {nodeName}. Right: your buffer, still editable.</div>
 					)}
 				</div>
 			)}

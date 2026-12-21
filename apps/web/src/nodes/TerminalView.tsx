@@ -1,36 +1,48 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { SearchAddon, type ISearchOptions, type ISearchResultChangeEvent } from "@xterm/addon-search";
-import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal, type ILink, type ITerminalOptions, type ITheme } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
+import { Terminal, type Ghostty, type ILink, type ITerminalOptions, type ITheme, type SearchResults } from "@gkoreli/ghostty-vt-js";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type ReactNode, type Ref } from "react";
 import { BUTTON, Callout, cx } from "../components/ui";
 import type { Theme } from "../lib/theme";
 import { AttachStream, type ScreenOp } from "./attach";
 import { NodeRequestError, type NodeChannel } from "./channel";
+import { blend, WORKSPACE_TOKENS } from "./chrome/tokens";
+import { tip } from "./chrome/Tooltips";
 import { homePath, paneCwd } from "./client";
 import { LIMITS, type TerminalInfo } from "./contract";
 import { documentFonts, followFonts, MONO_FONT_FAMILY } from "./fonts";
+import { applyTerminalTheme, ensureGhostty, getLoadedGhostty, rebuildFontAtlas } from "./ghostty";
 import { claimsSize, splitInput } from "./input";
 import { IS_MAC, isFindKey, LINK_MODIFIER } from "./keys";
 import { cellRange, findPaths, PathChecker, resolvePath, type CellText, type PathMatch } from "./links";
-import { clipboardImage, pasteText } from "./paste";
-import { swallowQueries } from "./queries";
-import { WebglRenderer, type Renderer } from "./renderer";
-import { onSettled, whenSettled } from "./resize-gate";
-import { SizeOwner } from "./size";
-import { blend, WORKSPACE_TOKENS } from "./chrome/tokens";
-import { tip } from "./chrome/Tooltips";
 import { RtcTransportBadge } from "./panes/DesktopTab";
 import type { TerminalHandle } from "./panes/slot-contract";
+import { clipboardImage, pasteText } from "./paste";
+import { DEFERRED_QUERY_OPTIONS } from "./queries";
+import { RendererTracker, type Renderer } from "./renderer";
+import { onSettled, whenSettled } from "./resize-gate";
 import { TermInputWriter, type RtcTransportKind } from "./rtc";
+import { SizeOwner } from "./size";
 import { UploadCancelled, uploadFiles, uploadName, type UploadItem, type UploadProgress } from "./upload";
-import { applyWidths } from "./widths";
+import { GRAPHEME_WIDTH_METHOD } from "./widths";
 
 /** Workspace's ground and ink (`styles.css`), so the terminal reads as part of the page in either theme. */
 const THEMES: Record<Theme, ITheme> = {
-	light: { background: WORKSPACE_TOKENS.light.ground, foreground: WORKSPACE_TOKENS.light.ink, cursor: WORKSPACE_TOKENS.light.ink, cursorAccent: WORKSPACE_TOKENS.light.ground, selectionBackground: blend(WORKSPACE_TOKENS.light.accent, WORKSPACE_TOKENS.light.ground, 0.2) },
-	dark: { background: WORKSPACE_TOKENS.dark.ground, foreground: WORKSPACE_TOKENS.dark.ink, cursor: WORKSPACE_TOKENS.dark.ink, cursorAccent: WORKSPACE_TOKENS.dark.ground, selectionBackground: blend(WORKSPACE_TOKENS.dark.accent, WORKSPACE_TOKENS.dark.ground, 0.3) },
+	light: {
+		background: WORKSPACE_TOKENS.light.ground,
+		foreground: WORKSPACE_TOKENS.light.ink,
+		cursor: WORKSPACE_TOKENS.light.ink,
+		cursorAccent: WORKSPACE_TOKENS.light.ground,
+		selectionBackground: blend(WORKSPACE_TOKENS.light.accent, WORKSPACE_TOKENS.light.ground, 0.2),
+		selectionForeground: WORKSPACE_TOKENS.light.ink,
+	},
+	dark: {
+		background: WORKSPACE_TOKENS.dark.ground,
+		foreground: WORKSPACE_TOKENS.dark.ink,
+		cursor: WORKSPACE_TOKENS.dark.ink,
+		cursorAccent: WORKSPACE_TOKENS.dark.ground,
+		selectionBackground: blend(WORKSPACE_TOKENS.dark.accent, WORKSPACE_TOKENS.dark.ground, 0.3),
+		selectionForeground: WORKSPACE_TOKENS.dark.ink,
+	},
 };
 
 export const TERMINAL_OPTIONS = {
@@ -39,15 +51,11 @@ export const TERMINAL_OPTIONS = {
 	// The system monospace fonts, then the bundled Nerd Font symbols for the icons pi's footer prints (`fonts.ts`).
 	fontFamily: MONO_FONT_FAMILY,
 	fontSize: 13,
-	// The default, pinned: the WebGL renderer draws box, block and powerline characters (U+2570, U+2589, U+E0B0) to the
-	// cell's exact bounds rather than from a font, so the footer's bars and bands join without seams.
-	// `rescaleOverlappingGlyphs` stays off: it spares BMP icons but squeezes the plane-15 Material icons (U+F0001 on),
-	// which the footer uses most, into one cell whenever one is drawn wider than 1.5 cells.
-	customGlyphs: true,
 	cursorBlink: true,
-	// The search addon highlights matches with decorations, and `widths.ts` sets the Unicode version: both proposed APIs.
-	// No option here changes a reply.
-	allowProposedApi: true,
+	graphemeWidthMethod: GRAPHEME_WIDTH_METHOD,
+	padding: 0,
+	renderer: "auto",
+	...DEFERRED_QUERY_OPTIONS,
 } as const satisfies ITerminalOptions;
 
 let webgl2AvailableCache: boolean | undefined;
@@ -90,32 +98,19 @@ const clamp = (value: number, max: number): number => Math.max(1, Math.min(max, 
 /** A host smaller than this is not measured: a box on its way in or out would fit to a sliver of a grid. */
 const MIN_FIT_PX = { width: 48, height: 32 };
 
-/**
- * Search highlights in the accent, which never means a status; the overview ruler colours are required by the addon
- * even without a ruler.
- */
-const searchDecorations = (tokens: (typeof WORKSPACE_TOKENS)[Theme]): NonNullable<ISearchOptions["decorations"]> => ({
-	matchBackground: blend(tokens.accent, tokens.ground, 0.22),
-	matchOverviewRuler: tokens.accent,
-	activeMatchBackground: blend(tokens.accent, tokens.ground, 0.5),
-	activeMatchColorOverviewRuler: tokens.accent,
-});
-const SEARCH_DECORATIONS: Record<Theme, NonNullable<ISearchOptions["decorations"]>> = { light: searchDecorations(WORKSPACE_TOKENS.light), dark: searchDecorations(WORKSPACE_TOKENS.dark) };
-
 const messageOf = (error: unknown): string =>
 	error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
 
 /** One buffer line's text with the cell each character sits in, so a link's range covers wide characters right. */
 function readLine(term: Terminal, index: number): CellText | undefined {
-	const buffer = term.buffer.active;
-	const line = buffer.getLine(index);
+	const line = term.buffer.active.getLine(index);
 	if (!line) return undefined;
-	const cell = buffer.getNullCell();
 	let text = "";
 	const cells: number[] = [];
 	const widths: number[] = [];
 	for (let x = 0; x < line.length; x++) {
-		line.getCell(x, cell);
+		const cell = line.getCell(x);
+		if (!cell) continue;
 		const width = cell.getWidth();
 		// The second half of a wide character.
 		if (width === 0) continue;
@@ -129,8 +124,10 @@ function readLine(term: Terminal, index: number): CellText | undefined {
 	return { text, cells, widths };
 }
 
-/** The path in an OSC 7 report (`file://host/path`), as shells that announce their directory send it. */
+/** The path in an OSC 7 (`file://host/path`) or OSC 9;9 (`/path`) working-directory report. */
 function osc7Path(data: string): string | undefined {
+	if (!data) return undefined;
+	if (data.startsWith("/")) return data.includes("\0") ? undefined : data;
 	const match = /^file:\/\/[^/]*(\/.*)$/.exec(data);
 	if (!match) return undefined;
 	try {
@@ -157,19 +154,21 @@ interface SizeView {
 }
 
 /**
- * One node terminal in xterm.js (NODE.md, "Terminals"). It attaches on mount and again on a sequence gap, swallows
- * every terminal query (the daemon answers them), and renders at the PTY's size: this window claims the size on typing
- * or "Fit here", and otherwise shows the size another window set, letterboxed.
+ * One node terminal powered by `@gkoreli/ghostty-vt-js` (`libghostty-vt`, NODE.md "Terminals"). It attaches on mount
+ * and again on a sequence gap, defers every terminal query (`deferQueries: true`, so only the daemon answers them),
+ * and renders at the PTY's size: this window claims the size on typing or "Fit here", and otherwise shows the size
+ * another window set.
  *
  * The workspace's terminal layer mounts it once and only moves it, so `visible` says whether it shows: a hidden view
- * gives back its WebGL context and measures nothing; showing again takes a context and fits its box. A new fit goes
- * to the node only once no pointer is down (`resize-gate.ts`), so a divider drag sends one size, on release.
+ * suspends its WebGL2 context (`watchHostSurface`) and measures nothing; showing again remounts it and fits its box.
+ * A new fit goes to the node only once no pointer is down (`resize-gate.ts`), so a divider drag sends one size, on
+ * release.
  *
- * It has no toolbar: the whole box is the terminal (DESIGN.workspace.md, "Terminal chrome"). Its actions live in the tab
- * strip and the tab's menu, which reach it through `ref` (`TerminalHandle`); what is only sometimes true floats over
- * the grid while it is: the find widget (top right), the grid's size for a moment after it changes, "Sized by another
- * window · Fit here" for a non-owner, an upload's progress or failure, the link under the pointer, and "Attaching…".
- * None of them takes layout, so opening or closing one never changes the size the terminal fits.
+ * It has no toolbar: the whole box is the terminal (DESIGN.workspace.md, "Terminal chrome"). Its actions live in the
+ * tab strip and the tab's menu, which reach it through `ref` (`TerminalHandle`); what is only sometimes true floats
+ * over the grid while it is: the find widget (top right), the grid's size for a moment after it changes, "Sized by
+ * another window · Fit here" for a non-owner, an upload's progress or failure, the link under the pointer, and
+ * "Attaching…". None of them takes layout, so opening or closing one never changes the size the terminal fits.
  */
 export function TerminalView({
 	channel,
@@ -197,7 +196,7 @@ export function TerminalView({
 	visible?: boolean;
 	/** The terminal took keyboard focus. */
 	onFocus?: () => void;
-	/** What draws the terminal now (the status bar says when it is the DOM renderer). */
+	/** What draws the terminal now (the status bar says when it is on the fallback renderer). */
 	onRenderer?: (renderer: Renderer) => void;
 	/** Optional RFC-005 Plane 2 `pika-term/1` DataChannel for low-RTT ShellTab transport with Plane 1 failover. */
 	rtcChannel?: RTCDataChannel;
@@ -209,16 +208,15 @@ export function TerminalView({
 	const { terminalId } = terminal;
 	const host = useRef<HTMLDivElement>(null);
 	const termRef = useRef<Terminal | null>(null);
+	const openedRef = useRef(false);
 	const ownerRef = useRef<SizeOwner | null>(null);
 	const [renderer, setRenderer] = useState<Renderer>();
 	const [phase, setPhase] = useState<{ kind: "attaching" | "live" } | { kind: "failed"; message: string }>({ kind: "attaching" });
 	const [size, setSize] = useState<SizeView>({ cols: terminal.cols, rows: terminal.rows, owned: false, canFitHere: false, told: false });
 	const exited = terminal.exited !== undefined;
-	const initialTheme = useRef(theme);
 	const initialSize = useRef({ cols: terminal.cols, rows: terminal.rows });
-	const searchRef = useRef<SearchAddon | null>(null);
 	const searchInput = useRef<HTMLInputElement>(null);
-	const [search, setSearch] = useState<{ query: string; results?: ISearchResultChangeEvent } | null>(null);
+	const [search, setSearch] = useState<{ query: string; results?: SearchResults } | null>(null);
 	const openSearch = useRef(() => {});
 	openSearch.current = () => {
 		setSearch((current) => current ?? { query: "" });
@@ -233,42 +231,40 @@ export function TerminalView({
 	const [hoverLink, setHoverLink] = useState<string>();
 	const fileInput = useRef<HTMLInputElement>(null);
 	const offersFitRef = useRef(false);
-	// Read by the link provider and the paste, which outlive renders.
+	// Read by the link provider, paste, and async mount callbacks, which outlive renders.
 	const latest = useRef({ terminal, home, onOpenFile, theme, onFocus, onKill });
 	latest.current = { terminal, home, onOpenFile, theme, onFocus, onKill };
 	const visibleRef = useRef(visible);
 	visibleRef.current = visible;
-	const rendererRef = useRef<WebglRenderer<WebglAddon> | null>(null);
+	const rendererRef = useRef<RendererTracker | null>(null);
 	/** Fits the grid to the host now, when it shows; set while the terminal is mounted. */
 	const measureRef = useRef<() => void>(() => {});
-	/** The shell's directory from OSC 7, when it reports one; else the pane's session or starting cwd. */
+	/** The shell's directory from OSC 7 / 9;9 / 1337, when it reports one; else the pane's session or starting cwd. */
 	const reportedCwd = useRef<string | undefined>(undefined);
 
 	useEffect(() => {
 		const element = host.current!;
-		const term = new Terminal({ ...TERMINAL_OPTIONS, cols: initialSize.current.cols, rows: initialSize.current.rows, theme: THEMES[initialTheme.current] });
-		// Before anything is written: a query answered here would reach pi as a second reply.
-		const swallowing = swallowQueries(term);
-		applyWidths(term);
-		const fit = new FitAddon();
-		term.loadAddon(fit);
-		const searcher = new SearchAddon();
-		term.loadAddon(searcher);
-		searchRef.current = searcher;
-		const onResults = searcher.onDidChangeResults((results) => setSearch((current) => current && { ...current, results }));
-		// Find in the terminal only: elsewhere on the page the browser's own find, or Monaco's, keeps the key.
-		term.attachCustomKeyEventHandler((event) => {
-			if (event.type !== "keydown" || !isFindKey(event)) return true;
-			event.preventDefault();
-			openSearch.current();
-			return false;
+		let disposed = false;
+		let opened = false;
+		let term: Terminal | null = null;
+		let ghostty: Ghostty | null = getLoadedGhostty();
+		let fontsReady = false;
+		let pendingOps: ScreenOp[] = [];
+		let pendingResize: { cols: number; rows: number } | null = null;
+		let cleanupTerm = () => {};
+		let dropOpenMeasure = () => {};
+		let attachToken = 0;
+
+		const stream = new AttachStream();
+		const inputWriter = new TermInputWriter(1);
+		let plane2Active = false;
+		const owner = new SizeOwner(initialSize.current, (notice) => {
+			channel.notify({ type: "term.resize", terminalId, ...notice }).catch(() => {});
 		});
-		// OSC 7 sets no state that changes replies, so the daemon answering queries is unaffected.
-		const osc7 = term.parser.registerOscHandler(7, (data) => {
-			const path = osc7Path(data);
-			if (path) reportedCwd.current = path;
-			return true;
-		});
+		ownerRef.current = owner;
+		let told = false;
+		const publish = () => setSize({ ...owner.size, owned: owner.owned, canFitHere: owner.canFitHere, told });
+
 		const checker = new PathChecker((dir) => channel.request("fs.readDir", { path: dir }).then((result) => result.entries));
 		let asked: { at: number; cwd: Promise<string> } | undefined;
 		/** Where relative paths start: the shell's OSC 7 when it sends one, else `paneCwd`, asked at most every 2 s. */
@@ -290,67 +286,63 @@ export function TerminalView({
 			const at = match.line ? { line: match.line, ...(match.column ? { column: match.column } : {}) } : undefined;
 			const label = `${homePath(path, nodeHome)}${match.line ? `:${match.line}${match.column ? `:${match.column}` : ""}` : ""}`;
 			return {
-				range: { start: { x: first, y }, end: { x: last, y } },
+				// `@gkoreli/ghostty-vt-js` link ranges are 0-based inclusive buffer coordinates.
+				range: { start: { x: first - 1, y }, end: { x: last - 1, y } },
 				text: line.text.slice(match.start, match.end),
-				decorations: { underline: true, pointerCursor: true },
 				activate: (event) => {
 					if (!event.metaKey && !event.ctrlKey) return;
 					event.preventDefault();
 					latest.current.onOpenFile(path, at);
 				},
-				hover: () => setHoverLink(label),
-				leave: () => setHoverLink(undefined),
+				hover: (isHovered) => {
+					if (!disposed) setHoverLink(isHovered ? label : undefined);
+				},
 			};
 		};
-		const links = term.registerLinkProvider({
-			provideLinks(y, callback) {
-				const line = readLine(term, y - 1);
-				const matches = line ? findPaths(line.text) : [];
-				if (!line || matches.length === 0) return callback(undefined);
-				const relative = matches.some((match) => !match.path.startsWith("/") && !match.path.startsWith("~"));
-				void (relative ? cwdNow() : Promise.resolve("/"))
-					.then((cwd) => Promise.all(matches.map((match) => linkFor(line, y, match, cwd))))
-					.then(
-						(found) => {
-							const present = found.filter((link): link is ILink => link !== undefined);
-							callback(present.length ? present : undefined);
-						},
-						() => callback(undefined),
-					);
-			},
-		});
-		termRef.current = term;
-		const focused = () => latest.current.onFocus?.();
-		let renderer: WebglRenderer<WebglAddon> | undefined;
-
-		let disposed = false;
-		let attachToken = 0;
-		const stream = new AttachStream();
-		const inputWriter = new TermInputWriter(1);
-		let plane2Active = false;
-		const owner = new SizeOwner(initialSize.current, (notice) => {
-			channel.notify({ type: "term.resize", terminalId, ...notice }).catch(() => {});
-		});
-		ownerRef.current = owner;
-		let told = false;
-		const publish = () => setSize({ ...owner.size, owned: owner.owned, canFitHere: owner.canFitHere, told });
 
 		const measure = () => {
-			if (!visibleRef.current || element.clientWidth < MIN_FIT_PX.width || element.clientHeight < MIN_FIT_PX.height) return;
-			const proposed = fit.proposeDimensions();
+			if (!term || !opened || !visibleRef.current || element.clientWidth < MIN_FIT_PX.width || element.clientHeight < MIN_FIT_PX.height) return;
+			const proposed = term.proposal;
 			if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return;
 			owner.fitChanged({ cols: clamp(proposed.cols, LIMITS.maxCols), rows: clamp(proposed.rows, LIMITS.maxRows) });
 			publish();
 		};
+		measureRef.current = measure;
 
-		const apply = (ops: ScreenOp[]) => {
+		let measureTimer: ReturnType<typeof setTimeout> | undefined;
+		let pendingMeasure = () => {};
+		const scheduleMeasure = () => {
+			clearTimeout(measureTimer);
+			pendingMeasure();
+			measureTimer = setTimeout(() => {
+				pendingMeasure = whenSettled(measure);
+			}, 80);
+		};
+
+		const applyToTerm = (activeTerm: Terminal, ops: ScreenOp[]) => {
 			for (const op of ops) {
 				if (op.op === "reset") {
-					term.reset();
-					term.resize(op.cols, op.rows);
-				} else if (op.op === "write") term.write(op.data);
+					activeTerm.reset();
+					activeTerm.applyGeometry({ cols: op.cols, rows: op.rows });
+				} else if (op.op === "write") activeTerm.write(op.data);
 				else attach();
 			}
+		};
+
+		const apply = (ops: ScreenOp[]) => {
+			if (!term || !opened) {
+				for (const op of ops) {
+					if (op.op === "reattach") {
+						pendingOps = [];
+						attach();
+						return;
+					}
+					if (op.op === "reset") pendingOps = [op];
+					else pendingOps.push(op);
+				}
+				return;
+			}
+			applyToTerm(term, ops);
 		};
 
 		const writeEnvelope = (chunk: { writerEpoch: number; inSeq: number; data: string }) => {
@@ -382,6 +374,16 @@ export function TerminalView({
 				.catch(() => {});
 		};
 
+		const send = (data: string) => {
+			if (claimsSize(data)) owner.input();
+			for (const chunk of splitInput(data)) {
+				const envelope = inputWriter.enqueue(chunk);
+				writeEnvelope(envelope);
+			}
+			publish();
+		};
+		sendInput.current = send;
+
 		const attach = () => {
 			const token = ++attachToken;
 			stream.begin();
@@ -405,6 +407,99 @@ export function TerminalView({
 					setPhase({ kind: "failed", message: error instanceof Error ? error.message : String(error) });
 				},
 			);
+		};
+
+		const openIfReady = () => {
+			if (disposed || opened || !ghostty || !fontsReady) return;
+			const available = webgl2Available();
+			const startCols = pendingResize?.cols ?? owner.size.cols;
+			const startRows = pendingResize?.rows ?? owner.size.rows;
+			const t = new Terminal({
+				...TERMINAL_OPTIONS,
+				ghostty,
+				cols: startCols,
+				rows: startRows,
+				theme: { ...THEMES[latest.current.theme] },
+				renderer: available ? "auto" : "canvas",
+				disableStdin: latest.current.terminal.exited !== undefined,
+				// Allow multi-line pastes even without bracketed paste (matching terminal expectations),
+				// while refusing payloads that could break out of a bracketed paste (`ESC[201~`).
+				allowUnsafePaste: (text) => !text.includes("\x1b[201~"),
+			});
+			const onResults = t.onSearchResults((results) => setSearch((current) => (current ? { ...current, results } : current)));
+			// Find in the terminal only: elsewhere on the page the browser's own find, or Monaco's, keeps the key.
+			// `@gkoreli/ghostty-vt-js` takes `true` to consume and `false` to pass through (inverted from xterm.js).
+			t.attachCustomKeyEventHandler((event) => {
+				if (!isFindKey(event)) return false;
+				event.preventDefault();
+				openSearch.current();
+				return true;
+			});
+			const onPwd = t.onPwdChange((uri) => {
+				const path = osc7Path(uri);
+				if (path) reportedCwd.current = path;
+			});
+			const onData = t.onData(send);
+			const onProposal = t.onProposal(scheduleMeasure);
+			const tracker = new RendererTracker(setRenderer, available);
+			rendererRef.current = tracker;
+			const onRender = t.onRender(() => tracker.sync(visibleRef.current, t.renderer?.backend));
+			const onRendererFailure = t.onRendererFailure(() => tracker.failContext());
+
+			t.open(element);
+			t.registerLinkProvider({
+				provideLinks(y, callback) {
+					const line = readLine(t, y);
+					const matches = line ? findPaths(line.text) : [];
+					if (!line || matches.length === 0) return callback(undefined);
+					const relative = matches.some((match) => !match.path.startsWith("/") && !match.path.startsWith("~"));
+					void (relative ? cwdNow() : Promise.resolve("/"))
+						.then((cwd) => Promise.all(matches.map((match) => linkFor(line, y, match, cwd))))
+						.then(
+							(found) => {
+								if (disposed) return callback(undefined);
+								const present = found.filter((link): link is ILink => link !== undefined);
+								callback(present.length ? present : undefined);
+							},
+							() => callback(undefined),
+						);
+				},
+			});
+
+			const onFocusIn = (event: FocusEvent) => {
+				if (event.relatedTarget instanceof Node && element.contains(event.relatedTarget)) return;
+				latest.current.onFocus?.();
+			};
+			element.addEventListener("focusin", onFocusIn);
+
+			term = t;
+			termRef.current = t;
+			opened = true;
+			openedRef.current = true;
+			tracker.sync(visibleRef.current, t.renderer?.backend);
+
+			const queued = pendingOps;
+			pendingOps = [];
+			const queuedResize = pendingResize;
+			pendingResize = null;
+			if (queued.length) applyToTerm(t, queued);
+			if (queuedResize) t.applyGeometry(queuedResize);
+
+			if (visibleRef.current) dropOpenMeasure = whenSettled(measure);
+
+			cleanupTerm = () => {
+				element.removeEventListener("focusin", onFocusIn);
+				onData.dispose();
+				onResults.dispose();
+				onPwd.dispose();
+				onProposal.dispose();
+				onRender.dispose();
+				onRendererFailure.dispose();
+				rendererRef.current = null;
+				t.dispose();
+				termRef.current = null;
+				openedRef.current = false;
+			};
 		};
 
 		// Opportunistic Plane 2 `pika-term/1` attachment + clean Plane 1 failover.
@@ -471,50 +566,40 @@ export function TerminalView({
 			} else if (event.type === "term.resized") {
 				owner.resized(event);
 				told = true;
-				term.resize(event.cols, event.rows);
+				if (term && opened) term.applyGeometry({ cols: event.cols, rows: event.rows });
+				else pendingResize = { cols: event.cols, rows: event.rows };
 				publish();
 			}
 		});
 
-		const send = (data: string) => {
-			if (claimsSize(data)) owner.input();
-			for (const chunk of splitInput(data)) {
-				const envelope = inputWriter.enqueue(chunk);
-				writeEnvelope(envelope);
-			}
-			publish();
-		};
-		sendInput.current = send;
-		const onData = term.onData(send);
-
-		measureRef.current = measure;
-		let dropOpenMeasure = () => {};
-		// Opened once its fonts load (at once when an earlier terminal loaded them): xterm rasterizes each glyph once.
+		// Opened once its fonts and Ghostty WASM load (at once when preloaded): rasterizes glyphs cleanly from frame 1.
 		const stopFonts = followFonts(documentFonts(), TERMINAL_OPTIONS.fontSize, {
 			ready: () => {
-				term.open(element);
-				term.textarea?.addEventListener("focus", focused);
-				renderer = new WebglRenderer<WebglAddon>(term, () => new WebglAddon(), setRenderer, webgl2Available());
-				rendererRef.current = renderer;
-				if (!visibleRef.current) return;
-				renderer.show();
-				dropOpenMeasure = whenSettled(measure);
+				fontsReady = true;
+				openIfReady();
 			},
-			// A face that arrived after the terminal opened: icons drawn without it are blank in the WebGL atlas.
+			// A face that arrived after the terminal opened: icons drawn without it stay blank in the WebGL2 atlas.
 			changed: () => {
-				term.clearTextureAtlas();
+				if (!term || !opened) return;
+				rebuildFontAtlas(term, TERMINAL_OPTIONS.fontFamily);
 				measure();
 			},
 		});
-		let measureTimer: ReturnType<typeof setTimeout> | undefined;
-		let pendingMeasure = () => {};
-		const observer = new ResizeObserver(() => {
-			clearTimeout(measureTimer);
-			pendingMeasure();
-			measureTimer = setTimeout(() => {
-				pendingMeasure = whenSettled(measure);
-			}, 80);
-		});
+		if (!ghostty) {
+			void ensureGhostty().then(
+				(loaded) => {
+					if (disposed) return;
+					ghostty = loaded;
+					openIfReady();
+				},
+				(error: unknown) => {
+					if (disposed) return;
+					setPhase({ kind: "failed", message: messageOf(error) });
+				},
+			);
+		}
+
+		const observer = new ResizeObserver(scheduleMeasure);
 		observer.observe(element);
 		const offSettled = onSettled(measure);
 
@@ -536,48 +621,39 @@ export function TerminalView({
 			pendingMeasure();
 			offSettled();
 			observer.disconnect();
-			term.textarea?.removeEventListener("focus", focused);
 			measureRef.current = () => {};
 			offEvents();
-			onData.dispose();
-			onResults.dispose();
-			osc7.dispose();
-			links.dispose();
 			sendInput.current = () => {};
 			// An upload in flight is deleted on the node: there is no pane left to paste its paths into.
 			uploading.current?.abort();
 			channel.request("term.detach", { terminalId }).catch(() => {});
-			swallowing.dispose();
-			renderer?.dispose();
-			rendererRef.current = null;
-			term.dispose();
-			termRef.current = null;
+			cleanupTerm();
 			ownerRef.current = null;
-			searchRef.current = null;
 		};
 	}, [channel, rtcChannel, terminalId]);
 
 	useEffect(() => {
 		const term = termRef.current;
-		if (!term) return;
-		term.options.theme = THEMES[theme];
-		// The WebGL renderer repaints only rows that change: an idle screen would keep the old theme until it printed.
-		term.refresh(0, term.rows - 1);
+		if (!term || !openedRef.current) return;
+		applyTerminalTheme(term, THEMES[theme]);
 	}, [theme]);
 
-	// Shown: a WebGL context again, a redraw, and a fit once the box has its size. Hidden: the context goes back.
+	// Shown: sync renderer status, repaint, and fit once the box has its size. Hidden: watchHostSurface suspends WebGL.
 	useEffect(() => {
-		const renderer = rendererRef.current;
+		const tracker = rendererRef.current;
 		const term = termRef.current;
-		if (!renderer || !term) return;
+		if (!tracker || !term || !openedRef.current) return;
 		if (!visible) {
-			renderer.hide();
+			tracker.sync(false, term.renderer?.backend);
 			return;
 		}
-		renderer.show();
+		tracker.sync(true, term.renderer?.backend);
 		let drop = () => {};
 		const frame = requestAnimationFrame(() => {
-			term.refresh(0, term.rows - 1);
+			if (term.renderer && term.wasmTerm) {
+				term.renderer.render(term.wasmTerm, true, term.viewportY, term);
+			}
+			tracker.sync(true, term.renderer?.backend);
 			drop = whenSettled(() => measureRef.current());
 		});
 		return () => {
@@ -636,22 +712,21 @@ export function TerminalView({
 	const fitHereRef = useRef(fitHere);
 	fitHereRef.current = fitHere;
 
-	/** Typing searches from the current match on (`incremental`); Enter and the buttons move to the next or previous. */
-	const find = (query: string, backwards = false, incremental = false) => {
-		const searcher = searchRef.current;
-		if (!searcher) return;
+	/** Typing runs a fresh search from the newest match; Enter and the buttons step to the next or previous match. */
+	const find = (query: string, backwards = false) => {
+		const term = termRef.current;
+		if (!term || !openedRef.current) return;
 		if (!query) {
-			searcher.clearDecorations();
-			setSearch((current) => current && { query, results: undefined });
+			term.clearSearch();
+			setSearch((current) => (current ? { query, results: undefined } : current));
 			return;
 		}
-		const options: ISearchOptions = { decorations: SEARCH_DECORATIONS[latest.current.theme] };
-		if (backwards) searcher.findPrevious(query, options);
-		else searcher.findNext(query, { ...options, incremental });
+		if (backwards) term.findPrevious(query);
+		else term.findNext(query);
 	};
 
 	const closeSearch = () => {
-		searchRef.current?.clearDecorations();
+		if (openedRef.current) termRef.current?.clearSearch();
 		setSearch(null);
 		termRef.current?.focus();
 	};
@@ -670,8 +745,8 @@ export function TerminalView({
 				onProgress: (progress) => setUpload({ abort, progress }),
 			});
 			const term = termRef.current;
-			if (abort.signal.aborted || !term || latest.current.terminal.exited) return;
-			sendInput.current(pasteText(done.map((item) => item.path), { bracketed: term.modes.bracketedPasteMode, pi: false }));
+			if (abort.signal.aborted || !term || !openedRef.current || latest.current.terminal.exited) return;
+			sendInput.current(pasteText(done.map((item) => item.path), { bracketed: term.hasBracketedPaste(), pi: false }));
 			term.focus();
 		} catch (error) {
 			if (!(error instanceof UploadCancelled)) setUploadError(messageOf(error));
@@ -695,13 +770,14 @@ export function TerminalView({
 
 	const percent = upload && upload.progress.total > 0 ? Math.floor((upload.progress.sent / upload.progress.total) * 100) : 0;
 
-	const results = search?.query && search.results
-		? search.results.resultCount === 0
-			? "No matches"
-			: search.results.resultIndex >= 0
-				? `${search.results.resultIndex + 1} of ${search.results.resultCount}`
-				: `${search.results.resultCount} matches`
-		: "";
+	const results =
+		search?.query && search.results
+			? search.results.total === 0
+				? "No matches"
+				: search.results.index !== null
+					? `${search.results.index + 1} of ${search.results.total}`
+					: `${search.results.total} matches`
+			: "";
 	const fitBanner = size.told && size.canFitHere;
 	// The tab menu offers Fit Here exactly while the chip does, and never for an exited terminal.
 	offersFitRef.current = fitBanner && !exited;
@@ -731,7 +807,7 @@ export function TerminalView({
 			}}
 		>
 			{exited && (
-				<div className="flex shrink-0 items-center gap-2 border-b border-line bg-soft px-3 py-1 text-[12.5px]" data-terminal-exited="">
+				<div className="flex shrink-0 items-center gap-2 border-b border-line bg-soft px-3 py-1 text-[12px]" data-terminal-exited="">
 					<span className="min-w-0 flex-1">
 						Exited
 						{terminal.exited!.code !== null ? ` with code ${terminal.exited!.code}` : ""}
@@ -764,8 +840,8 @@ export function TerminalView({
 				/>
 			)}
 			<div className="relative flex min-h-0 flex-1 flex-col">
-				{/* No padding here: the fit addon measures this element. A non-owner's grid is smaller or larger than it, letterboxed or scrolled. */}
-				<div ref={host} className="min-h-0 flex-1 overflow-auto bg-page" data-terminal-host="" />
+				{/* No padding here: Ghostty measures this element (`padding: 0`). A non-owner's grid is centered or clipped inside it. */}
+				<div ref={host} className="min-h-0 flex-1 overflow-hidden bg-page outline-none" data-terminal-host="" />
 				{/* Everything below floats over the grid and takes no layout, so none of it changes the fit. */}
 				{search && (
 					<div
@@ -775,15 +851,15 @@ export function TerminalView({
 					>
 						<input
 							ref={searchInput}
-							className="h-6 w-[200px] min-w-0 shrink rounded-[3px] border border-line-strong bg-page px-1.5 text-[12.5px] outline-none focus:border-accent"
+							className="h-6 w-[200px] min-w-0 shrink rounded-[4px] border border-line-strong bg-page px-1.5 text-[12px] outline-none focus:border-accent"
 							aria-label="Find in the terminal"
 							placeholder="Find"
 							value={search.query}
 							autoFocus
 							onChange={(event) => {
 								const query = event.target.value;
-								setSearch((current) => current && { ...current, query });
-								find(query, false, true);
+								setSearch((current) => (current ? { ...current, query } : current));
+								find(query, false);
 							}}
 							onKeyDown={(event) => {
 								if (event.key === "Escape") {
@@ -799,17 +875,17 @@ export function TerminalView({
 							}}
 							data-find-input=""
 						/>
-						<span className={cx("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.resultCount === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
+						<span className={cx("min-w-[64px] shrink-0 px-1.5 text-right tabular-nums", search.results?.total === 0 ? "text-ink" : "text-subtle")} role="status" data-find-results="">
 							{results}
 						</span>
 						<FindButton label="Previous match" keys={IS_MAC ? "⇧↩" : "Shift+Enter"} onClick={() => find(search.query, true)} disabled={!search.query} data="data-find-previous">
-							<path d="M3 7.5 6 4.5l3 3" />
+							<ChevronUp className="size-3.5" aria-hidden="true" />
 						</FindButton>
 						<FindButton label="Next match" keys={IS_MAC ? "↩" : "Enter"} onClick={() => find(search.query)} disabled={!search.query} data="data-find-next">
-							<path d="M3 4.5 6 7.5l3-3" />
+							<ChevronDown className="size-3.5" aria-hidden="true" />
 						</FindButton>
 						<FindButton label="Close" keys="Esc" onClick={closeSearch} data="data-find-close">
-							<path d="M3 3l6 6M9 3l-6 6" />
+							<X className="size-3.5" aria-hidden="true" />
 						</FindButton>
 					</div>
 				)}
@@ -900,7 +976,7 @@ function FindButton({ label, keys, onClick, disabled, data, children }: { label:
 	return (
 		<button
 			type="button"
-			className="flex size-6 shrink-0 items-center justify-center rounded-[3px] text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+			className="flex size-6 shrink-0 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
 			onClick={onClick}
 			disabled={disabled}
 			aria-label={label}
@@ -908,9 +984,7 @@ function FindButton({ label, keys, onClick, disabled, data, children }: { label:
 			data-tip-keys={keys}
 			{...{ [data]: "" }}
 		>
-			<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
-				{children}
-			</svg>
+			{children}
 		</button>
 	);
 }

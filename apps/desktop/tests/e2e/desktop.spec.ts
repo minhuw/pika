@@ -65,9 +65,10 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 	expect(typeof updateOrigin === "string" ? updateOrigin : null).toBeNull();
 
 	const csp = await desktop.page.evaluate(async () => (await fetch("app://pika/")).headers.get("content-security-policy") ?? "");
-	for (const part of ["default-src 'self'", "script-src 'self'", "media-src 'self' blob:", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", srv.origin]) {
+	for (const part of ["default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "media-src 'self' blob:", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'", srv.origin]) {
 		expect(csp).toContain(part);
 	}
+	expect(csp).not.toContain("'unsafe-eval'");
 
 	expect(
 		await desktop.page.evaluate(() => {
@@ -93,6 +94,15 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 			}, 0);
 		});
 
+		let wasmAllowed = false;
+		try {
+			const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+			const { instance } = await WebAssembly.instantiate(minimalWasm);
+			wasmAllowed = instance instanceof WebAssembly.Instance;
+		} catch {
+			wasmAllowed = false;
+		}
+
 		const script = document.createElement("script");
 		script.textContent = "window.__cspXss = 1;";
 		document.body.appendChild(script);
@@ -110,13 +120,21 @@ test("1. app://pika protocol, SPA fallback, strict CSP, and zero Node globals in
 		window.removeEventListener("securitypolicyviolation", onViolation);
 		return {
 			evalBlocked,
+			wasmAllowed,
 			xssRan: Boolean((window as unknown as Record<string, unknown>).__cspXss),
 			objLoaded: Boolean(obj.contentDocument),
 			evilFetchBlocked,
 			hasScriptViolation: violations.some((v) => v.startsWith("script-src")),
 		};
 	});
-	expect(cspProbes).toEqual({ evalBlocked: true, xssRan: false, objLoaded: false, evilFetchBlocked: true, hasScriptViolation: true });
+	expect(cspProbes).toEqual({
+		evalBlocked: true,
+		wasmAllowed: true,
+		xssRan: false,
+		objLoaded: false,
+		evilFetchBlocked: true,
+		hasScriptViolation: true,
+	});
 
 	await desktop.page.goto("app://pika/s/nonexistent-route-e2e");
 	await desktop.page.waitForTimeout(200);

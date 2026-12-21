@@ -1,39 +1,55 @@
 import { ChartColumn, ChevronDown, ChevronRight, Search, Sparkle, Star } from "lucide-react";
-import {
-	useCallback,
-	useEffect,
-	useId,
-	useMemo,
-	useRef,
-	useState,
-	type FormEvent,
-	type KeyboardEvent as ReactKeyboardEvent,
-	type MouseEvent as ReactMouseEvent,
-} from "react";
+import { type FormEvent, type MouseEvent as ReactMouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import {
+	Combobox,
+	ComboboxGroup,
+	ComboboxGroupLabel,
+	ComboboxInput,
+	ComboboxItem,
+	ComboboxList,
+} from "../../components/ui-shadcn/combobox";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { Input } from "../../components/ui-shadcn/input";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
+import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { AgentThinkingLevel } from "../contract";
-import { ModelCatalogChart, type ChartMode } from "./hud/ModelCatalogChart";
-import { matchCatalogEntry, modelMetrics, useModelCatalog, type ModelCatalogEntry } from "./hud/modelCatalogClient";
-import { CompanyLogo, CompareIcon, GreenCheckIcon, inferMaker, makerColorVar, makerCompanyName, MakerLogo, ParetoIcon, ServiceTierIcon } from "./hud/modelIcons";
-import { isPointerAimingAtRightPane, pushPointerSample, SAFE_TRIANGLE_AIM_DWELL_MS, SAFE_TRIANGLE_SCAN_DWELL_MS, type PointerSample } from "./hud/safeTriangle";
-import { fmtPrice, SERVICE_TIERS, thinkingToChartEffort, TIER_META, type ChartEffort, type ServiceTier } from "./hud/types";
+import { type ChartMode, ModelCatalogChart } from "./hud/ModelCatalogChart";
+import { type ModelCatalogEntry, matchCatalogEntry, modelMetrics, useModelCatalog } from "./hud/modelCatalogClient";
+import {
+	CompanyLogo,
+	CompareIcon,
+	GreenCheckIcon,
+	inferMaker,
+	MakerLogo,
+	makerColorVar,
+	makerCompanyName,
+	ParetoIcon,
+	ServiceTierIcon,
+} from "./hud/modelIcons";
+import {
+	isPointerAimingAtRightPane,
+	type PointerSample,
+	pushPointerSample,
+	SAFE_TRIANGLE_AIM_DWELL_MS,
+	SAFE_TRIANGLE_SCAN_DWELL_MS,
+} from "./hud/safeTriangle";
+import { type ChartEffort, fmtPrice, SERVICE_TIERS, type ServiceTier, TIER_META, thinkingToChartEffort } from "./hud/types";
 import {
 	findModelMetadata,
 	formatContextWindow,
 	formatModelKey,
+	type HarnessModelOption,
+	type HarnessModelProvider,
 	loadModelPreferences,
+	type ModelPreferences,
 	parseModelKey,
 	recordRecentModel,
 	saveLastSelection,
 	toggleFavoriteModel,
-	type HarnessModelOption,
-	type HarnessModelProvider,
-	type ModelPreferences,
 } from "./modelPreferences";
 
 export type { HarnessModelOption, HarnessModelProvider } from "./modelPreferences";
@@ -135,8 +151,6 @@ const CURATED_PROVIDER_THRESHOLD = 16;
 const PICKER_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 const COLLAPSIBLE_TRIGGER_CLS =
 	"flex h-[28px] w-full items-center gap-1.5 rounded-[6px] px-2.5 text-left text-[11px] font-medium text-subtle transition-colors hover:bg-hover hover:text-muted";
-const SUBMENU_POPOVER_CLS =
-	"surface-popover absolute top-[calc(100%+4px)] z-40 rounded-[10px] border border-menu-line bg-float p-1 text-[12px] shadow-[var(--shadow-popover,var(--shadow-float))]";
 const PANEL_WIDTHS = {
 	split: ["w-[min(768px,100%)]", "w-[min(768px,calc(100vw-24px))]"],
 	locked: ["w-[min(296px,100%)]", "w-[min(296px,calc(100vw-24px))]"],
@@ -167,7 +181,8 @@ function matchesSearch(
 	catalog?: ModelCatalogEntry,
 ): boolean {
 	if (tokens.length === 0) return true;
-	const haystack = `${providerId} ${providerName} ${model.id} ${model.name ?? ""} ${providerId}/${model.id} ${catalog?.name ?? ""} ${catalog?.company ?? ""} ${catalog?.familyId ?? ""}`.toLowerCase();
+	const haystack =
+		`${providerId} ${providerName} ${model.id} ${model.name ?? ""} ${providerId}/${model.id} ${catalog?.name ?? ""} ${catalog?.company ?? ""} ${catalog?.familyId ?? ""}`.toLowerCase();
 	return tokens.every((token) => haystack.includes(token));
 }
 
@@ -217,7 +232,13 @@ function ChevronGlyph({ className }: { className?: string }) {
 }
 
 function SideChevronGlyph({ open }: { open: boolean }) {
-	return <ChevronRight size={11} {...PICKER_ICON} className={cx("shrink-0 text-subtle transition-transform duration-100", open && "rotate-90")} />;
+	return (
+		<ChevronRight
+			size={11}
+			{...PICKER_ICON}
+			className={cx("shrink-0 text-subtle transition-transform duration-100", open && "rotate-90")}
+		/>
+	);
 }
 
 function TierBadge({ tier }: { tier: ServiceTier }) {
@@ -242,7 +263,10 @@ function ClosePickerButton({ onClick, className }: { onClick: () => void; classN
 			onClick={onClick}
 			aria-label="Close Model Picker"
 			data-model-picker-close=""
-			className={cx("flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink", className)}
+			className={cx(
+				"flex size-6 shrink-0 items-center justify-center rounded-[6px] text-[12px] text-subtle transition-colors hover:bg-hover hover:text-ink",
+				className,
+			)}
 		>
 			✕
 		</button>
@@ -326,7 +350,6 @@ export function ModelPickerPopover({
 	const catalog = useModelCatalog(isOpen);
 
 	const [query, setQuery] = useState("");
-	const [highlightedIndex, setHighlightedIndex] = useState(0);
 	const [unconfiguredOpen, setUnconfiguredOpen] = useState(false);
 	const [expandedProviders, setExpandedProviders] = useState<ReadonlySet<string>>(() => new Set());
 	const [showCustomForm, setShowCustomForm] = useState(false);
@@ -340,8 +363,7 @@ export function ModelPickerPopover({
 	const [chartMode, setChartMode] = useState<ChartMode>("cost");
 	const [comparedIds, setComparedIds] = useState<string[]>([]);
 	const [showPareto, setShowPareto] = useState(false);
-	const [axisMenuOpen, setAxisMenuOpen] = useState(false);
-	const [compareMenuOpen, setCompareMenuOpen] = useState(false);
+	const [panelEl, setPanelEl] = useState<HTMLDivElement | null>(null);
 
 	const triggerRef = useRef<HTMLButtonElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
@@ -349,11 +371,9 @@ export function ModelPickerPopover({
 	const rightPaneRef = useRef<HTMLDivElement>(null);
 	const wasOpenRef = useRef(false);
 	const mouseLocsRef = useRef<PointerSample[]>([]);
-	const lastNavSourceRef = useRef<"keyboard" | "pointer">("keyboard");
 	const lastHoverPointerRef = useRef<{ x: number; y: number } | null>(null);
 	const hoverIntentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const pendingHoverKeyRef = useRef<string | null>(null);
-	const listId = useId();
 
 	const clearHoverIntent = useCallback(() => {
 		if (hoverIntentTimerRef.current !== null) {
@@ -369,8 +389,6 @@ export function ModelPickerPopover({
 			if (!next) {
 				clearHoverIntent();
 				lastHoverPointerRef.current = null;
-				setAxisMenuOpen(false);
-				setCompareMenuOpen(false);
 			}
 			if (controlledOpen === undefined) setLocalOpen(next);
 			onOpenChange?.(next);
@@ -394,7 +412,6 @@ export function ModelPickerPopover({
 		if (!justOpened) return;
 		if (controlledPreferences === undefined) setLocalPrefs(loadModelPreferences());
 		setQuery("");
-		setHighlightedIndex(0);
 		setExpandedProviders(new Set());
 		setShowCustomForm(false);
 		setCustomProvider(provider ?? "");
@@ -402,8 +419,6 @@ export function ModelPickerPopover({
 		setCustomError(undefined);
 		setPreviewKey(activeEquippedKey || null);
 		setPreviewTier(serviceTier);
-		setAxisMenuOpen(false);
-		setCompareMenuOpen(false);
 		if (!openedByHover) searchInputRef.current?.focus();
 	}, [activeEquippedKey, controlledPreferences, isOpen, modelId, openedByHover, provider, serviceTier]);
 
@@ -456,14 +471,20 @@ export function ModelPickerPopover({
 							...(meta.cost ? { cost: meta.cost } : {}),
 						},
 					}
-				: { providerId: parsed.provider, providerName: parsed.provider, configured: true, model: { id: parsed.modelId, name: parsed.modelId } };
+				: {
+						providerId: parsed.provider,
+						providerName: parsed.provider,
+						configured: true,
+						model: { id: parsed.modelId, name: parsed.modelId },
+					};
 		};
 
 		const favoriteRows: FlatModelRow[] = [];
 		for (const key of prefs.favorites) {
 			const r = resolveKey(key);
 			if (!r) continue;
-			if (!matchesSearch(tokens, r.providerId, r.providerName, r.model, matchCatalogEntry(catalog.models, r.providerId, r.model.id))) continue;
+			if (!matchesSearch(tokens, r.providerId, r.providerName, r.model, matchCatalogEntry(catalog.models, r.providerId, r.model.id)))
+				continue;
 			favoriteRows.push(makeRow("favorites", "fav", r.providerId, r.providerName, r.configured, r.model));
 		}
 
@@ -486,7 +507,14 @@ export function ModelPickerPopover({
 			if (matching.length === 0) continue;
 			const indexed = matching.map((m, originalIndex) => ({
 				originalIndex,
-				row: makeRow(entry.configured ? "configured" : "unconfigured", entry.configured ? "cfg" : "uncfg", entry.providerId, entry.name, entry.configured, m),
+				row: makeRow(
+					entry.configured ? "configured" : "unconfigured",
+					entry.configured ? "cfg" : "uncfg",
+					entry.providerId,
+					entry.name,
+					entry.configured,
+					m,
+				),
 			}));
 
 			if (!entry.configured) {
@@ -499,7 +527,8 @@ export function ModelPickerPopover({
 				if (a.row.catalog && b.row.catalog) {
 					const eqDiff = (a.row.canonicalKey === activeEquippedKey ? 0 : 1) - (b.row.canonicalKey === activeEquippedKey ? 0 : 1);
 					if (eqDiff !== 0) return eqDiff;
-					const cleanDiff = modelIdCleanliness(a.row.model.id, a.row.catalog.familyId) - modelIdCleanliness(b.row.model.id, b.row.catalog.familyId);
+					const cleanDiff =
+						modelIdCleanliness(a.row.model.id, a.row.catalog.familyId) - modelIdCleanliness(b.row.model.id, b.row.catalog.familyId);
 					if (cleanDiff !== 0) return cleanDiff;
 				} else if (isSearching) {
 					const varDiff = (isVariantSlug(a.row.model.id) ? 1 : 0) - (isVariantSlug(b.row.model.id) ? 1 : 0);
@@ -552,7 +581,10 @@ export function ModelPickerPopover({
 		return map;
 	}, [catalog.models, providers]);
 
-	const activeIndex = navigableRows.length > 0 ? Math.min(highlightedIndex, navigableRows.length - 1) : -1;
+	const selectedRow = useMemo<FlatModelRow | null>(
+		() => (activeEquippedKey ? (navigableRows.find((r) => r.canonicalKey === activeEquippedKey) ?? null) : null),
+		[activeEquippedKey, navigableRows],
+	);
 
 	const previewRow = useMemo<FlatModelRow | undefined>(
 		() =>
@@ -580,7 +612,10 @@ export function ModelPickerPopover({
 		if (!previewCatalog) return [] as ModelCatalogEntry[];
 		return catalog.models
 			.filter((m) => m.familyId !== previewCatalog.familyId)
-			.sort((a, b) => (liveByFamilyId.has(a.familyId) ? 0 : 1) - (liveByFamilyId.has(b.familyId) ? 0 : 1) || b.scoreByEffort.max - a.scoreByEffort.max);
+			.sort(
+				(a, b) =>
+					(liveByFamilyId.has(a.familyId) ? 0 : 1) - (liveByFamilyId.has(b.familyId) ? 0 : 1) || b.scoreByEffort.max - a.scoreByEffort.max,
+			);
 	}, [catalog.models, liveByFamilyId, previewCatalog]);
 
 	const activeComparedModels = useMemo(() => {
@@ -598,14 +633,9 @@ export function ModelPickerPopover({
 	}, [isComparing, showPareto]);
 
 	useEffect(() => {
-		if (!isOpen || activeIndex < 0 || lastNavSourceRef.current !== "keyboard") return;
-		listRef.current?.querySelector<HTMLElement>(`[data-model-row-index="${activeIndex}"]`)?.scrollIntoView?.({ block: "nearest" });
-	}, [activeIndex, isOpen]);
-
-	useEffect(() => {
 		if (!isOpen || position !== "inline-hud") return;
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key === "Escape") setOpen(false);
+			if (event.key === "Escape" && !event.defaultPrevented) setOpen(false);
 		};
 		document.addEventListener("keydown", onKeyDown);
 		return () => document.removeEventListener("keydown", onKeyDown);
@@ -623,7 +653,12 @@ export function ModelPickerPopover({
 		updatePrefs(
 			opts?.tier || opts?.effort
 				? saveLastSelection(
-						{ provider: p, modelId: m, ...(opts.effort ? { thinking: opts.effort } : {}), ...(opts.tier ? { serviceTier: opts.tier } : {}) },
+						{
+							provider: p,
+							modelId: m,
+							...(opts.effort ? { thinking: opts.effort } : {}),
+							...(opts.tier ? { serviceTier: opts.tier } : {}),
+						},
 						prefs,
 					)
 				: recordRecentModel(p, m, prefs),
@@ -632,6 +667,13 @@ export function ModelPickerPopover({
 		else if (opts?.tier !== undefined) onSelect(p, m, opts.tier);
 		else onSelect(p, m);
 		closePopover(true);
+	};
+
+	const commitRowSelection = (row: FlatModelRow) => {
+		const isPreview = previewRow?.canonicalKey === row.canonicalKey;
+		const isSelected = provider === row.providerId && modelId === row.model.id;
+		const rowTier: ServiceTier = isPreview ? effectivePreviewTier : isSelected ? serviceTier : "standard";
+		commitSelection(row.providerId, row.model.id, row.catalog ? { tier: rowTier } : undefined);
 	};
 
 	const activatePreviewRow = useCallback(
@@ -643,14 +685,12 @@ export function ModelPickerPopover({
 	);
 
 	const schedulePreviewRow = useCallback(
-		(row: FlatModelRow, flatIdx: number, pointer?: { x: number; y: number }) => {
+		(row: FlatModelRow, pointer?: { x: number; y: number }) => {
 			if (pointer && (pointer.x !== 0 || pointer.y !== 0)) {
 				const prev = lastHoverPointerRef.current;
 				if (prev && Math.abs(pointer.x - prev.x) < 1 && Math.abs(pointer.y - prev.y) < 1) return;
 				lastHoverPointerRef.current = pointer;
 			}
-			lastNavSourceRef.current = "pointer";
-			if (flatIdx >= 0 && flatIdx !== highlightedIndex) setHighlightedIndex(flatIdx);
 			if (previewKey === row.canonicalKey) {
 				clearHoverIntent();
 				return;
@@ -660,39 +700,43 @@ export function ModelPickerPopover({
 			pendingHoverKeyRef.current = row.canonicalKey;
 
 			const aiming = isPointerAimingAtRightPane(mouseLocsRef.current, rightPaneRef.current?.getBoundingClientRect());
-			hoverIntentTimerRef.current = setTimeout(() => {
-				hoverIntentTimerRef.current = null;
-				const targetKey = pendingHoverKeyRef.current;
-				pendingHoverKeyRef.current = null;
-				if (!targetKey || targetKey !== row.canonicalKey) return;
-				if (aiming && isPointerAimingAtRightPane(mouseLocsRef.current, rightPaneRef.current?.getBoundingClientRect())) {
-					schedulePreviewRow(row, flatIdx);
-					return;
-				}
-				activatePreviewRow(row);
-			}, aiming ? SAFE_TRIANGLE_AIM_DWELL_MS : SAFE_TRIANGLE_SCAN_DWELL_MS);
+			hoverIntentTimerRef.current = setTimeout(
+				() => {
+					hoverIntentTimerRef.current = null;
+					const targetKey = pendingHoverKeyRef.current;
+					pendingHoverKeyRef.current = null;
+					if (!targetKey || targetKey !== row.canonicalKey) return;
+					if (aiming && isPointerAimingAtRightPane(mouseLocsRef.current, rightPaneRef.current?.getBoundingClientRect())) {
+						schedulePreviewRow(row);
+						return;
+					}
+					activatePreviewRow(row);
+				},
+				aiming ? SAFE_TRIANGLE_AIM_DWELL_MS : SAFE_TRIANGLE_SCAN_DWELL_MS,
+			);
 		},
-		[activatePreviewRow, clearHoverIntent, highlightedIndex, previewKey],
+		[activatePreviewRow, clearHoverIntent, previewKey],
 	);
 
-	const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-		if (event.key === "Escape") {
-			event.preventDefault();
-			event.stopPropagation();
-			closePopover(true);
-		} else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-			event.preventDefault();
-			if (navigableRows.length === 0) return;
-			lastNavSourceRef.current = "keyboard";
-			const nextIdx = (activeIndex + (event.key === "ArrowDown" ? 1 : -1) + navigableRows.length) % navigableRows.length;
-			setHighlightedIndex(nextIdx);
-			if (navigableRows[nextIdx]) activatePreviewRow(navigableRows[nextIdx]!);
-		} else if (event.key === "Enter") {
-			event.preventDefault();
-			const row = activeIndex >= 0 ? navigableRows[activeIndex] : undefined;
-			if (row) commitSelection(row.providerId, row.model.id);
-		}
-	};
+	const handleItemHighlighted = useCallback(
+		(row: FlatModelRow | undefined, details: { reason: "keyboard" | "pointer" | "none"; event: Event; index: number }) => {
+			if (!row) return;
+			if (details.reason === "keyboard") {
+				clearHoverIntent();
+				activatePreviewRow(row);
+				if (details.index >= 0) {
+					listRef.current?.querySelector<HTMLElement>(`[data-model-row-index="${details.index}"]`)?.scrollIntoView?.({ block: "nearest" });
+				}
+			} else if (details.reason === "pointer") {
+				const ptr =
+					"clientX" in details.event && "clientY" in details.event
+						? { x: (details.event as MouseEvent).clientX, y: (details.event as MouseEvent).clientY }
+						: undefined;
+				schedulePreviewRow(row, ptr);
+			}
+		},
+		[activatePreviewRow, clearHoverIntent, schedulePreviewRow],
+	);
 
 	const handleCustomSubmit = (event: FormEvent) => {
 		event.preventDefault();
@@ -716,14 +760,19 @@ export function ModelPickerPopover({
 	};
 
 	const activeMeta = findModelMetadata(providers, provider, modelId);
-	const cleanTrigger = cleanModelLabel(activeMeta?.modelName, modelId, equippedCatalog?.name, activeMeta?.contextWindow, equippedCatalog?.contextLabel);
+	const cleanTrigger = cleanModelLabel(
+		activeMeta?.modelName,
+		modelId,
+		equippedCatalog?.name,
+		activeMeta?.contextWindow,
+		equippedCatalog?.contextLabel,
+	);
 	const hasSelection = Boolean(modelId?.trim());
 	const triggerMaker = equippedCatalog?.maker ?? inferMaker(provider, modelId);
 	const showProviderGroupHeaders = sections.configuredGroups.length > 1;
 
 	const renderRow = (row: FlatModelRow, showProviderHint: boolean) => {
 		const flatIdx = rowIndexByKey.get(row.rowKey) ?? -1;
-		const isHighlighted = flatIdx === activeIndex && flatIdx >= 0;
 		const isPreview = previewRow?.canonicalKey === row.canonicalKey;
 		const isSelected = provider === row.providerId && modelId === row.model.id;
 		const isFavorite = favoriteSet.has(row.canonicalKey);
@@ -735,28 +784,24 @@ export function ModelPickerPopover({
 		const hasSubMeta = (rowPriceIn !== undefined && rowPriceOut !== undefined) || showProviderHint;
 
 		return (
-			<div
+			<ComboboxItem
 				key={row.rowKey}
-				id={flatIdx >= 0 ? `${listId}-opt-${flatIdx}` : undefined}
-				role="option"
-				tabIndex={-1}
-				aria-selected={isSelected}
+				value={row}
+				{...(flatIdx >= 0 ? { index: flatIdx } : {})}
 				data-model-row={row.canonicalKey}
 				data-model-option={row.canonicalKey}
 				data-model-row-index={flatIdx >= 0 ? flatIdx : undefined}
-				data-highlighted={isHighlighted ? "" : undefined}
 				data-previewed={isPreview ? "true" : undefined}
-				onMouseEnter={(e) => schedulePreviewRow(row, flatIdx, { x: e.clientX, y: e.clientY })}
+				onMouseEnter={(e) => schedulePreviewRow(row, { x: e.clientX, y: e.clientY })}
 				onMouseMove={(e) => {
 					if (previewKey !== row.canonicalKey && hoverIntentTimerRef.current === null) {
-						schedulePreviewRow(row, flatIdx, { x: e.clientX, y: e.clientY });
+						schedulePreviewRow(row, { x: e.clientX, y: e.clientY });
 					}
 				}}
-				onClick={() => commitSelection(row.providerId, row.model.id, row.catalog ? { tier: rowTier } : undefined)}
 				className={cx(
-					"group/row flex w-full cursor-default items-center gap-2 rounded-[6px] px-2.5 text-left text-ink transition-colors duration-[100ms] select-none hover:bg-hover",
-					hasSubMeta ? "min-h-[40px] py-1.5" : "h-[32px]",
-					isSelected ? "bg-soft font-medium" : (isPreview || isHighlighted) && "bg-hover",
+					"group/row flex w-full cursor-default items-center gap-2 rounded-[6px] px-2.5 text-left text-ink transition-colors duration-[100ms] select-none hover:bg-hover data-highlighted:bg-hover",
+					hasSubMeta ? "min-h-[40px] py-1.5" : "min-h-0 h-[32px] py-0",
+					isSelected ? "bg-soft font-medium data-highlighted:bg-soft" : isPreview && "bg-hover",
 					!row.configured && "opacity-60",
 				)}
 			>
@@ -765,7 +810,12 @@ export function ModelPickerPopover({
 				</span>
 				<span className="min-w-0 flex-1">
 					<span className="flex items-center gap-1.5">
-						<span className={cx("hud-model-title truncate text-[13px] leading-snug text-ink", isSelected || isPreview ? "font-medium" : "font-normal")}>
+						<span
+							className={cx(
+								"hud-model-title truncate text-[13px] leading-snug text-ink",
+								isSelected || isPreview ? "font-medium" : "font-normal",
+							)}
+						>
 							{cleaned.title}
 						</span>
 						{!hasSubMeta && rowMetrics && <TierBadge tier={rowMetrics.tier} />}
@@ -826,7 +876,7 @@ export function ModelPickerPopover({
 						</span>
 					)}
 				</span>
-			</div>
+			</ComboboxItem>
 		);
 	};
 
@@ -838,200 +888,239 @@ export function ModelPickerPopover({
 		sections.unconfiguredGroups.length > 0;
 
 	const headerClean = previewRow
-		? cleanModelLabel(previewRow.model.name, previewRow.model.id, previewCatalog?.name, previewRow.model.contextWindow, previewCatalog?.contextLabel)
+		? cleanModelLabel(
+				previewRow.model.name,
+				previewRow.model.id,
+				previewCatalog?.name,
+				previewRow.model.contextWindow,
+				previewCatalog?.contextLabel,
+			)
 		: { title: previewCatalog?.name ?? "Model Intelligence", contextTag: previewCatalog?.contextLabel };
 	const headerMaker = previewRow?.maker ?? previewCatalog?.maker ?? "other";
 	const headerCompany = previewCatalog?.company ?? makerCompanyName(headerMaker) ?? previewRow?.providerName ?? "";
 	const headerModelId = previewRow?.model.id ?? previewCatalog?.familyId ?? "";
 	const showHeaderModelId = Boolean(headerModelId) && (headerModelId !== headerClean.title || !headerClean.contextTag);
 	const headerViaGateway =
-		previewRow && headerCompany && previewRow.providerName.toLowerCase() !== headerCompany.toLowerCase() ? previewRow.providerName : undefined;
+		previewRow && headerCompany && previewRow.providerName.toLowerCase() !== headerCompany.toLowerCase()
+			? previewRow.providerName
+			: undefined;
 	const tierTag = previewMetrics ? TIER_META[previewMetrics.tier].tag : "";
-	const inlineTierOptions: readonly ServiceTier[] = previewCatalog && previewCatalog.tiers.length > 1 ? previewCatalog.tiers : SERVICE_TIERS;
+	const inlineTierOptions: readonly ServiceTier[] =
+		previewCatalog && previewCatalog.tiers.length > 1 ? previewCatalog.tiers : SERVICE_TIERS;
 
 	const panelWidthKey = showRightPane ? "split" : lockSplitGeometry ? "locked" : "single";
 
 	const panelContent = (
 		<div
+			ref={setPanelEl}
 			onMouseMove={(e: ReactMouseEvent<HTMLDivElement>) => pushPointerSample(mouseLocsRef.current, e.clientX, e.clientY, performance.now())}
 			onMouseEnter={onPopoverMouseEnter}
 			onMouseLeave={onPopoverMouseLeave}
-			onClick={() => {
-				if (axisMenuOpen) setAxisMenuOpen(false);
-				if (compareMenuOpen) setCompareMenuOpen(false);
-			}}
 			className={cx("flex overflow-hidden text-[12px]", lockSplitGeometry ? "h-[min(468px,calc(100vh-120px))] flex-row" : "flex-col")}
 			data-model-intelligence-panel=""
 			data-picker-layout={showRightPane ? "split" : "single"}
 			data-locked-geometry={lockSplitGeometry ? "true" : undefined}
 		>
-			<div className={cx("flex min-h-0 flex-col bg-float", lockSplitGeometry ? "w-[min(296px,100%)] shrink-0" : "w-full", showRightPane && "border-r border-line")}>
-				<div className="flex h-[38px] shrink-0 items-center gap-2 border-b border-line px-3">
-					<Search size={13} {...PICKER_ICON} className="shrink-0 text-subtle" />
-					<input
-						ref={searchInputRef}
-						type="search"
-						autoFocus={!openedByHover}
-						value={query}
-						onChange={(e) => {
-							setQuery(e.target.value);
-							setHighlightedIndex(0);
-						}}
-						onKeyDown={handleSearchKeyDown}
-						placeholder="Search models…"
-						aria-label="Search models"
-						role="combobox"
-						aria-expanded="true"
-						aria-controls={listId}
-						aria-activedescendant={activeIndex >= 0 ? `${listId}-opt-${activeIndex}` : undefined}
-						data-model-picker-search=""
-						className="h-full min-w-0 flex-1 border-0 bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
-					/>
-					{hasBenchmarkData && (
-						<button
-							type="button"
-							onClick={(e) => {
-								e.stopPropagation();
-								setShowBenchmarks((prev) => !prev);
-							}}
-							aria-pressed={showBenchmarks}
-							aria-label={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
-							title={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
-							data-model-benchmarks-toggle=""
-							className={cx(
-								"inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors",
-								showBenchmarks ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
-							)}
-						>
-							<ChartColumn size={13} {...PICKER_ICON} className="shrink-0" />
-							{!showRightPane && <span>Benchmarks</span>}
-						</button>
-					)}
-					{!showRightPane && <ClosePickerButton onClick={() => closePopover(true)} />}
-				</div>
-
-				<div
-					ref={listRef}
-					id={listId}
-					role="listbox"
-					aria-label="Models"
-					onMouseLeave={clearHoverIntent}
-					className={cx("no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5", !lockSplitGeometry && "max-h-[340px]")}
-					data-model-picker-list=""
+			<div
+				className={cx(
+					"flex min-h-0 flex-col bg-float",
+					lockSplitGeometry ? "w-[min(296px,100%)] shrink-0" : "w-full",
+					showRightPane && "border-r border-line",
+				)}
+			>
+				<Combobox<FlatModelRow>
+					inline
+					open
+					autoHighlight
+					loopFocus
+					items={navigableRows}
+					filter={null}
+					value={selectedRow}
+					inputValue={query}
+					onInputValueChange={(next) => setQuery(next)}
+					itemToStringLabel={(row) => row.model.name ?? row.model.id}
+					itemToStringValue={(row) => row.rowKey}
+					isItemEqualToValue={(a, b) => a.canonicalKey === b.canonicalKey}
+					onItemHighlighted={handleItemHighlighted}
+					onValueChange={(next) => {
+						if (next) commitRowSelection(next);
+					}}
 				>
-					{!hasAnyCatalogMatches && (
-						<div className="px-3 py-5 text-center text-[12px] text-subtle" data-model-picker-empty="">
-							{providers.length === 0 ? "No provider models loaded." : "No matching models."}
-						</div>
-					)}
-
-					{!isSearching && sections.configuredGroups.length === 0 && sections.favoriteRows.length === 0 && sections.recentRows.length === 0 && (
-						<div className="mb-1.5 rounded-[8px] bg-soft px-3 py-2.5" data-model-picker-unconfigured-cta="">
-							<div className="text-[12px] font-medium text-ink">No model providers configured</div>
-							<p className="mt-0.5 text-[11px] leading-snug text-muted">
-								Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider.
-							</p>
-							{canManageProviders && onConnectProvider && (
-								<button
-									type="button"
-									data-model-configure-magpie=""
-									onClick={() => {
-										closePopover(false);
-										onConnectProvider("magpie");
-									}}
-									className="mt-2 inline-flex h-[28px] items-center rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
-								>
-									Configure Magpie &amp; Models →
-								</button>
-							)}
-						</div>
-					)}
-
-					{(
-						[
-							{ key: "favorites", label: "Favorites", rows: sections.favoriteRows },
-							{ key: "recent", label: "Recent", rows: sections.recentRows },
-						] as const
-					).map(
-						(sec) =>
-							sec.rows.length > 0 && (
-								<div key={sec.key} className="mb-1 space-y-0.5" data-model-section={sec.key}>
-									<div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-medium text-subtle">{sec.label}</div>
-									{sec.rows.map((row) => renderRow(row, true))}
-								</div>
-							),
-					)}
-
-					{sections.configuredGroups.map(({ provider: entry, rows, overflowRows }) => {
-						const moreOpen = expandedProviders.has(entry.providerId);
-						return (
-							<div key={entry.providerId} className="space-y-0.5" data-model-section={`provider:${entry.providerId}`}>
-								{showProviderGroupHeaders && <div className="px-2.5 pt-2 pb-0.5 text-[11px] font-medium text-subtle">{entry.name}</div>}
-								{rows.map((row) => renderRow(row, false))}
-								{overflowRows.length > 0 && (
-									<Collapsible
-										open={moreOpen}
-										onOpenChange={(nextOpen) =>
-											setExpandedProviders((prev) => {
-												const next = new Set(prev);
-												if (nextOpen) next.add(entry.providerId);
-												else next.delete(entry.providerId);
-												return next;
-											})
-										}
-										className="mt-1 border-t border-line pt-1"
-										data-provider-more={entry.providerId}
-									>
-										<CollapsibleTrigger type="button" data-provider-more-toggle={entry.providerId} className={COLLAPSIBLE_TRIGGER_CLS}>
-											<SideChevronGlyph open={moreOpen} />
-											<span className="truncate">All {entry.name} models</span>
-											<span className="ml-auto font-mono font-normal text-subtle tnum">+{overflowRows.length}</span>
-										</CollapsibleTrigger>
-										<CollapsiblePanel className="mt-0.5 space-y-0.5">{overflowRows.map((row) => renderRow(row, false))}</CollapsiblePanel>
-									</Collapsible>
+					<div className="flex h-[38px] shrink-0 items-center gap-2 border-b border-line px-3">
+						<Search size={13} {...PICKER_ICON} className="shrink-0 text-subtle" />
+						<ComboboxInput
+							ref={searchInputRef}
+							type="search"
+							autoFocus={!openedByHover}
+							onChange={(event) => {
+								const native = event.nativeEvent as Event & { inputType?: string };
+								if (!native.isTrusted && native.inputType === undefined) {
+									Object.defineProperty(native, "inputType", { value: "insertText", configurable: true });
+								}
+							}}
+							onKeyDown={(event) => {
+								if (event.key === "Escape") {
+									event.preventDefault();
+									event.stopPropagation();
+									closePopover(true);
+								}
+							}}
+							placeholder="Search models…"
+							aria-label="Search models"
+							data-model-picker-search=""
+							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
+						/>
+						{hasBenchmarkData && (
+							<button
+								type="button"
+								onClick={(e) => {
+									e.stopPropagation();
+									setShowBenchmarks((prev) => !prev);
+								}}
+								aria-pressed={showBenchmarks}
+								aria-label={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
+								title={showBenchmarks ? "Hide benchmarks" : "Show benchmarks"}
+								data-model-benchmarks-toggle=""
+								className={cx(
+									"inline-flex h-[24px] shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium transition-colors",
+									showBenchmarks ? "bg-soft text-ink" : "text-subtle hover:bg-hover hover:text-ink",
 								)}
-							</div>
-						);
-					})}
+							>
+								<ChartColumn size={13} {...PICKER_ICON} className="shrink-0" />
+								{!showRightPane && <span>Benchmarks</span>}
+							</button>
+						)}
+						{!showRightPane && <ClosePickerButton onClick={() => closePopover(true)} />}
+					</div>
 
-					{sections.unconfiguredGroups.length > 0 && (
-						<Collapsible
-							open={effectiveUnconfiguredOpen}
-							onOpenChange={setUnconfiguredOpen}
-							className="mt-1.5 border-t border-line pt-1.5"
-							data-model-section="unconfigured"
-						>
-							<CollapsibleTrigger type="button" data-unconfigured-toggle="" className={COLLAPSIBLE_TRIGGER_CLS}>
-								<SideChevronGlyph open={effectiveUnconfiguredOpen} />
-								<span>Unconfigured providers</span>
-								<span className="ml-auto font-mono font-normal text-subtle tnum">{totalUnconfiguredModels}</span>
-							</CollapsibleTrigger>
-							<CollapsiblePanel className="mt-0.5 space-y-1">
-								{sections.unconfiguredGroups.map(({ provider: entry, rows }) => (
-									<div key={entry.providerId} data-unconfigured-provider={entry.providerId}>
-										<div className="flex items-center justify-between px-2.5 pt-1.5 pb-0.5 text-[11px] text-subtle">
-											<span className="truncate font-medium">{entry.name}</span>
-											{canManageProviders && (
-												<button
-													type="button"
-													data-connect-provider={entry.providerId}
-													onClick={() => {
-														closePopover(false);
-														onConnectProvider?.(entry.providerId);
-													}}
-													className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
-												>
-													Connect
-												</button>
-											)}
+					<ComboboxList
+						ref={listRef}
+						aria-label="Models"
+						onMouseLeave={clearHoverIntent}
+						className={cx("no-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5", !lockSplitGeometry && "max-h-[340px]")}
+						data-model-picker-list=""
+					>
+						{!hasAnyCatalogMatches && (
+							<div className="px-3 py-5 text-center text-[12px] text-subtle" data-model-picker-empty="">
+								{providers.length === 0 ? "No provider models loaded." : "No matching models."}
+							</div>
+						)}
+
+						{!isSearching &&
+							sections.configuredGroups.length === 0 &&
+							sections.favoriteRows.length === 0 &&
+							sections.recentRows.length === 0 && (
+								<div className="mb-1.5 rounded-[8px] bg-soft px-3 py-2.5" data-model-picker-unconfigured-cta="">
+									<div className="text-[12px] font-medium text-ink">No model providers configured</div>
+									<p className="mt-0.5 text-[11px] leading-snug text-muted">
+										Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider.
+									</p>
+									{canManageProviders && onConnectProvider && (
+										<button
+											type="button"
+											data-model-configure-magpie=""
+											onClick={() => {
+												closePopover(false);
+												onConnectProvider("magpie");
+											}}
+											className="mt-2 inline-flex h-[28px] items-center rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
+										>
+											Configure Magpie &amp; Models →
+										</button>
+									)}
+								</div>
+							)}
+
+						{(
+							[
+								{ key: "favorites", label: "Favorites", rows: sections.favoriteRows },
+								{ key: "recent", label: "Recent", rows: sections.recentRows },
+							] as const
+						).map(
+							(sec) =>
+								sec.rows.length > 0 && (
+									<ComboboxGroup key={sec.key} className="mb-1 space-y-0.5" data-model-section={sec.key}>
+										<ComboboxGroupLabel className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-medium text-subtle">
+											{sec.label}
+										</ComboboxGroupLabel>
+										{sec.rows.map((row) => renderRow(row, true))}
+									</ComboboxGroup>
+								),
+						)}
+
+						{sections.configuredGroups.map(({ provider: entry, rows, overflowRows }) => {
+							const moreOpen = expandedProviders.has(entry.providerId);
+							return (
+								<ComboboxGroup key={entry.providerId} className="space-y-0.5" data-model-section={`provider:${entry.providerId}`}>
+									{showProviderGroupHeaders && (
+										<ComboboxGroupLabel className="px-2.5 pt-2 pb-0.5 text-[11px] font-medium text-subtle">{entry.name}</ComboboxGroupLabel>
+									)}
+									{rows.map((row) => renderRow(row, false))}
+									{overflowRows.length > 0 && (
+										<Collapsible
+											open={moreOpen}
+											onOpenChange={(nextOpen) =>
+												setExpandedProviders((prev) => {
+													const next = new Set(prev);
+													if (nextOpen) next.add(entry.providerId);
+													else next.delete(entry.providerId);
+													return next;
+												})
+											}
+											className="mt-1 border-t border-line pt-1"
+											data-provider-more={entry.providerId}
+										>
+											<CollapsibleTrigger type="button" data-provider-more-toggle={entry.providerId} className={COLLAPSIBLE_TRIGGER_CLS}>
+												<SideChevronGlyph open={moreOpen} />
+												<span className="truncate">All {entry.name} models</span>
+												<span className="ml-auto font-mono font-normal text-subtle tnum">+{overflowRows.length}</span>
+											</CollapsibleTrigger>
+											<CollapsiblePanel className="mt-0.5 space-y-0.5">{overflowRows.map((row) => renderRow(row, false))}</CollapsiblePanel>
+										</Collapsible>
+									)}
+								</ComboboxGroup>
+							);
+						})}
+
+						{sections.unconfiguredGroups.length > 0 && (
+							<Collapsible
+								open={effectiveUnconfiguredOpen}
+								onOpenChange={setUnconfiguredOpen}
+								className="mt-1.5 border-t border-line pt-1.5"
+								data-model-section="unconfigured"
+							>
+								<CollapsibleTrigger type="button" data-unconfigured-toggle="" className={COLLAPSIBLE_TRIGGER_CLS}>
+									<SideChevronGlyph open={effectiveUnconfiguredOpen} />
+									<span>Unconfigured providers</span>
+									<span className="ml-auto font-mono font-normal text-subtle tnum">{totalUnconfiguredModels}</span>
+								</CollapsibleTrigger>
+								<CollapsiblePanel className="mt-0.5 space-y-1">
+									{sections.unconfiguredGroups.map(({ provider: entry, rows }) => (
+										<div key={entry.providerId} data-unconfigured-provider={entry.providerId}>
+											<div className="flex items-center justify-between px-2.5 pt-1.5 pb-0.5 text-[11px] text-subtle">
+												<span className="truncate font-medium">{entry.name}</span>
+												{canManageProviders && (
+													<button
+														type="button"
+														data-connect-provider={entry.providerId}
+														onClick={() => {
+															closePopover(false);
+															onConnectProvider?.(entry.providerId);
+														}}
+														className="rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+													>
+														Connect
+													</button>
+												)}
+											</div>
+											{rows.map((row) => renderRow(row, false))}
 										</div>
-										{rows.map((row) => renderRow(row, false))}
-									</div>
-								))}
-							</CollapsiblePanel>
-						</Collapsible>
-					)}
-				</div>
+									))}
+								</CollapsiblePanel>
+							</Collapsible>
+						)}
+					</ComboboxList>
+				</Combobox>
 
 				{!showRightPane && onChangeServiceTier && ((previewCatalog && previewCatalog.tiers.length > 1) || serviceTier !== "standard") && (
 					<div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-1.5" data-mc-tier-switch="">
@@ -1082,8 +1171,20 @@ export function ModelPickerPopover({
 					{showCustomForm && (
 						<form onSubmit={handleCustomSubmit} className="mt-2 space-y-1.5 border-t border-line pt-2" data-model-custom-form="">
 							<div className="grid grid-cols-2 gap-1.5">
-								<Input value={customProvider} onChange={(e) => setCustomProvider(e.target.value)} placeholder="provider" aria-label="Custom provider" data-custom-provider-input="" />
-								<Input value={customModelId} onChange={(e) => setCustomModelId(e.target.value)} placeholder="model id" aria-label="Custom model ID" data-custom-model-input="" />
+								<Input
+									value={customProvider}
+									onChange={(e) => setCustomProvider(e.target.value)}
+									placeholder="provider"
+									aria-label="Custom provider"
+									data-custom-provider-input=""
+								/>
+								<Input
+									value={customModelId}
+									onChange={(e) => setCustomModelId(e.target.value)}
+									placeholder="model id"
+									aria-label="Custom model ID"
+									data-custom-model-input=""
+								/>
 							</div>
 							{customError && (
 								<p role="alert" className="text-[11px] text-red">
@@ -1160,7 +1261,10 @@ export function ModelPickerPopover({
 					</div>
 
 					{previewMetrics && (
-						<div className="mt-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line pb-2.5 whitespace-nowrap tnum" data-mc-pricing-strip="">
+						<div
+							className="mt-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-line pb-2.5 whitespace-nowrap tnum"
+							data-mc-pricing-strip=""
+						>
 							<div className="flex min-w-0 flex-nowrap items-baseline gap-x-2.5">
 								{(
 									[
@@ -1168,11 +1272,22 @@ export function ModelPickerPopover({
 										{ label: "Output", value: previewMetrics.priceOut, valAttr: "data-mc-price-out" },
 										{ label: "Cached Read", value: previewMetrics.priceCacheRead, valAttr: "data-mc-price-cache-read", tone: "text-green" },
 										...(previewMetrics.priceCacheWrite != null
-											? [{ label: "Cached Write", value: previewMetrics.priceCacheWrite, valAttr: "data-mc-price-cache-write", wrapAttr: "data-mc-cache-write" }]
+											? [
+													{
+														label: "Cached Write",
+														value: previewMetrics.priceCacheWrite,
+														valAttr: "data-mc-price-cache-write",
+														wrapAttr: "data-mc-cache-write",
+													},
+												]
 											: []),
 									] as Array<{ label: string; value: number; valAttr: string; tone?: string; wrapAttr?: string }>
 								).map((metric) => (
-									<span key={metric.label} className="inline-flex items-baseline gap-1" {...(metric.wrapAttr ? { [metric.wrapAttr]: "" } : {})}>
+									<span
+										key={metric.label}
+										className="inline-flex items-baseline gap-1"
+										{...(metric.wrapAttr ? { [metric.wrapAttr]: "" } : {})}
+									>
 										<span className="text-[11px] text-subtle">{metric.label}</span>
 										<strong className={cx("text-[12px] font-semibold", metric.tone ?? "text-ink")} {...{ [metric.valAttr]: "" }}>
 											{fmtPrice(metric.value)}
@@ -1184,7 +1299,10 @@ export function ModelPickerPopover({
 								{tierTag && (
 									<span
 										data-mc-tier-mult=""
-										className={cx("rounded-[4px] px-1.5 py-px text-[11px] font-medium", effectivePreviewTier === "fast" ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green")}
+										className={cx(
+											"rounded-[4px] px-1.5 py-px text-[11px] font-medium",
+											effectivePreviewTier === "fast" ? "bg-yellow-soft text-yellow" : "bg-green-soft text-green",
+										)}
 									>
 										{tierTag}
 									</span>
@@ -1194,106 +1312,110 @@ export function ModelPickerPopover({
 						</div>
 					)}
 
-					<div className="mt-3 flex min-h-0 flex-1 flex-col">
-						<div className="relative mb-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-1.5 whitespace-nowrap">
-							<div className="flex min-w-0 flex-nowrap items-center gap-1.5">
-								<div className="relative shrink-0">
-									<button
-										type="button"
-										onClick={(e) => {
-											e.stopPropagation();
-											setCompareMenuOpen(false);
-											setAxisMenuOpen((o) => !o);
-										}}
-										data-axis-dropdown-btn=""
-										className="inline-flex h-[26px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] font-medium whitespace-nowrap text-ink transition-colors hover:bg-hover"
-									>
-										<span>{AXIS_LABELS[chartMode]}</span>
-										<ChevronGlyph />
-									</button>
-									{axisMenuOpen && (
-										<div onClick={(e) => e.stopPropagation()} data-axis-dropdown-menu="" className={cx(SUBMENU_POPOVER_CLS, "left-0 min-w-[148px]")}>
+					<PortalContainer.Provider value={panelEl}>
+						<div className="mt-3 flex min-h-0 flex-1 flex-col">
+							<div className="relative mb-2.5 flex h-[28px] shrink-0 flex-nowrap items-center justify-between gap-1.5 whitespace-nowrap">
+								<div className="flex min-w-0 flex-nowrap items-center gap-1.5">
+									<DropdownMenu modal={false}>
+										<DropdownMenuTrigger
+											type="button"
+											data-axis-dropdown-btn=""
+											className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] font-medium whitespace-nowrap text-ink transition-colors outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+										>
+											<span>{AXIS_LABELS[chartMode]}</span>
+											<ChevronGlyph />
+										</DropdownMenuTrigger>
+										<DropdownMenuContent
+											align="start"
+											sideOffset={4}
+											data-axis-dropdown-menu=""
+											onKeyDown={(e) => {
+												if (e.key === "Escape") e.stopPropagation();
+											}}
+											className="surface-popover min-w-[148px] rounded-[10px]"
+										>
 											{(["cost", "speed"] as const).map((mode) => (
-												<button
+												<DropdownMenuItem
 													key={mode}
-													type="button"
 													data-axis-opt={mode}
-													onClick={() => {
-														setChartMode(mode);
-														setAxisMenuOpen(false);
-													}}
-													className="flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 text-left text-ink transition-colors hover:bg-hover"
+													onClick={() => setChartMode(mode)}
+													className="justify-between rounded-[6px]"
 												>
 													<span>{AXIS_LABELS[mode]}</span>
 													{chartMode === mode && <span className="text-[11px] text-green">✓</span>}
-												</button>
+												</DropdownMenuItem>
 											))}
-										</div>
+										</DropdownMenuContent>
+									</DropdownMenu>
+
+									{previewCatalog.tiers.length > 1 && (
+										<ServiceTierSwitch
+											dataAttr
+											title="Service tier (switching resets prompt cache)"
+											className="h-[26px] shrink-0"
+											buttonClass="h-full"
+											options={previewCatalog.tiers}
+											value={effectivePreviewTier}
+											onSelect={(t) => {
+												setPreviewTier(t);
+												if (previewRow?.canonicalKey === activeEquippedKey) onChangeServiceTier?.(t);
+											}}
+										/>
 									)}
 								</div>
 
-								{previewCatalog.tiers.length > 1 && (
-									<ServiceTierSwitch
-										dataAttr
-										title="Service tier (switching resets prompt cache)"
-										className="h-[26px] shrink-0"
-										buttonClass="h-full"
-										options={previewCatalog.tiers}
-										value={effectivePreviewTier}
-										onSelect={(t) => {
-											setPreviewTier(t);
-											if (previewRow?.canonicalKey === activeEquippedKey) onChangeServiceTier?.(t);
-										}}
-									/>
-								)}
-							</div>
-
-							<div className="flex shrink-0 items-center gap-1.5">
-								{isComparing && (
-									<button
-										type="button"
-										data-pareto-toggle=""
-										aria-pressed={effectiveShowPareto}
-										onClick={(e) => {
-											e.stopPropagation();
-											setAxisMenuOpen(false);
-											setCompareMenuOpen(false);
-											setShowPareto((prev) => !prev);
-										}}
-										title="Highlight Pareto frontier and fade dominated points"
-										className={cx(
-											"inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-[11px] whitespace-nowrap transition-colors",
-											effectiveShowPareto ? "bg-hover font-semibold text-ink" : "bg-soft font-normal text-muted hover:bg-hover hover:text-ink",
-										)}
-									>
-										<ParetoIcon size={11} />
-										<span>Pareto</span>
-									</button>
-								)}
-
-								{comparePeers.length > 0 && (
-									<div className="relative">
+								<div className="flex shrink-0 items-center gap-1.5">
+									{isComparing && (
 										<button
 											type="button"
-											data-compare-dropdown-btn=""
+											data-pareto-toggle=""
+											aria-pressed={effectiveShowPareto}
 											onClick={(e) => {
 												e.stopPropagation();
-												setAxisMenuOpen(false);
-												setCompareMenuOpen((o) => !o);
+												setShowPareto((prev) => !prev);
 											}}
-											className="inline-flex h-[26px] items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink"
+											title="Highlight Pareto frontier and fade dominated points"
+											className={cx(
+												"inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-[11px] whitespace-nowrap transition-colors",
+												effectiveShowPareto
+													? "bg-hover font-semibold text-ink"
+													: "bg-soft font-normal text-muted hover:bg-hover hover:text-ink",
+											)}
 										>
-											<CompareIcon size={11} />
-											<span>{isComparing ? `Compare (${activeComparedModels.length})` : "Compare"}</span>
-											<ChevronGlyph />
+											<ParetoIcon size={11} />
+											<span>Pareto</span>
 										</button>
+									)}
 
-										{compareMenuOpen && (
-											<div onClick={(e) => e.stopPropagation()} data-compare-dropdown-menu="" className={cx(SUBMENU_POPOVER_CLS, "no-scrollbar right-0 max-h-[250px] w-[228px] overflow-y-auto")}>
+									{comparePeers.length > 0 && (
+										<DropdownMenu modal={false}>
+											<DropdownMenuTrigger
+												type="button"
+												data-compare-dropdown-btn=""
+												className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] bg-soft px-2 text-[11px] whitespace-nowrap text-muted transition-colors outline-none hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+											>
+												<CompareIcon size={11} />
+												<span>{isComparing ? `Compare (${activeComparedModels.length})` : "Compare"}</span>
+												<ChevronGlyph />
+											</DropdownMenuTrigger>
+											<DropdownMenuContent
+												align="end"
+												sideOffset={4}
+												data-compare-dropdown-menu=""
+												onKeyDown={(e) => {
+													if (e.key === "Escape") e.stopPropagation();
+												}}
+												className="surface-popover no-scrollbar max-h-[250px] w-[228px] min-w-[228px] rounded-[10px]"
+											>
 												<div className="mb-1 flex items-center justify-between border-b border-line px-2 py-1 text-[11px] text-subtle">
 													<span>Models</span>
 													<span className="flex items-center gap-2">
-														<button type="button" data-compare-all="" onClick={() => setComparedIds(comparePeers.map((m) => m.familyId))} className="text-muted hover:text-ink">
+														<button
+															type="button"
+															data-compare-all=""
+															onClick={() => setComparedIds(comparePeers.map((m) => m.familyId))}
+															className="text-muted hover:text-ink"
+														>
 															All
 														</button>
 														<button
@@ -1314,9 +1436,9 @@ export function ModelPickerPopover({
 													const checked = comparedIds.includes(peer.familyId);
 													const peerColor = makerColorVar(peer.maker);
 													return (
-														<button
+														<DropdownMenuItem
 															key={peer.familyId}
-															type="button"
+															closeOnClick={false}
 															data-compare-opt={peer.familyId}
 															onClick={() =>
 																setComparedIds((prev) =>
@@ -1325,7 +1447,7 @@ export function ModelPickerPopover({
 																		: [...prev.filter((id) => id !== previewCatalog.familyId), peer.familyId],
 																)
 															}
-															className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left transition-colors hover:bg-hover"
+															className="h-auto rounded-[6px] px-2 py-1.5"
 														>
 															<span
 																className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-[4px] text-[11px] leading-none"
@@ -1338,33 +1460,36 @@ export function ModelPickerPopover({
 																{checked ? "✓" : ""}
 															</span>
 															<MakerLogo maker={peer.maker} size={13} />
-															<span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: checked ? "var(--color-ink)" : "var(--color-muted)" }}>
+															<span
+																className="min-w-0 flex-1 truncate text-[12px]"
+																style={{ color: checked ? "var(--color-ink)" : "var(--color-muted)" }}
+															>
 																{peer.short}
 															</span>
 															<span className="inline-flex h-[20px] min-w-[26px] shrink-0 items-center justify-center rounded-[4px] bg-soft px-1.5 font-mono text-[11px] font-medium text-muted tnum">
 																{peer.scoreByEffort.max}
 															</span>
-														</button>
+														</DropdownMenuItem>
 													);
 												})}
-											</div>
-										)}
-									</div>
-								)}
+											</DropdownMenuContent>
+										</DropdownMenu>
+									)}
+								</div>
 							</div>
-						</div>
 
-						<ModelCatalogChart
-							model={previewCatalog}
-							tier={effectivePreviewTier}
-							comparedModels={activeComparedModels}
-							chartMode={chartMode}
-							showPareto={effectiveShowPareto}
-							equipped={{ ...(equippedCatalog ? { familyId: equippedCatalog.familyId } : {}), tier: serviceTier, effort: activeEffort }}
-							equippedModel={equippedCatalog}
-							onSelectPoint={handleSelectChartPoint}
-						/>
-					</div>
+							<ModelCatalogChart
+								model={previewCatalog}
+								tier={effectivePreviewTier}
+								comparedModels={activeComparedModels}
+								chartMode={chartMode}
+								showPareto={effectiveShowPareto}
+								equipped={{ ...(equippedCatalog ? { familyId: equippedCatalog.familyId } : {}), tier: serviceTier, effort: activeEffort }}
+								equippedModel={equippedCatalog}
+								onSelectPoint={handleSelectChartPoint}
+							/>
+						</div>
+					</PortalContainer.Provider>
 				</div>
 			)}
 		</div>

@@ -1,23 +1,13 @@
-import {
-	Check,
-	ChevronDown,
-	ChevronRight,
-	Copy,
-	Pencil,
-	Play,
-	Plus,
-	RefreshCw,
-	RotateCcw,
-	Trash2,
-	Undo2,
-	Webhook,
-	X,
-} from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useForm, useSelector } from "@tanstack/react-form";
+import { Check, ChevronDown, ChevronRight, Copy, Pencil, Play, Plus, RefreshCw, RotateCcw, Trash2, Undo2, Webhook, X } from "lucide-react";
+import { useEffect, useId, useMemo, useState } from "react";
+import * as v from "valibot";
 import { UI_ICON_STROKE } from "../../../components/icons";
 import { cx } from "../../../components/ui";
 import { Button } from "../../../components/ui-shadcn/button";
+import { FormField, firstFieldError } from "../../../components/ui-shadcn/form-field";
 import { Input } from "../../../components/ui-shadcn/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../../components/ui-shadcn/select";
 import { Switch } from "../../../components/ui-shadcn/switch";
 import type {
 	BotWebhookSecretResponse,
@@ -55,11 +45,136 @@ import {
 
 const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
-const SCHEDULE_TRIGGER_KINDS: readonly { value: Extract<BotTriggerKind, "cron" | "interval" | "once">; label: string; placeholder: string }[] = [
+type ScheduleTriggerKind = Extract<BotTriggerKind, "cron" | "interval" | "once">;
+
+const SCHEDULE_TRIGGER_KINDS: readonly { value: ScheduleTriggerKind; label: string; placeholder: string }[] = [
 	{ value: "cron", label: "Cron", placeholder: "0 9 * * 1-5" },
 	{ value: "interval", label: "Interval", placeholder: "30m" },
 	{ value: "once", label: "Once", placeholder: "2026-12-31T17:00:00Z" },
 ];
+
+const WEBHOOK_PROVIDER_OPTIONS: readonly { value: BotWebhookProvider; label: string }[] = [
+	{ value: "generic", label: "Generic (HMAC-SHA256)" },
+	{ value: "github", label: "GitHub (X-Hub-Signature-256)" },
+];
+
+interface ScheduleFormValues {
+	name: string;
+	prompt: string;
+	triggerKind: ScheduleTriggerKind;
+	scheduleSpec: string;
+	timezone: string;
+	permissionMode: "" | BotPermissionMode;
+	maxTurns: string;
+}
+
+const EMPTY_SCHEDULE_VALUES: ScheduleFormValues = {
+	name: "",
+	prompt: "",
+	triggerKind: "cron",
+	scheduleSpec: "0 9 * * 1-5",
+	timezone: "UTC",
+	permissionMode: "",
+	maxTurns: "24",
+};
+
+function scheduleValuesFromAutomation(auto: BotAutomation): ScheduleFormValues {
+	return {
+		name: auto.name,
+		prompt: auto.prompt,
+		triggerKind: auto.triggerKind === "interval" || auto.triggerKind === "once" ? auto.triggerKind : "cron",
+		scheduleSpec: auto.scheduleSpec ?? "",
+		timezone: auto.timezone ?? "UTC",
+		permissionMode: auto.permissionMode ?? "",
+		maxTurns: String(auto.maxTurns ?? 24),
+	};
+}
+
+const scheduleFormSchema = v.object({
+	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a schedule name.")),
+	prompt: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a prompt for this schedule.")),
+	triggerKind: v.picklist(["cron", "interval", "once"]),
+	scheduleSpec: v.string(),
+	timezone: v.string(),
+	permissionMode: v.picklist(["", "read-only", "propose-only", "full-access"]),
+	maxTurns: v.pipe(
+		v.string(),
+		v.trim(),
+		v.check((val) => {
+			if (!val) return true;
+			const parsed = Number.parseInt(val, 10);
+			return Number.isFinite(parsed) && parsed >= 1 && parsed <= 500;
+		}, "Max turns must be between 1 and 500."),
+	),
+});
+
+interface WebhookFormValues {
+	name: string;
+	provider: BotWebhookProvider;
+	automationId: string;
+	events: string;
+	actions: string;
+	repos: string;
+}
+
+const EMPTY_WEBHOOK_VALUES: WebhookFormValues = {
+	name: "",
+	provider: "generic",
+	automationId: "",
+	events: "",
+	actions: "",
+	repos: "",
+};
+
+const webhookFormSchema = v.object({
+	name: v.pipe(v.string(), v.trim(), v.nonEmpty("Enter a webhook name.")),
+	provider: v.picklist(["generic", "github"]),
+	automationId: v.string(),
+	events: v.string(),
+	actions: v.string(),
+	repos: v.string(),
+});
+
+interface LookAroundFormValues {
+	enabled: boolean;
+	schedule: string;
+	targets: string;
+	cap: string;
+}
+
+const lookAroundSchema = v.object({
+	enabled: v.boolean(),
+	schedule: v.pipe(
+		v.string(),
+		v.rawCheck(({ dataset, addIssue }) => {
+			if (!dataset.typed) return;
+			const parsed = parseLookAroundScheduleInput(dataset.value);
+			if ("error" in parsed) addIssue({ message: parsed.error });
+		}),
+	),
+	targets: v.string(),
+	cap: v.pipe(
+		v.string(),
+		v.trim(),
+		v.check((val) => {
+			if (!val) return true;
+			const parsed = Number.parseInt(val, 10);
+			return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100;
+		}, "Daily cap must be between 0 and 100."),
+	),
+});
+
+interface MemoryUpkeepFormValues {
+	enabled: boolean;
+	schedule: string;
+	timezone: string;
+}
+
+const memoryUpkeepSchema = v.object({
+	enabled: v.boolean(),
+	schedule: v.string(),
+	timezone: v.string(),
+});
 
 function parseCommaList(raw: string): string[] {
 	return raw
@@ -76,9 +191,7 @@ const MAX_LOOK_AROUND_INTERVAL_MS = 366 * 24 * 60 * 60_000;
  * Parses and normalizes a `Look around` schedule input (`"every 4h"`, `"every 1d"`, `"every 240m"`,
  * `"30m"`, `"1h30m"`, or a 5-field cron expression like `"0 *\/4 * * *"`).
  */
-export function parseLookAroundScheduleInput(
-	raw: string,
-): { intervalMinutes?: number; scheduleSpec?: string } | { error: string } {
+export function parseLookAroundScheduleInput(raw: string): { intervalMinutes?: number; scheduleSpec?: string } | { error: string } {
 	const clean = raw.trim();
 	if (!clean) {
 		return { intervalMinutes: DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes };
@@ -170,122 +283,213 @@ export function BotAutomationsTab({
 	const now = Date.now();
 	const [actionError, setActionError] = useState<string | null>(null);
 
-	// Schedule create/edit state
-	const [autoFormOpen, setAutoFormOpen] = useState(false);
-	const [editingAutoId, setEditingAutoId] = useState<string | null>(null);
-	const [autoName, setAutoName] = useState("");
-	const [autoPrompt, setAutoPrompt] = useState("");
-	const [autoTrigger, setAutoTrigger] = useState<"cron" | "interval" | "once">("cron");
-	const [autoSpec, setAutoSpec] = useState("0 9 * * 1-5");
-	const [autoTimezone, setAutoTimezone] = useState("UTC");
-	const [autoPermission, setAutoPermission] = useState<"" | BotPermissionMode>("");
-	const [autoMaxTurns, setAutoMaxTurns] = useState("24");
-	const [savingAuto, setSavingAuto] = useState(false);
+	// Schedule panel open/edit state & active row run indicator
+	const [scheduleSeed, setScheduleSeed] = useState<{ editingId: string | null; values: ScheduleFormValues } | null>(null);
 	const [runningAutoId, setRunningAutoId] = useState<string | null>(null);
 
-	// Webhook create & secret reveal state
+	// Webhook panel open & list UI state
 	const [hookFormOpen, setHookFormOpen] = useState(false);
-	const [hookName, setHookName] = useState("");
-	const [hookProvider, setHookProvider] = useState<BotWebhookProvider>("generic");
-	const [hookAutomationId, setHookAutomationId] = useState("");
-	const [hookEvents, setHookEvents] = useState("");
-	const [hookActions, setHookActions] = useState("");
-	const [hookRepos, setHookRepos] = useState("");
-	const [savingHook, setSavingHook] = useState(false);
 	const [revealedSecret, setRevealedSecret] = useState<{ webhookName: string; secret: string; rotated: boolean } | null>(null);
 	const [expandedDeliveries, setExpandedDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [loadingDeliveries, setLoadingDeliveries] = useState<ReadonlySet<string>>(() => new Set());
 	const [copiedUrlId, setCopiedUrlId] = useState<string | null>(null);
+	const [undoingMemory, setUndoingMemory] = useState(false);
 	const secretCopy = useCopyFeedback();
 
-	// Built-in proactive jobs state
-	const [lookEnabled, setLookEnabled] = useState(Boolean(bot.lookAround?.enabled ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.enabled));
-	const [lookSchedule, setLookSchedule] = useState(bot.lookAround?.scheduleSpec ?? `every ${bot.lookAround?.intervalMinutes ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes}m`);
-	const [lookTargets, setLookTargets] = useState((bot.lookAround?.targets ?? []).join(", "));
-	const [lookCap, setLookCap] = useState(String(bot.lookAround?.maxProposalsPerDay ?? 3));
-	const [savingLook, setSavingLook] = useState(false);
-
-	const [upkeepEnabled, setUpkeepEnabled] = useState(Boolean(bot.memoryUpkeep?.enabled ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.enabled));
-	const [upkeepSchedule, setUpkeepSchedule] = useState(bot.memoryUpkeep?.scheduleSpec ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec);
-	const [upkeepTimezone, setUpkeepTimezone] = useState(bot.memoryUpkeep?.timezone ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.timezone);
-	const [savingUpkeep, setSavingUpkeep] = useState(false);
-	const [undoingMemory, setUndoingMemory] = useState(false);
-
 	const autoNameId = useId();
+	const autoTriggerId = useId();
 	const autoPromptId = useId();
+	const autoPermissionId = useId();
 	const hookNameId = useId();
+	const hookProviderId = useId();
+	const hookAutomationIdField = useId();
+
+	const permissionItems = useMemo(
+		() => [
+			{ value: "", label: `Bot default (${BOT_PERMISSION_LABEL[bot.permissionMode]})` },
+			...BOT_PERMISSION_OPTIONS.map((opt) => ({ value: opt.mode, label: opt.label })),
+		],
+		[bot.permissionMode],
+	);
+
+	const linkedAutomationItems = useMemo(
+		() => [{ value: "", label: "None (direct webhook run)" }, ...automations.map((auto) => ({ value: auto.id, label: auto.name }))],
+		[automations],
+	);
+
+	const lookAroundDefaults = useMemo<LookAroundFormValues>(
+		() => ({
+			enabled: Boolean(bot.lookAround?.enabled ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.enabled),
+			schedule:
+				bot.lookAround?.scheduleSpec?.trim() ||
+				`every ${bot.lookAround?.intervalMinutes ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes}m`,
+			targets: (bot.lookAround?.targets ?? []).join(", "),
+			cap: String(bot.lookAround?.maxProposalsPerDay ?? 3),
+		}),
+		[bot.lookAround],
+	);
+
+	const upkeepDefaults = useMemo<MemoryUpkeepFormValues>(
+		() => ({
+			enabled: Boolean(bot.memoryUpkeep?.enabled ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.enabled),
+			schedule: bot.memoryUpkeep?.scheduleSpec ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec,
+			timezone: bot.memoryUpkeep?.timezone ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.timezone,
+		}),
+		[bot.memoryUpkeep],
+	);
+
+	const scheduleForm = useForm({
+		defaultValues: scheduleSeed?.values ?? EMPTY_SCHEDULE_VALUES,
+		validators: { onSubmit: scheduleFormSchema },
+		onSubmit: async ({ value }) => {
+			setActionError(null);
+			const parsedTurns = Number.parseInt(value.maxTurns.trim(), 10);
+			const maxTurns = Number.isNaN(parsedTurns) ? 24 : Math.max(1, Math.min(500, parsedTurns));
+			const payload: CreateBotAutomationRequest = {
+				name: value.name.trim(),
+				prompt: value.prompt.trim(),
+				triggerKind: value.triggerKind,
+				scheduleSpec: value.scheduleSpec.trim(),
+				timezone: value.timezone.trim() || "UTC",
+				permissionMode: value.permissionMode || null,
+				maxTurns,
+				enabled: true,
+			};
+			try {
+				if (scheduleSeed?.editingId) {
+					await onUpdateAutomation(scheduleSeed.editingId, payload);
+				} else {
+					await onCreateAutomation(payload);
+				}
+				setScheduleSeed(null);
+				scheduleForm.reset(EMPTY_SCHEDULE_VALUES);
+			} catch (failure) {
+				setActionError(errorText(failure));
+			}
+		},
+	});
+
+	const webhookForm = useForm({
+		defaultValues: EMPTY_WEBHOOK_VALUES,
+		validators: { onSubmit: webhookFormSchema },
+		onSubmit: async ({ value }) => {
+			setActionError(null);
+			try {
+				const events = parseCommaList(value.events);
+				const actions = parseCommaList(value.actions);
+				const repos = parseCommaList(value.repos);
+				const res = await onCreateWebhook({
+					name: value.name.trim(),
+					provider: value.provider,
+					automationId: value.automationId || null,
+					eventFilter: {
+						...(events.length > 0 ? { events } : {}),
+						...(actions.length > 0 ? { actions } : {}),
+						...(repos.length > 0 ? { repos } : {}),
+					},
+					enabled: true,
+				});
+				setRevealedSecret({ webhookName: res.webhook.name, secret: res.secret, rotated: false });
+				webhookForm.reset(EMPTY_WEBHOOK_VALUES);
+				setHookFormOpen(false);
+			} catch (failure) {
+				setActionError(errorText(failure));
+			}
+		},
+	});
+
+	const lookAroundForm = useForm({
+		defaultValues: lookAroundDefaults,
+		validators: { onSubmit: lookAroundSchema },
+		onSubmit: async ({ value }) => {
+			const parsedSchedule = parseLookAroundScheduleInput(value.schedule);
+			if ("error" in parsedSchedule) {
+				setActionError(parsedSchedule.error);
+				return;
+			}
+			setActionError(null);
+			try {
+				const parsedCap = Number.parseInt(value.cap, 10);
+				const maxProposalsPerDay = Number.isNaN(parsedCap) ? 3 : Math.max(0, Math.min(100, parsedCap));
+				const targets = parseCommaList(value.targets);
+				await onUpdateBot({
+					lookAround: {
+						enabled: value.enabled,
+						...(parsedSchedule.intervalMinutes !== undefined ? { intervalMinutes: parsedSchedule.intervalMinutes } : {}),
+						...(parsedSchedule.scheduleSpec !== undefined ? { scheduleSpec: parsedSchedule.scheduleSpec } : {}),
+						targets,
+						maxProposalsPerDay,
+						permissionMode: "read-only",
+					},
+				});
+			} catch (failure) {
+				setActionError(errorText(failure));
+			}
+		},
+	});
+
+	const upkeepForm = useForm({
+		defaultValues: upkeepDefaults,
+		validators: { onSubmit: memoryUpkeepSchema },
+		onSubmit: async ({ value }) => {
+			setActionError(null);
+			try {
+				await onUpdateBot({
+					memoryUpkeep: {
+						enabled: value.enabled,
+						scheduleSpec: value.schedule.trim() || DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec,
+						timezone: value.timezone.trim() || "UTC",
+					},
+				});
+			} catch (failure) {
+				setActionError(errorText(failure));
+			}
+		},
+	});
+
+	const botSyncKey = `${bot.id}:${bot.revision}`;
+	useEffect(() => {
+		if (!botSyncKey) return;
+		lookAroundForm.reset(lookAroundDefaults);
+		upkeepForm.reset(upkeepDefaults);
+	}, [botSyncKey, lookAroundDefaults, lookAroundForm, upkeepDefaults, upkeepForm]);
 
 	useEffect(() => {
-		setLookEnabled(Boolean(bot.lookAround?.enabled ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.enabled));
-		setLookSchedule(
-			bot.lookAround?.scheduleSpec?.trim() ||
-				`every ${bot.lookAround?.intervalMinutes ?? DEFAULT_BOT_LOOK_AROUND_CONFIG.intervalMinutes}m`,
-		);
-		setLookTargets((bot.lookAround?.targets ?? []).join(", "));
-		setLookCap(String(bot.lookAround?.maxProposalsPerDay ?? 3));
-		setUpkeepEnabled(Boolean(bot.memoryUpkeep?.enabled ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.enabled));
-		setUpkeepSchedule(bot.memoryUpkeep?.scheduleSpec ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec);
-		setUpkeepTimezone(bot.memoryUpkeep?.timezone ?? DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.timezone);
-	}, [bot.id, bot.lookAround, bot.memoryUpkeep, bot.revision]);
+		if (!bot.id) return;
+		setScheduleSeed(null);
+		scheduleForm.reset(EMPTY_SCHEDULE_VALUES);
+		setHookFormOpen(false);
+		webhookForm.reset(EMPTY_WEBHOOK_VALUES);
+	}, [bot.id, scheduleForm, webhookForm]);
+
+	const autoTrigger = useSelector(scheduleForm.store, (s) => s.values.triggerKind);
+	const savingAuto = useSelector(scheduleForm.store, (s) => s.isSubmitting);
+	const canSubmitAuto = useSelector(scheduleForm.store, (s) => s.values.name.trim().length > 0 && s.values.prompt.trim().length > 0);
+	const savingHook = useSelector(webhookForm.store, (s) => s.isSubmitting);
+	const canSubmitHook = useSelector(webhookForm.store, (s) => s.values.name.trim().length > 0);
+	const savingLook = useSelector(lookAroundForm.store, (s) => s.isSubmitting);
+	const savingUpkeep = useSelector(upkeepForm.store, (s) => s.isSubmitting);
 
 	const openCreateAuto = () => {
-		setEditingAutoId(null);
-		setAutoName("");
-		setAutoPrompt("");
-		setAutoTrigger("cron");
-		setAutoSpec("0 9 * * 1-5");
-		setAutoTimezone("UTC");
-		setAutoPermission("");
-		setAutoMaxTurns("24");
-		setAutoFormOpen(true);
+		const next = { ...EMPTY_SCHEDULE_VALUES };
+		setScheduleSeed({ editingId: null, values: next });
+		scheduleForm.reset(next);
 	};
 
 	const openEditAuto = (auto: BotAutomation) => {
-		setEditingAutoId(auto.id);
-		setAutoName(auto.name);
-		setAutoPrompt(auto.prompt);
-		setAutoTrigger(auto.triggerKind === "interval" || auto.triggerKind === "once" ? auto.triggerKind : "cron");
-		setAutoSpec(auto.scheduleSpec ?? "");
-		setAutoTimezone(auto.timezone ?? "UTC");
-		setAutoPermission(auto.permissionMode ?? "");
-		setAutoMaxTurns(String(auto.maxTurns ?? 24));
-		setAutoFormOpen(true);
+		const next = scheduleValuesFromAutomation(auto);
+		setScheduleSeed({ editingId: auto.id, values: next });
+		scheduleForm.reset(next);
 	};
 
-	const handleSubmitAuto = async (event: React.FormEvent) => {
-		event.preventDefault();
-		const cleanName = autoName.trim();
-		const cleanPrompt = autoPrompt.trim();
-		if (!cleanName || !cleanPrompt) {
-			setActionError("Enter both a schedule name and prompt.");
-			return;
-		}
-		const maxTurnsNum = Math.max(1, Math.min(500, Number.parseInt(autoMaxTurns, 10) || 24));
-		setSavingAuto(true);
-		setActionError(null);
-		try {
-			const payload: CreateBotAutomationRequest = {
-				name: cleanName,
-				prompt: cleanPrompt,
-				triggerKind: autoTrigger,
-				scheduleSpec: autoSpec.trim(),
-				timezone: autoTimezone.trim() || "UTC",
-				permissionMode: autoPermission || null,
-				maxTurns: maxTurnsNum,
-				enabled: true,
-			};
-			if (editingAutoId) {
-				await onUpdateAutomation(editingAutoId, payload);
-			} else {
-				await onCreateAutomation(payload);
-			}
-			setAutoFormOpen(false);
-			setEditingAutoId(null);
-		} catch (failure) {
-			setActionError(errorText(failure));
-		} finally {
-			setSavingAuto(false);
-		}
+	const closeAutoForm = () => {
+		setScheduleSeed(null);
+		scheduleForm.reset(EMPTY_SCHEDULE_VALUES);
+	};
+
+	const closeHookForm = () => {
+		setHookFormOpen(false);
+		webhookForm.reset(EMPTY_WEBHOOK_VALUES);
 	};
 
 	const handleRunNow = async (auto: BotAutomation) => {
@@ -293,7 +497,10 @@ export function BotAutomationsTab({
 		setRunningAutoId(auto.id);
 		try {
 			const kind: BotRunTriggerKind =
-				auto.triggerKind === "interval" || auto.triggerKind === "once" || auto.triggerKind === "look_around" || auto.triggerKind === "memory_upkeep"
+				auto.triggerKind === "interval" ||
+				auto.triggerKind === "once" ||
+				auto.triggerKind === "look_around" ||
+				auto.triggerKind === "memory_upkeep"
 					? auto.triggerKind
 					: "cron";
 			await onTriggerRun({ automationId: auto.id, triggerKind: kind });
@@ -301,44 +508,6 @@ export function BotAutomationsTab({
 			setActionError(errorText(failure));
 		} finally {
 			setRunningAutoId(null);
-		}
-	};
-
-	const handleSubmitWebhook = async (event: React.FormEvent) => {
-		event.preventDefault();
-		const cleanName = hookName.trim();
-		if (!cleanName) {
-			setActionError("Enter a webhook name.");
-			return;
-		}
-		setSavingHook(true);
-		setActionError(null);
-		try {
-			const events = parseCommaList(hookEvents);
-			const actions = parseCommaList(hookActions);
-			const repos = parseCommaList(hookRepos);
-			const res = await onCreateWebhook({
-				name: cleanName,
-				provider: hookProvider,
-				automationId: hookAutomationId || null,
-				eventFilter: {
-					...(events.length > 0 ? { events } : {}),
-					...(actions.length > 0 ? { actions } : {}),
-					...(repos.length > 0 ? { repos } : {}),
-				},
-				enabled: true,
-			});
-			setRevealedSecret({ webhookName: res.webhook.name, secret: res.secret, rotated: false });
-			setHookName("");
-			setHookEvents("");
-			setHookActions("");
-			setHookRepos("");
-			setHookAutomationId("");
-			setHookFormOpen(false);
-		} catch (failure) {
-			setActionError(errorText(failure));
-		} finally {
-			setSavingHook(false);
 		}
 	};
 
@@ -390,53 +559,6 @@ export function BotAutomationsTab({
 		setTimeout(() => setCopiedUrlId((cur) => (cur === hook.id ? null : cur)), 1600);
 	};
 
-	const handleSaveLookAround = async (nextEnabled = lookEnabled) => {
-		const parsedSchedule = parseLookAroundScheduleInput(lookSchedule);
-		if ("error" in parsedSchedule) {
-			setActionError(parsedSchedule.error);
-			return;
-		}
-		setSavingLook(true);
-		setActionError(null);
-		try {
-			const parsedCap = Number.parseInt(lookCap, 10);
-			const maxProposalsPerDay = Number.isNaN(parsedCap) ? 3 : Math.max(0, Math.min(100, parsedCap));
-			const targets = parseCommaList(lookTargets);
-			await onUpdateBot({
-				lookAround: {
-					enabled: nextEnabled,
-					...(parsedSchedule.intervalMinutes !== undefined ? { intervalMinutes: parsedSchedule.intervalMinutes } : {}),
-					...(parsedSchedule.scheduleSpec !== undefined ? { scheduleSpec: parsedSchedule.scheduleSpec } : {}),
-					targets,
-					maxProposalsPerDay,
-					permissionMode: "read-only",
-				},
-			});
-		} catch (failure) {
-			setActionError(errorText(failure));
-		} finally {
-			setSavingLook(false);
-		}
-	};
-
-	const handleSaveMemoryUpkeep = async (nextEnabled = upkeepEnabled) => {
-		setSavingUpkeep(true);
-		setActionError(null);
-		try {
-			await onUpdateBot({
-				memoryUpkeep: {
-					enabled: nextEnabled,
-					scheduleSpec: upkeepSchedule.trim() || DEFAULT_BOT_MEMORY_UPKEEP_CONFIG.scheduleSpec,
-					timezone: upkeepTimezone.trim() || "UTC",
-				},
-			});
-		} catch (failure) {
-			setActionError(errorText(failure));
-		} finally {
-			setSavingUpkeep(false);
-		}
-	};
-
 	const handleUndoMemory = async () => {
 		setUndoingMemory(true);
 		setActionError(null);
@@ -450,6 +572,7 @@ export function BotAutomationsTab({
 	};
 
 	const activeTriggerMeta = SCHEDULE_TRIGGER_KINDS.find((item) => item.value === autoTrigger) ?? SCHEDULE_TRIGGER_KINDS[0]!;
+	const editingAutoId = scheduleSeed?.editingId ?? null;
 
 	return (
 		<div className="min-h-0 flex-1 overflow-y-auto px-6 py-5" data-bot-automations-tab="">
@@ -476,9 +599,13 @@ export function BotAutomationsTab({
 						</Button>
 					</div>
 
-					{autoFormOpen && (
+					{scheduleSeed && (
 						<form
-							onSubmit={(event) => void handleSubmitAuto(event)}
+							noValidate
+							onSubmit={(event) => {
+								event.preventDefault();
+								void scheduleForm.handleSubmit();
+							}}
 							className="mb-3 space-y-3 rounded-[6px] border border-line-strong bg-soft p-3.5"
 							data-automation-form=""
 						>
@@ -487,10 +614,7 @@ export function BotAutomationsTab({
 								<button
 									type="button"
 									aria-label="Close schedule form"
-									onClick={() => {
-										setAutoFormOpen(false);
-										setEditingAutoId(null);
-									}}
+									onClick={closeAutoForm}
 									className="flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
 								>
 									<X size={13} {...ICON} />
@@ -498,109 +622,153 @@ export function BotAutomationsTab({
 							</div>
 
 							<div className="grid grid-cols-2 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label htmlFor={autoNameId} className="block text-[12px] text-muted">
-										Name
-									</label>
-									<Input
-										id={autoNameId}
-										value={autoName}
-										onChange={(event) => setAutoName(event.target.value)}
-										placeholder="Morning CI triage"
-										className="rounded-[6px] font-sans text-[13px]"
-										data-automation-name=""
-									/>
-								</div>
+								<scheduleForm.Field name="name">
+									{(field) => {
+										const err = firstFieldError(field.state.meta.errors);
+										return (
+											<FormField label="Name" htmlFor={autoNameId} error={err}>
+												<Input
+													id={autoNameId}
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													placeholder="Morning CI triage"
+													aria-invalid={Boolean(err) || undefined}
+													className="rounded-[6px] font-sans text-[13px]"
+													data-automation-name=""
+												/>
+											</FormField>
+										);
+									}}
+								</scheduleForm.Field>
 								<div className="grid grid-cols-2 gap-2">
-									<div className="space-y-1">
-										<label className="block text-[12px] text-muted">Trigger</label>
-										<select
-											value={autoTrigger}
-											onChange={(event) => setAutoTrigger(event.target.value as "cron" | "interval" | "once")}
-											className="h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-											data-automation-trigger=""
-										>
-											{SCHEDULE_TRIGGER_KINDS.map((opt) => (
-												<option key={opt.value} value={opt.value}>
-													{opt.label}
-												</option>
-											))}
-										</select>
-									</div>
-									<div className="space-y-1">
-										<label className="block text-[12px] text-muted">Schedule</label>
-										<Input
-											value={autoSpec}
-											onChange={(event) => setAutoSpec(event.target.value)}
-											placeholder={activeTriggerMeta.placeholder}
-											className="rounded-[6px]"
-											data-automation-spec=""
-										/>
-									</div>
+									<scheduleForm.Field name="triggerKind">
+										{(field) => (
+											<FormField label="Trigger" htmlFor={autoTriggerId}>
+												<Select
+													items={SCHEDULE_TRIGGER_KINDS}
+													value={field.state.value}
+													onValueChange={(next) => {
+														if (next) field.handleChange(next);
+													}}
+												>
+													<SelectTrigger id={autoTriggerId} size="sm" data-automation-trigger="">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														{SCHEDULE_TRIGGER_KINDS.map((opt) => (
+															<SelectItem key={opt.value} value={opt.value}>
+																{opt.label}
+															</SelectItem>
+														))}
+													</SelectContent>
+												</Select>
+											</FormField>
+										)}
+									</scheduleForm.Field>
+									<scheduleForm.Field name="scheduleSpec">
+										{(field) => (
+											<FormField label="Schedule">
+												<Input
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													placeholder={activeTriggerMeta.placeholder}
+													className="rounded-[6px]"
+													data-automation-spec=""
+												/>
+											</FormField>
+										)}
+									</scheduleForm.Field>
 								</div>
 							</div>
 
-							<div className="space-y-1">
-								<label htmlFor={autoPromptId} className="block text-[12px] text-muted">
-									Prompt
-								</label>
-								<textarea
-									id={autoPromptId}
-									rows={3}
-									value={autoPrompt}
-									onChange={(event) => setAutoPrompt(event.target.value)}
-									placeholder="Check overnight test failures and open a Needs you proposal if any regression is reproducible."
-									className="w-full resize-y rounded-[6px] border border-line-strong bg-raised px-2.5 py-2 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-subtle focus:border-accent"
-									data-automation-prompt=""
-								/>
-							</div>
+							<scheduleForm.Field name="prompt">
+								{(field) => {
+									const err = firstFieldError(field.state.meta.errors);
+									return (
+										<FormField label="Prompt" htmlFor={autoPromptId} error={err}>
+											<textarea
+												id={autoPromptId}
+												rows={3}
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="Check overnight test failures and open a Needs you proposal if any regression is reproducible."
+												aria-invalid={Boolean(err) || undefined}
+												className="w-full resize-y rounded-[6px] border border-line-strong bg-raised px-2.5 py-2 text-[13px] leading-[1.5] text-ink outline-none placeholder:text-subtle focus:border-accent aria-invalid:border-red-glyph"
+												data-automation-prompt=""
+											/>
+										</FormField>
+									);
+								}}
+							</scheduleForm.Field>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Timezone</label>
-									<Input
-										value={autoTimezone}
-										onChange={(event) => setAutoTimezone(event.target.value)}
-										placeholder="UTC"
-										className="rounded-[6px]"
-										data-automation-timezone=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Permission override</label>
-									<select
-										value={autoPermission}
-										onChange={(event) => setAutoPermission(event.target.value as "" | BotPermissionMode)}
-										className="h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-										data-automation-permission=""
-									>
-										<option value="">Bot default ({BOT_PERMISSION_LABEL[bot.permissionMode]})</option>
-										{BOT_PERMISSION_OPTIONS.map((opt) => (
-											<option key={opt.mode} value={opt.mode}>
-												{opt.label}
-											</option>
-										))}
-									</select>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Max turns</label>
-									<Input
-										type="number"
-										min={1}
-										max={500}
-										value={autoMaxTurns}
-										onChange={(event) => setAutoMaxTurns(event.target.value)}
-										className="rounded-[6px] tnum"
-										data-automation-max-turns=""
-									/>
-								</div>
+								<scheduleForm.Field name="timezone">
+									{(field) => (
+										<FormField label="Timezone">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="UTC"
+												className="rounded-[6px]"
+												data-automation-timezone=""
+											/>
+										</FormField>
+									)}
+								</scheduleForm.Field>
+								<scheduleForm.Field name="permissionMode">
+									{(field) => (
+										<FormField label="Permission override" htmlFor={autoPermissionId}>
+											<Select
+												items={permissionItems}
+												value={field.state.value}
+												onValueChange={(next) => field.handleChange((next ?? "") as "" | BotPermissionMode)}
+											>
+												<SelectTrigger id={autoPermissionId} size="sm" data-automation-permission="">
+													<SelectValue className="data-placeholder:text-ink" />
+												</SelectTrigger>
+												<SelectContent>
+													<SelectItem value="">Bot default ({BOT_PERMISSION_LABEL[bot.permissionMode]})</SelectItem>
+													{BOT_PERMISSION_OPTIONS.map((opt) => (
+														<SelectItem key={opt.mode} value={opt.mode}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</scheduleForm.Field>
+								<scheduleForm.Field name="maxTurns">
+									{(field) => {
+										const err = firstFieldError(field.state.meta.errors);
+										return (
+											<FormField label="Max turns" error={err}>
+												<Input
+													type="number"
+													min={1}
+													max={500}
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													aria-invalid={Boolean(err) || undefined}
+													className="rounded-[6px] tnum"
+													data-automation-max-turns=""
+												/>
+											</FormField>
+										);
+									}}
+								</scheduleForm.Field>
 							</div>
 
 							<div className="flex justify-end gap-2">
-								<Button type="button" variant="outline" size="sm" onClick={() => setAutoFormOpen(false)} disabled={savingAuto}>
+								<Button type="button" variant="outline" size="sm" onClick={closeAutoForm} disabled={savingAuto}>
 									Cancel
 								</Button>
-								<Button type="submit" size="sm" disabled={savingAuto || !autoName.trim() || !autoPrompt.trim()} data-automation-save="">
+								<Button type="submit" size="sm" disabled={savingAuto || !canSubmitAuto} data-automation-save="">
 									{savingAuto ? "Saving…" : editingAutoId ? "Save schedule" : "Create schedule"}
 								</Button>
 							</div>
@@ -702,7 +870,20 @@ export function BotAutomationsTab({
 							<h2 className="text-[14px] font-semibold tracking-[-0.01em] text-ink">Signed webhooks</h2>
 							<span className="text-[12px] text-subtle tnum">{webhooks.length}</span>
 						</div>
-						<Button type="button" variant="outline" size="sm" onClick={() => setHookFormOpen((cur) => !cur)} data-add-webhook="">
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							onClick={() => {
+								if (hookFormOpen) {
+									closeHookForm();
+								} else {
+									webhookForm.reset(EMPTY_WEBHOOK_VALUES);
+									setHookFormOpen(true);
+								}
+							}}
+							data-add-webhook=""
+						>
 							<Plus size={12} {...ICON} />
 							<span>Add webhook</span>
 						</Button>
@@ -717,7 +898,9 @@ export function BotAutomationsTab({
 							<div className="flex items-start justify-between gap-2">
 								<div className="space-y-0.5">
 									<div className="text-[13px] font-semibold text-ink">
-										{revealedSecret.rotated ? `New secret for ${revealedSecret.webhookName}` : `Signing secret for ${revealedSecret.webhookName}`}
+										{revealedSecret.rotated
+											? `New secret for ${revealedSecret.webhookName}`
+											: `Signing secret for ${revealedSecret.webhookName}`}
 									</div>
 									<p className="text-[12px] text-yellow">
 										Shown once — copy and save this HMAC-SHA256 signing secret now. It cannot be viewed again.
@@ -739,7 +922,13 @@ export function BotAutomationsTab({
 								>
 									{revealedSecret.secret}
 								</code>
-								<Button type="button" variant="default" size="default" onClick={() => void secretCopy.copy(revealedSecret.secret)} data-webhook-secret-copy="">
+								<Button
+									type="button"
+									variant="default"
+									size="default"
+									onClick={() => void secretCopy.copy(revealedSecret.secret)}
+									data-webhook-secret-copy=""
+								>
 									{secretCopy.copied ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
 									<span>{secretCopy.copied ? "Copied" : "Copy secret"}</span>
 								</Button>
@@ -749,7 +938,11 @@ export function BotAutomationsTab({
 
 					{hookFormOpen && (
 						<form
-							onSubmit={(event) => void handleSubmitWebhook(event)}
+							noValidate
+							onSubmit={(event) => {
+								event.preventDefault();
+								void webhookForm.handleSubmit();
+							}}
 							className="mb-3 space-y-3 rounded-[6px] border border-line-strong bg-soft p-3.5"
 							data-webhook-form=""
 						>
@@ -758,7 +951,7 @@ export function BotAutomationsTab({
 								<button
 									type="button"
 									aria-label="Close webhook form"
-									onClick={() => setHookFormOpen(false)}
+									onClick={closeHookForm}
 									className="flex size-6 items-center justify-center rounded-[4px] text-muted hover:bg-hover hover:text-ink"
 								>
 									<X size={13} {...ICON} />
@@ -766,87 +959,124 @@ export function BotAutomationsTab({
 							</div>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label htmlFor={hookNameId} className="block text-[12px] text-muted">
-										Name
-									</label>
-									<Input
-										id={hookNameId}
-										value={hookName}
-										onChange={(event) => setHookName(event.target.value)}
-										placeholder="GitHub CI"
-										className="rounded-[6px] font-sans text-[13px]"
-										data-webhook-name=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Provider</label>
-									<select
-										value={hookProvider}
-										onChange={(event) => setHookProvider(event.target.value as BotWebhookProvider)}
-										className="h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-										data-webhook-provider=""
-									>
-										<option value="generic">Generic (HMAC-SHA256)</option>
-										<option value="github">GitHub (X-Hub-Signature-256)</option>
-									</select>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Linked automation</label>
-									<select
-										value={hookAutomationId}
-										onChange={(event) => setHookAutomationId(event.target.value)}
-										className="h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-										data-webhook-automation=""
-									>
-										<option value="">None (direct webhook run)</option>
-										{automations.map((auto) => (
-											<option key={auto.id} value={auto.id}>
-												{auto.name}
-											</option>
-										))}
-									</select>
-								</div>
+								<webhookForm.Field name="name">
+									{(field) => {
+										const err = firstFieldError(field.state.meta.errors);
+										return (
+											<FormField label="Name" htmlFor={hookNameId} error={err}>
+												<Input
+													id={hookNameId}
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													placeholder="GitHub CI"
+													aria-invalid={Boolean(err) || undefined}
+													className="rounded-[6px] font-sans text-[13px]"
+													data-webhook-name=""
+												/>
+											</FormField>
+										);
+									}}
+								</webhookForm.Field>
+								<webhookForm.Field name="provider">
+									{(field) => (
+										<FormField label="Provider" htmlFor={hookProviderId}>
+											<Select
+												items={WEBHOOK_PROVIDER_OPTIONS}
+												value={field.state.value}
+												onValueChange={(next) => {
+													if (next) field.handleChange(next);
+												}}
+											>
+												<SelectTrigger id={hookProviderId} size="sm" data-webhook-provider="">
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													{WEBHOOK_PROVIDER_OPTIONS.map((opt) => (
+														<SelectItem key={opt.value} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</webhookForm.Field>
+								<webhookForm.Field name="automationId">
+									{(field) => (
+										<FormField label="Linked automation" htmlFor={hookAutomationIdField}>
+											<Select
+												items={linkedAutomationItems}
+												value={field.state.value}
+												onValueChange={(next) => field.handleChange(next ?? "")}
+											>
+												<SelectTrigger id={hookAutomationIdField} size="sm" data-webhook-automation="">
+													<SelectValue className="data-placeholder:text-ink" />
+												</SelectTrigger>
+												<SelectContent>
+													<SelectItem value="">None (direct webhook run)</SelectItem>
+													{automations.map((auto) => (
+														<SelectItem key={auto.id} value={auto.id}>
+															{auto.name}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
+										</FormField>
+									)}
+								</webhookForm.Field>
 							</div>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Events filter</label>
-									<Input
-										value={hookEvents}
-										onChange={(event) => setHookEvents(event.target.value)}
-										placeholder="workflow_run, pull_request"
-										className="rounded-[6px]"
-										data-webhook-filter-events=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Actions filter</label>
-									<Input
-										value={hookActions}
-										onChange={(event) => setHookActions(event.target.value)}
-										placeholder="completed, opened"
-										className="rounded-[6px]"
-										data-webhook-filter-actions=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Repos filter</label>
-									<Input
-										value={hookRepos}
-										onChange={(event) => setHookRepos(event.target.value)}
-										placeholder="org/repo"
-										className="rounded-[6px]"
-										data-webhook-filter-repos=""
-									/>
-								</div>
+								<webhookForm.Field name="events">
+									{(field) => (
+										<FormField label="Events filter">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="workflow_run, pull_request"
+												className="rounded-[6px]"
+												data-webhook-filter-events=""
+											/>
+										</FormField>
+									)}
+								</webhookForm.Field>
+								<webhookForm.Field name="actions">
+									{(field) => (
+										<FormField label="Actions filter">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="completed, opened"
+												className="rounded-[6px]"
+												data-webhook-filter-actions=""
+											/>
+										</FormField>
+									)}
+								</webhookForm.Field>
+								<webhookForm.Field name="repos">
+									{(field) => (
+										<FormField label="Repos filter">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="org/repo"
+												className="rounded-[6px]"
+												data-webhook-filter-repos=""
+											/>
+										</FormField>
+									)}
+								</webhookForm.Field>
 							</div>
 
 							<div className="flex justify-end gap-2">
-								<Button type="button" variant="outline" size="sm" onClick={() => setHookFormOpen(false)} disabled={savingHook}>
+								<Button type="button" variant="outline" size="sm" onClick={closeHookForm} disabled={savingHook}>
 									Cancel
 								</Button>
-								<Button type="submit" size="sm" disabled={savingHook || !hookName.trim()} data-webhook-save="">
+								<Button type="submit" size="sm" disabled={savingHook || !canSubmitHook} data-webhook-save="">
 									{savingHook ? "Creating…" : "Create webhook"}
 								</Button>
 							</div>
@@ -971,7 +1201,9 @@ export function BotAutomationsTab({
 																</span>
 																<span className="font-mono text-[11px] text-ink">{sanitize(del.eventName || "event")}</span>
 																{del.deliveryId && (
-																	<span className="max-w-[140px] truncate font-mono text-[11px] text-subtle">{sanitize(del.deliveryId)}</span>
+																	<span className="max-w-[140px] truncate font-mono text-[11px] text-subtle">
+																		{sanitize(del.deliveryId)}
+																	</span>
 																)}
 																<span className="ml-auto text-[11px] text-subtle tnum">{formatTimeAgo(del.receivedAt, now)}</span>
 																{del.error && <span className="w-full text-[11px] text-red">{sanitize(del.error)}</span>}
@@ -993,7 +1225,15 @@ export function BotAutomationsTab({
 					<h2 className="pb-2.5 text-[14px] font-semibold tracking-[-0.01em] text-ink">Built-in proactive jobs</h2>
 					<div className="divide-y divide-line border-t border-line">
 						{/* Look around */}
-						<div className="space-y-3 py-3.5" data-proactive-look-around="">
+						<form
+							noValidate
+							onSubmit={(event) => {
+								event.preventDefault();
+								void lookAroundForm.handleSubmit();
+							}}
+							className="space-y-3 py-3.5"
+							data-proactive-look-around=""
+						>
 							<div className="flex items-start justify-between gap-3">
 								<div className="space-y-0.5">
 									<div className="flex items-center gap-2">
@@ -1016,61 +1256,93 @@ export function BotAutomationsTab({
 										<Play size={11} {...ICON} />
 										<span>Run now</span>
 									</Button>
-									<Switch
-										checked={lookEnabled}
-										aria-label="Enable Look around"
-										onCheckedChange={(checked) => {
-											setLookEnabled(checked);
-											void handleSaveLookAround(checked);
-										}}
-										data-toggle-look-around=""
-									/>
+									<lookAroundForm.Field name="enabled">
+										{(field) => (
+											<Switch
+												checked={field.state.value}
+												aria-label="Enable Look around"
+												onCheckedChange={(checked) => {
+													field.handleChange(checked);
+													void lookAroundForm.handleSubmit();
+												}}
+												data-toggle-look-around=""
+											/>
+										)}
+									</lookAroundForm.Field>
 								</div>
 							</div>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Schedule</label>
-									<Input
-										value={lookSchedule}
-										onChange={(event) => setLookSchedule(event.target.value)}
-										placeholder="every 4h, 240m, 1d, or 0 */4 * * *"
-										className="rounded-[6px]"
-										data-look-around-schedule=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Targets</label>
-									<Input
-										value={lookTargets}
-										onChange={(event) => setLookTargets(event.target.value)}
-										placeholder="repo:pika, ~/work/api"
-										className="rounded-[6px]"
-										data-look-around-targets=""
-									/>
-								</div>
-								<div className="flex items-end gap-2">
-									<div className="min-w-0 flex-1 space-y-1">
-										<label className="block text-[12px] text-muted">Daily cap</label>
-										<Input
-											type="number"
-											min={0}
-											max={100}
-											value={lookCap}
-											onChange={(event) => setLookCap(event.target.value)}
-											className="rounded-[6px] tnum"
-											data-look-around-cap=""
-										/>
-									</div>
-									<Button type="button" variant="outline" size="default" disabled={savingLook} onClick={() => void handleSaveLookAround()}>
+								<lookAroundForm.Field name="schedule">
+									{(field) => {
+										const err = firstFieldError(field.state.meta.errors);
+										return (
+											<FormField label="Schedule" error={err}>
+												<Input
+													value={field.state.value}
+													onBlur={field.handleBlur}
+													onChange={(event) => field.handleChange(event.target.value)}
+													placeholder="every 4h, 240m, 1d, or 0 */4 * * *"
+													aria-invalid={Boolean(err) || undefined}
+													className="rounded-[6px]"
+													data-look-around-schedule=""
+												/>
+											</FormField>
+										);
+									}}
+								</lookAroundForm.Field>
+								<lookAroundForm.Field name="targets">
+									{(field) => (
+										<FormField label="Targets">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="repo:pika, ~/work/api"
+												className="rounded-[6px]"
+												data-look-around-targets=""
+											/>
+										</FormField>
+									)}
+								</lookAroundForm.Field>
+								<div className="flex items-start gap-2">
+									<lookAroundForm.Field name="cap">
+										{(field) => {
+											const err = firstFieldError(field.state.meta.errors);
+											return (
+												<FormField label="Daily cap" className="min-w-0 flex-1" error={err}>
+													<Input
+														type="number"
+														min={0}
+														max={100}
+														value={field.state.value}
+														onBlur={field.handleBlur}
+														onChange={(event) => field.handleChange(event.target.value)}
+														aria-invalid={Boolean(err) || undefined}
+														className="rounded-[6px] tnum"
+														data-look-around-cap=""
+													/>
+												</FormField>
+											);
+										}}
+									</lookAroundForm.Field>
+									<Button type="submit" variant="outline" size="default" disabled={savingLook} className="mt-[21px]">
 										{savingLook ? "Saving…" : "Save"}
 									</Button>
 								</div>
 							</div>
-						</div>
+						</form>
 
 						{/* Memory upkeep */}
-						<div className="space-y-3 py-3.5" data-proactive-memory-upkeep="">
+						<form
+							noValidate
+							onSubmit={(event) => {
+								event.preventDefault();
+								void upkeepForm.handleSubmit();
+							}}
+							className="space-y-3 py-3.5"
+							data-proactive-memory-upkeep=""
+						>
 							<div className="flex items-start justify-between gap-3">
 								<div className="space-y-0.5">
 									<div className="flex items-center gap-2">
@@ -1106,52 +1378,58 @@ export function BotAutomationsTab({
 										<Play size={11} {...ICON} />
 										<span>Run now</span>
 									</Button>
-									<Switch
-										checked={upkeepEnabled}
-										aria-label="Enable Memory upkeep"
-										onCheckedChange={(checked) => {
-											setUpkeepEnabled(checked);
-											void handleSaveMemoryUpkeep(checked);
-										}}
-										data-toggle-memory-upkeep=""
-									/>
+									<upkeepForm.Field name="enabled">
+										{(field) => (
+											<Switch
+												checked={field.state.value}
+												aria-label="Enable Memory upkeep"
+												onCheckedChange={(checked) => {
+													field.handleChange(checked);
+													void upkeepForm.handleSubmit();
+												}}
+												data-toggle-memory-upkeep=""
+											/>
+										)}
+									</upkeepForm.Field>
 								</div>
 							</div>
 
 							<div className="grid grid-cols-3 gap-2.5 max-sm:grid-cols-1">
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Schedule (cron)</label>
-									<Input
-										value={upkeepSchedule}
-										onChange={(event) => setUpkeepSchedule(event.target.value)}
-										placeholder="0 3 * * *"
-										className="rounded-[6px]"
-										data-memory-upkeep-schedule=""
-									/>
-								</div>
-								<div className="space-y-1">
-									<label className="block text-[12px] text-muted">Timezone</label>
-									<Input
-										value={upkeepTimezone}
-										onChange={(event) => setUpkeepTimezone(event.target.value)}
-										placeholder="UTC"
-										className="rounded-[6px]"
-										data-memory-upkeep-timezone=""
-									/>
-								</div>
+								<upkeepForm.Field name="schedule">
+									{(field) => (
+										<FormField label="Schedule (cron)">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="0 3 * * *"
+												className="rounded-[6px]"
+												data-memory-upkeep-schedule=""
+											/>
+										</FormField>
+									)}
+								</upkeepForm.Field>
+								<upkeepForm.Field name="timezone">
+									{(field) => (
+										<FormField label="Timezone">
+											<Input
+												value={field.state.value}
+												onBlur={field.handleBlur}
+												onChange={(event) => field.handleChange(event.target.value)}
+												placeholder="UTC"
+												className="rounded-[6px]"
+												data-memory-upkeep-timezone=""
+											/>
+										</FormField>
+									)}
+								</upkeepForm.Field>
 								<div className="flex items-end">
-									<Button
-										type="button"
-										variant="outline"
-										size="default"
-										disabled={savingUpkeep}
-										onClick={() => void handleSaveMemoryUpkeep()}
-									>
+									<Button type="submit" variant="outline" size="default" disabled={savingUpkeep}>
 										{savingUpkeep ? "Saving…" : "Save"}
 									</Button>
 								</div>
 							</div>
-						</div>
+						</form>
 					</div>
 				</section>
 			</div>

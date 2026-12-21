@@ -203,6 +203,7 @@ describe("Wired AgentThreadView: header, worklog, and unified ComposerDock", () 
 		expect(q("[data-mode-pill]")).toBeNull();
 		expect(q("[data-runtime-mode='goal']")?.textContent).toBe("Goal");
 
+		fireEvent.click(q<HTMLButtonElement>("[data-hud-telemetry-trigger]")!);
 		const contextMeter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(contextMeter.textContent).toContain("81%");
 		fireEvent.click(contextMeter);

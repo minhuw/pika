@@ -1,4 +1,22 @@
-import { useId, useMemo, type ReactNode, type RefObject } from "react";
+import {
+	elementScroll,
+	measureElement as defaultMeasureElement,
+	observeElementOffset as defaultObserveElementOffset,
+	useVirtualizer,
+} from "@tanstack/react-virtual";
+import {
+	useCallback,
+	useEffect,
+	useId,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+	type CSSProperties,
+	type ReactNode,
+	type Ref,
+	type RefObject,
+} from "react";
 import { Link } from "react-router";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, formatRelative, plural } from "../../lib/format";
@@ -10,6 +28,38 @@ import { formatError, names, senderName, senderWhere, STICK_PX } from "./helpers
 import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
 
+const MESSAGE_OVERSCAN = 8;
+
+function estimateMessageRow(message: ChatMessage | undefined, isExpanded: boolean): number {
+	if (!message) return 112;
+	let height = 96;
+	if (message.replyTo) height += 40;
+	if (message.notified || message.status) height += 36;
+	const lines = Math.max(1, Math.min(isExpanded ? 40 : 10, message.text.split("\n").length));
+	height += lines * 22;
+	return height;
+}
+
+type ViewportMode = "pending" | "virtualized" | "fallback";
+
+function useViewportMode(ref: RefObject<HTMLElement | null>): ViewportMode {
+	const [mode, setMode] = useState<ViewportMode>("pending");
+	useLayoutEffect(() => {
+		const element = ref.current;
+		if (!element) return;
+		const measure = () => {
+			const next: ViewportMode = element.clientHeight > 0 && element.clientWidth > 0 ? "virtualized" : "fallback";
+			setMode((current) => (current === next ? current : next));
+		};
+		measure();
+		if (typeof ResizeObserver === "undefined") return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, [ref]);
+	return mode;
+}
+
 function MessageRecord({
 	message,
 	parentMessage,
@@ -20,6 +70,11 @@ function MessageRecord({
 	selected,
 	highlighted,
 	expanded,
+	isLast,
+	rowRef,
+	dataIndex,
+	rowClassName,
+	rowStyle,
 	onRead,
 	onInspect,
 	onReply,
@@ -35,6 +90,11 @@ function MessageRecord({
 	selected: boolean;
 	highlighted: boolean;
 	expanded: boolean;
+	isLast: boolean;
+	rowRef?: Ref<HTMLLIElement>;
+	dataIndex?: number;
+	rowClassName?: string;
+	rowStyle?: CSSProperties;
 	onRead: (id: string) => void;
 	onInspect: (id: string) => void;
 	onReply: (message: ChatMessage) => void;
@@ -56,13 +116,18 @@ function MessageRecord({
 
 	return (
 		<li
+			ref={rowRef}
+			data-index={dataIndex}
 			data-imessage-bubble={message.id}
 			data-selected={selected ? "" : undefined}
 			data-highlighted={highlighted ? "" : undefined}
+			style={rowStyle}
 			className={cx(
-				"min-w-0 border-b border-line px-5 py-4 last:border-b-0 max-sm:px-4",
+				"min-w-0 px-5 py-4 max-sm:px-4",
+				!isLast && "border-b border-line",
 				selected && "bg-accent-soft",
 				highlighted && "bg-accent-soft/60 ring-1 ring-inset ring-accent/45",
+				rowClassName,
 			)}
 		>
 			<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] leading-5">
@@ -90,7 +155,7 @@ function MessageRecord({
 						{senderName(message.from)}
 					</span>
 				)}
-				{where && <span className="text-[12.5px] text-muted">{where}</span>}
+				{where && <span className="text-[12px] text-muted">{where}</span>}
 				{message.to && (
 					<>
 						<span aria-hidden="true" className="text-muted">
@@ -102,14 +167,14 @@ function MessageRecord({
 								to={`/s/${encodeURIComponent(message.to.sessionId)}`}
 								title={message.to.sessionId}
 								className={cx(
-									"text-[13.5px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
+									"text-[14px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
 									bareRecipient && "mono",
 								)}
 							>
 								{sessionLabel(message.to)}
 							</Link>
 						) : (
-							<span className={cx("text-[13.5px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
+							<span className={cx("text-[14px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
 								{sessionLabel(message.to)}
 							</span>
 						)}
@@ -120,7 +185,7 @@ function MessageRecord({
 					<time className="tnum text-[12px] text-subtle" dateTime={message.at} title={formatDateTime(message.at)}>
 						{formatRelative(message.at, now)}
 					</time>
-					<span className="inline-flex items-stretch divide-x divide-line overflow-hidden rounded-sm border border-line bg-raised text-[12.5px]">
+					<span className="inline-flex items-stretch divide-x divide-line overflow-hidden rounded-sm border border-line bg-raised text-[12px]">
 						<button
 							type="button"
 							onClick={() => onReply(message)}
@@ -165,19 +230,19 @@ function MessageRecord({
 						<button
 							type="button"
 							onClick={() => onJumpToMessage(parentMessage.id)}
-							className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover hover:text-ink"
+							className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover hover:text-ink"
 						>
 							<Icon name="reply" size={13} className="shrink-0 text-accent" />
 							<span className="sr-only">replying to </span>
 							<span className="shrink-0 font-semibold text-ink">{senderName(parentMessage.from)}</span>
-							<span className="mono shrink-0 !text-[11.5px] text-subtle">{shortId(message.replyTo)}</span>
+							<span className="mono shrink-0 !text-[11px] text-subtle">{shortId(message.replyTo)}</span>
 							<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
 						</button>
 					) : (
-						<div className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-[12.5px] text-muted">
+						<div className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-[12px] text-muted">
 							<Icon name="reply" size={13} className="shrink-0 text-accent" />
 							<span>replying to</span>
-							<span className="mono shrink-0 !text-[11.5px]">{shortId(message.replyTo)}</span>
+							<span className="mono shrink-0 !text-[11px]">{shortId(message.replyTo)}</span>
 						</div>
 					)}
 				</div>
@@ -204,7 +269,7 @@ function MessageRecord({
 						? { "aria-pressed": selected }
 						: { "aria-expanded": expanded, "aria-controls": bodyId })}
 					className={cx(
-						"mt-2.5 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm border border-line bg-soft px-3 py-1.5 text-left text-[12.5px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover",
+						"mt-2.5 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm border border-line bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover",
 						!readerMode && expanded && "sticky bottom-2 z-10 border-line-strong bg-raised shadow-xs",
 					)}
 				>
@@ -287,13 +352,153 @@ export function MessageList({
 	onReply: (message: ChatMessage) => void;
 	onJumpToMessage: (id: string) => void;
 }) {
+	"use no memo";
+	const mode = useViewportMode(streamRef);
+	const virtualized = mode === "virtualized";
+
+	const messageIndexById = useMemo(() => {
+		const map = new Map<string, number>();
+		messages.forEach((message, index) => {
+			map.set(message.id, index);
+		});
+		return map;
+	}, [messages]);
+
+	const virtualizer = useVirtualizer({
+		count: messages.length,
+		getScrollElement: () => streamRef.current,
+		estimateSize: (index) => {
+			const message = messages[index];
+			return estimateMessageRow(message, message ? expanded.has(message.id) : false);
+		},
+		overscan: MESSAGE_OVERSCAN,
+		getItemKey: (index) => messages[index]?.id ?? index,
+		initialOffset: () => {
+			const node = streamRef.current;
+			if (!node) return 0;
+			const maxOffset = Math.max(0, node.scrollHeight - node.clientHeight);
+			return Math.min(node.scrollTop, maxOffset);
+		},
+		observeElementOffset: (instance, cb) => {
+			const el = instance.scrollElement;
+			if (el) {
+				const maxOffset = Math.max(0, el.scrollHeight - el.clientHeight);
+				const current = Math.min(el.scrollTop, maxOffset);
+				if (current > 0) cb(current, false);
+			}
+			return defaultObserveElementOffset(instance, cb);
+		},
+		scrollToFn: (offset, options, instance) => {
+			const el = instance.scrollElement;
+			const target = offset + (options.adjustments ?? 0);
+			if (el && Math.abs(el.scrollTop - target) < 0.5) return;
+			elementScroll(offset, options, instance);
+		},
+		measureElement: (element, entry, instance) => {
+			const measured = defaultMeasureElement(element, entry, instance);
+			if (measured > 0) return measured;
+			const index = instance.indexFromElement(element);
+			const message = messages[index];
+			return estimateMessageRow(message, message ? expanded.has(message.id) : false);
+		},
+		enabled: virtualized,
+	});
+	const virtualItems = virtualized ? virtualizer.getVirtualItems() : [];
+	// While layout mode is pending (before first layout effect), size the placeholder <ol> to the
+	// estimated height so parent sticky-bottom layout effects (e.g. Messenger) read the full scrollHeight.
+	const pendingHeight = useMemo(() => {
+		if (mode !== "pending") return 0;
+		let sum = 0;
+		for (const message of messages) {
+			sum += estimateMessageRow(message, expanded.has(message.id));
+		}
+		return sum;
+	}, [mode, messages, expanded]);
+	const totalSize = mode === "pending" ? pendingHeight : virtualized ? virtualizer.getTotalSize() : 0;
+
+	const userScrolledUpRef = useRef(scrolledUp);
+	const prevTotalSizeRef = useRef(0);
+	const lastJumpedIdRef = useRef<string | null>(null);
+	const lastMessageId = messages[messages.length - 1]?.id ?? "";
+
+	useEffect(() => {
+		if (!scrolledUp) userScrolledUpRef.current = false;
+	}, [scrolledUp]);
+
+	// When the parent mutates `streamRef.current.scrollTop` directly (initial sticky-bottom jump
+	// or thread switch without a synchronous scroll event), align the virtualizer's scroll offset.
+	useEffect(() => {
+		if (!virtualized || messages.length === 0) return;
+		const node = streamRef.current;
+		if (!node) return;
+		const maxOffset = Math.max(0, node.scrollHeight - node.clientHeight);
+		const clamped = Math.min(node.scrollTop, maxOffset);
+		if (Math.abs(clamped - (virtualizer.scrollOffset ?? 0)) > 1) {
+			if (Math.abs(node.scrollTop - clamped) > 0.5) node.scrollTop = clamped;
+			node.dispatchEvent(new Event("scroll"));
+		}
+	}, [virtualized, messages.length, lastMessageId, streamRef, virtualizer]);
+
+	// Keep pinned to the bottom if dynamic row measurements shift total height while sticking.
+	useLayoutEffect(() => {
+		const prevTotal = prevTotalSizeRef.current;
+		prevTotalSizeRef.current = totalSize;
+		if (!virtualized || messages.length === 0 || scrolledUp || userScrolledUpRef.current || highlightedId !== null) return;
+		if (prevTotal <= 0 || prevTotal === totalSize) return;
+		const node = streamRef.current;
+		if (!node || node.scrollTop <= 0) return;
+		const maxOffset = Math.max(0, node.scrollHeight - node.clientHeight);
+		if (maxOffset > 0 && Math.abs(node.scrollTop - maxOffset) >= STICK_PX) {
+			node.scrollTop = node.scrollHeight;
+		}
+	}, [virtualized, totalSize, messages.length, scrolledUp, highlightedId, streamRef]);
+
+	const scrollToMessage = useCallback(
+		(id: string) => {
+			const index = messageIndexById.get(id);
+			if (index === undefined) return;
+			if (virtualized) {
+				userScrolledUpRef.current = true;
+				virtualizer.scrollToIndex(index, { align: "center" });
+				return;
+			}
+			const target = streamRef.current?.querySelector<HTMLElement>(`[data-imessage-bubble="${CSS.escape(id)}"]`);
+			target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+		},
+		[messageIndexById, virtualized, virtualizer, streamRef],
+	);
+
+	const handleJumpToMessage = useCallback(
+		(id: string) => {
+			lastJumpedIdRef.current = id;
+			scrollToMessage(id);
+			onJumpToMessage(id);
+		},
+		[scrollToMessage, onJumpToMessage],
+	);
+
+	// Support jumps triggered outside MessageList (e.g. from MessageReader).
+	useEffect(() => {
+		if (!highlightedId) {
+			lastJumpedIdRef.current = null;
+			return;
+		}
+		if (lastJumpedIdRef.current === highlightedId) {
+			lastJumpedIdRef.current = null;
+			return;
+		}
+		if (virtualized) {
+			scrollToMessage(highlightedId);
+		}
+	}, [highlightedId, virtualized, scrollToMessage]);
+
 	return (
 		<div className="relative flex min-h-0 flex-1 flex-col">
 			{roomLoadError !== null && roomLoadError !== undefined && messages.length > 0 && (
 				<div
 					role="alert"
 					data-imessage-room-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12.5px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[13px] text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t refresh room history: {formatError(roomLoadError)}</span>
 					<button
@@ -310,7 +515,7 @@ export function MessageList({
 				<div
 					role="alert"
 					data-imessage-dm-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12.5px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[13px] text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load session details: {formatError(dmLoadError)}</span>
 					<button
@@ -326,9 +531,11 @@ export function MessageList({
 			<div
 				ref={streamRef}
 				data-imessage-stream=""
+				data-scroll-pane=""
 				onScroll={(event) => {
 					const node = event.currentTarget;
 					const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < STICK_PX;
+					userScrolledUpRef.current = !atBottom;
 					onAtBottomChange(atBottom);
 				}}
 				className="min-h-0 flex-1 overflow-y-auto"
@@ -354,9 +561,41 @@ export function MessageList({
 					) : (
 						emptyConversation
 					)
+				) : mode === "pending" ? (
+					<ol aria-label="Messages" className="relative" style={{ height: totalSize }} data-virtual-list="" />
+				) : virtualized ? (
+					<ol aria-label="Messages" className="relative" style={{ height: totalSize }} data-virtual-list="">
+						{virtualItems.map((virtual) => {
+							const message = messages[virtual.index];
+							if (!message) return null;
+							return (
+								<MessageRecord
+									key={virtual.key}
+									rowRef={virtualizer.measureElement}
+									dataIndex={virtual.index}
+									rowClassName="absolute top-0 left-0 w-full"
+									rowStyle={{ transform: `translateY(${virtual.start}px)` }}
+									message={message}
+									parentMessage={message.replyTo ? messagesById.get(message.replyTo) : undefined}
+									canLinkSender={message.from.kind === "session" && canLinkSession(message.from.sessionId)}
+									canLinkRecipient={Boolean(message.to && canLinkSession(message.to.sessionId))}
+									now={now}
+									readerMode={readerMode}
+									selected={readerMessageId === message.id}
+									highlighted={highlightedId === message.id}
+									expanded={expanded.has(message.id)}
+									isLast={virtual.index === messages.length - 1}
+									onRead={onRead}
+									onInspect={onInspect}
+									onReply={onReply}
+									onJumpToMessage={handleJumpToMessage}
+								/>
+							);
+						})}
+					</ol>
 				) : (
-					<ol aria-label="Messages">
-						{messages.map((message) => (
+					<ol aria-label="Messages" data-virtual-list="">
+						{messages.map((message, index) => (
 							<MessageRecord
 								key={message.id}
 								message={message}
@@ -368,10 +607,11 @@ export function MessageList({
 								selected={readerMessageId === message.id}
 								highlighted={highlightedId === message.id}
 								expanded={expanded.has(message.id)}
+								isLast={index === messages.length - 1}
 								onRead={onRead}
 								onInspect={onInspect}
 								onReply={onReply}
-								onJumpToMessage={onJumpToMessage}
+								onJumpToMessage={handleJumpToMessage}
 							/>
 						))}
 					</ol>

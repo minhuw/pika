@@ -132,7 +132,11 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		}, ["clients.allow", "clients.remove"]);
 		render(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="admin" />);
 		await waitEl(`[data-pending-client='${fpB}']`);
-		fillSel(`[data-pending-role='${fpB}']`, "admin"); clickSel(`[data-allow-client='${fpB}']`);
+		fireEvent.click(q(`[data-pending-role='${fpB}']`)!);
+		const adminOpt = await screen.findByRole("option", { name: "admin" });
+		fireEvent.pointerDown(adminOpt);
+		fireEvent.click(adminOpt);
+		clickSel(`[data-allow-client='${fpB}']`);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "clients.allow", fingerprint: fpB, role: "admin" })));
 		const removeBtn = await waitEl<HTMLButtonElement>(`[data-remove-client='${fpA}']`);
 		await waitFor(() => expect(removeBtn.disabled).toBe(false));
@@ -151,6 +155,24 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		await waitEl("[data-models-login-flow='login-9']");
 		await act(async () => {
 			await fake.send({ type: "models.login_event", loginId: "login-9", event: { type: "device_code", userCode: "ABCD-1234", verificationUri: "https://auth.example.com" } });
+			await fake.send({
+				type: "models.login_prompt",
+				loginId: "login-9",
+				promptId: "p-sel",
+				prompt: { type: "select", message: "Choose account", options: [{ id: "work", label: "Work account" }] },
+			});
+			await settle(20);
+		});
+		const selectTrigger = screen.getByRole("combobox", { name: "Choose account" });
+		expect(selectTrigger.textContent).toContain("Choose…");
+		fireEvent.click(selectTrigger);
+		const workOpt = await screen.findByRole("option", { name: "Work account" });
+		fireEvent.pointerDown(workOpt);
+		fireEvent.click(workOpt);
+		expect(selectTrigger.textContent).toContain("Work account");
+		fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "models.login_respond", loginId: "login-9", promptId: "p-sel", value: "work" })));
+		await act(async () => {
 			await fake.send({ type: "models.login_prompt", loginId: "login-9", promptId: "p-1", prompt: { type: "secret", message: "Paste API key" } });
 			await settle(20);
 		});

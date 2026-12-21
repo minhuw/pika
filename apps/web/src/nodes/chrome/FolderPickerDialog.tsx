@@ -1,11 +1,14 @@
-import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Icons } from "../../components/icons";
+import { ArrowUp, ChevronRight, Home } from "lucide-react";
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { Icons, UI_ICON_STROKE } from "../../components/icons";
 import { Button } from "../../components/ui-shadcn/button";
+import { Combobox, ComboboxInput, ComboboxItem, ComboboxList } from "../../components/ui-shadcn/combobox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from "../../components/ui-shadcn/dialog";
-import { Input } from "../../components/ui-shadcn/input";
 import { cn } from "../../components/ui-shadcn/utils";
 import { homePath } from "../client";
 import { dirName, expandHome, joinPath } from "../files";
+
+const EMPTY_FOLDERS: readonly string[] = [];
 
 export interface FolderQuickRoot {
 	label: string;
@@ -88,63 +91,7 @@ function compareFolderNames(a: string, b: string): number {
 	return a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 }
 
-function HomeIcon({ size = 13, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={className}
-		>
-			<path d="M2.5 7.5 8 3l5.5 4.5" />
-			<path d="M4 6.5v6.5h8V6.5" />
-		</svg>
-	);
-}
-
-function ArrowUpIcon({ size = 13, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={className}
-		>
-			<path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7" />
-		</svg>
-	);
-}
-
-function ChevronRightIcon({ size = 12, className }: { size?: number; className?: string }) {
-	return (
-		<svg
-			width={size}
-			height={size}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth={1.5}
-			strokeLinecap="round"
-			strokeLinejoin="round"
-			aria-hidden="true"
-			className={className}
-		>
-			<path d="M6 3.5 10.5 8 6 12.5" />
-		</svg>
-	);
-}
+const ICON_STROKED = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 /**
  * In-app Graphite Flat Compact directory browser backed by a node's `fs.readDir` (`listFolders`).
@@ -180,9 +127,7 @@ function FolderPickerDialogBody({
 	const [copied, setCopied] = useState(false);
 	const [reloadNonce, setReloadNonce] = useState(0);
 
-	const baseId = useId();
 	const filterRef = useRef<HTMLInputElement>(null);
-	const listboxRef = useRef<HTMLDivElement>(null);
 	const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	const allowInitialFallbackRef = useRef(true);
 	const skipFetchForDirRef = useRef<string | null>(null);
@@ -302,17 +247,8 @@ function FolderPickerDialogBody({
 	}, [folders, effectiveShowHidden, trimmedFilter]);
 
 	const activeHighlighted = highlightedName && visibleFolders.includes(highlightedName) ? highlightedName : null;
-	const activeHighlightedIndex = activeHighlighted ? visibleFolders.indexOf(activeHighlighted) : -1;
 	const selectedTargetPath = activeHighlighted ? joinPath(currentDir, activeHighlighted) : currentDir;
 	const canGoUp = currentDir !== "/";
-
-	const optionId = (index: number) => `${baseId}-opt-${index}`;
-
-	useEffect(() => {
-		if (activeHighlightedIndex < 0) return;
-		const el = document.getElementById(`${baseId}-opt-${activeHighlightedIndex}`);
-		el?.scrollIntoView?.({ block: "nearest" });
-	}, [activeHighlightedIndex, baseId]);
 
 	const navigateTo = (nextDir: string) => {
 		allowInitialFallbackRef.current = false;
@@ -360,28 +296,9 @@ function FolderPickerDialogBody({
 		);
 	};
 
-	const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+	const handleKeyDown = (event: KeyboardEvent<HTMLElement> & { preventBaseUIHandler?: () => void }) => {
 		if (event.metaKey || event.ctrlKey || event.altKey) return;
 		const isFilterInput = event.target === filterRef.current;
-
-		if (event.key === "ArrowDown") {
-			if (visibleFolders.length === 0) return;
-			event.preventDefault();
-			const nextIndex = activeHighlightedIndex < 0 ? 0 : Math.min(activeHighlightedIndex + 1, visibleFolders.length - 1);
-			setHighlightedName(visibleFolders[nextIndex] ?? null);
-			return;
-		}
-
-		if (event.key === "ArrowUp") {
-			if (activeHighlightedIndex < 0) return;
-			event.preventDefault();
-			if (activeHighlightedIndex === 0) {
-				setHighlightedName(null);
-			} else {
-				setHighlightedName(visibleFolders[activeHighlightedIndex - 1] ?? null);
-			}
-			return;
-		}
 
 		if (event.key === "ArrowRight") {
 			if (!activeHighlighted) return;
@@ -409,6 +326,7 @@ function FolderPickerDialogBody({
 
 		if (event.key === "Enter") {
 			event.preventDefault();
+			event.preventBaseUIHandler?.();
 			if (activeHighlighted) {
 				enterFolder(activeHighlighted);
 			} else {
@@ -468,7 +386,7 @@ function FolderPickerDialogBody({
 					className="h-7 gap-1 px-2 font-mono text-[12px]"
 					data-folder-picker-up=""
 				>
-					<ArrowUpIcon size={12} />
+					<ArrowUp size={12} {...ICON_STROKED} />
 					<span>..</span>
 				</Button>
 
@@ -481,7 +399,7 @@ function FolderPickerDialogBody({
 						const isCurrent = index === breadcrumbs.length - 1;
 						return (
 							<span key={segment.path} className="inline-flex shrink-0 items-center gap-0.5">
-								{index > 0 && <ChevronRightIcon size={11} className="shrink-0 text-subtle" />}
+								{index > 0 && <ChevronRight size={11} {...ICON_STROKED} className="shrink-0 text-subtle" />}
 								<button
 									type="button"
 									onClick={() => navigateTo(segment.path)}
@@ -536,7 +454,7 @@ function FolderPickerDialogBody({
 								)}
 							>
 								{root.kind === "home" ? (
-									<HomeIcon size={12} className="shrink-0" />
+									<Home size={12} {...ICON_STROKED} className="shrink-0" />
 								) : root.kind === "git" ? (
 									<Icons.branch size={12} className="shrink-0" />
 								) : (
@@ -549,186 +467,199 @@ function FolderPickerDialogBody({
 				</div>
 			)}
 
-			{/* Live filter & hidden dotfiles toggle */}
-			<div className="flex items-center gap-1.5 border-b border-line px-3 py-2">
-				<div className="relative min-w-0 flex-1">
-					<Icons.search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" />
-					<Input
-						ref={filterRef}
-						value={filter}
-						onValueChange={(next) => {
-							setFilter(next);
-							setHighlightedName(null);
-						}}
-						onKeyDown={handleKeyDown}
-						placeholder="Filter folders…"
-						aria-label="Filter folders"
-						spellCheck={false}
-						autoComplete="off"
-						autoFocus
-						className="pl-7 pr-7 font-sans text-[12px]"
-						data-folder-picker-filter=""
-					/>
-					{filter.length > 0 && (
-						<button
-							type="button"
-							onClick={() => {
-								setFilter("");
-								setHighlightedName(null);
-								filterRef.current?.focus();
-							}}
-							aria-label="Clear filter"
-							className="absolute top-1/2 right-1.5 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
-						>
-							<Icons.close size={11} />
-						</button>
-					)}
-				</div>
-
-				<button
-					type="button"
-					aria-pressed={showHidden}
-					onClick={() => setShowHidden((prev) => !prev)}
-					title={showHidden ? "Hide dotfiles" : "Show hidden folders (dotfiles)"}
-					data-folder-picker-hidden-toggle=""
-					className={cn(
-						"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-						effectiveShowHidden
-							? "border-accent bg-accent-soft text-ink"
-							: "border-line-strong bg-raised text-muted hover:bg-hover hover:text-ink",
-					)}
-				>
-					<Icons.eye size={13} />
-					<span>Hidden</span>
-				</button>
-			</div>
-
-			{/* Folder list body */}
-			<div className="h-[248px] overflow-y-auto px-1.5 py-1.5">
-				{status === "loading" ? (
-					<div className="space-y-1.5 px-2 py-2" role="status" data-folder-picker-loading="">
-						<div className="text-[12px] text-muted">Loading folders in {displayCurrentPath}…</div>
-						<div className="h-6 w-3/4 rounded-[4px] bg-skeleton/70" />
-						<div className="h-6 w-1/2 rounded-[4px] bg-skeleton/55" />
-						<div className="h-6 w-2/3 rounded-[4px] bg-skeleton/40" />
-					</div>
-				) : status === "error" ? (
-					<div className="flex h-full flex-col items-start justify-center px-3 py-4" role="alert" data-folder-picker-error="">
-						<div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-							<Icons.alert size={14} className="shrink-0 text-red" />
-							<span>Cannot read directory</span>
-						</div>
-						<p className="mt-1 break-all font-mono text-[12px] text-red">{errorMessage ?? "Permission denied or folder not found."}</p>
-						<div className="mt-3 flex flex-wrap items-center gap-1.5">
-							<Button type="button" variant="outline" size="sm" onClick={retry}>
-								Retry
-							</Button>
-							{canGoUp && (
-								<Button type="button" variant="outline" size="sm" onClick={goUp}>
-									Go up
-								</Button>
-							)}
-							{currentDir !== normalizedHome && (
-								<Button type="button" variant="ghost" size="sm" onClick={() => navigateTo(normalizedHome)}>
-									Go to Home
-								</Button>
-							)}
-						</div>
-					</div>
-				) : visibleFolders.length === 0 ? (
-					<div className="flex h-full flex-col items-center justify-center px-4 text-center" data-folder-picker-empty="">
-						<Icons.folder size={18} className="text-subtle" />
-						{trimmedFilter ? (
-							<>
-								<p className="mt-1.5 text-[13px] font-medium text-ink">No matching folders</p>
-								<p className="mt-0.5 text-[12px] text-muted">
-									No subfolders match <span className="font-mono text-ink">{trimmedFilter}</span> in {displayCurrentPath}.
-								</p>
-								<Button
-									type="button"
-									variant="outline"
-									size="sm"
-									className="mt-2.5"
-									onClick={() => {
-										setFilter("");
-										filterRef.current?.focus();
-									}}
-								>
-									Clear filter
-								</Button>
-							</>
-						) : (
-							<>
-								<p className="mt-1.5 text-[13px] font-medium text-ink">No subfolders</p>
-								<p className="mt-0.5 text-[12px] text-muted">
-									{hiddenCount > 0 && !effectiveShowHidden
-										? `${hiddenCount} hidden ${hiddenCount === 1 ? "folder is" : "folders are"} hidden.`
-										: "You can select this directory directly."}
-								</p>
-								{hiddenCount > 0 && !effectiveShowHidden && (
-									<Button type="button" variant="outline" size="sm" className="mt-2.5" onClick={() => setShowHidden(true)}>
-										Show hidden folders
-									</Button>
-								)}
-							</>
+			{/* Live filter, hidden dotfiles toggle & folder list backed by Base UI Combobox */}
+			<Combobox<string>
+				inline
+				open
+				autoHighlight={false}
+				loopFocus
+				highlightItemOnHover={false}
+				items={status === "ready" ? visibleFolders : EMPTY_FOLDERS}
+				filter={null}
+				value={activeHighlighted}
+				inputValue={filter}
+				onInputValueChange={(next) => {
+					setFilter(next);
+					setHighlightedName(null);
+				}}
+				onItemHighlighted={(name, details) => {
+					if (details.reason === "keyboard") {
+						setHighlightedName(name ?? null);
+					}
+				}}
+				onValueChange={(next) => {
+					setHighlightedName(next ?? null);
+				}}
+			>
+				<div className="flex items-center gap-1.5 border-b border-line px-3 py-2">
+					<div className="relative min-w-0 flex-1">
+						<Icons.search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-subtle" />
+						<ComboboxInput
+							ref={filterRef}
+							onKeyDown={handleKeyDown}
+							placeholder="Filter folders…"
+							aria-label="Filter folders"
+							spellCheck={false}
+							autoComplete="off"
+							autoFocus
+							className="pl-7 pr-7 font-sans text-[12px]"
+							data-folder-picker-filter=""
+						/>
+						{filter.length > 0 && (
+							<button
+								type="button"
+								onClick={() => {
+									setFilter("");
+									setHighlightedName(null);
+									filterRef.current?.focus();
+								}}
+								aria-label="Clear filter"
+								className="absolute top-1/2 right-1.5 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+							>
+								<Icons.close size={11} />
+							</button>
 						)}
 					</div>
-				) : (
-					<div
-						ref={listboxRef}
-						role="listbox"
-						tabIndex={0}
-						aria-label={`Folders in ${displayCurrentPath}`}
-						aria-activedescendant={activeHighlightedIndex >= 0 ? optionId(activeHighlightedIndex) : undefined}
-						onKeyDown={handleKeyDown}
-						className="space-y-0.5 outline-none"
-						data-folder-picker-list=""
+
+					<button
+						type="button"
+						aria-pressed={showHidden}
+						onClick={() => setShowHidden((prev) => !prev)}
+						title={showHidden ? "Hide dotfiles" : "Show hidden folders (dotfiles)"}
+						data-folder-picker-hidden-toggle=""
+						className={cn(
+							"inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[4px] border px-2 text-[12px] font-medium transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
+							effectiveShowHidden
+								? "border-accent bg-accent-soft text-ink"
+								: "border-line-strong bg-raised text-muted hover:bg-hover hover:text-ink",
+						)}
 					>
-						{visibleFolders.map((name, index) => {
-							const isHighlighted = name === activeHighlighted;
-							const isDot = name.startsWith(".");
-							return (
-								<div
-									key={name}
-									id={optionId(index)}
-									role="option"
-									tabIndex={-1}
-									aria-label={name}
-									aria-selected={isHighlighted}
-									data-folder-option={name}
-									onClick={() => setHighlightedName(name)}
-									onDoubleClick={() => enterFolder(name)}
-									className={cn(
-										"group flex h-7 items-center gap-2 rounded-[4px] px-2 text-[12px] transition-colors duration-[120ms] select-none",
-										isHighlighted ? "bg-accent-soft font-medium text-ink" : "text-ink hover:bg-menu-hi",
-									)}
-								>
-									<Icons.folder size={14} className={cn("shrink-0", isHighlighted ? "text-ink" : "text-muted")} />
-									<span className={cn("min-w-0 flex-1 truncate font-mono text-[12px]", isDot && !isHighlighted && "text-muted")}>
-										{name}
-									</span>
-									<button
+						<Icons.eye size={13} />
+						<span>Hidden</span>
+					</button>
+				</div>
+
+				{/* Folder list body */}
+				<div className="h-[248px] overflow-y-auto px-1.5 py-1.5">
+					{status === "loading" ? (
+						<div className="space-y-1.5 px-2 py-2" role="status" data-folder-picker-loading="">
+							<div className="text-[12px] text-muted">Loading folders in {displayCurrentPath}…</div>
+							<div className="h-6 w-3/4 rounded-[4px] bg-skeleton/70" />
+							<div className="h-6 w-1/2 rounded-[4px] bg-skeleton/55" />
+							<div className="h-6 w-2/3 rounded-[4px] bg-skeleton/40" />
+						</div>
+					) : status === "error" ? (
+						<div className="flex h-full flex-col items-start justify-center px-3 py-4" role="alert" data-folder-picker-error="">
+							<div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+								<Icons.alert size={14} className="shrink-0 text-red" />
+								<span>Cannot read directory</span>
+							</div>
+							<p className="mt-1 break-all font-mono text-[12px] text-red">{errorMessage ?? "Permission denied or folder not found."}</p>
+							<div className="mt-3 flex flex-wrap items-center gap-1.5">
+								<Button type="button" variant="outline" size="sm" onClick={retry}>
+									Retry
+								</Button>
+								{canGoUp && (
+									<Button type="button" variant="outline" size="sm" onClick={goUp}>
+										Go up
+									</Button>
+								)}
+								{currentDir !== normalizedHome && (
+									<Button type="button" variant="ghost" size="sm" onClick={() => navigateTo(normalizedHome)}>
+										Go to Home
+									</Button>
+								)}
+							</div>
+						</div>
+					) : visibleFolders.length === 0 ? (
+						<div className="flex h-full flex-col items-center justify-center px-4 text-center" data-folder-picker-empty="">
+							<Icons.folder size={18} className="text-subtle" />
+							{trimmedFilter ? (
+								<>
+									<p className="mt-1.5 text-[13px] font-medium text-ink">No matching folders</p>
+									<p className="mt-0.5 text-[12px] text-muted">
+										No subfolders match <span className="font-mono text-ink">{trimmedFilter}</span> in {displayCurrentPath}.
+									</p>
+									<Button
 										type="button"
-										tabIndex={-1}
-										aria-label={`Open ${name}`}
-										title={`Open ${name}`}
-										onClick={(event) => {
-											event.stopPropagation();
-											enterFolder(name);
+										variant="outline"
+										size="sm"
+										className="mt-2.5"
+										onClick={() => {
+											setFilter("");
+											filterRef.current?.focus();
 										}}
+									>
+										Clear filter
+									</Button>
+								</>
+							) : (
+								<>
+									<p className="mt-1.5 text-[13px] font-medium text-ink">No subfolders</p>
+									<p className="mt-0.5 text-[12px] text-muted">
+										{hiddenCount > 0 && !effectiveShowHidden
+											? `${hiddenCount} hidden ${hiddenCount === 1 ? "folder is" : "folders are"} hidden.`
+											: "You can select this directory directly."}
+									</p>
+									{hiddenCount > 0 && !effectiveShowHidden && (
+										<Button type="button" variant="outline" size="sm" className="mt-2.5" onClick={() => setShowHidden(true)}>
+											Show hidden folders
+										</Button>
+									)}
+								</>
+							)}
+						</div>
+					) : (
+						<ComboboxList
+							tabIndex={0}
+							aria-label={`Folders in ${displayCurrentPath}`}
+							onKeyDown={handleKeyDown}
+							className="space-y-0.5 overflow-visible outline-none"
+							data-folder-picker-list=""
+						>
+							{visibleFolders.map((name, index) => {
+								const isHighlighted = name === activeHighlighted;
+								const isDot = name.startsWith(".");
+								return (
+									<ComboboxItem
+										key={name}
+										value={name}
+										index={index}
+										aria-label={name}
+										data-folder-option={name}
+										onDoubleClick={() => enterFolder(name)}
 										className={cn(
-											"inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-subtle transition-opacity duration-[120ms] hover:bg-hover hover:text-ink",
-											isHighlighted ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+											"group min-h-0 h-7 gap-2 rounded-[4px] px-2 py-0 text-[12px] transition-colors duration-[120ms] select-none",
+											isHighlighted ? "bg-accent-soft font-medium text-ink data-highlighted:bg-accent-soft" : "text-ink hover:bg-menu-hi",
 										)}
 									>
-										<ChevronRightIcon size={12} />
-									</button>
-								</div>
-							);
-						})}
-					</div>
-				)}
-			</div>
+										<Icons.folder size={14} className={cn("shrink-0", isHighlighted ? "text-ink" : "text-muted")} />
+										<span className={cn("min-w-0 flex-1 truncate font-mono text-[12px]", isDot && !isHighlighted && "text-muted")}>
+											{name}
+										</span>
+										<button
+											type="button"
+											tabIndex={-1}
+											aria-label={`Open ${name}`}
+											title={`Open ${name}`}
+											onClick={(event) => {
+												event.stopPropagation();
+												enterFolder(name);
+											}}
+											className={cn(
+												"inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[3px] text-subtle transition-opacity duration-[120ms] hover:bg-hover hover:text-ink",
+												isHighlighted ? "opacity-100" : "opacity-0 group-hover:opacity-100",
+											)}
+										>
+											<ChevronRight size={12} {...ICON_STROKED} />
+										</button>
+									</ComboboxItem>
+								);
+							})}
+						</ComboboxList>
+					)}
+				</div>
+			</Combobox>
 
 			{/* Footer with unambiguous target path preview and actions */}
 			<div className="border-t border-line bg-soft px-4 py-2.5">

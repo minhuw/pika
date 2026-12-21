@@ -1,13 +1,11 @@
+import type { RootContent } from "mdast";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { parseInlineFileRef } from "./FileTypeIcon";
-import {
-	REHYPE_MENTIONS,
-	REMARK_PLUGINS,
-	markdownComponents,
-	markdownUrlTransform,
-	streamingMarkdownComponents,
-} from "./Markdown";
+import { markdownComponents, markdownUrlTransform, REHYPE_MENTIONS, REMARK_PLUGINS, streamingMarkdownComponents } from "./Markdown";
 import { cx } from "./ui";
 
 export type MarkdownBlockKind = "fence" | "table" | "list" | "heading" | "blockquote" | "thematic_break" | "paragraph";
@@ -20,431 +18,165 @@ export interface MarkdownBlock {
 	readonly closed: boolean;
 }
 
-interface ScannedLine {
-	readonly start: number;
-	readonly end: number;
-	readonly content: string;
-	readonly hasNewline: boolean;
-}
+const markdownBlockParser = unified().use(remarkParse).use(remarkGfm).freeze();
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const FENCE_PARTIAL_CLOSE_RE = /^ {0,3}(`+|~+)[ \t]*$/;
+const BLANK_LINE_RE = /\r?\n[ \t]*\r?\n/;
 
-interface FenceInfo {
-	readonly char: "`" | "~";
-	readonly length: number;
-}
-
-function scanLines(text: string): ScannedLine[] {
-	const lines: ScannedLine[] = [];
-	const len = text.length;
-	let pos = 0;
-	while (pos < len) {
-		const nl = text.indexOf("\n", pos);
-		if (nl === -1) {
-			const end = len;
-			const contentEnd = end > pos && text.charCodeAt(end - 1) === 13 ? end - 1 : end;
-			lines.push({ start: pos, end, content: text.slice(pos, contentEnd), hasNewline: false });
-			break;
-		}
-		const contentEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-		lines.push({ start: pos, end: nl + 1, content: text.slice(pos, contentEnd), hasNewline: true });
-		pos = nl + 1;
-	}
-	return lines;
-}
-
-function countLeadingSpaces(line: string): number {
-	let i = 0;
-	while (i < line.length && line.charCodeAt(i) === 32) i++;
-	return i;
-}
-
-function isBlankLine(line: string): boolean {
-	for (let i = 0; i < line.length; i++) {
-		const ch = line.charCodeAt(i);
-		if (ch !== 32 && ch !== 9) return false;
-	}
-	return true;
-}
-
-function matchFenceOpen(line: string, maxIndent = 3): FenceInfo | null {
-	const indent = countLeadingSpaces(line);
-	if (indent > maxIndent || indent >= line.length) return null;
-	const first = line.charCodeAt(indent);
-	if (first !== 96 && first !== 126) return null; // ` or ~
-	let end = indent;
-	while (end < line.length && line.charCodeAt(end) === first) end++;
-	const length = end - indent;
-	if (length < 3) return null;
+function parseFenceOpening(raw: string): { char: "`" | "~"; length: number } | null {
+	const match = FENCE_OPEN_RE.exec(raw);
+	if (!match) return null;
+	const marker = match[1]!;
 	// CommonMark §4.5: info string of a backtick fence cannot contain backticks.
-	if (first === 96 && line.indexOf("`", end) !== -1) return null;
-	return { char: first === 96 ? "`" : "~", length };
+	if (marker[0] === "`" && match[2]!.includes("`")) return null;
+	return { char: marker[0] as "`" | "~", length: marker.length };
 }
 
-function isFenceClose(line: string, fence: FenceInfo, maxIndent = 3): boolean {
-	const indent = countLeadingSpaces(line);
-	if (indent > maxIndent || indent >= line.length) return false;
-	const targetCode = fence.char.charCodeAt(0);
-	let i = indent;
-	while (i < line.length && line.charCodeAt(i) === targetCode) i++;
-	if (i - indent < fence.length) return false;
-	while (i < line.length) {
-		const ch = line.charCodeAt(i);
-		if (ch !== 32 && ch !== 9) return false;
-		i++;
+function isFenceClosed(raw: string): boolean {
+	if (raw.indexOf("\n") === -1) return false;
+	const fence = parseFenceOpening(raw);
+	if (!fence) return false;
+	const lastLine = raw.slice(raw.lastIndexOf("\n") + 1).replace(/\r$/, "");
+	const closeMatch = FENCE_CLOSE_RE.exec(lastLine);
+	return closeMatch !== null && closeMatch[1]![0] === fence.char && closeMatch[1]!.length >= fence.length;
+}
+
+function classifyBlockKind(node: RootContent, raw: string): MarkdownBlockKind {
+	switch (node.type) {
+		case "code":
+			return parseFenceOpening(raw) ? "fence" : "paragraph";
+		case "table":
+			return "table";
+		case "list":
+			return "list";
+		case "heading":
+			return "heading";
+		case "blockquote":
+			return "blockquote";
+		case "thematicBreak":
+			return "thematic_break";
+		default:
+			return "paragraph";
 	}
-	return true;
 }
 
-function isAtxHeading(line: string): boolean {
-	const indent = countLeadingSpaces(line);
-	if (indent > 3 || indent >= line.length) return false;
-	let i = indent;
-	while (i < line.length && line.charCodeAt(i) === 35) i++; // #
-	const hashes = i - indent;
-	if (hashes < 1 || hashes > 6) return false;
-	if (i === line.length) return true;
-	const next = line.charCodeAt(i);
-	return next === 32 || next === 9;
-}
+function parseMarkdownBlocks(text: string, baseOffset: number): MarkdownBlock[] {
+	const children = markdownBlockParser.parse(text).children;
+	const blocks: MarkdownBlock[] = [];
+	let prevEnd = 0;
 
-function isSetextUnderline(line: string): boolean {
-	const indent = countLeadingSpaces(line);
-	if (indent > 3 || indent >= line.length) return false;
-	const first = line.charCodeAt(indent);
-	if (first !== 61 && first !== 45) return false; // = or -
-	let i = indent;
-	while (i < line.length && line.charCodeAt(i) === first) i++;
-	while (i < line.length) {
-		const ch = line.charCodeAt(i);
-		if (ch !== 32 && ch !== 9) return false;
-		i++;
-	}
-	return true;
-}
+	for (let i = 0; i < children.length; i++) {
+		const node = children[i]!;
+		const pos = node.position;
+		if (pos?.start.offset === undefined || pos.end.offset === undefined) continue;
 
-function isThematicBreak(line: string): boolean {
-	const indent = countLeadingSpaces(line);
-	if (indent > 3 || indent >= line.length) return false;
-	const first = line.charCodeAt(indent);
-	if (first !== 45 && first !== 42 && first !== 95) return false; // - * _
-	let count = 0;
-	for (let i = indent; i < line.length; i++) {
-		const ch = line.charCodeAt(i);
-		if (ch === first) count++;
-		else if (ch !== 32 && ch !== 9) return false;
-	}
-	return count >= 3;
-}
-
-function isBlockquoteLine(line: string): boolean {
-	const indent = countLeadingSpaces(line);
-	return indent <= 3 && indent < line.length && line.charCodeAt(indent) === 62; // >
-}
-
-function isListItemLine(line: string, allowDeepIndent = false): boolean {
-	const indent = countLeadingSpaces(line);
-	if (!allowDeepIndent && indent > 3) return false;
-	if (indent >= line.length) return false;
-	const ch = line.charCodeAt(indent);
-	// Bullet list: -, *, + followed by space/tab or EOL
-	if (ch === 45 || ch === 42 || ch === 43) {
-		if (indent + 1 === line.length) return true;
-		const after = line.charCodeAt(indent + 1);
-		return after === 32 || after === 9;
-	}
-	// Ordered list: 1-9 digits followed by . or ) then space/tab or EOL
-	if (ch >= 48 && ch <= 57) {
-		let i = indent;
-		while (i < line.length && i - indent < 9) {
-			const c = line.charCodeAt(i);
-			if (c < 48 || c > 57) break;
-			i++;
+		// Preserve leading horizontal indentation on the block's first line so sub-blocks (e.g. indented lists/fences)
+		// keep identical relative indentation when rendered standalone in FrozenMarkdownBlock.
+		let start = pos.start.offset;
+		while (start > prevEnd && (text.charCodeAt(start - 1) === 32 || text.charCodeAt(start - 1) === 9)) {
+			start--;
 		}
-		if (i === indent || i >= line.length) return false;
-		const delim = line.charCodeAt(i);
-		if (delim !== 46 && delim !== 41) return false; // . or )
-		if (i + 1 === line.length) return true;
-		const after = line.charCodeAt(i + 1);
-		return after === 32 || after === 9;
-	}
-	return false;
-}
 
-function countTableDelimiterColumns(line: string): number {
-	const trimmed = line.trim();
-	if (trimmed.length === 0 || !trimmed.includes("|") || !trimmed.includes("-")) return 0;
-	const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
-	if (inner.length === 0) return 0;
-	const cells = inner.split("|");
-	let dashCells = 0;
-	for (const cell of cells) {
-		const c = cell.trim();
-		if (c.length === 0) return 0;
-		let start = 0;
-		let end = c.length;
-		if (c.charCodeAt(start) === 58) start++; // :
-		if (end > start && c.charCodeAt(end - 1) === 58) end--; // :
-		if (end <= start) return 0;
-		for (let i = start; i < end; i++) {
-			if (c.charCodeAt(i) !== 45) return 0; // -
+		let end = pos.end.offset;
+		while (end > start && (text.charCodeAt(end - 1) === 10 || text.charCodeAt(end - 1) === 13)) {
+			end--;
 		}
-		dashCells++;
+
+		const raw = text.slice(start, end);
+		if (raw.length === 0) continue;
+
+		const kind = classifyBlockKind(node, raw);
+		let closed: boolean;
+		if (i < children.length - 1) {
+			closed = true;
+		} else if (kind === "fence") {
+			closed = isFenceClosed(raw);
+		} else if (kind === "heading" || kind === "thematic_break") {
+			closed = text.indexOf("\n", end) !== -1;
+		} else if (kind === "list") {
+			closed = false;
+		} else {
+			closed = BLANK_LINE_RE.test(text.slice(end));
+		}
+
+		blocks.push({
+			kind,
+			raw,
+			startOffset: baseOffset + start,
+			endOffset: baseOffset + end,
+			closed,
+		});
+		prevEnd = pos.end.offset;
 	}
-	return dashCells;
+
+	return blocks;
 }
 
-function isTableDelimiterLine(line: string): boolean {
-	return countTableDelimiterColumns(line) > 0;
+interface SplitCacheEntry {
+	readonly text: string;
+	readonly blocks: readonly MarkdownBlock[];
 }
 
-function isIndentedContinuation(line: string): boolean {
-	if (line.length === 0) return false;
-	return line.charCodeAt(0) === 9 || countLeadingSpaces(line) >= 2;
-}
+const SPLIT_CACHE_MAX = 4;
+const splitCache: SplitCacheEntry[] = [];
 
-function sliceTrimmedBlock(text: string, start: number, end: number): string {
-	let e = end;
-	while (e > start && (text.charCodeAt(e - 1) === 10 || text.charCodeAt(e - 1) === 13)) {
-		e--;
+/**
+ * Returns the largest prefix length `k` of `blocks` whose boundaries cannot be retroactively altered
+ * by appending arbitrary text after `text`: any non-list block separated from the following block by
+ * a blank line is permanently closed under CommonMark + GFM rules.
+ */
+function findSafeFreezeCount(text: string, blocks: readonly MarkdownBlock[]): number {
+	for (let i = blocks.length - 1; i >= 1; i--) {
+		const prev = blocks[i - 1]!;
+		const curr = blocks[i]!;
+		if (prev.kind === "list") continue;
+		if (BLANK_LINE_RE.test(text.slice(prev.endOffset, curr.startOffset))) {
+			return i;
+		}
 	}
-	return text.slice(start, e);
+	return 0;
 }
 
 /**
- * Stateful O(N) block splitter for incremental streaming Markdown.
- * Tracks fenced code blocks (including indented fences inside list items), GFM tables, lists
- * (tight and loose), ATX/setext headings, blockquotes, thematic breaks, and paragraphs so that
- * completed blocks `[0..k-2]` stay referentially frozen while only the tail block `[k-1]` reparses.
+ * AST-backed CommonMark + GFM block splitter for incremental streaming Markdown.
+ * Uses `unified` + `remark-parse` + `remark-gfm` so block boundaries match `ReactMarkdown` 1:1 while
+ * incrementally reusing frozen prefix blocks `[0..k-2]` across monotonic streaming appends.
  */
 export function splitMarkdownBlocks(text: string): MarkdownBlock[] {
 	if (text.length === 0) return [];
-	const lines = scanLines(text);
-	const blocks: MarkdownBlock[] = [];
 
-	let activeFence: FenceInfo | null = null;
-	let listNestedFence: FenceInfo | null = null;
-	let currentKind: MarkdownBlockKind | null = null;
-	let currentStart = 0;
-	let currentEnd = 0;
-	let lastLineStart = 0;
-	let lastLineContent = "";
-
-	const flush = (closed: boolean) => {
-		if (currentKind === null) return;
-		const raw = sliceTrimmedBlock(text, currentStart, currentEnd);
-		if (raw.length > 0) {
-			blocks.push({
-				kind: currentKind,
-				raw,
-				startOffset: currentStart,
-				endOffset: currentEnd,
-				closed,
-			});
+	let prefixIdx = -1;
+	let prefixLen = 0;
+	for (let i = 0; i < splitCache.length; i++) {
+		const entry = splitCache[i]!;
+		if (entry.text === text) {
+			return entry.blocks.slice();
 		}
-		currentKind = null;
-		listNestedFence = null;
-	};
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]!;
-		const content = line.content;
-
-		// 1. Inside a top-level fenced code block: consume until matching closing fence or EOF.
-		if (activeFence !== null) {
-			currentEnd = line.end;
-			if (isFenceClose(content, activeFence)) {
-				flush(true);
-				activeFence = null;
-			}
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
+		if (entry.text.length > prefixLen && entry.text.length < text.length && text.startsWith(entry.text)) {
+			prefixIdx = i;
+			prefixLen = entry.text.length;
 		}
-
-		// 2. Inside a nested fenced code block inside a list item: keep within the list block.
-		if (currentKind === "list" && listNestedFence !== null) {
-			currentEnd = line.end;
-			if (isFenceClose(content, listNestedFence, 16)) {
-				listNestedFence = null;
-			}
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 3. Blank lines terminate most blocks, except loose lists followed by list items / indented continuations.
-		if (isBlankLine(content)) {
-			if (currentKind === "list") {
-				let nextIdx = i + 1;
-				while (nextIdx < lines.length && isBlankLine(lines[nextIdx]!.content)) nextIdx++;
-				if (nextIdx >= lines.length) {
-					// EOF after trailing blank line while streaming: keep list open as the tail block.
-					currentEnd = line.end;
-				} else {
-					const nextLine = lines[nextIdx]!.content;
-					if (isListItemLine(nextLine, true) || isIndentedContinuation(nextLine)) {
-						currentEnd = line.end;
-					} else {
-						flush(true);
-					}
-				}
-			} else if (currentKind !== null) {
-				flush(true);
-			}
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 4. Indented fence opening inside an active list stays part of the list block.
-		if (currentKind === "list" && isIndentedContinuation(content)) {
-			const nested = matchFenceOpen(content, 16);
-			if (nested) {
-				listNestedFence = nested;
-				currentEnd = line.end;
-				lastLineStart = line.start;
-				lastLineContent = content;
-				continue;
-			}
-		}
-
-		// 5. Top-level fenced code block opening.
-		const openedFence = matchFenceOpen(content);
-		if (openedFence) {
-			flush(true);
-			activeFence = openedFence;
-			currentKind = "fence";
-			currentStart = line.start;
-			currentEnd = line.end;
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 6. ATX heading is always its own single-line block.
-		if (isAtxHeading(content)) {
-			flush(true);
-			blocks.push({
-				kind: "heading",
-				raw: content,
-				startOffset: line.start,
-				endOffset: line.end,
-				closed: line.hasNewline,
-			});
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 7. Setext heading underline promotes preceding paragraph into a heading block.
-		if (currentKind === "paragraph" && isSetextUnderline(content)) {
-			currentKind = "heading";
-			currentEnd = line.end;
-			flush(line.hasNewline);
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 8. GFM table delimiter upgrades the preceding pipe-containing line to a table block.
-		if (currentKind === "paragraph" && isTableDelimiterLine(content) && lastLineContent.includes("|")) {
-			if (lastLineStart > currentStart) {
-				const prefixRaw = sliceTrimmedBlock(text, currentStart, lastLineStart);
-				if (prefixRaw.length > 0) {
-					blocks.push({
-						kind: "paragraph",
-						raw: prefixRaw,
-						startOffset: currentStart,
-						endOffset: lastLineStart,
-						closed: true,
-					});
-				}
-				currentStart = lastLineStart;
-			}
-			currentKind = "table";
-			currentEnd = line.end;
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 9. Thematic break (checked after setext heading underline).
-		if (isThematicBreak(content)) {
-			flush(true);
-			blocks.push({
-				kind: "thematic_break",
-				raw: content,
-				startOffset: line.start,
-				endOffset: line.end,
-				closed: line.hasNewline,
-			});
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 10. Blockquote line.
-		if (isBlockquoteLine(content)) {
-			if (currentKind === "blockquote") {
-				currentEnd = line.end;
-			} else {
-				flush(true);
-				currentKind = "blockquote";
-				currentStart = line.start;
-				currentEnd = line.end;
-			}
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 11. List item line.
-		if (isListItemLine(content, currentKind === "list")) {
-			if (currentKind === "list") {
-				currentEnd = line.end;
-			} else {
-				flush(true);
-				currentKind = "list";
-				currentStart = line.start;
-				currentEnd = line.end;
-			}
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 12. Active GFM table row continuation vs termination.
-		if (currentKind === "table") {
-			if (content.includes("|")) {
-				currentEnd = line.end;
-				lastLineStart = line.start;
-				lastLineContent = content;
-				continue;
-			}
-			flush(true);
-		}
-
-		// 13. Indented or lazy continuation inside an active list or blockquote.
-		if (currentKind === "list" || currentKind === "blockquote") {
-			currentEnd = line.end;
-			lastLineStart = line.start;
-			lastLineContent = content;
-			continue;
-		}
-
-		// 14. Ordinary paragraph line.
-		if (currentKind === "paragraph") {
-			currentEnd = line.end;
-		} else {
-			currentKind = "paragraph";
-			currentStart = line.start;
-			currentEnd = line.end;
-		}
-		lastLineStart = line.start;
-		lastLineContent = content;
 	}
 
-	flush(false);
-	return blocks;
+	let blocks: MarkdownBlock[];
+	if (prefixIdx !== -1) {
+		const cached = splitCache[prefixIdx]!;
+		const freezeCount = findSafeFreezeCount(cached.text, cached.blocks);
+		if (freezeCount > 0) {
+			const tailStart = cached.blocks[freezeCount]!.startOffset;
+			blocks = [...cached.blocks.slice(0, freezeCount), ...parseMarkdownBlocks(text.slice(tailStart), tailStart)];
+		} else {
+			blocks = parseMarkdownBlocks(text, 0);
+		}
+		splitCache.splice(prefixIdx, 1);
+	} else {
+		blocks = parseMarkdownBlocks(text, 0);
+	}
+
+	splitCache.unshift({ text, blocks });
+	if (splitCache.length > SPLIT_CACHE_MAX) splitCache.length = SPLIT_CACHE_MAX;
+	return blocks.slice();
 }
 
 export interface SmoothStreamOptions {
@@ -464,19 +196,12 @@ const MIN_CHARS_PER_MS = 0.035;
 const WORD_SNAP_LIMIT = 8;
 const MAX_INVISIBLE_LINK_URL_SKIP = 320;
 
+function isWhitespaceCode(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
 function isWordBoundaryChar(code: number): boolean {
-	return (
-		code === 32 ||
-		code === 9 ||
-		code === 10 ||
-		code === 13 ||
-		code === 44 ||
-		code === 46 ||
-		code === 59 ||
-		code === 58 ||
-		code === 33 ||
-		code === 63
-	);
+	return isWhitespaceCode(code) || code === 44 || code === 46 || code === 59 || code === 58 || code === 33 || code === 63;
 }
 
 /** CJK ideographs, kana, hangul, and full-width CJK punctuation act as natural reveal boundaries. */
@@ -586,10 +311,6 @@ interface InlineMarker {
 	readonly contentStart: number;
 }
 
-function isWhitespaceCode(code: number): boolean {
-	return code === 32 || code === 9 || code === 10 || code === 13;
-}
-
 function isAsciiWordCode(code: number): boolean {
 	return (
 		(code >= 48 && code <= 57) || // 0-9
@@ -597,6 +318,13 @@ function isAsciiWordCode(code: number): boolean {
 		(code >= 97 && code <= 122) || // a-z
 		code === 95 // _
 	);
+}
+
+function countTableDelimiterColumns(line: string): number {
+	const inner = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+	if (!inner || !line.includes("|")) return 0;
+	const cells = inner.split("|");
+	return cells.every((cell) => /^:?-+:?$/.test(cell.trim())) ? cells.length : 0;
 }
 
 function countPipeColumns(headerLine: string): number {
@@ -618,28 +346,17 @@ export function healStreamingMarkdownTail(raw: string, kind: MarkdownBlockKind):
 
 	// 1. Unclosed fenced code block: stabilize opening header line and strip partial closing fence ticks.
 	if (kind === "fence") {
-		const firstNl = raw.indexOf("\n");
-		const openingLine = firstNl === -1 ? raw : raw.slice(0, firstNl);
-		const fence = matchFenceOpen(openingLine);
+		const fence = parseFenceOpening(raw);
 		if (!fence) return raw;
+		const firstNl = raw.indexOf("\n");
 		if (firstNl === -1) {
 			// Opening fence info line only (e.g. "```ts"): add newline so CodeBlock frame appears immediately.
 			return `${raw}\n`;
 		}
 		const lastNl = raw.lastIndexOf("\n");
-		const tailLine = raw.slice(lastNl + 1);
-		const trimmedTail = tailLine.trim();
-		if (trimmedTail.length > 0 && trimmedTail.length < fence.length) {
-			let allFenceChar = true;
-			for (let i = 0; i < trimmedTail.length; i++) {
-				if (trimmedTail[i] !== fence.char) {
-					allFenceChar = false;
-					break;
-				}
-			}
-			if (allFenceChar && countLeadingSpaces(tailLine) <= 3) {
-				return raw.slice(0, lastNl);
-			}
+		const partialClose = FENCE_PARTIAL_CLOSE_RE.exec(raw.slice(lastNl + 1).replace(/\r$/, ""));
+		if (partialClose && partialClose[1]![0] === fence.char && partialClose[1]!.length < fence.length) {
+			return raw.slice(0, lastNl).replace(/\r$/, "");
 		}
 		return raw;
 	}
@@ -782,9 +499,7 @@ export function healStreamingMarkdownTail(raw: string, kind: MarkdownBlockKind):
 						const looksLikeFile =
 							partialUrl.startsWith("file:") ||
 							(partialUrl.length > 0 && "file://".startsWith(partialUrl) && Boolean(parseInlineFileRef(label)));
-						const syntheticHref = looksLikeFile
-							? `pika-streaming-file://${encodeURIComponent(label)}`
-							: "pika-streaming-link://pending";
+						const syntheticHref = looksLikeFile ? `pika-streaming-file://${encodeURIComponent(label)}` : "pika-streaming-link://pending";
 						pendingLinkPatch = { replaceFrom: i, replacement: `[${label}](${syntheticHref})` };
 					}
 					break;
@@ -865,6 +580,10 @@ export function healStreamingMarkdownTail(raw: string, kind: MarkdownBlockKind):
 	}
 
 	return out;
+}
+
+function nowMs(): number {
+	return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
 function readReducedMotion(): boolean {
@@ -973,7 +692,7 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 		}
 
 		if (!streaming && drainStartRef.current === null) {
-			drainStartRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+			drainStartRef.current = nowMs();
 		} else if (streaming) {
 			drainStartRef.current = null;
 		}
@@ -994,7 +713,7 @@ export function useSmoothStreamText(targetText: string, options: SmoothStreamOpt
 				return;
 			}
 
-			const now = Number.isFinite(timestamp) ? timestamp : typeof performance !== "undefined" ? performance.now() : Date.now();
+			const now = Number.isFinite(timestamp) ? timestamp : nowMs();
 			const dtMs = lastTimeRef.current !== null ? Math.min(50, Math.max(4, now - lastTimeRef.current)) : FRAME_UNIT_MS;
 			lastTimeRef.current = now;
 
@@ -1123,7 +842,7 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 	const lastIdx = blocks.length - 1;
 	const tailBlock = lastIdx >= 0 ? blocks[lastIdx] : undefined;
 	const healedTailSource = useMemo(
-		() => (streaming && tailBlock ? healStreamingMarkdownTail(tailBlock.raw, tailBlock.kind) : tailBlock?.raw ?? ""),
+		() => (streaming && tailBlock ? healStreamingMarkdownTail(tailBlock.raw, tailBlock.kind) : (tailBlock?.raw ?? "")),
 		[streaming, tailBlock],
 	);
 	const showInlineCursor = showCursor && streaming && blocks.length > 0;

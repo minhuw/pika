@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useContext, useState } from "react";
 import { readBasePath, withBase } from "../../../lib/base";
 import { readLocal, writeLocal } from "../../../lib/storage";
 import { CHART_EFFORTS, TIER_META, type ChartEffort, type ServiceTier } from "./types";
@@ -133,8 +134,9 @@ interface CachedCatalogRecord {
 	catalog: ModelCatalogResponse;
 }
 
+export const MODEL_CATALOG_QUERY_KEY = ["model-catalog"] as const;
+
 let memoryCache: CachedCatalogRecord | null = null;
-let inflightFetch: Promise<ModelCatalogResponse> | null = null;
 
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
 
@@ -194,6 +196,7 @@ function persistCatalog(record: CachedCatalogRecord): void {
 export function getCachedModelCatalog(nowMs = Date.now()): {
 	catalog: ModelCatalogResponse;
 	stale: boolean;
+	cachedAt?: number;
 	etag?: string;
 	source: "cache" | "seed";
 } {
@@ -202,6 +205,7 @@ export function getCachedModelCatalog(nowMs = Date.now()): {
 		return {
 			catalog: persisted.catalog,
 			stale: nowMs - persisted.cachedAt >= MODEL_CATALOG_SWR_MS,
+			cachedAt: persisted.cachedAt,
 			...(persisted.etag ? { etag: persisted.etag } : {}),
 			source: "cache",
 		};
@@ -220,55 +224,64 @@ export async function fetchModelCatalog(options?: {
 		return { catalog: current.catalog, source: "cache" };
 	}
 
-	const doFetch = async (): Promise<ModelCatalogResponse> => {
-		const fetchFn = options?.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
-		if (!fetchFn) return current.catalog;
-		const url = withBase(typeof document !== "undefined" ? readBasePath() : "/", "/api/v1/model-catalog");
-		const headers: Record<string, string> = { Accept: "application/json", ...(current.etag ? { "If-None-Match": current.etag } : {}) };
-		try {
-			const res = await fetchFn(url, { method: "GET", headers, credentials: "same-origin" });
-			if (res.status === 304) {
-				persistCatalog({ ...(current.etag ? { etag: current.etag } : {}), cachedAt: nowMs, catalog: current.catalog });
-				return current.catalog;
-			}
-			if (!res.ok) return current.catalog;
-			const body: unknown = await res.json();
-			if (!isValidCatalogResponse(body)) return current.catalog;
-			const etag = res.headers?.get?.("etag") ?? undefined;
-			persistCatalog({ ...(etag ? { etag } : {}), cachedAt: nowMs, catalog: body });
-			return body;
-		} catch {
-			return current.catalog;
-		}
-	};
+	const fetchFn = options?.fetchImpl ?? (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
+	if (!fetchFn) return { catalog: current.catalog, source: current.source };
 
-	const catalog = options?.fetchImpl
-		? await doFetch()
-		: await (inflightFetch ??= doFetch().finally(() => {
-				inflightFetch = null;
-			}));
-	return { catalog, source: catalog === current.catalog ? current.source : "network" };
+	const url = withBase(typeof document !== "undefined" ? readBasePath() : "/", "/api/v1/model-catalog");
+	const headers: Record<string, string> = { Accept: "application/json", ...(current.etag ? { "If-None-Match": current.etag } : {}) };
+	try {
+		const res = await fetchFn(url, { method: "GET", headers, credentials: "same-origin" });
+		if (res.status === 304) {
+			persistCatalog({ ...(current.etag ? { etag: current.etag } : {}), cachedAt: nowMs, catalog: current.catalog });
+			return { catalog: current.catalog, source: current.source };
+		}
+		if (!res.ok) return { catalog: current.catalog, source: current.source };
+		const body: unknown = await res.json();
+		if (!isValidCatalogResponse(body)) return { catalog: current.catalog, source: current.source };
+		const etag = res.headers?.get?.("etag") ?? undefined;
+		persistCatalog({ ...(etag ? { etag } : {}), cachedAt: nowMs, catalog: body });
+		return { catalog: body, source: "network" };
+	} catch {
+		return { catalog: current.catalog, source: current.source };
+	}
 }
 
 export function resetModelCatalogCacheForTests(): void {
 	memoryCache = null;
-	inflightFetch = null;
 }
 
 export function useModelCatalog(enabled = true): ModelCatalogResponse {
-	const [catalog, setCatalog] = useState<ModelCatalogResponse>(() => getCachedModelCatalog().catalog);
-	useEffect(() => {
-		if (!enabled) return;
-		const current = getCachedModelCatalog();
-		setCatalog(current.catalog);
-		if (!current.stale) return;
-		let cancelled = false;
-		void fetchModelCatalog().then((res) => !cancelled && setCatalog(res.catalog));
-		return () => {
-			cancelled = true;
-		};
-	}, [enabled]);
-	return catalog;
+	const contextClient = useContext(QueryClientContext);
+	const [fallbackClient] = useState(() =>
+		contextClient
+			? undefined
+			: new QueryClient({
+					defaultOptions: {
+						queries: {
+							retry: false,
+							refetchOnWindowFocus: false,
+						},
+					},
+				}),
+	);
+	const queryClient = contextClient ?? fallbackClient!;
+
+	const query = useQuery(
+		{
+			queryKey: MODEL_CATALOG_QUERY_KEY,
+			queryFn: async (): Promise<ModelCatalogResponse> => (await fetchModelCatalog()).catalog,
+			enabled,
+			staleTime: MODEL_CATALOG_SWR_MS,
+			gcTime: contextClient ? MODEL_CATALOG_MAX_AGE_MS : Number.POSITIVE_INFINITY,
+			retry: false,
+			refetchOnWindowFocus: false,
+			initialData: () => getCachedModelCatalog().catalog,
+			initialDataUpdatedAt: () => getCachedModelCatalog().cachedAt ?? 0,
+		},
+		queryClient,
+	);
+
+	return query.data;
 }
 
 const normalizeId = (raw: string) =>

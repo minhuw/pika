@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { PointTag, StyleColorTag } from "@gkoreli/ghostty-vt-js";
 import { encodeLine, LineDecoder, PROTOCOL_VERSION, type Checkout, type Snapshot, type TerminalInfo } from "@pika/protocol/protocol";
 import { BIN, cli, Inbox, outputAfter, ROOT, Screen, settle, socketClient, tempHome, tempWorkspace, until } from "./support.ts";
 
@@ -78,10 +79,17 @@ describe("pika-node daemon over the unix socket", () => {
             return screenA.seq === restored.seq && (await screenA.text()) === (await restored.text());
         }, 10_000, "reattached screen matches");
         // The snapshot restores colours, not only text.
-        const cell = restored.terminal.buffer.active;
-        const row = [...Array(restored.terminal.rows).keys()].map(y => cell.getLine(cell.viewportY + y)!).find(line => line.translateToString(true).startsWith("green after"))!;
-        expect(row.getCell(0)!.getFgColor()).toBe(2);
-        expect(row.getCell(0)!.isBold()).not.toBe(0);
+        const rowY = restored.lines().findIndex(line => line.startsWith("green after"));
+        expect(rowY).toBeGreaterThanOrEqual(0);
+        const ref = restored.terminal.vt.gridRef({ tag: PointTag.VIEWPORT, x: 0, y: rowY });
+        expect(ref).not.toBeNull();
+        try {
+            const style = ref!.style();
+            expect(style?.fgColor).toEqual({ tag: StyleColorTag.PALETTE, palette: 2 });
+            expect(style?.bold).toBe(true);
+        } finally {
+            ref!.dispose();
+        }
 
         await a.request("term.kill", { terminalId: id, signal: "SIGKILL" });
         const exit = await b2.inbox.waitFor(m => m.type === "term.exit" && m.terminalId === id);
@@ -116,9 +124,9 @@ describe("pika-node daemon over the unix socket", () => {
             }, 15_000, `query replies in ${id}`);
             const text = (await a.request<Attached>("term.attach", { terminalId: id })).snapshot.data + outputAfter(a.inbox, id);
             const replies = JSON.parse(/REPLIES=("(?:[^"\\]|\\.)*")/.exec(text)![1]!) as string;
-            expect(replies.match(/\x1b\[\?1;2c/g)).toHaveLength(1);
+            expect(replies.match(/\x1b\[\?62;22c/g)).toHaveLength(1);
             expect(replies.match(/\x1b\[\d+;\d+R/g)).toHaveLength(1);
-            expect(replies.replace(/\x1b\[\?1;2c|\x1b\[\d+;\d+R/g, "")).toBe("");
+            expect(replies.replace(/\x1b\[\?62;22c|\x1b\[\d+;\d+R/g, "")).toBe("");
         }
         a.close();
         b.close();

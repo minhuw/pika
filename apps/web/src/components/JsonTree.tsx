@@ -1,4 +1,6 @@
+import { ChevronRight } from "lucide-react";
 import { useState } from "react";
+import { UI_ICON_STROKE } from "./icons";
 import { cx } from "./ui";
 
 const CHILD_PAGE = 100;
@@ -12,20 +14,13 @@ function preview(value: unknown): string {
 
 function Chevron({ open }: { open: boolean }) {
 	return (
-		<svg
-			width={13}
-			height={13}
-			viewBox="0 0 16 16"
-			fill="none"
-			stroke="currentColor"
-			strokeWidth="1.4"
-			strokeLinecap="round"
-			strokeLinejoin="round"
+		<ChevronRight
+			size={13}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
 			aria-hidden="true"
 			className={cx("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-		>
-			<path d="M6 4.25 9.75 8 6 11.75" />
-		</svg>
+		/>
 	);
 }
 
@@ -37,7 +32,11 @@ function Scalar({ value }: { value: unknown }) {
 			<span className="hljs-string [overflow-wrap:anywhere] whitespace-pre-wrap">
 				"{long && !full ? `${value.slice(0, STRING_PREVIEW)}…` : value}"
 				{long && (
-					<button type="button" onClick={() => setFull(!full)} className="ml-1 rounded-sm px-1 font-sans text-[12px] text-muted hover:bg-hover hover:text-ink">
+					<button
+						type="button"
+						onClick={() => setFull(!full)}
+						className="ml-1 rounded-sm px-1 font-sans text-[12px] text-muted hover:bg-hover hover:text-ink"
+					>
 						{full ? "less" : `${value.length.toLocaleString("en-US")} chars`}
 					</button>
 				)}
@@ -104,7 +103,10 @@ function Node({ name, value, depth, defaultOpen }: { name?: string; value: unkno
 /** Collapsible JSON viewer; children render only when their parent is open. */
 export function JsonTree({ value, className }: { value: unknown; className?: string }) {
 	return (
-		<div className={cx("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-[12.5px] leading-[1.5]", className)} data-json-tree="">
+		<div
+			className={cx("mono overflow-x-auto rounded-sm border border-line bg-code px-2.5 py-2 text-[12.5px] leading-[1.5]", className)}
+			data-json-tree=""
+		>
 			<Node value={value} depth={0} defaultOpen />
 		</div>
 	);

@@ -18,11 +18,9 @@
 	"dependencies": {
 		"@earendil-works/pi-ai": "catalog:",
 		"@earendil-works/pi-coding-agent": "catalog:",
+		"@gkoreli/ghostty-vt-js": "catalog:",
 		"@pika/agent-modules": "workspace:*",
 		"@pika/protocol": "workspace:*",
-		"@xterm/addon-serialize": "0.14.0",
-		"@xterm/addon-unicode-graphemes": "catalog:",
-		"@xterm/headless": "6.0.0",
 		"node-pty": "^1.1.0",
 		"ws": "catalog:"
 	},

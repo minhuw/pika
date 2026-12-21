@@ -1,10 +1,30 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState, useSyncExternalStore } from "react";
+import {
+	createColumnHelper,
+	createSortedRowModel,
+	metaHelper,
+	rowSortingFeature,
+	type SortDirection,
+	type SortingState,
+	sortFn_basic,
+	sortFn_text,
+	tableFeatures,
+	useTable,
+} from "@tanstack/react-table";
+import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useApi } from "../lib/api";
 import { formatCost, formatCount, formatDateTime } from "../lib/format";
-import type { TelemetryLatencySummary, TelemetryProvenance, TelemetryReport } from "../lib/types";
+import type {
+	TelemetryAnomalyRow,
+	TelemetryLatencySummary,
+	TelemetryProvenance,
+	TelemetryQueryTagRow,
+	TelemetryReport,
+} from "../lib/types";
 import { NodeDiagnosticsModal } from "../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
+import { UI_ICON_STROKE } from "./icons";
 import { BUTTON, cx, ErrorState, Pill, Skeleton } from "./ui";
 
 const EMPTY_SNAP = { status: "loading" as const, nodes: [] };
@@ -37,12 +57,462 @@ function ProvenanceBadge({ provenance }: { provenance: TelemetryProvenance }) {
 			title={`Unit: ${provenance.unit}, Observer: ${provenance.observer}, Quality: ${provenance.quality}`}
 		>
 			<Pill tone={tone}>{provenance.quality}</Pill>
-			<span className="font-mono text-[10.5px]">
+			<span className="font-mono text-[11px]">
 				{provenance.unit} · {provenance.observer}
 			</span>
 		</span>
 	);
 }
+
+function SortGlyph({ sorted }: { sorted: false | SortDirection }) {
+	if (sorted === "asc") {
+		return <ArrowUp size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />;
+	}
+	if (sorted === "desc") {
+		return <ArrowDown size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth className="shrink-0 text-ink" aria-hidden="true" />;
+	}
+	return (
+		<ArrowUpDown
+			size={11}
+			strokeWidth={UI_ICON_STROKE}
+			absoluteStrokeWidth
+			className="shrink-0 text-subtle opacity-0 transition-opacity group-hover/th:opacity-60"
+			aria-hidden="true"
+		/>
+	);
+}
+
+interface SystemColumnMeta {
+	headerClassName?: string;
+	cellClassName?: string;
+	align?: "left" | "right";
+}
+
+// =========================================================================
+// 1. DO SQLite QueryTag Breakdown Table
+// =========================================================================
+
+interface QueryTagEntry {
+	tag: string;
+	rowsRead: number;
+	rowsWritten: number;
+	vmSteps: number;
+}
+
+const queryTagFeatures = tableFeatures({
+	rowSortingFeature,
+	sortedRowModel: createSortedRowModel(),
+	tableMeta: metaHelper<{ maxQueryRows: number }>(),
+	columnMeta: metaHelper<SystemColumnMeta>(),
+});
+
+const queryTagColumnHelper = createColumnHelper<typeof queryTagFeatures, QueryTagEntry>();
+
+const QUERY_TAG_COLUMNS = queryTagColumnHelper.columns([
+	queryTagColumnHelper.accessor("tag", {
+		header: "QueryTag",
+		sortFn: sortFn_text,
+		sortDescFirst: false,
+		meta: { cellClassName: "font-mono text-ink" },
+	}),
+	queryTagColumnHelper.accessor("rowsRead", {
+		header: "Rows Read",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum" },
+		cell: ({ getValue }) => formatCount(getValue()),
+	}),
+	queryTagColumnHelper.accessor("rowsWritten", {
+		header: "Rows Written",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum text-muted" },
+		cell: ({ getValue }) => formatCount(getValue()),
+	}),
+	queryTagColumnHelper.accessor("vmSteps", {
+		header: "VM Steps",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum text-muted" },
+		cell: ({ getValue }) => formatCount(getValue()),
+	}),
+	queryTagColumnHelper.display({
+		id: "share",
+		header: "Share",
+		meta: { headerClassName: "w-32" },
+		cell: ({ row, table }) => {
+			const maxQueryRows = table.options.meta?.maxQueryRows ?? 1;
+			return (
+				<div className="h-2 w-full overflow-hidden rounded-full bg-soft">
+					<div className="h-full bg-accent" style={{ width: `${Math.max(2, (row.original.rowsRead / maxQueryRows) * 100)}%` }} />
+				</div>
+			);
+		},
+	}),
+]);
+
+function QueryTagsTable({ queryTags }: { queryTags: Record<string, TelemetryQueryTagRow> }) {
+	"use no memo";
+	const [sorting, setSorting] = useState<SortingState>([{ id: "rowsRead", desc: true }]);
+
+	const data = useMemo<QueryTagEntry[]>(
+		() =>
+			Object.entries(queryTags).map(([tag, row]) => ({
+				tag,
+				rowsRead: row.rowsRead,
+				rowsWritten: row.rowsWritten,
+				vmSteps: row.vmSteps,
+			})),
+		[queryTags],
+	);
+
+	const maxQueryRows = useMemo(() => Math.max(1, ...data.map((row) => row.rowsRead)), [data]);
+
+	const table = useTable({
+		features: queryTagFeatures,
+		data,
+		columns: QUERY_TAG_COLUMNS,
+		getRowId: (row) => row.tag,
+		enableMultiSort: false,
+		enableSortingRemoval: false,
+		meta: { maxQueryRows },
+		state: { sorting },
+		onSortingChange: setSorting,
+	});
+
+	return (
+		<div className="mt-3 overflow-x-auto">
+			<table className="w-full border-collapse text-[12px]">
+				<thead>
+					{table.getHeaderGroups().map((headerGroup) => (
+						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
+							{headerGroup.headers.map((header) => {
+								const meta = header.column.columnDef.meta;
+								const sorted = header.column.getIsSorted();
+								const isRight = meta?.align === "right";
+								return (
+									<th
+										key={header.id}
+										scope="col"
+										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
+										className={cx("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
+									>
+										{header.column.getCanSort() ? (
+											<button
+												type="button"
+												onClick={header.column.getToggleSortingHandler()}
+												className={cx(
+													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+													isRight && "flex-row-reverse",
+													sorted && "font-semibold text-ink",
+												)}
+											>
+												<table.FlexRender header={header} />
+												<SortGlyph sorted={sorted} />
+											</button>
+										) : (
+											<table.FlexRender header={header} />
+										)}
+									</th>
+								);
+							})}
+						</tr>
+					))}
+				</thead>
+				<tbody>
+					{table.getRowModel().rows.map((row) => (
+						<tr key={row.id} className="border-b border-line last:border-b-0">
+							{row.getAllCells().map((cell) => (
+								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+									<table.FlexRender cell={cell} />
+								</td>
+							))}
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+	);
+}
+
+// =========================================================================
+// 2. Stage Latencies Table
+// =========================================================================
+
+interface LatencyStageRow {
+	stage: string;
+	count: number;
+	p50Ms: number;
+	p95Ms: number;
+	p99Ms: number;
+}
+
+const latencyFeatures = tableFeatures({
+	rowSortingFeature,
+	sortedRowModel: createSortedRowModel(),
+	columnMeta: metaHelper<SystemColumnMeta>(),
+});
+
+const latencyColumnHelper = createColumnHelper<typeof latencyFeatures, LatencyStageRow>();
+
+const LATENCY_COLUMNS = latencyColumnHelper.columns([
+	latencyColumnHelper.accessor("stage", {
+		header: "Stage",
+		sortFn: sortFn_text,
+		sortDescFirst: false,
+		meta: { cellClassName: "font-mono text-ink" },
+	}),
+	latencyColumnHelper.accessor("count", {
+		header: "Samples",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum" },
+		cell: ({ getValue }) => formatCount(getValue()),
+	}),
+	latencyColumnHelper.accessor("p50Ms", {
+		header: "p50",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum" },
+		cell: ({ getValue }) => `${getValue().toFixed(1)} ms`,
+	}),
+	latencyColumnHelper.accessor("p95Ms", {
+		header: "p95",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum" },
+		cell: ({ getValue }) => `${getValue().toFixed(1)} ms`,
+	}),
+	latencyColumnHelper.accessor("p99Ms", {
+		header: "p99",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { align: "right", cellClassName: "text-right font-mono tnum" },
+		cell: ({ getValue }) => `${getValue().toFixed(1)} ms`,
+	}),
+]);
+
+function StageLatenciesTable({ latency }: { latency: TelemetryReport["latency"] }) {
+	"use no memo";
+	const [sorting, setSorting] = useState<SortingState>([]);
+
+	const data = useMemo<LatencyStageRow[]>(() => {
+		const entries: Array<[string, TelemetryLatencySummary]> = [
+			["trace_owner_ms", latency.traceOwnerMs],
+			["trace_public_ms", latency.tracePublicMs],
+			["search_total_ms", latency.searchTotalMs],
+			["search_collect_ms", latency.searchCollectMs],
+			["search_project_ms", latency.searchProjectMs],
+			["ingest_stage_r2_ms", latency.ingestStageR2Ms],
+			["node_session_rehydrate_ms", latency.nodeSessionRehydrateMs],
+		];
+		return entries.map(([stage, summary]) => ({
+			stage,
+			count: summary.count,
+			p50Ms: summary.p50Ms,
+			p95Ms: summary.p95Ms,
+			p99Ms: summary.p99Ms,
+		}));
+	}, [latency]);
+
+	const table = useTable({
+		features: latencyFeatures,
+		data,
+		columns: LATENCY_COLUMNS,
+		getRowId: (row) => row.stage,
+		enableMultiSort: false,
+		enableSortingRemoval: true,
+		state: { sorting },
+		onSortingChange: setSorting,
+	});
+
+	return (
+		<div className="mt-3 overflow-x-auto">
+			<table className="w-full border-collapse text-[12px]">
+				<thead>
+					{table.getHeaderGroups().map((headerGroup) => (
+						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
+							{headerGroup.headers.map((header) => {
+								const meta = header.column.columnDef.meta;
+								const sorted = header.column.getIsSorted();
+								const isRight = meta?.align === "right";
+								return (
+									<th
+										key={header.id}
+										scope="col"
+										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
+										className={cx("px-2 py-1.5 font-medium", isRight && "text-right", meta?.headerClassName)}
+									>
+										<button
+											type="button"
+											onClick={header.column.getToggleSortingHandler()}
+											className={cx(
+												"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+												isRight && "flex-row-reverse",
+												sorted && "font-semibold text-ink",
+											)}
+										>
+											<table.FlexRender header={header} />
+											<SortGlyph sorted={sorted} />
+										</button>
+									</th>
+								);
+							})}
+						</tr>
+					))}
+				</thead>
+				<tbody>
+					{table.getRowModel().rows.map((row) => (
+						<tr key={row.id} className="border-b border-line last:border-b-0">
+							{row.getAllCells().map((cell) => (
+								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+									<table.FlexRender cell={cell} />
+								</td>
+							))}
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+	);
+}
+
+// =========================================================================
+// 3. Recent Anomalies Table
+// =========================================================================
+
+const anomalyFeatures = tableFeatures({
+	rowSortingFeature,
+	sortedRowModel: createSortedRowModel(),
+	columnMeta: metaHelper<SystemColumnMeta>(),
+});
+
+const anomalyColumnHelper = createColumnHelper<typeof anomalyFeatures, TelemetryAnomalyRow>();
+
+function formatAnomalyDetails(row: TelemetryAnomalyRow): string {
+	return (
+		[
+			row.detail.status !== undefined ? `status=${row.detail.status}` : null,
+			row.detail.wall_ms !== undefined ? `wall=${row.detail.wall_ms}ms` : null,
+			row.detail.rows_read !== undefined ? `rows=${row.detail.rows_read}` : null,
+			row.detail.code ? `code=${row.detail.code}` : null,
+		]
+			.filter(Boolean)
+			.join(" · ") || "—"
+	);
+}
+
+const ANOMALY_COLUMNS = anomalyColumnHelper.columns([
+	anomalyColumnHelper.accessor("atMs", {
+		header: "Time",
+		sortFn: sortFn_basic,
+		sortDescFirst: true,
+		meta: { cellClassName: "whitespace-nowrap text-muted tnum" },
+		cell: ({ getValue }) => formatDateTime(new Date(getValue()).toISOString()),
+	}),
+	anomalyColumnHelper.accessor("kind", {
+		header: "Kind",
+		sortFn: sortFn_text,
+		sortDescFirst: false,
+		cell: ({ getValue }) => {
+			const kind = getValue();
+			return <Pill tone={kind.includes("5xx") || kind.includes("503") || kind.includes("error") ? "red" : "yellow"}>{kind}</Pill>;
+		},
+	}),
+	anomalyColumnHelper.accessor("entry", {
+		header: "Entry",
+		sortFn: sortFn_text,
+		sortDescFirst: false,
+		meta: { cellClassName: "font-mono text-ink" },
+	}),
+	anomalyColumnHelper.display({
+		id: "details",
+		header: "Details",
+		meta: { cellClassName: "font-mono text-[11px] text-muted" },
+		cell: ({ row }) => formatAnomalyDetails(row.original),
+	}),
+	anomalyColumnHelper.accessor((row) => row.detail.req_id ?? undefined, {
+		id: "reqId",
+		header: "Request ID",
+		sortFn: sortFn_text,
+		sortDescFirst: false,
+		sortUndefined: "last",
+		meta: { cellClassName: "font-mono text-[11px] text-muted" },
+		cell: ({ getValue }) => getValue() ?? "—",
+	}),
+]);
+
+function RecentAnomaliesTable({ anomalies }: { anomalies: TelemetryAnomalyRow[] }) {
+	"use no memo";
+	const [sorting, setSorting] = useState<SortingState>([]);
+
+	const table = useTable({
+		features: anomalyFeatures,
+		data: anomalies,
+		columns: ANOMALY_COLUMNS,
+		getRowId: (row) => String(row.seq),
+		enableMultiSort: false,
+		enableSortingRemoval: true,
+		state: { sorting },
+		onSortingChange: setSorting,
+	});
+
+	return (
+		<div className="mt-3 overflow-x-auto">
+			<table className="w-full border-collapse text-[12px]">
+				<thead>
+					{table.getHeaderGroups().map((headerGroup) => (
+						<tr key={headerGroup.id} className="border-b border-line-strong text-left text-muted">
+							{headerGroup.headers.map((header) => {
+								const meta = header.column.columnDef.meta;
+								const sorted = header.column.getIsSorted();
+								return (
+									<th
+										key={header.id}
+										scope="col"
+										aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : undefined}
+										className={cx("px-2 py-1.5 font-medium", meta?.headerClassName)}
+									>
+										{header.column.getCanSort() ? (
+											<button
+												type="button"
+												onClick={header.column.getToggleSortingHandler()}
+												className={cx(
+													"group/th -mx-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-sm px-1 whitespace-nowrap hover:text-ink",
+													sorted && "font-semibold text-ink",
+												)}
+											>
+												<table.FlexRender header={header} />
+												<SortGlyph sorted={sorted} />
+											</button>
+										) : (
+											<table.FlexRender header={header} />
+										)}
+									</th>
+								);
+							})}
+						</tr>
+					))}
+				</thead>
+				<tbody>
+					{table.getRowModel().rows.map((row) => (
+						<tr key={row.id} className="border-b border-line last:border-b-0">
+							{row.getAllCells().map((cell) => (
+								<td key={cell.id} className={cx("px-2 py-1.5", cell.column.columnDef.meta?.cellClassName)}>
+									<table.FlexRender cell={cell} />
+								</td>
+							))}
+						</tr>
+					))}
+				</tbody>
+			</table>
+		</div>
+	);
+}
+
+// =========================================================================
+// Main SystemCostView
+// =========================================================================
 
 export interface SystemCostViewProps {
 	days: 7 | 30 | 90;
@@ -63,7 +533,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 
 	if (telemetry.isPending) {
 		return (
-			<div className="mt-6 space-y-4" aria-busy="true" aria-label="Loading system telemetry">
+			<div className="mt-6 space-y-4" role="status" aria-busy="true" aria-label="Loading system telemetry">
 				<Skeleton className="h-28 w-full" />
 				<Skeleton className="h-44 w-full" />
 			</div>
@@ -81,15 +551,15 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 	const data: TelemetryReport = telemetry.data;
 	const readyNodes = snapshot.nodes.filter((item) => item.link.kind === "ready");
 	const cap = data.storage.doSqlite;
-	const capWarn =
-		cap.warn ||
-		cap.dbSizeBytes >= 7_000_000_000 ||
-		(cap.projectedDaysTo10Gb !== null && cap.projectedDaysTo10Gb < 90);
+	const capWarn = cap.warn || cap.dbSizeBytes >= 7_000_000_000 || (cap.projectedDaysTo10Gb !== null && cap.projectedDaysTo10Gb < 90);
 	const capPct = Math.min(100, Math.max(0, cap.pctOf10Gb));
 	const totalTableRows = Object.values(cap.tableRows).reduce((sum, count) => sum + count, 0);
 
-	const queryTagEntries = Object.entries(data.compute.queryTags).sort((a, b) => b[1].rowsRead - a[1].rowsRead);
-	const maxQueryRows = Math.max(1, ...queryTagEntries.map(([, row]) => row.rowsRead));
+	const queryTagValues = Object.values(data.compute.queryTags);
+	const topQueryTag = queryTagValues.reduce<TelemetryQueryTagRow | undefined>(
+		(best, row) => (!best || row.rowsRead > best.rowsRead ? row : best),
+		undefined,
+	);
 	const committed = data.storage.committedR2;
 	const reconciled = data.storage.reconciledR2;
 	const ratios = data.storage.ratios;
@@ -100,19 +570,9 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 	const totalWakes = wakes.wsClient + wakes.wsNode + wakes.wsRelay + wakes.httpIngest + wakes.httpQuery + wakes.alarmGc + wakes.alarmWs;
 	const cost = data.costEstimate;
 
-	const latencyRows: Array<{ stage: string; summary: TelemetryLatencySummary }> = [
-		{ stage: "trace_owner_ms", summary: data.latency.traceOwnerMs },
-		{ stage: "trace_public_ms", summary: data.latency.tracePublicMs },
-		{ stage: "search_total_ms", summary: data.latency.searchTotalMs },
-		{ stage: "search_collect_ms", summary: data.latency.searchCollectMs },
-		{ stage: "search_project_ms", summary: data.latency.searchProjectMs },
-		{ stage: "ingest_stage_r2_ms", summary: data.latency.ingestStageR2Ms },
-		{ stage: "node_session_rehydrate_ms", summary: data.latency.nodeSessionRehydrateMs },
-	];
-
 	return (
 		<div className="mt-6 space-y-6" data-system-cost-view="">
-			<div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-muted">
+			<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
 				<span>
 					Window: <strong className="text-ink">{data.days} days</strong> · Generated{" "}
 					<span className="font-mono">{formatDateTime(new Date(data.generatedAtMs).toISOString())}</span>
@@ -129,7 +589,12 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 							Node Diagnostics · {node.info.name}
 						</button>
 					))}
-					<button type="button" className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")} disabled={telemetry.isFetching} onClick={() => void telemetry.refetch()}>
+					<button
+						type="button"
+						className={cx(BUTTON.quiet, "h-7 px-2 text-[12px]")}
+						disabled={telemetry.isFetching}
+						onClick={() => void telemetry.refetch()}
+					>
 						{telemetry.isFetching ? "Refreshing…" : "Refresh"}
 					</button>
 				</div>
@@ -170,7 +635,9 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 						<h2 className="text-[15px] font-semibold">R2 Storage &amp; Efficiency Ratios</h2>
 						<p className="text-[12px] text-muted">
 							Committed logical bytes vs reconciled physical bucket bytes
-							{reconciled.reconciledAtMs ? ` (as_of ${formatDateTime(new Date(reconciled.reconciledAtMs).toISOString())})` : " (reconciliation pending)"}
+							{reconciled.reconciledAtMs
+								? ` (as_of ${formatDateTime(new Date(reconciled.reconciledAtMs).toISOString())})`
+								: " (reconciliation pending)"}
 						</p>
 					</div>
 					<div className="flex flex-wrap items-center gap-2">
@@ -179,7 +646,11 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					</div>
 				</div>
 				<div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
-					<MetricTile label="Committed Logical" value={formatBytes(committed.totalBytes)} sub={`raw JSONL: ${formatBytes(committed.rawJsonlBytes)}`} />
+					<MetricTile
+						label="Committed Logical"
+						value={formatBytes(committed.totalBytes)}
+						sub={`raw JSONL: ${formatBytes(committed.rawJsonlBytes)}`}
+					/>
 					<MetricTile
 						label="Reconciled Physical"
 						value={formatBytes(reconciled.physicalR2Bytes)}
@@ -200,39 +671,12 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 			<section className="rounded-md border border-line bg-raised p-4" data-query-tags-section="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
 					<h2 className="text-[15px] font-semibold">DO SQLite QueryTag Breakdown</h2>
-					{queryTagEntries[0] && <ProvenanceBadge provenance={queryTagEntries[0][1].provenance} />}
+					{topQueryTag && <ProvenanceBadge provenance={topQueryTag.provenance} />}
 				</div>
-				{queryTagEntries.length === 0 ? (
-					<p className="mt-2 text-[12.5px] text-muted">No QueryTag samples recorded in this window.</p>
+				{queryTagValues.length === 0 ? (
+					<p className="mt-2 text-[12px] text-muted">No QueryTag samples recorded in this window.</p>
 				) : (
-					<div className="mt-3 overflow-x-auto">
-						<table className="w-full border-collapse text-[12.5px]">
-							<thead>
-								<tr className="border-b border-line-strong text-left text-muted">
-									<th className="px-2 py-1.5">QueryTag</th>
-									<th className="px-2 py-1.5 text-right">Rows Read</th>
-									<th className="px-2 py-1.5 text-right">Rows Written</th>
-									<th className="px-2 py-1.5 text-right">VM Steps</th>
-									<th className="px-2 py-1.5 w-32">Share</th>
-								</tr>
-							</thead>
-							<tbody>
-								{queryTagEntries.map(([tag, row]) => (
-									<tr key={tag} className="border-b border-line last:border-b-0">
-										<td className="px-2 py-1.5 font-mono text-ink">{tag}</td>
-										<td className="px-2 py-1.5 text-right font-mono">{formatCount(row.rowsRead)}</td>
-										<td className="px-2 py-1.5 text-right font-mono text-muted">{formatCount(row.rowsWritten)}</td>
-										<td className="px-2 py-1.5 text-right font-mono text-muted">{formatCount(row.vmSteps)}</td>
-										<td className="px-2 py-1.5">
-											<div className="h-2 w-full overflow-hidden rounded-full bg-soft">
-												<div className="h-full bg-accent" style={{ width: `${Math.max(2, (row.rowsRead / maxQueryRows) * 100)}%` }} />
-											</div>
-										</td>
-									</tr>
-								))}
-							</tbody>
-						</table>
-					</div>
+					<QueryTagsTable queryTags={data.compute.queryTags} />
 				)}
 			</section>
 
@@ -279,30 +723,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					<h2 className="text-[15px] font-semibold">Stage Latencies</h2>
 					<ProvenanceBadge provenance={{ unit: "ms", observer: "worker_do", quality: "exact" }} />
 				</div>
-				<div className="mt-3 overflow-x-auto">
-					<table className="w-full border-collapse text-[12.5px]">
-						<thead>
-							<tr className="border-b border-line-strong text-left text-muted">
-								<th className="px-2 py-1.5">Stage</th>
-								<th className="px-2 py-1.5 text-right">Samples</th>
-								<th className="px-2 py-1.5 text-right">p50</th>
-								<th className="px-2 py-1.5 text-right">p95</th>
-								<th className="px-2 py-1.5 text-right">p99</th>
-							</tr>
-						</thead>
-						<tbody>
-							{latencyRows.map(({ stage, summary }) => (
-								<tr key={stage} className="border-b border-line last:border-b-0">
-									<td className="px-2 py-1.5 font-mono text-ink">{stage}</td>
-									<td className="px-2 py-1.5 text-right font-mono">{formatCount(summary.count)}</td>
-									<td className="px-2 py-1.5 text-right font-mono">{summary.p50Ms.toFixed(1)} ms</td>
-									<td className="px-2 py-1.5 text-right font-mono">{summary.p95Ms.toFixed(1)} ms</td>
-									<td className="px-2 py-1.5 text-right font-mono">{summary.p99Ms.toFixed(1)} ms</td>
-								</tr>
-							))}
-						</tbody>
-					</table>
-				</div>
+				<StageLatenciesTable latency={data.latency} />
 			</section>
 
 			{/* Gross (and gated Net) Cloudflare USD Cost Estimator */}
@@ -318,13 +739,13 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 				</div>
 				<div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
 					<div className="rounded-sm border border-line bg-page p-3" data-gross-usd-card="">
-						<div className="text-[11.5px] text-muted">Gross Estimated USD</div>
+						<div className="text-[12px] text-muted">Gross Estimated USD</div>
 						<div className="mt-1 font-mono text-[20px] font-semibold text-ink">{formatCost(cost.grossUsd)}</div>
 						<div className="mt-0.5 text-[11px] text-muted">Before free-tier allowances</div>
 					</div>
 					{cost.netUsdEnabled === true && cost.netUsd !== null && (
 						<div className="rounded-sm border border-accent/50 bg-accent-soft/20 p-3" data-net-usd-card="">
-							<div className="text-[11.5px] text-muted">Net Billable USD</div>
+							<div className="text-[12px] text-muted">Net Billable USD</div>
 							<div className="mt-1 font-mono text-[20px] font-semibold text-ink">{formatCost(cost.netUsd)}</div>
 							<div className="mt-0.5 text-[11px] text-muted">Reconciled billing cycle</div>
 						</div>
@@ -338,7 +759,7 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					))}
 				</div>
 				{!cost.netUsdEnabled && (
-					<div className="mt-2.5 text-[11.5px] text-subtle">
+					<div className="mt-2.5 text-[12px] text-subtle">
 						Net billable USD cards remain gated off until one full billing cycle is reconciled against Cloudflare invoices.
 					</div>
 				)}
@@ -350,45 +771,9 @@ export function SystemCostView({ days }: SystemCostViewProps) {
 					<h2 className="text-[15px] font-semibold">Recent Anomalies ({data.anomalies.length})</h2>
 				</div>
 				{data.anomalies.length === 0 ? (
-					<p className="mt-2 text-[12.5px] text-muted">No anomalies recorded in this window.</p>
+					<p className="mt-2 text-[12px] text-muted">No anomalies recorded in this window.</p>
 				) : (
-					<div className="mt-3 overflow-x-auto">
-						<table className="w-full border-collapse text-[12.5px]">
-							<thead>
-								<tr className="border-b border-line-strong text-left text-muted">
-									<th className="px-2 py-1.5">Time</th>
-									<th className="px-2 py-1.5">Kind</th>
-									<th className="px-2 py-1.5">Entry</th>
-									<th className="px-2 py-1.5">Details</th>
-									<th className="px-2 py-1.5">Request ID</th>
-								</tr>
-							</thead>
-							<tbody>
-								{data.anomalies.map((row) => (
-									<tr key={row.seq} className="border-b border-line last:border-b-0">
-										<td className="px-2 py-1.5 whitespace-nowrap text-muted">{formatDateTime(new Date(row.atMs).toISOString())}</td>
-										<td className="px-2 py-1.5">
-											<Pill tone={row.kind.includes("5xx") || row.kind.includes("503") || row.kind.includes("error") ? "red" : "yellow"}>
-												{row.kind}
-											</Pill>
-										</td>
-										<td className="px-2 py-1.5 font-mono text-ink">{row.entry}</td>
-										<td className="px-2 py-1.5 font-mono text-[11.5px] text-muted">
-											{[
-												row.detail.status !== undefined ? `status=${row.detail.status}` : null,
-												row.detail.wall_ms !== undefined ? `wall=${row.detail.wall_ms}ms` : null,
-												row.detail.rows_read !== undefined ? `rows=${row.detail.rows_read}` : null,
-												row.detail.code ? `code=${row.detail.code}` : null,
-											]
-												.filter(Boolean)
-												.join(" · ") || "—"}
-										</td>
-										<td className="px-2 py-1.5 font-mono text-[11px] text-muted">{row.detail.req_id ?? "—"}</td>
-									</tr>
-								))}
-							</tbody>
-						</table>
-					</div>
+					<RecentAnomaliesTable anomalies={data.anomalies} />
 				)}
 			</section>
 

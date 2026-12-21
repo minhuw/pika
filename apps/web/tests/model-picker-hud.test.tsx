@@ -207,6 +207,12 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 		expect(popover.querySelector("[data-pareto-frontier-line]")).not.toBeNull();
 
 		click(popover, "[data-axis-dropdown-btn]");
+		const axisMenu = q(popover, "[data-axis-dropdown-menu]");
+		fireEvent.keyDown(axisMenu, { key: "Escape" });
+		expect(popover.querySelector("[data-axis-dropdown-menu]")).toBeNull();
+		expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull();
+
+		click(popover, "[data-axis-dropdown-btn]");
 		click(popover, "[data-axis-opt='speed']");
 		expect(attr(popover, "[data-model-chart-svg]", "data-chart-mode")).toBe("speed");
 
@@ -341,6 +347,8 @@ describe("ModelPickerPopover interactive Model Intelligence UX", () => {
 			const matchedRow = q(popover, "[data-model-row='magpie/deepseek-flash']");
 			const unmatchedRow = q(popover, "[data-model-row='magpie/deepseek-r1-custom']");
 
+			// Flush Base UI Combobox's mount-time rAF scrollIntoView for the equipped selection before testing hover.
+			advance(20);
 			scrollSpy.mockClear();
 			fireEvent.mouseEnter(matchedRow, { clientX: 120, clientY: 220 });
 			advance(100);

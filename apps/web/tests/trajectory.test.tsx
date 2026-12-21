@@ -103,16 +103,23 @@ describe("trajectory ledger", () => {
 		expectText(pane.textContent, [], ["fold a turn"]);
 		expectText(q("[data-trajectory]")?.textContent, [], ["Drag to filter"]);
 		const help = q("[data-ledger-help]")!;
-		const tip = within(help).getByRole("tooltip");
 		const button = within(help).getByRole("button", { name: "Keyboard shortcuts and colors" });
-		expect(button.getAttribute("aria-describedby")).toBe(tip.id);
-		expectText(tip.textContent, ["filter the timeline by time", "fold a turn", "Model call", "Error"]);
+		expect(q("#ledger-help")).toBeNull();
 		click(shell);
 		expect([pane.dataset.inspectorPane, pane.className.includes("min-[1200px]:hidden")]).toEqual(["shown", false]);
 		fireEvent.keyDown(document.body, { key: "?" });
 		expect(document.activeElement).toBe(button);
+		const tip = await waitFor(() => {
+			const el = q("#ledger-help");
+			if (!el) throw new Error("Missing #ledger-help");
+			return el;
+		});
+		expect(tip.getAttribute("role")).toBe("tooltip");
+		expect(button.getAttribute("aria-describedby")).toBe(tip.id);
+		expectText(tip.textContent, ["filter the timeline by time", "fold a turn", "Model call", "Error"]);
 		fireEvent.keyDown(button, { key: "Escape" });
 		expect([document.activeElement !== button, selected(), pane.dataset.inspectorPane]).toEqual([true, row("[data-kind='shell']"), "shown"]);
+		await waitFor(() => expect(q("#ledger-help")).toBeNull());
 	});
 
 	it("names a model call by its bare model and leaves the provider out of its input", async () => {

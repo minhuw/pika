@@ -297,7 +297,7 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		expect(bezel.querySelector("[data-hud-cost]")?.textContent).toBe("$0.080");
 
 		fireEvent.click(bezel.querySelector("[data-hud-telemetry-trigger]")!);
-		fireEvent.click(bezel.querySelector("[data-hud-compact-btn]")!);
+		fireEvent.click(document.querySelector("[data-hud-compact-btn]")!);
 		expect(onCommand).toHaveBeenCalledWith("n1", "conv-hud", { type: "compact" });
 		activeView.unmount();
 	});
@@ -305,10 +305,10 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 	it("shows immediate Compacting… tactile state in ContextTelemetryTrigger and dedups Compact & FloatingHighlightsCard Stop clicks", () => {
 		const onCompact = vi.fn();
 		const bezelEl = (compacting: boolean) => (
-			<ContextTelemetryTrigger contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }} onCompact={onCompact} compacting={compacting} activePopover={null} onActivePopoverChange={() => {}} />
+			<ContextTelemetryTrigger contextUsage={{ tokens: 120_000, contextWindow: 200_000, percent: 60 }} onCompact={onCompact} compacting={compacting} activePopover="context" onActivePopoverChange={() => {}} />
 		);
-		const { container, rerender } = render(bezelEl(false));
-		const compactBtn = container.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
+		const { rerender } = render(bezelEl(false));
+		const compactBtn = document.querySelector<HTMLButtonElement>("[data-hud-compact-btn]")!;
 		expect(compactBtn.textContent).toContain("Compact");
 		expect(compactBtn.disabled).toBe(false);
 		fireEvent.click(compactBtn);
@@ -317,7 +317,7 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		rerender(bezelEl(true));
 		expect(compactBtn.textContent).toContain("Compacting…");
 		expect(compactBtn.disabled).toBe(true);
-		expect(container.querySelector("[data-hud-context-compacting]")).not.toBeNull();
+		expect(document.querySelector("[data-hud-context-compacting]")).not.toBeNull();
 		fireEvent.click(compactBtn);
 		expect(onCompact).toHaveBeenCalledTimes(1);
 

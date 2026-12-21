@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PikaApi } from "../src/lib/api";
 import type { AgentThreadState, NodeView } from "../src/nodes/client";
@@ -42,6 +42,12 @@ const waitForEl = <T extends Element = HTMLElement>(sel: string, root: ParentNod
 		if (!el) throw new Error(`Missing element: ${sel}`);
 		return el;
 	});
+const pickSelect = async (trigger: HTMLElement, optionLabel: string) => {
+	fireEvent.click(trigger);
+	const option = await screen.findByRole("option", { name: optionLabel });
+	fireEvent.pointerDown(option);
+	fireEvent.click(option);
+};
 
 const NOW_MS = Date.now() - 60_000;
 const EXPIRES_MS = Date.now() + 86_400_000;
@@ -435,7 +441,8 @@ describe("BotsSidebar & NewBotDialog", () => {
 		const dialog = await waitForEl("[data-new-bot-dialog]");
 		fireEvent.change(q<HTMLInputElement>("[data-new-bot-name]", dialog)!, { target: { value: "QA Triage Bot" } });
 		expect(q<HTMLInputElement>("[data-new-bot-slug]", dialog)?.value).toBe("qa-triage-bot");
-		expect(q<HTMLSelectElement>("[data-new-bot-permission]", dialog)?.value).toBe("propose-only");
+		expect(q("[data-new-bot-host]", dialog)?.textContent).toContain("mac-studio (online)");
+		expect(q("[data-new-bot-permission]", dialog)?.textContent).toContain("Propose only");
 		fireEvent.change(q<HTMLTextAreaElement>("[data-new-bot-purpose]", dialog)!, { target: { value: "Triage nightly flake logs." } });
 		fireEvent.click(q("[data-new-bot-submit]", dialog)!);
 
@@ -501,13 +508,19 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(props.onTriggerRun).toHaveBeenCalledWith("bot_1", { automationId: "auto_1", triggerKind: "cron" }));
 
 		fireEvent.click(q("[data-add-automation]")!);
+		expect(q("[data-automation-trigger]")?.textContent).toContain("Cron");
+		expect(q("[data-automation-permission]")?.textContent).toContain("Bot default (Propose only)");
+		await pickSelect(q("[data-automation-permission]")!, "Read only");
+		expect(q("[data-automation-permission]")?.textContent).toContain("Read only");
+		await pickSelect(q("[data-automation-permission]")!, "Bot default (Propose only)");
+		expect(q("[data-automation-permission]")?.textContent).toContain("Bot default (Propose only)");
 		fireEvent.change(q<HTMLInputElement>("[data-automation-name]")!, { target: { value: "Hourly audit" } });
 		fireEvent.change(q<HTMLTextAreaElement>("[data-automation-prompt]")!, { target: { value: "Audit open PRs." } });
 		fireEvent.click(q("[data-automation-save]")!);
 		await waitFor(() =>
 			expect(props.onCreateAutomation).toHaveBeenCalledWith(
 				"bot_1",
-				expect.objectContaining({ name: "Hourly audit", prompt: "Audit open PRs.", triggerKind: "cron" }),
+				expect.objectContaining({ name: "Hourly audit", prompt: "Audit open PRs.", triggerKind: "cron", permissionMode: null }),
 			),
 		);
 
@@ -522,6 +535,12 @@ describe("BotsCanvas 4-tab workspace", () => {
 
 		// Create new signed webhook -> reveals one-time raw secret with warning
 		fireEvent.click(q("[data-add-webhook]")!);
+		expect(q("[data-webhook-provider]")?.textContent).toContain("Generic (HMAC-SHA256)");
+		expect(q("[data-webhook-automation]")?.textContent).toContain("None (direct webhook run)");
+		await pickSelect(q("[data-webhook-automation]")!, "Morning CI sweep");
+		expect(q("[data-webhook-automation]")?.textContent).toContain("Morning CI sweep");
+		await pickSelect(q("[data-webhook-automation]")!, "None (direct webhook run)");
+		expect(q("[data-webhook-automation]")?.textContent).toContain("None (direct webhook run)");
 		fireEvent.change(q<HTMLInputElement>("[data-webhook-name]")!, { target: { value: "Buildkite" } });
 		fireEvent.click(q("[data-webhook-save]")!);
 		const reveal = await waitForEl("[data-webhook-secret-reveal]");
@@ -552,9 +571,14 @@ describe("BotsCanvas 4-tab workspace", () => {
 		fireEvent.click(q("[data-undo-memory]")!);
 		await waitFor(() => expect(props.onUndoMemory).toHaveBeenCalledWith("bot_1"));
 
-		fireEvent.change(q<HTMLSelectElement>("[data-bot-settings-permission]")!, { target: { value: "read-only" } });
+		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Medium");
+		await pickSelect(q("[data-bot-settings-permission]")!, "Read only");
+		await pickSelect(q("[data-bot-settings-thinking]")!, "Model default");
+		expect(q("[data-bot-settings-thinking]")?.textContent).toContain("Model default");
 		fireEvent.click(q("[data-save-bot-settings]")!);
-		await waitFor(() => expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", expect.objectContaining({ permissionMode: "read-only" })));
+		await waitFor(() =>
+			expect(props.onUpdateBot).toHaveBeenCalledWith("bot_1", expect.objectContaining({ permissionMode: "read-only", defaultThinking: null })),
+		);
 
 		fireEvent.click(q("[data-delete-bot]")!);
 		const dialog = await waitForEl("[data-delete-bot-dialog]");

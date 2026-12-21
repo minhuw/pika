@@ -6,6 +6,7 @@ import { JsonTree } from "../components/JsonTree";
 import { Markdown } from "../components/Markdown";
 import { modelTextClass } from "../components/ModelName";
 import { Callout, cx, ErrorState, SkeletonLines, Toggle } from "../components/ui";
+import { Tabs, TabsList, TabsTab } from "../components/ui-shadcn/tabs";
 import { ContextView } from "../context/ContextDrawer";
 import { useApi } from "../lib/api";
 import { formatCount, formatDateTime, plural, totalTokens, type CostScale } from "../lib/format";
@@ -628,27 +629,22 @@ export const Inspector = forwardRef<HTMLDivElement, InspectorProps>(function Ins
 			{/* Shared 40px top header bar + 28px tab bar aligned with Ledger's FilterBar and ColumnHeader. */}
 			{headerParts?.bar}
 			{tabs.length > 0 && !preview && (
-				<div role="tablist" aria-label="Record details" className="flex h-7 shrink-0 items-center gap-4 border-b border-line bg-sidebar/60 px-4">
-					{tabs.map((name) => (
-						<button
-							key={name}
-							type="button"
-							role="tab"
-							aria-selected={name === current}
-							onClick={() => onTab(name)}
-							className={cx(
-								"relative h-full text-[12px] font-medium transition-colors duration-150",
-								name === current ? "text-ink" : "text-muted hover:text-ink",
-							)}
-							data-tab-button={name}
-						>
-							{TAB_LABELS[name]}
-							{name === current && (
-								<span aria-hidden="true" className="absolute inset-x-0 bottom-[-1px] h-[2px] rounded-t-[1px]" style={{ background: accent ? familyColor(accent) : "var(--color-accent)" }} />
-							)}
-						</button>
-					))}
-				</div>
+				<Tabs
+					value={current}
+					onValueChange={(value) => {
+						if (typeof value === "string") onTab(value as InspectorTab);
+					}}
+					className="shrink-0"
+					style={{ "--tab-accent": accent ? familyColor(accent) : "var(--color-accent)" } as CSSProperties}
+				>
+					<TabsList variant="underline" aria-label="Record details">
+						{tabs.map((name) => (
+							<TabsTab key={name} value={name} data-tab-button={name}>
+								{TAB_LABELS[name]}
+							</TabsTab>
+						))}
+					</TabsList>
+				</Tabs>
 			)}
 			{target && hasSubMeta && (
 				<div className="shrink-0 space-y-1.5 border-b border-line/75 bg-page px-4 py-2">

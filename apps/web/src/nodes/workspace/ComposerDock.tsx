@@ -520,7 +520,7 @@ export function ComposerDock({
 	);
 
 	useEffect(() => {
-		if (activePopover === null || (compact && activePopover === "model")) return;
+		if (activePopover !== "model" || compact || dockNarrow) return;
 		const onPointerDown = (event: MouseEvent) => {
 			if (!dockWrapRef.current?.contains(event.target as Node)) {
 				modelHover.cancelOpen();
@@ -530,7 +530,7 @@ export function ComposerDock({
 		};
 		document.addEventListener("mousedown", onPointerDown);
 		return () => document.removeEventListener("mousedown", onPointerDown);
-	}, [activePopover, compact, modelHover]);
+	}, [activePopover, compact, dockNarrow, modelHover]);
 
 	const setDraft = (next: string) => {
 		if (controlledValue === undefined) setLocalDraft(next);

@@ -1,7 +1,6 @@
 /** Test helpers: temporary node homes, an inner-protocol client over the daemon socket, and a headless screen. */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,13 +17,11 @@ import {
 } from "@pika/protocol/protocol";
 import { Daemon, type DaemonOptions, type Peer } from "../src/daemon.ts";
 import { asNodeError } from "../src/errors.ts";
+import { GhosttyHeadless } from "../src/ghostty.ts";
 import { openNodeDb, runInTransaction } from "../src/node-db.ts";
 import { ensureDirs, paths, type Paths } from "../src/paths.ts";
 import { saveConfig, type Config } from "../src/store.ts";
 import { applyWidths } from "../src/widths.ts";
-
-const require = createRequire(import.meta.url);
-const { Terminal } = require("@xterm/headless") as typeof import("@xterm/headless");
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const BIN = join(ROOT, "bin", "pika-node");
@@ -145,10 +142,10 @@ export async function socketClient(p: Paths): Promise<InnerClient & { socket: So
 
 /** A client-side screen: a snapshot, then `term.output` from `outputSequence + 1`, as the web UI does. */
 export class Screen {
-    terminal: InstanceType<typeof Terminal>;
+    terminal: GhosttyHeadless;
     seq: number;
     constructor(snapshot: Snapshot) {
-        this.terminal = new Terminal({ cols: snapshot.cols, rows: snapshot.rows, scrollback: 1_000, allowProposedApi: true });
+        this.terminal = new GhosttyHeadless({ cols: snapshot.cols, rows: snapshot.rows, scrollback: 1_000 });
         applyWidths(this.terminal);
         this.terminal.write(snapshot.data);
         this.seq = snapshot.outputSequence;
@@ -164,12 +161,26 @@ export class Screen {
         }
     }
     /** The visible rows, trailing spaces trimmed. */
-    async text(): Promise<string> {
-        await new Promise<void>(resolve => this.terminal.write("", resolve));
-        const buffer = this.terminal.buffer.active;
+    lines(): string[] {
+        this.terminal.vt.update();
         const rows: string[] = [];
-        for (let y = 0; y < this.terminal.rows; y++) rows.push(buffer.getLine(buffer.viewportY + y)?.translateToString(true) ?? "");
-        return rows.join("\n").replace(/\n+$/, "");
+        for (let y = 0; y < this.terminal.rows; y++) {
+            const cells = this.terminal.vt.renderState.getRow(y) ?? [];
+            const graphemes = this.terminal.vt.renderState.getRowGraphemes(y);
+            let line = "";
+            for (let x = 0; x < cells.length; x++) {
+                const cell = cells[x]!;
+                if (cell.width === 0) continue;
+                if (cell.graphemeLen > 0) line += graphemes[x] ?? String.fromCodePoint(cell.codepoint);
+                else line += cell.codepoint ? String.fromCodePoint(cell.codepoint) : " ";
+            }
+            rows.push(line.trimEnd());
+        }
+        return rows;
+    }
+    /** The visible rows, trailing spaces trimmed. */
+    async text(): Promise<string> {
+        return this.lines().join("\n").replace(/\n+$/, "");
     }
     dispose(): void { this.terminal.dispose(); }
 }

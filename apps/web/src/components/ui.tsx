@@ -1,23 +1,34 @@
 /**
  * Minimal Pika-specific UI compositions built on top of `components/ui-shadcn/` (shadcn/ui Base UI flavour).
  */
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Icon, type IconName } from "./icons";
+import { ChevronRight } from "lucide-react";
+import { type ReactNode, type RefObject, useId, useRef, useState } from "react";
+import { Icon, type IconName, UI_ICON_STROKE } from "./icons";
 import { Badge } from "./ui-shadcn/badge";
 import { Button, buttonVariants } from "./ui-shadcn/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "./ui-shadcn/collapsible";
-import { Dialog as ShadcnDialog, DialogContent, DialogFooter, DialogTitle } from "./ui-shadcn/dialog";
+import { DialogContent, DialogFooter, DialogTitle, Dialog as ShadcnDialog } from "./ui-shadcn/dialog";
 import { Skeleton } from "./ui-shadcn/skeleton";
 import { Switch } from "./ui-shadcn/switch";
 import { ToggleGroup, ToggleGroupItem } from "./ui-shadcn/toggle-group";
 import { cn } from "./ui-shadcn/utils";
 
-export { Skeleton, Switch };
 export { cn as cx } from "./ui-shadcn/utils";
+export { Skeleton, Switch };
 
 export type Tone = "neutral" | "accent" | "red" | "green" | "yellow" | "blue";
 
-export function Pill({ children, tone = "neutral", title, className }: { children: ReactNode; tone?: Tone; title?: string; className?: string }) {
+export function Pill({
+	children,
+	tone = "neutral",
+	title,
+	className,
+}: {
+	children: ReactNode;
+	tone?: Tone;
+	title?: string;
+	className?: string;
+}) {
 	return (
 		<Badge variant={tone} title={title} className={className}>
 			{children}
@@ -47,11 +58,7 @@ export function Callout({
 }) {
 	const style = CALLOUT_TONES[tone];
 	return (
-		<div
-			role={tone === "red" ? "alert" : "note"}
-			className={cn("flex gap-3 rounded-md px-4 py-3", style.box)}
-			data-callout={tone}
-		>
+		<div role={tone === "red" ? "alert" : "note"} className={cn("flex gap-3 rounded-md px-4 py-3", style.box)} data-callout={tone}>
 			<Icon name={icon ?? style.icon} className={cn("mt-0.5 shrink-0", style.iconTone)} />
 			<div className="min-w-0 flex-1">
 				{title && <div className={cn("font-medium", style.titleTone)}>{title}</div>}
@@ -88,25 +95,15 @@ export function Toggle({
 	return (
 		<Collapsible open={open} onOpenChange={handleOpenChange} className={className}>
 			<CollapsibleTrigger
-				className={cn(
-					"-mx-1 flex max-w-full items-center gap-1.5 rounded-sm px-1 text-left hover:bg-hover",
-					labelClassName,
-				)}
+				className={cn("-mx-1 flex max-w-full items-center gap-1.5 rounded-sm px-1 text-left hover:bg-hover", labelClassName)}
 			>
-				<svg
-					width="12"
-					height="12"
-					viewBox="0 0 16 16"
-					fill="none"
-					stroke="currentColor"
-					strokeWidth={1.4}
-					strokeLinecap="round"
-					strokeLinejoin="round"
+				<ChevronRight
+					size={12}
+					strokeWidth={UI_ICON_STROKE}
+					absoluteStrokeWidth
 					aria-hidden="true"
 					className={cn("shrink-0 text-muted transition-transform duration-150", open && "rotate-90")}
-				>
-					<path d="M6 4.25 9.75 8 6 11.75" />
-				</svg>
+				/>
 				<span className="min-w-0 truncate">{label}</span>
 			</CollapsibleTrigger>
 			<CollapsiblePanel className="mt-1 pl-[18px]">{children}</CollapsiblePanel>
@@ -140,9 +137,7 @@ export function Properties({ items }: { items: Property[] }) {
 						<Icon name={item.icon} className="shrink-0" />
 						<span className="truncate">{item.label}</span>
 					</dt>
-					<dd className="flex min-h-[34px] min-w-0 flex-wrap items-center gap-1.5 rounded-sm px-2 hover:bg-hover">
-						{item.value}
-					</dd>
+					<dd className="flex min-h-[34px] min-w-0 flex-wrap items-center gap-1.5 rounded-sm px-2 hover:bg-hover">{item.value}</dd>
 				</div>
 			))}
 		</dl>
@@ -247,9 +242,6 @@ export const BUTTON = {
 	quiet: cn("ui-button", buttonVariants({ variant: "ghost", size: "md" })),
 };
 
-const DIALOG_FOCUSABLE =
-	'button:not(:disabled), [href], input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
 /**
  * Modal dialog built on `ui-shadcn/dialog`: traps focus inside, portals into `PortalContainer`, and cancels on Escape
  * or backdrop press unless `locked`.
@@ -273,58 +265,22 @@ export function Dialog({
 	initialFocus?: RefObject<HTMLElement | null>;
 }) {
 	const titleId = useId();
-	const popupRef = useRef<HTMLDivElement | null>(null);
-	const cancel = useRef(onCancel);
-	cancel.current = locked ? () => {} : onCancel;
-
-	const resolveInitialFocus = () => {
-		const popup = popupRef.current;
-		if (!popup) return null;
-		if (initialFocus?.current) return initialFocus.current;
-		if (document.activeElement instanceof HTMLElement && popup.contains(document.activeElement)) {
-			return document.activeElement;
-		}
-		return popup.querySelector<HTMLElement>("[autofocus]") ?? popup.querySelector<HTMLElement>(DIALOG_FOCUSABLE) ?? popup;
-	};
-
-	const setPopup = (node: HTMLDivElement | null) => {
-		popupRef.current = node;
-		if (!node) return;
-		queueMicrotask(() => {
-			if (!node.isConnected) return;
-			resolveInitialFocus()?.focus();
-		});
-	};
-
-	useEffect(() => {
-		const onKeyDown = (event: KeyboardEvent) => {
-			if (event.key !== "Escape" || event.defaultPrevented) return;
-			event.preventDefault();
-			cancel.current();
-		};
-		window.addEventListener("keydown", onKeyDown);
-		return () => window.removeEventListener("keydown", onKeyDown);
-	}, []);
-
 	return (
 		<ShadcnDialog
 			open
 			modal
 			disablePointerDismissal={locked}
-			onOpenChange={(open) => {
-				if (!open && !locked) cancel.current();
+			onOpenChange={(open, details) => {
+				if (open) return;
+				if (locked) {
+					details.cancel();
+					if (details.reason === "escape-key") details.event?.preventDefault();
+					return;
+				}
+				onCancel();
 			}}
 		>
-			<DialogContent
-				ref={setPopup}
-				role="dialog"
-				aria-labelledby={titleId}
-				data-dialog={label}
-				initialFocus={() => resolveInitialFocus() ?? true}
-				onBackdropClick={() => {
-					if (!locked) cancel.current();
-				}}
-			>
+			<DialogContent role="dialog" aria-labelledby={titleId} data-dialog={label} initialFocus={initialFocus}>
 				<DialogTitle id={titleId}>{title}</DialogTitle>
 				{children}
 			</DialogContent>
@@ -356,9 +312,6 @@ export function ConfirmDialog({
 	onCancel: () => void;
 }) {
 	const cancelRef = useRef<HTMLButtonElement>(null);
-	useEffect(() => {
-		cancelRef.current?.focus();
-	}, []);
 	return (
 		<Dialog title={title} onCancel={onCancel} locked={locked} label={label} initialFocus={cancelRef}>
 			<div className="mt-2 text-[13.5px] text-muted">{children}</div>

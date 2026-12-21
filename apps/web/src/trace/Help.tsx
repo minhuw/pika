@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { ShortcutKeys } from "../components/Keycap";
+import { PreviewCard, PreviewCardContent, PreviewCardTrigger } from "../components/ui-shadcn/preview-card";
 import { FAMILIES, FAMILY_LABELS } from "./kinds";
 import { KindBullet } from "./parts";
 
@@ -21,23 +23,29 @@ const KEYS: [string, string][] = [
  * focus, so neither takes room on the page.
  */
 export function LedgerHelp() {
+	const [open, setOpen] = useState(false);
+
 	return (
-		<div className="group relative" data-ledger-help="">
-			<button
-				type="button"
-				className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-[12px] leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-accent focus-visible:text-ink"
-				aria-label="Keyboard shortcuts and colors"
-				aria-describedby="ledger-help"
-			>
-				?
-			</button>
-			{/* The top padding bridges the gap to the button, so the pointer can move into the popover. */}
-			<div
-				id="ledger-help"
-				role="tooltip"
-				className="invisible absolute top-full right-0 z-30 pt-1.5 opacity-0 transition-opacity duration-150 group-focus-within:visible group-focus-within:opacity-100 group-hover:visible group-hover:opacity-100"
-			>
-				<div className="w-[330px] rounded-md border border-line-strong bg-raised px-3.5 py-3 text-[12.5px] text-ink shadow-float">
+		<div className="relative" data-ledger-help="">
+			<PreviewCard open={open} onOpenChange={setOpen}>
+				<PreviewCardTrigger
+					delay={0}
+					closeDelay={150}
+					render={<button type="button" />}
+					aria-label="Keyboard shortcuts and colors"
+					aria-describedby={open ? "ledger-help" : undefined}
+					className="inline-flex size-6 items-center justify-center rounded-sm border border-line bg-raised text-[12px] leading-none font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink focus-visible:border-accent focus-visible:text-ink"
+				>
+					?
+				</PreviewCardTrigger>
+				<PreviewCardContent
+					id="ledger-help"
+					role="tooltip"
+					side="bottom"
+					align="end"
+					sideOffset={6}
+					className="w-[330px] px-3.5 py-3 text-[12px]"
+				>
 					<dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
 						{KEYS.map(([key, what]) => (
 							<div key={key} className="contents">
@@ -60,8 +68,8 @@ export function LedgerHelp() {
 							Error
 						</span>
 					</div>
-				</div>
-			</div>
+				</PreviewCardContent>
+			</PreviewCard>
 		</div>
 	);
 }

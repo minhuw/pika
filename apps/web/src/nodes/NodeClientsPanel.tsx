@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
 import { BUTTON, Callout, cx, Pill } from "../components/ui";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui-shadcn/select";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
 import { displayFingerprint, type ClientKey, type ClientRole, type PendingClient } from "./contract";
+
+const CLIENT_ROLE_ITEMS: readonly { value: ClientRole; label: string }[] = [
+	{ value: "member", label: "member" },
+	{ value: "admin", label: "admin" },
+];
 
 export interface NodeClientsPanelProps {
 	nodeId: string;
@@ -121,17 +127,30 @@ export function NodeClientsPanel({ nodeId, nodeName, client, clientRole }: NodeC
 											<div className="font-mono text-[11px] text-muted">{displayFingerprint(entry.fingerprint)}</div>
 										</div>
 										<div className="flex items-center gap-2">
-											<select
-												aria-label={`Role for ${entry.label}`}
+											<Select
+												items={CLIENT_ROLE_ITEMS}
 												value={roles[entry.fingerprint] ?? "member"}
-												onChange={(event) => setRoles((prev) => ({ ...prev, [entry.fingerprint]: event.target.value as ClientRole }))}
+												onValueChange={(next) => {
+													if (next) setRoles((prev) => ({ ...prev, [entry.fingerprint]: next }));
+												}}
 												disabled={!isAdmin || busy}
-												className="h-7 rounded-sm border border-line-strong bg-page px-2 text-[12px]"
-												data-pending-role={entry.fingerprint}
 											>
-												<option value="member">member</option>
-												<option value="admin">admin</option>
-											</select>
+												<SelectTrigger
+													size="sm"
+													aria-label={`Role for ${entry.label}`}
+													className="w-auto min-w-[96px]"
+													data-pending-role={entry.fingerprint}
+												>
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													{CLIENT_ROLE_ITEMS.map((opt) => (
+														<SelectItem key={opt.value} value={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
 											<button
 												type="button"
 												className={cx(BUTTON.primary, "h-7 px-2.5 text-[12px]")}

@@ -13,6 +13,7 @@ import { Icon } from "../icons";
 import { Callout, cx, Dialog, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "../ui-shadcn/toggle-group";
 
 /**
@@ -214,7 +215,9 @@ export function DirectProvidersSection({
 	initialNodeId?: string;
 	onFeedback?: (message: string) => void;
 }) {
+	const nodeSelectId = useId();
 	const readyNodes = useMemo(() => (workspace?.nodes ?? []).filter((n) => n.link.kind === "ready"), [workspace?.nodes]);
+	const readyNodeItems = useMemo(() => readyNodes.map((node) => ({ value: node.info.id, label: node.info.name })), [readyNodes]);
 	const [open, setOpen] = useState(defaultOpen || Boolean(initialNodeId));
 	const [selectedNodeId, setSelectedNodeId] = useState(() => initialNodeId || readyNodes[0]?.info.id || "");
 
@@ -256,19 +259,32 @@ export function DirectProvidersSection({
 					<>
 						{readyNodes.length > 1 && (
 							<div className="mb-2.5 flex items-center justify-between gap-2">
-								<span className="text-[12px] text-muted">Target node</span>
-								<select
+								<label htmlFor={nodeSelectId} className="text-[12px] text-muted">
+									Target node
+								</label>
+								<Select
+									items={readyNodeItems}
 									value={activeNode.info.id}
-									onChange={(e) => setSelectedNodeId(e.target.value)}
-									aria-label="Select node for direct providers"
-									className="h-7 rounded-[4px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
+									onValueChange={(next) => {
+										if (next) setSelectedNodeId(next);
+									}}
 								>
-									{readyNodes.map((node) => (
-										<option key={node.info.id} value={node.info.id}>
-											{node.info.name}
-										</option>
-									))}
-								</select>
+									<SelectTrigger
+										id={nodeSelectId}
+										size="sm"
+										aria-label="Select node for direct providers"
+										className="w-auto min-w-[140px]"
+									>
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										{readyNodes.map((node) => (
+											<SelectItem key={node.info.id} value={node.info.id}>
+												{node.info.name}
+											</SelectItem>
+										))}
+									</SelectContent>
+								</Select>
 							</div>
 						)}
 						<ModelsPanel

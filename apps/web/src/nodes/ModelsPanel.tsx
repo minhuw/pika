@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/icons";
 import { Callout, cx } from "../components/ui";
 import { Button } from "../components/ui-shadcn/button";
 import { Input } from "../components/ui-shadcn/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../components/ui-shadcn/select";
 import { NodeRequestError } from "./channel";
 import type { NodesClient } from "./client";
 import type { ModelAuthType, ModelLoginEventPayload, ModelLoginPromptSpec, ModelProviderStatus } from "./contract";
@@ -43,6 +44,14 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 	const [login, setLogin] = useState<LoginProgressState | null>(null);
 	const [promptValue, setPromptValue] = useState("");
 	const [busy, setBusy] = useState(false);
+	const promptInputId = useId();
+	const promptSelectItems = useMemo(
+		() =>
+			login?.prompt?.spec.type === "select"
+				? [{ value: "", label: "Choose…" }, ...login.prompt.spec.options.map((opt) => ({ value: opt.id, label: opt.label }))]
+				: [],
+		[login?.prompt?.spec],
+	);
 
 	const loadStatus = useCallback(async () => {
 		setLoading(true);
@@ -273,22 +282,31 @@ export function ModelsPanel({ nodeId, nodeName, client, onChanged, embedded = fa
 								}}
 								data-models-login-prompt={login.prompt.promptId}
 							>
-								<label className="w-full text-[12px] font-medium text-ink">{login.prompt.spec.message}</label>
+								<label htmlFor={promptInputId} className="w-full text-[12px] font-medium text-ink">
+									{login.prompt.spec.message}
+								</label>
 								{login.prompt.spec.type === "select" ? (
-									<select
-										value={promptValue}
-										onChange={(event) => setPromptValue(event.target.value)}
-										className="h-7 rounded-[4px] border border-line-strong bg-raised px-2 text-[12px] text-ink outline-none focus:border-accent"
-									>
-										<option value="">Choose…</option>
-										{login.prompt.spec.options.map((opt) => (
-											<option key={opt.id} value={opt.id}>
-												{opt.label}
-											</option>
-										))}
-									</select>
+									<Select items={promptSelectItems} value={promptValue} onValueChange={(next) => setPromptValue(next ?? "")}>
+										<SelectTrigger
+											id={promptInputId}
+											size="sm"
+											aria-label={login.prompt.spec.message}
+											className="w-auto min-w-[180px]"
+										>
+											<SelectValue />
+										</SelectTrigger>
+										<SelectContent>
+											<SelectItem value="">Choose…</SelectItem>
+											{login.prompt.spec.options.map((opt) => (
+												<SelectItem key={opt.id} value={opt.id}>
+													{opt.label}
+												</SelectItem>
+											))}
+										</SelectContent>
+									</Select>
 								) : (
 									<Input
+										id={promptInputId}
 										type={login.prompt.spec.type === "secret" ? "password" : "text"}
 										value={promptValue}
 										onChange={(event) => setPromptValue(event.target.value)}

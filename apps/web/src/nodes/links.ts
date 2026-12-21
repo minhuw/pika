@@ -27,7 +27,7 @@ export function findPaths(line: string, limit = 32): PathMatch[] {
 		if (found.length >= limit) break;
 		const text = token[0];
 		const start = token.index;
-		// URLs are xterm's to link (or nobody's); flags are not paths.
+		// URLs are the terminal's to link (or nobody's); flags are not paths.
 		if (text.includes("://") || text.startsWith("-") || text.length > MAX_PATH) continue;
 		const located = LOCATION.exec(text);
 		if (located) {

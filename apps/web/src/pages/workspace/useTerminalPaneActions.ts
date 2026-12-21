@@ -250,7 +250,7 @@ export function useTerminalPaneActions(params: {
 		const node = ready.info.id;
 		if (focus.terminalId) {
 			const id = focus.terminalId;
-			return focusWhenShown(() => byData("data-layer-terminal", layerKey(node, id))?.querySelector(".xterm-helper-textarea"));
+			return focusWhenShown(() => byData("data-layer-terminal", layerKey(node, id))?.querySelector("[data-terminal-host] textarea"));
 		}
 		return focusWhenShown(
 			() =>

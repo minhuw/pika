@@ -138,6 +138,18 @@ async fn fetch_asset_url(fetcher: &worker::Fetcher, url: &str) -> Option<(Option
     Some((ct, bytes))
 }
 
+/// Resolves the `Content-Type` header for a static UI asset fetched from Cloudflare Assets.
+/// Always forces `application/wasm` for `.wasm` paths so `WebAssembly.instantiateStreaming`
+/// never rejects an upstream `application/octet-stream` or empty content-type.
+pub fn resolve_asset_content_type(cleaned_path: &str, upstream_ct: Option<String>) -> String {
+    if cleaned_path.to_ascii_lowercase().ends_with(".wasm") {
+        return "application/wasm".to_owned();
+    }
+    upstream_ct
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ui::content_type_for_path(cleaned_path).to_owned())
+}
+
 #[cfg(target_arch = "wasm32")]
 impl ui::AssetFetchBackend for WorkerAssetsBackend {
     fn fetch_asset<'a>(
@@ -156,9 +168,7 @@ impl ui::AssetFetchBackend for WorkerAssetsBackend {
                 resp = fetch_asset_url(&self.0, "https://assets.local/index.html").await;
             }
             let (ct_opt, bytes) = resp?;
-            let content_type = ct_opt
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| ui::content_type_for_path(cleaned).to_owned());
+            let content_type = resolve_asset_content_type(cleaned, ct_opt);
             Some(ui::UiAsset {
                 bytes,
                 content_type,
@@ -2965,7 +2975,7 @@ mod entrypoints {
 
 #[cfg(test)]
 mod response_tests {
-    use super::is_null_body_response;
+    use super::{is_null_body_response, resolve_asset_content_type};
 
     #[test]
     fn null_body_statuses_and_empty_bodies_avoid_streamed_response() {
@@ -2977,5 +2987,36 @@ mod response_tests {
         assert!(!is_null_body_response(200, 1));
         assert!(!is_null_body_response(404, 24));
         assert!(!is_null_body_response(500, 32));
+    }
+
+    #[test]
+    fn wasm_assets_always_resolve_to_application_wasm() {
+        assert_eq!(
+            resolve_asset_content_type(
+                "assets/ghostty-vt.wasm",
+                Some("application/octet-stream".to_owned()),
+            ),
+            "application/wasm"
+        );
+        assert_eq!(
+            resolve_asset_content_type("assets/ghostty-vt.wasm", Some(String::new())),
+            "application/wasm"
+        );
+        assert_eq!(
+            resolve_asset_content_type("assets/ghostty-vt.wasm", None),
+            "application/wasm"
+        );
+        assert_eq!(
+            resolve_asset_content_type("assets/ghostty-vt.WASM", Some("text/plain".to_owned())),
+            "application/wasm"
+        );
+        assert_eq!(
+            resolve_asset_content_type("assets/index.js", Some("text/javascript".to_owned())),
+            "text/javascript"
+        );
+        assert_eq!(
+            resolve_asset_content_type("assets/index.js", Some("   ".to_owned())),
+            "application/javascript; charset=utf-8"
+        );
     }
 }

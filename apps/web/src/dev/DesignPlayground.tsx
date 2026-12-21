@@ -879,7 +879,7 @@ export function DesignPlayground() {
 			if (!stage) return;
 
 			if (studioState === "telemetry") {
-				if (stage.querySelector<HTMLElement>("[data-hud-telemetry-popover][data-open='true']")) return markReady();
+				if (document.querySelector<HTMLElement>("[data-hud-telemetry-popover][data-open='true']")) return markReady();
 				stage.querySelector<HTMLButtonElement>("[data-hud-telemetry-trigger]")?.click();
 			} else if (studioState === "model-unmatched" || studioState === "model-benchmark") {
 				const expectedLayout = studioState === "model-benchmark" ? "split" : "single";

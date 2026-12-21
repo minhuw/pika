@@ -122,7 +122,7 @@ describe("FolderPickerDialog", () => {
 		await findOpt("pika");
 		expect(screen.queryByRole("option", { name: ".git" })).toBeNull();
 
-		const filterInput = screen.getByRole("textbox", { name: "Filter folders" });
+		const filterInput = screen.getByRole("combobox", { name: "Filter folders" });
 		typeIn(filterInput, "pika");
 		expect(screen.getAllByRole("option").map((el) => el.getAttribute("data-folder-option"))).toEqual(["pika", "my-pika"]);
 
@@ -161,7 +161,7 @@ describe("FolderPickerDialog", () => {
 		await findOpt("apps");
 		expectSel("~/Code/pika");
 
-		const filterInput = screen.getByRole("textbox", { name: "Filter folders" });
+		const filterInput = screen.getByRole("combobox", { name: "Filter folders" });
 		key(filterInput, "Backspace");
 		await findOpt("atlas");
 		expectSel("~/Code");
@@ -183,7 +183,7 @@ describe("FolderPickerDialog", () => {
 	it("supports ArrowRight to enter highlighted folder and ArrowUp to clear highlight", async () => {
 		render(pickerEl({ listFolders: makeFakeFs(baseTree) }));
 		await findOpt("pika");
-		const filterInput = screen.getByRole("textbox", { name: "Filter folders" });
+		const filterInput = screen.getByRole("combobox", { name: "Filter folders" });
 		key(filterInput, "ArrowDown");
 		expect(opt("atlas").getAttribute("aria-selected")).toBe("true");
 		key(filterInput, "ArrowUp");

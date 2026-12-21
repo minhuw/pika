@@ -165,7 +165,7 @@ export function buildCspHeader(pikaOrigin?: string | null): string {
 	const wsOrigin = origin ? origin.replace(/^http/i, "ws") : null;
 	return [
 		"default-src 'self'",
-		"script-src 'self'",
+		"script-src 'self' 'wasm-unsafe-eval'",
 		"style-src 'self' 'unsafe-inline'",
 		`img-src ${origin ? `'self' data: blob: ${origin}` : "'self' data: blob:"}`,
 		"media-src 'self' blob:",

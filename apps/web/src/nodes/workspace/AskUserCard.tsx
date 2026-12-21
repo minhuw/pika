@@ -2,6 +2,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Icon } from "../../components/icons";
 import { KeycapGroup, type KeycapToken } from "../../components/Keycap";
 import { cx } from "../../components/ui";
+import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
 import { getDesktopBridge } from "../../lib/desktop";
 import type { AgentUIResponse, AskUserAnswer, AskUserPayload, AskUserQuestion } from "../contract";
 import { IS_MAC } from "../keys";
@@ -352,44 +353,46 @@ export function AskUserCard({
 			)}
 
 			{isMultiQuestion && (
-				<div
-					className="flex items-center gap-1 overflow-x-auto border-b border-line bg-sidebar/35 px-3 py-1.5"
-					role="tablist"
-					aria-label="Questions"
-					data-ask-user-tabs=""
+				<Tabs
+					value={clampedIndex}
+					onValueChange={(value) => {
+						if (typeof value === "number") setActiveIndex(value);
+					}}
 				>
-					{questions.map((q, idx) => {
-						const active = idx === clampedIndex;
-						const answered = isQuestionAnswered(q, drafts[q.id]);
-						return (
-							<button
-								key={q.id}
-								type="button"
-								role="tab"
-								aria-selected={active}
-								disabled={busy}
-								onClick={() => setActiveIndex(idx)}
-								data-ask-user-tab={q.id}
-								data-ask-user-answered={answered ? "true" : "false"}
-								className={cx(
-									"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-[4px] px-2 text-[11px] transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent",
-									active ? "bg-page font-medium text-ink" : "text-muted hover:bg-hover/65 hover:text-ink",
-								)}
-							>
-								<span
-									className={cx(
-										"inline-flex size-3.5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] leading-none tnum",
-										answered ? "bg-green-soft text-green" : "bg-code text-subtle",
-									)}
-									aria-hidden="true"
+					<TabsList
+						variant="bare"
+						activateOnFocus
+						loopFocus={false}
+						aria-label="Questions"
+						data-ask-user-tabs=""
+						className="gap-1 overflow-x-auto border-b border-line bg-sidebar/35 px-3 py-1.5"
+					>
+						{questions.map((q, idx) => {
+							const answered = isQuestionAnswered(q, drafts[q.id]);
+							return (
+								<TabsTab
+									key={q.id}
+									value={idx}
+									disabled={busy}
+									data-ask-user-tab={q.id}
+									data-ask-user-answered={answered ? "true" : "false"}
+									className="h-6 rounded-[4px] px-2 text-[11px] text-muted hover:bg-hover/65 hover:text-ink data-active:bg-page data-active:font-medium data-active:text-ink"
 								>
-									{answered ? <Icon name="check" size={9} /> : idx + 1}
-								</span>
-								<span className="max-w-[140px] truncate">{q.header?.trim() || `Q${idx + 1}`}</span>
-							</button>
-						);
-					})}
-				</div>
+									<span
+										className={cx(
+											"inline-flex size-3.5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] leading-none tnum",
+											answered ? "bg-green-soft text-green" : "bg-code text-subtle",
+										)}
+										aria-hidden="true"
+									>
+										{answered ? <Icon name="check" size={9} /> : idx + 1}
+									</span>
+									<span className="max-w-[140px] truncate">{q.header?.trim() || `Q${idx + 1}`}</span>
+								</TabsTab>
+							);
+						})}
+					</TabsList>
+				</Tabs>
 			)}
 
 			<div className="bg-page px-3.5 py-3" data-ask-user-question={activeQuestion.id}>

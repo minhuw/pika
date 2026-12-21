@@ -1,9 +1,10 @@
+import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { act, render } from "@testing-library/react";
-import { Terminal } from "@xterm/xterm";
 import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import { followFonts, MONO_FONT_FAMILY, SYMBOLS_FONT, type FontSet } from "../src/nodes/fonts";
+import * as ghosttyHelpers from "../src/nodes/ghostty";
 import { TERMINAL_OPTIONS, TerminalView } from "../src/nodes/TerminalView";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
@@ -31,7 +32,7 @@ describe("the symbols font", () => {
 	});
 	it("comes after Google Sans Code and the system monospace fonts in the terminal, before the generic family", () => {
 		const families = TERMINAL_OPTIONS.fontFamily.split(",").map((f) => f.trim());
-		expect([SYMBOLS_FONT, TERMINAL_OPTIONS.fontFamily, TERMINAL_OPTIONS.customGlyphs]).toEqual(["Symbols Nerd Font Mono", MONO_FONT_FAMILY, true]);
+		expect([SYMBOLS_FONT, TERMINAL_OPTIONS.fontFamily]).toEqual(["Symbols Nerd Font Mono", MONO_FONT_FAMILY]);
 		expect([families.slice(0, 3), families.at(-2), families.at(-1)]).toEqual([['"Google Sans Code"', "ui-monospace", '"SF Mono"'], '"Symbols Nerd Font Mono"', "monospace"]);
 	});
 	it("bundles Google Sans and Google Sans Code offline under SIL OFL 1.1", () => {
@@ -98,18 +99,27 @@ describe("followFonts", () => {
 describe("TerminalView fonts", () => {
 	const fonts = new FakeFonts();
 	const channel = { request: () => new Promise(() => {}), notify: () => Promise.resolve(), onEvent: () => () => {} } as unknown as NodeChannel;
-	beforeEach(() => { Object.defineProperty(document, "fonts", { configurable: true, value: fonts }); vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null); });
+	beforeEach(() => {
+		fonts.loaded = false;
+		fonts.loads = [];
+		Object.defineProperty(document, "fonts", { configurable: true, value: fonts });
+	});
 	afterEach(() => { delete (document as { fonts?: unknown }).fonts; });
-	it("opens the terminal after its fonts load and redraws it, not remounts it, for a late face", async () => {
-		const open = vi.spyOn(Terminal.prototype, "open"), clear = vi.spyOn(Terminal.prototype, "clearTextureAtlas");
+	it("opens the terminal after its fonts load and rebuilds its font atlas, not remounts it, for a late face", async () => {
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const rebuild = vi.spyOn(ghosttyHelpers, "rebuildFontAtlas");
 		const view = render(<TerminalView channel={channel} terminal={makeTerminal("t1", { title: "", cwd: "/p", pid: 1, createdAt: 1, argv: ["pi"] })} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
 		expect(open).not.toHaveBeenCalled();
 		await act(() => fonts.finish());
-		expect([open.mock.calls.length, view.container.querySelector("[data-terminal-host] .xterm") !== null]).toEqual([1, true]);
+		expect([
+			open.mock.calls.length,
+			view.container.querySelector("[data-terminal-host] canvas") !== null,
+			view.container.querySelector("[data-terminal-host] textarea") !== null,
+		]).toEqual([1, true, true]);
 		act(() => fonts.loadingDone());
-		expect([clear.mock.calls.length, open.mock.calls.length]).toEqual([1, 1]);
+		expect([rebuild.mock.calls.length, open.mock.calls.length]).toEqual([1, 1]);
 		view.unmount();
 		fonts.loadingDone();
-		expect([clear.mock.calls.length, fonts.listening]).toEqual([1, 0]);
+		expect([rebuild.mock.calls.length, fonts.listening]).toEqual([1, 0]);
 	});
 });

@@ -1,32 +1,28 @@
 /**
- * A terminal's WebGL renderer, held only while the terminal shows. Browsers allow about 16 WebGL contexts per page,
- * so a hidden terminal gives its context back and draws with xterm's DOM renderer until it shows again (Orca does
- * the same before it moves or hides a terminal).
+ * Status tracking for a terminal's paint backend (`@gkoreli/ghostty-vt-js` with `renderer: "auto"`).
+ *
+ * `@gkoreli/ghostty-vt-js` prefers WebGL2, automatically suspends the context while the host has no area or the page
+ * is hidden (`watchHostSurface`), and falls back synchronously to its Canvas 2D renderer if WebGL2 is unavailable or
+ * the browser reclaims the context under Chromium's per-page context limit. This tracker translates the live backend
+ * and visibility state into the `Renderer` union consumed by `SlotRegistry` and the workspace status bar.
  */
 
-/** `webgl`, or why the DOM renderer draws instead (xterm 6 has no canvas renderer). `hidden`: released while hidden. */
+export type RendererBackend = "webgl2" | "webgpu" | "canvas" | undefined;
+
+/** `webgl`, or why the fallback renderer draws instead. `hidden`: suspended while hidden. */
 export type Renderer = "webgl" | "hidden" | "no-webgl" | "webgl-failed" | "context-lost";
 
-export interface WebglLike {
-	onContextLoss(listener: () => void): { dispose(): void } | void;
-	dispose(): void;
-}
-
-export interface RendererHost<A extends WebglLike> {
-	loadAddon(addon: A): void;
-}
-
-export class WebglRenderer<A extends WebglLike = WebglLike> {
-	#host: RendererHost<A>;
-	#make: () => A;
-	#addon: A | undefined;
+export class RendererTracker {
+	readonly #available: boolean;
+	readonly #onState: (state: Renderer) => void;
 	#state: Renderer;
-	#onState: (state: Renderer) => void;
+	#visible = false;
+	#hadWebgl = false;
+	#contextLost = false;
 
-	/** `available`: the page can make a WebGL2 context at all. Starts hidden: `show` loads the addon. */
-	constructor(host: RendererHost<A>, make: () => A, onState: (state: Renderer) => void, available: boolean) {
-		this.#host = host;
-		this.#make = make;
+	/** `available`: the page can create a WebGL2 context at all. Starts hidden until shown with an active backend. */
+	constructor(onState: (state: Renderer) => void, available: boolean) {
+		this.#available = available;
 		this.#onState = onState;
 		this.#state = available ? "hidden" : "no-webgl";
 		onState(this.#state);
@@ -36,50 +32,41 @@ export class WebglRenderer<A extends WebglLike = WebglLike> {
 		return this.#state;
 	}
 
-	/** Whether a WebGL context is held now. */
-	get loaded(): boolean {
-		return this.#addon !== undefined;
-	}
-
-	/** The terminal shows: take a context, unless WebGL is unavailable or failed to start. A lost context is tried again. */
-	show(): void {
-		if (this.#addon || this.#state === "no-webgl" || this.#state === "webgl-failed") return;
-		let addon: A;
-		try {
-			addon = this.#make();
-			addon.onContextLoss(() => {
-				if (this.#addon !== addon) return;
-				this.#release();
-				this.#set("context-lost");
-			});
-			this.#host.loadAddon(addon);
-		} catch {
-			this.#set("webgl-failed");
+	/** Reports the terminal's current visibility and live `term.renderer?.backend`. */
+	sync(visible: boolean, backend: RendererBackend): void {
+		this.#visible = visible;
+		if (!this.#available) {
+			this.#set("no-webgl");
 			return;
 		}
-		this.#addon = addon;
-		this.#set("webgl");
-	}
-
-	/** The terminal is hidden: give the context back. */
-	hide(): void {
-		if (!this.#addon) return;
-		this.#release();
+		if (!visible) {
+			this.#set("hidden");
+			return;
+		}
+		if (backend === "webgl2" || backend === "webgpu") {
+			this.#hadWebgl = true;
+			this.#contextLost = false;
+			this.#set("webgl");
+			return;
+		}
+		if (backend === "canvas") {
+			if (this.#hadWebgl || this.#contextLost) {
+				this.#contextLost = true;
+				this.#set("context-lost");
+			} else {
+				this.#set("webgl-failed");
+			}
+			return;
+		}
+		// Renderer is suspended (0×0 host box or hidden document).
 		this.#set("hidden");
 	}
 
-	dispose(): void {
-		this.#release();
-	}
-
-	#release(): void {
-		const addon = this.#addon;
-		this.#addon = undefined;
-		try {
-			addon?.dispose();
-		} catch {
-			// A context already lost can throw on dispose; it is gone either way.
-		}
+	/** Called if `term.onRendererFailure` fires (e.g. context-loss timeout). */
+	failContext(): void {
+		if (!this.#available) return;
+		this.#contextLost = true;
+		if (this.#visible) this.#set("context-lost");
 	}
 
 	#set(state: Renderer): void {

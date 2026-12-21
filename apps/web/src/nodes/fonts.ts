@@ -24,10 +24,10 @@ export interface FontSet {
 export const documentFonts = (): FontSet | undefined => (typeof document !== "undefined" && "fonts" in document ? document.fonts : undefined);
 
 /**
- * Loads the terminal's fonts, then calls `ready` once, or after `waitMs` if they are slow or fail, so xterm measures
- * and rasterizes with the real glyphs from its first frame. After `ready`, `changed` runs whenever a face finishes
- * loading, for the terminal to redraw: xterm's WebGL renderer caches each glyph as first drawn, so an icon drawn
- * before its font arrived stays blank until the atlas is cleared. Returns a disposer; nothing runs after it.
+ * Loads the terminal's fonts, then calls `ready` once, or after `waitMs` if they are slow or fail, so the terminal
+ * measures and rasterizes with the real glyphs from its first frame. After `ready`, `changed` runs whenever a face
+ * finishes loading, for the terminal to redraw: the WebGL2 renderer caches each glyph as first drawn, so an icon drawn
+ * before its font arrived stays blank until the atlas is rebuilt. Returns a disposer; nothing runs after it.
  */
 export function followFonts(
 	fonts: FontSet | undefined,

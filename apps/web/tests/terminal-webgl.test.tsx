@@ -1,9 +1,10 @@
+import { Terminal } from "@gkoreli/ghostty-vt-js";
 import { render, waitFor } from "@testing-library/react";
-import { WebglAddon } from "@xterm/addon-webgl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import type { Renderer } from "../src/nodes/renderer";
 import { resetWebgl2AvailableCacheForTest, TerminalView, webgl2Available } from "../src/nodes/TerminalView";
+import { createCanvas2dStub } from "./setup";
 import { DEFAULT_HOME, makeTerminal } from "./support/workspace";
 
 const fakeChannel = () => ({
@@ -18,6 +19,7 @@ function mockWebgl2() {
 	const loseContext = vi.fn(), getExtension = vi.fn(() => ({ loseContext }));
 	let probedCanvas: HTMLCanvasElement | undefined;
 	const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement, kind: string) {
+		if (kind === "2d") return createCanvas2dStub();
 		if (kind !== "webgl2") return null;
 		probedCanvas = this;
 		return { getExtension } as unknown as WebGL2RenderingContext;
@@ -64,19 +66,47 @@ describe("webgl2Available", () => {
 });
 
 describe("TerminalView WebGL2 probing", () => {
-	it("probes WebGL2 only once across multiple TerminalView mounts and disposes addons on unmount", async () => {
+	it("probes WebGL2 only once across multiple TerminalView mounts and disposes terminals on unmount", async () => {
 		const { getContext, getExtension, loseContext } = mockWebgl2();
-		const activate = vi.spyOn(WebglAddon.prototype, "activate").mockImplementation(() => {});
-		const dispose = vi.spyOn(WebglAddon.prototype, "dispose").mockImplementation(() => {});
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const dispose = vi.spyOn(Terminal.prototype, "dispose");
 		const renderersA: Renderer[] = [], renderersB: Renderer[] = [];
 		const mount = (id: string, out: Renderer[]) =>
 			render(<TerminalView channel={fakeChannel()} terminal={makeTerminal(id)} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} onRenderer={(r) => out.push(r)} />);
 		const views = [mount("t1", renderersA), mount("t2", renderersB)];
-		await waitFor(() => { expect(renderersA).toContain("webgl"); expect(renderersB).toContain("webgl"); });
+		await waitFor(() => {
+			expect(open).toHaveBeenCalledTimes(2);
+			expect(renderersA.length).toBeGreaterThan(0);
+			expect(renderersB.length).toBeGreaterThan(0);
+		});
 		expect(getContext.mock.calls.filter(([kind]) => kind === "webgl2")).toHaveLength(1);
 		expect(getExtension).toHaveBeenCalledWith("WEBGL_lose_context");
-		expect([loseContext.mock.calls.length, activate.mock.calls.length]).toEqual([1, 2]);
+		expect(loseContext).toHaveBeenCalledTimes(1);
+		for (const ctx of open.mock.contexts as Terminal[]) expect(ctx.options.renderer).toBe("auto");
 		for (const v of views) v.unmount();
 		expect(dispose).toHaveBeenCalledTimes(2);
+	});
+
+	it("selects canvas renderer and reports no-webgl without re-probing when WebGL2 is unavailable", async () => {
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const renderers: Renderer[] = [];
+		const view = render(<TerminalView channel={fakeChannel()} terminal={makeTerminal("t1")} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} onRenderer={(r) => renderers.push(r)} />);
+		await waitFor(() => expect(renderers).toContain("no-webgl"));
+		expect((open.mock.contexts[0] as Terminal).options.renderer).toBe("canvas");
+		view.unmount();
+	});
+
+	it("switches theme dynamically without logging unsupported-theme warnings", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const open = vi.spyOn(Terminal.prototype, "open");
+		const channel = fakeChannel();
+		const info = makeTerminal("t1");
+		const view = render(<TerminalView channel={channel} terminal={info} theme="dark" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
+		await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+		const term = open.mock.contexts[0] as Terminal;
+		view.rerender(<TerminalView channel={channel} terminal={info} theme="light" home={DEFAULT_HOME} onKill={() => {}} onOpenFile={() => {}} />);
+		expect(term.options.theme.background).toBe("#ffffff");
+		expect(warn).not.toHaveBeenCalled();
+		view.unmount();
 	});
 });

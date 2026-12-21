@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NodeChannel } from "../src/nodes/channel";
 import type { TerminalInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
-import { WebglRenderer, type Renderer } from "../src/nodes/renderer";
+import { RendererTracker, type Renderer } from "../src/nodes/renderer";
 import { addTab, createWorkspace, moveTab, splitTab, terminalTab, type Workspace } from "../src/nodes/workspace/model";
 import { setupOutcome } from "../src/nodes/workspace/SetupFooter";
 import { SlotRegistry } from "../src/nodes/workspace/slots";
@@ -67,40 +67,36 @@ describe("the terminal layer", () => {
 	});
 });
 
-class FakeAddon {
-	disposed = false;
-	lose?: () => void;
-	onContextLoss(fn: () => void) { this.lose = fn; }
-	dispose() { this.disposed = true; }
-}
-
-describe("the WebGL renderer", () => {
-	it("holds a context only while the terminal shows, and takes one again after a loss", () => {
-		const made: FakeAddon[] = [], loaded: FakeAddon[] = [], states: Renderer[] = [];
-		const r = new WebglRenderer<FakeAddon>({ loadAddon: (a) => loaded.push(a) }, () => (made.push(new FakeAddon()), made.at(-1)!), (s) => states.push(s), true);
-		expect(r.loaded).toBe(false);
-		r.show();
-		r.show();
-		expect([loaded.length, r.state]).toEqual([1, "webgl"]);
-		r.hide();
-		expect([made[0]!.disposed, r.loaded, r.state]).toEqual([true, false, "hidden"]);
-		r.show();
-		expect(loaded).toHaveLength(2);
-		made[1]!.lose!();
-		expect([made[1]!.disposed, r.state]).toEqual([true, "context-lost"]);
-		r.show();
+describe("the renderer tracker", () => {
+	it("tracks webgl, hidden suspend/resume, and context-loss fallback to canvas", () => {
+		const states: Renderer[] = [];
+		const r = new RendererTracker((s) => states.push(s), true);
+		expect(r.state).toBe("hidden");
+		r.sync(true, "webgl2");
+		r.sync(true, "webgl2");
 		expect(r.state).toBe("webgl");
-		r.dispose();
-		expect([made.every((a) => a.disposed), states]).toEqual([true, ["hidden", "webgl", "hidden", "webgl", "context-lost", "webgl"]]);
+		r.sync(false, undefined);
+		expect(r.state).toBe("hidden");
+		r.sync(true, "webgl2");
+		expect(r.state).toBe("webgl");
+		// Browser drops WebGL2 context -> Ghostty falls back to Canvas2D under renderer: "auto".
+		r.sync(true, "canvas");
+		expect(r.state).toBe("context-lost");
+		// Hide & re-show while still forced to Canvas2D.
+		r.sync(false, undefined);
+		r.sync(true, "canvas");
+		expect(r.state).toBe("context-lost");
+		expect(states).toEqual(["hidden", "webgl", "hidden", "webgl", "context-lost", "hidden", "context-lost"]);
 	});
-	it("never loads without WebGL2, and stays on the DOM renderer after a failed start", () => {
-		const host = { loadAddon: vi.fn() };
-		const none = new WebglRenderer(host, () => new FakeAddon(), noop, false);
-		none.show();
-		const failing = new WebglRenderer(host, () => { throw new Error("no context"); }, noop, true);
-		failing.show();
-		failing.show();
-		expect([none.state, failing.state, host.loadAddon.mock.calls.length]).toEqual(["no-webgl", "webgl-failed", 0]);
+	it("reports no-webgl when WebGL2 is unavailable, webgl-failed when initial mount falls back to canvas, and context-lost on failure event", () => {
+		const none = new RendererTracker(noop, false);
+		none.sync(true, "canvas");
+		const failing = new RendererTracker(noop, true);
+		failing.sync(true, "canvas");
+		const lost = new RendererTracker(noop, true);
+		lost.sync(true, "webgl2");
+		lost.failContext();
+		expect([none.state, failing.state, lost.state]).toEqual(["no-webgl", "webgl-failed", "context-lost"]);
 	});
 });
 

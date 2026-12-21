@@ -10,7 +10,7 @@ export const WORKSPACE = "Workspace";
 export const WORKSPACE_ROOT = { "data-workspace": "" } as const;
 
 /**
- * The tokens xterm.js and Monaco take as literals, mirrored from `styles.css` (a test compares the two). Only
+ * The tokens the terminal and Monaco take as literals, mirrored from `styles.css` (a test compares the two). Only
  * what a canvas or a Monaco theme needs is here; the page reads CSS variables.
  */
 export const WORKSPACE_TOKENS = {

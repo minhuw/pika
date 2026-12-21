@@ -1,6 +1,5 @@
+import { Terminal, type SearchResults } from "@gkoreli/ghostty-vt-js";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { SearchAddon } from "@xterm/addon-search";
-import { Terminal } from "@xterm/xterm";
 import { createHash } from "node:crypto";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { countedTitle, paneCounts, PaneAlerts } from "../src/nodes/alerts";
@@ -9,6 +8,7 @@ import { paneCwd } from "../src/nodes/client";
 import { fromBase64Url, LIMITS, type AgentInfo, type DirEntry, type PendingAgentUIRequest, type Requests, type TerminalInfo } from "../src/nodes/contract";
 import { NodeFiles } from "../src/nodes/files";
 import { fuzzyScore, rankPaths } from "../src/nodes/fuzzy";
+import { ensureGhostty } from "../src/nodes/ghostty";
 import { clientIdentity, MemoryKeyStore } from "../src/nodes/identity";
 import { isFindKey } from "../src/nodes/keys";
 import { cellRange, findPaths, PathChecker, resolvePath } from "../src/nodes/links";
@@ -433,31 +433,32 @@ describe("QuickOpen", () => {
 });
 
 describe("terminal search", () => {
-	const decorations = { matchOverviewRuler: "#000", activeMatchColorOverviewRuler: "#111" };
-	async function openSearch(text: string, allowProposedApi = true) {
-		const t = new Terminal({ ...TERMINAL_OPTIONS, allowProposedApi, cols: 40, rows: 5 });
-		t.open(document.body.appendChild(document.createElement("div")));
-		const search = new SearchAddon();
-		t.loadAddon(search);
-		const results: { resultIndex: number; resultCount: number }[] = [];
-		search.onDidChangeResults((e) => results.push(e));
+	async function openSearch(text: string) {
+		const ghostty = await ensureGhostty();
+		const t = new Terminal({ ...TERMINAL_OPTIONS, ghostty, cols: 40, rows: 5, renderer: "canvas" });
+		const host = document.body.appendChild(document.createElement("div"));
+		t.open(host);
+		const results: SearchResults[] = [];
+		t.onSearchResults((e) => results.push(e));
 		await new Promise<void>((resolve) => t.write(text, resolve));
-		return { t, search, results };
+		return { t, host, results };
 	}
 
-	it("highlights every match and counts them with the terminal's options", async () => {
-		const { t, search, results } = await openSearch("paste one\r\nno match\r\npaste two");
-		expect(search.findNext("paste", { decorations })).toBe(true);
-		expect(results.at(-1)).toEqual({ resultIndex: 0, resultCount: 2 });
-		expect(search.findNext("paste", { decorations })).toBe(true);
-		expect(results.at(-1)).toEqual({ resultIndex: 1, resultCount: 2 });
+	it("finds, steps, selects, and clears matches natively in WASM with the terminal's options", async () => {
+		const { t, host, results } = await openSearch("paste one\r\nno match\r\npaste two");
+		expect(t.findNext("paste")).toBe(true);
+		expect(results.at(-1)).toEqual({ index: 0, total: 2 });
+		expect(t.getSelection()).toBe("paste");
+		expect(t.findNext("paste")).toBe(true);
+		expect(results.at(-1)).toEqual({ index: 1, total: 2 });
+		expect(t.findPrevious("paste")).toBe(true);
+		expect(results.at(-1)).toEqual({ index: 0, total: 2 });
+		expect(t.findNext("nonexistent")).toBe(false);
+		expect(results.at(-1)).toEqual({ index: null, total: 0 });
+		t.clearSearch();
+		expect(results.at(-1)).toEqual({ index: null, total: 0 });
 		t.dispose();
-	});
-
-	it("needs the proposed API for its highlights (the control)", async () => {
-		const { t, search } = await openSearch("paste", false);
-		expect(() => search.findNext("paste", { decorations })).toThrow(/allowProposedApi/);
-		t.dispose();
+		host.remove();
 	});
 });
 

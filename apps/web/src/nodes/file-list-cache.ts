@@ -1,4 +1,9 @@
-import { expandHome, within, type NodeFiles } from "./files";
+import { QueryClient, QueryClientContext, type UseQueryResult, useQuery } from "@tanstack/react-query";
+import { useContext, useState } from "react";
+import { paneCwd } from "./client/normalize";
+import type { TerminalInfo } from "./contract";
+import { expandHome, type NodeFiles, within } from "./files";
+import { rootFor } from "./tree";
 
 export const FILE_LIST_FRESH_TTL_MS = 30_000;
 export const FILE_LIST_STALE_TTL_MS = 300_000;
@@ -156,6 +161,58 @@ export class FileListCache {
 		}
 
 		return this.#fetch(files, normRoot, record);
+	}
+
+	/**
+	 * Resolves a fresh file listing for `(files, root)`, awaiting network revalidation when missing or stale.
+	 * Preserves warm stale paths if revalidation fails or is within error backoff, and never poisons the cache.
+	 */
+	revalidate(files: NodeFiles, root: string, options: { home?: string } = {}): Promise<FileListResult> {
+		const normRoot = normalizeFileListRoot(root, options.home);
+		const map = this.#rootsMap(files);
+		const record = this.#touchRecord(map, normRoot);
+		const now = this.#now();
+
+		if (record.paths !== undefined && !record.markedStale && now - record.fetchedAt < this.#freshTtlMs) {
+			return Promise.resolve({
+				root: normRoot,
+				paths: record.paths,
+				truncated: record.truncated,
+				stale: false,
+			});
+		}
+
+		const fallbackStale = (): FileListResult | undefined => {
+			if (record.paths !== undefined && this.#now() - record.fetchedAt <= this.#staleTtlMs) {
+				return {
+					root: normRoot,
+					paths: record.paths,
+					truncated: record.truncated,
+					stale: true,
+				};
+			}
+			return undefined;
+		};
+
+		if (record.inFlight) {
+			return record.inFlight.catch((error: unknown) => {
+				const stale = fallbackStale();
+				if (stale) return stale;
+				throw error;
+			});
+		}
+
+		if (record.lastErrorAt > 0 && now - record.lastErrorAt < this.#errorBackoffMs) {
+			const stale = fallbackStale();
+			if (stale) return Promise.resolve(stale);
+			return Promise.reject(record.lastError ?? new Error("File list temporarily unavailable"));
+		}
+
+		return this.#fetch(files, normRoot, record).catch((error: unknown) => {
+			const stale = fallbackStale();
+			if (stale) return stale;
+			throw error;
+		});
 	}
 
 	/**
@@ -330,4 +387,139 @@ export function loadFilePathsSWR(
 	options?: { home?: string; onUpdate?: (paths: readonly string[]) => void },
 ): Promise<string[]> {
 	return sharedFileListCache.getPaths(files, root, options);
+}
+
+let nextQueryObjectToken = 0;
+const queryObjectTokens = new WeakMap<object, number>();
+
+function queryObjectToken(target: object | undefined): number {
+	if (!target) return 0;
+	let token = queryObjectTokens.get(target);
+	if (token === undefined) {
+		token = ++nextQueryObjectToken;
+		queryObjectTokens.set(target, token);
+	}
+	return token;
+}
+
+export interface UseNodeFileListQueryOptions {
+	readonly files?: NodeFiles;
+	readonly root?: string;
+	readonly roots?: readonly string[];
+	readonly terminal?: TerminalInfo;
+	readonly home: string;
+	readonly cache?: FileListCache;
+}
+
+/**
+ * TanStack Query hook over `FileListCache`: serves 0ms warm peeks via `initialData`,
+ * revalidates stale or invalidated entries in the background, and falls back safely
+ * when rendered outside a `<QueryClientProvider>` (e.g. isolated unit tests).
+ */
+export function useNodeFileListQuery({
+	files,
+	root,
+	roots = [],
+	terminal,
+	home,
+	cache = sharedFileListCache,
+}: UseNodeFileListQueryOptions): UseQueryResult<FileListResult, unknown> {
+	const contextClient = useContext(QueryClientContext);
+	const [fallbackClient] = useState(() =>
+		contextClient
+			? undefined
+			: new QueryClient({
+					defaultOptions: {
+						queries: {
+							retry: false,
+							refetchOnWindowFocus: false,
+						},
+					},
+				}),
+	);
+	const queryClient = contextClient ?? fallbackClient!;
+
+	const knownRoot = files
+		? root
+			? normalizeFileListRoot(root, home)
+			: !terminal
+				? normalizeFileListRoot(
+						rootFor(
+							roots.map((path) => ({ path })),
+							undefined,
+							home,
+						),
+						home,
+					)
+				: undefined
+		: undefined;
+
+	const cacheToken = queryObjectToken(cache);
+	const filesToken = queryObjectToken(files);
+	const rootsKey = roots.join("\0");
+	const queryKey = knownRoot
+		? (["node-file-list", cacheToken, filesToken, knownRoot] as const)
+		: (["node-file-list", cacheToken, filesToken, "terminal", terminal?.terminalId ?? "", home, rootsKey] as const);
+
+	return useQuery<FileListResult, unknown>(
+		{
+			queryKey,
+			enabled: Boolean(files),
+			staleTime: FILE_LIST_FRESH_TTL_MS,
+			gcTime: contextClient ? FILE_LIST_STALE_TTL_MS : Number.POSITIVE_INFINITY,
+			retry: false,
+			refetchOnWindowFocus: false,
+			refetchOnMount: (query) => {
+				if (!files || !knownRoot) return "always";
+				const snap = cache.peek(files, knownRoot, { home });
+				if (!snap || snap.stale || snap.paths !== query.state.data?.paths) {
+					return "always";
+				}
+				return true;
+			},
+			initialData: () => {
+				if (!files || !knownRoot) return undefined;
+				const snap = cache.peek(files, knownRoot, { home });
+				if (!snap) return undefined;
+				return {
+					root: snap.root,
+					paths: snap.paths,
+					truncated: snap.truncated,
+					stale: snap.stale,
+				};
+			},
+			initialDataUpdatedAt: () => {
+				if (!files || !knownRoot) return undefined;
+				const snap = cache.peek(files, knownRoot, { home });
+				if (!snap) return undefined;
+				return snap.stale ? 0 : snap.fetchedAt;
+			},
+			queryFn: async ({ signal }) => {
+				if (!files) throw new Error("NodeFiles unavailable");
+				if (knownRoot) {
+					return cache.revalidate(files, knownRoot, { home });
+				}
+				const cwd = terminal ? await paneCwd((type, params) => files.request(type, params), terminal) : undefined;
+				const resolvedRoot = normalizeFileListRoot(
+					rootFor(
+						roots.map((path) => ({ path })),
+						cwd,
+						home,
+					),
+					home,
+				);
+				const warm = cache.peek(files, resolvedRoot, { home });
+				if (warm?.stale && !signal.aborted) {
+					queryClient.setQueryData<FileListResult>(queryKey, {
+						root: warm.root,
+						paths: warm.paths,
+						truncated: warm.truncated,
+						stale: true,
+					});
+				}
+				return cache.revalidate(files, resolvedRoot, { home });
+			},
+		},
+		queryClient,
+	);
 }

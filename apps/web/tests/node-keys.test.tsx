@@ -116,9 +116,9 @@ describe("rebinding", () => {
 
 describe("where focus is", () => {
 	it("tells the terminal, text, the editor, and a diff apart", () => {
-		document.body.innerHTML = `<div class="xterm"><textarea id="term"></textarea></div><input id="field" /><div data-diff-view=""><div class="monaco-editor"><div id="code"></div></div><button id="next"></button></div><button id="plain"></button><aside data-agent-list=""><button id="row" data-sidebar-row="r"></button><input id="filter" /></aside>`;
+		document.body.innerHTML = `<div id="term-host" data-terminal-host=""><textarea id="term"></textarea></div><input id="field" /><div data-diff-view=""><div class="monaco-editor"><div id="code"></div></div><button id="next"></button></div><button id="plain"></button><aside data-agent-list=""><button id="row" data-sidebar-row="r"></button><input id="filter" /></aside>`;
 		for (const [id, want] of [
-			["term", terminal], ["field", text], ["code", diff], ["next", foc({ diff: true })],
+			["term", terminal], ["term-host", terminal], ["field", text], ["code", diff], ["next", foc({ diff: true })],
 			["row", foc({ rail: true })], ["filter", foc({ text: true, rail: true })], ["plain", nowhere], [null, nowhere],
 		] as const) expect(focusOf(id ? document.getElementById(id) : null)).toEqual(want);
 		document.body.innerHTML = "";

@@ -15,6 +15,7 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "../../components/ui-shadcn/dropdown-menu";
+import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
 import type {
 	BotWebhookSecretResponse,
 	CreateBotAutomationRequest,
@@ -471,38 +472,32 @@ export function BotsCanvas({
 				</div>
 
 				{/* 4 clean borderless tabs */}
-				<nav role="tablist" aria-label="Bot workspace sections" className="flex shrink-0 items-center gap-0.5" data-bot-tabs="">
-					{BOT_WORKSPACE_TABS.map((tab) => {
-						const selected = activeTab === tab.id;
-						return (
-							<button
-								key={tab.id}
-								type="button"
-								role="tab"
-								aria-selected={selected}
-								data-bot-tab={tab.id}
-								data-active={selected ? "true" : undefined}
-								onClick={() => onSelectTab(tab.id)}
-								className={cx(
-									"inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[13px] transition-colors duration-[120ms] outline-none select-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
-									selected
-										? "bg-[var(--ws-active,var(--color-hover))] font-medium text-ink"
-										: "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
-								)}
-							>
-								<span>{tab.label}</span>
-								{tab.id === "overview" && openNeedsCount > 0 && (
-									<span
-										className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] bg-yellow-soft px-1 text-[11px] font-medium text-yellow tnum"
-										data-bot-tab-needs-count={openNeedsCount}
-									>
-										{openNeedsCount}
-									</span>
-								)}
-							</button>
-						);
-					})}
-				</nav>
+				<Tabs
+					value={activeTab}
+					onValueChange={(value) => {
+						if (typeof value === "string") onSelectTab(value as BotWorkspaceTab);
+					}}
+					className="shrink-0"
+				>
+					<TabsList variant="pill" render={<nav />} aria-label="Bot workspace sections" data-bot-tabs="">
+						{BOT_WORKSPACE_TABS.map((tab) => {
+							const selected = activeTab === tab.id;
+							return (
+								<TabsTab key={tab.id} value={tab.id} data-bot-tab={tab.id} data-active={selected ? "true" : undefined}>
+									<span>{tab.label}</span>
+									{tab.id === "overview" && openNeedsCount > 0 && (
+										<span
+											className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] bg-yellow-soft px-1 text-[11px] font-medium text-yellow tnum"
+											data-bot-tab-needs-count={openNeedsCount}
+										>
+											{openNeedsCount}
+										</span>
+									)}
+								</TabsTab>
+							);
+						})}
+					</TabsList>
+				</Tabs>
 			</header>
 
 			{error && (

@@ -1,15 +1,16 @@
 import { File, MessageSquare, Pin, Search } from "lucide-react";
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../components/icons";
 import { cx } from "../components/ui";
+import { Combobox, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList } from "../components/ui-shadcn/combobox";
 import { Dialog, DialogContent } from "../components/ui-shadcn/dialog";
+import { Tabs, TabsList, TabsTab } from "../components/ui-shadcn/tabs";
 import { NodeRequestError } from "./channel";
-import { homePath, paneCwd } from "./client";
+import { homePath } from "./client";
 import { sanitize, type TerminalInfo } from "./contract";
-import { type FileListCache, sharedFileListCache } from "./file-list-cache";
+import { type FileListCache, sharedFileListCache, useNodeFileListQuery } from "./file-list-cache";
 import { joinPath, type NodeFiles } from "./files";
 import { fuzzyScore, rankPaths } from "./fuzzy";
-import { rootFor } from "./tree";
 import { type PaneMark, StatusGlyph } from "./workspace/status";
 import { useDelayedPending } from "./workspace/useDelayedPending";
 
@@ -48,6 +49,16 @@ type QuickOpenRow =
 const SHOWN = 50;
 const ICON_PROPS = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
+function quickOpenRowKey(row: QuickOpenRow): string {
+	if (row.kind === "thread") return `thread:${row.item.key}`;
+	if (row.kind === "conversation") return `conversation:${row.item.key}`;
+	return `file:${row.path}`;
+}
+
+function quickOpenRowLabel(row: QuickOpenRow): string {
+	return row.kind === "file" ? row.path : row.item.label;
+}
+
 function rankByFields<T>(
 	query: string,
 	items: readonly T[],
@@ -63,10 +74,7 @@ function rankByFields<T>(
 		const secondary = secondaryOf(item);
 		const primaryScore = fuzzyScore(trimmed, primary);
 		const combinedScore = secondary ? fuzzyScore(trimmed, `${primary} ${secondary}`) : undefined;
-		const best =
-			primaryScore !== undefined
-				? Math.max(primaryScore + 2, combinedScore ?? -Infinity)
-				: combinedScore;
+		const best = primaryScore !== undefined ? Math.max(primaryScore + 2, combinedScore ?? -Infinity) : combinedScore;
 		if (best !== undefined && Number.isFinite(best)) {
 			scored.push({ item, score: best, order });
 		}
@@ -115,23 +123,41 @@ export function QuickOpen({
 }) {
 	const hasFiles = Boolean(files && onPick);
 
-	const [listing, setListing] = useState<Listing>(() => {
+	// Listed once per opening: the pane's later status changes do not list again.
+	const [initialTarget] = useState(() => ({ place, terminal, roots }));
+	const fileListQuery = useNodeFileListQuery({
+		...(files ? { files } : {}),
+		...(initialTarget.place ? { root: initialTarget.place } : {}),
+		roots: initialTarget.roots,
+		...(initialTarget.terminal ? { terminal: initialTarget.terminal } : {}),
+		home,
+		cache,
+	});
+
+	const listing = useMemo<Listing>(() => {
 		if (!files) return { status: "idle" };
-		const knownRoot = place ?? (!terminal ? rootFor(roots.map((path) => ({ path })), undefined, home) : undefined);
-		if (knownRoot) {
-			const cached = cache.peek(files, knownRoot, { home });
-			if (cached) {
-				return { status: "ready", root: cached.root, paths: cached.paths, truncated: cached.truncated };
-			}
+		if (fileListQuery.data) {
+			return {
+				status: "ready",
+				root: fileListQuery.data.root,
+				paths: fileListQuery.data.paths,
+				truncated: fileListQuery.data.truncated,
+			};
+		}
+		if (fileListQuery.isError) {
+			const error = fileListQuery.error;
+			const message =
+				error instanceof NodeRequestError ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
+			return { status: "failed", message };
 		}
 		return { status: "loading" };
-	});
+	}, [files, fileListQuery.data, fileListQuery.isError, fileListQuery.error]);
+
 	const [scope, setScope] = useState<QuickOpenScope>("all");
 	const [query, setQuery] = useState("");
-	const [selected, setSelected] = useState(0);
+	const [highlightedIndex, setHighlightedIndex] = useState(-1);
+	const highlightedIndexRef = useRef(-1);
 	const input = useRef<HTMLInputElement>(null);
-	const list = useRef<HTMLUListElement>(null);
-	const listId = useId();
 	const showLoading = useDelayedPending(listing.status === "loading");
 
 	const availableScopes = useMemo<readonly { id: QuickOpenScope; label: string }[]>(() => {
@@ -145,54 +171,6 @@ export function QuickOpen({
 	}, [hasFiles]);
 
 	const effectiveScope: QuickOpenScope = availableScopes.some((tab) => tab.id === scope) ? scope : "all";
-
-	useEffect(() => {
-		if (!files) {
-			setListing({ status: "idle" });
-			return;
-		}
-		let current = true;
-		void (async () => {
-			let root: string | undefined;
-			let hadWarmHit = false;
-			try {
-				if (place) root = place;
-				else {
-					const cwd = terminal ? await paneCwd((type, params) => files.request(type, params), terminal) : undefined;
-					root = rootFor(roots.map((path) => ({ path })), cwd, home);
-				}
-				const warm = cache.peek(files, root, { home });
-				if (warm && current) {
-					hadWarmHit = true;
-					setListing({ status: "ready", root: warm.root, paths: warm.paths, truncated: warm.truncated });
-				}
-				const listed = await cache.get(files, root, {
-					home,
-					onUpdate: (fresh) => {
-						if (current) {
-							setListing({ status: "ready", root: fresh.root, paths: fresh.paths, truncated: fresh.truncated });
-						}
-					},
-				});
-				if (current) {
-					setListing({ status: "ready", root: listed.root, paths: listed.paths, truncated: listed.truncated });
-				}
-			} catch (error) {
-				if (!current || hadWarmHit) return;
-				const message =
-					error instanceof NodeRequestError
-						? `${error.code}: ${error.message}`
-						: error instanceof Error
-							? error.message
-							: String(error);
-				setListing({ status: "failed", ...(root ? { root } : {}), message });
-			}
-		})();
-		return () => {
-			current = false;
-		};
-		// Listed once per opening: the pane's later status changes do not list again.
-	}, [cache, files, home]);
 
 	const hasQuery = query.trim().length > 0;
 
@@ -236,14 +214,7 @@ export function QuickOpen({
 		return out;
 	}, [matchedThreads, matchedConversations, matchedFiles, listing]);
 
-	const active = Math.min(selected, Math.max(0, rows.length - 1));
-
-	useEffect(() => {
-		list.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView?.({ block: "nearest" });
-	}, [active]);
-
-	const pick = (index: number) => {
-		const row = rows[index];
+	const pickRow = (row: QuickOpenRow | undefined) => {
 		if (!row) return;
 		if (row.kind === "thread") {
 			onPickThread?.(row.item.key);
@@ -256,12 +227,17 @@ export function QuickOpen({
 		onPick?.(joinPath(row.root, row.path));
 	};
 
+	const selectScope = (nextScope: QuickOpenScope) => {
+		setScope(nextScope);
+		highlightedIndexRef.current = -1;
+		setHighlightedIndex(-1);
+	};
+
 	const cycleScope = (dir: 1 | -1) => {
 		if (availableScopes.length <= 1) return;
 		const idx = availableScopes.findIndex((tab) => tab.id === effectiveScope);
 		const next = availableScopes[(idx + dir + availableScopes.length) % availableScopes.length]!;
-		setScope(next.id);
-		setSelected(0);
+		selectScope(next.id);
 	};
 
 	const root = listing.status === "ready" || listing.status === "failed" ? listing.root : undefined;
@@ -281,48 +257,71 @@ export function QuickOpen({
 		return "No threads, conversations, or files yet.";
 	})();
 
+	const groupedRows = useMemo(() => {
+		if (!showSectionHeaders) return null;
+		const groups: Array<{ kind: QuickOpenRow["kind"]; entries: Array<{ row: QuickOpenRow; index: number }> }> = [];
+		for (const [index, row] of rows.entries()) {
+			const prev = groups[groups.length - 1];
+			if (prev && prev.kind === row.kind) {
+				prev.entries.push({ row, index });
+			} else {
+				groups.push({ kind: row.kind, entries: [{ row, index }] });
+			}
+		}
+		return groups;
+	}, [rows, showSectionHeaders]);
+
+	const sectionLabels: Record<QuickOpenRow["kind"], string> = {
+		thread: "Threads",
+		conversation: "Conversations",
+		file: root ? `Files · ${homePath(sanitize(root), home)}` : "Files",
+	};
+
 	const renderRow = (row: QuickOpenRow, index: number) => {
-		const isSelected = index === active;
-		const baseProps = {
-			id: `${listId}-${index}`,
-			role: "option" as const,
-			"aria-selected": isSelected,
-			"data-index": index,
-			"data-kind": row.kind,
-			className: cx(
-				"flex h-7 cursor-pointer items-center gap-2 rounded-[6px] px-2.5 text-[13px] transition-colors duration-[100ms]",
-				isSelected ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60",
-			),
-			onMouseMove: () => index !== active && setSelected(index),
-			onClick: () => pick(index),
-		};
+		const isDefaultHighlight = highlightedIndex < 0 && index === 0;
+		const itemClassName = cx(
+			"min-h-0 h-7 cursor-pointer rounded-[6px] px-2.5 py-0 text-[13px] transition-colors duration-[100ms] data-highlighted:bg-hover data-highlighted:text-ink",
+			isDefaultHighlight ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60",
+		);
 
 		if (row.kind === "thread") {
 			return (
-				<li key={`thread:${row.item.key}`} {...baseProps} data-item-key={row.item.key}>
+				<ComboboxItem
+					key={quickOpenRowKey(row)}
+					value={row}
+					index={index}
+					data-index={index}
+					data-kind={row.kind}
+					data-item-key={row.item.key}
+					className={itemClassName}
+				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center">
 						<StatusGlyph mark={row.item.mark ?? "idle"} size={11} />
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.label}</span>
 					{row.item.subtitle && <span className="min-w-0 truncate text-[12px] text-muted">{row.item.subtitle}</span>}
 					{row.item.nodeName && <span className="ml-auto shrink-0 text-[11px] text-subtle">{row.item.nodeName}</span>}
-				</li>
+				</ComboboxItem>
 			);
 		}
 
 		if (row.kind === "conversation") {
 			return (
-				<li key={`conversation:${row.item.key}`} {...baseProps} data-item-key={row.item.key}>
+				<ComboboxItem
+					key={quickOpenRowKey(row)}
+					value={row}
+					index={index}
+					data-index={index}
+					data-kind={row.kind}
+					data-item-key={row.item.key}
+					className={itemClassName}
+				>
 					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
-						{row.item.pinned ? (
-							<Pin size={12} {...ICON_PROPS} fill="currentColor" />
-						) : (
-							<MessageSquare size={12.5} {...ICON_PROPS} />
-						)}
+						{row.item.pinned ? <Pin size={12} {...ICON_PROPS} fill="currentColor" /> : <MessageSquare size={12.5} {...ICON_PROPS} />}
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.label}</span>
 					{row.item.nodeName && <span className="ml-auto shrink-0 text-[11px] text-subtle">{row.item.nodeName}</span>}
-				</li>
+				</ComboboxItem>
 			);
 		}
 
@@ -330,47 +329,22 @@ export function QuickOpen({
 		const name = sanitize(row.path.slice(slash + 1));
 		const dir = slash > 0 ? sanitize(row.path.slice(0, slash)) : "";
 		return (
-			<li key={`file:${row.path}`} {...baseProps} data-path={row.path}>
+			<ComboboxItem
+				key={quickOpenRowKey(row)}
+				value={row}
+				index={index}
+				data-index={index}
+				data-kind={row.kind}
+				data-path={row.path}
+				className={itemClassName}
+			>
 				<span className="flex w-3.5 shrink-0 items-center justify-center text-subtle">
 					<File size={12.5} {...ICON_PROPS} />
 				</span>
 				<span className="shrink-0 font-medium">{name}</span>
 				{dir && <span className="min-w-0 truncate text-[12px] text-muted">{dir}</span>}
-			</li>
+			</ComboboxItem>
 		);
-	};
-
-	const renderListContent = () => {
-		if (!showSectionHeaders) {
-			return rows.map((row, index) => renderRow(row, index));
-		}
-		const elements: ReactNode[] = [];
-		let lastKind: QuickOpenRow["kind"] | null = null;
-		const labels: Record<QuickOpenRow["kind"], string> = {
-			thread: "Threads",
-			conversation: "Conversations",
-			file: root ? `Files · ${homePath(sanitize(root), home)}` : "Files",
-		};
-		for (const [index, row] of rows.entries()) {
-			if (row.kind !== lastKind) {
-				elements.push(
-					<li
-						key={`section:${row.kind}`}
-						role="presentation"
-						className={cx(
-							"px-2.5 pb-1 text-[11px] font-medium tracking-[0.02em] text-subtle select-none",
-							lastKind ? "pt-2.5" : "pt-1",
-						)}
-						data-quick-open-section={row.kind}
-					>
-						{labels[row.kind]}
-					</li>,
-				);
-				lastKind = row.kind;
-			}
-			elements.push(renderRow(row, index));
-		}
-		return elements;
 	};
 
 	return (
@@ -381,105 +355,125 @@ export function QuickOpen({
 				className="top-[12vh] flex max-h-[70vh] max-w-[600px] translate-y-0 flex-col overflow-hidden p-0"
 				data-quick-open=""
 			>
-				<div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-					<Search size={14} {...ICON_PROPS} className="shrink-0 text-subtle" />
-					<input
-						ref={input}
-						className="h-full min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-subtle"
-						placeholder={placeholder}
-						aria-label="Search threads, conversations, and files"
-						role="combobox"
-						aria-expanded="true"
-						aria-controls={listId}
-						aria-activedescendant={rows.length ? `${listId}-${active}` : undefined}
-						value={query}
-						onChange={(event) => {
-							setQuery(event.target.value);
-							setSelected(0);
-						}}
-						onKeyDown={(event) => {
-							if (event.key === "Escape") {
-								event.preventDefault();
-								onClose();
-							} else if (event.key === "Tab" && availableScopes.length > 1) {
-								event.preventDefault();
-								cycleScope(event.shiftKey ? -1 : 1);
-							} else if (event.key === "ArrowDown" || (event.ctrlKey && event.key === "n")) {
-								event.preventDefault();
-								setSelected(Math.min(active + 1, Math.max(0, rows.length - 1)));
-							} else if (event.key === "ArrowUp" || (event.ctrlKey && event.key === "p")) {
-								event.preventDefault();
-								setSelected(Math.max(active - 1, 0));
-							} else if (event.key === "Enter") {
-								event.preventDefault();
-								pick(active);
-							}
-						}}
-						data-quick-open-input=""
-					/>
-					<span className="shrink-0 font-mono text-[11px] text-subtle select-none">Esc</span>
-				</div>
-
-				{availableScopes.length > 1 && (
-					<div
-						role="tablist"
-						aria-label="Search scope"
-						data-quick-open-scopes=""
-						className="flex shrink-0 items-center gap-1 border-b border-line px-2.5 py-1.5"
-					>
-						{availableScopes.map((tab) => {
-							const isActive = effectiveScope === tab.id;
-							return (
-								<button
-									key={tab.id}
-									type="button"
-									role="tab"
-									aria-selected={isActive}
-									data-quick-open-scope={tab.id}
-									onClick={() => {
-										setScope(tab.id);
-										setSelected(0);
-										input.current?.focus();
-									}}
-									className={cx(
-										"inline-flex h-6 items-center rounded-[6px] px-2 text-[12px] font-medium transition-colors duration-[100ms] outline-none focus-visible:outline-2 focus-visible:outline-accent",
-										isActive ? "bg-hover text-ink" : "text-muted hover:bg-hover/60 hover:text-ink",
-									)}
-								>
-									{tab.label}
-								</button>
-							);
-						})}
-					</div>
-				)}
-
-				{filesSectionLoading && (
-					<p className="shrink-0 px-3 py-2 text-[12px] text-muted" role="status">
-						Listing files…
-					</p>
-				)}
-				{filesSectionFailed && listing.status === "failed" && (
-					<p className="shrink-0 px-3 py-2 text-[12px] text-red">{listing.message}</p>
-				)}
-				{emptyMessage && <p className="px-3 py-3 text-[13px] text-muted">{emptyMessage}</p>}
-
-				<ul
-					ref={list}
-					id={listId}
-					role="listbox"
-					className="min-h-0 overflow-y-auto p-1.5"
-					data-quick-open-results={rows.length}
+				<Combobox<QuickOpenRow>
+					inline
+					open
+					autoHighlight
+					loopFocus={false}
+					items={rows}
+					filter={null}
+					value={null}
+					inputValue={query}
+					onInputValueChange={(next) => setQuery(next)}
+					itemToStringLabel={quickOpenRowLabel}
+					itemToStringValue={quickOpenRowKey}
+					isItemEqualToValue={(a, b) => quickOpenRowKey(a) === quickOpenRowKey(b)}
+					onItemHighlighted={(_, details) => {
+						highlightedIndexRef.current = details.index;
+						setHighlightedIndex(details.index);
+					}}
+					onValueChange={(next) => {
+						if (next) pickRow(next);
+					}}
 				>
-					{renderListContent()}
-				</ul>
+					<div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+						<Search size={14} {...ICON_PROPS} className="shrink-0 text-subtle" />
+						<ComboboxInput
+							ref={input}
+							className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent px-0 text-[14px] text-ink outline-none placeholder:text-subtle focus-visible:border-transparent"
+							placeholder={placeholder}
+							aria-label="Search threads, conversations, and files"
+							onChange={(event) => {
+								const native = event.nativeEvent as Event & { inputType?: string };
+								if (!native.isTrusted && native.inputType === undefined) {
+									Object.defineProperty(native, "inputType", { value: "insertText", configurable: true });
+								}
+							}}
+							onKeyDown={(event) => {
+								if (event.key === "Escape") {
+									event.preventDefault();
+									onClose();
+								} else if (event.key === "Tab" && availableScopes.length > 1) {
+									event.preventDefault();
+									cycleScope(event.shiftKey ? -1 : 1);
+								} else if (event.ctrlKey && (event.key === "n" || event.key === "p")) {
+									event.preventDefault();
+									event.currentTarget.dispatchEvent(
+										new KeyboardEvent("keydown", {
+											key: event.key === "n" ? "ArrowDown" : "ArrowUp",
+											bubbles: true,
+											cancelable: true,
+										}),
+									);
+								} else if (event.key === "Enter" && highlightedIndexRef.current < 0 && rows[0]) {
+									event.preventDefault();
+									event.preventBaseUIHandler();
+									pickRow(rows[0]);
+								}
+							}}
+							data-quick-open-input=""
+						/>
+						<span className="shrink-0 font-mono text-[11px] text-subtle select-none">Esc</span>
+					</div>
 
-				{listing.status === "ready" &&
-					listing.truncated &&
-					(effectiveScope === "all" || effectiveScope === "files") && (
-						<p className="shrink-0 border-t border-line px-3 py-1.5 text-[12px] text-muted">
-							Only the first {listing.paths.length.toLocaleString("en")} files are searched.
+					{availableScopes.length > 1 && (
+						<Tabs
+							value={effectiveScope}
+							onValueChange={(next) => {
+								selectScope(next as QuickOpenScope);
+								input.current?.focus();
+							}}
+						>
+							<TabsList
+								variant="pill"
+								aria-label="Search scope"
+								data-quick-open-scopes=""
+								className="gap-1 border-b border-line px-2.5 py-1.5"
+							>
+								{availableScopes.map((tab) => (
+									<TabsTab key={tab.id} value={tab.id} data-quick-open-scope={tab.id} className="h-6 px-2 text-[12px] font-medium">
+										{tab.label}
+									</TabsTab>
+								))}
+							</TabsList>
+						</Tabs>
+					)}
+
+					{filesSectionLoading && (
+						<p className="shrink-0 px-3 py-2 text-[12px] text-muted" role="status">
+							Listing files…
 						</p>
 					)}
+					{filesSectionFailed && listing.status === "failed" && (
+						<p className="shrink-0 px-3 py-2 text-[12px] text-red">{listing.message}</p>
+					)}
+					{emptyMessage && <p className="px-3 py-3 text-[13px] text-muted">{emptyMessage}</p>}
+
+					<ComboboxList key={effectiveScope} className="min-h-0 overflow-y-auto p-1.5" data-quick-open-results={rows.length}>
+						{groupedRows
+							? groupedRows.map((group, groupIdx) => (
+									<ComboboxGroup key={group.kind}>
+										<ComboboxGroupLabel
+											data-quick-open-section={group.kind}
+											className={cx(
+												"px-2.5 pb-1 text-[11px] font-medium tracking-[0.02em] text-subtle select-none",
+												groupIdx > 0 ? "pt-2.5" : "pt-1",
+											)}
+										>
+											{sectionLabels[group.kind]}
+										</ComboboxGroupLabel>
+										{group.entries.map(({ row, index }) => renderRow(row, index))}
+									</ComboboxGroup>
+								))
+							: rows.map((row, index) => renderRow(row, index))}
+					</ComboboxList>
+				</Combobox>
+
+				{listing.status === "ready" && listing.truncated && (effectiveScope === "all" || effectiveScope === "files") && (
+					<p className="shrink-0 border-t border-line px-3 py-1.5 text-[12px] text-muted">
+						Only the first {listing.paths.length.toLocaleString("en")} files are searched.
+					</p>
+				)}
 			</DialogContent>
 		</Dialog>
 	);

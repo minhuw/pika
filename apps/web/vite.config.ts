@@ -15,14 +15,17 @@ export default defineConfig(({ mode }) => ({
 		babel({ presets: [reactCompilerPreset()] }),
 		tailwindcss(),
 	],
+	optimizeDeps: {
+		exclude: ["@gkoreli/ghostty-vt-js"],
+	},
 	server: {
 		// Herder worktrees live under `.git/`, which Vite's default deny list blocks for test modules.
 		// Tests also read the logo's source of truth, `../../assets/pika-icon.svg`. Both modes serve `@pika/protocol`
-		// (`../../packages/protocol/src`).
+		// (`../../packages/protocol/src`) and pnpm-symlinked `.wasm?url` assets under `../../node_modules`.
 		fs:
 			mode === "test" || mode === "mock"
-				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/protocol/src"] }
-				: { allow: [".", "../../assets", "../../packages/protocol/src"] },
+				? { deny: [".env", ".env.*", "*.{crt,pem}"], allow: [".", "../../assets", "../../packages/protocol/src", "../../node_modules"] }
+				: { allow: [".", "../../assets", "../../packages/protocol/src", "../../node_modules"] },
 		proxy:
 			mode === "mock"
 				? undefined
@@ -35,6 +38,7 @@ export default defineConfig(({ mode }) => ({
 		outDir: "dist",
 		emptyOutDir: true,
 		chunkSizeWarningLimit: 700,
+		assetsInlineLimit: (filePath) => (filePath.endsWith(".wasm") ? false : undefined),
 		// Minified builds drop license comments unless asked; keep them, such as the model marks' MIT notice.
 		rolldownOptions: { output: { comments: { legal: true } } },
 	},

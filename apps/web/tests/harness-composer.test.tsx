@@ -344,6 +344,7 @@ describe("ComposerDock", () => {
 		fireEvent.click(q("[data-dismiss-alert]", alert)!);
 		expect(onDismissError).toHaveBeenCalledTimes(1);
 
+		fireEvent.click(q<HTMLButtonElement>("[data-hud-telemetry-trigger]")!);
 		const meter = q<HTMLButtonElement>("[data-context-usage-meter]")!;
 		expect(meter.textContent).toContain("42%");
 		fireEvent.click(meter);
