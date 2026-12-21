@@ -220,6 +220,58 @@ describe("lifecycle", () => {
 		await sleep(300);
 		expect([manager.clear(), fs.existsSync(done.logPath), manager.list().map((i) => i.status)]).toEqual([1, false, ["running"]]);
 	});
+	it("FIFO-evicts exited process records along with primary and rotated logs while keeping live processes", async () => {
+		const { manager, task, next } = setup({ maxExited: 2, maxLogBytes: 120 });
+		const liveProc = await task("sleep 30", { name: "keeper" });
+		const finished: ProcessInfo[] = [];
+		for (let i = 1; i <= 4; i++) {
+			const proc = await task(countCmd(30), { name: `job-${i}` });
+			await next("exit", 5000, (e) => e.process.id === proc.id);
+			finished.push(proc);
+		}
+		// Only the 2 newest exited records plus the live process remain.
+		const remainingNames = manager.list().map((p) => p.name);
+		expect(remainingNames).toEqual(["keeper", "job-3", "job-4"]);
+		for (const evicted of finished.slice(0, 2)) {
+			expect(fs.existsSync(evicted.logPath)).toBe(false);
+			expect(fs.existsSync(`${evicted.logPath}.1`)).toBe(false);
+			expect(() => manager.get(evicted.id)).toThrow(/Unknown process/);
+		}
+		for (const kept of finished.slice(2)) {
+			expect(fs.existsSync(kept.logPath)).toBe(true);
+			expect(fs.existsSync(`${kept.logPath}.1`)).toBe(true);
+		}
+		expect(manager.get(liveProc.id).status).toBe("running");
+	});
+	it("skips spawning a watchdog for attached processes until detached, then reaps it on stop", async () => {
+		const { manager, start } = setup();
+		const { process: attached } = await start("sleep 30", { ready: false, attached: true, reuse: false });
+		await sleep(100);
+		expect(watchdogAlive(attached.pid!)).toBe(false);
+
+		const detached = manager.detach(attached.id);
+		expect(detached.attached).toBe(false);
+		expect(await until(() => watchdogAlive(attached.pid!), 1500, 25)).toBe(true);
+
+		await manager.stop(attached.id, 300);
+		expect(await until(() => !watchdogAlive(attached.pid!), 1500, 25)).toBe(true);
+	});
+	it("caps detected local URLs at LIMITS.maxUrls and short-circuits further URL scanning", async () => {
+		const { manager, task, events, next } = setup();
+		const lines = Array.from({ length: 10 }, (_, i) => `echo "http://127.0.0.1:${5000 + i}/"`).join("; ");
+		const info = await task(lines);
+		await next("exit", 5000, (e) => e.process.id === info.id);
+		const final = manager.get(info.id);
+		expect(final.urls).toEqual([
+			"http://127.0.0.1:5000/",
+			"http://127.0.0.1:5001/",
+			"http://127.0.0.1:5002/",
+			"http://127.0.0.1:5003/",
+			"http://127.0.0.1:5004/",
+		]);
+		const urlChangedEvents = events.filter((e) => e.type === "changed" && e.process.id === info.id && e.process.urls.length > 0 && e.process.status === "running");
+		expect(urlChangedEvents.length).toBeLessThanOrEqual(5);
+	});
 });
 
 describe("readiness", () => {

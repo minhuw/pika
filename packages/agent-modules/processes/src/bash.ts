@@ -33,6 +33,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 				const processes = manager();
 				const timers: NodeJS.Timeout[] = [];
 				const exits = new Map<string, ProcessInfo>();
+				const earlyUrls = new Map<string, string>();
 				let id: string | undefined;
 				let settled = false;
 				let urlScheduled = false;
@@ -79,14 +80,23 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 					},
 				};
 				const onAbort = () => stopWith(new Error("aborted"));
-				const checkUrl = () => {
-					if (urlScheduled || settled || id === undefined) return;
-					const url = ignoreUnknown(id, () => processes.get(id!))?.urls[0];
-					if (!url) return;
+				const scheduleUrlPromote = (url: string | undefined) => {
+					if (!url || urlScheduled || settled || id === undefined) return;
 					urlScheduled = true;
 					timers.push(setTimeout(() => foreground.promote(`it printed ${url} and kept running`), timing.urlSettleMs));
 				};
+				const checkUrlFromManager = () => {
+					if (urlScheduled || settled || id === undefined) return;
+					scheduleUrlPromote(ignoreUnknown(id, () => processes.get(id!))?.urls[0]);
+				};
 				const unsubscribe = processes.subscribe((event) => {
+					if (event.type === "changed") {
+						const url = event.process.urls[0];
+						if (!url) return;
+						if (event.process.id === id) scheduleUrlPromote(url);
+						else if (id === undefined && !earlyUrls.has(event.process.id)) earlyUrls.set(event.process.id, url);
+						return;
+					}
 					if (event.type !== "exit") return;
 					if (event.process.id === id) finished(event.process);
 					else if (id === undefined) exits.set(event.process.id, event.process);
@@ -97,7 +107,10 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 						command, cwd, ready: false, reuse: false, attached: true,
 						env: Object.fromEntries(Object.entries(env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined)),
 						owner: ctx.sessionManager.getSessionId(),
-						onOutput(chunk) { onData(chunk); checkUrl(); },
+						onOutput(chunk) {
+							onData(chunk);
+							if (!urlScheduled && !settled && id !== undefined && chunk.includes("://")) checkUrlFromManager();
+						},
 					})
 					.then(({ process }) => {
 						id = process.id;
@@ -106,7 +119,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 						calls.add(foreground);
 						if (signal?.aborted) return onAbort();
 						signal?.addEventListener("abort", onAbort, { once: true });
-						checkUrl();
+						scheduleUrlPromote(process.urls[0] ?? earlyUrls.get(process.id));
 						if (timeout !== undefined && timeout > 0) timers.push(setTimeout(() => stopWith(new Error(`timeout:${timeout}`)), timeout * 1000));
 						else if (!/^\s*sleep\b/.test(command)) timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
 					})

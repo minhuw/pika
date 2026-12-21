@@ -80,6 +80,7 @@ export interface ManagerOptions {
 	stateDir: string;
 	shell: { shell: string; args: string[] };
 	maxLive?: number;
+	maxExited?: number;
 	maxLogBytes?: number;
 	retentionMs?: number;
 	errorCooldownMs?: number;

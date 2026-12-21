@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import type { LogQuery, LogRead } from "../types.ts";
-import { compilePattern, displayLines } from "./text.ts";
+import { compilePattern, displayLines, formatDisplayLine } from "./text.ts";
 
 const DEFAULT_TAIL = 50;
 const MAX_TAIL = 500;
 const DEFAULT_MAX_BYTES = 32 * 1024;
 const TAIL_BLOCK = 64 * 1024;
 const MAX_TAIL_SCAN = 8 * 1024 * 1024;
+const WRITE_BATCH_BYTES = 64 * 1024;
 
 const trimNl = (buf: Buffer) => (buf.at(-1) === 10 ? buf.subarray(0, -1) : buf);
 
@@ -25,42 +26,133 @@ export function openPrivateAppend(filePath: string): number {
 	}
 }
 
+function closeFdAsync(fd: number): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		fs.close(fd, (err) => (err ? reject(err) : resolve()));
+	});
+}
+
+async function openPrivateAppendAsync(filePath: string): Promise<number> {
+	const fd = await new Promise<number>((resolve, reject) => {
+		fs.open(filePath, "a", 0o600, (err, opened) => (err ? reject(err) : resolve(opened)));
+	});
+	try {
+		await new Promise<void>((resolve, reject) => {
+			fs.fchmod(fd, 0o600, (err) => (err ? reject(err) : resolve()));
+		});
+		return fd;
+	} catch (error) {
+		await closeFdAsync(fd).catch(() => {});
+		throw error;
+	}
+}
+
+async function writeAllAsync(fd: number, data: Buffer): Promise<void> {
+	for (let offset = 0; offset < data.length; ) {
+		const written = await new Promise<number>((resolve, reject) => {
+			fs.write(fd, data, offset, data.length - offset, null, (err, bytesWritten) => (err ? reject(err) : resolve(bytesWritten)));
+		});
+		if (written <= 0) throw new Error("Short write to log file.");
+		offset += written;
+	}
+}
+
+interface ReadFds {
+	cur?: number;
+	prev?: number;
+}
+
 export class LogFile {
 	readonly path: string;
 	private readonly maxBytes: number;
 	private fd: number | undefined;
 	private currentStart = 0;
 	private previousStart: number | undefined;
-	private size = 0;
+	private diskSize = 0;
+	private pending: Buffer[] = [];
+	private pendingBytes = 0;
+	private inFlight: Buffer | null = null;
+	private drainPromise: Promise<void> | null = null;
+	private flushTimer: NodeJS.Immediate | undefined;
+	private closeRequested = false;
+	private removed = false;
 
-	constructor(filePath: string, maxBytes: number) {
+	constructor(filePath: string, maxBytes: number, initialFd?: number) {
 		assertPosInt(maxBytes, "maxLogBytes");
 		this.path = filePath;
 		this.maxBytes = maxBytes;
+		this.fd = initialFd;
 	}
 
-	get bytes(): number { return this.currentStart + this.size; }
-	get retainedStart(): number { return this.previousStart ?? this.currentStart; }
+	get bytes(): number {
+		return this.diskEnd + (this.inFlight?.length ?? 0) + this.pendingBytes;
+	}
+
+	get retainedStart(): number {
+		return this.previousStart ?? this.currentStart;
+	}
+
+	private get diskEnd(): number {
+		return this.currentStart + this.diskSize;
+	}
 
 	append(data: Buffer): void {
-		for (let offset = 0; offset < data.length; ) {
-			if (this.size >= this.maxBytes) this.rotate();
-			const length = Math.min(this.maxBytes - this.size, data.length - offset);
-			this.fd ??= openPrivateAppend(this.path);
-			fs.writeSync(this.fd, data, offset, length);
-			this.size += length;
-			offset += length;
+		if (this.removed || data.length === 0) return;
+		this.closeRequested = false;
+		this.pending.push(data);
+		this.pendingBytes += data.length;
+		if (this.pendingBytes >= WRITE_BATCH_BYTES) {
+			this.startDrain();
+		} else {
+			this.scheduleDrain();
 		}
 	}
 
-	close(): void {
-		if (this.fd === undefined) return;
-		fs.closeSync(this.fd);
-		this.fd = undefined;
+	async flush(): Promise<void> {
+		if (this.removed) return;
+		const target = this.bytes;
+		this.startDrain();
+		while (this.drainPromise !== null) {
+			await this.drainPromise;
+			if (this.removed || this.diskEnd >= target || this.pending.length === 0) break;
+			this.startDrain();
+		}
+	}
+
+	async close(): Promise<void> {
+		if (this.removed) return;
+		this.closeRequested = true;
+		this.startDrain();
+		while (this.drainPromise !== null) {
+			await this.drainPromise;
+			if (this.removed || !this.closeRequested) break;
+			this.startDrain();
+		}
+		if (this.fd !== undefined && this.drainPromise === null) {
+			const fd = this.fd;
+			this.fd = undefined;
+			try {
+				fs.closeSync(fd);
+			} catch {}
+		}
 	}
 
 	remove(): void {
-		this.close();
+		this.removed = true;
+		this.closeRequested = true;
+		if (this.flushTimer !== undefined) {
+			clearImmediate(this.flushTimer);
+			this.flushTimer = undefined;
+		}
+		this.pending = [];
+		this.pendingBytes = 0;
+		if (this.drainPromise === null && this.fd !== undefined) {
+			const fd = this.fd;
+			this.fd = undefined;
+			try {
+				fs.closeSync(fd);
+			} catch {}
+		}
 		fs.rmSync(this.path, { force: true });
 		fs.rmSync(`${this.path}.1`, { force: true });
 	}
@@ -69,11 +161,142 @@ export class LogFile {
 		const filter = query.filter === undefined ? undefined : compilePattern(query.filter, "filter");
 		const maxBytes = query.maxBytes ?? DEFAULT_MAX_BYTES;
 		assertPosInt(maxBytes, "maxBytes");
-		const keep = (lines: string[]) => (filter ? lines.filter((line) => filter.test(line)) : lines);
-		return query.cursor === undefined ? this.readTail(query.tail, maxBytes, keep, ended) : this.readFrom(query.cursor, maxBytes, keep, ended);
+		return query.cursor === undefined
+			? this.readTail(query.tail, maxBytes, filter, ended)
+			: this.readFrom(query.cursor, maxBytes, filter, ended);
 	}
 
-	private readFrom(cursor: number, maxBytes: number, keep: (lines: string[]) => string[], ended: boolean): LogRead {
+	private scheduleDrain(): void {
+		if (this.drainPromise !== null || this.flushTimer !== undefined) return;
+		this.flushTimer = setImmediate(() => {
+			this.flushTimer = undefined;
+			this.startDrain();
+		});
+	}
+
+	private startDrain(): void {
+		if (this.flushTimer !== undefined) {
+			clearImmediate(this.flushTimer);
+			this.flushTimer = undefined;
+		}
+		if (this.drainPromise !== null) return;
+		if (this.pending.length === 0 && !this.closeRequested && !this.removed) return;
+
+		let failed = false;
+		const promise = this.drainLoop()
+			.catch(() => {
+				failed = true;
+			})
+			.finally(() => {
+				if (this.drainPromise === promise) this.drainPromise = null;
+				if (!failed && !this.removed && (this.pending.length > 0 || this.closeRequested)) {
+					this.startDrain();
+				}
+			});
+		this.drainPromise = promise;
+	}
+
+	private async drainLoop(): Promise<void> {
+		try {
+			while (!this.removed && this.pending.length > 0) {
+				if (this.diskSize >= this.maxBytes) {
+					await this.rotateAsync();
+					if (this.removed) break;
+				}
+				const space = this.maxBytes - this.diskSize;
+				const batch = this.takeBatch(Math.min(space, WRITE_BATCH_BYTES));
+				this.inFlight = batch;
+				if (this.fd === undefined) {
+					this.fd = await openPrivateAppendAsync(this.path);
+					if (this.removed) {
+						this.inFlight = null;
+						break;
+					}
+				}
+				await writeAllAsync(this.fd, batch);
+				this.diskSize += batch.length;
+				this.inFlight = null;
+			}
+
+			if (!this.removed && this.closeRequested && this.pending.length === 0) {
+				this.closeRequested = false;
+				if (this.fd !== undefined) {
+					const fd = this.fd;
+					this.fd = undefined;
+					await closeFdAsync(fd).catch(() => {});
+				}
+			}
+		} catch (error) {
+			this.inFlight = null;
+			this.pending = [];
+			this.pendingBytes = 0;
+			this.closeRequested = false;
+			if (this.fd !== undefined) {
+				const fd = this.fd;
+				this.fd = undefined;
+				await closeFdAsync(fd).catch(() => {});
+			}
+			throw error;
+		} finally {
+			if (this.removed) {
+				this.inFlight = null;
+				this.pending = [];
+				this.pendingBytes = 0;
+				this.closeRequested = false;
+				if (this.fd !== undefined) {
+					const fd = this.fd;
+					this.fd = undefined;
+					await closeFdAsync(fd).catch(() => {});
+				}
+				await fs.promises.rm(this.path, { force: true }).catch(() => {});
+				await fs.promises.rm(`${this.path}.1`, { force: true }).catch(() => {});
+			}
+		}
+	}
+
+	private takeBatch(limit: number): Buffer {
+		if (this.pendingBytes <= limit) {
+			const batch = this.pending.length === 1 ? this.pending[0]! : Buffer.concat(this.pending, this.pendingBytes);
+			this.pending = [];
+			this.pendingBytes = 0;
+			return batch;
+		}
+		const parts: Buffer[] = [];
+		let remaining = limit;
+		let consumed = 0;
+		while (consumed < this.pending.length && remaining > 0) {
+			const chunk = this.pending[consumed]!;
+			if (chunk.length <= remaining) {
+				parts.push(chunk);
+				remaining -= chunk.length;
+				consumed++;
+			} else {
+				parts.push(chunk.subarray(0, remaining));
+				this.pending[consumed] = chunk.subarray(remaining);
+				remaining = 0;
+			}
+		}
+		if (consumed > 0) this.pending.splice(0, consumed);
+		const taken = limit - remaining;
+		this.pendingBytes -= taken;
+		return parts.length === 1 ? parts[0]! : Buffer.concat(parts, taken);
+	}
+
+	private async rotateAsync(): Promise<void> {
+		if (this.fd !== undefined) {
+			const fd = this.fd;
+			this.fd = undefined;
+			await closeFdAsync(fd);
+		}
+		if (this.removed) return;
+		// Keep rename and offset transition atomic with respect to synchronous reads.
+		fs.renameSync(this.path, `${this.path}.1`);
+		this.previousStart = this.currentStart;
+		this.currentStart += this.diskSize;
+		this.diskSize = 0;
+	}
+
+	private readFrom(cursor: number, maxBytes: number, filter: RegExp | undefined, ended: boolean): LogRead {
 		const total = this.bytes;
 		if (!Number.isInteger(cursor) || cursor < 0 || cursor > total) throw new Error(`Cursor ${cursor} is outside the log (0..${total}).`);
 		const truncated = cursor < this.retainedStart;
@@ -88,60 +311,177 @@ export class LogFile {
 		const chunk = this.range(start, end);
 		let take = chunk.lastIndexOf(10) + 1;
 		if ((end === total && ended) || (take === 0 && end < total)) take = chunk.length;
-		const lines = take === 0 ? [] : keep(displayLines(trimNl(chunk.subarray(0, take))));
+		const decoded = take === 0 ? [] : displayLines(trimNl(chunk.subarray(0, take)));
+		const lines = filter ? decoded.filter((line) => filter.test(line)) : decoded;
 		return { lines, nextCursor: start + take, truncated, more: end < total };
 	}
 
-	private readTail(tail: number | undefined, maxBytes: number, keep: (lines: string[]) => string[], ended: boolean): LogRead {
+	private readTail(tail: number | undefined, maxBytes: number, filter: RegExp | undefined, ended: boolean): LogRead {
 		const wanted = Math.min(tail ?? DEFAULT_TAIL, MAX_TAIL);
 		assertPosInt(wanted, "tail", tail);
 		const total = this.bytes;
+		const retainedStart = this.retainedStart;
+		if (total <= retainedStart) {
+			return { lines: [], nextCursor: total, truncated: false, more: false };
+		}
+
+		const matchedReversed: string[] = [];
+		let matchedBytes = 0;
+		let done = false;
 		let start = total;
-		let raw: Buffer = Buffer.alloc(0);
-		let lines: string[] = [];
-		while (start > this.retainedStart && total - start < MAX_TAIL_SCAN) {
-			const from = Math.max(this.retainedStart, start - TAIL_BLOCK);
-			raw = Buffer.concat([this.range(from, start), raw]);
-			start = from;
-			lines = displayLines(trimNl(raw));
-			if (start > this.retainedStart) lines = lines.slice(1);
-			if ((lines = keep(lines)).length >= wanted) break;
+		let lastNlAbs = -1;
+		let isFirstBlock = true;
+		let emptyAfterTrim = false;
+		const carryParts: Buffer[] = [];
+
+		const pushLine = (lineBuf: Buffer): boolean => {
+			const formatted = formatDisplayLine(lineBuf.toString("utf8"));
+			if (filter && !filter.test(formatted)) return false;
+			const lineBytes = Buffer.byteLength(formatted) + 1;
+			if (matchedBytes + lineBytes > maxBytes) {
+				done = true;
+				return true;
+			}
+			matchedReversed.push(formatted);
+			matchedBytes += lineBytes;
+			if (matchedReversed.length >= wanted) {
+				done = true;
+				return true;
+			}
+			return false;
+		};
+
+		const emitLine = (prefix: Buffer): boolean => {
+			let lineBuf: Buffer;
+			if (carryParts.length === 0) {
+				lineBuf = prefix;
+			} else if (prefix.length === 0 && carryParts.length === 1) {
+				lineBuf = carryParts[0]!;
+				carryParts.length = 0;
+			} else {
+				carryParts.reverse();
+				lineBuf = prefix.length > 0 ? Buffer.concat([prefix, ...carryParts]) : Buffer.concat(carryParts);
+				carryParts.length = 0;
+			}
+			return pushLine(lineBuf);
+		};
+
+		const fds: ReadFds = {};
+		try {
+			while (!done && start > retainedStart && total - start < MAX_TAIL_SCAN) {
+				const from = Math.max(retainedStart, start - TAIL_BLOCK);
+				let block = this.range(from, start, fds);
+				if (lastNlAbs < 0) {
+					const nl = block.lastIndexOf(10);
+					if (nl >= 0) lastNlAbs = from + nl;
+				}
+				if (isFirstBlock) {
+					isFirstBlock = false;
+					if (block.length > 0 && block[block.length - 1] === 10) {
+						block = block.subarray(0, block.length - 1);
+						if (block.length === 0 && from === retainedStart) {
+							emptyAfterTrim = true;
+							start = from;
+							break;
+						}
+					}
+				}
+
+				let end = block.length;
+				while (end > 0) {
+					const nl = block.lastIndexOf(10, end - 1);
+					if (nl < 0) break;
+					if (emitLine(block.subarray(nl + 1, end))) {
+						end = nl;
+						break;
+					}
+					end = nl;
+				}
+
+				if (!done && end > 0) {
+					// Copy only the small boundary fragment so the rest of the 64 KiB block can be GC'd.
+					const frag = block.subarray(0, end);
+					carryParts.push(end < block.length ? Buffer.from(frag) : frag);
+				}
+				start = from;
+			}
+		} finally {
+			if (fds.cur !== undefined) fs.closeSync(fds.cur);
+			if (fds.prev !== undefined) fs.closeSync(fds.prev);
 		}
-		lines = lines.slice(-wanted);
-		let size = 0;
-		let first = lines.length;
-		while (first > 0 && size + Buffer.byteLength(lines[first - 1]!) + 1 <= maxBytes) size += Buffer.byteLength(lines[--first]!) + 1;
-		const lastNl = raw.lastIndexOf(10);
-		return { lines: lines.slice(first), nextCursor: ended ? total : lastNl < 0 ? start : start + lastNl + 1, truncated: false, more: false };
+
+		if (!done && !emptyAfterTrim && start === retainedStart) {
+			emitLine(Buffer.alloc(0));
+		}
+
+		matchedReversed.reverse();
+		return {
+			lines: matchedReversed,
+			nextCursor: ended ? total : lastNlAbs < 0 ? start : lastNlAbs + 1,
+			truncated: false,
+			more: false,
+		};
 	}
 
-	private range(from: number, to: number): Buffer {
+	private sliceMemory(from: number, to: number): Buffer {
+		const start = from - this.diskEnd;
+		const end = to - this.diskEnd;
+		if (start >= end) return Buffer.alloc(0);
 		const parts: Buffer[] = [];
-		if (this.previousStart !== undefined && from < this.currentStart) parts.push(readSlice(`${this.path}.1`, from - this.previousStart, Math.min(to, this.currentStart) - from));
-		if (to > this.currentStart) {
-			const begin = Math.max(from, this.currentStart);
-			parts.push(readSlice(this.path, begin - this.currentStart, to - begin));
+		let cursor = 0;
+		const visit = (buf: Buffer) => {
+			const next = cursor + buf.length;
+			if (next > start && cursor < end) {
+				const sliceStart = Math.max(0, start - cursor);
+				const sliceEnd = Math.min(buf.length, end - cursor);
+				parts.push(buf.subarray(sliceStart, sliceEnd));
+			}
+			cursor = next;
+		};
+		if (this.inFlight) visit(this.inFlight);
+		for (const chunk of this.pending) {
+			if (cursor >= end) break;
+			visit(chunk);
 		}
-		return Buffer.concat(parts);
+		return parts.length === 1 ? parts[0]! : Buffer.concat(parts, end - start);
 	}
 
-	private rotate(): void {
-		this.close();
-		fs.renameSync(this.path, `${this.path}.1`);
-		this.previousStart = this.currentStart;
-		this.currentStart += this.size;
-		this.size = 0;
+	private range(from: number, to: number, fds?: ReadFds): Buffer {
+		if (from >= to) return Buffer.alloc(0);
+		const parts: Buffer[] = [];
+		if (this.previousStart !== undefined && from < this.currentStart) {
+			parts.push(readSlice(`${this.path}.1`, from - this.previousStart, Math.min(to, this.currentStart) - from, fds, "prev"));
+		}
+		const diskEnd = this.diskEnd;
+		if (to > this.currentStart && from < diskEnd) {
+			const begin = Math.max(from, this.currentStart);
+			parts.push(readSlice(this.path, begin - this.currentStart, Math.min(to, diskEnd) - begin, fds, "cur"));
+		}
+		if (to > diskEnd) {
+			const begin = Math.max(from, diskEnd);
+			parts.push(this.sliceMemory(begin, to));
+		}
+		return parts.length === 1 ? parts[0]! : Buffer.concat(parts, to - from);
 	}
 }
 
-function readSlice(filePath: string, position: number, length: number): Buffer {
+function readSlice(filePath: string, position: number, length: number, fds?: ReadFds, slot?: keyof ReadFds): Buffer {
 	const buffer = Buffer.alloc(length);
-	const fd = fs.openSync(filePath, "r");
+	let fd = fds && slot ? fds[slot] : undefined;
+	const ownFd = fd === undefined;
+	if (ownFd) {
+		fd = fs.openSync(filePath, "r");
+		if (fds && slot) fds[slot] = fd;
+	}
 	try {
-		const read = fs.readSync(fd, buffer, 0, length, position);
-		if (read !== length) throw new Error(`Short read from ${filePath}: ${read} of ${length} bytes at ${position}.`);
+		let offset = 0;
+		while (offset < length) {
+			const read = fs.readSync(fd!, buffer, offset, length - offset, position + offset);
+			if (read <= 0) throw new Error(`Short read from ${filePath}: ${offset} of ${length} bytes at ${position}.`);
+			offset += read;
+		}
 		return buffer;
 	} finally {
-		fs.closeSync(fd);
+		if (ownFd && !(fds && slot)) fs.closeSync(fd!);
 	}
 }

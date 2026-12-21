@@ -386,6 +386,53 @@ process.on("message", ({ id, method, params } = {}) => {
 		}
 	});
 
+	it("keeps linked git worktrees unpinned/evictable and does not kill the shared sidecar after deleting 10 ephemeral worktrees", async () => {
+		const baseDir = makeTempDir("ephemeral-worktrees-no-kill");
+		const mainRepo = path.join(baseDir, "main-repo");
+		initTempGitRepo(mainRepo);
+
+		// Default PI_FFF_MAX_DEAD_HANDLES (unset): deleting 10 ephemeral worktrees must NOT kill the shared sidecar.
+		const envWithoutLimit = { ...process.env };
+		delete envWithoutLimit.PI_FFF_MAX_DEAD_HANDLES;
+		const backend = backends.make({ env: envWithoutLimit });
+		const mainEnsure = await backend.ensureRoot({ basePath: mainRepo, kind: "workspace" });
+		const initialPid = backends.trackPid(backend.getPid());
+
+		for (let i = 1; i <= 10; i++) {
+			const wt = path.join(baseDir, `ephemeral-wt-${i}`);
+			git(mainRepo, "worktree", "add", "-q", "--detach", wt, "HEAD");
+			const ensured = await backend.ensureRoot({ basePath: wt, kind: "aux", exact: true });
+			expect(ensured.created).toBe(true);
+			expect(expectOk(await backend.healthCheck(mainEnsure.root))).toMatchObject({
+				pid: initialPid,
+				pinnedRoots: 1,
+				auxRoots: 1,
+			});
+			fs.rmSync(wt, { recursive: true, force: true });
+			expect(expectOk(await backend.healthCheck(mainEnsure.root))).toMatchObject({
+				pid: initialPid,
+				sharedRoots: 1,
+				pinnedRoots: 1,
+				auxRoots: 0,
+			});
+		}
+
+		await sleep(50);
+		expect(backend.getPid()).toBe(initialPid);
+		expect(isPidAlive(initialPid)).toBe(true);
+		expect(expectOk(await backend.fileSearch(mainEnsure.root, "alpha.ts")).items.map((i) => i.relativePath)).toContain("src/alpha.ts");
+
+		// Even if a caller passes kind="workspace" for >16 live linked worktrees, sidecar keeps them unpinned and LRU-evicts them while keeping mainRepo pinned.
+		for (let i = 1; i <= 18; i++) {
+			const wt = path.join(baseDir, `live-wt-${i}`);
+			git(mainRepo, "worktree", "add", "-q", "--detach", wt, "HEAD");
+			await backend.ensureRoot({ basePath: wt, kind: "workspace" });
+		}
+		const cappedHealth = expectOk(await backend.healthCheck(mainEnsure.root));
+		expect(cappedHealth).toMatchObject({ pid: initialPid, pinnedRoots: 1, auxRoots: 16, sharedRoots: 17 });
+		expect(backend.getPid()).toBe(initialPid);
+	});
+
 	it("counts evicted auxiliary entries in deadHandleCount and recycles the idle sidecar once PI_FFF_MAX_DEAD_HANDLES is reached", async () => {
 		const baseDir = makeTempDir("aux-eviction-recycle");
 		const workspaceDir = path.join(baseDir, "workspace");

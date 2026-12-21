@@ -151,4 +151,22 @@ describe("bash override", () => {
 			await expect(pending).rejects.toThrow(msg);
 		}
 	});
+	it("avoids 150ms/100ms artificial floors on fast foreground commands and skips per-chunk processes.get() clones", async () => {
+		const { manager, bash } = setup();
+		let getCalls = 0;
+		const origGet = manager.get.bind(manager);
+		manager.get = ((idOrName: string) => { getCalls++; return origGet(idOrName); }) as typeof manager.get;
+
+		// Warm up shell spawn, then time 3 fast sequential commands that previously paid >= 250ms each (>= 750ms).
+		await bash({ command: "echo warmup" });
+		getCalls = 0;
+		const t0 = Date.now();
+		for (let i = 0; i < 3; i++) {
+			const res = await bash({ command: `i=1; while [ $i -le 40 ]; do echo "chunk-line-$i"; i=$((i+1)); done` });
+			expect(res.structuredContent.exit_code).toBe(0);
+		}
+		const elapsedMs = Date.now() - t0;
+		expect(getCalls).toBe(0);
+		expect(elapsedMs).toBeLessThan(550);
+	});
 });

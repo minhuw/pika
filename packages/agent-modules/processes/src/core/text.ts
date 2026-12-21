@@ -22,15 +22,28 @@ export class LineSplitter {
 	private readonly decoder = new StringDecoder("utf8");
 	private pending = "";
 	private skipping = false;
+	private dirty = false;
 
-	push = (chunk: Buffer): string[] => this.split(this.decoder.write(chunk));
+	push = (chunk: Buffer): string[] => {
+		this.dirty = true;
+		return this.split(this.decoder.write(chunk));
+	};
 
 	end(): string[] {
 		const rest = this.split(this.decoder.end());
 		const last = this.skipping ? "" : cleanLine(this.pending);
 		this.pending = "";
 		this.skipping = false;
+		this.dirty = false;
 		return last ? [...rest, last] : rest;
+	}
+
+	reset(): void {
+		if (!this.dirty) return;
+		this.decoder.end();
+		this.pending = "";
+		this.skipping = false;
+		this.dirty = false;
 	}
 
 	private flush(lines: string[], cap = false): void {
@@ -63,9 +76,12 @@ export class LineSplitter {
 	}
 }
 
+export const formatDisplayLine = (line: string): string =>
+	cleanLine(line.split("\r").findLast(Boolean) ?? "").slice(0, MAX_LINE_CHARS);
+
 export function displayLines(raw: Buffer): string[] {
 	const text = raw.toString("utf8");
-	return text ? text.split("\n").map((line) => cleanLine(line.split("\r").findLast(Boolean) ?? "").slice(0, MAX_LINE_CHARS)) : [];
+	return text ? text.split("\n").map(formatDisplayLine) : [];
 }
 
 export const findLocalUrls = (line: string): string[] =>

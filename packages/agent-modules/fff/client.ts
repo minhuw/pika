@@ -35,7 +35,7 @@ export interface EnsureRootResult {
 	dbFallbackError?: string;
 }
 
-export type FffHealth = HealthCheck & { pid?: number; sharedRoots?: number };
+export type FffHealth = HealthCheck & { pid?: number; sharedRoots?: number; pinnedRoots?: number; auxRoots?: number };
 
 export interface FffBackend {
 	ensureRoot(options: EnsureRootOptions, signal?: AbortSignal): Promise<EnsureRootResult>;
@@ -82,6 +82,7 @@ interface PendingRequest {
 
 const DEFAULT_ENSURE_TIMEOUT_MS = 25_000;
 const DEFAULT_CALL_TIMEOUT_MS = 15_000;
+const MAX_REMEMBERED_AUX = 32;
 const DEFAULT_SIDECAR_PATH = fileURLToPath(new URL("./sidecar.mjs", import.meta.url));
 const UNEXPECTED_EXIT_RE = /FFF sidecar exited unexpectedly/;
 
@@ -122,6 +123,7 @@ export class SidecarFffBackend implements FffBackend {
 		session.ensuredRoots.add(value.root);
 
 		const previous = this.rememberedRoots.get(value.root);
+		this.rememberedRoots.delete(value.root);
 		this.rememberedRoots.set(value.root, {
 			...previous,
 			...options,
@@ -131,6 +133,7 @@ export class SidecarFffBackend implements FffBackend {
 			basePath: value.root,
 			exact: true,
 		});
+		this.evictRememberedAux();
 		return value;
 	}
 
@@ -186,6 +189,19 @@ export class SidecarFffBackend implements FffBackend {
 		}
 	}
 
+	private evictRememberedAux(): void {
+		let auxCount = 0;
+		for (const opts of this.rememberedRoots.values()) {
+			if (opts.kind !== "workspace") auxCount++;
+		}
+		if (auxCount <= MAX_REMEMBERED_AUX) return;
+		for (const [rootPath, opts] of this.rememberedRoots.entries()) {
+			if (opts.kind === "workspace") continue;
+			this.rememberedRoots.delete(rootPath);
+			if (--auxCount <= MAX_REMEMBERED_AUX) break;
+		}
+	}
+
 	private async callWithRoot<T>(method: string, root: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
 		if (signal?.aborted) throw new Error("Operation aborted");
 
@@ -194,6 +210,12 @@ export class SidecarFffBackend implements FffBackend {
 			this.pruneRememberedRoots();
 			const remembered = this.rememberedRoots.get(root);
 			if (remembered) await this.ensureRoot(remembered, signal);
+		} else {
+			const remembered = this.rememberedRoots.get(root);
+			if (remembered && remembered.kind !== "workspace") {
+				this.rememberedRoots.delete(root);
+				this.rememberedRoots.set(root, remembered);
+			}
 		}
 
 		try {

@@ -3,8 +3,9 @@ import path from "node:path";
 
 const MAX_AUX = 16;
 const DEFAULT_WAIT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_DEAD_HANDLES = 64;
 const parsedMaxDeadHandles = Number.parseInt(process.env.PI_FFF_MAX_DEAD_HANDLES ?? "", 10);
-const MAX_DEAD_HANDLES = Number.isFinite(parsedMaxDeadHandles) && parsedMaxDeadHandles >= 1 ? parsedMaxDeadHandles : 8;
+const MAX_DEAD_HANDLES = Number.isFinite(parsedMaxDeadHandles) && parsedMaxDeadHandles >= 1 ? parsedMaxDeadHandles : DEFAULT_MAX_DEAD_HANDLES;
 
 process.on("disconnect", () => process.exit(0));
 process.on("SIGTERM", () => process.exit(0));
@@ -73,6 +74,20 @@ function canonicalizeRoot(p) {
 
 function coversRoot(entryRoot, target) {
 	return entryRoot === target || target.startsWith(entryRoot.endsWith(path.sep) ? entryRoot : entryRoot + path.sep);
+}
+
+function isLinkedGitWorktree(root) {
+	let current = root;
+	while (true) {
+		try {
+			return fs.statSync(path.join(current, ".git")).isFile();
+		} catch {
+			// Walk up to parent directory.
+		}
+		const parent = path.dirname(current);
+		if (parent === current) return false;
+		current = parent;
+	}
 }
 
 function readGitHeadState(root) {
@@ -175,6 +190,7 @@ async function ensureEntry(params) {
 
 	const target = canonicalizeRoot(params.basePath);
 	const isWorkspace = params.kind === "workspace";
+	const shouldPin = isWorkspace && !isLinkedGitWorktree(target);
 	const exact = isWorkspace || params.exact === true;
 	const configKey = makeConfigKey(params);
 	const dbPathsKey = makeDbPathsKey(params);
@@ -186,9 +202,9 @@ async function ensureEntry(params) {
 			const inflight = pending.get(target);
 			if (inflight) {
 				if (inflight.configKey === configKey) {
-					if (isWorkspace) inflight.pinned = true;
+					if (shouldPin) inflight.pinned = true;
 					const entry = await inflight.promise;
-					if (isWorkspace) entry.pinned = true;
+					if (shouldPin) entry.pinned = true;
 					return finishEnsure(entry, false, waitTimeoutMs);
 				}
 				await inflight.promise.catch(() => {});
@@ -197,7 +213,7 @@ async function ensureEntry(params) {
 			const existing = entries.get(target);
 			if (existing && !existing.finder.isDestroyed) {
 				if (existing.configKey === configKey) {
-					if (isWorkspace) existing.pinned = true;
+					if (shouldPin) existing.pinned = true;
 					return finishEnsure(existing, false, waitTimeoutMs);
 				}
 				if (existing.dbPathsKey !== dbPathsKey) resetDbFallback();
@@ -232,7 +248,7 @@ async function ensureEntry(params) {
 	}
 
 	const priorEntry = entries.get(target);
-	const pendingRecord = { promise: null, pinned: isWorkspace || Boolean(priorEntry?.pinned), configKey };
+	const pendingRecord = { promise: null, pinned: shouldPin || Boolean(priorEntry?.pinned), configKey };
 	const createTask = (async () => {
 		const FileFinder = await loadFileFinder();
 		const initialHeadState = readGitHeadState(target);
@@ -330,7 +346,15 @@ async function handleMethod(method, params = {}) {
 		case "healthCheck": {
 			sweepMissingRoots();
 			const res = requireEntry(params.root).finder.healthCheck();
-			return res.ok ? { ok: true, value: { ...res.value, pid: process.pid, sharedRoots: entries.size } } : res;
+			let pinnedRoots = 0;
+			let auxRoots = 0;
+			for (const entry of entries.values()) {
+				if (entry.pinned) pinnedRoots++;
+				else auxRoots++;
+			}
+			return res.ok
+				? { ok: true, value: { ...res.value, pid: process.pid, sharedRoots: entries.size, pinnedRoots, auxRoots } }
+				: res;
 		}
 		case "scanFiles": {
 			const res = requireEntry(params.root).finder.scanFiles();

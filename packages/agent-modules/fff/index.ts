@@ -3,6 +3,7 @@
  * Runs against a shared out-of-process IPC sidecar across sessions, /reload, and subagents.
  */
 
+import fs from "node:fs";
 import nodePath from "node:path";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { GrepCursor, GrepMode, GrepResult, SearchResult } from "@ff-labs/fff-node";
@@ -55,6 +56,8 @@ interface CursorStore {
 
 const DEFAULT_GREP_LIMIT = 20;
 const DEFAULT_FIND_LIMIT = 30;
+export const FIND_LIMIT_MAX = 200;
+export const FIND_MAX_OUTPUT_BYTES = 32 * 1024;
 const GREP_PAGE_SIZE_MAX = 50;
 // Keep decoupled from pageSize so same-file overflow stays reachable via cursor (#825).
 const GREP_MAX_MATCHES_PER_FILE = 200;
@@ -129,6 +132,20 @@ function isChildSession(ctx: Pick<ExtensionContext, "mode" | "sessionManager">):
 	return entries.some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);
 }
 
+function isLinkedGitWorktree(dir: string): boolean {
+	let current = canonicalRoot(dir);
+	for (;;) {
+		try {
+			return fs.statSync(nodePath.join(current, ".git")).isFile();
+		} catch {
+			// Walk up to parent directory.
+		}
+		const parent = nodePath.dirname(current);
+		if (parent === current) return false;
+		current = parent;
+	}
+}
+
 function putCursor<K extends "grep" | "find">(
 	store: CursorStore,
 	kind: K,
@@ -192,15 +209,67 @@ function formatGrepOutput(result: GrepResult): string {
 	return lines.join("\n");
 }
 
-function formatFindOutput(result: SearchResult, limit: number, pattern: string): { output: string; weak: boolean; shownCount: number } {
-	if (result.items.length === 0) return { output: "No files found matching pattern", weak: false, shownCount: 0 };
+function clampFindLimit(limit: number | undefined): number {
+	if (limit === undefined || Number.isNaN(limit)) return DEFAULT_FIND_LIMIT;
+	if (limit <= 1) return 1;
+	if (limit >= FIND_LIMIT_MAX) return FIND_LIMIT_MAX;
+	return Math.floor(limit);
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const suffix = "...";
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+	const budget = Math.max(0, maxBytes - suffixBytes);
+	if (budget === 0) return suffix.slice(0, maxBytes);
+	let end = 0;
+	let bytes = 0;
+	for (const ch of text) {
+		const chBytes = Buffer.byteLength(ch, "utf8");
+		if (bytes + chBytes > budget) break;
+		bytes += chBytes;
+		end += ch.length;
+	}
+	return `${text.slice(0, end)}${suffix}`;
+}
+
+function formatFindOutput(
+	result: SearchResult,
+	limit: number,
+	pattern: string,
+	maxBytes = FIND_MAX_OUTPUT_BYTES,
+): { output: string; weak: boolean; shownCount: number; candidateCount: number; byteCapped: boolean } {
+	if (result.items.length === 0) {
+		return { output: "No files found matching pattern", weak: false, shownCount: 0, candidateCount: 0, byteCapped: false };
+	}
 	const topScore = result.scores[0]?.total ?? 0;
 	const weak = topScore < Math.floor((pattern.length * 12 * 50) / 100);
-	const shown = result.items.slice(0, weak ? Math.min(FIND_WEAK_SAMPLE_SIZE, limit) : limit);
+	const candidates = result.items.slice(0, weak ? Math.min(FIND_WEAK_SAMPLE_SIZE, limit) : limit);
+	const lines: string[] = [];
+	let usedBytes = 0;
+	let byteCapped = false;
+	for (const item of candidates) {
+		const line = `${item.relativePath}${fffFileAnnotation(item)}`;
+		const sepBytes = lines.length > 0 ? 1 : 0;
+		const lineBytes = Buffer.byteLength(line, "utf8");
+		if (lines.length === 0 && lineBytes > maxBytes) {
+			lines.push(truncateUtf8Bytes(line, maxBytes));
+			byteCapped = true;
+			break;
+		}
+		if (usedBytes + sepBytes + lineBytes > maxBytes) {
+			byteCapped = true;
+			break;
+		}
+		lines.push(line);
+		usedBytes += sepBytes + lineBytes;
+	}
 	return {
-		output: shown.map((item) => `${item.relativePath}${fffFileAnnotation(item)}`).join("\n"),
+		output: lines.join("\n"),
 		weak,
-		shownCount: shown.length,
+		shownCount: lines.length,
+		candidateCount: candidates.length,
+		byteCapped,
 	};
 }
 
@@ -224,7 +293,8 @@ function textResult<T>(text: string, details: T): AgentToolResult<T> {
 }
 
 function grepPaging(cursors: CursorStore, params: { limit?: number; context?: number; cursor?: string }) {
-	const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
+	const rawLimit = params.limit === undefined || Number.isNaN(params.limit) ? DEFAULT_GREP_LIMIT : params.limit;
+	const effectiveLimit = Math.max(1, Math.floor(rawLimit));
 	return {
 		effectiveLimit,
 		pageSize: Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX),
@@ -272,7 +342,7 @@ const findSchema = Type.Object({
 	}),
 	path: pathConstraintSchema,
 	exclude: excludePathsSchema,
-	limit: Type.Optional(Type.Number({ description: `Max results per page (default ${DEFAULT_FIND_LIMIT})` })),
+	limit: Type.Optional(Type.Number({ description: `Max results per page (default ${DEFAULT_FIND_LIMIT}, max ${FIND_LIMIT_MAX})` })),
 	cursor: Type.Optional(Type.String({ description: "Pagination cursor from previous result" })),
 });
 
@@ -485,7 +555,8 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 			if (!startupConfigResolved) resolveStartupConfig();
 			const optOut = scanOptOutReason(cwd);
 			if (optOut) throw new Error(optOut);
-			const res = await ensureConfiguredRoot(cwd, "workspace", signal);
+			const ephemeral = childSession || isLinkedGitWorktree(cwd);
+			const res = await ensureConfiguredRoot(cwd, ephemeral ? "aux" : "workspace", signal, ephemeral ? true : undefined);
 			if (cwd === activeCwd) currentWorkspaceRoot = res.root;
 			return res.root;
 		}
@@ -650,6 +721,8 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 					return;
 				}
 
+				if (childSession || isLinkedGitWorktree(activeCwd)) return;
+
 				const root = await ensureWorkspaceRoot(activeCwd);
 				if (!childSession && enableHomeDirScanning && isHomeDir(activeCwd)) {
 					warnHomeDirScan(activeCwd);
@@ -672,6 +745,8 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 
 		pi.on("session_shutdown", async () => {
 			stopHomeScanStatus();
+			currentWorkspaceRoot = null;
+			uiCtx = null;
 			if (!childSession) {
 				hostState.openInstances.delete(instanceToken);
 				host.childSessionHooks.sync("fff", childHook, hostState.openInstances.size > 0);
@@ -791,9 +866,10 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 						? (await ensureConfiguredRoot(resumed.auxRoot, "aux", signal, true)).root
 						: await ensureWorkspaceRoot(toolCwd, signal);
 					({ pageSize: effectiveLimit, query, pattern, nextPageIndex: pageIndex, auxRoot } = resumed);
+					effectiveLimit = clampFindLimit(effectiveLimit);
 				} else {
 					({ root, query, auxRoot } = await resolveSearchTarget(params.path, params.pattern, params.exclude, toolCwd, signal));
-					effectiveLimit = Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
+					effectiveLimit = clampFindLimit(params.limit);
 					pattern = params.pattern;
 					pageIndex = 0;
 				}
@@ -812,6 +888,11 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 						`Query "${pattern}" produced only weak scattered fuzzy matches. Output capped at ${formatted.shownCount}/${result.totalMatched}.`,
 					);
 				}
+				if (formatted.byteCapped) {
+					notices.push(
+						`Output truncated to ${Math.round(FIND_MAX_OUTPUT_BYTES / 1024)} KiB (${formatted.shownCount}/${formatted.candidateCount} items shown on this page; narrow pattern/path or lower limit)`,
+					);
+				}
 				if (!formatted.weak && hasMore) {
 					const remaining = result.totalMatched - shownSoFar;
 					const cursorId = storeFindCursor({ query, pattern, pageSize: effectiveLimit, nextPageIndex: pageIndex + 1, auxRoot });
@@ -823,6 +904,7 @@ export function createFffExtension(options?: FffExtensionOptions): ExtensionFact
 					totalFiles: result.totalFiles,
 					pageIndex,
 					hasMore,
+					...(formatted.byteCapped ? { truncated: true } : {}),
 				});
 			},
 		});

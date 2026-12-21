@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentHostContext } from "../../host-context.ts";
 import { type FffBackend, type FffIpcTransport, getSharedFffBackend, setSharedFffBackend } from "../client.ts";
-import { type ChildSessionHook, createFffExtension, createModule as createFffModule } from "../index.ts";
+import {
+	type ChildSessionHook,
+	createFffExtension,
+	createModule as createFffModule,
+	FIND_LIMIT_MAX,
+	FIND_MAX_OUTPUT_BYTES,
+} from "../index.ts";
 import {
 	createBackendTracker,
 	createEnvSnapshot,
@@ -726,6 +732,165 @@ describe("pi-fff extension integration", () => {
 			await discoveredExtApi.emit("session_shutdown");
 			await parent2.emit("session_shutdown");
 			expect(getFffHooks()).toHaveLength(0);
+		});
+	});
+
+	describe("6. Lazy child/worktree ensure, evictable aux roots, and fffind limit/byte clamping", () => {
+		it("defers ensureRoot lazily for child and linked-worktree sessions until first search and passes evictable kind='aux' with exact=true", async () => {
+			const mainRepo = path.join(sandboxDir, "lazy-main-repo");
+			const wt1 = path.join(sandboxDir, "lazy-wt-1");
+			const wt2 = path.join(sandboxDir, "lazy-wt-2");
+			initGitRepo(mainRepo, { "src/main.ts": "export const MAIN_LAZY = 1;\n" });
+			git(mainRepo, "worktree", "add", "-q", "--detach", wt1, "HEAD");
+			git(mainRepo, "worktree", "add", "-q", "--detach", wt2, "HEAD");
+			writeFiles(wt1, { "src/wt1-only.ts": "export const WT1_LAZY = 1;\n" });
+
+			const ensuredCalls: Array<{ basePath: string; kind: "workspace" | "aux"; exact?: boolean }> = [];
+			const realBackend = backends.make();
+			const spyBackend: FffBackend = {
+				...realBackend,
+				ensureRoot: async (opts, sig) => {
+					ensuredCalls.push({ basePath: opts.basePath, kind: opts.kind, exact: opts.exact });
+					return realBackend.ensureRoot(opts, sig);
+				},
+				grep: (r, q, o, s) => realBackend.grep(r, q, o, s),
+				multiGrep: (r, o, s) => realBackend.multiGrep(r, o, s),
+				fileSearch: (r, q, o, s) => realBackend.fileSearch(r, q, o, s),
+				mixedSearch: (r, q, o, s) => realBackend.mixedSearch(r, q, o, s),
+				getScanProgress: (r, s) => realBackend.getScanProgress(r, s),
+				healthCheck: (r, s) => realBackend.healthCheck(r, s),
+				scanFiles: (r, s) => realBackend.scanFiles(r, s),
+				getPid: () => realBackend.getPid(),
+				dispose: () => realBackend.dispose(),
+			};
+
+			// Top-level non-worktree session still ensures eagerly as pinned workspace.
+			const top = createSessionHarness({ backend: spyBackend, agentDir, cwd: mainRepo, mode: "tui" });
+			await top.emit("session_start");
+			expect(ensuredCalls).toHaveLength(1);
+			expect(ensuredCalls[0]).toMatchObject({ basePath: mainRepo, kind: "workspace" });
+
+			// Child session in worktree 1: NO ensureRoot on session_start.
+			const child = createSessionHarness({
+				backend: spyBackend,
+				agentDir,
+				cwd: wt1,
+				mode: "print",
+				entries: [{ type: "custom", customType: SESSION_LINK_TYPE, data: { kind: "subagent" } }],
+			});
+			await child.emit("session_start");
+			expect(ensuredCalls).toHaveLength(1);
+
+			// Top-level TUI session in linked worktree 2: ALSO deferred until first search.
+			const wtTop = createSessionHarness({ backend: spyBackend, agentDir, cwd: wt2, mode: "tui" });
+			await wtTop.emit("session_start");
+			expect(ensuredCalls).toHaveLength(1);
+			await wtTop.emit("session_shutdown");
+
+			// First fffind call in child triggers lazy ensure with evictable kind="aux", exact=true.
+			const found = await child.callTool("fffind", { pattern: "wt1-only.ts" });
+			expect(found.text).toContain("src/wt1-only.ts");
+			expect(ensuredCalls).toHaveLength(2);
+			expect(ensuredCalls[1]).toEqual({ basePath: wt1, kind: "aux", exact: true });
+
+			const health = await realBackend.healthCheck(realpathSync(mainRepo));
+			expect(health.ok).toBe(true);
+			if (health.ok) {
+				expect(health.value).toMatchObject({ sharedRoots: 2, pinnedRoots: 1, auxRoots: 1 });
+			}
+
+			await child.emit("session_shutdown");
+			await top.emit("session_shutdown");
+		});
+
+		it("clamps fffind limit to [1, FIND_LIMIT_MAX] and caps formatted output bytes cleanly", async () => {
+			const repoDir = path.join(sandboxDir, "clamp-find-repo");
+			initGitRepo(repoDir, { "src/a.ts": "export const a = 1;\n" });
+
+			const requestedPageSizes: number[] = [];
+			const longDir = "nested-segment-".repeat(20); // ~300 bytes per path
+			const makeItems = (count: number) =>
+				Array.from({ length: count }, (_, i) => ({
+					relativePath: `${longDir}/item-${String(i).padStart(4, "0")}.ts`,
+					fileName: `item-${String(i).padStart(4, "0")}.ts`,
+					gitStatus: "clean",
+					size: 10,
+					modified: 0,
+					isBinary: false,
+					totalFrecencyScore: 0,
+					accessFrecencyScore: 0,
+					modificationFrecencyScore: 0,
+				}));
+
+			const stub = createStubBackend({
+				fileSearch: async (_root, _query, opts) => {
+					const pageSize = opts?.pageSize ?? 30;
+					requestedPageSizes.push(pageSize);
+					const items = makeItems(pageSize);
+					return {
+						ok: true,
+						value: {
+							items,
+							scores: items.map(() => ({ total: 500, baseScore: 500, filenameBonus: 0, specialFilenameBonus: 0, frecencyBoost: 0, distancePenalty: 0, currentFilePenalty: 0, comboMatchBoost: 0, exactMatch: true, matchType: "exact" })),
+							totalMatched: 500,
+							totalFiles: 500,
+						},
+					};
+				},
+			});
+
+			const session = createSessionHarness({ backend: stub, agentDir, cwd: repoDir, mode: "tui" });
+			await session.emit("session_start");
+
+			// Huge limit is clamped to FIND_LIMIT_MAX (200) and formatted output is capped to FIND_MAX_OUTPUT_BYTES.
+			const huge = await session.callTool("fffind", { pattern: "item", limit: 100_000 });
+			expect(requestedPageSizes[0]).toBe(FIND_LIMIT_MAX);
+			const [body] = huge.text.split("\n\n[");
+			expect(Buffer.byteLength(body!, "utf8")).toBeLessThanOrEqual(FIND_MAX_OUTPUT_BYTES);
+			expect(huge.text).toContain("Output truncated to");
+			expect(huge.result.details).toMatchObject({ truncated: true, hasMore: true });
+
+			// Non-positive, NaN, and Infinity limits clamp deterministically.
+			await session.callTool("fffind", { pattern: "item", limit: 0 });
+			await session.callTool("fffind", { pattern: "item", limit: -10 });
+			await session.callTool("fffind", { pattern: "item", limit: Number.POSITIVE_INFINITY });
+			await session.callTool("fffind", { pattern: "item", limit: Number.NaN });
+			expect(requestedPageSizes.slice(1)).toEqual([1, 1, FIND_LIMIT_MAX, 30]);
+
+			// Single oversized multi-byte UTF-8 path is truncated safely without exceeding FIND_MAX_OUTPUT_BYTES.
+			const singleHugeStub = createStubBackend({
+				fileSearch: async () => ({
+					ok: true,
+					value: {
+						items: [
+							{
+								relativePath: `${"界".repeat(20_000)}.ts`,
+								fileName: "huge.ts",
+								gitStatus: "clean",
+								size: 10,
+								modified: 0,
+								isBinary: false,
+								totalFrecencyScore: 0,
+								accessFrecencyScore: 0,
+								modificationFrecencyScore: 0,
+							},
+						],
+						scores: [{ total: 500, baseScore: 500, filenameBonus: 0, specialFilenameBonus: 0, frecencyBoost: 0, distancePenalty: 0, currentFilePenalty: 0, comboMatchBoost: 0, exactMatch: true, matchType: "exact" }],
+						totalMatched: 1,
+						totalFiles: 1,
+					},
+				}),
+			});
+			const singleSession = createSessionHarness({ backend: singleHugeStub, agentDir, cwd: repoDir, mode: "tui" });
+			await singleSession.emit("session_start");
+			const singleRes = await singleSession.callTool("fffind", { pattern: "huge", limit: 10 });
+			const [singleBody] = singleRes.text.split("\n\n[");
+			expect(Buffer.byteLength(singleBody!, "utf8")).toBeLessThanOrEqual(FIND_MAX_OUTPUT_BYTES);
+			expect(singleBody!.endsWith("...")).toBe(true);
+			expect(singleRes.result.details).toMatchObject({ truncated: true });
+
+			await singleSession.emit("session_shutdown");
+			await session.emit("session_shutdown");
 		});
 	});
 });

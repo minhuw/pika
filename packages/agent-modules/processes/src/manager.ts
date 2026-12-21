@@ -11,8 +11,8 @@ import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/tex
 import { isLiveStatus } from "./types.ts";
 import type { LogQuery, LogRead, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, StopResult, WaitOptions } from "./types.ts";
 
-const DEFAULTS = { maxLive: 16, maxLogBytes: 32 * 1024 * 1024, retentionMs: 7 * 86_400_000, errorCooldownMs: 30_000, graceMs: 3000, readySec: 120, waitSec: 600 };
-const TIMINGS = { startSettleMs: 150, closeGraceMs: 2000, leftoverPauseMs: 100, leftoverGraceMs: 1000 };
+const DEFAULTS = { maxLive: 16, maxExited: 32, maxLogBytes: 32 * 1024 * 1024, retentionMs: 7 * 86_400_000, errorCooldownMs: 30_000, graceMs: 3000, readySec: 120, waitSec: 600 };
+const TIMINGS = { startSettleMs: 150, closeGraceMs: 2000, leftoverPauseMs: 100, leftoverPollMs: 20, leftoverGraceMs: 1000 };
 const LIMITS = { maxUrls: 5, tailLines: 20, tailBytes: 4096, errorBatch: 10 };
 
 interface Plan { disabled: boolean; pattern?: RegExp; port?: number; url?: string; timeoutMs: number; errorPattern?: RegExp }
@@ -58,6 +58,8 @@ function assertPositive(value: number, field: string): number {
 function createManagerCore(options: ManagerOptions) {
 	if (process.platform === "win32") throw new Error("The process manager supports macOS and Linux only.");
 	const maxLive = options.maxLive ?? DEFAULTS.maxLive;
+	const maxExited = options.maxExited ?? DEFAULTS.maxExited;
+	if (!Number.isInteger(maxExited) || maxExited < 0) throw new Error(`maxExited must be a non-negative integer, got ${maxExited}.`);
 	const maxLogBytes = options.maxLogBytes ?? DEFAULTS.maxLogBytes;
 	const errorCooldownMs = options.errorCooldownMs ?? DEFAULTS.errorCooldownMs;
 	const mkdirMode = (dir: string, recursive = false) => { fs.mkdirSync(dir, { recursive, mode: 0o700 }); fs.chmodSync(dir, 0o700); };
@@ -70,6 +72,7 @@ function createManagerCore(options: ManagerOptions) {
 	fs.chmodSync(ownerPath, 0o600);
 
 	const records = new Map<string, ProcessRecord>();
+	const exitedOrder = new Set<string>();
 	const waits = new Map<string, Wait>();
 	const listeners = new Set<(event: ProcessEvent) => void>();
 	const inFlight = new Set<Promise<unknown>>();
@@ -108,10 +111,27 @@ function createManagerCore(options: ManagerOptions) {
 	const isBusy = (r: ProcessRecord) => isLiveStatus(r.info.status) || r.restarting !== undefined;
 	const current = (r: ProcessRecord, run: Run) => r.run === run;
 	const active = (r: ProcessRecord, run: Run) => current(r, run) && !run.exited;
-	const forWaits = (r: ProcessRecord, fn: (wait: Wait) => void) => { for (const wait of [...waits.values()]) if (wait.record === r) fn(wait); };
-	const removeRecord = (r: ProcessRecord) => { r.log.remove(); records.delete(r.info.id); };
+	const forWaits = (r: ProcessRecord, fn: (wait: Wait) => void) => {
+		if (waits.size === 0) return;
+		for (const wait of [...waits.values()]) if (wait.record === r) fn(wait);
+	};
+	const removeRecord = (r: ProcessRecord) => {
+		exitedOrder.delete(r.info.id);
+		r.log.remove();
+		records.delete(r.info.id);
+	};
+	const evictExited = () => {
+		while (exitedOrder.size > maxExited) {
+			const oldestId = exitedOrder.values().next().value;
+			if (oldestId === undefined) break;
+			exitedOrder.delete(oldestId);
+			const oldest = records.get(oldestId);
+			if (!oldest || isBusy(oldest)) continue;
+			removeRecord(oldest);
+		}
+	};
 	const destroyPipes = (child: ChildProcessByStdio<null, Readable, Readable>) => { child.stdout.destroy(); child.stderr.destroy(); };
-	const closeLogQuietly = (r: ProcessRecord) => { try { r.log.close(); } catch {} };
+	const closeLogQuietly = async (r: ProcessRecord) => { try { await r.log.close(); } catch {} };
 	const addProbe = (r: ProcessRecord, run: Run, probe: () => Promise<boolean>, ms: number, kind: string) => {
 		run.stopProbes.push(pollUntil(probe, ms, () => satisfy(r, run, kind)));
 	};
@@ -175,23 +195,30 @@ function createManagerCore(options: ManagerOptions) {
 			const pending = new Set<string>([...(plan.pattern ? ["pattern"] : []), ...(plan.port !== undefined ? ["port"] : []), ...(plan.url !== undefined ? ["url"] : [])]);
 			if (!plan.disabled && pending.size === 0) pending.add("auto-url");
 			const run: Run = {
-				child, pid, pending, autoProbing: false, stopProbes: [], stopWatchdog: attachWatchdog(pid),
+				child, pid, pending, autoProbing: false, stopProbes: [],
+				stopWatchdog: record.info.attached ? undefined : attachWatchdog(pid),
 				errorLines: [], suppressed: 0, errorMuted: false, exited: false, finished: Promise.resolve(),
 			};
 			if (record.run) { stopReadiness(record.run); clearTimeout(record.run.errorTimer); }
 			record.run = run;
+			exitedOrder.delete(record.info.id);
 			const { info } = record;
 			Object.assign(info, { pid, status: plan.disabled ? "running" : "starting", startedAt: Date.now(), urls: [] });
 			for (const key of ["readyAt", "endedAt", "exitCode", "signal"] as const) delete info[key];
 			releaseSpawn(pid, false);
 
 			const splitters = [new LineSplitter(), new LineSplitter()];
+			const needsLineScan = () => info.urls.length < LIMITS.maxUrls || plan.pattern !== undefined || plan.errorPattern !== undefined || waits.size > 0;
 			const output = (splitter: LineSplitter) => (chunk: Buffer) => {
 				if (!current(record, run)) return;
 				record.log.append(chunk);
 				record.lastByte = chunk.at(-1);
 				info.logBytes = record.log.bytes;
-				for (const line of splitter.push(chunk)) if (active(record, run)) handleLine(record, run, line);
+				if (active(record, run) && needsLineScan()) {
+					for (const line of splitter.push(chunk)) if (active(record, run)) handleLine(record, run, line);
+				} else {
+					splitter.reset();
+				}
 				if (info.attached) record.options.onOutput?.(chunk);
 			};
 			child.stdout.on("data", output(splitters[0]!));
@@ -206,8 +233,21 @@ function createManagerCore(options: ManagerOptions) {
 			}
 			run.finished = track(record, run, exited, closed, splitters).catch(() => {});
 			changed(record);
-			try { await delay(TIMINGS.startSettleMs, undefined, { signal: shutdownController.signal }); }
-			catch (error) { if ((error as { name?: string }).name !== "AbortError") throw error; }
+			if (!info.attached && !shuttingDown) {
+				await new Promise<void>((resolve) => {
+					let settled = false;
+					const finish = () => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(settleTimer);
+						shutdownController.signal.removeEventListener("abort", finish);
+						resolve();
+					};
+					const settleTimer = setTimeout(finish, TIMINGS.startSettleMs);
+					shutdownController.signal.addEventListener("abort", finish, { once: true });
+					void run.finished.then(finish);
+				});
+			}
 			if (shuttingDown) { await stop(record, DEFAULTS.graceMs); throw new Error("Process manager is shutting down."); }
 		});
 	}
@@ -220,8 +260,12 @@ function createManagerCore(options: ManagerOptions) {
 			stopReadiness(run);
 			if (!current(record, run)) return;
 			const reap = (async () => {
-				if (run.stopping) return;
-				await delay(TIMINGS.leftoverPauseMs);
+				if (run.stopping || !groupAlive(run.pid)) return;
+				const deadline = Date.now() + TIMINGS.leftoverPauseMs;
+				while (Date.now() < deadline) {
+					await delay(Math.min(TIMINGS.leftoverPollMs, Math.max(1, deadline - Date.now())));
+					if (!current(record, run) || run.stopping || !groupAlive(run.pid)) return;
+				}
 				if (current(record, run) && !run.stopping && groupAlive(run.pid)) await terminateGroup(run.pid, TIMINGS.leftoverGraceMs);
 			})().catch(() => {});
 			await Promise.race([closed, new Promise<void>((resolve) => (timer = setTimeout(resolve, TIMINGS.closeGraceMs)))]);
@@ -229,14 +273,16 @@ function createManagerCore(options: ManagerOptions) {
 			await reap;
 			destroyPipes(run.child);
 			if (!current(record, run)) return;
-			for (const splitter of splitters) for (const line of splitter.end()) handleLine(record, run, line);
+			if (!record.info.attached || record.plan.errorPattern !== undefined || waits.size > 0) {
+				for (const splitter of splitters) for (const line of splitter.end()) handleLine(record, run, line);
+			}
 		} catch {
 		} finally {
 			clearTimeout(timer);
 			clearTimeout(run.errorTimer);
 			destroyPipes(run.child);
 			if (!groupAlive(run.pid)) run.stopWatchdog?.();
-			if (current(record, run)) closeLogQuietly(record);
+			if (current(record, run)) await closeLogQuietly(record);
 		}
 		if (!current(record, run)) return;
 		if (run.errorLines.length) emitErrors(record, run);
@@ -245,13 +291,20 @@ function createManagerCore(options: ManagerOptions) {
 		emit({ type: "exit", process: snapshot(record), requested, tail: tail(record) });
 		forWaits(record, (wait) => finishWait(wait, wait.options.until === "exit" ? "satisfied" : "exited"));
 		changed(record);
+		if (records.get(record.info.id) === record && !isBusy(record)) {
+			exitedOrder.delete(record.info.id);
+			exitedOrder.add(record.info.id);
+			evictExited();
+		}
 	}
 
 	function handleLine(record: ProcessRecord, run: Run, line: string): void {
 		if (!current(record, run)) return;
 		const { info, plan } = record;
-		const fresh = findLocalUrls(line).filter((url) => !info.urls.includes(url));
-		if (fresh.length && info.urls.length < LIMITS.maxUrls) { info.urls.push(...fresh.slice(0, LIMITS.maxUrls - info.urls.length)); changed(record); }
+		if (info.urls.length < LIMITS.maxUrls && line.includes("://")) {
+			const fresh = findLocalUrls(line).filter((url) => !info.urls.includes(url));
+			if (fresh.length) { info.urls.push(...fresh.slice(0, LIMITS.maxUrls - info.urls.length)); changed(record); }
+		}
 		if (run.pending.has("auto-url") && !run.autoProbing && info.urls.length && !run.exited && !run.stopping) {
 			run.autoProbing = true;
 			const port = urlPort(info.urls[0]!);
@@ -341,7 +394,7 @@ function createManagerCore(options: ManagerOptions) {
 				record.lastByte = 10;
 				record.info.logBytes = record.log.bytes;
 				try { await launch(record); }
-				catch (error) { closeLogQuietly(record); throw error; }
+				catch (error) { await closeLogQuietly(record); throw error; }
 				return snapshot(record);
 			});
 			const tailPromise = next.then(() => undefined, () => undefined);
@@ -371,12 +424,12 @@ function createManagerCore(options: ManagerOptions) {
 				checkCapacity();
 				const id = uniqueId("p", (c) => records.has(c));
 				const logPath = path.join(runDir, `${id}.log`);
-				fs.closeSync(openPrivateAppend(logPath));
+				const initialFd = openPrivateAppend(logPath);
 				const record: ProcessRecord = {
 					info: { id, name: start.name ?? defaultName(start.command), command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
 					options: { ...start, env: start.env && { ...start.env } },
 					plan,
-					log: new LogFile(logPath, maxLogBytes),
+					log: new LogFile(logPath, maxLogBytes, initialFd),
 				};
 				records.set(id, record);
 				try {
@@ -395,6 +448,7 @@ function createManagerCore(options: ManagerOptions) {
 		get: (idOrName) => snapshot(find(idOrName)),
 		async logs(idOrName: string, query: LogQuery = {}): Promise<LogRead> {
 			const record = find(idOrName);
+			await record.log.flush();
 			return record.log.read(query, !isLiveStatus(record.info.status));
 		},
 		stop: (idOrName, graceMs = DEFAULTS.graceMs) => stop(find(idOrName), graceMs),
@@ -414,7 +468,15 @@ function createManagerCore(options: ManagerOptions) {
 			else if (!isLiveStatus(record.info.status)) process.nextTick(() => finishWait(wait, until === "exit" ? "satisfied" : "exited"));
 			return id;
 		},
-		detach(idOrName) { const r = find(idOrName); r.info.attached = false; changed(r); return snapshot(r); },
+		detach(idOrName) {
+			const r = find(idOrName);
+			r.info.attached = false;
+			if (r.run && !r.run.exited && !r.run.stopping && !r.run.stopWatchdog) {
+				r.run.stopWatchdog = attachWatchdog(r.run.pid);
+			}
+			changed(r);
+			return snapshot(r);
+		},
 		discard(idOrName) {
 			const r = find(idOrName);
 			if (isBusy(r)) throw new Error(`Process "${r.info.name}" is still ${r.restarting ? "restarting" : r.info.status}; stop it first.`);
