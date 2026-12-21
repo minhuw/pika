@@ -20,11 +20,11 @@ import type { AgentStreamSource } from "./AgentStreamContext";
 import { AgentThreadView, UserPromptBubble, type AgentThreadDraftControls } from "./AgentThreadView";
 import type { ComposerSubmitPayload } from "./ComposerDock";
 import { shortAgo } from "./inbox";
-import { isThinkingLevel, loadDefaultLanguage, loadModelPreferences, type HarnessModelProvider } from "./modelPreferences";
+import { isThinkingLevel, loadModelPreferences, type HarnessModelProvider } from "./modelPreferences";
 import { SidebarSearch } from "./SidebarSearch";
 import { HOVER_ACTIONS_CLASS, SidebarHeader, useDebouncedAgentPrefetch, useSidebarSearch } from "./sidebarShared";
 import { agentMark, StatusGlyph, WorkingRing } from "./status";
-import { errorMessage, isAgentRunningState } from "./threadCanvasHooks";
+import { errorMessage, isAgentRunningState, useDraftLanguage } from "./threadCanvasHooks";
 import { useDelayedPending } from "./useDelayedPending";
 
 export interface ConversationEntry { key: string; node: NodeView; agent: AgentInfo }
@@ -360,6 +360,7 @@ export function ConversationCanvas({
 
 	const [draftNodeId, setDraftNodeId] = useState<string>(() => connectedNodes[0]?.info.id ?? "");
 	const [draftTools, setDraftTools] = useState<ConversationTools>(() => ({ ...DEFAULT_CONVERSATION_TOOLS }));
+	const [draftLanguage, setDraftLanguage] = useDraftLanguage();
 	const [draftModel, setDraftModel] = useState<DraftModelConfig>(() => {
 		const prefs = loadModelPreferences();
 		return {
@@ -484,14 +485,13 @@ export function ConversationCanvas({
 		const nextPending = { id: draftOptId, text: trimmed };
 		draftPendingRef.current = nextPending;
 		setDraftPending(nextPending);
-		const defaultLanguage = loadDefaultLanguage();
 		void onSpawnConversation(effectiveNodeId, {
 			message: trimmed,
 			...(draftModel.provider ? { provider: draftModel.provider } : {}),
 			...(draftModel.modelId ? { model: draftModel.modelId } : {}),
 			...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
 			...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
-			...(defaultLanguage ? { language: defaultLanguage } : {}),
+			...(draftLanguage ? { language: draftLanguage } : {}),
 			conversationTools: draftTools,
 		}).catch((failure) => {
 			if (awaitingPendingBindSeqRef.current === spawnSeq) awaitingPendingBindSeqRef.current = null;
@@ -701,12 +701,14 @@ export function ConversationCanvas({
 				modelId: draftModel.modelId,
 				thinking: draftModel.thinking,
 				...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+				...(draftLanguage ? { responseLanguage: draftLanguage } : {}),
 				sending: Boolean(!active && draftPending),
 				optimisticPrompt: draftPending,
 				onConsumeOptimisticPrompt: consumeDraftPending,
 				onSelectModel: handleDraftSelectModel,
 				onThinkingChange: handleDraftThinkingChange,
 				onChangeServiceTier: handleDraftServiceTierChange,
+				onChangeResponseLanguage: setDraftLanguage,
 				onSubmit: handleDraftSubmit,
 			}}
 			toolsBar={toolsBar}

@@ -40,7 +40,7 @@ import { ReviewCommentsCard } from "./DiffReviewControls";
 import type { WorkspaceSummary } from "../../lib/types";
 import type { DraftNodeOption, DraftThreadSubmitParams } from "./DraftThreadView";
 import { ThreadTabShell } from "./ThreadTabShell";
-import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
 import { isServiceTier, type AgentChatroomSummary, type ServiceTier } from "./hud/types";
 import type { MajorMode } from "./majorMode";
@@ -111,6 +111,11 @@ export interface WorkspaceViewProps {
 	onPickNative?: (defaultPath?: string) => Promise<string | null>;
 	modelProviders?: readonly HarnessModelProvider[];
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
+	onSelectTerminal?: (terminalId: string) => void;
+	onNewProjectTerminal?: () => void;
+	onKillTerminal?: (terminal: TerminalInfo) => void;
+	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	onSelectChangedFile?: (path: string) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
@@ -326,11 +331,32 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 	};
 
 	const draggedTab = dragging ? ws.tabs[dragging] : undefined;
+	const hasActiveAgentTab = Object.values(ws.groups).some((group) => activeTab(ws, group.id)?.kind === "agent");
+	const hasVisibleTabStrip = Object.values(ws.groups).some((group) => !isTabStripHidden(ws, group, props.majorMode));
+	const showWorkspaceInspector = props.majorMode === "agent" && Boolean(props.highlightsOpen) && !hasActiveAgentTab;
 	const content = (
 		<TerminalSlotsContext.Provider value={props.slots}>
 			<DndContext sensors={sensors} onDragStart={onDragStart} onDragMove={onDragMove} onDragEnd={onDragEnd} onDragCancel={clearDrag}>
 				<div ref={root} className="relative flex min-h-0 min-w-0 flex-1" data-workspace="">
 					<SplitNode node={ws.root} path={[]} view={props} groupElements={groupElements} onMenu={openMenu} rename={renameControl} style={{ flex: "1 1 0%" }} />
+					{showWorkspaceInspector && (
+						<FloatingHighlightsCard
+							open
+							onClose={() => props.onCloseHighlights?.()}
+							{...opt({
+								terminals: props.projectTerminals,
+								home: props.home,
+								onSelectTerminal: props.onSelectTerminal,
+								onNewTerminal: props.onNewProjectTerminal,
+								onKillTerminal: props.onKillTerminal,
+								onRestartTerminal: props.onRestartTerminal,
+								changedFiles: props.changedFileItems,
+								onSelectChangedFile: props.onSelectChangedFile,
+							})}
+							connected={Boolean(props.agentConnected ?? true)}
+							className={cx("max-lg:hidden", hasVisibleTabStrip && "top-12 max-h-[calc(100%-60px)]")}
+						/>
+					)}
 					{target && (
 						<div
 							className={cx("pointer-events-none absolute z-20", target.zone === "strip" ? "bg-accent" : "border-2 border-accent bg-accent-soft")}
@@ -587,6 +613,9 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			onSelectChatroom: view.onSelectChatroom, mutationMeta, onLoadMore: aa?.loadMore, onReadEntry: aa?.readEntry,
 			onPrewarm: aa?.prewarm, onStopTask: aa?.stopTask, onArchive: aa?.archive, onDelete: aa?.deleteSession,
 			onOpenBrowser: aa?.openBrowser, onOpenShell: aa?.openShell, streamSource: view.streamSource,
+			projectTerminals: view.projectTerminals, onSelectTerminal: view.onSelectTerminal,
+			onNewProjectTerminal: view.onNewProjectTerminal, onKillTerminal: view.onKillTerminal,
+			onRestartTerminal: view.onRestartTerminal,
 		}),
 	};
 

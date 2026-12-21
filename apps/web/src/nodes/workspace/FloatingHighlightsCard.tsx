@@ -1,19 +1,22 @@
 /** Floating right Session Inspector card for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
-import { FileDiff, GitBranch, GitFork, Hash, ListChecks, MessageSquare, Square, Terminal, Wrench, X } from "lucide-react";
+import { FileDiff, GitBranch, GitFork, Hash, ListChecks, MessageSquare, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
 import { tip } from "../chrome/Tooltips";
+import { homePath, paneLabel } from "../client/normalize";
 import {
 	type AgentOrchestrationCommand,
 	type AgentStopTaskResult,
 	type OrchestrationStateSnapshot,
 	type OrchestrationWorktreeStatus,
+	SETUP_ROLE,
 	type StopTaskTarget,
 	sanitize,
+	type TerminalInfo,
 } from "../contract";
 import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger";
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
@@ -34,7 +37,7 @@ import type { WorkspaceSwarmCardStatus } from "./swarm-board";
 
 const MAX_PREVIEW_ROWS = 4;
 const MAX_ORCHESTRATION_PREVIEW = 8;
-type CollapsibleSectionKey = "orchestration" | "chatrooms" | "processes" | "changes";
+type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "processes" | "changes";
 
 export interface FloatingHighlightsChangedFile {
 	path: string;
@@ -42,10 +45,23 @@ export interface FloatingHighlightsChangedFile {
 	deletions?: number;
 }
 
+export interface FloatingHighlightsTerminalItem {
+	terminal: TerminalInfo;
+	worktreeLabel?: string;
+	inCurrentWorktree?: boolean;
+	active?: boolean;
+}
+
 export interface FloatingHighlightsCardProps {
 	open: boolean;
 	onClose: () => void;
 	orchestrationState?: OrchestrationStateSnapshot;
+	terminals?: readonly FloatingHighlightsTerminalItem[];
+	home?: string;
+	onSelectTerminal?: (terminalId: string) => void;
+	onNewTerminal?: () => void;
+	onKillTerminal?: (terminal: TerminalInfo) => void;
+	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
 	swarmActive?: boolean;
@@ -281,6 +297,12 @@ export function FloatingHighlightsCard({
 	open,
 	onClose,
 	orchestrationState: propOrchestrationState,
+	terminals,
+	home,
+	onSelectTerminal,
+	onNewTerminal,
+	onKillTerminal,
+	onRestartTerminal,
 	chatrooms: propChatrooms,
 	onSelectChatroom: propOnSelectChatroom,
 	swarmActive = false,
@@ -373,11 +395,21 @@ export function FloatingHighlightsCard({
 				: orchView.summary.totalItems
 			: undefined;
 
+	const terminalsList = terminals ?? [];
+	const liveTerminalsCount = terminalsList.filter((item) => item.terminal.exited === undefined).length;
+	const terminalsCountLabel =
+		terminalsList.length > 0
+			? liveTerminalsCount !== terminalsList.length
+				? `${liveTerminalsCount}/${terminalsList.length}`
+				: terminalsList.length
+			: undefined;
+
 	const chatroomsList = propChatrooms ?? stream?.telemetry?.chatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
 	const onSelectChatroom = propOnSelectChatroom ?? hudCtx?.onSelectChatroom;
 	const processList = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
 	const filesList = changedFiles ?? [];
-	const hasAnySection = orchView.hasOrchestration || chatroomsList.length > 0 || processList.length > 0 || filesList.length > 0;
+	const hasAnySection =
+		orchView.hasOrchestration || terminalsList.length > 0 || chatroomsList.length > 0 || processList.length > 0 || filesList.length > 0;
 
 	const totalInsertions = filesList.reduce((acc, f) => acc + posNum(f.insertions), 0);
 	const totalDeletions = filesList.reduce((acc, f) => acc + posNum(f.deletions), 0);
@@ -414,8 +446,20 @@ export function FloatingHighlightsCard({
 						<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 						<p className="font-sans text-[12px] font-medium text-muted">Nothing active</p>
 						<p className="mt-1 font-sans text-[11px] leading-[1.45] text-subtle">
-							Orchestration, chatrooms, processes, and changed files appear here while this session works.
+							Orchestration, terminals, chatrooms, processes, and changed files appear here while this session works.
 						</p>
+						{onNewTerminal && (
+							<button
+								type="button"
+								disabled={!connected}
+								onClick={onNewTerminal}
+								data-highlights-new-terminal=""
+								className="mt-3 inline-flex h-6 items-center gap-1.5 rounded-[4px] border border-line bg-page px-2 font-sans text-[11px] font-medium text-ink transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+							>
+								<Plus size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								<span>New shell</span>
+							</button>
+						)}
 					</div>
 				)}
 
@@ -741,6 +785,153 @@ export function FloatingHighlightsCard({
 								Swarm mode active — no tasks or workers yet.
 							</p>
 						)}
+					</HighlightsSection>
+				)}
+
+				{terminalsList.length > 0 && (
+					<HighlightsSection
+						sectionKey="terminals"
+						title="Terminals"
+						count={terminalsCountLabel}
+						open={!collapsedSections.terminals}
+						onOpenChange={(o) => setSectionOpen("terminals", o)}
+						right={
+							onNewTerminal ? (
+								<button
+									type="button"
+									disabled={!connected}
+									onClick={onNewTerminal}
+									aria-label="New shell"
+									data-highlights-new-terminal=""
+									{...tip("New shell in current worktree")}
+									className="flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+								>
+									<Plus size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							) : undefined
+						}
+					>
+						<div className="mt-2">
+							<ul className="-mx-1.5 space-y-0.5">
+								{cap("terminals", terminalsList).map((item) => {
+									const { terminal, worktreeLabel, active } = item;
+									const running = terminal.exited === undefined;
+									const exitCode = terminal.exited?.code;
+									const exitSignal = terminal.exited?.signal;
+									const exitFailed = !running && (exitCode !== 0 || Boolean(exitSignal));
+									const label = paneLabel(terminal);
+									const shortCwd = homePath(sanitize(terminal.cwd), home);
+									const statusLabel = running
+										? fmtRelativeTime(terminal.createdAt)
+										: exitSignal
+											? exitSignal
+											: `exit ${exitCode ?? 0}`;
+									const tipParts = [
+										label,
+										running ? `running · PID ${terminal.pid}` : exitSignal ? `exited (${exitSignal})` : `exited (${exitCode ?? 0})`,
+										shortCwd,
+										worktreeLabel ? `worktree: ${worktreeLabel}` : "",
+									]
+										.filter(Boolean)
+										.join(" — ");
+									return (
+										<li
+											key={terminal.terminalId}
+											data-highlights-terminal-item={terminal.terminalId}
+											data-terminal-state={running ? "running" : "exited"}
+											className={cx(
+												"flex items-start gap-1 rounded-[6px] transition-colors duration-[120ms]",
+												active && "bg-[var(--ws-nav-active-bg,var(--ws-hover,var(--color-hover)))]",
+											)}
+										>
+											<button
+												type="button"
+												onClick={() => onSelectTerminal?.(terminal.terminalId)}
+												aria-current={active ? "true" : undefined}
+												data-highlights-terminal={terminal.terminalId}
+												{...tip(tipParts)}
+												className="min-w-0 flex-1 rounded-[6px] px-2 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+											>
+												<div className="flex items-center justify-between gap-2">
+													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+														<span
+															className={cx(
+																"size-1.5 shrink-0 rounded-full",
+																running ? "bg-green-glyph" : exitFailed ? "bg-red-glyph" : "bg-subtle",
+															)}
+															aria-hidden="true"
+														/>
+														<span className={cx("truncate", !running && "text-muted")}>{label}</span>
+													</span>
+													{statusLabel && (
+														<span
+															className={cx(
+																"shrink-0 font-sans text-[11px] tnum",
+																exitFailed ? "text-red" : "text-subtle",
+															)}
+														>
+															{statusLabel}
+														</span>
+													)}
+												</div>
+												<div className="mt-0.5 flex items-center gap-1.5 pl-3.5 text-[11px] text-subtle">
+													{terminal.role === SETUP_ROLE && (
+														<span className="shrink-0 rounded-[4px] bg-[var(--ws-hover,var(--color-hover))] px-1 py-px font-sans text-[11px] text-muted">
+															setup
+														</span>
+													)}
+													{worktreeLabel && (
+														<span
+															className="inline-flex max-w-[96px] shrink-0 items-center gap-1 font-sans text-[11px] text-muted"
+															data-terminal-worktree=""
+														>
+															<GitBranch size={10} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="shrink-0" />
+															<span className="truncate">{worktreeLabel}</span>
+														</span>
+													)}
+													<span className="min-w-0 truncate font-mono text-[11px]">{shortCwd}</span>
+												</div>
+											</button>
+											{((!running && onRestartTerminal) || onKillTerminal) && (
+												<div className="flex shrink-0 items-center gap-0.5 pt-1 pr-1">
+													{!running && onRestartTerminal && (
+														<button
+															type="button"
+															disabled={!connected}
+															onClick={() => onRestartTerminal(terminal)}
+															aria-label={`Restart terminal ${label}`}
+															data-highlights-restart-terminal={terminal.terminalId}
+															{...tip("Restart terminal")}
+															className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+														>
+															<RotateCw size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+														</button>
+													)}
+													{onKillTerminal && (
+														<button
+															type="button"
+															disabled={!connected}
+															onClick={() => onKillTerminal(terminal)}
+															aria-label={running ? `Kill terminal ${label}` : `Remove terminal ${label}`}
+															data-highlights-kill-terminal={terminal.terminalId}
+															{...tip(running ? "Kill terminal" : "Remove terminal")}
+															className="flex size-5 shrink-0 items-center justify-center rounded-[4px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-red/10 hover:text-red focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-45"
+														>
+															{running ? (
+																<Square size={9} fill="currentColor" stroke="none" aria-hidden="true" />
+															) : (
+																<X size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+															)}
+														</button>
+													)}
+												</div>
+											)}
+										</li>
+									);
+								})}
+							</ul>
+							{renderSeeAll("terminals", terminalsList.length)}
+						</div>
 					</HighlightsSection>
 				)}
 

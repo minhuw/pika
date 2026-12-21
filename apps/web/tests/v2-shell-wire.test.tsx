@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentInfo, NodeMessage } from "../src/nodes/contract";
+import type { AgentInfo, NodeMessage, TerminalInfo } from "../src/nodes/contract";
 import { cid } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender } from "./support/render";
@@ -61,6 +61,7 @@ async function mountWiredWorkspace(gitFiles: readonly { path: string; x?: string
 				case "fs.gitShow": return ok({ encoding: "utf8", data: "export const ok = false;\n" });
 				case "fs.readDir": return ok({ entries: [{ name: "src", kind: "dir", size: 0, mtimeMs: 1 }], truncated: false });
 				case "fs.list": return ok({ paths: gitFiles.map((f) => f.path), truncated: false, source: "git" });
+				case "term.kill": return ok({});
 			}
 		},
 	});
@@ -288,5 +289,57 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		await waitFor(() =>
 			expect(ctx.rpcCalls.some((m) => m.type === "agent.command" && m.agentId === "ag-v2" && m.command.type === "orchestration" && m.command.action === "board_clear")).toBe(true),
 		);
+	});
+
+	it("lists only current-project terminals in the floating Inspector, switches to a terminal while keeping Inspector available, and removes exited or confirms killing live terminals", async () => {
+		const ctx = await mountWiredWorkspace();
+		const otherCheckoutId = cid("d");
+		const liveTerm: TerminalInfo = {
+			terminalId: "t-proj-live", title: "pnpm dev", label: "Dev Server", cwd: REPO,
+			checkoutId: CHECKOUT_ID, worktreePath: REPO, cols: 80, rows: 24, pid: 2222, createdAt: Date.now() - 10_000, argv: ["zsh"],
+		};
+		const exitedTerm: TerminalInfo = {
+			terminalId: "t-proj-exited", title: "vitest", cwd: `${REPO}/apps/web`,
+			checkoutId: CHECKOUT_ID, worktreePath: REPO, cols: 80, rows: 24, pid: 3333, createdAt: Date.now() - 60_000, argv: ["zsh"],
+			exited: { code: 0, signal: null },
+		};
+		const otherProjTerm: TerminalInfo = {
+			terminalId: "t-other-proj", title: "htop", cwd: `${HOME}/unrelated`,
+			checkoutId: otherCheckoutId, worktreePath: `${HOME}/unrelated`, cols: 80, rows: 24, pid: 4444, createdAt: Date.now(), argv: ["zsh"],
+		};
+
+		await act(async () => {
+			await ctx.fake.send({ type: "term.created", terminal: liveTerm } as NodeMessage);
+			await ctx.fake.send({ type: "term.created", terminal: exitedTerm } as NodeMessage);
+			await ctx.fake.send({ type: "term.created", terminal: otherProjTerm } as NodeMessage);
+			await settle(20);
+		});
+
+		// Activity dot turns on while Inspector is closed and current-project terminal is live.
+		await waitForEl("[data-highlights-activity-dot]");
+
+		fireEvent.click(q("[data-toggle-highlights]")!);
+		const termSection = await waitForEl("[data-floating-highlights] [data-highlights-section='terminals']");
+		expect(q("[data-highlights-terminal='t-proj-live']", termSection)).not.toBeNull();
+		expect(q("[data-highlights-terminal='t-proj-exited']", termSection)).not.toBeNull();
+		expect(q("[data-highlights-terminal='t-other-proj']", termSection)).toBeNull();
+
+		// Clicking the live terminal reveals it AND keeps the floating Inspector + top-bar toggle available on the terminal tab.
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-terminal='t-proj-live']", termSection)!);
+		await waitForEl("[data-tab-kind='terminal']");
+		expect(q("[data-toggle-highlights]")).not.toBeNull();
+		const termSectionOnTab = await waitForEl("[data-floating-highlights] [data-highlights-section='terminals']");
+		expect(q("[data-highlights-terminal='t-proj-live']", termSectionOnTab)?.getAttribute("aria-current")).toBe("true");
+
+		// Clicking Remove on an exited terminal dispatches term.kill immediately (no modal).
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-kill-terminal='t-proj-exited']", termSectionOnTab)!);
+		await waitFor(() => expect(ctx.rpcCalls).toContainEqual(expect.objectContaining({ type: "term.kill", terminalId: "t-proj-exited" })));
+
+		// Clicking Kill on a live terminal opens the confirmation alertdialog rather than killing unprompted.
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-kill-terminal='t-proj-live']", termSectionOnTab)!);
+		const confirmDialog = await waitForEl("[role='alertdialog']");
+		expect(confirmDialog.textContent).toContain("Dev Server");
+		fireEvent.click(within(confirmDialog).getByRole("button", { name: /^Kill/i }));
+		await waitFor(() => expect(ctx.rpcCalls).toContainEqual(expect.objectContaining({ type: "term.kill", terminalId: "t-proj-live" })));
 	});
 });

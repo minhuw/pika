@@ -154,6 +154,8 @@ export function recordRecentModel(provider: string, modelId: string, current?: M
 	return persistModelPreferences({ ...base, recents: [key, ...base.recents.filter((item) => item !== key)].slice(0, MAX_RECENT_MODELS) });
 }
 
+const RESPONSE_LANGUAGE_EVENT = "pika:response-language-changed";
+
 /** Reads the client-configured default response language (`undefined` = Auto). */
 export function loadDefaultLanguage(): string | undefined {
 	const raw = readLocal(RESPONSE_LANGUAGE_STORAGE_KEY);
@@ -165,7 +167,18 @@ export function saveDefaultLanguage(language: string | undefined): string | unde
 	const normalized = normalizeAgentLanguage(language);
 	if (normalized) writeLocal(RESPONSE_LANGUAGE_STORAGE_KEY, normalized);
 	else removeLocal(RESPONSE_LANGUAGE_STORAGE_KEY);
+	if (typeof window !== "undefined") {
+		window.dispatchEvent(new CustomEvent(RESPONSE_LANGUAGE_EVENT, { detail: normalized }));
+	}
 	return normalized;
+}
+
+/** Subscribes to in-tab changes to the default response language setting. */
+export function subscribeDefaultLanguage(listener: (language: string | undefined) => void): () => void {
+	if (typeof window === "undefined") return () => {};
+	const onChange = () => listener(loadDefaultLanguage());
+	window.addEventListener(RESPONSE_LANGUAGE_EVENT, onChange);
+	return () => window.removeEventListener(RESPONSE_LANGUAGE_EVENT, onChange);
 }
 
 export function findModelMetadata(

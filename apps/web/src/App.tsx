@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, us
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from "react-router";
 import { AuthGate } from "./components/AuthGate";
 import { DesktopPairing } from "./components/DesktopPairing";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { PublicLayout } from "./components/PublicLayout";
 import { Skeleton, SkeletonLines } from "./components/ui";
@@ -65,6 +66,44 @@ function WorkspaceLoading() {
 		<div className="flex h-full flex-col bg-page" aria-busy="true" aria-label="Loading Workspace" data-workspace="">
 			<div className="h-10 shrink-0 border-b border-line bg-sidebar" />
 		</div>
+	);
+}
+
+function WorkspaceErrorFallback({ error, reset }: { error: unknown; reset: () => void }) {
+	const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "Unexpected rendering error.";
+	return (
+		<div className="flex h-full items-center justify-center bg-page p-6 text-ink" role="alert" data-workspace-error="">
+			<div className="w-full max-w-[420px] rounded-[12px] border border-line bg-raised p-5 shadow-float">
+				<h1 className="text-[14px] font-semibold text-ink">Workspace failed to render</h1>
+				<p className="mt-1.5 break-words font-mono text-[12px] text-muted">{detail}</p>
+				<div className="mt-4 flex items-center gap-2">
+					<button
+						type="button"
+						onClick={reset}
+						className="inline-flex h-[28px] items-center rounded-[6px] bg-ink px-3 text-[12px] font-medium text-page transition-opacity hover:opacity-85"
+					>
+						Try again
+					</button>
+					<button
+						type="button"
+						onClick={() => window.location.reload()}
+						className="inline-flex h-[28px] items-center rounded-[6px] border border-line bg-soft px-3 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+					>
+						Reload window
+					</button>
+				</div>
+			</div>
+		</div>
+	);
+}
+
+function WorkspaceRoute() {
+	return (
+		<ErrorBoundary label="the workspace" fallback={({ error, reset }) => <WorkspaceErrorFallback error={error} reset={reset} />}>
+			<Suspense fallback={<WorkspaceLoading />}>
+				<WorkspacePage />
+			</Suspense>
+		</ErrorBoundary>
 	);
 }
 
@@ -256,10 +295,10 @@ export function AppRoutes() {
 					 * Workspace fills the window with its own app bar instead of the masthead band. One route tree keeps
 					 * the socket and channels alive across node and terminal switches.
 					 */}
-					<Route path="workspace/active" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
-					<Route path="workspace/chatrooms" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
-					<Route path="workspace/chatrooms/:room" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
-					<Route path="workspace/:node?/:terminal?" element={<Suspense fallback={<WorkspaceLoading />}><WorkspacePage /></Suspense>} />
+					<Route path="workspace/active" element={<WorkspaceRoute />} />
+					<Route path="workspace/chatrooms" element={<WorkspaceRoute />} />
+					<Route path="workspace/chatrooms/:room" element={<WorkspaceRoute />} />
+					<Route path="workspace/:node?/:terminal?" element={<WorkspaceRoute />} />
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
 					<Route path="settings" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />
 					<Route path="settings/nodes/:nodeId" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage initialTab="nodes" /></Suspense>} />

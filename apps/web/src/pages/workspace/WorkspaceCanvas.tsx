@@ -16,7 +16,7 @@ import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
-import type { FloatingHighlightsChangedFile } from "../../nodes/workspace/FloatingHighlightsCard";
+import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
@@ -161,6 +161,8 @@ export interface WorkspaceMainCanvasProps {
 	workspaces?: readonly WorkspaceSummary[];
 	onCreateWorkspace?: () => void;
 	changedFileItems: readonly FloatingHighlightsChangedFile[] | undefined;
+	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
+	onNewProjectTerminal?: (() => void) | undefined;
 	onSelectChangedFile: (path: string) => void;
 	onSelectChatroom: (room: string) => void;
 	onConnectProvider: (nodeId: string, providerId?: string) => void;
@@ -221,6 +223,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		workspaces,
 		onCreateWorkspace,
 		changedFileItems,
+		projectTerminals,
+		onNewProjectTerminal,
 		onSelectChangedFile,
 		onSelectChatroom,
 		onConnectProvider,
@@ -509,6 +513,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								{...(readyDraftPickNative ? { onPickNative: readyDraftPickNative } : {})}
 								modelProviders={modelCatalogs.get(ready.info.id) ?? EMPTY_MODEL_PROVIDERS}
 								{...(changedFileItems ? { changedFileItems } : {})}
+								{...(projectTerminals ? { projectTerminals } : {})}
+								onSelectTerminal={(terminalId) => terminalCtrl.showPane(ready.info.id, terminalId)}
+								{...(onNewProjectTerminal ? { onNewProjectTerminal } : {})}
+								onKillTerminal={(terminal) => terminalCtrl.killInspectorTerminal(ready.info.id, terminal)}
+								onRestartTerminal={(terminal) => terminalCtrl.restartInspectorTerminal(ready.info.id, terminal)}
 								onSelectChangedFile={onSelectChangedFile}
 								onSelectChatroom={onSelectChatroom}
 								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}

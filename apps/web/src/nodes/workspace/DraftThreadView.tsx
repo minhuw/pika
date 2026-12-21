@@ -18,10 +18,10 @@ import { normalizeFileListRoot } from "../file-list-cache";
 import { baseName, expandHome, type NodeFiles } from "../files";
 import { resolveSlashCommands } from "../slash-commands";
 import { ComposerDock, type ComposerSubmitPayload, type HarnessModelProvider, type HarnessSlashCommand } from "./ComposerDock";
-import { findModelMetadata, loadDefaultLanguage, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
+import { findModelMetadata, loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
 import { makesWorktrees, visibleWorktrees, worktreePathFor, worktreeSlug } from "./places";
 import type { SurfaceContextChip } from "./surfaceContext";
-import { errorMessage, useWorkspaceFilePaths } from "./threadCanvasHooks";
+import { errorMessage, useDraftLanguage, useWorkspaceFilePaths } from "./threadCanvasHooks";
 
 export interface DraftThreadSubmitParams {
 	cwd: string;
@@ -164,6 +164,7 @@ export function useDraftTargetController({
 	const [modelId, setModelId] = useState<string | undefined>(() => prefs.lastModel?.modelId);
 	const [thinking, setThinking] = useState<AgentThinkingLevel>(() => prefs.lastThinking ?? "medium");
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
+	const [responseLanguage, handleResponseLanguageChange] = useDraftLanguage();
 	const [error, setError] = useState<string>();
 	const [mentionRequested, setMentionRequested] = useState(false);
 
@@ -325,7 +326,6 @@ export function useDraftTargetController({
 			...(serviceTier ? { serviceTier } : {}),
 		}, prefs));
 
-		const defaultLanguage = loadDefaultLanguage();
 		const params: DraftThreadSubmitParams = {
 			cwd: resolvedCwd,
 			...(checkoutId ? { checkoutId } : {}),
@@ -334,7 +334,7 @@ export function useDraftTargetController({
 			...(provider && modelId ? { provider, model: modelId } : modelId ? { model: modelId } : {}),
 			...(activeModelMeta?.reasoning !== false ? { thinking } : {}),
 			...(serviceTier ? { serviceTier } : {}),
-			...(defaultLanguage ? { language: defaultLanguage } : {}),
+			...(responseLanguage ? { language: responseLanguage } : {}),
 			message: payload.message,
 			images: payload.images,
 		};
@@ -358,8 +358,8 @@ export function useDraftTargetController({
 		resolvedListFolders, quickRoots, onPickNative, customPath, setCustomPath, createWorktree, setCreateWorktree,
 		branchName, setBranchName, workspaceId, setWorkspaceId, setUseCustomPath, setSelectedTargetKey, setMentionRequested, mentionRequested,
 		menuPickerOpen, setMenuPickerOpen, menuPickerInitialPath, menuPickerNotice, setMenuPickerNotice,
-		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier,
-		handleSelectModel, handleThinkingChange, handleServiceTierChange, error, setError,
+		applyPickedFolder, handleMenuBrowseFolder, prefs, setPrefs, provider, modelId, thinking, serviceTier, responseLanguage,
+		handleSelectModel, handleThinkingChange, handleServiceTierChange, handleResponseLanguageChange, error, setError,
 		buildSubmitParams, recordRecentCustomCwd,
 	};
 }
@@ -728,6 +728,8 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					onThinkingChange={controller.handleThinkingChange}
 					{...(controller.serviceTier ? { serviceTier: controller.serviceTier } : {})}
 					onChangeServiceTier={controller.handleServiceTierChange}
+					{...(controller.responseLanguage ? { responseLanguage: controller.responseLanguage } : {})}
+					onChangeResponseLanguage={controller.handleResponseLanguageChange}
 					filePaths={controller.resolvedFilePaths}
 					filePathsLoading={controller.filePathsLoading}
 					onMentionTriggerChange={controller.setMentionRequested}

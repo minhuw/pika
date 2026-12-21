@@ -40,22 +40,21 @@ import { useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { ContextTelemetryTrigger, type HudStripPopover } from "./hud/HudBezel";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { matchCatalogEntry, useModelCatalog } from "./hud/modelCatalogClient";
-import { EffortBars, inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
+import { inferMaker, MakerLogo, ServiceTierIcon } from "./hud/modelIcons";
 import {
 	SERVICE_TIERS,
-	thinkingBarCount,
-	thinkingDisplayLabel,
 	thinkingToChartEffort,
 	TIER_META,
 	type AgentTelemetrySnapshot,
 	type ServiceTier,
 } from "./hud/types";
+import { ComposerLanguagePicker } from "./ComposerLanguagePicker";
 import { ModeStatusPill } from "./ModeStatusPill";
 import { cleanModelLabel, ModelPickerPopover } from "./ModelPickerPopover";
 import { findModelMetadata, formatContextWindow, type HarnessModelProvider, type ModelPreferences } from "./modelPreferences";
 import { WorkingRing } from "./status";
 import { extractContextImages, prependSurfaceContext, type SurfaceContextChip, type SurfaceContextChipKind } from "./surfaceContext";
-import { cycleThinkingLevel, THINKING_EFFORT_OPTIONS } from "./ThinkingEffortPicker";
+import { cycleThinkingLevel, ThinkingEffortPicker } from "./ThinkingEffortPicker";
 import {
 	applyAutocompleteInsertion,
 	handleAutocompleteMenuKeyDown,
@@ -107,11 +106,6 @@ const DELIVERY_OPTIONS: readonly { mode: ComposerDeliveryMode; label: string; hi
 	{ mode: "steer", label: "Steer", hint: "Redirect current turn" },
 	{ mode: "follow_up", label: "Follow up", hint: "Queue after turn" },
 ];
-
-const EFFORT_OPTIONS = [
-	...THINKING_EFFORT_OPTIONS,
-	{ level: "max" as const, label: "Max", description: "Peak reasoning budget", bars: 5 },
-] as const;
 
 const DOCK_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
@@ -340,6 +334,10 @@ export interface ComposerDockProps {
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
 	serviceTier?: ServiceTier;
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
+	responseLanguage?: string;
+	sessionDefaultLanguage?: string;
+	sessionLanguagePinned?: boolean;
+	onChangeResponseLanguage?: (language: string | undefined) => void | Promise<void>;
 	telemetry?: AgentTelemetrySnapshot;
 	sessionModes?: readonly string[];
 	botPermissionMode?: BotPermissionMode;
@@ -405,6 +403,10 @@ export const ComposerDock = memo(function ComposerDock({
 	onThinkingChange,
 	serviceTier: propServiceTier,
 	onChangeServiceTier: propOnChangeServiceTier,
+	responseLanguage,
+	sessionDefaultLanguage,
+	sessionLanguagePinned = false,
+	onChangeResponseLanguage,
 	telemetry: propTelemetry,
 	sessionModes,
 	botPermissionMode,
@@ -1351,51 +1353,21 @@ export const ComposerDock = memo(function ComposerDock({
 							</button>
 						</div>
 
-						{reasoningUnsupported ? (
-							<button type="button" hidden disabled aria-hidden="true" tabIndex={-1} data-thinking-picker="" data-thinking-unsupported="true" />
-						) : (
-							<DropdownMenu
-								open={effortMenuOpen}
-								onOpenChange={(next) => {
-									setEffortMenuOpen(next);
-									if (next) closeModelPicker();
-								}}
-							>
-								<DropdownMenuTrigger
-									type="button"
-									disabled={disabled || !onThinkingChange}
-									aria-label={`Thinking effort: ${thinkingDisplayLabel(thinking)}`}
-									data-thinking-picker=""
-									data-thinking-level={thinking ?? "medium"}
-									data-tip="Thinking effort"
-									data-tip-keys="⌘⇧E"
-									className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink")}
-								>
-									<EffortBars bars={thinkingBarCount(thinking)} />
-									<span className="truncate">{thinkingDisplayLabel(thinking)}</span>
-								</DropdownMenuTrigger>
-								<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[210px]" data-thinking-menu="">
-									<DropdownMenuGroup>
-										<DropdownMenuLabel>Thinking effort</DropdownMenuLabel>
-										{EFFORT_OPTIONS.map((option) => {
-											const active = option.level === (thinking ?? "medium");
-											return (
-												<DropdownMenuItem
-													key={option.level}
-													onClick={() => onThinkingChange?.(option.level)}
-													data-thinking-option={option.level}
-													data-selected={active ? "true" : undefined}
-												>
-													<MenuCheckIcon active={active} />
-													<span className={cx("shrink-0", active && "font-medium")}>{option.label}</span>
-													<DropdownMenuHint className="ml-auto">{option.description}</DropdownMenuHint>
-												</DropdownMenuItem>
-											);
-										})}
-									</DropdownMenuGroup>
-								</DropdownMenuContent>
-							</DropdownMenu>
-						)}
+						<ThinkingEffortPicker
+							value={thinking}
+							onChange={(nextLevel) => onThinkingChange?.(nextLevel)}
+							reasoningSupported={!reasoningUnsupported}
+							hideWhenUnsupported
+							includeMax
+							disabled={disabled || !onThinkingChange}
+							open={effortMenuOpen}
+							onOpenChange={(next) => {
+								setEffortMenuOpen(next);
+								if (next) closeModelPicker();
+							}}
+							showChevron={false}
+							className={cx(TOOLBAR_TRIGGER_BASE, "text-muted hover:bg-hover hover:text-ink")}
+						/>
 
 						{tierTriggerCommon &&
 							(canChangeServiceTier ? (
@@ -1445,6 +1417,21 @@ export const ComposerDock = memo(function ComposerDock({
 
 					<div className="ml-auto flex items-center gap-1.5">
 						{toolsBar}
+						{onChangeResponseLanguage && (
+							<ComposerLanguagePicker
+								{...(responseLanguage ? { language: responseLanguage } : {})}
+								{...(sessionDefaultLanguage ? { sessionDefault: sessionDefaultLanguage } : {})}
+								pinned={sessionLanguagePinned}
+								disabled={disabled || running}
+								{...(running ? { disabledHint: "Switch language after the current turn finishes" } : {})}
+								compact={compact}
+								onOpen={() => {
+									closeModelPicker();
+									setEffortMenuOpen(false);
+								}}
+								onSelect={onChangeResponseLanguage}
+							/>
+						)}
 						{showDeliverySelector && (
 							<DropdownMenu>
 								<DropdownMenuTrigger

@@ -26,7 +26,7 @@ import {
 import {
 	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
 	type AgentSignal, type AgentStopTaskResult, type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type OrchestrationStateSnapshot,
-	type OversizedSessionEntryStub, type PendingAgentUIRequest, type ServiceTier, type SessionEntryRecord, type StopTaskTarget,
+	type OversizedSessionEntryStub, type PendingAgentUIRequest, type ServiceTier, type SessionEntryRecord, type StopTaskTarget, type TerminalInfo,
 } from "../contract";
 import { loadFilePathsSWR } from "../file-list-cache";
 import type { NodeFiles } from "../files";
@@ -34,7 +34,7 @@ import { EMPTY_AGENT_MUTATION_META, type AgentMutationMeta, type ResolvedApprova
 import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAgentThread, useOptionalTargetAgentStream, type AgentStreamSource } from "./AgentStreamContext";
 import { AskUserCard } from "./AskUserCard";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
-import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
 import { parseOrchestrationView, resolveLiveOrchestrationSelection, type OrchestrationSelection } from "./orchestration";
@@ -65,12 +65,14 @@ export interface AgentThreadDraftConfig {
 	modelId?: string;
 	thinking?: AgentThinkingLevel;
 	serviceTier?: ServiceTier;
+	responseLanguage?: string;
 	sending?: boolean;
 	optimisticPrompt?: { id: string; text: string } | null;
 	onConsumeOptimisticPrompt?: () => void;
 	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
 	onThinkingChange?: (level: AgentThinkingLevel) => void;
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
+	onChangeResponseLanguage?: (language: string | undefined) => void;
 	onSubmit?: (payload: ComposerSubmitPayload, controls: AgentThreadDraftControls) => void | Promise<void>;
 }
 
@@ -86,6 +88,11 @@ export interface AgentThreadViewProps {
 	filePaths?: readonly string[];
 	files?: NodeFiles;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
+	onSelectTerminal?: (terminalId: string) => void;
+	onNewProjectTerminal?: () => void;
+	onKillTerminal?: (terminal: TerminalInfo) => void;
+	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
 	onOpenHighlights?: () => void;
@@ -1762,7 +1769,8 @@ export function filterUnmatchedOptimisticPrompts(
 export interface AgentThreadTranscriptBodyProps
 	extends Pick<
 		AgentThreadViewProps,
-		| "node" | "nodeName" | "home" | "thread" | "connected" | "changedFileItems" | "onSelectChangedFile"
+		| "node" | "nodeName" | "home" | "thread" | "connected" | "changedFileItems" | "projectTerminals"
+		| "onSelectTerminal" | "onNewProjectTerminal" | "onKillTerminal" | "onRestartTerminal" | "onSelectChangedFile"
 		| "highlightsOpen" | "onCloseHighlights" | "onAttach" | "onDetach" | "onLoadMore" | "onReadEntry"
 		| "onCommand" | "onRespond" | "onStop" | "onStopTask" | "onArchive" | "onDelete" | "onOpenBrowser"
 		| "onOpenShell" | "chatrooms" | "onSelectChatroom" | "telemetry" | "streamSource" | "mutationMeta"
@@ -1787,7 +1795,10 @@ const AGENT_STATUS_META: Readonly<Record<AgentRunState, { label: string; ink: st
 
 export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 	open: boolean; onClose: () => void; agent: AgentInfo; thread?: AgentThreadState; swarmActive: boolean;
-	onClearSwarmSettled: () => void; changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	onClearSwarmSettled: () => void; home?: string; projectTerminals?: readonly FloatingHighlightsTerminalItem[];
+	onSelectTerminal?: (terminalId: string) => void; onNewProjectTerminal?: () => void;
+	onKillTerminal?: (terminal: TerminalInfo) => void; onRestartTerminal?: (terminal: TerminalInfo) => void;
+	changedFileItems?: readonly FloatingHighlightsChangedFile[];
 	onSelectChangedFile?: (path: string) => void; onSelectDescendant: (selection: OrchestrationSelection) => void;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onOrchestrationCommand?: (command: AgentOrchestrationCommand) => Promise<void>;
@@ -1801,6 +1812,12 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 			orchestrationState={opts.thread?.orchestrationState}
 			swarmActive={opts.swarmActive}
 			onClearSwarmSettled={opts.onClearSwarmSettled}
+			{...(opts.projectTerminals ? { terminals: opts.projectTerminals } : {})}
+			{...(opts.home ? { home: opts.home } : {})}
+			{...(opts.onSelectTerminal ? { onSelectTerminal: opts.onSelectTerminal } : {})}
+			{...(opts.onNewProjectTerminal ? { onNewTerminal: opts.onNewProjectTerminal } : {})}
+			{...(opts.onKillTerminal ? { onKillTerminal: opts.onKillTerminal } : {})}
+			{...(opts.onRestartTerminal ? { onRestartTerminal: opts.onRestartTerminal } : {})}
 			processes={opts.thread?.processes}
 			changedFiles={opts.changedFileItems}
 			onSelectChangedFile={opts.onSelectChangedFile}
@@ -1848,6 +1865,10 @@ export function buildAgentLiveComposerProps(opts: {
 		sessionModes: agent?.sessionModes,
 		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
 		onToggleSwarm: ctrl.handleToggleSwarm,
+		...(ctrl.responseLanguage ? { responseLanguage: ctrl.responseLanguage } : {}),
+		...(ctrl.languageState.base ? { sessionDefaultLanguage: ctrl.languageState.base } : {}),
+		sessionLanguagePinned: ctrl.languageState.pinned,
+		onChangeResponseLanguage: !isSpawning ? ctrl.handleSelectLanguage : undefined,
 		orchestrationState: thread?.orchestrationState, onOpenSwarmBoard: compact ? undefined : ctrl.handleOpenHighlights,
 		contextUsage: agent?.contextUsage,
 		onCompact: !isSpawning ? () => void ctrl.runCmd({ type: "compact" }) : undefined,
@@ -1860,7 +1881,8 @@ export function buildAgentLiveComposerProps(opts: {
 }
 
 export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody({
-	node, home, agent, thread, connected, changedFileItems, onSelectChangedFile, highlightsOpen, onCloseHighlights,
+	node, home, agent, thread, connected, changedFileItems, projectTerminals, onSelectTerminal, onNewProjectTerminal,
+	onKillTerminal, onRestartTerminal, onSelectChangedFile, highlightsOpen, onCloseHighlights,
 	onAttach, onDetach, onLoadMore, onReadEntry, onCommand, onRespond, onStop, onStopTask, onArchive, onDelete,
 	onOpenBrowser, onOpenShell, chatrooms, onSelectChatroom, telemetry, streamSource, mutationMeta, visibleOptimisticPrompts,
 	scrollPinTrigger = 0, mountKey, surface = "agent", compact = false, hideHeader = false, renderInspector = true, onCommandError,
@@ -2108,6 +2130,8 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 					<AgentHighlightsCard
 						open={effectiveHighlightsOpen} onClose={handleCloseHighlights} agent={agent} thread={liveThread}
 						swarmActive={swarmActive} onClearSwarmSettled={() => void runCmd({ type: "orchestration", action: "board_clear" })}
+						home={home} projectTerminals={projectTerminals} onSelectTerminal={onSelectTerminal}
+						onNewProjectTerminal={onNewProjectTerminal} onKillTerminal={onKillTerminal} onRestartTerminal={onRestartTerminal}
 						changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={setInspectedDescendant}
 						onStopTask={onStopTask} onOrchestrationCommand={handleOrchestrationCommand} mutationMeta={effectiveMutationMeta} highlightsHudProps={highlightsHudProps} connected={connected}
 					/>
@@ -2126,7 +2150,8 @@ export const AgentThreadTranscriptBody = memo(function AgentThreadTranscriptBody
 
 export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
-		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems,
+		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems, projectTerminals,
+		onSelectTerminal, onNewProjectTerminal, onKillTerminal, onRestartTerminal,
 		onSelectChangedFile, onConnectProvider, onPrewarm, onStopTask,
 		surfaceChips, onDismissSurfaceChip, streamSource, surface = "agent", header, draft, toolsBar,
 		composerDisabled, composerPlaceholder, composerError, onDismissComposerError, composerClassName,
@@ -2267,6 +2292,8 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 									<AgentHighlightsCard
 										open={ctrl.effectiveHighlightsOpen} onClose={ctrl.handleCloseHighlights} agent={agent} thread={liveThread}
 										swarmActive={ctrl.swarmActive} onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+										home={home} projectTerminals={projectTerminals} onSelectTerminal={onSelectTerminal}
+										onNewProjectTerminal={onNewProjectTerminal} onKillTerminal={onKillTerminal} onRestartTerminal={onRestartTerminal}
 										changedFileItems={changedFileItems} onSelectChangedFile={onSelectChangedFile} onSelectDescendant={ctrl.setInspectedDescendant}
 										onStopTask={onStopTask} onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta} highlightsHudProps={ctrl.hud.highlightsHudProps} connected={connected}
 									/>
@@ -2307,6 +2334,8 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							onConnectProvider={onConnectProvider}
 							thinking={isDraft ? draft?.thinking : isThinkingLevel(agent.thinking) ? agent.thinking : undefined}
 							onThinkingChange={isDraft ? handleDraftThinkingChange : ctrl.handleSelectThinking}
+							{...(isDraft && draft?.responseLanguage ? { responseLanguage: draft.responseLanguage } : {})}
+							{...(isDraft && draft?.onChangeResponseLanguage ? { onChangeResponseLanguage: draft.onChangeResponseLanguage } : {})}
 							{...(agent ? buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }) : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

@@ -786,6 +786,46 @@ export function useTerminalPaneActions(params: {
 		[hub],
 	);
 	const onLayerKill = useCallback((node: string, terminal: TerminalInfo) => shell.setKilling({ node, terminal }), [shell]);
+	const killInspectorTerminal = useCallback(
+		(node: string, terminal: TerminalInfo) => {
+			if (!client) return;
+			if (terminal.exited !== undefined) {
+				void shell.runOptimistic(() => client.killTerminal(node, terminal.terminalId));
+				return;
+			}
+			shell.setKilling({ node, terminal });
+		},
+		[client, shell],
+	);
+	const restartInspectorTerminal = useCallback(
+		(node: string, terminal: TerminalInfo) => {
+			if (!client) return;
+			const nodeWs = hub.get(node);
+			const owner = nodeWs.placeOf(terminal.terminalId);
+			const tab = owner ? tabOfTerminal(nodeWs.layout(owner), terminal.terminalId) : undefined;
+			if (owner && tab) {
+				void setupAction.current(node, terminal.terminalId, "rerun").then(() => {
+					if (nodeWs.active !== owner) nodeWs.setActive(owner);
+					nodeWs.update(owner, (current) => activate(current, tab.id));
+				});
+				return;
+			}
+			const targetPlace = placeFor(node, terminal);
+			void shell.run(async () => {
+				const release = nodeWs.holdNewTerminals();
+				try {
+					const restarted = await client.restartTerminal(node, terminal.terminalId);
+					nodeWs.know(restarted.terminalId);
+					nodeWs.reveal(targetPlace, restarted.terminalId);
+					revealed.current = `${node}\n${restarted.terminalId}`;
+					navigate(workspaceUrl(node, encodeURIComponent(restarted.terminalId)));
+				} finally {
+					release();
+				}
+			});
+		},
+		[client, hub, navigate, placeFor, revealed, shell],
+	);
 	const onLayerOpen = useCallback(
 		(node: string, terminalId: string, path: string, at?: { line: number; column?: number }) =>
 			void openEditor(node, fileTab(path), { source: terminalId, ...(at ? { at } : {}) }),
@@ -807,5 +847,7 @@ export function useTerminalPaneActions(params: {
 		onLayerFocus,
 		onLayerKill,
 		onLayerOpen,
+		killInspectorTerminal,
+		restartInspectorTerminal,
 	};
 }

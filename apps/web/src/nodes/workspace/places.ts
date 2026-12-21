@@ -203,3 +203,106 @@ export function placeWords(info: PlaceInfo | undefined): string | undefined {
 	if (!info) return undefined;
 	return info.checkout.checkout.kind === "folder" ? info.project.name : `${info.worktree.label} · ${info.project.name}`;
 }
+
+export interface ProjectTerminalItem {
+	terminal: TerminalInfo;
+	/** Worktree branch/title badge when the project has multiple worktrees or the terminal lives in a sibling worktree. */
+	worktreeLabel?: string;
+	/** Whether the terminal belongs to the exact currently active worktree/place. */
+	inCurrentWorktree: boolean;
+}
+
+const normalizeDir = (p: string | undefined): string => {
+	if (!p) return "";
+	const trimmed = p.trim();
+	if (!trimmed) return "";
+	return trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+};
+
+const isPathWithin = (candidate: string, root: string): boolean => {
+	if (!candidate || !root) return false;
+	if (root === "/") return candidate.startsWith("/");
+	return candidate === root || candidate.startsWith(`${root}/`);
+};
+
+/**
+ * Selects terminals on the active node that belong to the **current project** (including all worktrees of the
+ * active project, or terminals matching the active directory/OTHER bucket when outside a registered checkout).
+ * Ordered: running first -> active worktree first -> newest first.
+ */
+export function projectTerminalsFor(params: {
+	terminals: readonly TerminalInfo[];
+	place: string | undefined;
+	rail: RailNode | undefined;
+	placeOf?: (terminalId: string) => string | undefined;
+	placeRoot?: string;
+	home?: string;
+}): ProjectTerminalItem[] {
+	const { terminals, place, rail, placeOf, placeRoot, home } = params;
+	if (terminals.length === 0) return [];
+
+	const activePlaceInfo = place && rail ? rail.places.get(place) : undefined;
+	const matched: ProjectTerminalItem[] = [];
+
+	if (activePlaceInfo && rail) {
+		const { project } = activePlaceInfo;
+		const projectPlaces = new Set<string>();
+		const projectCheckoutIds = new Set<string>();
+		const worktreeRoots: Array<{ normPath: string; info: PlaceInfo }> = [];
+
+		for (const rc of project.checkouts) {
+			projectCheckoutIds.add(rc.checkout.id);
+			for (const wt of rc.worktrees) {
+				projectPlaces.add(wt.place);
+				const info = rail.places.get(wt.place);
+				const normPath = normalizeDir(wt.path);
+				if (info && normPath) worktreeRoots.push({ normPath, info });
+			}
+		}
+		// Match deepest worktree root first (for nested paths).
+		worktreeRoots.sort((a, b) => b.normPath.length - a.normPath.length);
+		const multiWorktree = projectPlaces.size > 1;
+
+		for (const terminal of terminals) {
+			const assignedPlace = placeOf?.(terminal.terminalId) ?? placeOfTerminal(rail.places, terminal);
+			const normCwd = normalizeDir(terminal.cwd);
+			let matchedInfo = projectPlaces.has(assignedPlace) ? rail.places.get(assignedPlace) : undefined;
+			if (!matchedInfo && normCwd) {
+				matchedInfo = worktreeRoots.find((entry) => isPathWithin(normCwd, entry.normPath))?.info;
+			}
+			const inProject = Boolean(matchedInfo) || Boolean(terminal.checkoutId && projectCheckoutIds.has(terminal.checkoutId));
+			if (!inProject) continue;
+
+			const inCurrentWorktree = matchedInfo ? matchedInfo.worktree.place === place : assignedPlace === place;
+			const worktreeLabel = matchedInfo && (multiWorktree || !inCurrentWorktree) ? matchedInfo.worktree.label : undefined;
+			matched.push({
+				terminal,
+				inCurrentWorktree,
+				...(worktreeLabel ? { worktreeLabel } : {}),
+			});
+		}
+	} else {
+		const normRoot = normalizeDir(placeRoot);
+		const normHome = normalizeDir(home);
+		const specificFolder = normRoot !== "" && normRoot !== "/" && normRoot !== normHome;
+		const placesMap = rail?.places;
+
+		for (const terminal of terminals) {
+			const assignedPlace = placeOf?.(terminal.terminalId) ?? (placesMap ? placeOfTerminal(placesMap, terminal) : OTHER);
+			const normCwd = normalizeDir(terminal.cwd);
+			const belongs = specificFolder ? isPathWithin(normCwd, normRoot) : assignedPlace === OTHER;
+			if (!belongs) continue;
+			matched.push({ terminal, inCurrentWorktree: true });
+		}
+	}
+
+	matched.sort((a, b) => {
+		const aExited = a.terminal.exited !== undefined ? 1 : 0;
+		const bExited = b.terminal.exited !== undefined ? 1 : 0;
+		if (aExited !== bExited) return aExited - bExited;
+		if (a.inCurrentWorktree !== b.inCurrentWorktree) return a.inCurrentWorktree ? -1 : 1;
+		if (a.terminal.createdAt !== b.terminal.createdAt) return b.terminal.createdAt - a.terminal.createdAt;
+		return a.terminal.terminalId.localeCompare(b.terminal.terminalId);
+	});
+	return matched;
+}

@@ -548,6 +548,10 @@ export class NodesClient {
 		return this.#mutateTerminal(node, "term.create", { ...size, ...(cwd ? { cwd } : {}), ...(argv ? { argv } : {}) });
 	}
 
+	async restartTerminal(node: string, terminalId: string): Promise<TerminalInfo> {
+		return this.#mutateTerminal(node, "term.restart", { terminalId });
+	}
+
 	async killTerminal(node: string, terminalId: string): Promise<void> {
 		await this.#request(node, (channel) => channel.request("term.kill", { terminalId }));
 	}
@@ -1452,7 +1456,7 @@ export class NodesClient {
 		return channel ? channel.notify(payload) : Promise.reject(new ChannelClosed("not_ready"));
 	}
 
-	async #mutateTerminal<K extends "term.create">(node: string, type: K, params: Requests[K]): Promise<TerminalInfo> {
+	async #mutateTerminal<K extends "term.create" | "term.restart">(node: string, type: K, params: Requests[K]): Promise<TerminalInfo> {
 		const { terminal } = await this.#request(node, (channel) => channel.request(type, params));
 		this.#added(node, terminal);
 		return terminal;

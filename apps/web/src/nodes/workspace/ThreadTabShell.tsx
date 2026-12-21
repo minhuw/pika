@@ -12,6 +12,7 @@ import type {
 	Checkout,
 	ClientRole,
 	StopTaskTarget,
+	TerminalInfo,
 } from "../contract";
 import type { NodeFiles } from "../files";
 import type { AgentMutationMeta } from "../optimistic-ledger";
@@ -20,7 +21,7 @@ import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody,
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
 import type { WorkspaceSummary } from "../../lib/types";
-import type { FloatingHighlightsChangedFile } from "./FloatingHighlightsCard";
+import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
 import type { SurfaceContextChip } from "./surfaceContext";
 import {
@@ -58,6 +59,11 @@ export interface ThreadTabShellProps {
 	agent?: AgentInfo;
 	thread?: AgentThreadState;
 	changedFileItems?: readonly FloatingHighlightsChangedFile[];
+	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
+	onSelectTerminal?: (terminalId: string) => void;
+	onNewProjectTerminal?: () => void;
+	onKillTerminal?: (terminal: TerminalInfo) => void;
+	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	onSelectChangedFile?: (path: string) => void;
 	highlightsOpen?: boolean;
 	onOpenHighlights?: () => void;
@@ -113,6 +119,11 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		agent,
 		thread,
 		changedFileItems,
+		projectTerminals,
+		onSelectTerminal,
+		onNewProjectTerminal,
+		onKillTerminal,
+		onRestartTerminal,
 		onSelectChangedFile,
 		onConnectProvider,
 		onAttach = NOOP_ATTACH,
@@ -352,6 +363,12 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 									thread={liveThread}
 									swarmActive={ctrl.swarmActive}
 									onClearSwarmSettled={ctrl.handleClearSwarmSettled}
+									home={home}
+									projectTerminals={projectTerminals}
+									onSelectTerminal={onSelectTerminal}
+									onNewProjectTerminal={onNewProjectTerminal}
+									onKillTerminal={onKillTerminal}
+									onRestartTerminal={onRestartTerminal}
 									changedFileItems={changedFileItems}
 									onSelectChangedFile={onSelectChangedFile}
 									onSelectDescendant={ctrl.setInspectedDescendant}
@@ -400,6 +417,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								onConnectProvider={onConnectProvider}
 								thinking={activeThinking}
 								onThinkingChange={isDraft ? draftController.handleThinkingChange : ctrl.handleSelectThinking}
+								{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
+								{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
 								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}

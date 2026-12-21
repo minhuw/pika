@@ -17,7 +17,8 @@ import { DEFAULT_COMPANION_WIDTH } from "../nodes/workspace/CompanionAgentPane";
 import { agentInboxKey, inboxBadge, inboxKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
 import { type AgentTab, activeTab, addTab, closeTab, diffTab, fileTab, terminalTab, type WorkspaceTab } from "../nodes/workspace/model";
-import { placeOfTerminal, placePath, placeWords, type RailNode, railNode } from "../nodes/workspace/places";
+import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
+import { placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
 import { SlotRegistry } from "../nodes/workspace/slots";
 import { OTHER } from "../nodes/workspace/store";
 import { enrolCommand, isAgentRunning, type WorkspaceRouteView, WorkspaceShellStore, workspaceUrl } from "./workspace/store";
@@ -400,6 +401,22 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		boundAgentRunning,
 	});
 
+	const projectTerminals: readonly FloatingHighlightsTerminalItem[] = useMemo(() => {
+		if (!ready) return [];
+		void hubVersion;
+		return projectTerminalsFor({
+			terminals: ready.terminals,
+			place,
+			rail,
+			placeOf: (id) => ws?.placeOf(id),
+			placeRoot,
+			home,
+		}).map((item) => ({
+			...item,
+			active: item.terminal.terminalId === onScreen,
+		}));
+	}, [home, hubVersion, onScreen, place, placeRoot, rail, ready, ws]);
+
 	const activeSessionKey =
 		ready && resolvedBoundAgentId && !client?.isSpawningAgent(ready.info.id, resolvedBoundAgentId)
 			? `${ready.info.id}:${resolvedBoundAgentId}`
@@ -735,6 +752,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							activeAgentThread={activeAgentThread}
 							activeAgentRunState={activeAgentRunState}
 							activeAgentRunning={activeAgentRunning}
+							projectTerminals={projectTerminals}
 							onScreenInfo={onScreenInfo}
 							canAgent={canAgent}
 							canRtc={canRtc}
@@ -833,6 +851,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					workspaces={serverWorkspaces.workspaces}
 					onCreateWorkspace={() => shell.setCreatingWorkspace(true)}
 					changedFileItems={changedFileItems}
+					projectTerminals={projectTerminals}
+					onNewProjectTerminal={ready && place ? () => newTerminal(ready.info.id, place) : undefined}
 					onSelectChangedFile={onSelectChangedFile}
 					onSelectChatroom={cmd.handleSelectChatroom}
 					onConnectProvider={handleConnectProvider}

@@ -17,6 +17,7 @@ import {
 	toggleFavoriteModel,
 	type HarnessModelProvider,
 } from "../src/nodes/workspace/modelPreferences";
+import { buildLanguageSwitchCommand, resolveSessionLanguage } from "../src/nodes/workspace/sessionLanguage";
 import { cycleThinkingLevel, ThinkingEffortPicker } from "../src/nodes/workspace/ThinkingEffortPicker";
 
 beforeAll(() => {
@@ -193,6 +194,34 @@ describe("ThinkingEffortPicker", () => {
 		fireEvent.click(trigger);
 		fireEvent.click(await screen.findByText("Extra High"));
 		expect(onChange).toHaveBeenCalledWith("xhigh");
+	});
+
+	it("previews hovered and keyboard-focused detents in the readout and supports the max detent", async () => {
+		const onChange = vi.fn();
+		render(<ThinkingEffortPicker value="medium" includeMax reasoningSupported onChange={onChange} />);
+		fireEvent.click(q<HTMLButtonElement>("[data-thinking-picker]")!);
+		expect(q("[data-thinking-menu]")).not.toBeNull();
+		expect(q("[data-thinking-readout-label]")!.textContent).toBe("Medium");
+		expect(q("[data-thinking-readout-scale]")!.textContent).toBe("3/6");
+
+		const maxBtn = q<HTMLButtonElement>("[data-thinking-option='max']")!;
+		fireEvent.mouseEnter(maxBtn);
+		expect(q("[data-thinking-readout-label]")!.textContent).toBe("Max");
+		expect(q("[data-thinking-readout-scale]")!.textContent).toBe("MAX");
+
+		const group = maxBtn.parentElement!;
+		fireEvent.mouseLeave(group);
+		expect(q("[data-thinking-readout-label]")!.textContent).toBe("Medium");
+
+		const medBtn = q<HTMLButtonElement>("[data-thinking-option='medium']")!;
+		medBtn.focus();
+		fireEvent.keyDown(group, { key: "ArrowRight" });
+		expect(document.activeElement).toBe(q("[data-thinking-option='high']"));
+		expect(q("[data-thinking-readout-label]")!.textContent).toBe("High");
+
+		fireEvent.click(maxBtn);
+		expect(onChange).toHaveBeenCalledWith("max");
+		expect(q("[data-thinking-menu]")).toBeNull();
 	});
 
 	it("renders a disabled quiet indicator when reasoningSupported is explicitly false", () => {
@@ -415,5 +444,106 @@ describe("ComposerDock", () => {
 
 		fireEvent.click(q("[data-remove-image='0']")!);
 		expect(onImagesChange).toHaveBeenCalledWith([]);
+	});
+
+	it("renders inline language indicator & switcher popover with presets, pinned default reset, and custom input validation", async () => {
+		const onChangeResponseLanguage = vi.fn();
+		const { rerender } = render(
+			<ComposerDock
+				providers={SAMPLE_PROVIDERS}
+				responseLanguage="简体中文"
+				sessionDefaultLanguage="简体中文"
+				sessionLanguagePinned
+				onChangeResponseLanguage={onChangeResponseLanguage}
+				onSubmit={vi.fn()}
+			/>,
+		);
+
+		const trigger = q<HTMLButtonElement>("[data-language-picker]")!;
+		expect(trigger.dataset.activeLanguage).toBe("简体中文");
+		expect(trigger.textContent).toContain("简体中文");
+
+		fireEvent.click(trigger);
+		const menu = await waitFor(() => {
+			const el = q("[data-language-menu]");
+			if (!el) throw new Error("language menu not open");
+			return el;
+		});
+		// Pinned with non-Auto base hides Auto and marks 简体中文 as Default.
+		expect(q("[data-language-option='auto']", menu)).toBeNull();
+		expect(q("[data-language-option='简体中文']", menu)?.textContent).toContain("Default");
+
+		fireEvent.click(q<HTMLButtonElement>("[data-language-option='English']", menu)!);
+		expect(onChangeResponseLanguage).toHaveBeenCalledWith("English");
+
+		// Re-render as switched away from pinned default: Reset button appears and custom input validates.
+		rerender(
+			<ComposerDock
+				providers={SAMPLE_PROVIDERS}
+				responseLanguage="English"
+				sessionDefaultLanguage="简体中文"
+				sessionLanguagePinned
+				onChangeResponseLanguage={onChangeResponseLanguage}
+				onSubmit={vi.fn()}
+			/>,
+		);
+		expect(q<HTMLButtonElement>("[data-language-picker]")!.dataset.languageSwitched).toBe("true");
+		fireEvent.click(q<HTMLButtonElement>("[data-language-picker]")!);
+		const switchedMenu = await waitFor(() => {
+			const el = q("[data-language-menu]");
+			if (!el) throw new Error("language menu not open");
+			return el;
+		});
+
+		const customInput = q<HTMLInputElement>("[data-language-custom-input]", switchedMenu)!;
+		fireEvent.change(customInput, { target: { value: "reset" } });
+		fireEvent.click(q<HTMLButtonElement>("[data-language-custom-apply]", switchedMenu)!);
+		expect(q("[data-language-custom-error]", switchedMenu)).not.toBeNull();
+
+		fireEvent.change(customInput, { target: { value: "Français" } });
+		fireEvent.click(q<HTMLButtonElement>("[data-language-custom-apply]", switchedMenu)!);
+		expect(onChangeResponseLanguage).toHaveBeenCalledWith("Français");
+
+		fireEvent.click(q<HTMLButtonElement>("[data-language-picker]")!);
+		const resetBtn = await waitFor(() => {
+			const el = q<HTMLButtonElement>("[data-language-reset]");
+			if (!el) throw new Error("reset button not found");
+			return el;
+		});
+		fireEvent.click(resetBtn);
+		expect(onChangeResponseLanguage).toHaveBeenLastCalledWith(undefined);
+	});
+});
+
+describe("sessionLanguage", () => {
+	it("resolves pinned base, fallback, mid-session switches, resets, and builds minimal slash commands", () => {
+		expect(resolveSessionLanguage([], "简体中文")).toEqual({ active: "简体中文", pinned: false, switched: false });
+		const pinnedEntries = [
+			{ id: "e1", parentId: null, type: "custom", customType: "language", data: { base: "简体中文" } },
+		];
+		const pinned = resolveSessionLanguage(pinnedEntries);
+		expect(pinned).toEqual({ base: "简体中文", active: "简体中文", pinned: true, switched: false });
+		expect(buildLanguageSwitchCommand("简体中文", pinned)).toBeUndefined();
+		expect(buildLanguageSwitchCommand("English", pinned)).toBe("/language English");
+
+		const switched = resolveSessionLanguage([
+			...pinnedEntries,
+			{ id: "e2", parentId: "e1", type: "custom", customType: "language", data: { active: "English" } },
+		]);
+		expect(switched).toEqual({ base: "简体中文", active: "English", pinned: true, switched: true });
+		expect(buildLanguageSwitchCommand("简体中文", switched)).toBe("/language reset");
+		expect(buildLanguageSwitchCommand(undefined, switched)).toBe("/language reset");
+
+		const reset = resolveSessionLanguage([
+			...pinnedEntries,
+			{ id: "e2", parentId: "e1", type: "custom", customType: "language", data: { active: "English" } },
+			{ id: "e3", parentId: "e2", type: "custom", customType: "language", data: { active: null, reset: true } },
+		]);
+		expect(reset).toEqual({ base: "简体中文", active: "简体中文", pinned: true, switched: false });
+
+		const fallback = resolveSessionLanguage([
+			{ id: "e1", parentId: null, type: "custom", customType: "language", data: { base: null, fallback: "日本語" } },
+		]);
+		expect(fallback).toEqual({ base: "日本語", active: "日本語", pinned: true, switched: false });
 	});
 });

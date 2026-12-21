@@ -5,8 +5,10 @@ import { ActivityRail, type ActivityRailProps } from "../src/nodes/chrome/Activi
 import { WorkspaceTopStrip } from "../src/nodes/chrome/Chrome";
 import { FleetCanvas } from "../src/nodes/chrome/FleetView";
 import { getPikaArchiveSectionLabel, isPikaArchiveSection, PIKA_ARCHIVE_SECTIONS, PikaArchiveCanvas, PikaArchiveSidebar, type PikaArchiveSection } from "../src/nodes/chrome/PikaArchiveView";
-import type { AgentRunState } from "../src/nodes/contract";
+import type { AgentRunState, TerminalInfo } from "../src/nodes/contract";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
+import { placeKey, projectTerminalsFor, railNode } from "../src/nodes/workspace/places";
+import { gitCheckout, worktree } from "./support/checkouts";
 import {
 	DEFAULT_MAJOR_MODE, DEFAULT_SHELL_DOMAIN, getMajorModeMeta, isMajorMode, isShellDomain,
 	loadSessionMajorMode, MAJOR_MODES, MAX_SESSION_MAJOR_MODES, SESSION_MAJOR_MODES_KEY, saveSessionMajorMode,
@@ -348,6 +350,109 @@ describe("FloatingHighlightsCard", () => {
 		expect(fileText).not.toContain("+0");
 		fireEvent.click(q<HTMLButtonElement>("[data-highlights-close]", container)!);
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it("renders current-project Terminals with running/exited states, worktree badge, and select/new/restart/kill actions", () => {
+		const onSelectTerminal = vi.fn();
+		const onNewTerminal = vi.fn();
+		const onKillTerminal = vi.fn();
+		const onRestartTerminal = vi.fn();
+		const runningTerm: TerminalInfo = {
+			terminalId: "t-live", title: "vite", label: "Dev Server", cwd: "/Users/dev/Code/pika",
+			cols: 80, rows: 24, pid: 1234, createdAt: Date.now() - 60_000, argv: ["zsh"],
+		};
+		const exitedTerm: TerminalInfo = {
+			terminalId: "t-exited", title: "cargo test", cwd: "/Users/dev/Code/pika-feat",
+			cols: 80, rows: 24, pid: 5678, createdAt: Date.now() - 300_000, argv: ["zsh"],
+			exited: { code: 1, signal: null },
+		};
+
+		const { container } = render(
+			<FloatingHighlightsCard
+				open
+				onClose={vi.fn()}
+				home="/Users/dev"
+				terminals={[
+					{ terminal: runningTerm, inCurrentWorktree: true, active: true },
+					{ terminal: exitedTerm, worktreeLabel: "feat/terms", inCurrentWorktree: false },
+				]}
+				onSelectTerminal={onSelectTerminal}
+				onNewTerminal={onNewTerminal}
+				onKillTerminal={onKillTerminal}
+				onRestartTerminal={onRestartTerminal}
+			/>,
+		);
+
+		const section = q('[data-highlights-section="terminals"]', container)!;
+		expect(section).not.toBeNull();
+		expect(section.textContent).toContain("1/2");
+		expect(q('[data-highlights-terminal="t-live"]', section)?.getAttribute("aria-current")).toBe("true");
+		expect(q('[data-highlights-terminal="t-live"]', section)?.textContent).toContain("Dev Server");
+		expect(q('[data-highlights-terminal="t-live"]', section)?.textContent).toContain("~/Code/pika");
+		expect(q('[data-highlights-terminal="t-exited"] [data-terminal-worktree]', section)?.textContent).toContain("feat/terms");
+		expect(q('[data-highlights-terminal="t-exited"]', section)?.textContent).toContain("exit 1");
+
+		// Running terminal has kill, not restart; exited has both restart and remove.
+		expect(q('[data-highlights-restart-terminal="t-live"]', section)).toBeNull();
+		expect(q('[data-highlights-restart-terminal="t-exited"]', section)).not.toBeNull();
+
+		fireEvent.click(q<HTMLButtonElement>('[data-highlights-terminal="t-live"]', section)!);
+		expect(onSelectTerminal).toHaveBeenCalledWith("t-live");
+		fireEvent.click(q<HTMLButtonElement>("[data-highlights-new-terminal]", section)!);
+		expect(onNewTerminal).toHaveBeenCalledTimes(1);
+		fireEvent.click(q<HTMLButtonElement>('[data-highlights-restart-terminal="t-exited"]', section)!);
+		expect(onRestartTerminal).toHaveBeenCalledWith(exitedTerm);
+		fireEvent.click(q<HTMLButtonElement>('[data-highlights-kill-terminal="t-live"]', section)!);
+		expect(onKillTerminal).toHaveBeenCalledWith(runningTerm);
+	});
+});
+
+describe("projectTerminalsFor", () => {
+	it("includes only terminals belonging to the active project across its worktrees, sorted live-first and current-worktree-first", () => {
+		const mainPath = "/home/dev/pika";
+		const wtPath = "/home/dev/pika-feat";
+		const otherPath = "/home/dev/other-repo";
+		const pikaCheckout = gitCheckout("a", mainPath, {
+			name: "pika",
+			worktrees: [worktree(mainPath, "main", { isMain: true }), worktree(wtPath, "feat/ui")],
+		});
+		const otherCheckout = gitCheckout("b", otherPath, {
+			name: "other-repo",
+			worktrees: [worktree(otherPath, "main", { isMain: true })],
+		});
+		const rail = railNode("n1", [pikaCheckout, otherCheckout], {
+			keyOf: () => null,
+			rows: new Map(),
+		});
+		const activePlace = placeKey(pikaCheckout.id, mainPath);
+
+		const makeTerm = (id: string, overrides: Partial<TerminalInfo>): TerminalInfo => ({
+			terminalId: id, title: "zsh", cwd: mainPath, cols: 80, rows: 24, pid: 100, createdAt: 1000, argv: ["zsh"], ...overrides,
+		});
+
+		const result = projectTerminalsFor({
+			place: activePlace,
+			rail,
+			home: "/home/dev",
+			terminals: [
+				makeTerm("t-other-repo", { cwd: otherPath, checkoutId: otherCheckout.id, worktreePath: otherPath, createdAt: 5000 }),
+				makeTerm("t-exited-main", { cwd: mainPath, checkoutId: pikaCheckout.id, worktreePath: mainPath, createdAt: 4000, exited: { code: 0, signal: null } }),
+				makeTerm("t-live-wt", { cwd: `${wtPath}/apps/web`, checkoutId: pikaCheckout.id, worktreePath: wtPath, createdAt: 3000 }),
+				makeTerm("t-live-main-sub", { cwd: `${mainPath}/crates`, createdAt: 2000 }),
+				makeTerm("t-live-main-new", { cwd: mainPath, checkoutId: pikaCheckout.id, worktreePath: mainPath, createdAt: 4500 }),
+			],
+		});
+
+		expect(result.map((r) => r.terminal.terminalId)).toEqual([
+			"t-live-main-new",
+			"t-live-main-sub",
+			"t-live-wt",
+			"t-exited-main",
+		]);
+		expect(result[0]?.inCurrentWorktree).toBe(true);
+		expect(result[0]?.worktreeLabel).toBe("main");
+		expect(result[2]?.inCurrentWorktree).toBe(false);
+		expect(result[2]?.worktreeLabel).toBe("feat/ui");
 	});
 });
 

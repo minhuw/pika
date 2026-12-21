@@ -19,6 +19,7 @@ import { type AgentInfo, sanitize, type TerminalInfo } from "../../nodes/contrac
 import type { EditorSnapshot } from "../../nodes/editor";
 import { InboxBadge } from "../../nodes/workspace/AgentRail";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
+import type { FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { inboxBadge } from "../../nodes/workspace/inbox";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
@@ -95,6 +96,7 @@ export interface WorkspaceTopBarProps {
 	activeAgentThread: AgentThreadState | undefined;
 	activeAgentRunState: AgentInfo["runState"] | undefined;
 	activeAgentRunning: boolean;
+	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onScreenInfo: TerminalInfo | undefined;
 	canAgent: boolean;
 	canRtc: boolean;
@@ -132,6 +134,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		activeAgentThread,
 		activeAgentRunState,
 		activeAgentRunning,
+		projectTerminals = [],
 		onScreenInfo,
 		canAgent,
 		canRtc,
@@ -331,17 +334,23 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 						},
 					}
 				: {})}
-			{...(domain === "agents" && layout.majorMode === "agent" && activeAgentInfo
+			{...(domain === "agents" && layout.majorMode === "agent" && ready
 				? (() => {
-						const orchView = parseOrchestrationView(activeAgentThread?.orchestrationState, {
-							swarmActive: Boolean(activeAgentInfo.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
-						});
+						const orchView = activeAgentInfo
+							? parseOrchestrationView(activeAgentThread?.orchestrationState, {
+									swarmActive: Boolean(activeAgentInfo.sessionModes?.some((m) => m.trim().toLowerCase() === "swarm")),
+								})
+							: undefined;
+						const liveTerminals = projectTerminals.filter((item) => item.terminal.exited === undefined).length;
 						return {
 							highlights: {
 								open: layout.highlightsOpen,
 								onToggle: () => shell.setLayout({ highlightsOpen: !layout.highlightsOpen }),
-								hasAlert: orchView.summary.hasAlert,
-								hasActivity: orchView.summary.hasActivity || (activeAgentThread?.processes?.length ?? 0) > 0,
+								hasAlert: Boolean(orchView?.summary.hasAlert),
+								hasActivity:
+									Boolean(orchView?.summary.hasActivity) ||
+									(activeAgentThread?.processes?.length ?? 0) > 0 ||
+									liveTerminals > 0,
 							},
 						};
 					})()

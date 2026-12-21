@@ -25,12 +25,12 @@ import { ComposerDock, type ComposerSubmitPayload } from "../ComposerDock";
 import {
 	type HarnessModelProvider,
 	isThinkingLevel,
-	loadDefaultLanguage,
 	loadModelPreferences,
 	type ModelSelection,
 	parseModelKey,
 	saveLastSelection,
 } from "../modelPreferences";
+import { useDraftLanguage } from "../threadCanvasHooks";
 import { BOT_PERMISSION_LABEL, errorText } from "./types";
 
 const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
@@ -142,6 +142,7 @@ export function BotChatTab({
 		isThinkingLevel(bot.defaultThinking) ? bot.defaultThinking : isThinkingLevel(prefs.lastThinking) ? prefs.lastThinking : "medium",
 	);
 	const [serviceTier, setServiceTier] = useState<ServiceTier | undefined>(() => prefs.lastServiceTier);
+	const [responseLanguage, setResponseLanguage] = useDraftLanguage();
 	const [spawning, setSpawning] = useState(false);
 	const [spawnError, setSpawnError] = useState<string | undefined>();
 
@@ -228,14 +229,13 @@ export function BotChatTab({
 		setSpawning(true);
 		setSpawnError(undefined);
 		try {
-			const defaultLanguage = loadDefaultLanguage();
 			await onSpawnChat({
 				message: payload.message,
 				...(payload.images.length > 0 ? { images: payload.images } : {}),
 				...(effectiveProvider && modelId ? { provider: effectiveProvider, model: modelId } : modelId ? { model: modelId } : {}),
 				...(thinking ? { thinking } : {}),
 				...(serviceTier ? { serviceTier } : {}),
-				...(defaultLanguage ? { language: defaultLanguage } : {}),
+				...(responseLanguage ? { language: responseLanguage } : {}),
 			});
 		} catch (failure) {
 			setSpawnError(errorText(failure));
@@ -297,6 +297,8 @@ export function BotChatTab({
 						setServiceTier(nextTier);
 						setPrefs((cur) => saveLastSelection({ serviceTier: nextTier }, cur));
 					}}
+					{...(responseLanguage ? { responseLanguage } : {})}
+					onChangeResponseLanguage={setResponseLanguage}
 					botPermissionMode={bot.permissionMode}
 					availableCommands={availableCommands}
 					slashCommandKind="bot"

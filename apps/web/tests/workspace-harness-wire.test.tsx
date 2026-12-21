@@ -427,7 +427,15 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
 				if (msg.type === "agent.attach") {
-					reply(node, msg.id, { entries: [], hasMoreBefore: false, resync: false, generation: 1, runState: "idle", agent: agentsList.find((a) => a.agentId === msg.agentId) });
+					const entries =
+						msg.agentId === "ag-live-hud"
+							? [{ id: "lang-pin-1", parentId: null, type: "custom", customType: "language", data: { base: "简体中文" } }]
+							: [];
+					reply(node, msg.id, { entries, hasMoreBefore: false, resync: false, generation: 1, runState: "idle", agent: agentsList.find((a) => a.agentId === msg.agentId) });
+					return true;
+				}
+				if (msg.type === "agent.command" && msg.command.type === "prompt") {
+					reply(node, msg.id, { response: { command: "prompt", data: { disposition: "handled" } } });
 					return true;
 				}
 				if (msg.type === "agent.command" && msg.command.type === "set_service_tier") {
@@ -483,6 +491,17 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const threadEl = await waitForEl("[data-agent-thread='ag-live-hud']");
 		expect(q("[data-hud-tps]", threadEl)?.textContent).toBe("72");
 
+		// Live thread displays its pinned language and switches via `/language <name>` without touching Settings.
+		await waitFor(() => expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("简体中文"));
+		fireEvent.click(q<HTMLButtonElement>("[data-language-picker]", threadEl)!);
+		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-language-option='English']"));
+		await waitFor(() =>
+			expect(rpcCalls).toContainEqual(
+				expect.objectContaining({ type: "agent.command", agentId: "ag-live-hud", command: { type: "prompt", message: "/language English" } }),
+			),
+		);
+		expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("English");
+
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-toggle-highlights]"));
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']"));
 		await waitFor(() => expect(q("[data-location-path]")?.getAttribute("data-location-path")).toBe("/workspace/chatrooms/ws-auth"));
@@ -528,13 +547,16 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		const companionDraft = await waitForEl("[data-companion-agent] [data-draft-thread]");
 		fireEvent.click(q("[data-model-picker-trigger]", companionDraft)!);
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-switch-tier='fast']"));
+		// Override language for this draft directly in its composer picker without altering Settings.
+		fireEvent.click(q<HTMLButtonElement>("[data-language-picker]", companionDraft)!);
+		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-language-option='日本語']"));
 		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]", companionDraft)!, { target: { value: "Spawn fast companion" } });
 		fireEvent.click(q("[data-composer-send]", companionDraft)!);
 
 		await waitFor(() => {
 			const spawns = rpcCalls.filter((m): m is Extract<ClientMessage, { type: "agent.spawn" }> => m.type === "agent.spawn");
 			expect(spawns.map((m) => m.serviceTier)).toEqual(["flex", "fast"]);
-			expect(spawns.map((m) => m.language)).toEqual(["简体中文", undefined]);
+			expect(spawns.map((m) => m.language)).toEqual(["简体中文", "日本語"]);
 		});
 
 		view.unmount();

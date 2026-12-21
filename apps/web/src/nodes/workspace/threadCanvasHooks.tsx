@@ -43,7 +43,8 @@ import type { FloatingHighlightsCardProps } from "./FloatingHighlightsCard";
 import type { OrchestrationSelection } from "./orchestration";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { isServiceTier, type ServiceTier } from "./hud/types";
-import { loadModelPreferences, saveLastSelection, type ModelPreferences } from "./modelPreferences";
+import { loadDefaultLanguage, loadModelPreferences, saveLastSelection, subscribeDefaultLanguage, type ModelPreferences } from "./modelPreferences";
+import { buildLanguageSwitchCommand, resolveSessionLanguage } from "./sessionLanguage";
 import { WorkingRing } from "./status";
 import { useDelayedPending } from "./useDelayedPending";
 import { useLoadMoreScrollAnchor, useStickyScroll } from "./useStickyScroll";
@@ -424,6 +425,24 @@ export interface AgentThreadControllerOpts {
 	composerRef?: RefObject<ComposerDockHandle | null>;
 }
 
+export function useDraftLanguage(): [string | undefined, (next: string | undefined) => void] {
+	const [state, setState] = useState<{ overridden: boolean; value: string | undefined }>(() => ({
+		overridden: false,
+		value: loadDefaultLanguage(),
+	}));
+	useEffect(
+		() =>
+			subscribeDefaultLanguage((next) => {
+				setState((cur) => (cur.overridden ? cur : { overridden: false, value: next }));
+			}),
+		[],
+	);
+	const setLanguage = useCallback((next: string | undefined) => {
+		setState({ overridden: true, value: next });
+	}, []);
+	return [state.overridden ? state.value : loadDefaultLanguage(), setLanguage];
+}
+
 export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	const {
 		active = true,
@@ -460,6 +479,11 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 	const [modelPrefs, setModelPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const [localHighlightsOpen, setLocalHighlightsOpen] = useState(false);
 	const [inspectedDescendant, setInspectedDescendant] = useState<OrchestrationSelection | null>(null);
+	const [optimisticLanguage, setOptimisticLanguage] = useState<{
+		agentId: string;
+		baselineCount: number;
+		value: string | undefined;
+	} | null>(null);
 	const prevAgentIdRef = useRef<string | undefined>(agentId);
 	const localOptSeqRef = useRef(0);
 
@@ -503,6 +527,41 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			}
 		},
 		[agentId, onCommand],
+	);
+
+	const languageState = useMemo(() => resolveSessionLanguage(entries), [entries]);
+	const activeOptimisticLanguage =
+		optimisticLanguage && optimisticLanguage.agentId === agentId && optimisticLanguage.baselineCount === entries.length
+			? optimisticLanguage
+			: null;
+	const responseLanguage = activeOptimisticLanguage ? activeOptimisticLanguage.value : languageState.active;
+
+	const handleSelectLanguage = useCallback(
+		async (next: string | undefined) => {
+			if (!agentId) return;
+			const effectiveState = activeOptimisticLanguage
+				? {
+						...languageState,
+						...(activeOptimisticLanguage.value ? { active: activeOptimisticLanguage.value } : { active: undefined }),
+						switched:
+							activeOptimisticLanguage.value !== undefined &&
+							activeOptimisticLanguage.value.toLowerCase() !== (languageState.base ?? "").toLowerCase(),
+					}
+				: languageState;
+			const cmd = buildLanguageSwitchCommand(next, effectiveState);
+			if (!cmd) return;
+			const targetValue = next ?? languageState.base;
+			const baselineCount = entries.length;
+			setOptimisticLanguage({ agentId, baselineCount, value: targetValue });
+			setCommandError(undefined);
+			try {
+				await onCommand(agentId, { type: "prompt", message: cmd });
+			} catch (failure) {
+				setOptimisticLanguage((cur) => (cur?.agentId === agentId && cur.baselineCount === baselineCount ? null : cur));
+				setCommandError(errorMessage(failure));
+			}
+		},
+		[activeOptimisticLanguage, agentId, entries.length, languageState, onCommand],
 	);
 
 	const runState: AgentRunState = thread?.runState ?? agent?.runState ?? "idle";
@@ -585,6 +644,9 @@ export function useAgentThreadController(opts: AgentThreadControllerOpts) {
 			setModelPrefs((cur) => saveLastSelection({ thinking: level }, cur));
 			void runCmd({ type: "set_thinking_level", level });
 		},
+		languageState,
+		responseLanguage,
+		handleSelectLanguage,
 		handleToggleSwarm: (nextEnabled: boolean) => void runCmd({ type: "orchestration", action: "set_swarm", enabled: nextEnabled }),
 		handleClearSwarmSettled: () => void runCmd({ type: "orchestration", action: "board_clear" }),
 		handleOrchestrationCommand: async (command: AgentOrchestrationCommand) => {
