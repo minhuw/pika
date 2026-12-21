@@ -195,7 +195,7 @@ export interface LocalNodeClientTrustResult {
 
 export type WsBridgeEvent =
 	| { id: string; kind: "open" }
-	| { id: string; kind: "message"; data: string }
+	| { id: string; kind: "message"; data: string; bytes?: number }
 	| { id: string; kind: "error"; message?: string }
 	| { id: string; kind: "close"; code: number; reason: string; wasClean: boolean };
 
@@ -214,6 +214,8 @@ export const IPC_CHANNELS = {
 	pickDirectory: "pika:dialog:pickDirectory",
 	navigate: "pika:desktop:navigate",
 	toggleWorkspace: "pika:desktop:toggle-workspace",
+	wsConnectPort: "pika:desktop:ws-connect-port",
+	wsPort: "pika:desktop:ws-port",
 	wsOpen: "pika:desktop:ws-open",
 	wsSend: "pika:desktop:ws-send",
 	wsClose: "pika:desktop:ws-close",

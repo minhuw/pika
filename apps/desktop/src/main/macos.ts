@@ -1,11 +1,28 @@
 import { app, type BrowserWindow, globalShortcut, Menu, Notification } from "electron";
-import { IPC_CHANNELS, type DesktopNotificationPayload } from "../shared/ipc";
+import { type DesktopNotificationPayload, IPC_CHANNELS } from "../shared/ipc";
+
+export const MAX_TRACKED_NOTIFICATIONS = 50;
+
+export interface MacOsIntegrationOptions {
+	maxNotifications?: number;
+}
 
 export class MacOsIntegration {
 	private readonly notifications = new Map<string, Notification>();
 	private readonly summonAccelerator = "CommandOrControl+Shift+P";
+	private readonly maxNotifications: number;
 
-	constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
+	constructor(
+		private readonly getMainWindow: () => BrowserWindow | null,
+		options?: MacOsIntegrationOptions,
+	) {
+		const rawMax = options?.maxNotifications ?? MAX_TRACKED_NOTIFICATIONS;
+		this.maxNotifications = Number.isSafeInteger(rawMax) && rawMax > 0 ? rawMax : MAX_TRACKED_NOTIFICATIONS;
+	}
+
+	get notificationCount(): number {
+		return this.notifications.size;
+	}
 
 	private sendToWindow(channel: string, ...args: unknown[]): void {
 		const win = this.getMainWindow();
@@ -103,16 +120,24 @@ export class MacOsIntegration {
 		this.closeNotification(payload.id);
 		if (!Notification.isSupported()) return;
 
+		while (this.notifications.size >= this.maxNotifications) {
+			const oldestId = this.notifications.keys().next().value;
+			if (oldestId === undefined) break;
+			this.closeNotification(oldestId);
+		}
+
 		const notification = new Notification({ title: payload.title, body: payload.body ?? "" });
+		const cleanup = () => {
+			if (this.notifications.get(payload.id) === notification) this.notifications.delete(payload.id);
+		};
 		notification.on("click", () => {
 			this.focusWindow();
 			if (typeof payload.route === "string" && payload.route.startsWith("/")) {
 				this.sendToWindow(IPC_CHANNELS.navigate, payload.route);
 			}
 		});
-		notification.on("close", () => {
-			if (this.notifications.get(payload.id) === notification) this.notifications.delete(payload.id);
-		});
+		notification.on("close", cleanup);
+		notification.on("failed", cleanup);
 		this.notifications.set(payload.id, notification);
 		notification.show();
 	}
@@ -125,6 +150,12 @@ export class MacOsIntegration {
 			existing.close();
 		} catch {
 			// Ignore close errors.
+		}
+	}
+
+	closeAllNotifications(): void {
+		for (const id of [...this.notifications.keys()]) {
+			this.closeNotification(id);
 		}
 	}
 

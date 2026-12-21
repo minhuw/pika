@@ -76,8 +76,41 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 			),
 	};
 
-	type IpcListener = (_event: Electron.IpcRendererEvent, payload?: unknown) => void;
+	const closePort = (p: MessagePort) => {
+		try {
+			p.close();
+		} catch {
+			// Ignore close errors.
+		}
+	};
+
+	let cleanedUp = false;
+	let mainWorldReady = false;
+	let pendingWsPort: MessagePort | null = null;
+	const targetOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+
+	const transferWsPortToMainWorld = (wsPort: MessagePort) => {
+		window.postMessage({ __pikaWsPort: nonce }, targetOrigin, [wsPort]);
+	};
+
+	type IpcListener = (event: Electron.IpcRendererEvent, payload?: unknown) => void;
+	const onWsPort: IpcListener = (event) => {
+		const wsPort = event.ports?.[0];
+		if (!wsPort) return;
+		if (cleanedUp) {
+			closePort(wsPort);
+			return;
+		}
+		if (mainWorldReady) {
+			transferWsPortToMainWorld(wsPort);
+		} else {
+			if (pendingWsPort) closePort(pendingWsPort);
+			pendingWsPort = wsPort;
+		}
+	};
+
 	const forwardedEvents: Array<[string, IpcListener]> = [
+		[IPC_CHANNELS.wsPort, onWsPort],
 		[
 			IPC_CHANNELS.wsEvent,
 			(_e, raw) => {
@@ -95,21 +128,18 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 		).map(([ch, event]): [string, IpcListener] => [ch, (_e, payload) => port1.postMessage({ type: "event", event, payload })]),
 	];
 	for (const [ch, fn] of forwardedEvents) ipcRenderer.on(ch, fn);
+	// Request a direct main<->renderer MessageChannelMain port for zero-double-copy WebSocket traffic.
+	ipcRenderer.send(IPC_CHANNELS.wsConnectPort);
 
-	const closePort = (p: MessagePort) => {
-		try {
-			p.close();
-		} catch {
-			// Ignore close errors.
-		}
-	};
-
-	let cleanedUp = false;
 	const cleanup = () => {
 		if (cleanedUp) return;
 		cleanedUp = true;
 		for (const id of activeWsIds) ipcRenderer.send(IPC_CHANNELS.wsClose, id, 1001, "pagehide");
 		activeWsIds.clear();
+		if (pendingWsPort) {
+			closePort(pendingWsPort);
+			pendingWsPort = null;
+		}
 		for (const [ch, fn] of forwardedEvents) ipcRenderer.removeListener(ch, fn);
 		port1.onmessage = null;
 		closePort(port1);
@@ -169,11 +199,49 @@ if (isAppOrigin || allowedDevOrigin !== null) {
   const ALLOWED_DEV_ORIGIN = ${JSON.stringify(allowedDevOrigin)};
   if ((window.location.protocol !== "app:" || window.location.hostname !== "pika") && (!ALLOWED_DEV_ORIGIN || window.location.origin !== ALLOWED_DEV_ORIGIN)) return false;
   const NONCE = ${JSON.stringify(nonce)}, PLATFORM = ${JSON.stringify(platform)}, WS_PREFIX = ${JSON.stringify(nonce.slice(0, 8))};
+  const WS_ACK_BATCH_BYTES = 65536;
   const addListener = window.addEventListener.bind(window), removeListener = window.removeEventListener.bind(window);
-  let port = null, nextReqId = 1, nextWsId = 1;
-  const pendingPosts = [], pendingResolvers = new Map(), wsHandlers = new Map();
+  let port = null, wsPort = null, nextReqId = 1, nextWsId = 1;
+  let pendingConfigChange = null, configChangeFlushScheduled = false, ackFlushScheduled = false;
+  const pendingPosts = [], pendingWsPosts = [], pendingResolvers = new Map(), wsHandlers = new Map(), pendingAckBytes = new Map();
   const eventListeners = { configChanged: new Set(), navigate: new Set(), toggleWorkspace: new Set() };
   const sendOrQueue = (msg) => (port ? port.postMessage(msg) : pendingPosts.push(msg));
+  const sendWsOrQueue = (msg) => (wsPort ? wsPort.postMessage(msg) : pendingWsPosts.push(msg));
+  const flushAcks = () => {
+    ackFlushScheduled = false;
+    if (!wsPort || pendingAckBytes.size === 0) return;
+    for (const [id, bytes] of pendingAckBytes) {
+      if (bytes > 0) wsPort.postMessage({ type: "wsAck", id, bytes });
+    }
+    pendingAckBytes.clear();
+  };
+  const recordAck = (id, bytes) => {
+    if (!wsPort || typeof bytes !== "number" || bytes <= 0) return;
+    const next = (pendingAckBytes.get(id) || 0) + bytes;
+    if (next >= WS_ACK_BATCH_BYTES) {
+      pendingAckBytes.delete(id);
+      wsPort.postMessage({ type: "wsAck", id, bytes: next });
+    } else {
+      pendingAckBytes.set(id, next);
+      if (!ackFlushScheduled) {
+        ackFlushScheduled = true;
+        queueMicrotask(flushAcks);
+      }
+    }
+  };
+  const handleWsEvent = (pl) => {
+    const h = pl && typeof pl.id === "string" ? wsHandlers.get(pl.id) : null;
+    if (h) {
+      h(pl);
+      if (pl.kind === "close") {
+        wsHandlers.delete(pl.id);
+        pendingAckBytes.delete(pl.id);
+      }
+    }
+    if (pl && pl.kind === "message" && typeof pl.bytes === "number" && pl.bytes > 0) {
+      recordAck(pl.id, pl.bytes);
+    }
+  };
   const onPortMessage = (ev) => {
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
@@ -183,13 +251,14 @@ if (isAppOrigin || allowedDevOrigin !== null) {
       pendingResolvers.delete(msg.reqId);
       msg.ok ? p.resolve(msg.result) : p.reject(new Error(typeof msg.error === "string" ? msg.error : "IPC call failed"));
     } else if (msg.type === "wsEvent") {
-      const pl = msg.payload, h = pl && typeof pl.id === "string" ? wsHandlers.get(pl.id) : null;
-      if (!h) return;
-      h(pl);
-      if (pl.kind === "close") wsHandlers.delete(pl.id);
+      handleWsEvent(msg.payload);
     } else if (msg.type === "event") {
       const set = Object.prototype.hasOwnProperty.call(eventListeners, msg.event) ? eventListeners[msg.event] : null;
       if (!set) return;
+      if (msg.event === "configChanged" && set.size === 0) {
+        pendingConfigChange = msg.payload;
+        return;
+      }
       for (const fn of [...set]) {
         try { msg.event === "toggleWorkspace" ? fn() : fn(msg.payload); } catch (err) { console.error(err); }
       }
@@ -204,13 +273,51 @@ if (isAppOrigin || allowedDevOrigin !== null) {
     port.start();
     while (pendingPosts.length > 0) port.postMessage(pendingPosts.shift());
   };
+  const onWsInit = (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.__pikaWsPort !== NONCE || !ev.ports || ev.ports.length !== 1) return;
+    ev.stopImmediatePropagation();
+    removeListener("message", onWsInit, true);
+    wsPort = ev.ports[0];
+    wsPort.onmessage = (wev) => handleWsEvent(wev.data);
+    wsPort.start();
+    while (pendingWsPosts.length > 0) wsPort.postMessage(pendingWsPosts.shift());
+  };
   addListener("message", onInit, true);
+  addListener("message", onWsInit, true);
+  addListener("pagehide", () => {
+    if (wsPort) {
+      for (const id of wsHandlers.keys()) {
+        try { wsPort.postMessage({ type: "wsClose", id, code: 1001, reason: "pagehide" }); } catch {}
+      }
+      try { wsPort.close(); } catch {}
+      wsPort = null;
+    }
+    wsHandlers.clear();
+    pendingAckBytes.clear();
+  }, { once: true });
   const invoke = (method, ...args) => new Promise((resolve, reject) => {
+    if (method === "getConfig") pendingConfigChange = null;
     const reqId = nextReqId++;
     pendingResolvers.set(reqId, { resolve, reject });
     sendOrQueue({ type: "invoke", reqId, method, args });
   });
   const subscribe = (set, fn) => (typeof fn !== "function" ? () => {} : (set.add(fn), () => { set.delete(fn); }));
+  const subscribeConfigChange = (fn) => {
+    const unsub = subscribe(eventListeners.configChanged, fn);
+    if (typeof fn === "function" && pendingConfigChange !== null && !configChangeFlushScheduled) {
+      configChangeFlushScheduled = true;
+      queueMicrotask(() => {
+        configChangeFlushScheduled = false;
+        const payload = pendingConfigChange;
+        if (payload === null) return;
+        pendingConfigChange = null;
+        for (const listener of [...eventListeners.configChanged]) {
+          try { listener(payload); } catch (err) { console.error(err); }
+        }
+      });
+    }
+    return unsub;
+  };
   const optStr = (v) => (typeof v === "string" ? v : undefined);
   function createWebSocket(url) {
     let state = 0;
@@ -226,11 +333,11 @@ if (isAppOrigin || allowedDevOrigin !== null) {
         set.add(fn);
       },
       removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
-      send(text) { sendOrQueue({ type: "wsSend", id, data: String(text) }); },
+      send(text) { sendWsOrQueue({ type: "wsSend", id, data: String(text) }); },
       close(code, reason) {
         if (state === 2 || state === 3) return;
         state = 2;
-        sendOrQueue({ type: "wsClose", id, code, reason });
+        sendWsOrQueue({ type: "wsClose", id, code, reason });
       }
     };
     const emit = (type, ev) => {
@@ -247,7 +354,7 @@ if (isAppOrigin || allowedDevOrigin !== null) {
         emit("close", new CloseEvent("close", { code: typeof ev.code === "number" ? ev.code : 1006, reason: typeof ev.reason === "string" ? ev.reason : "", wasClean: Boolean(ev.wasClean) }));
       }
     });
-    sendOrQueue({ type: "wsOpen", id, url: String(url) });
+    sendWsOrQueue({ type: "wsOpen", id, url: String(url) });
     return ws;
   }
   const localNode = Object.freeze({
@@ -268,7 +375,7 @@ if (isAppOrigin || allowedDevOrigin !== null) {
   const electronAPI = Object.freeze({
     platform: PLATFORM,
     getConfig: () => invoke("getConfig"),
-    onConfigChange: (fn) => subscribe(eventListeners.configChanged, fn),
+    onConfigChange: subscribeConfigChange,
     setServerUrl: (url) => invoke("setServerUrl", String(url)),
     startPairing: (url, name, o) => invoke("startPairing", url, name, o && typeof o === "object" && typeof o.requestLocalJoinTicket === "boolean" ? { requestLocalJoinTicket: o.requestLocalJoinTicket } : undefined),
     cancelPairing: () => invoke("cancelPairing"),
@@ -295,12 +402,17 @@ if (isAppOrigin || allowedDevOrigin !== null) {
 
 	void webFrame.executeJavaScript(mainWorldScript).then(
 		(ready) => {
-			if (!ready) {
+			if (!ready || cleanedUp) {
 				cleanup();
 				return closePort(port2);
 			}
-			const targetOrigin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "*";
+			mainWorldReady = true;
 			window.postMessage({ __pikaInit: nonce }, targetOrigin, [port2]);
+			if (pendingWsPort) {
+				const wsPort = pendingWsPort;
+				pendingWsPort = null;
+				transferWsPortToMainWorld(wsPort);
+			}
 		},
 		() => {
 			cleanup();

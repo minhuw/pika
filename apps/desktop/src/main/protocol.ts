@@ -1,5 +1,7 @@
+import { createReadStream, type Stats } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { extname, posix, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
 import type { DesktopConfig } from "../shared/ipc";
 import { buildCspHeader, formatServerUrl, isWithinAppOrigin, normalizeBasePath } from "./security";
 
@@ -59,11 +61,12 @@ export function resolveSafeDistFile(webDistDir: string, urlPathname: string): st
 	return candidate === root || candidate.startsWith(root + sep) ? candidate : null;
 }
 
-async function isRegularFile(path: string): Promise<boolean> {
+async function statRegularFile(filePath: string): Promise<Stats | null> {
 	try {
-		return (await stat(path)).isFile();
+		const info = await stat(filePath);
+		return info.isFile() ? info : null;
 	} catch {
-		return false;
+		return null;
 	}
 }
 
@@ -71,7 +74,12 @@ async function serveHtml(filePath: string, method: string, config: DesktopConfig
 	const html = injectDesktopMeta(await readFile(filePath, "utf8"), config);
 	return new Response(method === "HEAD" ? null : html, {
 		status: 200,
-		headers: { ...baseHeaders, "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+		headers: {
+			...baseHeaders,
+			"content-type": "text/html; charset=utf-8",
+			"content-length": String(Buffer.byteLength(html, "utf8")),
+			"cache-control": "no-store",
+		},
 	});
 }
 
@@ -106,23 +114,26 @@ export async function handleAppProtocolRequest(
 	if (!safePath) return new Response("Forbidden", { status: 403, headers: baseHeaders });
 
 	const isAssetRoute = parsed.pathname === "/assets" || parsed.pathname.startsWith("/assets/");
-	if (await isRegularFile(safePath)) {
+	const fileStat = await statRegularFile(safePath);
+	if (fileStat) {
 		const ext = extname(safePath).toLowerCase();
 		if (ext === ".html") return serveHtml(safePath, request.method, config, baseHeaders);
-		const bytes = await readFile(safePath);
-		return new Response(request.method === "HEAD" ? null : bytes, {
-			status: 200,
-			headers: {
-				...baseHeaders,
-				"content-type": MIME_TYPES[ext] ?? "application/octet-stream",
-				"cache-control": isAssetRoute ? "public, max-age=31536000, immutable" : "no-store",
-			},
-		});
+		const headers: Record<string, string> = {
+			...baseHeaders,
+			"content-type": MIME_TYPES[ext] ?? "application/octet-stream",
+			"content-length": String(fileStat.size),
+			"cache-control": isAssetRoute ? "public, max-age=31536000, immutable" : "no-store",
+		};
+		if (request.method === "HEAD") {
+			return new Response(null, { status: 200, headers });
+		}
+		const body = Readable.toWeb(createReadStream(safePath)) as unknown as BodyInit;
+		return new Response(body, { status: 200, headers });
 	}
 
 	// Never fall back missing /assets/* to index.html.
 	if (isAssetRoute) return textError("Not Found", 404);
 	const indexPath = resolve(webDistDir, "index.html");
-	if (!(await isRegularFile(indexPath))) return textError("Renderer bundle missing", 500);
+	if (!(await statRegularFile(indexPath))) return textError("Renderer bundle missing", 500);
 	return serveHtml(indexPath, request.method, config, baseHeaders);
 }

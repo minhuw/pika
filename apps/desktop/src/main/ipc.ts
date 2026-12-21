@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { type BrowserWindow, dialog, ipcMain, type OpenDialogOptions, type OpenDialogReturnValue, shell } from "electron";
@@ -27,7 +27,7 @@ import { type PkcePairingController, probeServerAuthMode, revokeSelfToken } from
 import type { LocalNodeController } from "./localNode";
 import type { MacOsIntegration } from "./macos";
 import type { WebSocketBridge } from "./network";
-import { formatServerUrl, openExternalWithEnv, parseServerUrl, resolveSafeUpdateOrigin } from "./security";
+import { formatServerUrl, isAllowedRendererUrl, openExternalWithEnv, parseServerUrl, resolveSafeUpdateOrigin } from "./security";
 import type { TokenStore } from "./tokenStore";
 
 export interface StartPairingOptions {
@@ -43,17 +43,10 @@ export interface DesktopStateControllerOptions {
 	autoStartLocalNode?: boolean;
 	dialog?: OpenDialogAdapter;
 	homeDir?: () => string;
+	devOrigin?: string | null;
 }
 
-function isExistingDirectory(candidate: string): boolean {
-	try {
-		return statSync(candidate).isDirectory();
-	} catch {
-		return false;
-	}
-}
-
-export function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = homedir()): string | undefined {
+export async function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = homedir()): Promise<string | undefined> {
 	if (typeof rawPath !== "string") return undefined;
 	const trimmed = rawPath.trim();
 	if (!trimmed || trimmed.length > 4096 || /[\u0000-\u001f\u007f]/.test(trimmed) || trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
@@ -74,17 +67,23 @@ export function resolveSafeDefaultDirectory(rawPath: unknown, homeDir: string = 
 	} catch {
 		return undefined;
 	}
-	if (isExistingDirectory(resolved)) return resolved;
+
+	let targetExists = false;
+	try {
+		const targetStat = await stat(resolved);
+		if (targetStat.isDirectory()) return resolved;
+		targetExists = true;
+	} catch {
+		targetExists = false;
+	}
+
 	const parent = dirname(resolved);
-	if (parent !== resolved && isExistingDirectory(parent)) {
-		let targetExists = false;
+	if (parent !== resolved && (targetExists || parent !== parse(resolved).root)) {
 		try {
-			statSync(resolved);
-			targetExists = true;
+			if ((await stat(parent)).isDirectory()) return parent;
 		} catch {
-			targetExists = false;
+			// Parent does not exist or is inaccessible.
 		}
-		if (targetExists || parent !== parse(resolved).root) return parent;
 	}
 	return undefined;
 }
@@ -100,6 +99,7 @@ export class DesktopStateController {
 	private readonly autoStartLocalNode: boolean;
 	private readonly dialogAdapter: OpenDialogAdapter;
 	private readonly getHomeDir: () => string;
+	private readonly devOrigin: string | null;
 
 	constructor(
 		private readonly tokenStore: TokenStore,
@@ -113,6 +113,7 @@ export class DesktopStateController {
 		this.autoStartLocalNode = options?.autoStartLocalNode === true;
 		this.dialogAdapter = options?.dialog ?? dialog;
 		this.getHomeDir = options?.homeDir ?? homedir;
+		this.devOrigin = options?.devOrigin ?? null;
 	}
 
 	private async probeAuthMode(origin: string, basePath: string, gen: number): Promise<boolean> {
@@ -135,25 +136,49 @@ export class DesktopStateController {
 		return !stale && this.configGeneration === gen;
 	}
 
-	async initializeAuthState(): Promise<void> {
+	private launchAutoStartLocalNode(): void {
+		if (!this.autoStartLocalNode || !this.localNode) return;
+		const expectedServerUrl = this.tokenStore.getServerUrl();
+		void this.localNode
+			.ensureRunning({ requireRegistered: true, ...(expectedServerUrl ? { expectedServerUrl } : {}) })
+			.then((r) => {
+				if (!r.ok && r.error) console.warn("[pika-desktop] local pika-node auto-start skipped/failed:", r.error);
+			})
+			.catch((err) => console.warn("[pika-desktop] local pika-node auto-start error:", err));
+	}
+
+	/** Fast synchronous local credential & server config load before creating/loading the window. */
+	loadLocalAuthState(): void {
 		this.tokenStore.load();
-		const gen = ++this.configGeneration;
+		this.configGeneration++;
+		this.pendingProbe = null;
+		this.authModeNone = false;
+	}
+
+	/**
+	 * Runs network auth-mode probing and local `pika-node` auto-start off the first-paint critical path
+	 * after `loadURL()` has started, pushing live updates via `emitConfigChanged()`.
+	 */
+	async startBackgroundStartup(): Promise<void> {
+		const gen = this.configGeneration;
 		const serverCfg = this.tokenStore.getServerConfig();
-		if (serverCfg.origin && !this.tokenStore.hasToken()) {
-			await this.probeAuthMode(serverCfg.origin, serverCfg.basePath, gen);
-		} else {
-			this.pendingProbe = null;
-			this.authModeNone = false;
+		if (this.tokenStore.hasToken()) {
+			this.launchAutoStartLocalNode();
+			return;
 		}
-		if (this.autoStartLocalNode && this.localNode && (this.tokenStore.hasToken() || this.authModeNone)) {
-			const expectedServerUrl = this.tokenStore.getServerUrl();
-			void this.localNode
-				.ensureRunning({ requireRegistered: true, ...(expectedServerUrl ? { expectedServerUrl } : {}) })
-				.then((r) => {
-					if (!r.ok && r.error) console.warn("[pika-desktop] local pika-node auto-start skipped/failed:", r.error);
-				})
-				.catch((err) => console.warn("[pika-desktop] local pika-node auto-start error:", err));
+		if (!serverCfg.origin) return;
+		const probePromise = this.probeAuthMode(serverCfg.origin, serverCfg.basePath, gen);
+		const stillCurrent = await probePromise;
+		if (!stillCurrent) return;
+		if (this.authModeNone) {
+			this.emitConfigChanged();
+			this.launchAutoStartLocalNode();
 		}
+	}
+
+	async initializeAuthState(): Promise<void> {
+		this.loadLocalAuthState();
+		await this.startBackgroundStartup();
 	}
 
 	getConfig(): DesktopConfig {
@@ -182,6 +207,7 @@ export class DesktopStateController {
 		this.authModeNone = false;
 		this.tokenStore.clearToken();
 		this.wsBridge.closeAll(closeCode, closeReason);
+		this.macos.closeAllNotifications?.();
 	}
 
 	handleAuthRevoked(): void {
@@ -274,7 +300,20 @@ export class DesktopStateController {
 		const pairingGen = ++this.pairingGeneration;
 		const { origin: targetOrigin, basePath: targetBasePath } = server;
 		const targetServerUrl = formatServerUrl(targetOrigin, targetBasePath);
-		const alreadyRegisteredForServer = Boolean(this.localNode?.isRegisteredForServer(targetServerUrl));
+		const alreadyRegisteredForServer = Boolean(await this.localNode?.isRegisteredForServer(targetServerUrl));
+		if (
+			this.cancelGeneration !== cancelGen ||
+			this.pairingGeneration !== pairingGen ||
+			this.configGeneration !== configGen ||
+			this.startPairingSeq !== seq ||
+			this.tokenStore.getServerUrl() !== targetServerUrl
+		) {
+			return {
+				ok: false,
+				error: this.cancelGeneration !== cancelGen ? "Pairing cancelled." : "Server URL changed during pairing.",
+				config: this.getConfig(),
+			};
+		}
 		const requestLocalJoinTicket = options?.requestLocalJoinTicket ?? (Boolean(this.localNode) && !alreadyRegisteredForServer);
 
 		const outcome = await this.pairing.startPairing({
@@ -362,30 +401,30 @@ export class DesktopStateController {
 		return sanitizeClientLabel(label ?? this.tokenStore.getServerConfig().clientName, "pika Desktop");
 	}
 
-	getLocalNodeStatus = (): LocalNodeStatus => this.requireLocalNode().getStatus();
+	getLocalNodeStatus = (): Promise<LocalNodeStatus> => this.requireLocalNode().getStatus();
 	installLocalNodeService = (options?: { dryRun?: boolean }): Promise<LocalNodeActionResult> =>
 		this.requireLocalNode().installService({ dryRun: Boolean(options?.dryRun) });
 	startLocalNode = (): Promise<LocalNodeActionResult> => this.requireLocalNode().start();
 	stopLocalNode = (): Promise<LocalNodeActionResult> => this.requireLocalNode().stop();
 	getStopLocalNodeOnQuit = (): boolean => this.requireLocalNode().getStopLocalNodeOnQuit();
 	setStopLocalNodeOnQuit = (enabled: boolean): boolean => this.requireLocalNode().setStopLocalNodeOnQuit(Boolean(enabled));
-	getLocalNodeLingerStatus = (): LocalNodeLingerInfo => this.requireLocalNode().getLingerStatus();
-	getDesktopPolicy = (): DesktopPolicyState => this.requireLocalNode().getDesktopPolicy();
-	setDesktopPolicy = (policy: unknown, options?: DesktopPolicySetOptions): DesktopPolicyResult =>
+	getLocalNodeLingerStatus = (): Promise<LocalNodeLingerInfo> => this.requireLocalNode().getLingerStatus();
+	getDesktopPolicy = (): Promise<DesktopPolicyState> => this.requireLocalNode().getDesktopPolicy();
+	setDesktopPolicy = (policy: unknown, options?: DesktopPolicySetOptions): Promise<DesktopPolicyResult> =>
 		this.requireLocalNode().setDesktopPolicy(policy, { confirmed: options?.confirmed === true });
 	bootstrapLocalAdminKey = (label?: string): Promise<LocalNodeAdminBootstrapResult> =>
 		this.requireLocalNode().bootstrapLocalAdminKey(this.effectiveLabel(label));
 	trustLocalClientKey = (publicKey: string, label?: string): Promise<LocalNodeClientTrustResult> =>
 		this.requireLocalNode().trustLocalClientKey(publicKey, this.effectiveLabel(label));
-	getRtcHelperStatus = (): RtcHelperStatus => this.requireLocalNode().getRtcHelperStatus();
-	installRtcHelper = (): RtcHelperInstallResult => this.requireLocalNode().installRtcHelper();
+	getRtcHelperStatus = (): Promise<RtcHelperStatus> => this.requireLocalNode().getRtcHelperStatus();
+	installRtcHelper = (): Promise<RtcHelperInstallResult> => this.requireLocalNode().installRtcHelper();
 
 	async pickDirectory(options?: PickDirectoryOptions): Promise<PickDirectoryResult> {
 		if (this.pickDirectoryInFlight) return { canceled: true };
 		this.pickDirectoryInFlight = true;
 		try {
 			const sanitized = sanitizePickDirectoryOptions(options);
-			const defaultPath = sanitized.defaultPath ? resolveSafeDefaultDirectory(sanitized.defaultPath, this.getHomeDir()) : undefined;
+			const defaultPath = sanitized.defaultPath ? await resolveSafeDefaultDirectory(sanitized.defaultPath, this.getHomeDir()) : undefined;
 			const dialogOptions: OpenDialogOptions = {
 				properties: ["openDirectory", "createDirectory"],
 				...(defaultPath ? { defaultPath } : {}),
@@ -436,9 +475,26 @@ export class DesktopStateController {
 			[IPC_CHANNELS.setBadgeCount, (_e, count: number) => this.macos.setBadgeCount(count)],
 			[IPC_CHANNELS.notify, (_e, payload: DesktopNotificationPayload) => this.macos.notify(payload)],
 			[IPC_CHANNELS.closeNotification, (_e, id: string) => this.macos.closeNotification(id)],
+			[
+				IPC_CHANNELS.wsConnectPort,
+				(e: Electron.IpcMainEvent) => {
+					const senderUrl = e.senderFrame?.url || (typeof e.sender.getURL === "function" ? e.sender.getURL() : "");
+					if (!senderUrl || isAllowedRendererUrl(senderUrl, this.devOrigin)) {
+						this.wsBridge.attachPort(e.sender);
+					}
+				},
+			],
 			[IPC_CHANNELS.wsOpen, (e: Electron.IpcMainEvent, id: string, url: string) => this.wsBridge.open(id, url, e.sender)],
-			[IPC_CHANNELS.wsSend, (_e, id: string, data: string) => this.wsBridge.send(id, data)],
-			[IPC_CHANNELS.wsClose, (_e, id: string, code?: number, reason?: string) => this.wsBridge.close(id, code, reason)],
+			[
+				IPC_CHANNELS.wsSend,
+				(e: Electron.IpcMainEvent, id: string, data: string) =>
+					this.wsBridge.send(id, data, typeof e.sender?.id === "number" ? e.sender.id : undefined),
+			],
+			[
+				IPC_CHANNELS.wsClose,
+				(e: Electron.IpcMainEvent, id: string, code?: number, reason?: string) =>
+					this.wsBridge.close(id, code, reason, typeof e.sender?.id === "number" ? e.sender.id : undefined),
+			],
 		];
 		for (const [channel, listener] of listeners) ipcMain.on(channel, listener as Parameters<typeof ipcMain.on>[1]);
 	}

@@ -293,37 +293,37 @@ describe("Direct local $PIKA_NODE_HOME/node.sqlite (0600) admin key bootstrap & 
 });
 
 describe("RFC-005 Phase 3 — Local desktop policy confirmation & macOS PikaRtcHelper.app packaging", () => {
-	it("defaults desktop policy to off, requires explicit local confirmation, and persists off|view|control to config.json (0600)", () => {
+	it("defaults desktop policy to off, requires explicit local confirmation, and persists off|view|control to config.json (0600)", async () => {
 		const userDataDir = makeTempDir("pika-policy-ud-");
 		const nodeHome = makeTempDir("pika-policy-node-");
 		const paths = resolveLocalNodePaths(nodeHome);
 		const ctrl = new LocalNodeController({ userDataDir, nodeHome, platform: "darwin", env: {}, execFn: () => "" });
 
-		expect(ctrl.getDesktopPolicy().policy).toBe("off");
+		expect((await ctrl.getDesktopPolicy()).policy).toBe("off");
 		expect(existsSync(paths.config)).toBe(false);
 
-		const unconfirmed = ctrl.setDesktopPolicy("view", { confirmed: false });
+		const unconfirmed = await ctrl.setDesktopPolicy("view", { confirmed: false });
 		expect(unconfirmed).toMatchObject({ ok: false, policy: "off" });
 		expect(unconfirmed.error).toContain("confirmation");
 		expect(existsSync(paths.config)).toBe(false);
 
-		expect(ctrl.setDesktopPolicy("full_root" as never, { confirmed: true })).toMatchObject({ ok: false, policy: "off" });
+		expect(await ctrl.setDesktopPolicy("full_root" as never, { confirmed: true })).toMatchObject({ ok: false, policy: "off" });
 
-		expect(ctrl.setDesktopPolicy("view", { confirmed: true })).toMatchObject({ ok: true, policy: "view" });
-		expect(ctrl.getDesktopPolicy().policy).toBe("view");
+		expect(await ctrl.setDesktopPolicy("view", { confirmed: true })).toMatchObject({ ok: true, policy: "view" });
+		expect((await ctrl.getDesktopPolicy()).policy).toBe("view");
 		if (process.platform !== "win32") expect(statSync(paths.config).mode & 0o777).toBe(0o600);
 
 		const existing = JSON.parse(readFileSync(paths.config, "utf8")) as Record<string, unknown>;
 		writeFileSync(paths.config, `${JSON.stringify({ ...existing, roots: ["/Users/alice/code"] }, null, 2)}\n`, { mode: 0o600 });
 
-		expect(ctrl.setDesktopPolicy("control", { confirmed: true })).toMatchObject({ ok: true, policy: "control" });
+		expect(await ctrl.setDesktopPolicy("control", { confirmed: true })).toMatchObject({ ok: true, policy: "control" });
 		expect(JSON.parse(readFileSync(paths.config, "utf8"))).toMatchObject({ desktop: "control", roots: ["/Users/alice/code"] });
 
-		expect(ctrl.setDesktopPolicy("off", { confirmed: true })).toMatchObject({ ok: true, policy: "off" });
-		expect(ctrl.getDesktopPolicy().policy).toBe("off");
+		expect(await ctrl.setDesktopPolicy("off", { confirmed: true })).toMatchObject({ ok: true, policy: "off" });
+		expect((await ctrl.getDesktopPolicy()).policy).toBe("off");
 	});
 
-	it("installs PikaRtcHelper.app (dev.pika.rtc-helper) to fixed ~/Library/Application Support/Pika/PikaRtcHelper.app and updates config.json", () => {
+	it("installs PikaRtcHelper.app (dev.pika.rtc-helper) to fixed ~/Library/Application Support/Pika/PikaRtcHelper.app and updates config.json", async () => {
 		const fakeHome = makeTempDir("pika-rtc-home-");
 		const nodeHome = makeTempDir("pika-rtc-node-");
 		const sourceDir = makeTempDir("pika-rtc-src-");
@@ -335,13 +335,13 @@ describe("RFC-005 Phase 3 — Local desktop policy confirmation & macOS PikaRtcH
 		const expectedBinaryPath = join(expectedAppPath, "Contents", "MacOS", "pika-rtc-helper");
 		expect(resolveRtcHelperAppPath({ homeDir: fakeHome })).toBe(expectedAppPath);
 		expect(resolveRtcHelperBinaryPath({ homeDir: fakeHome })).toBe(expectedBinaryPath);
-		expect(inspectRtcHelperApp({ homeDir: fakeHome, platform: "darwin" })).toMatchObject({
+		expect(await inspectRtcHelperApp({ homeDir: fakeHome, platform: "darwin" })).toMatchObject({
 			installed: false,
 			bundleId: RTC_HELPER_BUNDLE_ID,
 			appPath: expectedAppPath,
 		});
 
-		const installed = installRtcHelperApp({ sourceBinaryPath: fakeBin, homeDir: fakeHome, platform: "darwin", nodeHome, version: "0.2.0" });
+		const installed = await installRtcHelperApp({ sourceBinaryPath: fakeBin, homeDir: fakeHome, platform: "darwin", nodeHome, version: "0.2.0" });
 		expect(installed).toMatchObject({ ok: true, installed: true, bundleId: "dev.pika.rtc-helper", appPath: expectedAppPath, binaryPath: expectedBinaryPath });
 		expect(existsSync(expectedBinaryPath)).toBe(true);
 
@@ -349,18 +349,18 @@ describe("RFC-005 Phase 3 — Local desktop policy confirmation & macOS PikaRtcH
 		for (const token of ["<key>CFBundleIdentifier</key>", "<string>dev.pika.rtc-helper</string>", "<string>0.2.0</string>"]) {
 			expect(plist).toContain(token);
 		}
-		expect(inspectRtcHelperApp({ homeDir: fakeHome, platform: "darwin" })).toMatchObject({ installed: true, plistValid: true });
+		expect(await inspectRtcHelperApp({ homeDir: fakeHome, platform: "darwin" })).toMatchObject({ installed: true, plistValid: true });
 		expect((JSON.parse(readFileSync(join(nodeHome, "config.json"), "utf8")) as { rtcHelperPath?: string }).rtcHelperPath).toBe(expectedBinaryPath);
 
 		const tamperedApp = join(sourceDir, "Tampered.app");
 		mkdirSync(join(tamperedApp, "Contents", "MacOS"), { recursive: true });
 		writeFileSync(join(tamperedApp, "Contents", "MacOS", "pika-rtc-helper"), "#!/bin/sh\n", { mode: 0o755 });
 		writeFileSync(join(tamperedApp, "Contents", "Info.plist"), renderRtcHelperInfoPlist("0.1.0").replace("dev.pika.rtc-helper", "evil.other.helper"));
-		const badRes = installRtcHelperApp({ sourceAppPath: tamperedApp, homeDir: fakeHome, platform: "darwin" });
+		const badRes = await installRtcHelperApp({ sourceAppPath: tamperedApp, homeDir: fakeHome, platform: "darwin" });
 		expect(badRes.ok).toBe(false);
 		expect(badRes.error).toContain("dev.pika.rtc-helper");
 
-		const linuxRes = installRtcHelperApp({ sourceBinaryPath: fakeBin, homeDir: fakeHome, platform: "linux" });
+		const linuxRes = await installRtcHelperApp({ sourceBinaryPath: fakeBin, homeDir: fakeHome, platform: "linux" });
 		expect(linuxRes.ok).toBe(false);
 		expect(linuxRes.error).toContain("macOS");
 	});
@@ -405,9 +405,9 @@ describe("RFC-005 Phase 3 — Local desktop policy confirmation & macOS PikaRtcH
 		expect(handlers.get(IPC_CHANNELS.localNodeGetStopOnQuit)?.({})).toBe(false);
 		expect(handlers.get(IPC_CHANNELS.localNodeSetStopOnQuit)?.({}, true)).toBe(true);
 		expect(handlers.get(IPC_CHANNELS.localNodeGetStopOnQuit)?.({})).toBe(true);
-		expect(handlers.get(IPC_CHANNELS.localNodeGetLingerStatus)?.({})).toEqual({ status: "disabled", guidance: "Run: loginctl enable-linger alice" });
-		expect(handlers.get(IPC_CHANNELS.localNodeSetDesktopPolicy)?.({}, "control", { confirmed: false })).toMatchObject({ ok: false, policy: "off" });
-		expect(handlers.get(IPC_CHANNELS.localNodeSetDesktopPolicy)?.({}, "control", { confirmed: true })).toMatchObject({ ok: true, policy: "control" });
+		expect(await handlers.get(IPC_CHANNELS.localNodeGetLingerStatus)?.({})).toEqual({ status: "disabled", guidance: "Run: loginctl enable-linger alice" });
+		expect(await handlers.get(IPC_CHANNELS.localNodeSetDesktopPolicy)?.({}, "control", { confirmed: false })).toMatchObject({ ok: false, policy: "off" });
+		expect(await handlers.get(IPC_CHANNELS.localNodeSetDesktopPolicy)?.({}, "control", { confirmed: true })).toMatchObject({ ok: true, policy: "control" });
 
 		const bootstrap = (await handlers.get(IPC_CHANNELS.localNodeBootstrapAdminKey)?.({}, "Desktop IPC")) as { ok: boolean; fingerprint?: string };
 		expect(bootstrap.ok).toBe(true);
@@ -433,14 +433,14 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(parseLaunchctlServicePid(out)).toBe(expected);
 	});
 
-	it("resolves bundled Contents/Resources/pika-node + Node >= 22.19, skips Electron binary & old Node, and includes PATH/HOME in LaunchAgent plist", () => {
+	it("resolves bundled Contents/Resources/pika-node + Node >= 22.19, skips Electron binary & old Node, and includes PATH/HOME in LaunchAgent plist", async () => {
 		const fakeHome = makeTempDir("pika-resolve-home-");
 		const resourcesDir = makeTempDir("pika-resolve-res-");
 		const nodeHome = join(fakeHome, ".pika-node");
 		const bundledCli = seedBundledCli(resourcesDir);
 
 		expect(
-			resolveNodeExecutable({
+			await resolveNodeExecutable({
 				env: { PATH: "/Applications/pika.app/Contents/MacOS:/usr/local/bin:/opt/homebrew/bin" },
 				homeDir: fakeHome,
 				platform: "darwin",
@@ -449,7 +449,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			}),
 		).toEqual({ nodePath: "/opt/homebrew/bin/node" });
 
-		const runtime = resolveLocalNodeRuntime({
+		const runtime = await resolveLocalNodeRuntime({
 			nodeHome,
 			homeDir: fakeHome,
 			resourcesPath: resourcesDir,
@@ -502,7 +502,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			},
 		});
 
-		expect(localNode.getStatus().running).toBe(false);
+		expect((await localNode.getStatus()).running).toBe(false);
 		const first = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
 		expect(first).toMatchObject({ ok: true, status: { running: true, pid: 55123 } });
 		expect(readFileSync(plistPath, "utf8")).toContain(bundledCli);
@@ -637,7 +637,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		expect(persisted[0]?.futurePerClientFlag).toEqual({ tier: "v1.2" });
 	});
 
-	it("surfaces daemon version and server link diagnostics from run/state.json when PID matches", () => {
+	it("surfaces daemon version and server link diagnostics from run/state.json when PID matches", async () => {
 		const fakeHome = makeTempDir("pika-state-home-");
 		const userDataDir = makeTempDir("pika-state-ud-");
 		const nodeHome = join(fakeHome, ".pika-node");
@@ -672,7 +672,7 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			execFn: () => "",
 		});
 
-		expect(localNode.getStatus()).toMatchObject({
+		expect(await localNode.getStatus(true)).toMatchObject({
 			running: true,
 			pid: livePid,
 			daemonVersion: "0.3.0",
@@ -688,8 +688,9 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			join(nodeHome, "run", "state.json"),
 			JSON.stringify({ version: "0.2.0", pid: livePid + 1, link: { state: "offline", error: "stale" } }),
 		);
-		expect(localNode.getStatus().linkError).toBeUndefined();
-		expect(localNode.getStatus().daemonVersion).toBeUndefined();
+		const staleStatus = await localNode.getStatus(true);
+		expect(staleStatus.linkError).toBeUndefined();
+		expect(staleStatus.daemonVersion).toBeUndefined();
 
 		// Omit daemon link diagnostics when daemon is stopped
 		running = false;
@@ -697,7 +698,202 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 			join(nodeHome, "run", "state.json"),
 			JSON.stringify({ version: "0.3.0", pid: livePid, link: { state: "offline", error: "HTTP 404" } }),
 		);
-		expect(localNode.getStatus().running).toBe(false);
-		expect(localNode.getStatus().linkError).toBeUndefined();
+		const stoppedStatus = await localNode.getStatus(true);
+		expect(stoppedStatus.running).toBe(false);
+		expect(stoppedStatus.linkError).toBeUndefined();
+	});
+
+	it("negative-caches non-runnable runtime probes within TTL, bypasses cache on explicit start/installService, and eliminates duplicate launchctl list spawns", async () => {
+		const fakeHome = makeTempDir("pika-negcache-home-");
+		const userDataDir = makeTempDir("pika-negcache-ud-");
+		const resourcesDir = makeTempDir("pika-negcache-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		seedBundledCli(resourcesDir);
+
+		let nowMs = 1_000_000;
+		let shellProbes = 0;
+		let launchctlListCalls = 0;
+		let nodeInstalled = false;
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: { PATH: "/usr/bin:/bin", SHELL: "/bin/zsh" },
+			now: () => nowMs,
+			runtimeNegativeCacheTtlMs: 45_000,
+			statusCacheTtlMs: 1_500,
+			isExecutable: (p) => nodeInstalled && p === "/opt/homebrew/bin/node",
+			execFn: async (cmd, args) => {
+				if (cmd === "/bin/zsh") {
+					shellProbes++;
+					return "";
+				}
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") return nodeInstalled ? "v22.20.0\n" : undefined;
+				if (cmd === "launchctl" && args[0] === "list") {
+					launchctlListCalls++;
+					return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"LastExitStatus" = 1;\n};\n`;
+				}
+				return "";
+			},
+		});
+
+		// First getStatus runs shell probe once and launchctl list strictly ONCE (no duplicate).
+		const s1 = await localNode.getStatus();
+		expect(s1.running).toBe(false);
+		expect(s1.startError).toContain("Node.js");
+		expect(shellProbes).toBe(1);
+		expect(launchctlListCalls).toBe(1);
+
+		// Within statusCacheTtlMs (1.5s), repeated getStatus() hits single-flight status cache (0 extra probes).
+		nowMs += 500;
+		await localNode.getStatus();
+		expect(shellProbes).toBe(1);
+		expect(launchctlListCalls).toBe(1);
+
+		// After statusCacheTtlMs expires (3s poll) but within negative cache TTL (45s):
+		// launchctl list runs once, login shell probe is NOT re-run!
+		nowMs += 3_000;
+		await localNode.getStatus();
+		expect(shellProbes).toBe(1);
+		expect(launchctlListCalls).toBe(2);
+
+		// Explicit start() bypasses negative cache immediately when user installs Node.js.
+		nodeInstalled = true;
+		const startRes = await localNode.start();
+		expect(startRes.ok).toBe(true);
+		expect(startRes.status.nodePath).toBe("/opt/homebrew/bin/node");
+		expect(shellProbes).toBe(1);
+
+		// Verify TTL expiry also re-probes when negative cache expires.
+		const localNode2 = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: { PATH: "/usr/bin:/bin", SHELL: "/bin/zsh" },
+			now: () => nowMs,
+			runtimeNegativeCacheTtlMs: 30_000,
+			statusCacheTtlMs: 0,
+			isExecutable: () => false,
+			execFn: async (cmd) => {
+				if (cmd === "/bin/zsh") shellProbes++;
+				return undefined;
+			},
+		});
+		const before = shellProbes;
+		await localNode2.resolveRuntime();
+		nowMs += 10_000;
+		await localNode2.resolveRuntime();
+		expect(shellProbes - before).toBe(1);
+		nowMs += 25_000;
+		await localNode2.resolveRuntime();
+		expect(shellProbes - before).toBe(2);
+	});
+
+	it("coalesces concurrent getStatus() calls, caches linger & rtcHelper, serializes lifecycle ops, resolves runtime once in ensureRunning->installService, and rotates daemon.log", async () => {
+		const fakeHome = makeTempDir("pika-mutex-home-");
+		const userDataDir = makeTempDir("pika-mutex-ud-");
+		const resourcesDir = makeTempDir("pika-mutex-res-");
+		const nodeHome = join(fakeHome, ".pika-node");
+		seedBundledCli(resourcesDir);
+		seedRegisteredConfig(nodeHome);
+
+		// Seed oversized daemon.log to verify rotation before service start/reload.
+		const daemonLogPath = join(nodeHome, "daemon.log");
+		writeFileSync(daemonLogPath, "x".repeat(2048));
+
+		let nowMs = 2_000_000;
+		let nodeVersionChecks = 0;
+		let launchctlListCalls = 0;
+		let activeLifecycle = 0;
+		let maxConcurrentLifecycle = 0;
+
+		const localNode = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			resourcesPath: resourcesDir,
+			isPackaged: true,
+			platform: "darwin",
+			env: {},
+			now: () => nowMs,
+			statusCacheTtlMs: 1_500,
+			daemonLogMaxBytes: 1024,
+			isExecutable: (p) => p === "/opt/homebrew/bin/node",
+			execFn: async (cmd, args) => {
+				if (cmd === "/opt/homebrew/bin/node" && args[0] === "-v") {
+					nodeVersionChecks++;
+					await new Promise((r) => setTimeout(r, 10));
+					return "v22.20.0\n";
+				}
+				if (cmd === "launchctl" && args[0] === "list") {
+					launchctlListCalls++;
+					await new Promise((r) => setTimeout(r, 15));
+					return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"LastExitStatus" = 1;\n};\n`;
+				}
+				if (cmd === "launchctl" && (args[0] === "load" || args[0] === "unload")) {
+					activeLifecycle++;
+					maxConcurrentLifecycle = Math.max(maxConcurrentLifecycle, activeLifecycle);
+					await new Promise((r) => setTimeout(r, 20));
+					activeLifecycle--;
+				}
+				return "";
+			},
+		});
+
+		// Concurrent getStatus() calls coalesce into 1 single-flight execution.
+		const [a, b, c] = await Promise.all([localNode.getStatus(), localNode.getStatus(), localNode.getStatus()]);
+		expect(a).toEqual(b);
+		expect(b).toEqual(c);
+		expect(launchctlListCalls).toBe(1);
+		expect(nodeVersionChecks).toBe(1);
+
+		// ensureRunning() resolves runtime ONCE and reuses it inside installService (not twice!).
+		nodeVersionChecks = 0;
+		const ensureRes = await localNode.ensureRunning({ expectedServerUrl: "https://pika.example" });
+		expect(ensureRes.ok).toBe(true);
+		expect(nodeVersionChecks).toBe(1);
+
+		// daemon.log (>1024 bytes) was rotated to daemon.log.1.
+		expect(existsSync(`${daemonLogPath}.1`)).toBe(true);
+		expect(statSync(`${daemonLogPath}.1`).size).toBe(2048);
+		expect(existsSync(daemonLogPath)).toBe(false);
+
+		// Concurrent lifecycle ops serialize cleanly without overlapping launchctl mutations.
+		await Promise.all([localNode.start(), localNode.stop(), localNode.installService()]);
+		expect(maxConcurrentLifecycle).toBe(1);
+
+		// Linux linger caching skips redundant loginctl spawns within TTL.
+		let loginctlCalls = 0;
+		const linuxCtrl = new LocalNodeController({
+			userDataDir,
+			nodeHome,
+			homeDir: fakeHome,
+			platform: "linux",
+			user: "alice",
+			env: {},
+			now: () => nowMs,
+			lingerCacheTtlMs: 30_000,
+			execFn: async (cmd) => {
+				if (cmd === "loginctl") {
+					loginctlCalls++;
+					return "Linger=yes\n";
+				}
+				return "";
+			},
+		});
+		expect(await linuxCtrl.getLingerStatus()).toEqual({ status: "enabled" });
+		nowMs += 5_000;
+		expect(await linuxCtrl.getLingerStatus()).toEqual({ status: "enabled" });
+		expect(loginctlCalls).toBe(1);
+		nowMs += 30_000;
+		expect(await linuxCtrl.getLingerStatus()).toEqual({ status: "enabled" });
+		expect(loginctlCalls).toBe(2);
 	});
 });

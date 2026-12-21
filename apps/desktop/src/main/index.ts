@@ -2,7 +2,19 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { app, BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions, protocol, safeStorage, session, shell } from "electron";
+import {
+	app,
+	BrowserWindow,
+	ipcMain,
+	Menu,
+	type MenuItemConstructorOptions,
+	MessageChannelMain,
+	powerMonitor,
+	protocol,
+	safeStorage,
+	session,
+	shell,
+} from "electron";
 import { IPC_CHANNELS } from "../shared/ipc";
 import { PkcePairingController } from "./auth";
 import { DesktopStateController } from "./ipc";
@@ -47,6 +59,10 @@ const updateGlobalUpdateOrigin = (pikaOrigin: string | null | undefined): void =
 };
 
 let mainWindow: BrowserWindow | null = null;
+let pairingController: PkcePairingController | null = null;
+let wsBridge: WebSocketBridge | null = null;
+let macosIntegration: MacOsIntegration | null = null;
+let localNodeController: LocalNodeController | null = null;
 
 function createMainWindow(devOrigin: string | null): BrowserWindow {
 	const icon = resolveAppIconPath();
@@ -69,9 +85,11 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 			webSecurity: true,
 			allowRunningInsecureContent: false,
 			webviewTag: false,
-			backgroundThrottling: false,
+			backgroundThrottling: true,
 		},
 	});
+
+	const webContentsId = win.webContents.id;
 
 	win.webContents.on("will-navigate", (event, targetUrl) => {
 		if (!isAllowedRendererUrl(targetUrl, devOrigin)) event.preventDefault();
@@ -100,6 +118,7 @@ function createMainWindow(devOrigin: string | null): BrowserWindow {
 		Menu.buildFromTemplate(template).popup({ window: win });
 	});
 	win.on("closed", () => {
+		wsBridge?.terminateForSender(webContentsId);
 		if (mainWindow === win) mainWindow = null;
 	});
 	return win;
@@ -112,10 +131,13 @@ updateGlobalUpdateOrigin(initialParsed?.ok ? initialParsed.origin : null);
 const resolveDesktopNodeHome = (udDir: string | undefined): string =>
 	process.env.PIKA_NODE_HOME?.trim() || (udDir ? join(udDir, "pika-node") : join(homedir(), ".pika-node"));
 
-let pairingController: PkcePairingController | null = null;
-let wsBridge: WebSocketBridge | null = null;
-let macosIntegration: MacOsIntegration | null = null;
-let localNodeController: LocalNodeController | null = null;
+const onPowerSuspend = () => {
+	wsBridge?.handleSystemSuspend();
+};
+const onPowerResume = () => {
+	wsBridge?.handleSystemResume();
+};
+let powerMonitorBound = false;
 
 if (hasSingleInstanceLock) {
 	app.on("second-instance", () => {
@@ -135,6 +157,9 @@ if (hasSingleInstanceLock) {
 			initialServerUrl: initialUrlRaw,
 		});
 
+		const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
+		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
+
 		pairingController = new PkcePairingController();
 		macosIntegration = new MacOsIntegration(() => mainWindow);
 		localNodeController = new LocalNodeController({
@@ -147,7 +172,9 @@ if (hasSingleInstanceLock) {
 		});
 
 		let stateController: DesktopStateController;
-		wsBridge = new WebSocketBridge(tokenStore, () => stateController.handleAuthRevoked());
+		wsBridge = new WebSocketBridge(tokenStore, () => stateController.handleAuthRevoked(), {
+			createMessageChannel: () => new MessageChannelMain(),
+		});
 		stateController = new DesktopStateController(
 			tokenStore,
 			pairingController,
@@ -158,14 +185,14 @@ if (hasSingleInstanceLock) {
 			{
 				autoStartLocalNode:
 					process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1",
+				devOrigin,
 			},
 		);
 
-		await stateController.initializeAuthState();
+		// Fast local credential load only before window creation and loadURL() so first paint is never blocked.
+		stateController.loadLocalAuthState();
 		updateGlobalUpdateOrigin(stateController.getConfig().origin || null);
 
-		const devOrigin = resolveDevRendererUrl(process.env.PIKA_DESKTOP_DEV_URL, app.isPackaged);
-		const startUrl = devOrigin ? `${devOrigin}/` : "app://pika/";
 		ipcMain.on(IPC_CHANNELS.getDevOrigin, (event) => {
 			event.returnValue = devOrigin;
 		});
@@ -184,6 +211,12 @@ if (hasSingleInstanceLock) {
 		macosIntegration.installMenu();
 		macosIntegration.registerGlobalSummon();
 
+		if (!powerMonitorBound) {
+			powerMonitorBound = true;
+			powerMonitor.on("suspend", onPowerSuspend);
+			powerMonitor.on("resume", onPowerResume);
+		}
+
 		const appIcon = resolveAppIconPath();
 		if (process.platform === "darwin" && appIcon && process.env.PIKA_DESKTOP_HEADLESS !== "1") {
 			try {
@@ -194,7 +227,9 @@ if (hasSingleInstanceLock) {
 		}
 
 		mainWindow = createMainWindow(devOrigin);
-		await mainWindow.loadURL(startUrl);
+		const loadPromise = mainWindow.loadURL(startUrl);
+		void stateController.startBackgroundStartup();
+		await loadPromise;
 
 		app.on("activate", () => {
 			if (BrowserWindow.getAllWindows().length === 0) {
@@ -208,6 +243,12 @@ if (hasSingleInstanceLock) {
 }
 
 app.on("will-quit", () => {
+	if (powerMonitorBound) {
+		powerMonitorBound = false;
+		powerMonitor.removeListener("suspend", onPowerSuspend);
+		powerMonitor.removeListener("resume", onPowerResume);
+	}
+	macosIntegration?.closeAllNotifications();
 	macosIntegration?.unregisterShortcuts();
 	pairingController?.cancel();
 	wsBridge?.closeAll(1000, "app quitting");

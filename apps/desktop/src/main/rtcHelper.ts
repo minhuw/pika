@@ -1,6 +1,6 @@
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmod, copyFile, cp, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { escapeXml, writeAtomic as writeAtomicFile } from "@pika/node/setup";
 import type { RtcHelperInstallResult, RtcHelperStatus } from "../shared/ipc";
 
@@ -12,6 +12,33 @@ export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
 export const DEFAULT_RTC_HELPER_VERSION = "0.4.1";
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/** Atomically writes a UTF-8 file using `fs/promises` (temp sibling + chmod + rename). */
+export async function writeAtomicAsync(filePath: string, content: string, mode = 0o600, dirMode?: number): Promise<void> {
+	await mkdir(dirname(filePath), dirMode !== undefined ? { recursive: true, mode: dirMode } : { recursive: true });
+	const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+	try {
+		await writeFile(tmpPath, content, { encoding: "utf8", mode });
+		try {
+			await chmod(tmpPath, mode);
+		} catch {
+			// Ignore chmod failures on non-POSIX filesystems.
+		}
+		await rename(tmpPath, filePath);
+	} catch (err) {
+		await rm(tmpPath, { force: true }).catch(() => {});
+		throw err;
+	}
+}
+
+async function pathExistsAsync(filePath: string): Promise<boolean> {
+	try {
+		await stat(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 /** Fixed macOS install dir so `ScreenCaptureKit` & `CGEvent` TCC grants survive runtime upgrades (RFC-005 §3.3). */
 export function resolveRtcHelperInstallDir(homeDir = homedir()): string {
@@ -61,20 +88,25 @@ export function renderRtcHelperInfoPlist(version = DEFAULT_RTC_HELPER_VERSION): 
 `;
 }
 
-export function validateRtcHelperBundle(appPath: string): { valid: boolean; error?: string } {
+export async function validateRtcHelperBundle(appPath: string): Promise<{ valid: boolean; error?: string }> {
 	const execPath = join(appPath, "Contents", "MacOS", RTC_HELPER_EXECUTABLE_NAME);
 	const plistPath = join(appPath, "Contents", "Info.plist");
-	if (!existsSync(execPath)) return { valid: false, error: `Missing helper executable at ${execPath}` };
 	try {
-		if (!statSync(execPath).isFile()) return { valid: false, error: `Helper executable is not a regular file: ${execPath}` };
-	} catch {
+		const execStat = await stat(execPath);
+		if (!execStat.isFile()) return { valid: false, error: `Helper executable is not a regular file: ${execPath}` };
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return { valid: false, error: `Missing helper executable at ${execPath}` };
+		}
 		return { valid: false, error: `Unable to stat helper executable at ${execPath}` };
 	}
-	if (!existsSync(plistPath)) return { valid: false, error: `Missing Info.plist at ${plistPath}` };
 	let plistContent: string;
 	try {
-		plistContent = readFileSync(plistPath, "utf8");
-	} catch {
+		plistContent = await readFile(plistPath, "utf8");
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+			return { valid: false, error: `Missing Info.plist at ${plistPath}` };
+		}
 		return { valid: false, error: `Unable to read Info.plist at ${plistPath}` };
 	}
 	for (const [key, expected] of [
@@ -88,12 +120,14 @@ export function validateRtcHelperBundle(appPath: string): { valid: boolean; erro
 	return { valid: true };
 }
 
-export function inspectRtcHelperApp(options: { homeDir?: string; installDir?: string; platform?: NodeJS.Platform } = {}): RtcHelperStatus {
+export async function inspectRtcHelperApp(
+	options: { homeDir?: string; installDir?: string; platform?: NodeJS.Platform } = {},
+): Promise<RtcHelperStatus> {
 	const platform = options.platform ?? process.platform;
 	const appPath = resolveRtcHelperAppPath(options);
 	const binaryPath = resolveRtcHelperBinaryPath(options);
 	const supported = platform === "darwin";
-	const valid = supported && validateRtcHelperBundle(appPath).valid;
+	const valid = supported && (await validateRtcHelperBundle(appPath)).valid;
 	return {
 		platform,
 		supported,
@@ -118,28 +152,34 @@ export interface InstallRtcHelperOptions {
 	updateNodeConfig?: boolean;
 }
 
-function persistRtcHelperPathInNodeConfig(nodeHome: string, binaryPath: string): void {
+async function persistRtcHelperPathInNodeConfig(nodeHome: string, binaryPath: string): Promise<void> {
 	const configPath = join(nodeHome, "config.json");
 	let config: Record<string, unknown> = { version: 1 };
-	if (existsSync(configPath)) {
-		const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+	try {
+		const raw = JSON.parse(await readFile(configPath, "utf8")) as unknown;
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${configPath} is not a valid config object`);
-		config = { ...(raw as Record<string, unknown>) };
+		const rec = raw as Record<string, unknown>;
+		if (rec.version !== undefined && rec.version !== 1) {
+			throw new Error(`${configPath}: unsupported schema version ${String(rec.version)} (supported: 1)`);
+		}
+		config = { ...rec };
 		if (config.version === undefined) config.version = 1;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
 	}
 	config.rtcHelperPath = binaryPath;
-	writeAtomicFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 0o600);
+	await writeAtomicAsync(configPath, `${JSON.stringify(config, null, 2)}\n`, 0o600, 0o700);
 }
 
 /** Atomically installs `PikaRtcHelper.app` (`dev.pika.rtc-helper`) to the fixed macOS Application Support path. */
-export function installRtcHelperApp(options: InstallRtcHelperOptions = {}): RtcHelperInstallResult {
+export async function installRtcHelperApp(options: InstallRtcHelperOptions = {}): Promise<RtcHelperInstallResult> {
 	const platform = options.platform ?? process.platform;
 	const installDir = options.installDir ?? resolveRtcHelperInstallDir(options.homeDir);
 	const appPath = resolveRtcHelperAppPath({ installDir });
 	const binaryPath = resolveRtcHelperBinaryPath({ installDir });
-	const fail = (error: string, installed = inspectRtcHelperApp({ installDir, platform }).installed): RtcHelperInstallResult => ({
+	const fail = async (error: string, installed?: boolean): Promise<RtcHelperInstallResult> => ({
 		ok: false,
-		installed,
+		installed: installed ?? (await inspectRtcHelperApp({ installDir, platform })).installed,
 		bundleId: RTC_HELPER_BUNDLE_ID,
 		appPath,
 		binaryPath,
@@ -153,7 +193,7 @@ export function installRtcHelperApp(options: InstallRtcHelperOptions = {}): RtcH
 	const bundledApp = resourcesPath ? join(resourcesPath, RTC_HELPER_BUNDLE_NAME) : undefined;
 	const resolvedSourceApp = options.sourceAppPath
 		? resolve(options.sourceAppPath)
-		: bundledApp && existsSync(bundledApp)
+		: bundledApp && (await pathExistsAsync(bundledApp))
 			? resolve(bundledApp)
 			: undefined;
 	const resolvedSourceBinary = options.sourceBinaryPath ? resolve(options.sourceBinaryPath) : undefined;
@@ -161,7 +201,7 @@ export function installRtcHelperApp(options: InstallRtcHelperOptions = {}): RtcH
 		return fail("Bundled PikaRtcHelper.app or pika-rtc-helper binary was not found.");
 	}
 
-	mkdirSync(installDir, { recursive: true });
+	await mkdir(installDir, { recursive: true });
 	const stagedPath = join(
 		installDir,
 		`.${RTC_HELPER_BUNDLE_NAME}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
@@ -169,43 +209,47 @@ export function installRtcHelperApp(options: InstallRtcHelperOptions = {}): RtcH
 
 	try {
 		if (resolvedSourceApp) {
-			const sourceCheck = validateRtcHelperBundle(resolvedSourceApp);
+			const sourceCheck = await validateRtcHelperBundle(resolvedSourceApp);
 			if (!sourceCheck.valid) return fail(sourceCheck.error ?? "Invalid PikaRtcHelper.app bundle.");
-			cpSync(resolvedSourceApp, stagedPath, { recursive: true, preserveTimestamps: true });
+			await cp(resolvedSourceApp, stagedPath, { recursive: true, preserveTimestamps: true });
 		} else if (resolvedSourceBinary) {
-			if (!existsSync(resolvedSourceBinary) || !statSync(resolvedSourceBinary).isFile()) {
+			let binStat;
+			try {
+				binStat = await stat(resolvedSourceBinary);
+			} catch {
+				binStat = null;
+			}
+			if (!binStat?.isFile()) {
 				return fail(`Helper binary not found at ${resolvedSourceBinary}`);
 			}
 			const macOsDir = join(stagedPath, "Contents", "MacOS");
-			mkdirSync(macOsDir, { recursive: true });
-			mkdirSync(join(stagedPath, "Contents", "Resources"), { recursive: true });
+			await mkdir(macOsDir, { recursive: true });
+			await mkdir(join(stagedPath, "Contents", "Resources"), { recursive: true });
 			const stagedBin = join(macOsDir, RTC_HELPER_EXECUTABLE_NAME);
-			copyFileSync(resolvedSourceBinary, stagedBin);
-			chmodSync(stagedBin, 0o755);
-			writeFileSync(join(stagedPath, "Contents", "Info.plist"), renderRtcHelperInfoPlist(options.version), {
+			await copyFile(resolvedSourceBinary, stagedBin);
+			await chmod(stagedBin, 0o755);
+			await writeFile(join(stagedPath, "Contents", "Info.plist"), renderRtcHelperInfoPlist(options.version), {
 				encoding: "utf8",
 				mode: 0o644,
 			});
 		}
 
-		chmodSync(join(stagedPath, "Contents", "MacOS", RTC_HELPER_EXECUTABLE_NAME), 0o755);
-		const stagedCheck = validateRtcHelperBundle(stagedPath);
+		await chmod(join(stagedPath, "Contents", "MacOS", RTC_HELPER_EXECUTABLE_NAME), 0o755);
+		const stagedCheck = await validateRtcHelperBundle(stagedPath);
 		if (!stagedCheck.valid) {
-			rmSync(stagedPath, { recursive: true, force: true });
+			await rm(stagedPath, { recursive: true, force: true });
 			return fail(stagedCheck.error ?? "Staged PikaRtcHelper.app failed validation.");
 		}
-		if (existsSync(appPath)) rmSync(appPath, { recursive: true, force: true });
-		renameSync(stagedPath, appPath);
+		await rm(appPath, { recursive: true, force: true });
+		await rename(stagedPath, appPath);
 		if (options.nodeHome && options.updateNodeConfig !== false) {
-			persistRtcHelperPathInNodeConfig(options.nodeHome, binaryPath);
+			await persistRtcHelperPathInNodeConfig(options.nodeHome, binaryPath);
 		}
 		return { ok: true, installed: true, bundleId: RTC_HELPER_BUNDLE_ID, appPath, binaryPath };
 	} catch (err) {
-		try {
-			rmSync(stagedPath, { recursive: true, force: true });
-		} catch {
+		await rm(stagedPath, { recursive: true, force: true }).catch(() => {
 			// Best-effort cleanup of staging directory.
-		}
+		});
 		return fail(errorMessage(err));
 	}
 }

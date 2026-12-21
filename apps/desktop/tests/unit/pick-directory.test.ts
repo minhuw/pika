@@ -35,7 +35,7 @@ import {
 	sanitizeDialogLabel,
 	sanitizePickDirectoryOptions,
 } from "../../src/shared/ipc";
-import { createDesktopHarness, createTempDirTracker } from "./support";
+import { createDesktopHarness, createTempDirTracker, waitUntil } from "./support";
 
 const { makeTempDir, cleanupTempDirs } = createTempDirTracker();
 
@@ -85,7 +85,7 @@ describe("PickDirectory sanitization & path validation", () => {
 		expect(sanitizePickDirectoryOptions(input)).toEqual(expected);
 	});
 
-	it("expands ~ and ~/ against homeDir, falls back to existing parent, and omits missing paths without crashing", () => {
+	it("expands ~ and ~/ against homeDir, falls back to existing parent, and omits missing paths without crashing", async () => {
 		const fakeHome = makeTempDir("pika-home-");
 		const codeDir = join(fakeHome, "Code");
 		const filePath = join(codeDir, "README.md");
@@ -118,7 +118,7 @@ describe("PickDirectory sanitization & path validation", () => {
 			[undefined, undefined],
 			[123, undefined],
 		];
-		for (const [raw, expected] of cases) expect(resolveSafeDefaultDirectory(raw, fakeHome)).toBe(expected);
+		for (const [raw, expected] of cases) expect(await resolveSafeDefaultDirectory(raw, fakeHome)).toBe(expected);
 	});
 });
 
@@ -189,6 +189,7 @@ describe("DesktopStateController pickDirectory IPC handler", () => {
 
 		const p1 = controller.pickDirectory({ defaultPath: "~" });
 		expect(await controller.pickDirectory({ defaultPath: "~" })).toEqual({ canceled: true });
+		await waitUntil(() => showOpenDialog.mock.calls.length === 1);
 		expect(showOpenDialog).toHaveBeenCalledTimes(1);
 
 		resolveFirst({ canceled: false, filePaths: [fakeHome] });
@@ -206,7 +207,19 @@ describe("DesktopStateController pickDirectory IPC handler", () => {
 describe("Preload bridge pickDirectory exposure & sanitization", () => {
 	interface FakeWindow {
 		location: { protocol: string; hostname: string; origin: string };
-		electronAPI?: { pickDirectory: (options?: PickDirectoryOptions & Record<string, unknown>) => Promise<PickDirectoryResult> };
+		electronAPI?: {
+			pickDirectory: (options?: PickDirectoryOptions & Record<string, unknown>) => Promise<PickDirectoryResult>;
+			getConfig: () => Promise<unknown>;
+			onConfigChange: (fn: (cfg: unknown) => void) => () => void;
+			createWebSocket: (url: string) => {
+				readyState: number;
+				onopen: (() => void) | null;
+				onmessage: ((ev: { data: string }) => void) | null;
+				onclose: ((ev: { code: number; reason: string; wasClean: boolean }) => void) | null;
+				send: (data: string) => void;
+				close: (code?: number, reason?: string) => void;
+			};
+		};
 		addEventListener: (type: string, fn: (ev: unknown) => void, options?: unknown) => void;
 		removeEventListener: (type: string, fn: (ev: unknown) => void, options?: unknown) => void;
 		postMessage: (data: unknown, targetOrigin: string, transfer?: MessagePort[]) => void;
@@ -275,6 +288,68 @@ describe("Preload bridge pickDirectory exposure & sanitization", () => {
 		await withFakeWindow({ protocol: "https:", hostname: "evil.example", origin: "https://evil.example" }, async (win) => {
 			expect(win.electronAPI).toBeUndefined();
 			expect(mocks.executeJs).not.toHaveBeenCalled();
+		});
+	});
+
+	it("transfers direct wsPort to main world with pre-port queueing, wsAck credits, and buffers startup configChanged events until subscribed", async () => {
+		const ipcListeners = new Map<string, Set<(ev: unknown, payload?: unknown) => void>>();
+		mocks.ipcRendererOn.mockImplementation((ch: string, fn: (ev: unknown, payload?: unknown) => void) => {
+			const set = ipcListeners.get(ch) ?? new Set();
+			set.add(fn);
+			ipcListeners.set(ch, set);
+		});
+		mocks.ipcRemoveListener.mockImplementation((ch: string, fn: (ev: unknown, payload?: unknown) => void) => {
+			ipcListeners.get(ch)?.delete(fn);
+		});
+		mocks.executeJs.mockImplementation(async (script: string) => new Function("window", `return ${script}`)((globalThis as Record<string, unknown>).window));
+		mocks.ipcInvoke.mockResolvedValue({ origin: "http://127.0.0.1:4123", basePath: "/", paired: false });
+
+		await withFakeWindow({ protocol: "app:", hostname: "pika", origin: "app://pika" }, async (win) => {
+			expect(mocks.ipcSend).toHaveBeenCalledWith(IPC_CHANNELS.wsConnectPort);
+
+			// 1. Pre-subscribe configChanged arriving after getConfig() is buffered and delivered to all subscribers.
+			const initialCfg = await win.electronAPI!.getConfig();
+			expect(initialCfg).toMatchObject({ paired: false });
+			for (const fn of [...(ipcListeners.get(IPC_CHANNELS.configChanged) ?? [])]) {
+				fn({}, { origin: "http://127.0.0.1:4123", basePath: "/", paired: true });
+			}
+			await new Promise((r) => setTimeout(r, 10));
+			const seenA: unknown[] = [];
+			const seenB: unknown[] = [];
+			win.electronAPI!.onConfigChange((cfg) => seenA.push(cfg));
+			win.electronAPI!.onConfigChange((cfg) => seenB.push(cfg));
+			await waitUntil(() => seenA.length === 1 && seenB.length === 1);
+			expect(seenA[0]).toMatchObject({ paired: true });
+			expect(seenB[0]).toMatchObject({ paired: true });
+
+			// 2. Direct wsPort transfer: messages queued before port arrival flush in order, and incoming bytes trigger wsAck.
+			const ws = win.electronAPI!.createWebSocket("ws://127.0.0.1:4123/api/v1/node/connect?v=2");
+			ws.send("queued-outbound");
+
+			const { port1: mainSidePort, port2: rendererSidePort } = new MessageChannel();
+			const receivedOnMain: Array<Record<string, unknown>> = [];
+			mainSidePort.onmessage = (ev: MessageEvent) => receivedOnMain.push(ev.data as Record<string, unknown>);
+			mainSidePort.start();
+			try {
+				for (const fn of [...(ipcListeners.get(IPC_CHANNELS.wsPort) ?? [])]) {
+					fn({ ports: [rendererSidePort] });
+				}
+				await waitUntil(() => receivedOnMain.length >= 2);
+				expect(receivedOnMain[0]).toMatchObject({ type: "wsOpen", url: "ws://127.0.0.1:4123/api/v1/node/connect?v=2" });
+				expect(receivedOnMain[1]).toMatchObject({ type: "wsSend", data: "queued-outbound" });
+				const wsId = String(receivedOnMain[0]!.id);
+
+				let gotData = "";
+				ws.onmessage = (ev) => {
+					gotData = ev.data;
+				};
+				mainSidePort.postMessage({ id: wsId, kind: "open" });
+				mainSidePort.postMessage({ id: wsId, kind: "message", data: "hello-direct", bytes: 12 });
+				await waitUntil(() => gotData === "hello-direct" && receivedOnMain.some((m) => m.type === "wsAck"));
+				expect(receivedOnMain.find((m) => m.type === "wsAck")).toEqual({ type: "wsAck", id: wsId, bytes: 12 });
+			} finally {
+				mainSidePort.close();
+			}
 		});
 	});
 });

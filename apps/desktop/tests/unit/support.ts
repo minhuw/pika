@@ -46,7 +46,7 @@ export function createTempDirTracker() {
 }
 
 export function createFakeMacos(): MacOsIntegration {
-	return { setBadgeCount: vi.fn(), notify: vi.fn(), closeNotification: vi.fn() } as unknown as MacOsIntegration;
+	return { setBadgeCount: vi.fn(), notify: vi.fn(), closeNotification: vi.fn(), closeAllNotifications: vi.fn() } as unknown as MacOsIntegration;
 }
 
 export function createDesktopHarness(opts: {

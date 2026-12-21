@@ -1,21 +1,70 @@
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createConnection } from "node:net";
 import { join } from "node:path";
-import type { Session, WebContents } from "electron";
+import type { BrowserWindow, MessageChannelMain, MessagePortMain, Session, WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 
-const openExternalMock = vi.hoisted(() => vi.fn(async () => {}));
+const electronMocks = vi.hoisted(() => {
+	const openExternalMock = vi.fn(async () => {});
+	const createdNotifications: Array<{
+		title: string;
+		body: string;
+		shown: boolean;
+		closed: boolean;
+		listeners: Map<string, Set<(...args: unknown[]) => void>>;
+		emit(event: string, ...args: unknown[]): void;
+	}> = [];
+	class MockNotification {
+		static isSupported = () => true;
+		readonly title: string;
+		readonly body: string;
+		shown = false;
+		closed = false;
+		readonly listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+		constructor(opts: { title: string; body?: string }) {
+			this.title = opts.title;
+			this.body = opts.body ?? "";
+			createdNotifications.push(this);
+		}
+		on(event: string, fn: (...args: unknown[]) => void) {
+			let set = this.listeners.get(event);
+			if (!set) {
+				set = new Set();
+				this.listeners.set(event, set);
+			}
+			set.add(fn);
+			return this;
+		}
+		emit(event: string, ...args: unknown[]) {
+			for (const fn of [...(this.listeners.get(event) ?? [])]) fn(...args);
+		}
+		show() {
+			this.shown = true;
+		}
+		close() {
+			this.closed = true;
+		}
+	}
+	return { openExternalMock, createdNotifications, MockNotification };
+});
+const openExternalMock = electronMocks.openExternalMock;
 
 vi.mock("electron", () => ({
+	app: { name: "pika", focus: vi.fn(), dock: { setBadge: vi.fn() }, setBadgeCount: vi.fn() },
 	dialog: { showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] })) },
+	globalShortcut: { register: vi.fn(), unregisterAll: vi.fn() },
 	ipcMain: { handle: vi.fn(), on: vi.fn() },
-	shell: { openExternal: openExternalMock },
+	Menu: { buildFromTemplate: vi.fn(() => ({})), setApplicationMenu: vi.fn() },
+	Notification: electronMocks.MockNotification,
+	shell: { openExternal: electronMocks.openExternalMock },
 }));
 
 import { buildAuthorizeUrl, generatePkcePair, PkcePairingController, probeServerAuthMode, verifyStateEqual } from "../../src/main/auth";
 import type { LocalNodeController } from "../../src/main/localNode";
+import { MacOsIntegration, MAX_TRACKED_NOTIFICATIONS } from "../../src/main/macos";
 import { setupNetworkAuth, WebSocketBridge } from "../../src/main/network";
 import { handleAppProtocolRequest, injectDesktopMeta, resolveSafeDistFile } from "../../src/main/protocol";
 import {
@@ -350,11 +399,20 @@ describe("app://pika protocol & SPA fallback", () => {
 
 		const assetResp = await handleAppProtocolRequest(new Request("app://pika/assets/app.js"), dist, cfg);
 		expect(assetResp.status).toBe(200);
+		expect(assetResp.headers.get("content-length")).toBe(String(Buffer.byteLength("console.log('ok');", "utf8")));
+		expect(assetResp.body).not.toBeNull();
 		expect(await assetResp.text()).toBe("console.log('ok');");
+
+		const headAssetResp = await handleAppProtocolRequest(new Request("app://pika/assets/terminal.wasm", { method: "HEAD" }), dist, cfg);
+		expect(headAssetResp.status).toBe(200);
+		expect(headAssetResp.headers.get("content-type")).toBe("application/wasm");
+		expect(headAssetResp.headers.get("content-length")).toBe(String(minimalWasm.length));
+		expect(headAssetResp.body).toBeNull();
 
 		const wasmResp = await handleAppProtocolRequest(new Request("app://pika/assets/terminal.wasm"), dist, cfg);
 		expect(wasmResp.status).toBe(200);
 		expect(wasmResp.headers.get("content-type")).toBe("application/wasm");
+		expect(wasmResp.headers.get("content-length")).toBe(String(minimalWasm.length));
 		expect(wasmResp.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
 		expect(wasmResp.headers.get("x-content-type-options")).toBe("nosniff");
 		expect(new Uint8Array(await wasmResp.arrayBuffer())).toEqual(new Uint8Array(minimalWasm));
@@ -548,6 +606,346 @@ describe("WebSocketBridge close & closeAll lifecycle", () => {
 		} finally {
 			bridge.closeAll(1000, "cleanup");
 			await new Promise<void>((r) => wss.close(() => r()));
+		}
+	});
+
+	it("cleans up sockets on WebContents destroyed, render-process-gone, main-frame navigation (ignoring same-document), win closed, and destroyed emitEvent", async () => {
+		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		let serverCloseCount = 0;
+		const serverSockets = new Set<import("ws").WebSocket>();
+		wss.on("connection", (ws) => {
+			serverSockets.add(ws);
+			ws.on("close", () => {
+				serverSockets.delete(ws);
+				serverCloseCount++;
+			});
+		});
+		await new Promise<void>((r) => wss.once("listening", r));
+		const port = (wss.address() as AddressInfo).port;
+		const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect`;
+
+		const store = new TokenStore(makeTempDir("pika-ws-lifecycle-"), BASIC_TEXT_STORAGE, {
+			initialServerUrl: `http://127.0.0.1:${port}/u/alice`,
+		});
+		store.load();
+		const bridge = new WebSocketBridge(store, vi.fn(), { maxSocketsPerSender: 2 });
+
+		const makeSender = (id: number) => {
+			const ee = new EventEmitter();
+			let destroyed = false;
+			const events: WsBridgeEvent[] = [];
+			const sender = {
+				id,
+				isDestroyed: () => destroyed,
+				on: ee.on.bind(ee),
+				once: ee.once.bind(ee),
+				send: (ch: string, ev: WsBridgeEvent) => ch === IPC_CHANNELS.wsEvent && events.push(ev),
+			} as unknown as WebContents;
+			return {
+				sender,
+				ee,
+				events,
+				destroy: () => {
+					destroyed = true;
+				},
+			};
+		};
+
+		try {
+			const s1 = makeSender(101);
+			const s2 = makeSender(202);
+
+			// Open 2 sockets for s1 (hits maxSocketsPerSender = 2); 3rd is refused with close 1006.
+			bridge.open("s1-a", wsUrl, s1.sender);
+			bridge.open("s1-b", wsUrl, s1.sender);
+			await waitUntil(() => s1.events.filter((e) => e.kind === "open").length === 2);
+			expect(bridge.socketCountForSender(101)).toBe(2);
+
+			bridge.open("s1-overflow", wsUrl, s1.sender);
+			expect(s1.events.some((e) => e.id === "s1-overflow" && e.kind === "close" && e.code === 1006)).toBe(true);
+			expect(bridge.socketCountForSender(101)).toBe(2);
+
+			// Open 1 socket for s2 to verify sender isolation.
+			bridge.open("s2-a", wsUrl, s2.sender);
+			await waitUntil(() => s2.events.some((e) => e.id === "s2-a" && e.kind === "open"));
+
+			// Same-document SPA navigation and sub-frame navigation MUST NOT terminate sockets.
+			s1.ee.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true, url: "app://pika/settings" });
+			s1.ee.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false, url: "app://pika/iframe" });
+			expect(bridge.socketCountForSender(101)).toBe(2);
+
+			// Real main-frame document navigation terminates only s1's sockets, leaving s2 intact.
+			s1.ee.emit("did-start-navigation", { isMainFrame: true, isSameDocument: false, url: "app://pika/" });
+			expect(bridge.socketCountForSender(101)).toBe(0);
+			expect(bridge.socketCountForSender(202)).toBe(1);
+
+			// render-process-gone terminates s2.
+			s2.ee.emit("render-process-gone");
+			expect(bridge.socketCountForSender(202)).toBe(0);
+
+			// destroyed event terminates sockets.
+			bridge.open("s1-c", wsUrl, s1.sender);
+			await waitUntil(() => s1.events.some((e) => e.id === "s1-c" && e.kind === "open"));
+			s1.ee.emit("destroyed");
+			expect(bridge.size).toBe(0);
+
+			// emitEvent sees sender.isDestroyed() -> immediately terminates & removes socket.
+			const s3 = makeSender(303);
+			bridge.open("s3-a", wsUrl, s3.sender);
+			await waitUntil(() => s3.events.some((e) => e.id === "s3-a" && e.kind === "open"));
+			s3.destroy();
+			for (const srvWs of serverSockets) srvWs.send("trigger-emit");
+			await waitUntil(() => bridge.size === 0);
+			expect(bridge.size).toBe(0);
+			await waitUntil(() => serverCloseCount >= 5);
+		} finally {
+			bridge.closeAll(1000, "cleanup");
+			await new Promise<void>((r) => wss.close(() => r()));
+		}
+	});
+
+	it("enforces maxPayload, MessageChannelMain single-hop delivery, inbound pause/resume backpressure, and outbound bufferedAmount cap", async () => {
+		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		const serverClients: import("ws").WebSocket[] = [];
+		wss.on("connection", (ws) => {
+			serverClients.push(ws);
+		});
+		await new Promise<void>((r) => wss.once("listening", r));
+		const port = (wss.address() as AddressInfo).port;
+		const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect`;
+
+		const store = new TokenStore(makeTempDir("pika-ws-bp-"), BASIC_TEXT_STORAGE, {
+			initialServerUrl: `http://127.0.0.1:${port}/u/alice`,
+		});
+		store.load();
+
+		const makeMockChannelPair = () => {
+			const ee1 = new EventEmitter();
+			const ee2 = new EventEmitter();
+			const port1 = {
+				on: ee1.on.bind(ee1),
+				start: vi.fn(),
+				close: vi.fn(() => ee1.emit("close")),
+				postMessage: (data: unknown) => ee2.emit("message", { data }),
+			} as unknown as MessagePortMain;
+			const port2 = {
+				on: ee2.on.bind(ee2),
+				start: vi.fn(),
+				close: vi.fn(() => ee2.emit("close")),
+				postMessage: (data: unknown) => ee1.emit("message", { data }),
+			} as unknown as MessagePortMain;
+			return { port1, port2, ee2 };
+		};
+
+		let attachedPort2: MessagePortMain | null = null;
+		let port2Events: WsBridgeEvent[] = [];
+		const bridge = new WebSocketBridge(store, vi.fn(), {
+			maxPayloadBytes: 256,
+			inboundHighWaterBytes: 100,
+			inboundLowWaterBytes: 40,
+			maxOutboundBufferedBytes: 64,
+			createMessageChannel: () => {
+				const pair = makeMockChannelPair();
+				pair.ee2.on("message", (ev: { data: WsBridgeEvent }) => port2Events.push(ev.data));
+				return { port1: pair.port1, port2: pair.port2 } as unknown as MessageChannelMain;
+			},
+		});
+
+		const senderEe = new EventEmitter();
+		const sender = {
+			id: 77,
+			isDestroyed: () => false,
+			on: senderEe.on.bind(senderEe),
+			once: senderEe.once.bind(senderEe),
+			send: vi.fn(),
+			postMessage: (_ch: string, _msg: unknown, transfer?: MessagePortMain[]) => {
+				attachedPort2 = transfer?.[0] ?? null;
+			},
+		} as unknown as WebContents;
+
+		try {
+			expect(bridge.attachPort(sender)).toBe(true);
+			expect(attachedPort2).not.toBeNull();
+
+			// Open over MessageChannelMain port -> zero sender.send fallback traffic.
+			attachedPort2!.postMessage({ type: "wsOpen", id: "mc-1", url: wsUrl });
+			await waitUntil(() => port2Events.some((e) => e.id === "mc-1" && e.kind === "open"));
+			expect((sender.send as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+
+			// Spy on underlying socket pause/resume for inbound backpressure.
+			const internalEntry = (bridge as unknown as { sockets: Map<string, { ws: { _socket?: { pause: () => void; resume: () => void } } }> }).sockets.get("mc-1");
+			const pauseSpy = vi.spyOn(internalEntry!.ws._socket!, "pause");
+			const resumeSpy = vi.spyOn(internalEntry!.ws._socket!, "resume");
+
+			// Server sends 120 bytes (> 100 byte high-water mark) -> triggers _socket.pause().
+			serverClients[0]!.send("a".repeat(120));
+			await waitUntil(() => port2Events.some((e) => e.id === "mc-1" && e.kind === "message"));
+			expect(pauseSpy).toHaveBeenCalledTimes(1);
+			const msgEv = port2Events.find((e) => e.id === "mc-1" && e.kind === "message") as Extract<WsBridgeEvent, { kind: "message" }>;
+			expect(msgEv.bytes).toBe(120);
+
+			// Renderer sends wsAck over port -> inflight drops to 0 (<= 40 byte low-water) -> _socket.resume().
+			attachedPort2!.postMessage({ type: "wsAck", id: "mc-1", bytes: 120 });
+			expect(resumeSpy).toHaveBeenCalledTimes(1);
+
+			// Server sends payload exceeding maxPayload (256 bytes) -> ws emits max-payload error and closes.
+			serverClients[0]!.send("z".repeat(400));
+			await waitUntil(() => port2Events.some((e) => e.id === "mc-1" && e.kind === "close"));
+			expect(
+				port2Events.some((e) => e.id === "mc-1" && e.kind === "error" && e.message?.includes("Max payload size exceeded")),
+			).toBe(true);
+			const closeEv = port2Events.find((e) => e.id === "mc-1" && e.kind === "close") as Extract<WsBridgeEvent, { kind: "close" }>;
+			expect([1006, 1009]).toContain(closeEv.code);
+
+			// Outbound bufferedAmount cap terminates socket when exceeded.
+			port2Events = [];
+			attachedPort2!.postMessage({ type: "wsOpen", id: "mc-2", url: wsUrl });
+			await waitUntil(() => port2Events.some((e) => e.id === "mc-2" && e.kind === "open"));
+			attachedPort2!.postMessage({ type: "wsSend", id: "mc-2", data: "b".repeat(128) });
+			await waitUntil(() => port2Events.some((e) => e.id === "mc-2" && e.kind === "close"));
+			expect(port2Events.some((e) => e.id === "mc-2" && e.kind === "error")).toBe(true);
+		} finally {
+			bridge.closeAll(1000, "cleanup");
+			await new Promise<void>((r) => wss.close(() => r()));
+		}
+	});
+
+	it("runs main-process RFC-006 keepalive pings and terminates dead half-open sockets on powerMonitor resume within deadline", async () => {
+		let answerPing = true;
+		let pingCount = 0;
+		const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+		wss.on("connection", (ws) => {
+			ws.on("message", (raw) => {
+				if (raw.toString("utf8") === '{"type":"ping"}') {
+					pingCount++;
+					if (answerPing) ws.send('{"type":"pong"}');
+				}
+			});
+		});
+		await new Promise<void>((r) => wss.once("listening", r));
+		const port = (wss.address() as AddressInfo).port;
+		const wsUrl = `ws://127.0.0.1:${port}/u/alice/api/v1/node/connect?v=2`;
+
+		const store = new TokenStore(makeTempDir("pika-ws-keepalive-"), BASIC_TEXT_STORAGE, {
+			initialServerUrl: `http://127.0.0.1:${port}/u/alice`,
+		});
+		store.load();
+		const bridge = new WebSocketBridge(store, vi.fn(), {
+			heartbeatMs: 80,
+			deadAfterMs: 400,
+			resumeProbeTimeoutMs: 120,
+		});
+		const events: WsBridgeEvent[] = [];
+		const sender = {
+			id: 909,
+			isDestroyed: () => false,
+			send: (ch: string, ev: WsBridgeEvent) => ch === IPC_CHANNELS.wsEvent && events.push(ev),
+		} as unknown as WebContents;
+
+		try {
+			bridge.open("ka-1", wsUrl, sender);
+			await waitUntil(() => events.some((e) => e.id === "ka-1" && e.kind === "open"));
+
+			// Main-process keepalive sends RFC-006 `{"type":"ping"}` automatically even without renderer pings.
+			await waitUntil(() => pingCount >= 1 && events.some((e) => e.id === "ka-1" && e.kind === "message" && e.data === '{"type":"pong"}'));
+			expect(pingCount).toBeGreaterThanOrEqual(1);
+			expect(bridge.size).toBe(1);
+
+			// Suspend + resume with responsive server -> stays alive.
+			const pingsBeforeResume = pingCount;
+			bridge.handleSystemSuspend();
+			bridge.handleSystemResume();
+			await waitUntil(() => pingCount > pingsBeforeResume);
+			await new Promise((r) => setTimeout(r, 160));
+			expect(bridge.size).toBe(1);
+
+			// Suspend + resume with blackholed/half-open server -> terminated within resumeProbeTimeoutMs (120ms).
+			answerPing = false;
+			bridge.handleSystemSuspend();
+			bridge.handleSystemResume();
+			await waitUntil(() => events.some((e) => e.id === "ka-1" && e.kind === "close"));
+			expect(bridge.size).toBe(0);
+		} finally {
+			bridge.closeAll(1000, "cleanup");
+			await new Promise<void>((r) => wss.close(() => r()));
+		}
+	});
+});
+
+describe("Startup first-paint unblock & MacOsIntegration bounded notifications", () => {
+	it("loads local auth synchronously without network I/O and pushes configChanged + auto-starts local node in background startup", async () => {
+		const srv = await startMeServer("none", 40);
+		const sentConfigs: unknown[] = [];
+		const fakeWindow = {
+			isDestroyed: () => false,
+			webContents: {
+				send: (ch: string, payload: unknown) => {
+					if (ch === IPC_CHANNELS.configChanged) sentConfigs.push(payload);
+				},
+			},
+		} as unknown as BrowserWindow;
+		const ensureRunning = vi.fn(async () => ({ ok: true }));
+		const fakeLocalNode = { ensureRunning } as unknown as LocalNodeController;
+
+		const h = createDesktopHarness({
+			userDataDir: makeTempDir("pika-startup-unblock-"),
+			initialServerUrl: srv.url,
+			mainWindow: fakeWindow,
+			localNode: fakeLocalNode,
+			controllerOptions: { autoStartLocalNode: true },
+		});
+		try {
+			// Synchronous local load exposes server origin immediately without waiting for network.
+			h.stateCtrl.loadLocalAuthState();
+			expect(h.stateCtrl.getConfig()).toMatchObject({ origin: srv.url, paired: false });
+			expect(sentConfigs).toEqual([]);
+
+			// Background startup probes authMode=none, emits live configChanged, and starts local node.
+			await h.stateCtrl.startBackgroundStartup();
+			expect(h.stateCtrl.getConfig()).toMatchObject({ origin: srv.url, paired: true });
+			expect(sentConfigs).toHaveLength(1);
+			expect(sentConfigs[0]).toMatchObject({ origin: srv.url, paired: true });
+			expect(ensureRunning).toHaveBeenCalledTimes(1);
+		} finally {
+			h.cleanup();
+			await srv.close();
+		}
+	});
+
+	it("cleans up failed notifications, enforces FIFO cap (closing evicted entries), and clears all notifications on signOut", async () => {
+		electronMocks.createdNotifications.length = 0;
+		const macos = new MacOsIntegration(() => null, { maxNotifications: 3 });
+		expect(MAX_TRACKED_NOTIFICATIONS).toBe(50);
+
+		macos.notify({ id: "n1", title: "One", body: "b1", route: "/" });
+		macos.notify({ id: "n2", title: "Two", body: "b2", route: "/" });
+		macos.notify({ id: "n3", title: "Three", body: "b3", route: "/" });
+		expect(macos.notificationCount).toBe(3);
+
+		// Failed notification removes itself from tracked map.
+		electronMocks.createdNotifications[1]!.emit("failed");
+		expect(macos.notificationCount).toBe(2);
+
+		// Inserting beyond FIFO cap evicts and closes the oldest tracked notification (n1).
+		macos.notify({ id: "n4", title: "Four", body: "b4", route: "/" });
+		macos.notify({ id: "n5", title: "Five", body: "b5", route: "/" });
+		expect(macos.notificationCount).toBe(3);
+		expect(electronMocks.createdNotifications[0]!.closed).toBe(true);
+
+		// closeAllNotifications closes and clears remaining tracked entries.
+		macos.closeAllNotifications();
+		expect(macos.notificationCount).toBe(0);
+		expect(electronMocks.createdNotifications[2]!.closed).toBe(true);
+		expect(electronMocks.createdNotifications[3]!.closed).toBe(true);
+		expect(electronMocks.createdNotifications[4]!.closed).toBe(true);
+
+		// signOut() closes tracked notifications via DesktopStateController.
+		const h = createDesktopHarness({ userDataDir: makeTempDir("pika-signout-notif-") });
+		try {
+			await h.stateCtrl.signOut();
+			expect(h.macos.closeAllNotifications).toHaveBeenCalledTimes(1);
+		} finally {
+			h.cleanup();
 		}
 	});
 });

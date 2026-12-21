@@ -7,10 +7,11 @@
  * versioned state store, join ticket signing/retry, and fail-closed idle probing to
  * `@pika/node/setup` and `@pika/protocol/crypto` (zero native dependencies).
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
+import { access, readdir, readFile, rename, rm, stat, truncate } from "node:fs/promises";
+import { homedir, hostname, userInfo } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	buildJoinSigningPayload,
@@ -68,7 +69,7 @@ import {
 	sanitizeClientLabel,
 } from "../shared/ipc";
 import { joinServerPath } from "./auth";
-import { errorMessage, inspectRtcHelperApp, installRtcHelperApp } from "./rtcHelper";
+import { errorMessage, inspectRtcHelperApp, installRtcHelperApp, writeAtomicAsync } from "./rtcHelper";
 
 export {
 	buildJoinSigningPayload as buildLocalJoinSigningPayload,
@@ -93,6 +94,9 @@ export {
 	WINDOWS_TASK_NAME,
 	writeAtomic as writeAtomicFile,
 };
+
+export type AsyncServiceExecFn = (cmd: string, args: string[]) => Promise<string | undefined> | string | undefined;
+export type AsyncPathPredicate = (filePath: string) => Promise<boolean> | boolean;
 
 export type LocalNodePaths = Paths;
 export type StoredP256Identity = StoredIdentity;
@@ -151,16 +155,22 @@ export interface LocalNodeControllerOptions {
 	platform?: NodeJS.Platform;
 	env?: NodeJS.ProcessEnv;
 	user?: string;
-	execFn?: ServiceExecFn;
+	execFn?: AsyncServiceExecFn;
 	fetchFn?: typeof fetch;
 	isPidAlive?: (pid: number) => boolean;
 	probeSocket?: (socketPath: string) => Promise<DaemonSocketProbeResult>;
-	pathExists?: (filePath: string) => boolean;
-	isExecutable?: (filePath: string) => boolean;
+	pathExists?: AsyncPathPredicate;
+	isExecutable?: AsyncPathPredicate;
 	rtcHelperInstallDir?: string;
 	rtcHelperResourcesPath?: string;
 	rtcHelperSourceAppPath?: string;
 	rtcHelperSourceBinaryPath?: string;
+	now?: () => number;
+	runtimeNegativeCacheTtlMs?: number;
+	statusCacheTtlMs?: number;
+	lingerCacheTtlMs?: number;
+	rtcHelperCacheTtlMs?: number;
+	daemonLogMaxBytes?: number;
 }
 
 export interface ResolvedLocalNodeRuntime {
@@ -179,23 +189,65 @@ const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 19;
 const ECDSA_P256 = { name: "ECDSA", namedCurve: "P-256" } as const;
 
-const defaultExec: ServiceExecFn = (cmd, args) => {
+export const DEFAULT_RUNTIME_NEGATIVE_CACHE_TTL_MS = 45_000;
+export const DEFAULT_STATUS_CACHE_TTL_MS = 1_500;
+export const DEFAULT_LINGER_CACHE_TTL_MS = 30_000;
+export const DEFAULT_RTC_HELPER_CACHE_TTL_MS = 10_000;
+export const DEFAULT_DAEMON_LOG_MAX_BYTES = 10 * 1024 * 1024;
+
+const defaultExecSync: ServiceExecFn = (cmd, args) => {
 	try {
-		return execFileSync(cmd, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"] });
+		return execFileSync(cmd, args, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 	} catch {
 		return undefined;
 	}
 };
+
+function defaultExecAsync(cmd: string, args: string[]): Promise<string | undefined> {
+	return new Promise((resolveOut) => {
+		execFile(cmd, args, { encoding: "utf8", timeout: 5_000, windowsHide: true }, (err, stdout) => {
+			if (err) resolveOut(undefined);
+			else resolveOut(typeof stdout === "string" ? stdout : String(stdout ?? ""));
+		});
+	});
+}
+
+async function defaultPathExistsAsync(filePath: string): Promise<boolean> {
+	try {
+		await access(filePath);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function defaultIsExecutableAsync(filePath: string): Promise<boolean> {
+	try {
+		if (!(await stat(filePath)).isFile()) return false;
+		if (process.platform !== "win32") await access(filePath, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 const toPosInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
 const sha256Hex = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const firstNonEmpty = (...vals: unknown[]): string => vals.find((v): v is string => typeof v === "string" && v.length > 0) ?? "";
 const currentUid = (): number | undefined => (typeof process.getuid === "function" ? process.getuid() : undefined);
 
-function readJsonSafe<T>(filePath: string): T | undefined {
+function readJsonSafeSync<T>(filePath: string): T | undefined {
 	if (!existsSync(filePath)) return undefined;
 	try {
 		return JSON.parse(readFileSync(filePath, "utf8")) as T;
+	} catch {
+		return undefined;
+	}
+}
+
+async function readJsonSafeAsync<T>(filePath: string): Promise<T | undefined> {
+	try {
+		return JSON.parse(await readFile(filePath, "utf8")) as T;
 	} catch {
 		return undefined;
 	}
@@ -230,44 +282,34 @@ function isElectronBinaryPath(candidate: string): boolean {
 	return base === "electron" || base === "electron.exe" || base === "pika" || base === "pika.exe";
 }
 
-function defaultIsExecutable(filePath: string): boolean {
-	try {
-		if (!statSync(filePath).isFile()) return false;
-		if (process.platform !== "win32") accessSync(filePath, fsConstants.X_OK);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /** Discovers a real Node.js (`>= 22.19.0`) binary for OS service supervision, never an Electron binary. */
-export function resolveNodeExecutable(options: {
+export async function resolveNodeExecutable(options: {
 	explicitNodePath?: string;
 	env?: NodeJS.ProcessEnv;
 	homeDir?: string;
 	pikaNodeRootDir?: string;
 	platform?: NodeJS.Platform;
-	execFn?: ServiceExecFn;
-	pathExists?: (filePath: string) => boolean;
-	isExecutable?: (filePath: string) => boolean;
-}): { nodePath?: string; error?: string } {
+	execFn?: AsyncServiceExecFn;
+	pathExists?: AsyncPathPredicate;
+	isExecutable?: AsyncPathPredicate;
+}): Promise<{ nodePath?: string; error?: string }> {
 	if (options.explicitNodePath?.trim()) return { nodePath: options.explicitNodePath.trim() };
 	const env = options.env ?? process.env;
 	const homeDir = options.homeDir ?? homedir();
 	const platform = options.platform ?? process.platform;
-	const execFn = options.execFn ?? defaultExec;
-	const fileExists = options.pathExists ?? existsSync;
-	const canExec = options.isExecutable ?? defaultIsExecutable;
+	const execFn = options.execFn ?? defaultExecAsync;
+	const fileExists = options.pathExists;
+	const canExec = options.isExecutable ?? defaultIsExecutableAsync;
 	const exeName = platform === "win32" ? "node.exe" : "node";
 
 	const rawCandidates: Array<string | undefined> = [env.PIKA_NODE_NODE];
 	if (options.pikaNodeRootDir) {
 		const dotNodePath = join(options.pikaNodeRootDir, ".node-path");
-		if (fileExists(dotNodePath)) {
+		if (!fileExists || (await fileExists(dotNodePath))) {
 			try {
-				rawCandidates.push(readFileSync(dotNodePath, "utf8").trim());
+				rawCandidates.push((await readFile(dotNodePath, "utf8")).trim());
 			} catch {
-				// Ignore unreadable .node-path.
+				// Ignore unreadable or missing .node-path.
 			}
 		}
 	}
@@ -285,15 +327,15 @@ export function resolveNodeExecutable(options: {
 			join(homeDir, ".asdf", "shims", exeName),
 		);
 		const nvmDir = join(homeDir, ".nvm", "versions", "node");
-		if (fileExists(nvmDir)) {
+		if (!fileExists || (await fileExists(nvmDir))) {
 			try {
-				const versions = readdirSync(nvmDir)
+				const versions = (await readdir(nvmDir))
 					.map((entry) => ({ entry, semver: parseNodeSemver(entry) }))
 					.filter((item): item is { entry: string; semver: [number, number, number] } => item.semver !== null)
 					.sort((a, b) => b.semver[0] - a.semver[0] || b.semver[1] - a.semver[1] || b.semver[2] - a.semver[2]);
 				rawCandidates.push(...versions.map((v) => join(nvmDir, v.entry, "bin", exeName)));
 			} catch {
-				// Ignore unreadable nvm directory.
+				// Ignore unreadable or missing nvm directory.
 			}
 		}
 	}
@@ -302,9 +344,9 @@ export function resolveNodeExecutable(options: {
 	const seen = new Set(candidates);
 	let foundTooOld: { path: string; version: string } | undefined;
 
-	const checkCandidate = (candidate: string): string | undefined => {
-		if (!canExec(candidate)) return undefined;
-		const versionOut = execFn(candidate, ["-v"]);
+	const checkCandidate = async (candidate: string): Promise<string | undefined> => {
+		if (!(await canExec(candidate))) return undefined;
+		const versionOut = await execFn(candidate, ["-v"]);
 		if (!versionOut) return undefined;
 		if (isSupportedNodeVersion(versionOut)) return candidate;
 		foundTooOld ??= { path: candidate, version: versionOut.trim() };
@@ -312,16 +354,16 @@ export function resolveNodeExecutable(options: {
 	};
 
 	for (const candidate of candidates) {
-		const ok = checkCandidate(candidate);
+		const ok = await checkCandidate(candidate);
 		if (ok) return { nodePath: ok };
 	}
 
 	// Final POSIX fallback: ask the user's login shell where `node` lives.
 	if (platform !== "win32") {
 		const shellPath = env.SHELL?.trim() || (platform === "darwin" ? "/bin/zsh" : "/bin/sh");
-		const loginNode = execFn(shellPath, ["-lc", "command -v node"])?.trim().split(/\r?\n/).at(-1)?.trim();
+		const loginNode = (await execFn(shellPath, ["-lc", "command -v node"]))?.trim().split(/\r?\n/).at(-1)?.trim();
 		if (loginNode && isAbsolute(loginNode) && !seen.has(loginNode) && !isElectronBinaryPath(loginNode)) {
-			const ok = checkCandidate(loginNode);
+			const ok = await checkCandidate(loginNode);
 			if (ok) return { nodePath: ok };
 		}
 	}
@@ -340,15 +382,15 @@ const ENTRY_SPECS: ReadonlyArray<readonly [string[], string[], boolean]> = [
 	[["bin", "pika-node"], [], false],
 ];
 
-function resolvePikaNodeEntryFromDir(rootDir: string, fileExists: (p: string) => boolean) {
+async function resolvePikaNodeEntryFromDir(rootDir: string, fileExists: AsyncPathPredicate) {
 	for (const [entrySegs, pkgSegs, needsNode] of ENTRY_SPECS) {
 		const entry = join(rootDir, ...entrySegs);
-		if (fileExists(entry)) return { entry, packageDir: pkgSegs.length ? join(rootDir, ...pkgSegs) : rootDir, needsNode };
+		if (await fileExists(entry)) return { entry, packageDir: pkgSegs.length ? join(rootDir, ...pkgSegs) : rootDir, needsNode };
 	}
 	return null;
 }
 
-export function resolveLocalNodeRuntime(options: {
+export async function resolveLocalNodeRuntime(options: {
 	explicitBinPath?: string;
 	explicitNodePath?: string;
 	nodeHome: string;
@@ -358,46 +400,46 @@ export function resolveLocalNodeRuntime(options: {
 	devRepoRoot?: string;
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
-	execFn?: ServiceExecFn;
-	pathExists?: (filePath: string) => boolean;
-	isExecutable?: (filePath: string) => boolean;
-}): ResolvedLocalNodeRuntime {
+	execFn?: AsyncServiceExecFn;
+	pathExists?: AsyncPathPredicate;
+	isExecutable?: AsyncPathPredicate;
+}): Promise<ResolvedLocalNodeRuntime> {
 	const explicitNode = options.explicitNodePath?.trim();
 	if (options.explicitBinPath?.trim()) {
 		return { binPath: options.explicitBinPath.trim(), ...(explicitNode ? { nodePath: explicitNode } : {}), runnable: true, source: "explicit" };
 	}
 	const env = options.env ?? process.env;
 	const platform = options.platform ?? process.platform;
-	const fileExists = options.pathExists ?? existsSync;
-	const canExec = options.isExecutable ?? defaultIsExecutable;
-	const execFn = options.execFn ?? defaultExec;
+	const fileExists = options.pathExists ?? defaultPathExistsAsync;
+	const canExec = options.isExecutable ?? defaultIsExecutableAsync;
+	const execFn = options.execFn ?? defaultExecAsync;
 
-	const finalizeEntry = (
+	const finalizeEntry = async (
 		entry: string,
 		packageDir: string | undefined,
 		needsNode: boolean,
 		source: ResolvedLocalNodeRuntime["source"],
-	): ResolvedLocalNodeRuntime => {
+	): Promise<ResolvedLocalNodeRuntime> => {
 		let targetEntry = entry;
 		let targetNeedsNode = needsNode;
 		let targetPackageDir = packageDir;
 		if (!needsNode && basename(entry) === "pika-node") {
 			const siblingCli = resolve(dirname(entry), "..", "src", "cli.ts");
-			if (fileExists(siblingCli)) {
+			if (await fileExists(siblingCli)) {
 				targetEntry = siblingCli;
 				targetNeedsNode = true;
 				targetPackageDir = resolve(dirname(entry), "..");
 			}
 		}
 		if (targetNeedsNode) {
-			const resolvedNode = resolveNodeExecutable({
+			const resolvedNode = await resolveNodeExecutable({
 				explicitNodePath: options.explicitNodePath,
 				env,
 				homeDir: options.homeDir,
 				pikaNodeRootDir: targetPackageDir,
 				platform,
 				execFn,
-				pathExists: fileExists,
+				pathExists: options.pathExists,
 				isExecutable: canExec,
 			});
 			return resolvedNode.nodePath
@@ -409,7 +451,7 @@ export function resolveLocalNodeRuntime(options: {
 
 	// 1. Explicit env override (`PIKA_NODE_BIN`).
 	const envBin = env.PIKA_NODE_BIN?.trim();
-	if (envBin && fileExists(envBin)) {
+	if (envBin && (await fileExists(envBin))) {
 		const isScript = /\.(ts|mjs|cjs|js)$/i.test(envBin);
 		return finalizeEntry(envBin, isScript ? resolve(dirname(envBin), "..") : undefined, isScript, "env");
 	}
@@ -421,7 +463,7 @@ export function resolveLocalNodeRuntime(options: {
 		[!options.isPackaged && options.devRepoRoot ? join(options.devRepoRoot, "packages", "pika-node") : undefined, "workspace"],
 	];
 	for (const [dir, source] of dirCandidates) {
-		const found = dir ? resolvePikaNodeEntryFromDir(dir, fileExists) : null;
+		const found = dir ? await resolvePikaNodeEntryFromDir(dir, fileExists) : null;
 		if (found) return finalizeEntry(found.entry, found.packageDir, found.needsNode, source);
 	}
 
@@ -433,7 +475,7 @@ export function resolveLocalNodeRuntime(options: {
 	]);
 	for (const dir of searchDirs) {
 		const candidate = join(dir, exeName);
-		if (canExec(candidate)) return finalizeEntry(candidate, undefined, false, "path");
+		if (await canExec(candidate)) return finalizeEntry(candidate, undefined, false, "path");
 	}
 
 	return {
@@ -458,25 +500,46 @@ export function signLocalJoinTicket(identity: Pick<Identity, "privateKey" | "spk
 	return signJoinTicket(identity, pktSecret);
 }
 
-function readIdentitySummary(filePath: string, requireVersion1: boolean): { publicKey: string; fingerprint: string } | undefined {
-	const stored = readJsonSafe<Partial<StoredIdentity>>(filePath);
+async function readIdentitySummaryAsync(
+	filePath: string,
+	requireVersion1: boolean,
+): Promise<{ publicKey: string; fingerprint: string } | undefined> {
+	const stored = await readJsonSafeAsync<Partial<StoredIdentity>>(filePath);
 	if (!stored || (requireVersion1 && stored.version !== 1) || typeof stored.publicKey !== "string") return undefined;
 	const spki = fromBase64Url(stored.publicKey);
 	return spki && spki.length > 0 ? { publicKey: stored.publicKey, fingerprint: sha256Hex(spki) } : undefined;
 }
 
-function needsServiceFileRewrite(targetPath: string, expectedContent: string): boolean {
-	if (!existsSync(targetPath)) return true;
+async function needsServiceFileRewrite(targetPath: string, expectedContent: string): Promise<boolean> {
 	try {
-		return readFileSync(targetPath, "utf8") !== expectedContent;
+		return (await readFile(targetPath, "utf8")) !== expectedContent;
 	} catch {
 		return true;
 	}
 }
 
-function writeServiceFile(targetPath: string, content: string): void {
-	mkdirSync(dirname(targetPath), { recursive: true });
-	writeFileSync(targetPath, content, { encoding: "utf8", mode: 0o644 });
+async function writeServiceFile(targetPath: string, content: string): Promise<void> {
+	await writeAtomicAsync(targetPath, content, 0o644);
+}
+
+async function checkLinuxLingerAsync(user: string | undefined, execFn: AsyncServiceExecFn): Promise<LocalNodeLingerInfo> {
+	let targetUser = user;
+	if (!targetUser) {
+		try {
+			targetUser = process.env.USER || userInfo().username;
+		} catch {
+			targetUser = process.env.USER || "";
+		}
+	}
+	if (!targetUser) return { status: "unknown" };
+
+	const output = await execFn("loginctl", ["show-user", targetUser, "-p", "Linger"]);
+	if (output === undefined) return { status: "unknown" };
+
+	const match = /^\s*Linger\s*=\s*(yes|no)\s*$/im.exec(output);
+	if (!match?.[1]) return { status: "unknown" };
+	if (match[1].toLowerCase() === "yes") return { status: "enabled" };
+	return { status: "disabled", guidance: `Run: loginctl enable-linger ${targetUser}` };
 }
 
 interface RawJoinResponse {
@@ -488,19 +551,46 @@ interface RawJoinResponse {
 	message?: unknown;
 }
 
+interface ConfigSummary {
+	serverUrl?: string;
+	desktopPolicy: DesktopPolicy;
+}
+
 export class LocalNodeController {
 	private readonly paths: Paths;
 	private readonly homeDir: string;
 	private readonly env: NodeJS.ProcessEnv;
 	private readonly platform: NodeJS.Platform;
-	private readonly execFn: ServiceExecFn;
+	private readonly execFn: AsyncServiceExecFn;
+	private readonly syncExecFn: ServiceExecFn;
 	private readonly fetchFn: typeof fetch;
 	private readonly isPidAlive: (pid: number) => boolean;
 	private readonly probeSocket: (socketPath: string) => Promise<DaemonSocketProbeResult>;
-	private readonly pathExists: (filePath: string) => boolean;
-	private readonly isExecutable: (filePath: string) => boolean;
+	private readonly pathExists: AsyncPathPredicate;
+	private readonly isExecutable: AsyncPathPredicate;
 	private readonly opts: LocalNodeControllerOptions;
-	private cachedRuntime?: ResolvedLocalNodeRuntime;
+	private readonly now: () => number;
+	private readonly runtimeNegativeCacheTtlMs: number;
+	private readonly statusCacheTtlMs: number;
+	private readonly lingerCacheTtlMs: number;
+	private readonly rtcHelperCacheTtlMs: number;
+	private readonly daemonLogMaxBytes: number;
+
+	private cachedRuntime?: { value: ResolvedLocalNodeRuntime; expiresAt?: number };
+	private runtimeInFlight?: Promise<ResolvedLocalNodeRuntime>;
+	private runtimeGen = 0;
+
+	private cachedLinger?: { value: LocalNodeLingerInfo; expiresAt: number };
+	private lingerInFlight?: Promise<LocalNodeLingerInfo>;
+
+	private cachedRtcHelper?: { value: RtcHelperStatus; expiresAt: number };
+	private rtcHelperInFlight?: Promise<RtcHelperStatus>;
+
+	private statusCache?: { value: LocalNodeStatus; expiresAt: number };
+	private statusInFlight?: Promise<LocalNodeStatus>;
+	private statusCacheGen = 0;
+
+	private lifecycleChain: Promise<void> = Promise.resolve();
 	private lastStartError?: string;
 
 	constructor(options: LocalNodeControllerOptions) {
@@ -509,19 +599,79 @@ export class LocalNodeController {
 		this.env = options.env ?? process.env;
 		this.platform = options.platform ?? process.platform;
 		this.paths = resolveNodePaths(options.nodeHome ?? (this.env.PIKA_NODE_HOME?.trim() || join(this.homeDir, ".pika-node")));
-		this.execFn = options.execFn ?? defaultExec;
+		this.execFn = options.execFn ?? defaultExecAsync;
+		this.syncExecFn = options.execFn
+			? (cmd, args) => {
+					try {
+						const res = options.execFn!(cmd, args);
+						return typeof res === "string" ? res : undefined;
+					} catch {
+						return undefined;
+					}
+				}
+			: defaultExecSync;
 		this.fetchFn = options.fetchFn ?? globalThis.fetch;
 		this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
 		this.probeSocket = options.probeSocket ?? probeLocalDaemonSocketIdle;
-		this.pathExists = options.pathExists ?? existsSync;
-		this.isExecutable = options.isExecutable ?? defaultIsExecutable;
+		this.pathExists = options.pathExists ?? defaultPathExistsAsync;
+		this.isExecutable = options.isExecutable ?? defaultIsExecutableAsync;
+		this.now = options.now ?? (() => Date.now());
+		this.runtimeNegativeCacheTtlMs = options.runtimeNegativeCacheTtlMs ?? DEFAULT_RUNTIME_NEGATIVE_CACHE_TTL_MS;
+		this.statusCacheTtlMs = options.statusCacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS;
+		this.lingerCacheTtlMs = options.lingerCacheTtlMs ?? DEFAULT_LINGER_CACHE_TTL_MS;
+		this.rtcHelperCacheTtlMs = options.rtcHelperCacheTtlMs ?? DEFAULT_RTC_HELPER_CACHE_TTL_MS;
+		this.daemonLogMaxBytes = options.daemonLogMaxBytes ?? DEFAULT_DAEMON_LOG_MAX_BYTES;
 	}
 
-	resolveRuntime(forceRefresh = false): ResolvedLocalNodeRuntime {
-		if (!forceRefresh && this.cachedRuntime?.runnable && (this.cachedRuntime.source === "explicit" || this.pathExists(this.cachedRuntime.binPath))) {
-			return this.cachedRuntime;
+	private async execAsync(cmd: string, args: string[]): Promise<string | undefined> {
+		try {
+			return await this.execFn(cmd, args);
+		} catch {
+			return undefined;
 		}
-		this.cachedRuntime = resolveLocalNodeRuntime({
+	}
+
+	private invalidateStatusCache(): void {
+		this.statusCacheGen++;
+		this.statusCache = undefined;
+		this.statusInFlight = undefined;
+	}
+
+	private invalidateRtcHelperCache(): void {
+		this.cachedRtcHelper = undefined;
+		this.rtcHelperInFlight = undefined;
+	}
+
+	private runLifecycleExclusive<T>(fn: () => Promise<T>): Promise<T> {
+		const prev = this.lifecycleChain;
+		let release!: () => void;
+		this.lifecycleChain = new Promise<void>((resolveLock) => {
+			release = resolveLock;
+		});
+		return prev.then(fn).finally(() => release());
+	}
+
+	async resolveRuntime(forceRefresh = false): Promise<ResolvedLocalNodeRuntime> {
+		if (!forceRefresh) {
+			if (this.cachedRuntime) {
+				const { value, expiresAt } = this.cachedRuntime;
+				if (value.runnable) {
+					if (value.source === "explicit" || (await this.pathExists(value.binPath))) {
+						return value;
+					}
+				} else if (expiresAt !== undefined && this.now() < expiresAt) {
+					return value;
+				}
+			}
+			if (this.runtimeInFlight) return this.runtimeInFlight;
+		} else {
+			this.runtimeGen++;
+			this.cachedRuntime = undefined;
+			this.runtimeInFlight = undefined;
+		}
+
+		const gen = this.runtimeGen;
+		const promise = resolveLocalNodeRuntime({
 			explicitBinPath: this.opts.binPath,
 			explicitNodePath: this.opts.nodePath,
 			nodeHome: this.paths.home,
@@ -532,10 +682,22 @@ export class LocalNodeController {
 			env: this.env,
 			platform: this.platform,
 			execFn: this.execFn,
-			pathExists: this.pathExists,
+			pathExists: this.opts.pathExists,
 			isExecutable: this.isExecutable,
-		});
-		return this.cachedRuntime;
+		})
+			.then((resolved) => {
+				if (this.runtimeGen === gen) {
+					this.cachedRuntime = resolved.runnable
+						? { value: resolved }
+						: { value: resolved, expiresAt: this.now() + this.runtimeNegativeCacheTtlMs };
+				}
+				return resolved;
+			})
+			.finally(() => {
+				if (this.runtimeInFlight === promise) this.runtimeInFlight = undefined;
+			});
+		this.runtimeInFlight = promise;
+		return promise;
 	}
 
 	getNodeHome(): string {
@@ -555,40 +717,84 @@ export class LocalNodeController {
 	}
 
 	getStopLocalNodeOnQuit(): boolean {
-		return readJsonSafe<Partial<LocalNodeSettings>>(this.getSettingsPath())?.stopLocalNodeOnQuit === true;
+		return readJsonSafeSync<Partial<LocalNodeSettings>>(this.getSettingsPath())?.stopLocalNodeOnQuit === true;
+	}
+
+	private async readStopLocalNodeOnQuitAsync(): Promise<boolean> {
+		return (await readJsonSafeAsync<Partial<LocalNodeSettings>>(this.getSettingsPath()))?.stopLocalNodeOnQuit === true;
 	}
 
 	setStopLocalNodeOnQuit(enabled: boolean): boolean {
 		const value = Boolean(enabled);
 		writeAtomic(this.getSettingsPath(), `${JSON.stringify({ stopLocalNodeOnQuit: value }, null, 2)}\n`, 0o600);
+		this.invalidateStatusCache();
 		return value;
 	}
 
-	getServiceSpec(runtime: ResolvedLocalNodeRuntime = this.resolveRuntime()): LocalNodeServiceSpec {
-		return buildServiceSpec({
+	async getServiceSpec(runtime?: ResolvedLocalNodeRuntime): Promise<LocalNodeServiceSpec> {
+		const resolvedRuntime = runtime ?? (await this.resolveRuntime());
+		const spec = buildServiceSpec({
 			paths: this.paths,
-			binPath: runtime.binPath,
-			nodePath: runtime.nodePath,
+			binPath: resolvedRuntime.binPath,
+			nodePath: resolvedRuntime.nodePath,
 			homeDir: this.homeDir,
 			platform: this.platform,
 			env: this.env,
 			user: this.opts.user,
-			execFn: this.execFn,
+			execFn: () => undefined,
 		});
+		if (spec.platform === "linux") {
+			const linger = await this.getLingerStatus();
+			spec.lingerStatus = linger.status;
+			if (linger.guidance) spec.lingerGuidance = linger.guidance;
+			else delete spec.lingerGuidance;
+		}
+		return spec;
 	}
 
-	getLingerStatus(): LocalNodeLingerInfo {
-		return detectServicePlatform(this.platform, this.env) === "linux"
-			? checkLinuxLinger(this.opts.user, this.execFn)
-			: { status: "not_applicable" };
+	async getLingerStatus(forceRefresh = false): Promise<LocalNodeLingerInfo> {
+		if (detectServicePlatform(this.platform, this.env) !== "linux") {
+			return { status: "not_applicable" };
+		}
+		if (!forceRefresh) {
+			if (this.cachedLinger && this.now() < this.cachedLinger.expiresAt) {
+				return this.cachedLinger.value;
+			}
+			if (this.lingerInFlight) return this.lingerInFlight;
+		}
+		const promise = checkLinuxLingerAsync(this.opts.user, (cmd, args) => this.execAsync(cmd, args))
+			.then((info) => {
+				this.cachedLinger = { value: info, expiresAt: this.now() + this.lingerCacheTtlMs };
+				return info;
+			})
+			.finally(() => {
+				if (this.lingerInFlight === promise) this.lingerInFlight = undefined;
+			});
+		this.lingerInFlight = promise;
+		return promise;
 	}
 
-	getRtcHelperStatus(): RtcHelperStatus {
-		return inspectRtcHelperApp({ homeDir: this.homeDir, installDir: this.opts.rtcHelperInstallDir, platform: this.platform });
+	async getRtcHelperStatus(forceRefresh = false): Promise<RtcHelperStatus> {
+		if (!forceRefresh) {
+			if (this.cachedRtcHelper && this.now() < this.cachedRtcHelper.expiresAt) {
+				return this.cachedRtcHelper.value;
+			}
+			if (this.rtcHelperInFlight) return this.rtcHelperInFlight;
+		}
+		const promise = inspectRtcHelperApp({ homeDir: this.homeDir, installDir: this.opts.rtcHelperInstallDir, platform: this.platform })
+			.then((status) => {
+				this.cachedRtcHelper = { value: status, expiresAt: this.now() + this.rtcHelperCacheTtlMs };
+				return status;
+			})
+			.finally(() => {
+				if (this.rtcHelperInFlight === promise) this.rtcHelperInFlight = undefined;
+			});
+		this.rtcHelperInFlight = promise;
+		return promise;
 	}
 
-	installRtcHelper(): RtcHelperInstallResult {
-		return installRtcHelperApp({
+	async installRtcHelper(): Promise<RtcHelperInstallResult> {
+		const res = await installRtcHelperApp({
 			sourceAppPath: this.opts.rtcHelperSourceAppPath,
 			sourceBinaryPath: this.opts.rtcHelperSourceBinaryPath,
 			resourcesPath: this.opts.rtcHelperResourcesPath ?? this.opts.resourcesPath,
@@ -598,9 +804,20 @@ export class LocalNodeController {
 			nodeHome: this.paths.home,
 			updateNodeConfig: true,
 		});
+		this.invalidateRtcHelperCache();
+		this.invalidateStatusCache();
+		return res;
 	}
 
-	private readDaemonPid(): number | undefined {
+	private async readDaemonPid(): Promise<number | undefined> {
+		try {
+			return toPosInt(Number.parseInt((await readFile(this.paths.pid, "utf8")).trim(), 10));
+		} catch {
+			return undefined;
+		}
+	}
+
+	private readDaemonPidSync(): number | undefined {
 		if (!existsSync(this.paths.pid)) return undefined;
 		try {
 			return toPosInt(Number.parseInt(readFileSync(this.paths.pid, "utf8").trim(), 10));
@@ -609,17 +826,16 @@ export class LocalNodeController {
 		}
 	}
 
-	private readDaemonStateSummary(expectedPid: number | undefined): {
+	private async readDaemonStateSummary(expectedPid: number | undefined): Promise<{
 		daemonVersion?: string;
 		daemonBuildNumber?: number;
 		linkState?: LocalNodeLinkState;
 		linkUrl?: string;
 		linkError?: string;
 		linkSince?: number;
-	} {
-		if (!existsSync(this.paths.state)) return {};
+	}> {
 		try {
-			const raw = JSON.parse(readFileSync(this.paths.state, "utf8")) as Record<string, unknown>;
+			const raw = JSON.parse(await readFile(this.paths.state, "utf8")) as Record<string, unknown>;
 			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 			const statePid = typeof raw.pid === "number" ? toPosInt(raw.pid) : undefined;
 			if (expectedPid !== undefined && statePid !== undefined && statePid !== expectedPid) return {};
@@ -645,64 +861,108 @@ export class LocalNodeController {
 		}
 	}
 
-	private isServiceInstalled(spec: LocalNodeServiceSpec): boolean {
-		if (spec.targetPath) return existsSync(spec.targetPath);
-		return spec.platform === "win32" && this.execFn("schtasks", ["/QUERY", "/TN", WINDOWS_TASK_NAME]) !== undefined;
+	private async isServiceInstalled(spec: LocalNodeServiceSpec): Promise<boolean> {
+		if (spec.targetPath) return defaultPathExistsAsync(spec.targetPath);
+		return spec.platform === "win32" && (await this.execAsync("schtasks", ["/QUERY", "/TN", WINDOWS_TASK_NAME])) !== undefined;
 	}
 
-	private detectRunningPid(spec: LocalNodeServiceSpec, daemonPid: number | undefined): number | undefined {
+	private async detectRunningPid(spec: LocalNodeServiceSpec, daemonPid: number | undefined): Promise<number | undefined> {
 		if (daemonPid !== undefined && this.isPidAlive(daemonPid)) return daemonPid;
-		return spec.platform === "darwin" ? parseLaunchctlServicePid(this.execFn("launchctl", ["list", LAUNCHD_LABEL])) : undefined;
+		return spec.platform === "darwin" ? parseLaunchctlServicePid(await this.execAsync("launchctl", ["list", LAUNCHD_LABEL])) : undefined;
 	}
 
-	private isServiceRunning(spec: LocalNodeServiceSpec, pid: number | undefined): boolean {
-		if (this.detectRunningPid(spec, pid) !== undefined) return true;
-		return spec.platform === "linux" && this.execFn("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME])?.trim() === "active";
+	private async isServiceRunning(spec: LocalNodeServiceSpec, detectedPid: number | undefined): Promise<boolean> {
+		if (detectedPid !== undefined) return true;
+		return spec.platform === "linux" && (await this.execAsync("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME]))?.trim() === "active";
 	}
 
-	private readRegisteredServerUrl(): string | undefined {
-		if (!existsSync(this.paths.config)) return undefined;
+	private isServiceRunningSync(spec: LocalNodeServiceSpec, daemonPid: number | undefined): boolean {
+		if (daemonPid !== undefined && this.isPidAlive(daemonPid)) return true;
+		if (spec.platform === "darwin") {
+			return parseLaunchctlServicePid(this.syncExecFn("launchctl", ["list", LAUNCHD_LABEL])) !== undefined;
+		}
+		return spec.platform === "linux" && this.syncExecFn("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME])?.trim() === "active";
+	}
+
+	private async readConfigSummary(): Promise<ConfigSummary> {
 		try {
-			return loadConfig(this.paths).server?.url;
+			const raw = JSON.parse(await readFile(this.paths.config, "utf8")) as unknown;
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { desktopPolicy: "off" };
+			const rec = raw as Record<string, unknown>;
+			if (rec.version !== 1) return { desktopPolicy: "off" };
+
+			let desktopPolicy: DesktopPolicy = "off";
+			if (rec.desktop !== undefined) {
+				if (!isValidDesktopPolicy(rec.desktop)) return { desktopPolicy: "off" };
+				desktopPolicy = rec.desktop;
+			}
+
+			let serverUrl: string | undefined;
+			if (rec.server !== undefined) {
+				if (!rec.server || typeof rec.server !== "object" || Array.isArray(rec.server)) return { desktopPolicy: "off" };
+				const srv = rec.server as Record<string, unknown>;
+				if (typeof srv.url !== "string" || !/^https?:\/\/[^/]+/.test(srv.url)) return { desktopPolicy: "off" };
+				if (typeof srv.credential !== "string" || !CREDENTIAL.test(srv.credential)) return { desktopPolicy: "off" };
+				serverUrl = srv.url.replace(/\/+$/, "");
+			}
+
+			return { desktopPolicy, ...(serverUrl ? { serverUrl } : {}) };
 		} catch {
-			return undefined;
+			return { desktopPolicy: "off" };
 		}
 	}
 
-	isRegisteredForServer(serverUrl: string): boolean {
-		const registered = this.readRegisteredServerUrl();
+	private async readRegisteredServerUrl(): Promise<string | undefined> {
+		return (await this.readConfigSummary()).serverUrl;
+	}
+
+	async isRegisteredForServer(serverUrl: string): Promise<boolean> {
+		const registered = await this.readRegisteredServerUrl();
 		return Boolean(registered && registered === serverUrl.trim().replace(/\/+$/, ""));
 	}
 
-	private reloadLaunchdService(targetPath: string): void {
-		this.execFn("launchctl", ["unload", targetPath]);
-		if (this.execFn("launchctl", ["load", "-w", targetPath]) === undefined) {
+	private async rotateDaemonLogIfNeeded(): Promise<void> {
+		if (this.daemonLogMaxBytes <= 0) return;
+		try {
+			const st = await stat(this.paths.daemonLog);
+			if (!st.isFile() || st.size <= this.daemonLogMaxBytes) return;
+			const rotatedPath = `${this.paths.daemonLog}.1`;
+			try {
+				await rename(this.paths.daemonLog, rotatedPath);
+			} catch {
+				try {
+					await rm(rotatedPath, { force: true });
+					await rename(this.paths.daemonLog, rotatedPath);
+				} catch {
+					await truncate(this.paths.daemonLog, 0);
+				}
+			}
+		} catch {
+			// Best-effort rotation; missing log or transient FS error must never block service start.
+		}
+	}
+
+	private async reloadLaunchdService(targetPath: string): Promise<void> {
+		await this.execAsync("launchctl", ["unload", targetPath]);
+		if ((await this.execAsync("launchctl", ["load", "-w", targetPath])) === undefined) {
 			const uid = currentUid();
 			if (uid !== undefined) {
-				this.execFn("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
-				this.execFn("launchctl", ["bootstrap", `gui/${uid}`, targetPath]);
-				this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				await this.execAsync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				await this.execAsync("launchctl", ["bootstrap", `gui/${uid}`, targetPath]);
+				await this.execAsync("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
 				return;
 			}
 		}
-		this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
+		await this.execAsync("launchctl", ["start", LAUNCHD_LABEL]);
 	}
 
-	getDesktopPolicy(): DesktopPolicyState {
-		let policy: DesktopPolicy = "off";
-		if (existsSync(this.paths.config)) {
-			try {
-				const desktop = loadConfig(this.paths).desktop;
-				if (isValidDesktopPolicy(desktop)) policy = desktop;
-			} catch {
-				policy = "off";
-			}
-		}
-		return { policy, configPath: this.paths.config, rtcHelper: this.getRtcHelperStatus() };
+	async getDesktopPolicy(): Promise<DesktopPolicyState> {
+		const [configSummary, rtcHelper] = await Promise.all([this.readConfigSummary(), this.getRtcHelperStatus()]);
+		return { policy: configSummary.desktopPolicy, configPath: this.paths.config, rtcHelper };
 	}
 
-	setDesktopPolicy(policy: unknown, options?: DesktopPolicySetOptions): DesktopPolicyResult {
-		const current = this.getDesktopPolicy();
+	async setDesktopPolicy(policy: unknown, options?: DesktopPolicySetOptions): Promise<DesktopPolicyResult> {
+		const current = await this.getDesktopPolicy();
 		const fail = (error: string): DesktopPolicyResult => ({ ok: false, policy: current.policy, error, rtcHelper: current.rtcHelper });
 		if (!isValidDesktopPolicy(policy)) return fail('Invalid desktop policy. Expected "off", "view", or "control".');
 		if (options?.confirmed !== true) return fail("Explicit local confirmation is required before changing the desktop capability policy.");
@@ -714,27 +974,32 @@ export class LocalNodeController {
 				config.rtcHelperPath = current.rtcHelper.binaryPath;
 			}
 			saveConfig(this.paths, config);
-			return { ok: true, policy, rtcHelper: this.getRtcHelperStatus() };
+			this.invalidateStatusCache();
+			return { ok: true, policy, rtcHelper: await this.getRtcHelperStatus() };
 		} catch (err) {
 			return fail(errorMessage(err));
 		}
 	}
 
-	getStatus(): LocalNodeStatus {
-		const runtime = this.resolveRuntime();
-		const spec = this.getServiceSpec(runtime);
-		const daemonPid = this.readDaemonPid();
-		const detectedPid = this.detectRunningPid(spec, daemonPid);
-		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
-		const desktop = this.getDesktopPolicy();
-		const serverUrl = this.readRegisteredServerUrl();
-		const nodeIdentity = readIdentitySummary(this.paths.identity, true);
-		const adminKeyFingerprint = readIdentitySummary(this.getClientIdentityPath(), false)?.fingerprint;
+	private async computeStatus(): Promise<LocalNodeStatus> {
+		const runtime = await this.resolveRuntime();
+		const spec = await this.getServiceSpec(runtime);
+		const [daemonPid, configSummary, nodeIdentity, adminIdentity, stopLocalNodeOnQuit, rtcHelper, installed] = await Promise.all([
+			this.readDaemonPid(),
+			this.readConfigSummary(),
+			readIdentitySummaryAsync(this.paths.identity, true),
+			readIdentitySummaryAsync(this.getClientIdentityPath(), false),
+			this.readStopLocalNodeOnQuitAsync(),
+			this.getRtcHelperStatus(),
+			this.isServiceInstalled(spec),
+		]);
+		const detectedPid = await this.detectRunningPid(spec, daemonPid);
+		const running = await this.isServiceRunning(spec, detectedPid);
+		const daemonState = running ? await this.readDaemonStateSummary(detectedPid) : {};
 		const effectiveStartError = this.lastStartError ?? (!runtime.runnable ? runtime.error : undefined);
-		const daemonState = running ? this.readDaemonStateSummary(detectedPid) : {};
 
 		return {
-			installed: this.isServiceInstalled(spec),
+			installed,
 			running,
 			...(detectedPid !== undefined && running ? { pid: detectedPid } : {}),
 			...daemonState,
@@ -743,24 +1008,50 @@ export class LocalNodeController {
 			...(spec.targetPath ? { servicePath: spec.targetPath } : {}),
 			lingerStatus: spec.lingerStatus,
 			...(spec.lingerGuidance ? { lingerGuidance: spec.lingerGuidance } : {}),
-			stopLocalNodeOnQuit: this.getStopLocalNodeOnQuit(),
-			desktopPolicy: desktop.policy,
-			...(serverUrl ? { serverUrl } : {}),
-			nodeRegistered: serverUrl !== undefined,
+			stopLocalNodeOnQuit,
+			desktopPolicy: configSummary.desktopPolicy,
+			...(configSummary.serverUrl ? { serverUrl: configSummary.serverUrl } : {}),
+			nodeRegistered: configSummary.serverUrl !== undefined,
 			...(nodeIdentity ? { nodePublicKey: nodeIdentity.publicKey, nodeFingerprint: nodeIdentity.fingerprint } : {}),
-			...(adminKeyFingerprint ? { adminKeyFingerprint } : {}),
+			...(adminIdentity ? { adminKeyFingerprint: adminIdentity.fingerprint } : {}),
 			...(runtime.runnable ? { binPath: runtime.binPath } : {}),
 			...(runtime.nodePath ? { nodePath: runtime.nodePath } : {}),
 			...(effectiveStartError && !running ? { startError: effectiveStartError } : {}),
-			rtcHelper: desktop.rtcHelper,
+			rtcHelper,
 		};
 	}
 
+	async getStatus(forceRefresh = false): Promise<LocalNodeStatus> {
+		if (!forceRefresh) {
+			if (this.statusCache && this.statusCacheTtlMs > 0 && this.now() < this.statusCache.expiresAt) {
+				return this.statusCache.value;
+			}
+			if (this.statusInFlight) return this.statusInFlight;
+		} else {
+			this.invalidateStatusCache();
+		}
+
+		const gen = this.statusCacheGen;
+		const promise = this.computeStatus()
+			.then((status) => {
+				if (this.statusCacheGen === gen && this.statusCacheTtlMs > 0) {
+					this.statusCache = { value: status, expiresAt: this.now() + this.statusCacheTtlMs };
+				}
+				return status;
+			})
+			.finally(() => {
+				if (this.statusInFlight === promise) this.statusInFlight = undefined;
+			});
+		this.statusInFlight = promise;
+		return promise;
+	}
+
 	/** Shared fail-closed daemon idle confirmation (`@pika/node/setup`, `COMPATIBILITY.md` §1.5). */
-	async confirmDaemonIdle(spec: LocalNodeServiceSpec = this.getServiceSpec(), knownPid?: number): Promise<DaemonIdleProbeResult> {
-		const daemonPid = knownPid ?? this.readDaemonPid();
-		const detectedPid = this.detectRunningPid(spec, daemonPid);
-		const running = detectedPid !== undefined || this.isServiceRunning(spec, daemonPid);
+	async confirmDaemonIdle(spec?: LocalNodeServiceSpec, knownPid?: number): Promise<DaemonIdleProbeResult> {
+		const resolvedSpec = spec ?? (await this.getServiceSpec());
+		const daemonPid = knownPid ?? (await this.readDaemonPid());
+		const detectedPid = await this.detectRunningPid(resolvedSpec, daemonPid);
+		const running = await this.isServiceRunning(resolvedSpec, detectedPid);
 		const res = await confirmDaemonIdle(this.paths, {
 			running,
 			knownRunningPid: detectedPid,
@@ -787,137 +1078,200 @@ export class LocalNodeController {
 		const idle = await this.confirmDaemonIdle(spec, runningPid);
 		if (idle.confirmedIdle) return null;
 		this.lastStartError = undefined;
-		return { ok: true, deferredRestart: true, deferredReason: idle.reason, status: this.getStatus(), spec };
+		return { ok: true, deferredRestart: true, deferredReason: idle.reason, status: await this.getStatus(true), spec };
 	}
 
-	private failStartAction(error: string, spec?: LocalNodeServiceSpec): LocalNodeActionResult {
+	private async failStartAction(error: string, spec?: LocalNodeServiceSpec): Promise<LocalNodeActionResult> {
 		this.lastStartError = error;
-		return { ok: false, error, status: this.getStatus(), ...(spec ? { spec } : {}) };
+		return { ok: false, error, status: await this.getStatus(true), ...(spec ? { spec } : {}) };
 	}
 
-	async installService(options: { dryRun?: boolean; forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
-		const runtime = this.resolveRuntime(true);
-		const spec = this.getServiceSpec(runtime);
-		if (options.dryRun) return { ok: true, status: this.getStatus(), spec };
+	private async installServiceLocked(
+		options: {
+			dryRun?: boolean;
+			forceRestart?: boolean;
+			preResolved?: { runtime: ResolvedLocalNodeRuntime; spec: LocalNodeServiceSpec };
+		} = {},
+	): Promise<LocalNodeActionResult> {
+		const runtime = options.preResolved?.runtime ?? (await this.resolveRuntime(true));
+		const spec = options.preResolved?.spec ?? (await this.getServiceSpec(runtime));
+		if (options.dryRun) return { ok: true, status: await this.getStatus(true), spec };
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
 
-		const runningPid = this.detectRunningPid(spec, this.readDaemonPid());
-		const deferred = await this.deferIfNotIdle(spec, runningPid !== undefined || this.isServiceRunning(spec, runningPid), runningPid, options.forceRestart);
+		const runningPid = await this.detectRunningPid(spec, await this.readDaemonPid());
+		const running = await this.isServiceRunning(spec, runningPid);
+		const deferred = await this.deferIfNotIdle(spec, running, runningPid, options.forceRestart);
 		if (deferred) return deferred;
 
 		try {
 			ensureDirs(this.paths);
+			await this.rotateDaemonLogIfNeeded();
 			if (spec.platform === "darwin" && spec.targetPath) {
-				writeServiceFile(spec.targetPath, spec.content);
-				this.reloadLaunchdService(spec.targetPath);
+				await writeServiceFile(spec.targetPath, spec.content);
+				await this.reloadLaunchdService(spec.targetPath);
 			} else if (spec.platform === "linux" && spec.targetPath) {
-				writeServiceFile(spec.targetPath, spec.content);
-				this.execFn("systemctl", ["--user", "daemon-reload"]);
-				this.execFn("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
+				await writeServiceFile(spec.targetPath, spec.content);
+				await this.execAsync("systemctl", ["--user", "daemon-reload"]);
+				await this.execAsync("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
 			} else if (spec.platform === "win32") {
-				this.execFn("schtasks", renderWindowsSchtasksArgs({ paths: this.paths, binPath: runtime.binPath, nodePath: runtime.nodePath }));
+				await this.execAsync("schtasks", renderWindowsSchtasksArgs({ paths: this.paths, binPath: runtime.binPath, nodePath: runtime.nodePath }));
 			}
 			this.lastStartError = undefined;
-			return { ok: true, status: this.getStatus(), spec };
+			return { ok: true, status: await this.getStatus(true), spec };
 		} catch (err) {
 			return this.failStartAction(errorMessage(err), spec);
 		}
 	}
 
-	async start(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
-		const runtime = this.resolveRuntime(true);
-		const spec = this.getServiceSpec(runtime);
+	installService(options: { dryRun?: boolean; forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+		return this.runLifecycleExclusive(() => this.installServiceLocked(options));
+	}
+
+	private async startLocked(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+		const runtime = await this.resolveRuntime(true);
+		const spec = await this.getServiceSpec(runtime);
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
 
 		try {
 			ensureDirs(this.paths);
-			const runningPid = this.detectRunningPid(spec, this.readDaemonPid());
-			const running = runningPid !== undefined || this.isServiceRunning(spec, runningPid);
+			const runningPid = await this.detectRunningPid(spec, await this.readDaemonPid());
+			const running = await this.isServiceRunning(spec, runningPid);
 			if ((spec.platform === "darwin" || spec.platform === "linux") && spec.targetPath) {
-				const needsRewrite = needsServiceFileRewrite(spec.targetPath, spec.content);
+				const needsRewrite = await needsServiceFileRewrite(spec.targetPath, spec.content);
 				if (needsRewrite) {
 					const deferred = await this.deferIfNotIdle(spec, running, runningPid, options.forceRestart);
 					if (deferred) return deferred;
-					writeServiceFile(spec.targetPath, spec.content);
-					if (spec.platform === "darwin") this.reloadLaunchdService(spec.targetPath);
-					else this.execFn("systemctl", ["--user", "daemon-reload"]);
+					await this.rotateDaemonLogIfNeeded();
+					await writeServiceFile(spec.targetPath, spec.content);
+					if (spec.platform === "darwin") await this.reloadLaunchdService(spec.targetPath);
+					else await this.execAsync("systemctl", ["--user", "daemon-reload"]);
 				} else if (spec.platform === "darwin") {
-					if (this.execFn("launchctl", ["load", "-w", spec.targetPath]) === undefined) {
+					if (!running || options.forceRestart) await this.rotateDaemonLogIfNeeded();
+					if ((await this.execAsync("launchctl", ["load", "-w", spec.targetPath])) === undefined) {
 						const uid = currentUid();
 						if (uid !== undefined) {
-							this.execFn("launchctl", ["bootstrap", `gui/${uid}`, spec.targetPath]);
-							if (!running || options.forceRestart) this.execFn("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
+							await this.execAsync("launchctl", ["bootstrap", `gui/${uid}`, spec.targetPath]);
+							if (!running || options.forceRestart) await this.execAsync("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`]);
 						}
 					} else {
-						this.execFn("launchctl", ["start", LAUNCHD_LABEL]);
+						await this.execAsync("launchctl", ["start", LAUNCHD_LABEL]);
 					}
+				} else if (!running || options.forceRestart) {
+					await this.rotateDaemonLogIfNeeded();
 				}
-				if (spec.platform === "linux") this.execFn("systemctl", ["--user", "start", SYSTEMD_UNIT_NAME]);
+				if (spec.platform === "linux") await this.execAsync("systemctl", ["--user", "start", SYSTEMD_UNIT_NAME]);
 			} else if (spec.platform === "win32") {
-				this.execFn("schtasks", ["/RUN", "/TN", WINDOWS_TASK_NAME]);
+				if (!running || options.forceRestart) await this.rotateDaemonLogIfNeeded();
+				await this.execAsync("schtasks", ["/RUN", "/TN", WINDOWS_TASK_NAME]);
 			}
 			this.lastStartError = undefined;
-			return { ok: true, status: this.getStatus(), spec };
+			return { ok: true, status: await this.getStatus(true), spec };
 		} catch (err) {
 			return this.failStartAction(errorMessage(err), spec);
 		}
 	}
 
-	async ensureRunning(
+	start(options: { forceRestart?: boolean } = {}): Promise<LocalNodeActionResult> {
+		return this.runLifecycleExclusive(() => this.startLocked(options));
+	}
+
+	private async ensureRunningLocked(
 		options: { requireRegistered?: boolean; expectedServerUrl?: string; forceRestart?: boolean } = {},
 	): Promise<LocalNodeActionResult> {
-		const registeredUrl = this.readRegisteredServerUrl();
+		const registeredUrl = await this.readRegisteredServerUrl();
 		if ((options.requireRegistered ?? true) && !registeredUrl) {
-			return { ok: false, error: "Local pika-node is not registered with a server yet.", status: this.getStatus() };
+			return { ok: false, error: "Local pika-node is not registered with a server yet.", status: await this.getStatus(true) };
 		}
 		if (options.expectedServerUrl && registeredUrl) {
 			const expected = options.expectedServerUrl.trim().replace(/\/+$/, "");
 			if (expected && registeredUrl !== expected) {
-				return { ok: false, error: `Local pika-node is registered to ${registeredUrl}, not ${expected}.`, status: this.getStatus() };
+				return { ok: false, error: `Local pika-node is registered to ${registeredUrl}, not ${expected}.`, status: await this.getStatus(true) };
 			}
 		}
 
-		const runtime = this.resolveRuntime(true);
-		const spec = this.getServiceSpec(runtime);
+		const runtime = await this.resolveRuntime(true);
+		const spec = await this.getServiceSpec(runtime);
 		if (spec.platform === "container") {
-			return { ok: false, error: "OS service supervision is unavailable in a container environment.", status: this.getStatus(), spec };
+			return { ok: false, error: "OS service supervision is unavailable in a container environment.", status: await this.getStatus(true), spec };
 		}
 		if (!runtime.runnable) return this.failStartAction(runtime.error ?? "Local pika-node runtime was not found.", spec);
 
-		const pid = this.readDaemonPid();
-		const running = this.isServiceRunning(spec, pid);
-		const configMatches = !spec.targetPath || !needsServiceFileRewrite(spec.targetPath, spec.content);
+		const daemonPid = await this.readDaemonPid();
+		const detectedPid = await this.detectRunningPid(spec, daemonPid);
+		const running = await this.isServiceRunning(spec, detectedPid);
+		const configMatches = !spec.targetPath || !(await needsServiceFileRewrite(spec.targetPath, spec.content));
 		if (running && configMatches) {
 			this.lastStartError = undefined;
-			return { ok: true, status: this.getStatus(), spec };
+			return { ok: true, status: await this.getStatus(true), spec };
 		}
-		const deferred = await this.deferIfNotIdle(spec, running, pid, options.forceRestart);
+		const deferred = await this.deferIfNotIdle(spec, running, detectedPid, options.forceRestart);
 		if (deferred) return deferred;
-		return this.installService({ forceRestart: options.forceRestart });
+		return this.installServiceLocked({ forceRestart: options.forceRestart, preResolved: { runtime, spec } });
 	}
 
-	stopSync(): LocalNodeActionResult {
-		const spec = this.getServiceSpec();
+	ensureRunning(
+		options: { requireRegistered?: boolean; expectedServerUrl?: string; forceRestart?: boolean } = {},
+	): Promise<LocalNodeActionResult> {
+		return this.runLifecycleExclusive(() => this.ensureRunningLocked(options));
+	}
+
+	private async stopLocked(): Promise<LocalNodeActionResult> {
+		const spec = await this.getServiceSpec();
 		try {
 			if (spec.platform === "darwin" && spec.targetPath) {
-				this.execFn("launchctl", ["unload", spec.targetPath]);
+				await this.execAsync("launchctl", ["unload", spec.targetPath]);
 				const uid = currentUid();
-				if (uid !== undefined && this.isServiceRunning(spec, this.readDaemonPid())) {
-					this.execFn("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				if (uid !== undefined) {
+					const detectedPid = await this.detectRunningPid(spec, await this.readDaemonPid());
+					if (await this.isServiceRunning(spec, detectedPid)) {
+						await this.execAsync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+					}
 				}
 			} else if (spec.platform === "linux") {
-				this.execFn("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]);
+				await this.execAsync("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]);
 			} else if (spec.platform === "win32") {
-				this.execFn("schtasks", ["/END", "/TN", WINDOWS_TASK_NAME]);
+				await this.execAsync("schtasks", ["/END", "/TN", WINDOWS_TASK_NAME]);
 			}
-			return { ok: true, status: this.getStatus(), spec };
+			return { ok: true, status: await this.getStatus(true), spec };
 		} catch (err) {
-			return { ok: false, error: errorMessage(err), status: this.getStatus(), spec };
+			return { ok: false, error: errorMessage(err), status: await this.getStatus(true), spec };
 		}
 	}
 
-	async stop(): Promise<LocalNodeActionResult> {
-		return this.stopSync();
+	stop(): Promise<LocalNodeActionResult> {
+		return this.runLifecycleExclusive(() => this.stopLocked());
+	}
+
+	/** Synchronous stop strictly for Electron's synchronous `will-quit` lifecycle hook. */
+	stopSync(): { ok: boolean; error?: string; spec: LocalNodeServiceSpec } {
+		const spec = buildServiceSpec({
+			paths: this.paths,
+			binPath: this.cachedRuntime?.value.binPath ?? this.opts.binPath ?? "pika-node",
+			nodePath: this.cachedRuntime?.value.nodePath ?? this.opts.nodePath,
+			homeDir: this.homeDir,
+			platform: this.platform,
+			env: this.env,
+			user: this.opts.user,
+			execFn: () => undefined,
+		});
+		try {
+			if (spec.platform === "darwin" && spec.targetPath) {
+				this.syncExecFn("launchctl", ["unload", spec.targetPath]);
+				const uid = currentUid();
+				if (uid !== undefined && this.isServiceRunningSync(spec, this.readDaemonPidSync())) {
+					this.syncExecFn("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`]);
+				}
+			} else if (spec.platform === "linux") {
+				this.syncExecFn("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]);
+			} else if (spec.platform === "win32") {
+				this.syncExecFn("schtasks", ["/END", "/TN", WINDOWS_TASK_NAME]);
+			}
+			this.invalidateStatusCache();
+			return { ok: true, spec };
+		} catch (err) {
+			this.invalidateStatusCache();
+			return { ok: false, error: errorMessage(err), spec };
+		}
 	}
 
 	handleAppQuit(): LocalQuitResult {
@@ -938,6 +1292,7 @@ export class LocalNodeController {
 				addedAt: Date.now(),
 				role: "admin",
 			});
+			this.invalidateStatusCache();
 			return { ok: true, fingerprint: entry.fingerprint, publicKey: entry.publicKey, label: entry.label, clientsPath: this.paths.db };
 		} catch (err) {
 			return { ok: false, clientsPath: this.paths.db, error: errorMessage(err) };
@@ -954,8 +1309,10 @@ export class LocalNodeController {
 		} catch {
 			return fail("Client public key is not a valid ECDSA P-256 SPKI key.");
 		}
-		const serverUrl = this.readRegisteredServerUrl();
-		const nodeIdentity = readIdentitySummary(this.paths.identity, true);
+		const [serverUrl, nodeIdentity] = await Promise.all([
+			this.readRegisteredServerUrl(),
+			readIdentitySummaryAsync(this.paths.identity, true),
+		]);
 		if (!serverUrl || !nodeIdentity) return fail("Local pika-node is not registered yet.");
 		try {
 			ensureDirs(this.paths);
@@ -967,6 +1324,7 @@ export class LocalNodeController {
 				addedAt: Date.now(),
 				role: "admin",
 			});
+			this.invalidateStatusCache();
 			return {
 				ok: true,
 				serverUrl,
@@ -1041,6 +1399,7 @@ export class LocalNodeController {
 			const config = loadConfig(this.paths);
 			config.server = { url: serverUrl, credential };
 			saveConfig(this.paths, config);
+			this.invalidateStatusCache();
 
 			return {
 				ok: true,
