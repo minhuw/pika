@@ -13,6 +13,7 @@
 			"!**/out",
 			"!**/target",
 			"!**/node_modules",
+			"!**/.wrangler",
 			"!**/test-results",
 			"!**/pnpm-lock.yaml",
 			"!**/apps/web/public",
