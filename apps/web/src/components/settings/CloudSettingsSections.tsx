@@ -5,10 +5,12 @@ import { CLOUD_MODELS_KEY } from "../../cloud/useCloudConversations";
 import { useApi } from "../../lib/api";
 import {
 	CLOUD_MCP_MAX_SERVERS,
+	CLOUD_PROVIDER_API_PROTOCOLS,
 	CloudApiClient,
 	type CloudMagpieSettingsResponse,
 	type CloudMcpServerInput,
 	type CloudMcpSettingsResponse,
+	type CloudProviderApiProtocol,
 	type CloudProviderConfigInput,
 	type CloudProvidersSettingsResponse,
 	validateCloudHttpsOrigin,
@@ -19,6 +21,19 @@ import { Icon, UI_ICON_STROKE } from "../icons";
 import { Callout, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
+
+const CLOUD_PROVIDER_API_ITEMS: readonly { value: CloudProviderApiProtocol; label: string }[] = [
+	{ value: "openai-completions", label: "OpenAI Completions" },
+	{ value: "anthropic-messages", label: "Anthropic Messages" },
+	{ value: "google-generative-ai", label: "Google Generative AI" },
+];
+
+function normalizeProviderApi(raw: string | undefined): CloudProviderApiProtocol {
+	return (CLOUD_PROVIDER_API_PROTOCOLS as readonly string[]).includes(raw ?? "")
+		? (raw as CloudProviderApiProtocol)
+		: "openai-completions";
+}
 
 export const CLOUD_MAGPIE_SETTINGS_KEY = ["settings", "magpie-cloud"] as const;
 export const CLOUD_PROVIDERS_SETTINGS_KEY = ["settings", "cloud-providers"] as const;
@@ -371,7 +386,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 			localKey: `srv:${p.id}`,
 			id: p.id,
 			name: p.name ?? p.id,
-			api: p.api ?? "openai-completions",
+			api: normalizeProviderApi(p.api),
 			baseUrl: p.baseUrl,
 			apiKey: "",
 			enabled: p.enabled,
@@ -458,12 +473,12 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				return;
 			}
 			seenIds.add(id);
-			const validated = validateCloudHttpsOrigin(row.baseUrl);
+			const validated = validateCloudHttpsOrigin(row.baseUrl, { allowPath: true });
 			if (!validated.ok) {
 				setFormError(`${row.name || id}: ${validated.error}`);
 				return;
 			}
-			const prevNorm = row.originalBaseUrl ? validateCloudHttpsOrigin(row.originalBaseUrl) : null;
+			const prevNorm = row.originalBaseUrl ? validateCloudHttpsOrigin(row.originalBaseUrl, { allowPath: true }) : null;
 			const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
 			const trimmedKey = row.apiKey.trim();
 			if ((!row.hasApiKey || originChanged) && !trimmedKey) {
@@ -585,7 +600,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 													setDirty(true);
 													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, baseUrl: e.target.value } : r)));
 												}}
-												placeholder="https://api.anthropic.com"
+												placeholder="https://api.openai.com/v1 or https://api.anthropic.com"
 												aria-label={`Provider Base URL ${idx + 1}`}
 												spellCheck={false}
 												data-cloud-provider-url={idx}
@@ -603,6 +618,36 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 												autoComplete="new-password"
 												data-cloud-provider-key={idx}
 											/>
+										</div>
+
+										<div className="flex flex-wrap items-center gap-2">
+											<span className="text-[11px] font-medium text-muted">API Protocol</span>
+											<Select
+												items={CLOUD_PROVIDER_API_ITEMS}
+												value={normalizeProviderApi(row.api)}
+												disabled={busy}
+												onValueChange={(next) => {
+													if (!next) return;
+													setDirty(true);
+													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, api: next } : r)));
+												}}
+											>
+												<SelectTrigger
+													size="sm"
+													aria-label={`API Protocol ${idx + 1}`}
+													data-cloud-provider-api={idx}
+													className="w-auto min-w-[180px]"
+												>
+													<SelectValue />
+												</SelectTrigger>
+												<SelectContent>
+													{CLOUD_PROVIDER_API_ITEMS.map((opt) => (
+														<SelectItem key={opt.value} value={opt.value} data-cloud-provider-api-option={opt.value}>
+															{opt.label}
+														</SelectItem>
+													))}
+												</SelectContent>
+											</Select>
 										</div>
 									</div>
 								))}
@@ -768,12 +813,12 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 				return;
 			}
 			seenIds.add(id);
-			const validated = validateCloudHttpsOrigin(row.url, { allowPath: true });
+			const validated = validateCloudHttpsOrigin(row.url, { allowPath: true, allowQuery: true });
 			if (!validated.ok) {
 				setFormError(`${row.name || id}: ${validated.error}`);
 				return;
 			}
-			const prevNorm = row.originalUrl ? validateCloudHttpsOrigin(row.originalUrl, { allowPath: true }) : null;
+			const prevNorm = row.originalUrl ? validateCloudHttpsOrigin(row.originalUrl, { allowPath: true, allowQuery: true }) : null;
 			const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
 			const trimmedToken = row.authToken.trim();
 			if (row.hasAuthToken && originChanged && !row.clearAuthToken && !trimmedToken) {

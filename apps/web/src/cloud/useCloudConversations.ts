@@ -17,8 +17,10 @@ import {
 	type CloudModelsResponse,
 	type CloudSseEvent,
 	type CloudTransportMode,
+	extractLiveStreamFromSnapshot,
 	generateCloudRequestId,
 	generateIdempotencyKey,
+	normalizeCloudMessageEntry,
 	triggerCloudExportDownload,
 } from "../lib/cloud";
 import { invalidateHealthOnDegradedStatus } from "../lib/relay";
@@ -118,21 +120,7 @@ function sortCloudConversations(items: readonly CloudConversationSummary[]): Clo
 }
 
 function normalizeSseMessageEntry(raw: unknown): CloudMessageEntry | null {
-	if (!raw || typeof raw !== "object") return null;
-	const rec = raw as Record<string, unknown>;
-	const id = typeof rec.id === "number" ? rec.id : typeof rec.entryNum === "number" ? rec.entryNum : NaN;
-	if (!Number.isSafeInteger(id)) return null;
-	return {
-		id,
-		...(typeof rec.entryId === "string" ? { entryId: rec.entryId } : {}),
-		type: typeof rec.type === "string" ? rec.type : "message",
-		...(rec.timestamp !== undefined ? { timestamp: rec.timestamp as string | number } : {}),
-		...(typeof rec.role === "string" ? { role: rec.role } : {}),
-		...(rec.message && typeof rec.message === "object" ? { message: rec.message as Record<string, unknown> } : {}),
-		...(typeof rec.summary === "string" ? { summary: rec.summary } : {}),
-		...(typeof rec.customType === "string" ? { customType: rec.customType } : {}),
-		...(rec.content !== undefined ? { content: rec.content } : {}),
-	};
+	return normalizeCloudMessageEntry(raw);
 }
 
 export interface UseCloudConversationsOptions {
@@ -204,10 +192,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	);
 
 	const drainMode = capabilities.has("drain") && !capabilities.has("messages");
+	const sseSupported = capabilities.has("sse");
 
 	const listQuery = useQuery({
 		queryKey: CLOUD_CONVERSATIONS_KEY,
-		queryFn: () => cloudApi.listConversations({ order: "updated", limit: 100 }),
+		queryFn: () => cloudApi.listConversations({ order: "updated", limit: 100, includeSealed: true }),
 		enabled,
 		staleTime: 15_000,
 	});
@@ -343,15 +332,20 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							: prev,
 					);
 				}
-				const rawEntries = Array.isArray(payload.entries) ? payload.entries : Array.isArray(payload.messages) ? payload.messages : [];
+				const rawEntries = Array.isArray(payload.items)
+					? payload.items
+					: Array.isArray(payload.entries)
+						? payload.entries
+						: Array.isArray(payload.messages)
+							? payload.messages
+							: [];
 				const normalized = rawEntries.map(normalizeSseMessageEntry).filter((item): item is CloudMessageEntry => item !== null);
 				if (normalized.length > 0) {
 					setMessages((prev) => mergeCloudMessages(prev, normalized));
 				}
-				const liveText = typeof payload.streamingText === "string" ? payload.streamingText : "";
-				const liveThinking = typeof payload.streamingThinking === "string" ? payload.streamingThinking : "";
-				if (liveText || liveThinking) {
-					setStreaming((prev) => ({ ...prev, text: liveText, thinking: liveThinking }));
+				const liveStream = extractLiveStreamFromSnapshot(payload);
+				if (liveStream.text || liveStream.thinking) {
+					setStreaming((prev) => ({ ...prev, text: liveStream.text, thinking: liveStream.thinking }));
 				}
 				return;
 			}
@@ -388,13 +382,20 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				const sub =
 					payload?.assistantMessageEvent && typeof payload.assistantMessageEvent === "object"
 						? (payload.assistantMessageEvent as Record<string, unknown>)
-						: payload;
-				const subType = typeof sub?.type === "string" ? sub.type : frame.event;
+						: undefined;
+				const deltaKind =
+					typeof payload?.kind === "string"
+						? payload.kind
+						: typeof sub?.type === "string"
+							? sub.type
+							: typeof payload?.type === "string" && payload.type !== "message_update"
+								? payload.type
+								: frame.event;
 				const delta = typeof sub?.delta === "string" ? sub.delta : typeof payload?.delta === "string" ? payload.delta : "";
 				if (delta) {
-					if (subType === "thinking_delta") {
+					if (deltaKind === "thinking_delta") {
 						setStreaming((prev) => ({ ...prev, thinking: prev.thinking + delta }));
-					} else if (subType === "text_delta" || subType === "delta" || subType === "message_update") {
+					} else if (deltaKind === "text_delta" || deltaKind === "delta") {
 						setStreaming((prev) => ({ ...prev, text: prev.text + delta }));
 					}
 				}
@@ -421,7 +422,13 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				return;
 			}
 
-			if (frame.event === "entry" || frame.event === "entry_append" || frame.event === "message" || frame.event === "message_end") {
+			if (
+				frame.event === "entry" ||
+				frame.event === "entry_append" ||
+				frame.event === "entry_appended" ||
+				frame.event === "message" ||
+				frame.event === "message_end"
+			) {
 				const entry = normalizeSseMessageEntry(payload?.entry ?? payload);
 				if (entry) {
 					setMessages((prev) => mergeCloudMessages(prev, [entry]));
@@ -487,7 +494,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		void hydrateConversation(selectedId, { incremental: false }).then(() => {
 			if (cancelled || selectedIdRef.current !== selectedId) return;
 			const sub = cloudApi.subscribeEvents(selectedId, {
-				sseSupported: capabilities.has("sse"),
+				sseSupported,
 				getAfterEntry: () => highestEntryId(messagesRef.current),
 				isActiveRun: () => isActiveCloudStatus(detailRef.current?.status),
 				onEvent: (frame) => handleSseEvent(selectedId, frame),
@@ -512,7 +519,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			subscriptionRef.current?.close();
 			subscriptionRef.current = null;
 		};
-	}, [capabilities, cloudApi, draftMode, enabled, handleSseEvent, hydrateConversation, selectedId]);
+	}, [cloudApi, draftMode, enabled, handleSseEvent, hydrateConversation, selectedId, sseSupported]);
 
 	// Multi-tab WS `cloud_conv_status` wakeup (RFC-010 §4.3.1–4.3.2).
 	useEffect(() => {

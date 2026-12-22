@@ -11,6 +11,7 @@ import {
 	estimateCloudMessageWireBytes,
 } from "../src/cloud/imageDownscaler";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
+import { useCloudConversations } from "../src/cloud/useCloudConversations";
 import {
 	CloudMagpieSettingsSection,
 	CloudMcpSettingsSection,
@@ -27,8 +28,10 @@ import {
 	createSseParser,
 	DEFAULT_CLOUD_TOOLS,
 	extractCloudSessionActiveError,
+	extractLiveStreamFromSnapshot,
 	isValidCloudRequestId,
 	mapCloudStatusToAgentRunState,
+	normalizeCloudMessageEntry,
 	toWellFormedString,
 	validateCloudHttpsOrigin,
 } from "../src/lib/cloud";
@@ -895,25 +898,230 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 		);
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
 
-		// Stage 4 Direct Cloud Providers
+		// Stage 4 Direct Cloud Providers (preserving URL paths like /v1 + selecting API protocol)
 		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
 		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-provider-add]")!));
-		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "anthropic" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, { target: { value: "https://api.anthropic.com" } });
-		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-ant-1" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "openrouter" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, { target: { value: "https://openrouter.ai/api/v1" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-or-1" } });
+		// Select anthropic-messages via API Protocol picker
+		const apiTrigger = document.querySelector("[data-cloud-provider-api='0']")!;
+		fireEvent.click(apiTrigger);
+		const anthropicOpt = await screen.findByRole("option", { name: "Anthropic Messages" });
+		fireEvent.pointerDown(anthropicOpt);
+		fireEvent.click(anthropicOpt);
+		await waitFor(() => expect(apiTrigger.textContent).toContain("Anthropic Messages"));
 		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
 		await waitFor(() =>
 			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-providers"))).toBe(true),
 		);
+		const providerPut = calls.find((c) => c.method === "PUT" && c.url.includes("cloud-providers"));
+		const providerBody = providerPut?.body as { providers?: Array<{ baseUrl: string; api: string }> } | undefined;
+		expect(providerBody?.providers?.[0]).toMatchObject({
+			baseUrl: "https://openrouter.ai/api/v1",
+			api: "anthropic-messages",
+		});
 
-		// Stage 4 Remote Cloud MCP Servers
+		// Stage 4 Remote Cloud MCP Servers (preserving query strings)
 		fireEvent.click(document.querySelector("[data-cloud-mcp-toggle]")!);
 		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-mcp-add]")!));
 		fireEvent.change(document.querySelector("[data-cloud-mcp-id='0']")!, { target: { value: "linear" } });
-		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, { target: { value: "https://mcp.linear.app/sse" } });
+		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, { target: { value: "https://mcp.linear.app/sse?profile=readonly" } });
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
 		await waitFor(() =>
 			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-mcp"))).toBe(true),
 		);
+		const mcpPut = calls.find((c) => c.method === "PUT" && c.url.includes("cloud-mcp"));
+		const mcpBody = mcpPut?.body as { servers?: Array<{ url: string }> } | undefined;
+		expect(mcpBody?.servers?.[0]?.url).toBe("https://mcp.linear.app/sse?profile=readonly");
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7. Verifier cross-layer contract parity (P0 #1/#2/#3/#7, P1 #1/#5)
+
+describe("RFC-010 verifier cross-layer contract parity", () => {
+	it("enforces URL validator parity (non-443 ports, internal suffixes, provider paths, MCP query strings)", async () => {
+		// Reject explicit non-443 ports; allow :443
+		expect(validateCloudHttpsOrigin("https://api.example.com:8443").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://api.example.com:443")).toEqual({
+			ok: true,
+			normalized: "https://api.example.com",
+			origin: "https://api.example.com",
+		});
+
+		// Reject all Rust cloud_auth.rs / Conv origin.ts private/internal host suffixes
+		for (const bad of [
+			"https://host.localdomain",
+			"https://host.arpa",
+			"https://host.lan",
+			"https://host.intranet",
+			"https://host.corp",
+			"https://host.home",
+			"https://host.local",
+			"https://host.internal",
+		]) {
+			expect(validateCloudHttpsOrigin(bad, { allowPath: true, allowQuery: true }).ok, bad).toBe(false);
+		}
+
+		// Preserve Direct Provider paths (/v1, /api/v1, /v1beta)
+		expect(validateCloudHttpsOrigin("https://api.openai.com/v1", { allowPath: true })).toEqual({
+			ok: true,
+			normalized: "https://api.openai.com/v1",
+			origin: "https://api.openai.com",
+		});
+		expect(validateCloudHttpsOrigin("https://generativelanguage.googleapis.com/v1beta/", { allowPath: true })).toEqual({
+			ok: true,
+			normalized: "https://generativelanguage.googleapis.com/v1beta",
+			origin: "https://generativelanguage.googleapis.com",
+		});
+
+		// Reject query params by default, allow & preserve query params with allowQuery, always reject fragments
+		expect(validateCloudHttpsOrigin("https://mcp.example.com/v1?a=1", { allowPath: true }).ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://mcp.example.com/v1?a=1", { allowPath: true, allowQuery: true })).toEqual({
+			ok: true,
+			normalized: "https://mcp.example.com/v1?a=1",
+			origin: "https://mcp.example.com",
+		});
+		expect(validateCloudHttpsOrigin("https://mcp.example.com/v1?a=1#frag", { allowPath: true, allowQuery: true }).ok).toBe(false);
+	});
+
+	it("normalizes POST /messages ok+numeric submissionId, GET /messages raw pi-durable entries+pagination, and live snapshot extraction", async () => {
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (init?.method === "POST" && url.includes("/messages")) {
+				return jsonResponse(200, { ok: true, submissionId: 99, requestId: "req_num_1", deduplicated: false, queued: true });
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, {
+					conversationId: "cc_raw",
+					entries: [
+						{ id: 1, kind: "pi.user", model: [{ role: "user", content: "Hello raw entry" }], createdAt: 1000 },
+						{
+							id: 2,
+							kind: "pi.assistant",
+							model: [{ role: "assistant", content: [{ type: "thinking", thinking: "Plan" }, { type: "text", text: "Raw reply" }] }],
+							createdAt: 2000,
+						},
+						{ id: 3, kind: "pi.tool-result", model: [{ role: "toolResult", toolName: "memory_read", content: "found" }], createdAt: 3000 },
+						{ id: 4, kind: "pi.compaction", data: { summary: "Compacted earlier turns" }, createdAt: 4000 },
+					],
+					hasMore: true,
+					nextCursor: 1,
+					order: "descending",
+				});
+			}
+			return jsonResponse(200, {});
+		};
+
+		const client = new CloudApiClient(new PikaApi("/", mockFetch));
+		const sent = await client.sendMessage("cc_raw", { requestId: "req_num_1", message: "Hi", delivery: "steer" });
+		expect(sent).toMatchObject({ accepted: true, ok: true, submissionId: "99", requestId: "req_num_1", queued: true, status: "queued" });
+
+		const page = await client.listMessages("cc_raw", { limit: 50 });
+		expect(page.hasMoreBefore).toBe(true);
+		expect(page.nextBeforeEntry).toBe(1);
+		expect(page.items).toHaveLength(4);
+		expect(page.items[0]).toMatchObject({ id: 1, type: "message", role: "user" });
+		expect(page.items[1]).toMatchObject({ id: 2, type: "message", role: "assistant" });
+		expect(page.items[2]).toMatchObject({ id: 3, type: "message", role: "toolResult" });
+		expect(page.items[3]).toMatchObject({ id: 4, type: "compaction", summary: "Compacted earlier turns" });
+
+		// Renders raw pi-durable entries directly in CloudConversationCanvas without blank output
+		const rawEntry: CloudMessageEntry = normalizeCloudMessageEntry({
+			id: 10,
+			kind: "pi.assistant",
+			model: [{ role: "assistant", content: [{ type: "text", text: "Rendered from pi-durable" }] }],
+		})!;
+		render(<CloudConversationCanvas ctrl={makeController({ messages: [rawEntry] })} />);
+		expect(screen.getByText("Rendered from pi-durable")).toBeTruthy();
+
+		// Extract live stream text/thinking from snapshot.live.generation.message.content fallback
+		expect(
+			extractLiveStreamFromSnapshot({
+				live: {
+					generation: {
+						message: {
+							content: [
+								{ type: "thinking", thinking: "Deep thought" },
+								{ type: "text", text: "Visible answer" },
+							],
+						},
+					},
+				},
+			}),
+		).toEqual({ text: "Visible answer", thinking: "Deep thought" });
+	});
+
+	it("passes includeSealed=true in useCloudConversations, routes SSE message_update kind=thinking_delta separately from text_delta, and ingests entry_appended", async () => {
+		const requestedUrls: string[] = [];
+		const sseBody = [
+			'event: snapshot\ndata: {"live":{"generation":{"message":{"content":[{"type":"thinking","thinking":"Init thought"},{"type":"text","text":"Init "}]}}}}\n\n',
+			'event: message_update\ndata: {"type":"message_update","kind":"thinking_delta","delta":" + more thought"}\n\n',
+			'event: message_update\ndata: {"type":"message_update","kind":"text_delta","delta":"text"}\n\n',
+			'event: message_update\ndata: {"type":"message_update","kind":"toolcall_start","delta":"should_not_leak"}\n\n',
+			'event: entry_appended\ndata: {"type":"entry_appended","entry":{"id":5,"kind":"pi.user","model":[{"role":"user","content":"Appended user entry"}]}}\n\n',
+			'event: idle_close\ndata: {}\n\n',
+		].join("");
+
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			requestedUrls.push(url);
+			if (url.includes("/cloud/conversations?") || url.endsWith("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_live", status: "running" })], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			if (url.includes("/events")) {
+				return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { conversationId: "cc_live", entries: [], hasMore: false, nextCursor: null, order: "descending" });
+			}
+			if (url.includes("/cloud/conversations/cc_live")) {
+				return jsonResponse(200, makeConversation({ id: "cc_live", status: "running" }));
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse", "memory", "web"]);
+		let latestCtrl: CloudConversationsController | undefined;
+		function Harness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_live",
+			});
+			latestCtrl = ctrl;
+			return (
+				<div>
+					<output data-testid="stream-text">{ctrl.streaming.text}</output>
+					<output data-testid="stream-thinking">{ctrl.streaming.thinking}</output>
+					<output data-testid="msg-count">{ctrl.messages.length}</output>
+				</div>
+			);
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<Harness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => {
+			expect(screen.getByTestId("msg-count").textContent).toBe("1");
+		});
+		// thinking_delta stayed in streaming.thinking and NEVER leaked into streaming.text; toolcall_start never leaked either!
+		expect(screen.getByTestId("stream-thinking").textContent).toBe("Init thought + more thought");
+		expect(screen.getByTestId("stream-text").textContent).toBe("Init text");
+		expect(latestCtrl?.messages[0]).toMatchObject({ id: 5, role: "user" });
+		// Verified P1 #1: listConversations explicitly requests includeSealed=true!
+		expect(requestedUrls.some((u) => u.includes("/api/v1/cloud/conversations?") && u.includes("includeSealed=true"))).toBe(true);
 	});
 });

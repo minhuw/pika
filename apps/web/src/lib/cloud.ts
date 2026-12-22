@@ -125,6 +125,9 @@ export interface CloudMessageEntry {
 	summary?: string;
 	customType?: string;
 	content?: unknown;
+	kind?: string;
+	model?: unknown[];
+	data?: Record<string, unknown>;
 	raw?: Record<string, unknown>;
 }
 
@@ -147,9 +150,12 @@ export interface SendCloudMessageRequest {
 
 export interface SendCloudMessageResult {
 	accepted: boolean;
+	ok?: boolean;
 	submissionId?: string;
 	requestId: string;
 	status?: CloudConversationStatus;
+	deduplicated?: boolean;
+	queued?: boolean;
 }
 
 export type CloudCommandRequest =
@@ -203,6 +209,14 @@ export interface PutCloudMagpieSettingsRequest {
 	baseUrl: string;
 	apiKey?: string;
 }
+
+export const CLOUD_PROVIDER_API_PROTOCOLS = [
+	"openai-completions",
+	"anthropic-messages",
+	"google-generative-ai",
+] as const;
+
+export type CloudProviderApiProtocol = (typeof CLOUD_PROVIDER_API_PROTOCOLS)[number];
 
 export interface CloudProviderConfigView {
 	id: string;
@@ -343,13 +357,26 @@ function isIpv4OrNumericHost(host: string): boolean {
 	return false;
 }
 
+const FORBIDDEN_CLOUD_HOST_SUFFIXES = [
+	".localhost",
+	".local",
+	".internal",
+	".localdomain",
+	".arpa",
+	".lan",
+	".intranet",
+	".corp",
+	".home",
+] as const;
+
 /**
  * Strict RFC-010 HTTPS public origin validator for `vault:magpie_cloud`, `vault:cloud_providers`, and `vault:cloud_mcp`.
- * Rejects `http://`, embedded credentials, IP literals, loopback, `.local`/`.internal`, and single-label hosts.
+ * Mirrors Rust `cloud_auth.rs` & Conv `origin.ts`: rejects `http://`, non-443 ports, embedded credentials, fragments,
+ * query params unless `allowQuery` is set, IP literals, loopback, private/internal suffixes, and single-label hosts.
  */
 export function validateCloudHttpsOrigin(
 	raw: string,
-	options?: { allowPath?: boolean },
+	options?: { allowPath?: boolean; allowQuery?: boolean },
 ): { ok: true; normalized: string; origin: string } | { ok: false; error: string } {
 	const trimmed = raw.trim();
 	if (!trimmed) return { ok: false, error: "URL is required." };
@@ -362,11 +389,17 @@ export function validateCloudHttpsOrigin(
 	if (parsed.protocol !== "https:") {
 		return { ok: false, error: "Cloud URLs must use https://." };
 	}
+	if (parsed.port && parsed.port !== "443") {
+		return { ok: false, error: "Cloud URLs must use the standard HTTPS port (443)." };
+	}
 	if (parsed.username || parsed.password) {
 		return { ok: false, error: "Cloud URLs must not embed credentials." };
 	}
-	if (parsed.search || parsed.hash) {
-		return { ok: false, error: "Cloud URLs must not contain query parameters or fragments." };
+	if (parsed.hash) {
+		return { ok: false, error: "Cloud URLs must not contain fragments." };
+	}
+	if (parsed.search && !options?.allowQuery) {
+		return { ok: false, error: "Cloud URLs must not contain query parameters." };
 	}
 	const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
 	if (!host) return { ok: false, error: "Cloud URL must include a hostname." };
@@ -376,14 +409,11 @@ export function validateCloudHttpsOrigin(
 	if (isIpv4OrNumericHost(host)) {
 		return { ok: false, error: "IP address literals are not allowed for Cloud URLs." };
 	}
-	if (
-		host === "localhost" ||
-		host.endsWith(".localhost") ||
-		host.endsWith(".local") ||
-		host.endsWith(".internal") ||
-		!host.includes(".")
-	) {
-		return { ok: false, error: "Cloud URL must use a public HTTPS domain (no localhost, .local, .internal, or single-label hosts)." };
+	if (host === "localhost" || FORBIDDEN_CLOUD_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix)) || !host.includes(".")) {
+		return {
+			ok: false,
+			error: "Cloud URL must use a public HTTPS domain (no localhost, private/local suffixes, or single-label hosts).",
+		};
 	}
 	const cleanPath = parsed.pathname.replace(/\/+$/, "");
 	if (!options?.allowPath) {
@@ -392,7 +422,8 @@ export function validateCloudHttpsOrigin(
 		}
 		return { ok: true, normalized: parsed.origin, origin: parsed.origin };
 	}
-	const normalized = `${parsed.origin}${cleanPath || ""}`;
+	const querySuffix = options?.allowQuery ? parsed.search : "";
+	const normalized = `${parsed.origin}${cleanPath || ""}${querySuffix}`;
 	return { ok: true, normalized, origin: parsed.origin };
 }
 
@@ -549,6 +580,143 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 		models: list,
 	}));
 	return { providers, models, ...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}) };
+}
+
+function mapPiDurableKindToRole(kind: string): CloudMessageEntry["role"] | undefined {
+	switch (kind) {
+		case "pi.user":
+			return "user";
+		case "pi.assistant":
+			return "assistant";
+		case "pi.tool-result":
+			return "toolResult";
+		case "pi.system":
+			return "system";
+		case "pi.custom":
+			return "custom";
+		default:
+			return undefined;
+	}
+}
+
+/**
+ * Normalizes both canonical Web message entries (`{ type: "message", message: { role, content } }`)
+ * and raw `pi-durable` `EntryRecord` shapes (`{ id, kind: "pi.user"|"pi.assistant"|"pi.tool-result"|"pi.compaction", model, data }`).
+ */
+export function normalizeCloudMessageEntry(raw: unknown): CloudMessageEntry | null {
+	if (!raw || typeof raw !== "object") return null;
+	const rec = raw as Record<string, unknown>;
+	const id = typeof rec.id === "number" ? rec.id : typeof rec.entryNum === "number" ? rec.entryNum : NaN;
+	if (!Number.isSafeInteger(id)) return null;
+
+	const kind = typeof rec.kind === "string" ? rec.kind : undefined;
+	const data = rec.data && typeof rec.data === "object" && !Array.isArray(rec.data) ? (rec.data as Record<string, unknown>) : undefined;
+	const modelArr = Array.isArray(rec.model) ? rec.model : undefined;
+	const firstModel =
+		modelArr && modelArr[0] && typeof modelArr[0] === "object" && !Array.isArray(modelArr[0])
+			? (modelArr[0] as Record<string, unknown>)
+			: undefined;
+
+	const type =
+		typeof rec.type === "string"
+			? rec.type
+			: kind === "pi.compaction"
+				? "compaction"
+				: kind === "pi.system"
+					? "system"
+					: kind === "pi.custom"
+						? "custom"
+						: "message";
+
+	const kindRole = kind ? mapPiDurableKindToRole(kind) : undefined;
+	const existingMessage =
+		rec.message && typeof rec.message === "object" && !Array.isArray(rec.message) ? (rec.message as Record<string, unknown>) : undefined;
+
+	let message: Record<string, unknown> | undefined = existingMessage;
+	if (!message && firstModel) {
+		message = {
+			...firstModel,
+			...(typeof firstModel.role === "string" ? {} : kindRole ? { role: kindRole } : {}),
+		};
+	} else if (!message && data && type === "message") {
+		const content = data.content ?? data.text ?? data.message;
+		if (content !== undefined) {
+			message = {
+				...(kindRole ? { role: kindRole } : typeof data.role === "string" ? { role: data.role } : {}),
+				content,
+				...(typeof data.toolName === "string" ? { toolName: data.toolName } : {}),
+				...(typeof data.isError === "boolean" ? { isError: data.isError } : {}),
+			};
+		}
+	}
+
+	const role =
+		(typeof rec.role === "string" ? rec.role : undefined) ??
+		(typeof message?.role === "string" ? message.role : undefined) ??
+		kindRole;
+
+	const summary =
+		typeof rec.summary === "string" ? rec.summary : typeof data?.summary === "string" ? data.summary : undefined;
+	const customType =
+		typeof rec.customType === "string" ? rec.customType : typeof data?.customType === "string" ? data.customType : undefined;
+	const timestamp =
+		rec.timestamp !== undefined
+			? (rec.timestamp as string | number)
+			: typeof rec.createdAt === "number"
+				? rec.createdAt
+				: undefined;
+	const content = rec.content !== undefined ? rec.content : message?.content ?? (data?.content ?? data?.text);
+
+	return {
+		id,
+		entryId: typeof rec.entryId === "string" ? rec.entryId : `e_${id}`,
+		type,
+		...(timestamp !== undefined ? { timestamp } : {}),
+		...(role ? { role } : {}),
+		...(message ? { message } : {}),
+		...(summary !== undefined ? { summary } : {}),
+		...(customType !== undefined ? { customType } : {}),
+		...(content !== undefined ? { content } : {}),
+		...(kind ? { kind } : {}),
+		...(modelArr ? { model: modelArr } : {}),
+		...(data ? { data } : {}),
+	};
+}
+
+/** Extracts in-flight streaming text & thinking from an SSE `snapshot` payload (canonical or raw `live.generation.message.content`). */
+export function extractLiveStreamFromSnapshot(payload: Record<string, unknown>): { text: string; thinking: string } {
+	let text = typeof payload.streamingText === "string" ? payload.streamingText : "";
+	let thinking = typeof payload.streamingThinking === "string" ? payload.streamingThinking : "";
+	if (text || thinking) return { text, thinking };
+
+	const live = payload.live && typeof payload.live === "object" ? (payload.live as Record<string, unknown>) : undefined;
+	const generation = live?.generation && typeof live.generation === "object" ? (live.generation as Record<string, unknown>) : undefined;
+	const message =
+		generation?.message && typeof generation.message === "object" ? (generation.message as Record<string, unknown>) : undefined;
+	const content = message?.content;
+	if (typeof content === "string") {
+		return { text: content, thinking: "" };
+	}
+	if (Array.isArray(content)) {
+		const textParts: string[] = [];
+		const thinkingParts: string[] = [];
+		for (const block of content) {
+			if (typeof block === "string") {
+				textParts.push(block);
+				continue;
+			}
+			if (!block || typeof block !== "object") continue;
+			const b = block as Record<string, unknown>;
+			if (b.type === "text" && typeof b.text === "string") textParts.push(b.text);
+			else if (b.type === "thinking") {
+				if (typeof b.thinking === "string") thinkingParts.push(b.thinking);
+				else if (typeof b.text === "string") thinkingParts.push(b.text);
+			}
+		}
+		text = textParts.join("");
+		thinking = thinkingParts.join("");
+	}
+	return { text, thinking };
 }
 
 function safeJsonParse(text: string): unknown {
@@ -753,11 +921,13 @@ export class CloudApiClient {
 	}
 
 	saveCloudProvidersSettings(body: PutCloudProvidersSettingsRequest): Promise<CloudProvidersSettingsResponse> {
+		const normalizedProviders: CloudProviderConfigInput[] = [];
 		for (const p of body.providers) {
-			const validated = validateCloudHttpsOrigin(p.baseUrl);
+			const validated = validateCloudHttpsOrigin(p.baseUrl, { allowPath: true });
 			if (!validated.ok) return Promise.reject(new Error(`${p.name || p.id}: ${validated.error}`));
+			normalizedProviders.push({ ...p, baseUrl: validated.normalized });
 		}
-		return this.sendJson("settings/cloud-providers", "PUT", body);
+		return this.sendJson("settings/cloud-providers", "PUT", { providers: normalizedProviders });
 	}
 
 	deleteCloudProvidersSettings(): Promise<CloudProvidersSettingsResponse> {
@@ -774,11 +944,13 @@ export class CloudApiClient {
 		if (body.servers.length > MAX_CLOUD_MCP_SERVERS) {
 			return Promise.reject(new Error(`At most ${MAX_CLOUD_MCP_SERVERS} remote Cloud MCP servers are allowed.`));
 		}
+		const normalizedServers: CloudMcpServerInput[] = [];
 		for (const server of body.servers) {
-			const validated = validateCloudHttpsOrigin(server.url, { allowPath: true });
+			const validated = validateCloudHttpsOrigin(server.url, { allowPath: true, allowQuery: true });
 			if (!validated.ok) return Promise.reject(new Error(`${server.name || server.id}: ${validated.error}`));
+			normalizedServers.push({ ...server, url: validated.normalized });
 		}
-		return this.sendJson("settings/cloud-mcp", "PUT", body);
+		return this.sendJson("settings/cloud-mcp", "PUT", { servers: normalizedServers });
 	}
 
 	deleteCloudMcpSettings(): Promise<CloudMcpSettingsResponse> {
@@ -799,12 +971,14 @@ export class CloudApiClient {
 		cursor?: string;
 		limit?: number;
 		includeArchived?: boolean;
+		includeSealed?: boolean;
 	}): Promise<CloudConversationsPage> {
 		const raw = await this.requestJson<{ items?: unknown[]; nextCursor?: string | null }>("cloud/conversations", {
 			order: params?.order,
 			cursor: params?.cursor,
 			limit: params?.limit,
-			...(params?.includeArchived ? { includeArchived: true } : {}),
+			...(params?.includeArchived !== undefined ? { includeArchived: params.includeArchived } : {}),
+			...(params?.includeSealed !== undefined ? { includeSealed: params.includeSealed } : {}),
 		});
 		return {
 			items: Array.isArray(raw?.items) ? raw.items.map(normalizeConversationSummary) : [],
@@ -902,23 +1076,52 @@ export class CloudApiClient {
 		if (params?.beforeEntry !== undefined && params?.afterEntry !== undefined) {
 			throw new Error("beforeEntry and afterEntry are mutually exclusive.");
 		}
-		const raw = await this.requestJson<CloudMessagesPage>(`cloud/conversations/${encodeURIComponent(id)}/messages`, {
+		const raw = await this.requestJson<Record<string, unknown>>(`cloud/conversations/${encodeURIComponent(id)}/messages`, {
 			...(params?.beforeEntry !== undefined ? { beforeEntry: params.beforeEntry } : {}),
 			...(params?.afterEntry !== undefined ? { afterEntry: params.afterEntry } : {}),
 			...(params?.limit !== undefined ? { limit: params.limit } : {}),
 		});
+		const rawList = Array.isArray(raw?.items) ? raw.items : Array.isArray(raw?.entries) ? raw.entries : [];
+		const items = rawList.map(normalizeCloudMessageEntry).filter((entry): entry is CloudMessageEntry => entry !== null);
+
+		const hasCanonicalBefore = raw?.hasMoreBefore !== undefined || raw?.nextBeforeEntry !== undefined;
+		const hasCanonicalAfter = raw?.hasMoreAfter !== undefined || raw?.nextAfterEntry !== undefined;
+		const fallbackCursor = typeof raw?.nextCursor === "number" ? raw.nextCursor : null;
+		const fallbackHasMore = Boolean(raw?.hasMore ?? fallbackCursor != null);
+		const lastItemId = items.length > 0 ? items[items.length - 1]!.id : null;
+		const isForwardPage =
+			params?.afterEntry !== undefined ||
+			(params?.beforeEntry === undefined &&
+				raw?.order === "ascending" &&
+				fallbackCursor != null &&
+				lastItemId != null &&
+				fallbackCursor >= lastItemId);
+
+		const nextBeforeEntry = hasCanonicalBefore
+			? (typeof raw?.nextBeforeEntry === "number" ? raw.nextBeforeEntry : null)
+			: !isForwardPage
+				? fallbackCursor
+				: null;
+		const nextAfterEntry = hasCanonicalAfter
+			? (typeof raw?.nextAfterEntry === "number" ? raw.nextAfterEntry : null)
+			: isForwardPage
+				? fallbackCursor
+				: null;
+		const hasMoreBefore = hasCanonicalBefore ? Boolean(raw?.hasMoreBefore ?? nextBeforeEntry != null) : !isForwardPage && fallbackHasMore;
+		const hasMoreAfter = hasCanonicalAfter ? Boolean(raw?.hasMoreAfter ?? nextAfterEntry != null) : isForwardPage && fallbackHasMore;
+
 		return {
-			items: Array.isArray(raw?.items) ? raw.items : [],
-			nextBeforeEntry: raw?.nextBeforeEntry ?? null,
-			nextAfterEntry: raw?.nextAfterEntry ?? null,
-			hasMoreBefore: Boolean(raw?.hasMoreBefore ?? raw?.nextBeforeEntry != null),
-			hasMoreAfter: Boolean(raw?.hasMoreAfter ?? raw?.nextAfterEntry != null),
+			items,
+			nextBeforeEntry,
+			nextAfterEntry,
+			hasMoreBefore,
+			hasMoreAfter,
 		};
 	}
 
-	sendMessage(id: string, body: SendCloudMessageRequest): Promise<SendCloudMessageResult> {
+	async sendMessage(id: string, body: SendCloudMessageRequest): Promise<SendCloudMessageResult> {
 		if (!isValidCloudRequestId(body.requestId)) {
-			return Promise.reject(new Error("Invalid requestId: must be 1–128 printable ASCII chars without reserved prefixes."));
+			throw new Error("Invalid requestId: must be 1–128 printable ASCII chars without reserved prefixes.");
 		}
 		const payload: SendCloudMessageRequest = {
 			requestId: body.requestId,
@@ -926,7 +1129,32 @@ export class CloudApiClient {
 			...(body.delivery ? { delivery: body.delivery } : {}),
 			...(body.images && body.images.length > 0 ? { images: body.images } : {}),
 		};
-		return this.sendJson(`cloud/conversations/${encodeURIComponent(id)}/messages`, "POST", payload);
+		const raw = await this.sendJson<Record<string, unknown>>(`cloud/conversations/${encodeURIComponent(id)}/messages`, "POST", payload);
+		const accepted = Boolean(raw?.accepted ?? raw?.ok ?? true);
+		const submissionId =
+			typeof raw?.submissionId === "string"
+				? raw.submissionId
+				: typeof raw?.submissionId === "number"
+					? String(raw.submissionId)
+					: undefined;
+		const queued = typeof raw?.queued === "boolean" ? raw.queued : undefined;
+		const status =
+			typeof raw?.status === "string"
+				? (raw.status as CloudConversationStatus)
+				: queued !== undefined
+					? queued
+						? "queued"
+						: "running"
+					: undefined;
+		return {
+			accepted,
+			...(typeof raw?.ok === "boolean" ? { ok: raw.ok } : {}),
+			...(submissionId !== undefined ? { submissionId } : {}),
+			requestId: typeof raw?.requestId === "string" ? raw.requestId : body.requestId,
+			...(status ? { status } : {}),
+			...(typeof raw?.deduplicated === "boolean" ? { deduplicated: raw.deduplicated } : {}),
+			...(queued !== undefined ? { queued } : {}),
+		};
 	}
 
 	sendCommand(id: string, command: CloudCommandRequest): Promise<CloudCommandResult> {

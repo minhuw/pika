@@ -54,6 +54,7 @@ import {
 	type CloudDeliveryMode,
 	type CloudMessageEntry,
 	DEFAULT_CLOUD_TOOLS,
+	normalizeCloudMessageEntry,
 } from "../lib/cloud";
 import { classifyImageContent } from "../lib/safe-image";
 import type { CloudCapability } from "../lib/types";
@@ -125,15 +126,17 @@ interface NormalizedBlock {
 	isError?: boolean;
 }
 
-function extractMessageRole(entry: CloudMessageEntry): string {
-	if (entry.type === "compaction") return "compaction";
+function extractMessageRole(rawEntry: CloudMessageEntry): string {
+	const entry = normalizeCloudMessageEntry(rawEntry) ?? rawEntry;
+	if (entry.type === "compaction" || entry.kind === "pi.compaction") return "compaction";
 	const nested = entry.message?.role;
 	if (typeof nested === "string") return nested;
 	if (typeof entry.role === "string") return entry.role;
 	return entry.type || "message";
 }
 
-function extractBlocks(entry: CloudMessageEntry): NormalizedBlock[] {
+function extractBlocks(rawEntry: CloudMessageEntry): NormalizedBlock[] {
+	const entry = normalizeCloudMessageEntry(rawEntry) ?? rawEntry;
 	const rawContent = entry.message?.content ?? entry.content;
 	if (typeof rawContent === "string") {
 		return rawContent ? [{ kind: "text", text: rawContent }] : [];
