@@ -437,7 +437,12 @@ pub(crate) mod wasm {
         let Ok(validated_base) = validate_cloud_provider_base_url(&dp.base_url) else {
             return Vec::new();
         };
-        let models_url = format!("{}/models", validated_base.trim_end_matches('/'));
+        let trimmed = validated_base.trim_end_matches('/');
+        let models_url = if dp.api == "anthropic-messages" && !trimmed.ends_with("/v1") {
+            format!("{trimmed}/v1/models")
+        } else {
+            format!("{trimmed}/models")
+        };
         let headers = Headers::new();
         match dp.api.as_str() {
             "anthropic-messages" => {

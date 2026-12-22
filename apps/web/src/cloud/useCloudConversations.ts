@@ -347,6 +347,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				if (liveStream.text || liveStream.thinking) {
 					setStreaming((prev) => ({ ...prev, text: liveStream.text, thinking: liveStream.thinking }));
 				}
+				if (typeof payload.compacting === "boolean") {
+					setCompacting(payload.compacting);
+				}
 				return;
 			}
 
