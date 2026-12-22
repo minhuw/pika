@@ -1,0 +1,135 @@
+// Programmable mock `pika-edge` Service Binding worker for `workers/pika-conv` tests.
+
+/** @type {Array<{ method: string; url: string; headers: Record<string, string>; body: string }>} */
+let requests = [];
+
+/** @type {Record<string, unknown>} */
+let state = {
+	configResponse: null,
+	configResponses: [],
+	metaResponse: null,
+	ingestBatchResponses: [],
+	ingestBatchDefault: null,
+	stageLineResponses: [],
+	stageLineDefault: null,
+	memoryReadResponse: null,
+	memorySaveResponse: null,
+};
+
+function resetState() {
+	requests = [];
+	state = {
+		configResponse: null,
+		configResponses: [],
+		metaResponse: null,
+		ingestBatchResponses: [],
+		ingestBatchDefault: null,
+		stageLineResponses: [],
+		stageLineDefault: null,
+		memoryReadResponse: null,
+		memorySaveResponse: null,
+	};
+}
+
+function makeResponse(spec, fallbackStatus = 200, fallbackBody = { ok: true }) {
+	if (!spec) {
+		return new Response(JSON.stringify(fallbackBody), {
+			status: fallbackStatus,
+			headers: { "content-type": "application/json", "cache-control": "no-store" },
+		});
+	}
+	const status = typeof spec.status === "number" ? spec.status : fallbackStatus;
+	const headers = {
+		"content-type": "application/json",
+		"cache-control": "no-store",
+		...(spec.headers ?? {}),
+	};
+	const body = typeof spec.body === "string" ? spec.body : JSON.stringify(spec.body ?? fallbackBody);
+	return new Response(body, { status, headers });
+}
+
+export default {
+	async fetch(request) {
+		const url = new URL(request.url);
+		if (url.pathname === "/__test/reset") {
+			resetState();
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (url.pathname === "/__test/configure") {
+			const patch = await request.json();
+			Object.assign(state, patch);
+			return new Response(JSON.stringify({ ok: true }), {
+				headers: { "content-type": "application/json" },
+			});
+		}
+		if (url.pathname === "/__test/requests") {
+			return new Response(JSON.stringify({ requests }), {
+				headers: { "content-type": "application/json" },
+			});
+		}
+
+		const headers = {};
+		request.headers.forEach((v, k) => {
+			headers[k] = v;
+		});
+		const body = request.method === "GET" || request.method === "HEAD" ? "" : await request.text();
+		requests.push({ method: request.method, url: request.url, headers, body });
+
+		if (url.pathname.endsWith("/__internal/cloud-conv/config")) {
+			const next = state.configResponses.length > 0 ? state.configResponses.shift() : state.configResponse;
+			return makeResponse(next, 200, { ok: true });
+		}
+		if (url.pathname.includes("/__internal/cloud-conv/meta/")) {
+			return makeResponse(state.metaResponse, 200, { ok: true });
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/ingest/stage-line")) {
+			const next = state.stageLineResponses.length > 0 ? state.stageLineResponses.shift() : state.stageLineDefault;
+			if (next) return makeResponse(next, 200);
+			const bytes = new TextEncoder().encode(body.endsWith("\n") ? body : `${body}\n`);
+			const digest = await crypto.subtle.digest("SHA-256", bytes);
+			const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+			return makeResponse(
+				{
+					status: 200,
+					body: {
+						stagedKey: `u/default/staging/${crypto.randomUUID()}`,
+						rawBytes: bytes.byteLength,
+						wireBytes: bytes.byteLength,
+						sha256,
+					},
+				},
+				200,
+			);
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/ingest/batch")) {
+			const next =
+				state.ingestBatchResponses.length > 0 ? state.ingestBatchResponses.shift() : state.ingestBatchDefault;
+			if (next) return makeResponse(next, 200);
+			const parsed = JSON.parse(body || "{}");
+			const streams = {};
+			for (const s of parsed.streams ?? []) {
+				let add = 0;
+				for (const line of s.lines ?? []) {
+					add += new TextEncoder().encode(line).byteLength + 1;
+				}
+				for (const st of s.stagedLines ?? []) {
+					add += st.rawBytes ?? 0;
+				}
+				streams[s.key] = { length: (s.offset ?? 0) + add };
+			}
+			return makeResponse({ status: 200, body: { streams, missingBlobs: [] } }, 200);
+		}
+		if (url.pathname.endsWith("/__internal/cloud-conv/memory")) {
+			if (request.method === "GET") {
+				return makeResponse(state.memoryReadResponse, 200, { notes: [] });
+			}
+			return makeResponse(state.memorySaveResponse, 200, { noteId: "mem_1", created: true });
+		}
+		return new Response(JSON.stringify({ error: "not_found", path: url.pathname }), {
+			status: 404,
+			headers: { "content-type": "application/json" },
+		});
+	},
+};

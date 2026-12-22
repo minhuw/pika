@@ -1,0 +1,38 @@
+name = "pika-conv"
+main = "src/index.ts"
+compatibility_date = "2026-10-01"
+compatibility_flags = [
+	"nodejs_compat",
+	"global_fetch_strictly_public",
+	"fetch_redirect_error",
+	"enable_request_signal",
+]
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+
+[[durable_objects.bindings]]
+name = "CONVERSATION_DO"
+class_name = "ConversationDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ConversationDO"]
+
+[[services]]
+binding = "PIKA_EDGE"
+service = "pika-edge"
+
+[limits]
+cpu_ms = 300000
+
+[vars]
+PIKA_BASE_PATH = ""
+PIKA_CONV_MAX_DB_BYTES = "805306368"

@@ -1,0 +1,531 @@
+import type { Context } from "@earendil-works/chord/context";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type {
+	Conversation,
+	ConversationView,
+	ConversationWatch,
+	EntryRecord,
+	LiveState,
+} from "@earendil-works/pi-durable";
+import { utf8ByteLength } from "./auth.ts";
+import {
+	SSE_IDLE_CLOSE_MS,
+	SSE_MAX_DO_BUFFER_BYTES,
+	SSE_MAX_SNAPSHOT_BYTES,
+	SSE_MAX_SUBSCRIBER_QUEUE_BYTES,
+	SSE_MAX_SUBSCRIBERS,
+} from "./types.ts";
+
+const textEncoder = new TextEncoder();
+
+interface SseSubscriber {
+	id: number;
+	controller: ReadableStreamDefaultController<Uint8Array>;
+	queuedBytes: number;
+	closed: boolean;
+	afterEntry?: number;
+	cleanupAbort?: () => void;
+}
+
+interface PreviousLiveSnapshot {
+	running: boolean;
+	textLenByIndex: Map<number, number>;
+	thinkingLenByIndex: Map<number, number>;
+	toolCallSeen: Set<number>;
+	toolStatusByCallId: Map<string, string>;
+	lastEntryId: number;
+	messageId: string;
+}
+
+function formatSseFrame(event: string, data: unknown): Uint8Array {
+	const serialized = JSON.stringify(data);
+	return textEncoder.encode(`event: ${event}\ndata: ${serialized}\n\n`);
+}
+
+function extractLiveState(view: ConversationView): LiveState {
+	const doc = view.docs["pi.live"];
+	return (doc && typeof doc === "object" ? doc : {}) as LiveState;
+}
+
+function computeStatusFromView(view: ConversationView, sealed: boolean): string {
+	if (sealed) return "idle";
+	const live = extractLiveState(view);
+	if (live.run !== undefined) return "running";
+	const inbox = view.docs["pi.inbox"] as { items?: unknown[] } | undefined;
+	if (Array.isArray(inbox?.items) && inbox.items.length > 0) return "queued";
+	if (live.runFailure !== undefined) {
+		return live.runFailure.reason === "aborted" ? "interrupted" : "error";
+	}
+	return "idle";
+}
+
+/**
+ * Manages ONE shared DO-level `conversation.watch(chordCtx, { min: 10, max: 20 })` fanning out
+ * to `<= 8` SSE subscribers with strict memory caps (`<= 192 KiB` initial snapshot, `<= 256 KiB`
+ * per-subscriber queue, `<= 2 MiB` per-DO buffer), `resync_required` on slow subscribers or
+ * oversized updates, and `15 s` `idle_close` for DO hibernation (RFC-010 §4.3.2).
+ */
+export class CloudSseHub {
+	readonly #conversationId: string;
+	#idleCloseMs: number;
+	#subscribers = new Map<number, SseSubscriber>();
+	#nextSubId = 1;
+	#totalBufferedBytes = 0;
+	#watch: ConversationWatch | undefined;
+	#watchOpening: Promise<ConversationWatch> | undefined;
+	#prev: PreviousLiveSnapshot | undefined;
+	#idleTimer: ReturnType<typeof setTimeout> | undefined;
+	#sealedGetter: () => boolean;
+	#disposed = false;
+
+	constructor(conversationId: string, sealedGetter: () => boolean, idleCloseMs = SSE_IDLE_CLOSE_MS) {
+		this.#conversationId = conversationId;
+		this.#sealedGetter = sealedGetter;
+		this.#idleCloseMs = idleCloseMs;
+	}
+
+	get subscriberCount(): number {
+		return this.#subscribers.size;
+	}
+
+	get hasActiveWatch(): boolean {
+		return this.#watch !== undefined;
+	}
+
+	setIdleCloseMs(ms: number): void {
+		this.#idleCloseMs = ms;
+	}
+
+	async subscribe(
+		conversation: Conversation,
+		chordCtx: Context,
+		opts: { afterEntry?: number; signal?: AbortSignal },
+	): Promise<Response> {
+		if (this.#disposed) {
+			return new Response(JSON.stringify({ error: "conversation_closing" }), {
+				status: 503,
+				headers: { "content-type": "application/json", "cache-control": "no-store" },
+			});
+		}
+		if (this.#subscribers.size >= SSE_MAX_SUBSCRIBERS) {
+			return new Response(JSON.stringify({ error: "too_many_sse_subscribers" }), {
+				status: 429,
+				headers: { "content-type": "application/json", "cache-control": "no-store" },
+			});
+		}
+
+		const watch = await this.#ensureWatch(conversation, chordCtx);
+		const initialView = watch.value;
+		const subId = this.#nextSubId++;
+
+		let sub!: SseSubscriber;
+		const stream = new ReadableStream<Uint8Array>({
+			start: (controller) => {
+				sub = {
+					id: subId,
+					controller,
+					queuedBytes: 0,
+					closed: false,
+					afterEntry: opts.afterEntry,
+				};
+				this.#subscribers.set(subId, sub);
+
+				if (opts.signal) {
+					const onAbort = () => this.#removeSubscriber(subId);
+					if (opts.signal.aborted) {
+						this.#removeSubscriber(subId);
+						return;
+					}
+					opts.signal.addEventListener("abort", onAbort, { once: true });
+					sub.cleanupAbort = () => opts.signal?.removeEventListener("abort", onAbort);
+				}
+
+				// Emit initial `event: snapshot` capped at <= 192 KiB!
+				const snapshotPayload = this.#buildBoundedSnapshot(initialView, opts.afterEntry);
+				this.#enqueueFrame(sub, "snapshot", snapshotPayload);
+
+				const status = computeStatusFromView(initialView, this.#sealedGetter());
+				if (status === "idle") {
+					this.#armIdleCloseTimer();
+				} else {
+					this.#clearIdleCloseTimer();
+				}
+			},
+			pull: () => {
+				// Credit back queued bytes as consumer drains the stream
+				if (sub && !sub.closed && sub.queuedBytes > 0) {
+					this.#totalBufferedBytes = Math.max(0, this.#totalBufferedBytes - sub.queuedBytes);
+					sub.queuedBytes = 0;
+				}
+			},
+			cancel: () => {
+				this.#removeSubscriber(subId);
+			},
+		});
+
+		return new Response(stream, {
+			status: 200,
+			headers: {
+				"content-type": "text/event-stream; charset=utf-8",
+				"cache-control": "no-cache, no-store",
+				connection: "keep-alive",
+				"x-accel-buffering": "no",
+			},
+		});
+	}
+
+	async closeAll(reason?: string): Promise<void> {
+		this.#disposed = true;
+		this.#clearIdleCloseTimer();
+		for (const sub of [...this.#subscribers.values()]) {
+			if (reason && !sub.closed) {
+				try {
+					sub.controller.enqueue(formatSseFrame(reason, { conversationId: this.#conversationId }));
+				} catch {
+					// ignore closed stream
+				}
+			}
+			this.#removeSubscriber(sub.id);
+		}
+		await this.#stopWatch();
+	}
+
+	async #ensureWatch(conversation: Conversation, chordCtx: Context): Promise<ConversationWatch> {
+		if (this.#watch) return this.#watch;
+		if (this.#watchOpening) return this.#watchOpening;
+
+		this.#watchOpening = (async () => {
+			const watch = await conversation.watch(chordCtx, { min: 10, max: 20 });
+			this.#watch = watch;
+			this.#prev = this.#captureLiveSnapshot(watch.value);
+			watch.start(async (call) => {
+				if (call.kind === "failed") {
+					this.#broadcastResync("watch_failed");
+					return;
+				}
+				this.#handleViewUpdate(call.value, call.ops.length > 0 && call.ops[0]?.[0] === "r");
+			});
+			return watch;
+		})().finally(() => {
+			this.#watchOpening = undefined;
+		});
+
+		return this.#watchOpening;
+	}
+
+	async #stopWatch(): Promise<void> {
+		const w = this.#watch;
+		this.#watch = undefined;
+		this.#prev = undefined;
+		if (w) {
+			await w.stop().catch(() => {});
+		}
+	}
+
+	#buildBoundedSnapshot(view: ConversationView, afterEntry?: number): Record<string, unknown> {
+		const status = computeStatusFromView(view, this.#sealedGetter());
+		const live = extractLiveState(view);
+		const filteredEntries =
+			afterEntry !== undefined
+				? view.entries.filter((e) => Number(e.id) > afterEntry)
+				: view.entries;
+		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
+
+		const full = {
+			conversationId: this.#conversationId,
+			status,
+			sealed: this.#sealedGetter(),
+			lastEntryId,
+			before: view.before ?? null,
+			entries: filteredEntries,
+			live,
+			usage: view.docs["pi.usage"] ?? null,
+			snapshotTruncated: false,
+		};
+
+		if (utf8ByteLength(JSON.stringify(full)) <= SSE_MAX_SNAPSHOT_BYTES) {
+			return full;
+		}
+
+		// Exceeds 192 KiB -> emit compact metadata snapshot with `snapshotTruncated: true`!
+		return {
+			conversationId: this.#conversationId,
+			status,
+			sealed: this.#sealedGetter(),
+			lastEntryId,
+			before: view.before ?? null,
+			entries: [],
+			live: {
+				run: live.run,
+				runFailure: live.runFailure,
+				compactions: live.compactions,
+			},
+			usage: view.docs["pi.usage"] ?? null,
+			snapshotTruncated: true,
+		};
+	}
+
+	#captureLiveSnapshot(view: ConversationView): PreviousLiveSnapshot {
+		const live = extractLiveState(view);
+		const textLenByIndex = new Map<number, number>();
+		const thinkingLenByIndex = new Map<number, number>();
+		const toolCallSeen = new Set<number>();
+		const toolStatusByCallId = new Map<string, string>();
+
+		const msg = live.generation?.message as AssistantMessage | undefined;
+		if (msg && Array.isArray(msg.content)) {
+			msg.content.forEach((block, idx) => {
+				if (block.type === "text") textLenByIndex.set(idx, block.text.length);
+				else if (block.type === "thinking") thinkingLenByIndex.set(idx, block.thinking.length);
+				else if (block.type === "toolCall") toolCallSeen.add(idx);
+			});
+		}
+		if (Array.isArray(live.tools)) {
+			for (const slot of live.tools) {
+				toolStatusByCallId.set(slot.callId, slot.status);
+			}
+		}
+		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
+		const messageId = live.run ? `run_${live.run.taskId}_a${live.generation?.attempt ?? 1}` : "msg";
+		return {
+			running: live.run !== undefined,
+			textLenByIndex,
+			thinkingLenByIndex,
+			toolCallSeen,
+			toolStatusByCallId,
+			lastEntryId,
+			messageId,
+		};
+	}
+
+	#handleViewUpdate(view: ConversationView, isRootReplacement: boolean): void {
+		if (this.#subscribers.size === 0) return;
+
+		if (isRootReplacement && utf8ByteLength(JSON.stringify(view)) > SSE_MAX_SUBSCRIBER_QUEUE_BYTES) {
+			this.#broadcastResync("oversized_root_replacement");
+			return;
+		}
+
+		const prev = this.#prev ?? this.#captureLiveSnapshot(view);
+		const live = extractLiveState(view);
+		const isRunning = live.run !== undefined;
+		const agentId = this.#conversationId;
+
+		// 1. Run start transition
+		if (!prev.running && isRunning) {
+			this.#broadcast("agent_start", { type: "agent_start", agentId });
+		}
+
+		// 2. Streaming partial deltas (matching `packages/pika-node/src/agent-host.ts` event names)
+		const partial = live.generation?.message as AssistantMessage | undefined;
+		const messageId = live.run ? `run_${live.run.taskId}_a${live.generation?.attempt ?? 1}` : prev.messageId;
+		if (partial && Array.isArray(partial.content)) {
+			if (prev.messageId !== messageId) {
+				prev.textLenByIndex.clear();
+				prev.thinkingLenByIndex.clear();
+				prev.toolCallSeen.clear();
+				this.#broadcast("message_start", { type: "message_start", agentId, message: { role: "assistant" } });
+			}
+			partial.content.forEach((block, contentIndex) => {
+				if (block.type === "text") {
+					const oldLen = prev.textLenByIndex.get(contentIndex) ?? 0;
+					if (block.text.length > oldLen) {
+						const delta = block.text.slice(oldLen);
+						this.#broadcast("message_update", {
+							type: "message_update",
+							agentId,
+							messageId,
+							contentIndex,
+							kind: "text_delta",
+							delta,
+						});
+					}
+				} else if (block.type === "thinking") {
+					const oldLen = prev.thinkingLenByIndex.get(contentIndex) ?? 0;
+					if (block.thinking.length > oldLen) {
+						const delta = block.thinking.slice(oldLen);
+						this.#broadcast("message_update", {
+							type: "message_update",
+							agentId,
+							messageId,
+							contentIndex,
+							kind: "thinking_delta",
+							delta,
+						});
+					}
+				} else if (block.type === "toolCall" && !prev.toolCallSeen.has(contentIndex)) {
+					this.#broadcast("message_update", {
+						type: "message_update",
+						agentId,
+						messageId,
+						contentIndex,
+						kind: "toolcall_start",
+						delta: "",
+						toolName: block.name.slice(0, 128),
+					});
+				}
+			});
+		}
+
+		// 3. Tool slot transitions
+		if (Array.isArray(live.tools)) {
+			for (const slot of live.tools) {
+				const oldStatus = prev.toolStatusByCallId.get(slot.callId);
+				if (oldStatus !== slot.status) {
+					if (slot.status === "running") {
+						this.#broadcast("tool_execution_start", {
+							type: "tool_execution_start",
+							agentId,
+							toolCallId: slot.callId,
+							toolName: slot.name.slice(0, 256),
+						});
+					} else if (slot.status === "done") {
+						this.#broadcast("tool_execution_end", {
+							type: "tool_execution_end",
+							agentId,
+							toolCallId: slot.callId,
+							toolName: slot.name.slice(0, 256),
+						});
+					} else if (oldStatus !== undefined) {
+						this.#broadcast("tool_execution_update", {
+							type: "tool_execution_update",
+							agentId,
+							toolCallId: slot.callId,
+							toolName: slot.name.slice(0, 256),
+						});
+					}
+				}
+			}
+		}
+
+		// 4. Newly appended committed entries
+		const newEntries: EntryRecord[] = view.entries.filter((e) => Number(e.id) > prev.lastEntryId);
+		for (const entry of newEntries) {
+			if (entry.kind === "pi.assistant") {
+				this.#broadcast("message_end", { type: "message_end", agentId, message: { role: "assistant" } });
+			}
+			this.#broadcast("entry_appended", { type: "entry_appended", agentId, entry });
+		}
+
+		// 5. Run end / settled transition
+		const status = computeStatusFromView(view, this.#sealedGetter());
+		if (prev.running && !isRunning) {
+			const aborted = live.runFailure?.reason === "aborted";
+			this.#broadcast("agent_end", { type: "agent_end", agentId, aborted });
+			this.#broadcast("agent_settled", { type: "agent_settled", agentId, aborted });
+		}
+		this.#broadcast("status", {
+			type: "status",
+			conversationId: this.#conversationId,
+			status,
+			sealed: this.#sealedGetter(),
+			lastError: live.runFailure?.detail ?? null,
+		});
+
+		this.#prev = this.#captureLiveSnapshot(view);
+
+		// 6. Idle close timer management
+		if (status === "idle") {
+			this.#armIdleCloseTimer();
+		} else {
+			this.#clearIdleCloseTimer();
+		}
+	}
+
+	#broadcast(event: string, data: unknown): void {
+		const frame = formatSseFrame(event, data);
+		if (frame.byteLength > SSE_MAX_SUBSCRIBER_QUEUE_BYTES) {
+			this.#broadcastResync("oversized_update");
+			return;
+		}
+		for (const sub of [...this.#subscribers.values()]) {
+			this.#enqueueRawFrame(sub, frame);
+		}
+	}
+
+	#broadcastResync(reason: string): void {
+		for (const sub of [...this.#subscribers.values()]) {
+			this.#sendResyncAndClose(sub, reason);
+		}
+	}
+
+	#enqueueFrame(sub: SseSubscriber, event: string, data: unknown): void {
+		const frame = formatSseFrame(event, data);
+		this.#enqueueRawFrame(sub, frame);
+	}
+
+	#enqueueRawFrame(sub: SseSubscriber, frame: Uint8Array): void {
+		if (sub.closed) return;
+		if (
+			sub.queuedBytes + frame.byteLength > SSE_MAX_SUBSCRIBER_QUEUE_BYTES ||
+			this.#totalBufferedBytes + frame.byteLength > SSE_MAX_DO_BUFFER_BYTES
+		) {
+			this.#sendResyncAndClose(sub, "subscriber_queue_overflow");
+			return;
+		}
+		try {
+			sub.controller.enqueue(frame);
+			sub.queuedBytes += frame.byteLength;
+			this.#totalBufferedBytes += frame.byteLength;
+		} catch {
+			this.#removeSubscriber(sub.id);
+		}
+	}
+
+	#sendResyncAndClose(sub: SseSubscriber, reason: string): void {
+		if (sub.closed) return;
+		try {
+			sub.controller.enqueue(
+				formatSseFrame("resync_required", { conversationId: this.#conversationId, reason }),
+			);
+		} catch {
+			// ignore
+		}
+		this.#removeSubscriber(sub.id);
+	}
+
+	#removeSubscriber(subId: number): void {
+		const sub = this.#subscribers.get(subId);
+		if (!sub) return;
+		this.#subscribers.delete(subId);
+		sub.closed = true;
+		sub.cleanupAbort?.();
+		this.#totalBufferedBytes = Math.max(0, this.#totalBufferedBytes - sub.queuedBytes);
+		sub.queuedBytes = 0;
+		try {
+			sub.controller.close();
+		} catch {
+			// already closed
+		}
+		if (this.#subscribers.size === 0) {
+			this.#clearIdleCloseTimer();
+			void this.#stopWatch();
+		}
+	}
+
+	#armIdleCloseTimer(): void {
+		if (this.#idleTimer !== undefined || this.#subscribers.size === 0) return;
+		this.#idleTimer = setTimeout(() => {
+			this.#idleTimer = undefined;
+			for (const sub of [...this.#subscribers.values()]) {
+				if (!sub.closed) {
+					try {
+						sub.controller.enqueue(
+							formatSseFrame("idle_close", { conversationId: this.#conversationId }),
+						);
+					} catch {
+						// ignore
+					}
+				}
+				this.#removeSubscriber(sub.id);
+			}
+		}, this.#idleCloseMs);
+	}
+
+	#clearIdleCloseTimer(): void {
+		if (this.#idleTimer !== undefined) {
+			clearTimeout(this.#idleTimer);
+			this.#idleTimer = undefined;
+		}
+	}
+}
