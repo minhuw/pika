@@ -170,7 +170,18 @@ export interface RescueInboxResult {
 	reason?: string;
 }
 
+export type SqliteReader = Pick<SqliteDatabase, "get" | "all">;
+
+export interface AtomicExportSnapshot {
+	schemaVersion: number;
+	snapshotMaxEntryId: number;
+	inboxItems: InboxItem[];
+	inboxIncomplete: boolean;
+	inboxIncompleteReason?: string;
+}
+
 export interface CanonicalExportManifest {
+	snapshotMaxEntryId: number;
 	sealedEntryId: number;
 	sealedEntryCount: number;
 	sealedInboxCount: number;
@@ -228,7 +239,7 @@ export function encodeCanonicalExportInboxLine(item: InboxItem): string {
  * Checks `pi_durable_schema.version` read-only without running migrations or creating tables.
  * Returns `0` when the schema table does not yet exist; throws `SchemaSkewError` if newer than supported.
  */
-export async function checkPiSchemaVersionReadOnly(db: SqliteDatabase): Promise<number> {
+export async function checkPiSchemaVersionReadOnly(db: SqliteReader): Promise<number> {
 	const tbl = await db.get<{ name: string }>(
 		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_durable_schema'`,
 	);
@@ -248,7 +259,7 @@ export async function checkPiSchemaVersionReadOnly(db: SqliteDatabase): Promise<
  * for `pi.inbox` (RFC-010 §4.2.5). Works even when `SQLITE_FULL` prevents opening `Harness`.
  */
 export async function rescueReadInbox(
-	db: SqliteDatabase,
+	db: SqliteReader,
 	conversationId: number = Number(ROOT_CONVERSATION_ID),
 ): Promise<RescueInboxResult> {
 	const schemaVersion = await checkPiSchemaVersionReadOnly(db);
@@ -618,11 +629,70 @@ export async function reconcileAdmittedSubmissions(
 }
 
 /**
- * O(1)-memory streaming Pass 1 over `pi_entries` + `pi.inbox` (RFC-010 P0-02):
- * paginates SQLite with a fixed byte budget (`<= 512 KiB` per page, `<= 90` bind params)
- * and computes the deterministic manifest (`sealedEntryId`, `sealedEntryCount`,
- * `sealedInboxCount`, `sealedSha256`) using pure-TS `IncrementalSha256` without EVER
- * accumulating a full `lines: string[]` or full NDJSON string in isolate memory!
+ * Atomically captures `(snapshotMaxEntryId, inboxItems, inboxIncomplete)` inside ONE SQLite
+ * transaction so an active conversation migrating an item from `pi.inbox` into `pi_entries`
+ * mid-export can NEVER cause that item to be omitted or duplicated (Astra P1-02).
+ */
+export async function captureAtomicExportSnapshot(
+	db: SqliteDatabase,
+	conversationId: number = Number(ROOT_CONVERSATION_ID),
+): Promise<AtomicExportSnapshot> {
+	const readPointInTime = async (reader: SqliteReader): Promise<AtomicExportSnapshot> => {
+		const schemaVersion = await checkPiSchemaVersionReadOnly(reader);
+		if (schemaVersion === 0) {
+			return {
+				schemaVersion: 0,
+				snapshotMaxEntryId: 0,
+				inboxItems: [],
+				inboxIncomplete: false,
+			};
+		}
+		const entriesTbl = await reader.get<{ name: string }>(
+			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
+		);
+		let snapshotMaxEntryId = 0;
+		if (entriesTbl) {
+			const maxRow = await reader.get<{ max_id: number }>(
+				`SELECT COALESCE(MAX(id), 0) AS max_id FROM pi_entries WHERE conversation_id = ?`,
+				conversationId,
+			);
+			snapshotMaxEntryId = Number(maxRow?.max_id ?? 0);
+		}
+		const inbox = await rescueReadInbox(reader, conversationId);
+		return {
+			schemaVersion,
+			snapshotMaxEntryId,
+			inboxItems: inbox.items,
+			inboxIncomplete: inbox.incomplete,
+			...(inbox.reason ? { inboxIncompleteReason: inbox.reason } : {}),
+		};
+	};
+
+	try {
+		return await db.transaction(async (tx) => readPointInTime(tx));
+	} catch (err) {
+		if (err instanceof SchemaSkewError) {
+			throw err;
+		}
+		// Fallback for SQLITE_FULL / read-only mock environments where opening a tx fails:
+		// read non-transactionally and mark snapshot incomplete so caller sets X-Pika-Export-Incomplete: 1.
+		const fallback = await readPointInTime(db);
+		return {
+			...fallback,
+			inboxIncomplete: true,
+			inboxIncompleteReason:
+				fallback.inboxIncompleteReason ??
+				`atomic_snapshot_fallback:${err instanceof Error ? err.message : String(err)}`,
+		};
+	}
+}
+
+/**
+ * O(1)-memory streaming Pass 1 over `pi_entries` + `pi.inbox` (RFC-010 P0-02 & Astra P1-02):
+ * captures an atomic point-in-time `(snapshotMaxEntryId, inboxItems)` snapshot inside ONE
+ * SQLite transaction, then paginates `pi_entries WHERE id <= snapshotMaxEntryId` with a fixed
+ * byte budget (`<= 512 KiB` per page, `<= 90` bind params) and computes the deterministic manifest
+ * using pure-TS `IncrementalSha256` without accumulating the full NDJSON in isolate memory!
  */
 export async function computeCanonicalExportManifest(
 	db: SqliteDatabase,
@@ -633,6 +703,8 @@ export async function computeCanonicalExportManifest(
 		forceIncomplete?: boolean;
 		forceIncompleteReason?: string;
 		pageBudgetBytes?: number;
+		/** Optional test hook invoked between atomic snapshot capture and Pass 1 entry scan. */
+		onAfterAtomicSnapshotForTest?: () => Promise<void> | void;
 	},
 ): Promise<CanonicalExportManifest> {
 	const convId = opts?.conversationId ?? Number(ROOT_CONVERSATION_ID);
@@ -641,22 +713,68 @@ export async function computeCanonicalExportManifest(
 	let incompleteReason = opts?.forceIncompleteReason;
 
 	let schemaVersion = 0;
-	try {
-		schemaVersion = await checkPiSchemaVersionReadOnly(db);
-	} catch (err) {
-		if (err instanceof SchemaSkewError) {
-			throw err;
+	let snapshotMaxEntryId: number | undefined = opts?.maxEntryId;
+	let inboxItems: readonly InboxItem[];
+
+	if (opts?.overrideInboxItems !== undefined) {
+		try {
+			schemaVersion = await checkPiSchemaVersionReadOnly(db);
+		} catch (err) {
+			if (err instanceof SchemaSkewError) {
+				throw err;
+			}
+			incomplete = true;
+			incompleteReason = err instanceof Error ? err.message : String(err);
 		}
-		incomplete = true;
-		incompleteReason = err instanceof Error ? err.message : String(err);
+		if (schemaVersion > 0 && snapshotMaxEntryId === undefined) {
+			const entriesTbl = await db.get<{ name: string }>(
+				`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
+			);
+			if (entriesTbl) {
+				const maxRow = await db.get<{ max_id: number }>(
+					`SELECT COALESCE(MAX(id), 0) AS max_id FROM pi_entries WHERE conversation_id = ?`,
+					convId,
+				);
+				snapshotMaxEntryId = Number(maxRow?.max_id ?? 0);
+			} else {
+				snapshotMaxEntryId = 0;
+			}
+		}
+		inboxItems = opts.overrideInboxItems;
+	} else {
+		try {
+			const snap = await captureAtomicExportSnapshot(db, convId);
+			schemaVersion = snap.schemaVersion;
+			if (snapshotMaxEntryId === undefined) {
+				snapshotMaxEntryId = snap.snapshotMaxEntryId;
+			}
+			inboxItems = snap.inboxItems;
+			if (snap.inboxIncomplete) {
+				incomplete = true;
+				incompleteReason = incompleteReason ?? snap.inboxIncompleteReason;
+			}
+		} catch (err) {
+			if (err instanceof SchemaSkewError) {
+				throw err;
+			}
+			incomplete = true;
+			incompleteReason = err instanceof Error ? err.message : String(err);
+			inboxItems = [];
+			snapshotMaxEntryId = 0;
+		}
 	}
 
+	if (opts?.onAfterAtomicSnapshotForTest) {
+		await opts.onAfterAtomicSnapshotForTest();
+	}
+
+	const effectiveMaxEntryId = snapshotMaxEntryId ?? 0;
 	const hasher = new IncrementalSha256();
 	let sealedEntryId = 0;
 	let sealedEntryCount = 0;
 	let totalBytes = 0;
 
-	if (schemaVersion > 0) {
+	if (schemaVersion > 0 && effectiveMaxEntryId > 0) {
 		const entriesTbl = await db.get<{ name: string }>(
 			`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
 		);
@@ -666,7 +784,7 @@ export async function computeCanonicalExportManifest(
 				const { rows, lastId } = await readRawEntriesExportPage(db, {
 					conversationId: convId,
 					afterId,
-					maxEntryId: opts?.maxEntryId,
+					maxEntryId: effectiveMaxEntryId,
 					pageBudgetBytes,
 				});
 				if (rows.length === 0) break;
@@ -689,18 +807,6 @@ export async function computeCanonicalExportManifest(
 		}
 	}
 
-	let inboxItems: readonly InboxItem[];
-	if (opts?.overrideInboxItems !== undefined) {
-		inboxItems = opts.overrideInboxItems;
-	} else {
-		const rescued = await rescueReadInbox(db, convId);
-		inboxItems = rescued.items;
-		if (rescued.incomplete) {
-			incomplete = true;
-			incompleteReason = incompleteReason ?? rescued.reason;
-		}
-	}
-
 	for (const item of inboxItems) {
 		const line = encodeCanonicalExportInboxLine(item);
 		const encoded = textEncoder.encode(line);
@@ -709,6 +815,7 @@ export async function computeCanonicalExportManifest(
 	}
 
 	return {
+		snapshotMaxEntryId: effectiveMaxEntryId,
 		sealedEntryId,
 		sealedEntryCount,
 		sealedInboxCount: inboxItems.length,
@@ -867,7 +974,7 @@ export async function buildCanonicalExportBundle(
 	const manifest = await computeCanonicalExportManifest(db, opts);
 	const stream = createCanonicalExportStream(db, {
 		conversationId: opts?.conversationId,
-		maxEntryId: manifest.sealedEntryCount > 0 ? manifest.sealedEntryId : 0,
+		maxEntryId: manifest.snapshotMaxEntryId,
 		inboxItems: manifest.inboxItems,
 	});
 	const reader = stream.getReader();

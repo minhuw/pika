@@ -4,6 +4,8 @@ import type { Api, ModelCost, ModelInputModality } from "@earendil-works/pi-ai";
 export const CLOUD_CONV_PROTO_VERSION = "1";
 export const WORKER_VERSION = "0.4.1";
 export const PIKA_CONTROL_PLANE_UNAVAILABLE = "PIKA_CONTROL_PLANE_UNAVAILABLE";
+export const SB_BUDGET_EXHAUSTED = "SB_BUDGET_EXHAUSTED";
+export const CONFIG_CACHE_TTL_MS = 10_000;
 
 // Size, count, and timing bounds from RFC-010 §3 & §4.2–4.4
 export const KiB = 1024;
@@ -275,6 +277,13 @@ export interface HostMetaRow {
 	paused_task_id: number | null;
 	next_control_retry_at: number | null;
 	control_retry_attempts: number;
+	budget_yield_pending: number;
+	budget_yield_until: number | null;
+	open_retry_attempts: number;
+	next_open_retry_at: number | null;
+	pending_language_pending: number;
+	pending_language: string | null;
+	pending_language_revision: number | null;
 	data_access_mode: CloudDataAccessMode;
 	archive_state: CloudArchiveState;
 	last_error: string | null;

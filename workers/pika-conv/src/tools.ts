@@ -1,16 +1,27 @@
 import type { JsonObject } from "@earendil-works/pi-durable";
 import {
+	CompactionTask,
 	defineExtension,
+	defineSignal,
+	defineTask,
 	defineTool,
 	type Extension,
 	GenerationTask,
 	hook,
+	hookTask,
+	InboxDoc,
+	LiveDoc,
 	section,
+	type SignalToken,
+	type ToolPark,
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
-import { buildEdgeInternalUrl, signCloudConvHeaders } from "./auth.ts";
-import type { ServiceBindingBudget } from "./limits.ts";
+import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import {
+	type ServiceBindingBudget,
+	ServiceBindingBudgetExhaustedError,
+} from "./limits.ts";
 import { clampTextForToolResultJson, MAGPIE_WEB_ALLOWED_TOOLS, StreamableHttpMcpClient } from "./mcp.ts";
 import {
 	type CloudConversationTools,
@@ -18,9 +29,68 @@ import {
 	type CloudRemoteMcpConfig,
 	type Env,
 	MAX_ACTIVE_CONTEXT_BYTES,
+	MAX_COMPACTION_SUMMARY_BYTES,
+	MAX_INBOX_ITEMS,
 	MAX_REMOTE_MCP_SERVERS,
 	MAX_TOOL_OUTPUT_BYTES,
+	MAX_TOTAL_INBOX_BYTES,
 } from "./types.ts";
+
+export const BUDGET_YIELD_SIGNAL_NAME = "pika.budget-yield";
+
+export const BudgetYieldSignal = defineSignal({
+	name: BUDGET_YIELD_SIGNAL_NAME,
+	version: 1,
+	schema: {
+		type: "object",
+		properties: {
+			resumedAt: { type: "integer" },
+		},
+		required: ["resumedAt"],
+		additionalProperties: false,
+	},
+}) as SignalToken<{ resumedAt: number }>;
+
+export const BudgetYieldTask = defineTask<
+	{ until: number; signalKey: string },
+	{ phase: "sleep" } | { phase: "done" },
+	null
+>({
+	name: "pika.budget-yield",
+	version: 1,
+	initial: () => ({ phase: "sleep" }),
+	phases: {
+		sleep: async (task, runtime, context) => {
+			await runtime.commit(
+				async () => ({
+					status: "sleeping",
+					checkpoint: { phase: "done" as const },
+					until: task.input.until,
+					signals: [BudgetYieldSignal.key(task.input.signalKey)],
+				}),
+				context,
+			);
+		},
+		done: async (_task, runtime, context) => {
+			await runtime.commit(
+				async () => ({
+					status: "terminal",
+					outcome: { status: "completed", result: null },
+				}),
+				context,
+			);
+		},
+	},
+	abort: async (_task, runtime, context) => {
+		await runtime.commit(
+			async () => ({
+				status: "terminal",
+				outcome: { status: "aborted" },
+			}),
+			context,
+		);
+	},
+});
 
 export const LANGUAGE_KEEP_CODE = "Keep code, identifiers, commands, and file paths unchanged.";
 export const languageSectionText = (base: string) =>
@@ -42,7 +112,30 @@ export interface CloudToolHost {
 	getServiceBindingBudget: () => ServiceBindingBudget;
 	resolveMagpieCloud: () => Promise<{ baseUrl: string; apiKey: string } | null>;
 	resolveRemoteMcpServers: () => Promise<CloudRemoteMcpConfig[]>;
+	onBudgetYield?: (wakeAtMs: number) => Promise<void>;
+	hasConfigOrBudgetForNextTurn?: () => boolean;
 	getBaseFetch?: () => typeof fetch;
+}
+
+async function parkToolForBudgetYield(
+	host: CloudToolHost,
+	api: { checkpoint?: unknown } | undefined,
+): Promise<ToolPark<{ budgetYields: number }>> {
+	const wakeAt = host.now() + 1_000;
+	await host.onBudgetYield?.(wakeAt);
+	const prevYields =
+		api?.checkpoint &&
+		typeof api.checkpoint === "object" &&
+		typeof (api.checkpoint as { budgetYields?: unknown }).budgetYields === "number"
+			? (api.checkpoint as { budgetYields: number }).budgetYields
+			: 0;
+	const nextYields = prevYields + 1;
+	return {
+		kind: "sleep",
+		until: wakeAt,
+		signals: [BudgetYieldSignal.key(`tool-yield-${nextYields}`)],
+		checkpoint: { budgetYields: nextYields },
+	};
 }
 
 const MEMORY_FORBIDDEN_FIELDS = ["scopeKey", "projectName", "id", "tier", "scope", "action"] as const;
@@ -65,7 +158,7 @@ export function createCloudMemoryReadTool(host: CloudToolHost): ToolRegistration
 		replay: "safe",
 		executionMode: "sequential",
 		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
-		async execute(args: JsonObject, _api, context) {
+		async execute(args: JsonObject, api, context) {
 			for (const forbidden of MEMORY_FORBIDDEN_FIELDS) {
 				if (forbidden in args && args[forbidden] !== undefined) {
 					return {
@@ -87,10 +180,8 @@ export function createCloudMemoryReadTool(host: CloudToolHost): ToolRegistration
 				};
 			}
 			if (!host.getServiceBindingBudget().tryConsume("general")) {
-				return {
-					isError: true,
-					output: [{ type: "text", text: "Service binding budget exhausted for this turn; retry on next turn." }],
-				};
+				// Clean budget yield via native ToolPark sleep — NEVER settle a bogus isError: true into Pi history!
+				return parkToolForBudgetYield(host, api);
 			}
 
 			const relPath = "/__internal/cloud-conv/memory";
@@ -191,10 +282,8 @@ export function createCloudMemorySaveTool(host: CloudToolHost): ToolRegistration
 				};
 			}
 			if (!host.getServiceBindingBudget().tryConsume("general")) {
-				return {
-					isError: true,
-					output: [{ type: "text", text: "Service binding budget exhausted for this turn." }],
-				};
+				// Clean budget yield via native ToolPark sleep — NEVER settle a bogus isError: true into Pi history!
+				return parkToolForBudgetYield(host, api);
 			}
 
 			const relPath = "/__internal/cloud-conv/memory";
@@ -262,7 +351,7 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 		replay: "safe",
 		executionMode: "sequential",
 		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
-		async execute(args: JsonObject, _api, context) {
+		async execute(args: JsonObject, api, context) {
 			if (!host.getToolsConfig().web) {
 				return {
 					isError: true,
@@ -278,7 +367,16 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 
 			await host.setDataAccessMode("external_tools");
 
-			const magpie = await host.resolveMagpieCloud();
+			let magpie: { baseUrl: string; apiKey: string } | null;
+			try {
+				magpie = await host.resolveMagpieCloud();
+			} catch (err) {
+				if (err instanceof ServiceBindingBudgetExhaustedError) {
+					// Clean budget yield via native ToolPark sleep — NEVER emit fake magpie_cloud_unconfigured!
+					return parkToolForBudgetYield(host, api);
+				}
+				throw err;
+			}
 			if (!magpie) {
 				return {
 					isError: true,
@@ -328,7 +426,7 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 		replay: "unsafe",
 		executionMode: "sequential",
 		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
-		async execute(args: JsonObject, _api, context) {
+		async execute(args: JsonObject, api, context) {
 			if (!host.getToolsConfig().mcp) {
 				return {
 					isError: true,
@@ -344,7 +442,17 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 
 			await host.setDataAccessMode("external_tools");
 
-			const servers = (await host.resolveRemoteMcpServers()).slice(0, MAX_REMOTE_MCP_SERVERS);
+			let resolvedServers: CloudRemoteMcpConfig[];
+			try {
+				resolvedServers = await host.resolveRemoteMcpServers();
+			} catch (err) {
+				if (err instanceof ServiceBindingBudgetExhaustedError) {
+					// Clean budget yield via native ToolPark sleep BEFORE external side effects!
+					return parkToolForBudgetYield(host, api);
+				}
+				throw err;
+			}
+			const servers = resolvedServers.slice(0, MAX_REMOTE_MCP_SERVERS);
 			const serverId = typeof args.serverId === "string" ? args.serverId : "";
 			const toolName = typeof args.toolName === "string" ? args.toolName : "";
 			const toolArgs =
@@ -400,6 +508,7 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 			createMagpieWebSearchTool(host),
 			createRemoteMcpTool(host),
 		],
+		tasks: [BudgetYieldTask],
 		sections: [
 			section(
 				"pika_cloud",
@@ -419,6 +528,56 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 						throw new Error(
 							`context_compaction_required: active context (${activeBytes} B) exceeds ${MAX_ACTIVE_CONTEXT_BYTES} B limit`,
 						);
+					}
+					return undefined;
+				},
+				async afterTools() {
+					// If config cache is cold AND Service Binding budget is exhausted before next LLM turn,
+					// yield cleanly via durable `BudgetYieldTask` sleeping until next alarm gives a fresh 24-call budget!
+					if (host.hasConfigOrBudgetForNextTurn && !host.hasConfigOrBudgetForNextTurn()) {
+						const wakeAt = host.now() + 1_000;
+						await host.onBudgetYield?.(wakeAt);
+						return {
+							tasks: [
+								hookTask(BudgetYieldTask, {
+									until: wakeAt,
+									signalKey: `after-tools-${wakeAt}`,
+								}),
+							],
+						};
+					}
+					return undefined;
+				},
+			}),
+			hook(CompactionTask, {
+				async beforeCompact(_compaction, api, context) {
+					const live = await api.snapshot(LiveDoc, api.conversationId, context);
+					const inbox = await api.snapshot(InboxDoc, api.conversationId, context);
+					const activeCompactions = live?.compactions ?? [];
+					// Guard against duplicate concurrent compaction tasks: earlier taskId wins.
+					const hasEarlierCompaction = activeCompactions.some(
+						(c) => c.taskId !== api.taskId && Number(c.taskId) < Number(api.taskId),
+					);
+					if (hasEarlierCompaction) {
+						return { kind: "decline" };
+					}
+					const hasPendingSummaryInInbox =
+						inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction") ?? false;
+					if (hasPendingSummaryInInbox) {
+						return { kind: "decline" };
+					}
+					// For non-blocking compactions while busy, ensure unified inbox capacity (`<= 8` items,
+					// `<= 1 MiB` total including `64 KiB` reserved summary headroom) before summarizing!
+					const selfCompaction = activeCompactions.find((c) => c.taskId === api.taskId);
+					const isBlocking = selfCompaction?.blocking === true;
+					if (!isBlocking && live?.run !== undefined && inbox) {
+						const currentTotalBytes = utf8ByteLength(JSON.stringify(inbox.items));
+						if (
+							inbox.items.length >= MAX_INBOX_ITEMS ||
+							currentTotalBytes + MAX_COMPACTION_SUMMARY_BYTES > MAX_TOTAL_INBOX_BYTES
+						) {
+							return { kind: "decline" };
+						}
 					}
 					return undefined;
 				},

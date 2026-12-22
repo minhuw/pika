@@ -83,15 +83,16 @@ function extractLiveState(view: ConversationView): LiveState {
 	return (doc && typeof doc === "object" ? doc : {}) as LiveState;
 }
 
-function computeStatusFromView(view: ConversationView, sealed: boolean): string {
+export function computeStatusFromView(view: ConversationView, sealed: boolean, paused = false): string {
 	if (sealed) return "idle";
 	const live = extractLiveState(view);
 	if (live.run !== undefined) return "running";
-	const inbox = view.docs["pi.inbox"] as { items?: unknown[] } | undefined;
-	if (Array.isArray(inbox?.items) && inbox.items.length > 0) return "queued";
+	if (paused) return "paused";
 	if (live.runFailure !== undefined) {
 		return live.runFailure.reason === "aborted" ? "interrupted" : "error";
 	}
+	const inbox = view.docs["pi.inbox"] as { items?: unknown[] } | undefined;
+	if (Array.isArray(inbox?.items) && inbox.items.length > 0) return "queued";
 	return "idle";
 }
 
@@ -105,6 +106,7 @@ export class CloudSseHub {
 	readonly #conversationId: string;
 	#idleCloseMs: number;
 	#subscribers = new Map<number, SseSubscriber>();
+	#pendingSubCount = 0;
 	#nextSubId = 1;
 	#totalBufferedBytes = 0;
 	#watch: ConversationWatch | undefined;
@@ -112,16 +114,23 @@ export class CloudSseHub {
 	#prev: PreviousLiveSnapshot | undefined;
 	#idleTimer: ReturnType<typeof setTimeout> | undefined;
 	#sealedGetter: () => boolean;
+	#pausedGetter: () => boolean;
 	#disposed = false;
 
-	constructor(conversationId: string, sealedGetter: () => boolean, idleCloseMs = SSE_IDLE_CLOSE_MS) {
+	constructor(
+		conversationId: string,
+		sealedGetter: () => boolean,
+		idleCloseMs = SSE_IDLE_CLOSE_MS,
+		pausedGetter: () => boolean = () => false,
+	) {
 		this.#conversationId = conversationId;
 		this.#sealedGetter = sealedGetter;
 		this.#idleCloseMs = idleCloseMs;
+		this.#pausedGetter = pausedGetter;
 	}
 
 	get subscriberCount(): number {
-		return this.#subscribers.size;
+		return this.#subscribers.size + this.#pendingSubCount;
 	}
 
 	get hasActiveWatch(): boolean {
@@ -143,63 +152,125 @@ export class CloudSseHub {
 				headers: { "content-type": "application/json", "cache-control": "no-store" },
 			});
 		}
-		if (this.#subscribers.size >= SSE_MAX_SUBSCRIBERS) {
+		// Reserve subscriber slot SYNCHRONOUSLY BEFORE `await #ensureWatch(...)` so > 8 concurrent
+		// subscribers can never all pass the cap check during first-watch open (Astra P2-02).
+		if (this.#subscribers.size + this.#pendingSubCount >= SSE_MAX_SUBSCRIBERS) {
 			return new Response(JSON.stringify({ error: "too_many_sse_subscribers" }), {
 				status: 429,
 				headers: { "content-type": "application/json", "cache-control": "no-store" },
 			});
 		}
 
-		const watch = await this.#ensureWatch(conversation, chordCtx);
+		this.#pendingSubCount++;
+		let reserved = true;
+		const releaseReservation = () => {
+			if (reserved) {
+				reserved = false;
+				this.#pendingSubCount = Math.max(0, this.#pendingSubCount - 1);
+			}
+		};
+
+		let watch: ConversationWatch;
+		try {
+			watch = await this.#ensureWatch(conversation, chordCtx);
+		} catch (err) {
+			releaseReservation();
+			if (this.#subscribers.size === 0 && this.#pendingSubCount === 0) {
+				void this.#stopWatch();
+			}
+			throw err;
+		}
+
+		if (this.#disposed) {
+			releaseReservation();
+			if (this.#subscribers.size === 0 && this.#pendingSubCount === 0) {
+				void this.#stopWatch();
+			}
+			return new Response(JSON.stringify({ error: "conversation_closing" }), {
+				status: 503,
+				headers: { "content-type": "application/json", "cache-control": "no-store" },
+			});
+		}
+
+		if (opts.signal?.aborted) {
+			releaseReservation();
+			if (this.#subscribers.size === 0 && this.#pendingSubCount === 0) {
+				void this.#stopWatch();
+			}
+			const empty = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.close();
+				},
+			});
+			return new Response(empty, {
+				status: 200,
+				headers: {
+					"content-type": "text/event-stream; charset=utf-8",
+					"cache-control": "no-cache, no-store",
+				},
+			});
+		}
+
 		const initialView = watch.value;
 		const subId = this.#nextSubId++;
 
 		let sub!: SseSubscriber;
-		const stream = new ReadableStream<Uint8Array>({
-			start: (controller) => {
-				sub = {
-					id: subId,
-					controller,
-					queuedBytes: 0,
-					closed: false,
-					afterEntry: opts.afterEntry,
-				};
-				this.#subscribers.set(subId, sub);
+		let stream: ReadableStream<Uint8Array>;
+		try {
+			stream = new ReadableStream<Uint8Array>({
+				start: (controller) => {
+					sub = {
+						id: subId,
+						controller,
+						queuedBytes: 0,
+						closed: false,
+						afterEntry: opts.afterEntry,
+					};
+					// Atomically transfer reserved slot into active subscribers map
+					this.#subscribers.set(subId, sub);
+					releaseReservation();
 
-				if (opts.signal) {
-					const onAbort = () => this.#removeSubscriber(subId);
-					if (opts.signal.aborted) {
-						this.#removeSubscriber(subId);
-						return;
+					if (opts.signal) {
+						const onAbort = () => this.#removeSubscriber(subId);
+						if (opts.signal.aborted) {
+							this.#removeSubscriber(subId);
+							return;
+						}
+						opts.signal.addEventListener("abort", onAbort, { once: true });
+						sub.cleanupAbort = () => opts.signal?.removeEventListener("abort", onAbort);
 					}
-					opts.signal.addEventListener("abort", onAbort, { once: true });
-					sub.cleanupAbort = () => opts.signal?.removeEventListener("abort", onAbort);
-				}
 
-				// Emit initial `event: snapshot` capped at <= 192 KiB!
-				const snapshotPayload = this.#buildBoundedSnapshot(initialView, opts.afterEntry);
-				this.#enqueueFrame(sub, "snapshot", snapshotPayload);
+					// Emit initial `event: snapshot` strictly capped at <= 192 KiB!
+					const snapshotPayload = this.#buildBoundedSnapshot(initialView, opts.afterEntry);
+					this.#enqueueFrame(sub, "snapshot", snapshotPayload);
 
-				const status = computeStatusFromView(initialView, this.#sealedGetter());
-				const live = extractLiveState(initialView);
-				const isCompacting = Array.isArray(live.compactions) && live.compactions.length > 0;
-				if (status === "idle" && !isCompacting) {
-					this.#armIdleCloseTimer();
-				} else {
-					this.#clearIdleCloseTimer();
-				}
-			},
-			pull: () => {
-				// Credit back queued bytes as consumer drains the stream
-				if (sub && !sub.closed && sub.queuedBytes > 0) {
-					this.#totalBufferedBytes = Math.max(0, this.#totalBufferedBytes - sub.queuedBytes);
-					sub.queuedBytes = 0;
-				}
-			},
-			cancel: () => {
-				this.#removeSubscriber(subId);
-			},
-		});
+					const status = computeStatusFromView(initialView, this.#sealedGetter(), this.#pausedGetter());
+					const live = extractLiveState(initialView);
+					const isCompacting = Array.isArray(live.compactions) && live.compactions.length > 0;
+					if (status === "idle" && !isCompacting) {
+						this.#armIdleCloseTimer();
+					} else {
+						this.#clearIdleCloseTimer();
+					}
+				},
+				pull: () => {
+					// Credit back queued bytes as consumer drains the stream
+					if (sub && !sub.closed && sub.queuedBytes > 0) {
+						this.#totalBufferedBytes = Math.max(0, this.#totalBufferedBytes - sub.queuedBytes);
+						sub.queuedBytes = 0;
+					}
+				},
+				cancel: () => {
+					this.#removeSubscriber(subId);
+				},
+			});
+		} catch (err) {
+			releaseReservation();
+			if (this.#subscribers.size === 0 && this.#pendingSubCount === 0) {
+				void this.#stopWatch();
+			}
+			throw err;
+		}
 
 		return new Response(stream, {
 			status: 200,
@@ -260,13 +331,99 @@ export class CloudSseHub {
 		}
 	}
 
+	#fitsSnapshotByteCap(payload: Record<string, unknown>): boolean {
+		return formatSseFrame("snapshot", payload).byteLength <= SSE_MAX_SNAPSHOT_BYTES;
+	}
+
+	#buildCompactOrMinimalSnapshot(opts: {
+		status: string;
+		sealed: boolean;
+		compacting: boolean;
+		lastEntryId: number;
+		viewBefore: number | null;
+		streamingText: string;
+		streamingThinking: string;
+		live: LiveState;
+		usage: unknown;
+		afterEntry?: number;
+	}): Record<string, unknown> {
+		const gapField = opts.afterEntry !== undefined ? { gapFromEntry: opts.afterEntry } : {};
+		const compact: Record<string, unknown> = {
+			conversationId: this.#conversationId,
+			status: opts.status,
+			sealed: opts.sealed,
+			compacting: opts.compacting,
+			lastEntryId: opts.lastEntryId,
+			before: opts.viewBefore,
+			entries: [],
+			items: [],
+			streamingText: clampUtf8Prefix(opts.streamingText, 32 * 1024),
+			streamingThinking: clampUtf8Prefix(opts.streamingThinking, 32 * 1024),
+			live: {
+				run: opts.live.run,
+				runFailure: opts.live.runFailure,
+				compactions: opts.live.compactions,
+			},
+			usage: opts.usage,
+			snapshotTruncated: true,
+			...gapField,
+		};
+		if (this.#fitsSnapshotByteCap(compact)) {
+			return compact;
+		}
+
+		// Tier 2 fallback: JSON escaping amplification on streaming text/thinking or large live/usage metadata
+		// exceeded 192 KiB -> strip heavy fields while retaining cursor & bounded status metadata.
+		const stripped: Record<string, unknown> = {
+			conversationId: this.#conversationId,
+			status: opts.status,
+			sealed: opts.sealed,
+			compacting: opts.compacting,
+			lastEntryId: opts.lastEntryId,
+			before: opts.viewBefore,
+			entries: [],
+			items: [],
+			streamingText: "",
+			streamingThinking: "",
+			live: {
+				...(opts.live.run ? { run: { taskId: opts.live.run.taskId, turns: opts.live.run.turns } } : {}),
+				...(opts.live.runFailure
+					? {
+							runFailure: {
+								taskId: opts.live.runFailure.taskId,
+								reason: opts.live.runFailure.reason,
+							},
+						}
+					: {}),
+			},
+			usage: null,
+			snapshotTruncated: true,
+			...gapField,
+		};
+		if (this.#fitsSnapshotByteCap(stripped)) {
+			return stripped;
+		}
+
+		// Tier 3 guaranteed minimal fallback (strictly <= 192 KiB on ALL inputs)
+		return {
+			conversationId: this.#conversationId,
+			status: opts.status,
+			sealed: opts.sealed,
+			lastEntryId: opts.lastEntryId,
+			snapshotTruncated: true,
+			...gapField,
+		};
+	}
+
 	#buildBoundedSnapshot(view: ConversationView, afterEntry?: number): Record<string, unknown> {
-		const status = computeStatusFromView(view, this.#sealedGetter());
+		const sealed = this.#sealedGetter();
+		const status = computeStatusFromView(view, sealed, this.#pausedGetter());
 		const live = extractLiveState(view);
 		const viewBefore = view.before !== undefined ? Number(view.before) : null;
 		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
 		const { streamingText, streamingThinking } = extractStreamingFromLive(live);
 		const compacting = Array.isArray(live.compactions) && live.compactions.length > 0;
+		const usage = view.docs["pi.usage"] ?? null;
 
 		// P1-04: detect when client's reconnect cursor (`afterEntry` / `Last-Event-ID`) falls strictly
 		// before the bounded watch window's coverage (`view.before`). Never send a misleadingly clean
@@ -275,26 +432,18 @@ export class CloudSseHub {
 			afterEntry !== undefined && viewBefore !== null && afterEntry < viewBefore;
 
 		if (hasReconnectGap) {
-			return {
-				conversationId: this.#conversationId,
+			return this.#buildCompactOrMinimalSnapshot({
 				status,
-				sealed: this.#sealedGetter(),
+				sealed,
 				compacting,
 				lastEntryId,
-				before: viewBefore,
-				entries: [],
-				items: [],
-				streamingText: clampUtf8Prefix(streamingText, 32 * 1024),
-				streamingThinking: clampUtf8Prefix(streamingThinking, 32 * 1024),
-				live: {
-					run: live.run,
-					runFailure: live.runFailure,
-					compactions: live.compactions,
-				},
-				usage: view.docs["pi.usage"] ?? null,
-				snapshotTruncated: true,
-				gapFromEntry: afterEntry,
-			};
+				viewBefore,
+				streamingText,
+				streamingThinking,
+				live,
+				usage,
+				afterEntry,
+			});
 		}
 
 		const filteredEntries = (
@@ -303,10 +452,10 @@ export class CloudSseHub {
 				: view.entries
 		).map((e) => normalizeEntryForWire(e));
 
-		const full = {
+		const full: Record<string, unknown> = {
 			conversationId: this.#conversationId,
 			status,
-			sealed: this.#sealedGetter(),
+			sealed,
 			compacting,
 			lastEntryId,
 			before: viewBefore,
@@ -315,36 +464,27 @@ export class CloudSseHub {
 			streamingText,
 			streamingThinking,
 			live,
-			usage: view.docs["pi.usage"] ?? null,
+			usage,
 			snapshotTruncated: false,
 		};
 
-		if (utf8ByteLength(JSON.stringify(full)) <= SSE_MAX_SNAPSHOT_BYTES) {
+		if (this.#fitsSnapshotByteCap(full)) {
 			return full;
 		}
 
-		// Exceeds 192 KiB -> emit compact metadata snapshot with `snapshotTruncated: true`
-		// while preserving bounded in-flight `streamingText` / `streamingThinking` for mid-stream reconnects!
-		return {
-			conversationId: this.#conversationId,
+		// Exceeds 192 KiB -> enforce exact final serialized UTF-8 byte cap <= 192 KiB via tiered fallback (Astra P2-02)
+		return this.#buildCompactOrMinimalSnapshot({
 			status,
-			sealed: this.#sealedGetter(),
+			sealed,
 			compacting,
 			lastEntryId,
-			before: viewBefore,
-			entries: [],
-			items: [],
-			streamingText: clampUtf8Prefix(streamingText, 32 * 1024),
-			streamingThinking: clampUtf8Prefix(streamingThinking, 32 * 1024),
-			live: {
-				run: live.run,
-				runFailure: live.runFailure,
-				compactions: live.compactions,
-			},
-			usage: view.docs["pi.usage"] ?? null,
-			snapshotTruncated: true,
-			...(afterEntry !== undefined ? { gapFromEntry: afterEntry } : {}),
-		};
+			viewBefore,
+			streamingText,
+			streamingThinking,
+			live,
+			usage,
+			afterEntry,
+		});
 	}
 
 	#captureLiveSnapshot(view: ConversationView): PreviousLiveSnapshot {
@@ -556,7 +696,7 @@ export class CloudSseHub {
 		}
 
 		// 5. Run end / settled transition
-		const status = computeStatusFromView(view, this.#sealedGetter());
+		const status = computeStatusFromView(view, this.#sealedGetter(), this.#pausedGetter());
 		if (prev.running && !isRunning) {
 			const aborted = live.runFailure?.reason === "aborted";
 			this.#broadcast("agent_end", { type: "agent_end", agentId, aborted });
@@ -645,7 +785,7 @@ export class CloudSseHub {
 		} catch {
 			// already closed
 		}
-		if (this.#subscribers.size === 0) {
+		if (this.#subscribers.size === 0 && this.#pendingSubCount === 0) {
 			this.#clearIdleCloseTimer();
 			void this.#stopWatch();
 		}

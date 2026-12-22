@@ -1,4 +1,4 @@
-import { MAX_SB_CALLS_CHAIN, MAX_SB_CALLS_FLUSH } from "./types.ts";
+import { MAX_SB_CALLS_CHAIN, MAX_SB_CALLS_FLUSH, SB_BUDGET_EXHAUSTED } from "./types.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -120,6 +120,15 @@ export function validateRequestId(raw: unknown): { ok: true; value: string } | {
 	return { ok: true, value: raw };
 }
 
+export class ServiceBindingBudgetExhaustedError extends Error {
+	readonly code = SB_BUDGET_EXHAUSTED;
+
+	constructor(message = "Service binding invocation budget exhausted; yielding to next alarm") {
+		super(message);
+		this.name = "ServiceBindingBudgetExhaustedError";
+	}
+}
+
 /**
  * Shared per-chain Service Binding invocation budget (RFC-010 §4.2.2 item 5):
  * caps cumulative Service Binding calls per invocation chain at `<= 24` (below platform 32)
@@ -144,9 +153,14 @@ export class ServiceBindingBudget {
 		return Math.max(0, this.maxTotal - this.#used);
 	}
 
-	tryConsume(kind: "general" | "flush" = "general"): boolean {
+	canConsume(kind: "general" | "flush" = "general"): boolean {
 		if (this.#used >= this.maxTotal) return false;
 		if (kind === "flush" && this.#flushUsed >= this.maxFlush) return false;
+		return true;
+	}
+
+	tryConsume(kind: "general" | "flush" = "general"): boolean {
+		if (!this.canConsume(kind)) return false;
 		this.#used++;
 		if (kind === "flush") this.#flushUsed++;
 		return true;

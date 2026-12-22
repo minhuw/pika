@@ -29,13 +29,24 @@ export interface OutboxFlushCallbacks {
 	now: () => number;
 	isPurged: () => boolean;
 	fetchConfig: () => Promise<{ status: number; body: Record<string, unknown> | null }>;
-	onPurgeConfirmed: () => Promise<void>;
+	/**
+	 * Optional legacy hook for direct unit tests; `ConversationDO` leaves this unset and
+	 * executes `#executePurge()` AFTER `#flushInFlight` settles using `result.purgeConfirmed`
+	 * so purge cleanup never self-waits on `#flushInFlight` (Astra P2-03).
+	 */
+	onPurgeConfirmed?: () => Promise<void>;
 	onConfigConverge: (cfg: Record<string, unknown>) => Promise<void>;
+}
+
+export interface PurgeConfirmedIdentity {
+	conversationId: string;
+	initNonce: string;
 }
 
 export interface OutboxFlushResult {
 	progressed: boolean;
 	purged?: boolean;
+	purgeConfirmed?: PurgeConfirmedIdentity;
 	sealed?: boolean;
 	exhaustedBudget?: boolean;
 }
@@ -298,14 +309,20 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				}
 				const stageRelPath = "/__internal/cloud-conv/ingest/stage-line";
 				const stageUrl = buildEdgeInternalUrl(cb.env.PIKA_BASE_PATH, meta.uid, stageRelPath);
-				const stageHeaders = await signCloudConvHeaders(cb.env, {
-					dir: "c2e",
-					uid: meta.uid,
-					convId: meta.conversation_id,
-					method: "PUT",
-					relPath: stageRelPath,
-					nowMs: cb.now(),
-				});
+				let stageHeaders: Record<string, string>;
+				try {
+					stageHeaders = await signCloudConvHeaders(cb.env, {
+						dir: "c2e",
+						uid: meta.uid,
+						convId: meta.conversation_id,
+						method: "PUT",
+						relPath: stageRelPath,
+						nowMs: cb.now(),
+					});
+				} catch {
+					await scheduleArchivePause(cb, captured, null, "missing_hmac_secret");
+					return { progressed };
+				}
 
 				let stageResp: Response;
 				try {
@@ -326,7 +343,11 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				const stageBody = parseJsonSafe(stageText);
 				if (stageResp.status === 410) {
 					const handled = await handle410(cb, meta, stageBody);
-					return { progressed, purged: handled === "purged" };
+					return {
+						progressed,
+						purged: handled.status === "purged",
+						...(handled.purgeConfirmed ? { purgeConfirmed: handled.purgeConfirmed } : {}),
+					};
 				}
 				if (!stageResp.ok) {
 					const outcome = await handleFlushFailure(
@@ -341,7 +362,12 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 						hadPriorUncertain,
 					);
 					if (outcome.retryImmediately) continue;
-					return { progressed, purged: outcome.purged, sealed: outcome.sealed };
+					return {
+						progressed,
+						purged: outcome.purged,
+						...(outcome.purgeConfirmed ? { purgeConfirmed: outcome.purgeConfirmed } : {}),
+						sealed: outcome.sealed,
+					};
 				}
 
 				const stagedKey = typeof stageBody?.stagedKey === "string" ? stageBody.stagedKey : "";
@@ -404,15 +430,21 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 
 		const batchRelPath = "/__internal/cloud-conv/ingest/batch";
 		const batchUrl = buildEdgeInternalUrl(cb.env.PIKA_BASE_PATH, meta.uid, batchRelPath);
-		const batchHeaders = await signCloudConvHeaders(cb.env, {
-			dir: "c2e",
-			uid: meta.uid,
-			convId: meta.conversation_id,
-			method: "POST",
-			relPath: batchRelPath,
-			scopeExtra: String(captured.epoch),
-			nowMs: cb.now(),
-		});
+		let batchHeaders: Record<string, string>;
+		try {
+			batchHeaders = await signCloudConvHeaders(cb.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "POST",
+				relPath: batchRelPath,
+				scopeExtra: String(captured.epoch),
+				nowMs: cb.now(),
+			});
+		} catch {
+			await scheduleArchivePause(cb, captured, null, "missing_hmac_secret");
+			return { progressed };
+		}
 
 		let resp: Response;
 		try {
@@ -435,7 +467,11 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		// Row 1: `410 conversation_deleted` checked FIRST!
 		if (resp.status === 410) {
 			const handled = await handle410(cb, meta, respBody);
-			return { progressed, purged: handled === "purged" };
+			return {
+				progressed,
+				purged: handled.status === "purged",
+				...(handled.purgeConfirmed ? { purgeConfirmed: handled.purgeConfirmed } : {}),
+			};
 		}
 
 		// Row 2 & 3: `200 OK`
@@ -446,11 +482,15 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				: [];
 			if (deletedStreams.includes(streamKey)) {
 				// Keep outbox intact! Query GET /config: matching 410 -> purge; else desynced!
-				if (cb.budget.tryConsume("general")) {
+				if (cb.budget.canConsume("general")) {
 					const cfgRes = await cb.fetchConfig();
 					if (cfgRes.status === 410) {
 						const handled = await handle410(cb, meta, cfgRes.body);
-						return { progressed, purged: handled === "purged" };
+						return {
+							progressed,
+							purged: handled.status === "purged",
+							...(handled.purgeConfirmed ? { purgeConfirmed: handled.purgeConfirmed } : {}),
+						};
 					}
 				}
 				await cb.db.transaction(async (tx) => {
@@ -615,7 +655,12 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		);
 		if (outcome.progressed) progressed = true;
 		if (outcome.retryImmediately) continue;
-		return { progressed, purged: outcome.purged, sealed: outcome.sealed };
+		return {
+			progressed,
+			purged: outcome.purged,
+			...(outcome.purgeConfirmed ? { purgeConfirmed: outcome.purgeConfirmed } : {}),
+			sealed: outcome.sealed,
+		};
 	}
 }
 
@@ -623,12 +668,17 @@ async function handle410(
 	cb: OutboxFlushCallbacks,
 	meta: HostMetaRow,
 	body: Record<string, unknown> | null,
-): Promise<"purged" | "mismatch"> {
+): Promise<{ status: "purged"; purgeConfirmed: PurgeConfirmedIdentity } | { status: "mismatch"; purgeConfirmed?: undefined }> {
 	const respConvId = typeof body?.conversationId === "string" ? body.conversationId : "";
 	const respNonce = typeof body?.initNonce === "string" ? body.initNonce : "";
 	if (respConvId === meta.conversation_id && respNonce === meta.init_nonce) {
-		await cb.onPurgeConfirmed();
-		return "purged";
+		if (cb.onPurgeConfirmed) {
+			await cb.onPurgeConfirmed();
+		}
+		return {
+			status: "purged",
+			purgeConfirmed: { conversationId: respConvId, initNonce: respNonce },
+		};
 	}
 	await cb.db.transaction(async (tx) => {
 		await tx.run(
@@ -643,7 +693,7 @@ async function handle410(
 			cb.now() + BACKOFF_MAX_MS,
 		);
 	});
-	return "mismatch";
+	return { status: "mismatch" };
 }
 
 async function scheduleArchivePause(
@@ -683,7 +733,13 @@ async function handleFlushFailure(
 	retryAfter: string | null,
 	wasStaged: boolean,
 	hadPriorUncertain: boolean,
-): Promise<{ retryImmediately: boolean; progressed?: boolean; purged?: boolean; sealed?: boolean }> {
+): Promise<{
+	retryImmediately: boolean;
+	progressed?: boolean;
+	purged?: boolean;
+	purgeConfirmed?: PurgeConfirmedIdentity;
+	sealed?: boolean;
+}> {
 	const code = extractErrorCode(body);
 
 	// 400 handling (strict line-attributed proof vs never stubbing transport/generic/ambiguous 400s; P1-03)
@@ -951,11 +1007,15 @@ async function handleFlushFailure(
 		}
 
 		if (code === "stale_archive_epoch") {
-			if (cb.budget.tryConsume("general")) {
+			if (cb.budget.canConsume("general")) {
 				const cfgRes = await cb.fetchConfig();
 				if (cfgRes.status === 410) {
 					const handled = await handle410(cb, meta, cfgRes.body);
-					return { retryImmediately: false, purged: handled === "purged" };
+					return {
+						retryImmediately: false,
+						purged: handled.status === "purged",
+						...(handled.purgeConfirmed ? { purgeConfirmed: handled.purgeConfirmed } : {}),
+					};
 				}
 				if (cfgRes.status === 200 && cfgRes.body) {
 					await cb.onConfigConverge(cfgRes.body);

@@ -10,6 +10,7 @@ import {
 	Harness,
 	InboxDoc,
 	LiveDoc,
+	type LiveState,
 	ROOT_CONVERSATION_ID,
 	UsageDoc,
 	type Wake,
@@ -26,7 +27,13 @@ import {
 	normalizePostMessageBody,
 	PikaAdmissionDoc,
 } from "./admission.ts";
-import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import {
+	buildEdgeInternalUrl,
+	resolveSecretForKeyId,
+	resolveSendKeyId,
+	signCloudConvHeaders,
+	utf8ByteLength,
+} from "./auth.ts";
 import {
 	errorResponse,
 	isolateSemaphore,
@@ -35,9 +42,10 @@ import {
 	readBodyBounded,
 	sanitizeWellFormed,
 	ServiceBindingBudget,
+	ServiceBindingBudgetExhaustedError,
 } from "./limits.ts";
 import { validateCloudHttpsOrigin } from "./origin.ts";
-import { computeBackoffMs, flushArchiveOutbox } from "./outbox.ts";
+import { computeBackoffMs, flushArchiveOutbox, type PurgeConfirmedIdentity } from "./outbox.ts";
 import {
 	buildSessionHeaderLines,
 	emptyFoldedSystem,
@@ -61,6 +69,8 @@ import {
 } from "./rescue.ts";
 import { CloudSseHub } from "./sse.ts";
 import {
+	BUDGET_YIELD_SIGNAL_NAME,
+	BudgetYieldSignal,
 	computeEnabledCloudToolNames,
 	createPikaCloudExtension,
 	languageResetText,
@@ -77,6 +87,7 @@ import {
 	type CloudStatus,
 	type CloudThinkingLevel,
 	type CommandBody,
+	CONFIG_CACHE_TTL_MS,
 	type ConfigSyncBody,
 	DEFAULT_MAX_BATCH_LINES,
 	DEFAULT_MAX_DB_BYTES,
@@ -87,6 +98,8 @@ import {
 	type InitRequestBody,
 	MAX_ACTIVE_CONTEXT_BYTES,
 	MAX_COMMAND_BODY_BYTES,
+	MAX_COMPACTION_SUMMARY_BYTES,
+	MAX_INBOX_ITEMS,
 	MAX_MESSAGES_PAGE_BYTES,
 	MAX_OUTBOX_BYTES,
 	MAX_PROJECTOR_SLICE_BYTES,
@@ -94,6 +107,7 @@ import {
 	MAX_SB_CALLS_CHAIN,
 	MAX_SB_CALLS_FLUSH,
 	MAX_SQLITE_BIND_PARAMS,
+	MAX_TOTAL_INBOX_BYTES,
 	PIKA_CONTROL_PLANE_UNAVAILABLE,
 	type PostMessageBody,
 	PROACTIVE_COMPACT_BYTES,
@@ -162,6 +176,13 @@ const HOST_SCHEMA_STATEMENTS = [
 		paused_task_id INTEGER,
 		next_control_retry_at INTEGER,
 		control_retry_attempts INTEGER NOT NULL DEFAULT 0,
+		budget_yield_pending INTEGER NOT NULL DEFAULT 0 CHECK (budget_yield_pending IN (0, 1)),
+		budget_yield_until INTEGER,
+		open_retry_attempts INTEGER NOT NULL DEFAULT 0,
+		next_open_retry_at INTEGER,
+		pending_language_pending INTEGER NOT NULL DEFAULT 0 CHECK (pending_language_pending IN (0, 1)),
+		pending_language TEXT,
+		pending_language_revision INTEGER,
 		data_access_mode TEXT NOT NULL DEFAULT 'unrestricted' CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
 		archive_state TEXT NOT NULL DEFAULT 'ok' CHECK (archive_state IN ('ok', 'pending', 'paused', 'desynced')),
 		last_error TEXT,
@@ -242,6 +263,32 @@ function isSqliteFullError(err: unknown): boolean {
 	return /SQLITE_FULL|database or disk is full|storage quota/i.test(msg);
 }
 
+function isSchemaSkewError(err: unknown): boolean {
+	if (err instanceof SchemaSkewError) return true;
+	const msg = err instanceof Error ? err.message : String(err);
+	return /schema version .* newer|newer than supported|unsupported .* version|has no migration from version/i.test(msg);
+}
+
+function hasActiveSendSecret(env: Env): boolean {
+	return resolveSecretForKeyId(env, resolveSendKeyId(env)) !== null;
+}
+
+function computeCloudStatusFromDocs(opts: {
+	sealed: boolean;
+	execPaused: boolean;
+	live?: LiveState;
+	inboxCount: number;
+}): CloudStatus {
+	if (opts.sealed) return "idle";
+	if (opts.live?.run !== undefined) return "running";
+	if (opts.execPaused) return "paused";
+	if (opts.live?.runFailure !== undefined) {
+		return opts.live.runFailure.reason === "aborted" ? "interrupted" : "error";
+	}
+	if (opts.inboxCount > 0) return "queued";
+	return "idle";
+}
+
 function extractApiErrorCode(body: Record<string, unknown> | null): string {
 	if (!body) return "";
 	if (typeof body.error === "string") return body.error;
@@ -297,19 +344,33 @@ export class ConversationDO extends DurableObject<Env> {
 	#models: Models | undefined;
 	#commitObs: CommitObservation | undefined;
 	#openPromise: Promise<void> | undefined;
-	#openError: unknown = undefined;
+	#permanentOpenError: unknown = undefined;
+	#piWakeLoaded = false;
+	#openRetryAttempts = 0;
+	#nextOpenRetryAt: number | null = null;
+	#isRunActive = false;
+	#lastRunFailureTaskId: number | null = null;
 
 	// Cached live metadata synced with SQLite (never persisted credentials!)
 	#metaCache: HostMetaRow | null = null;
 	#directProviders: CloudDirectProviderConfig[] = [];
 	#remoteMcpServers: CloudRemoteMcpConfig[] = [];
+	#configCache: {
+		config: EdgeConfigResponse;
+		fetchedAt: number;
+		budget: ServiceBindingBudget;
+		lifecycleGen: number;
+	} | null = null;
+	#configCacheTtlMs = CONFIG_CACHE_TTL_MS;
 
-	// Lifecycle, alarm, and background coordination
+	// Lifecycle, config, compaction, alarm, and background coordination
 	#purged = false;
 	#storageFullDetected = false;
 	#hostSchemaEnsured = false;
 	#lifecycleGen = 0;
 	#lifecycleQueue: Promise<unknown> = Promise.resolve();
+	#configQueue: Promise<unknown> = Promise.resolve();
+	#compactionQueue: Promise<unknown> = Promise.resolve();
 	#alarmQueue: Promise<unknown> = Promise.resolve();
 	#inAlarmHandler = false;
 	#admittingCount = 0;
@@ -334,6 +395,8 @@ export class ConversationDO extends DurableObject<Env> {
 	#testBaseFetch: typeof fetch | undefined;
 	#sealWaitTimeoutMs = 10_000;
 	#onBeforeConfigureForTest: (() => Promise<void> | void) | undefined;
+	#onOpenAttemptForTest: (() => Promise<void> | void) | undefined;
+	#onAfterExportSnapshotForTest: (() => Promise<void> | void) | undefined;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -349,7 +412,11 @@ export class ConversationDO extends DurableObject<Env> {
 		sealWaitTimeoutMs?: number;
 		serviceBindingBudgetMaxTotal?: number;
 		serviceBindingBudgetMaxFlush?: number;
+		configCacheTtlMs?: number;
 		onBeforeConfigureForTest?: (() => Promise<void> | void) | null;
+		onOpenAttemptForTest?: (() => Promise<void> | void) | null;
+		onAfterExportSnapshotForTest?: (() => Promise<void> | void) | null;
+		resetOpenHandlesForTest?: boolean;
 	}): void {
 		if (opts.now) this.#clock = opts.now;
 		if (opts.sseIdleCloseMs !== undefined) {
@@ -362,13 +429,39 @@ export class ConversationDO extends DurableObject<Env> {
 		if (opts.serviceBindingBudgetMaxTotal !== undefined) {
 			this.#sbMaxTotal = opts.serviceBindingBudgetMaxTotal;
 			this.#activeBudget = null;
+			this.#configCache = null;
 		}
 		if (opts.serviceBindingBudgetMaxFlush !== undefined) {
 			this.#sbMaxFlush = opts.serviceBindingBudgetMaxFlush;
 			this.#activeBudget = null;
+			this.#configCache = null;
+		}
+		if (opts.configCacheTtlMs !== undefined) {
+			this.#configCacheTtlMs = Math.max(0, opts.configCacheTtlMs);
+			this.#configCache = null;
 		}
 		if (opts.onBeforeConfigureForTest !== undefined) {
 			this.#onBeforeConfigureForTest = opts.onBeforeConfigureForTest ?? undefined;
+		}
+		if (opts.onOpenAttemptForTest !== undefined) {
+			this.#onOpenAttemptForTest = opts.onOpenAttemptForTest ?? undefined;
+		}
+		if (opts.onAfterExportSnapshotForTest !== undefined) {
+			this.#onAfterExportSnapshotForTest = opts.onAfterExportSnapshotForTest ?? undefined;
+		}
+		if (opts.resetOpenHandlesForTest) {
+			this.#commitObs?.detach();
+			this.#commitObs = undefined;
+			this.#harness = undefined;
+			this.#conversation = undefined;
+			this.#registry = undefined;
+			this.#models = undefined;
+			this.#openPromise = undefined;
+			this.#permanentOpenError = undefined;
+			this.#piWakeLoaded = false;
+			this.#piWake = { active: false };
+			this.#isRunActive = false;
+			this.#configCache = null;
 		}
 	}
 
@@ -446,6 +539,13 @@ export class ConversationDO extends DurableObject<Env> {
 			control_retry_attempts: row.control_retry_attempts ?? 0,
 			uncertain_ingest_offset: row.uncertain_ingest_offset ?? null,
 			projection_blocked_until_ack: row.projection_blocked_until_ack ?? 0,
+			budget_yield_pending: row.budget_yield_pending ?? 0,
+			budget_yield_until: row.budget_yield_until ?? null,
+			open_retry_attempts: row.open_retry_attempts ?? 0,
+			next_open_retry_at: row.next_open_retry_at ?? null,
+			pending_language_pending: row.pending_language_pending ?? 0,
+			pending_language: row.pending_language ?? null,
+			pending_language_revision: row.pending_language_revision ?? null,
 		};
 		return this.#metaCache;
 	}
@@ -490,6 +590,34 @@ export class ConversationDO extends DurableObject<Env> {
 				name: "rejected_config_revision",
 				ddl: `ALTER TABLE host_meta ADD COLUMN rejected_config_revision INTEGER`,
 			},
+			{
+				name: "budget_yield_pending",
+				ddl: `ALTER TABLE host_meta ADD COLUMN budget_yield_pending INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "budget_yield_until",
+				ddl: `ALTER TABLE host_meta ADD COLUMN budget_yield_until INTEGER`,
+			},
+			{
+				name: "open_retry_attempts",
+				ddl: `ALTER TABLE host_meta ADD COLUMN open_retry_attempts INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "next_open_retry_at",
+				ddl: `ALTER TABLE host_meta ADD COLUMN next_open_retry_at INTEGER`,
+			},
+			{
+				name: "pending_language_pending",
+				ddl: `ALTER TABLE host_meta ADD COLUMN pending_language_pending INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "pending_language",
+				ddl: `ALTER TABLE host_meta ADD COLUMN pending_language TEXT`,
+			},
+			{
+				name: "pending_language_revision",
+				ddl: `ALTER TABLE host_meta ADD COLUMN pending_language_revision INTEGER`,
+			},
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
 		if (pending.length > 0) {
@@ -524,6 +652,24 @@ export class ConversationDO extends DurableObject<Env> {
 	#runLifecycle<T>(fn: () => Promise<T>): Promise<T> {
 		const run = this.#lifecycleQueue.then(fn, fn);
 		this.#lifecycleQueue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	#serializeConfig<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.#configQueue.then(fn, fn);
+		this.#configQueue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	#serializeCompaction<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.#compactionQueue.then(fn, fn);
+		this.#compactionQueue = run.then(
 			() => undefined,
 			() => undefined,
 		);
@@ -584,12 +730,31 @@ export class ConversationDO extends DurableObject<Env> {
 				`SELECT * FROM host_archive_watermarks WHERE singleton = 1`,
 			);
 			const now = this.#now();
+			const hmacMissing = !hasActiveSendSecret(this.env);
 			const terms: number[] = [];
+
+			// 0. Open-recovery / unhydrated Pi wake guard (Astra P1-03 + Opus P2-2):
+			// When `host_meta` exists and `!sealed` and Pi wake has NOT been hydrated yet
+			// (e.g. transient open failure on cold boot), NEVER call `deleteAlarm()` and NEVER spin at +1 s!
+			if (meta.sealed === 0 && !this.#piWakeLoaded && this.#permanentOpenError === undefined) {
+				const attempts = Math.max(meta.open_retry_attempts, this.#openRetryAttempts);
+				const storedNext = meta.next_open_retry_at ?? this.#nextOpenRetryAt;
+				const minBackoffAt = now + computeBackoffMs(attempts);
+				const openAt = storedNext !== null && storedNext > now ? storedNext : minBackoffAt;
+				terms.push(Math.max(now + 1_000, openAt));
+			}
+
+			// 0b. Service Binding budget yield wakeup (`alarm(now + 1_000)` for fresh 24-call budget; Opus P1-1 / Astra P1-09)
+			if (meta.sealed === 0 && meta.budget_yield_pending === 1) {
+				const yieldAt = meta.budget_yield_until ?? now + 1_000;
+				terms.push(Math.max(now + 1_000, yieldAt));
+			}
 
 			// 1. t_admit
 			if (meta.state === "initializing") {
+				const minInitAt = hmacMissing ? now + computeBackoffMs(meta.control_retry_attempts) : now + 1_000;
 				const checkAt = meta.init_check_at ?? now + 35_000;
-				terms.push(Math.max(now + 1_000, checkAt));
+				terms.push(Math.max(minInitAt, checkAt));
 			} else if (this.#admittingCount > 0) {
 				terms.push(now + 60_000);
 			}
@@ -604,8 +769,13 @@ export class ConversationDO extends DurableObject<Env> {
 				terms.push(Math.max(now + 1_000, this.#piWake.at));
 			}
 
-			// 4. t_projection (ONLY when !sealed && !blocked_until_ack && unprojected entries exist && outbox fits 64 MiB && !desynced)
-			if (meta.sealed === 0 && meta.archive_state !== "desynced" && meta.projection_blocked_until_ack === 0) {
+			// 4. t_projection (ONLY when !sealed && !blocked_until_ack && unprojected entries exist && outbox fits 64 MiB && !desynced && !schemaSkew)
+			if (
+				meta.sealed === 0 &&
+				meta.archive_state !== "desynced" &&
+				meta.projection_blocked_until_ack === 0 &&
+				this.#permanentOpenError === undefined
+			) {
 				const outboxBytes = wm?.outbox_bytes ?? 0;
 				if (outboxBytes < MAX_OUTBOX_BYTES) {
 					const hasUnprojected = await this.#hasUnprojectedEntries(meta.projected_entry_id);
@@ -618,8 +788,17 @@ export class ConversationDO extends DurableObject<Env> {
 
 			// 5. t_archive (ONLY when !sealed && outbox non-empty && !desynced)
 			if (meta.sealed === 0 && meta.archive_state !== "desynced" && (wm?.outbox_bytes ?? 0) > 0) {
-				const archAt = meta.next_archive_retry_at ?? now + 1_000;
-				terms.push(Math.max(now + 1_000, archAt));
+				if (hmacMissing) {
+					const minBackoffAt = now + computeBackoffMs(meta.archive_retry_attempts);
+					const archAt =
+						meta.next_archive_retry_at !== null && meta.next_archive_retry_at > now
+							? meta.next_archive_retry_at
+							: minBackoffAt;
+					terms.push(Math.max(now + 1_000, archAt));
+				} else {
+					const archAt = meta.next_archive_retry_at ?? now + 1_000;
+					terms.push(Math.max(now + 1_000, archAt));
+				}
 			}
 
 			// 6. t_control (ONLY when !sealed && (exec_paused || config_sync_pending || repair_pending))
@@ -627,8 +806,8 @@ export class ConversationDO extends DurableObject<Env> {
 				meta.sealed === 0 &&
 				(meta.exec_paused === 1 || meta.config_sync_pending === 1 || meta.repair_pending === 1)
 			) {
-				if (meta.exec_paused === 1) {
-					// Never spin at 1 Hz while paused: always require future exponential backoff (>= 5s)
+				if (meta.exec_paused === 1 || hmacMissing) {
+					// Never spin at 1 Hz while paused or HMAC secret missing: always require future exponential backoff (>= 5s)
 					const minBackoffAt = now + computeBackoffMs(meta.control_retry_attempts);
 					const ctrlAt =
 						meta.next_control_retry_at !== null && meta.next_control_retry_at > now
@@ -643,8 +822,17 @@ export class ConversationDO extends DurableObject<Env> {
 
 			// 7. t_meta (cancelled once sealed since PikaDO commits the authoritative seal manifest directly)
 			if (meta.sealed === 0 && meta.meta_dirty === 1) {
-				const metaAt = meta.next_meta_retry_at ?? now + 1_000;
-				terms.push(Math.max(now + 1_000, metaAt));
+				if (hmacMissing) {
+					const minBackoffAt = now + computeBackoffMs(meta.meta_retry_attempts);
+					const metaAt =
+						meta.next_meta_retry_at !== null && meta.next_meta_retry_at > now
+							? meta.next_meta_retry_at
+							: minBackoffAt;
+					terms.push(Math.max(now + 1_000, metaAt));
+				} else {
+					const metaAt = meta.next_meta_retry_at ?? now + 1_000;
+					terms.push(Math.max(now + 1_000, metaAt));
+				}
 			}
 
 			if (terms.length === 0) {
@@ -678,8 +866,9 @@ export class ConversationDO extends DurableObject<Env> {
 		if (this.#purged) {
 			throw new Error("conversation_purged");
 		}
-		if (this.#openError !== undefined) {
-			throw this.#openError;
+		// Only permanent schema/document skew is cached; transient open errors & SQLITE_FULL remain retryable (Astra P1-03).
+		if (this.#permanentOpenError !== undefined) {
+			throw this.#permanentOpenError;
 		}
 		const meta = await this.#readHostMeta();
 		if (!meta) {
@@ -694,12 +883,15 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 		}
 		await this.#openPromise;
-		if (this.#openError !== undefined) {
-			throw this.#openError;
+		if (this.#permanentOpenError !== undefined) {
+			throw this.#permanentOpenError;
+		}
+		if (!this.#harness || !this.#conversation) {
+			throw new Error("conversation_open_incomplete");
 		}
 		return {
-			harness: this.#harness!,
-			conversation: this.#conversation!,
+			harness: this.#harness,
+			conversation: this.#conversation,
 			meta: (await this.#readHostMeta())!,
 		};
 	}
@@ -707,6 +899,9 @@ export class ConversationDO extends DurableObject<Env> {
 	async #openInternal(initialMeta: HostMetaRow): Promise<void> {
 		const gen = this.#lifecycleGen;
 		try {
+			if (this.#onOpenAttemptForTest) {
+				await this.#onOpenAttemptForTest();
+			}
 			const db = this.#ensureDb();
 			// Verify schema version before calling SqliteStorage.open so newer schema never mutates!
 			await checkPiSchemaVersionReadOnly(db);
@@ -731,16 +926,20 @@ export class ConversationDO extends DurableObject<Env> {
 					getPinnedLanguage: () => this.#metaCache?.pinned_language ?? null,
 					getServiceBindingBudget: () => this.#currentServiceBindingBudget(),
 					resolveMagpieCloud: async () => {
-						const cfg = await this.#fetchFreshConfigForRuntime();
+						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
 						if (!cfg?.magpieCloud?.baseUrl || !cfg?.magpieCloud?.apiKey) return null;
 						const originCheck = validateCloudHttpsOrigin(cfg.magpieCloud.baseUrl);
 						if (!originCheck.ok) return null;
 						return { baseUrl: originCheck.origin, apiKey: cfg.magpieCloud.apiKey };
 					},
 					resolveRemoteMcpServers: async () => {
-						const cfg = await this.#fetchFreshConfigForRuntime();
+						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
 						return cfg?.remoteMcpServers ?? this.#remoteMcpServers;
 					},
+					onBudgetYield: async (wakeAtMs) => {
+						await this.#recordBudgetYield(wakeAtMs);
+					},
+					hasConfigOrBudgetForNextTurn: () => this.#hasConfigOrBudgetForNextTurn(),
 					getBaseFetch: () => this.#testBaseFetch ?? globalThis.fetch,
 				}),
 			);
@@ -775,8 +974,16 @@ export class ConversationDO extends DurableObject<Env> {
 							this.ctx.waitUntil(this.#reconcileAlarm().catch(() => {}));
 						}
 					},
-					onReport: () => {
-						// Non-fatal report hook; structured errors surfaced via live.runFailure
+					onReport: (report) => {
+						if (this.#purged || this.#lifecycleGen !== gen) return;
+						if (
+							(report.kind === "task_faulted" || report.kind === "task_interrupted") &&
+							report.task.kind === "pi.generation"
+						) {
+							const errDetail =
+								report.error instanceof Error ? report.error.message : String(report.error ?? report.reason);
+							this.ctx.waitUntil(this.#handleLiveTerminalTransition(gen, errDetail).catch(() => {}));
+						}
 					},
 				},
 				BACKGROUND_CONTEXT,
@@ -788,12 +995,33 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 
 			this.#piWake = harness.wake();
+			this.#piWakeLoaded = true;
+			this.#openRetryAttempts = 0;
+			this.#nextOpenRetryAt = null;
+			if (initialMeta.open_retry_attempts > 0 || initialMeta.next_open_retry_at !== null) {
+				await db
+					.transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta SET open_retry_attempts = 0, next_open_retry_at = NULL WHERE singleton = 1`,
+						);
+					})
+					.catch(() => {});
+			}
+
+			// Hydrate run/failure tracking before attaching commit observer so terminal LiveDoc-only
+			// transitions (e.g. failNoModel / abort with zero new pi_entries) are always detected!
+			const initLive = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+			this.#isRunActive = initLive?.run !== undefined;
+			this.#lastRunFailureTaskId = initLive?.runFailure ? Number(initLive.runFailure.taskId) : null;
 
 			// Strictly synchronous non-blocking commit observer!
 			this.#commitObs = harness.observeCommits({
 				advance: (pub) => {
 					const observedNow = this.#now();
 					let sawEntry = false;
+					let sawLiveTerminal = false;
+					let liveFailureDetail: string | null = null;
+					let sawInboxChange = false;
 					for (const change of pub.changes) {
 						if (change.type === "entry") {
 							sawEntry = true;
@@ -801,13 +1029,45 @@ export class ConversationDO extends DurableObject<Env> {
 							if (!this.#pendingObservedTimes.has(entryId)) {
 								this.#pendingObservedTimes.set(entryId, observedNow);
 							}
+						} else if (change.type === "document" && change.kind === "change") {
+							if (change.record.kind === "pi.live") {
+								const liveVal = change.value as LiveState;
+								const wasRunning = this.#isRunActive;
+								const nowRunning = liveVal.run !== undefined;
+								this.#isRunActive = nowRunning;
+								const curFailId = liveVal.runFailure ? Number(liveVal.runFailure.taskId) : null;
+								const newFailure = curFailId !== null && curFailId !== this.#lastRunFailureTaskId;
+								this.#lastRunFailureTaskId = curFailId;
+								if ((wasRunning && !nowRunning) || newFailure) {
+									sawLiveTerminal = true;
+									liveFailureDetail = liveVal.runFailure?.detail ?? null;
+								}
+							} else if (change.record.kind === "pi.inbox") {
+								sawInboxChange = true;
+							}
 						}
 					}
-					if (sawEntry && !this.#purged && this.#lifecycleGen === gen) {
+					if (this.#purged || this.#lifecycleGen !== gen) return;
+					if (sawEntry) {
 						this.#hasUnprojectedHint = true;
+					}
+					if (sawLiveTerminal) {
+						// Terminal LiveDoc transition (including LiveDoc-only failures/aborts with zero new pi_entries!):
+						// mark meta_dirty = 1 + flush coalesced outbox + sync status to PikaDO/Web immediately!
 						this.ctx.waitUntil(
-							this.#kickProjectionAndFlush(gen).catch(() => {}),
+							this.#handleLiveTerminalTransition(gen, liveFailureDetail).catch(() => {}),
 						);
+					} else if (sawEntry) {
+						if (this.#isRunActive) {
+							// Active multi-turn run: project locally into SQLite (0 SB calls) and coalesce/defer
+							// Edge outbox flush + meta sync until end-of-run or alarm! (Opus P1-1 / Astra P1-09)
+							this.ctx.waitUntil(this.#kickProjectionOnly(gen).catch(() => {}));
+						} else {
+							this.ctx.waitUntil(this.#kickProjectionAndFlush(gen).catch(() => {}));
+						}
+					}
+					if (sawInboxChange && this.#metaCache?.pending_language_pending === 1) {
+						this.ctx.waitUntil(this.#flushPendingLanguageIfReady(gen).catch(() => {}));
 					}
 				},
 				end: () => {},
@@ -824,13 +1084,15 @@ export class ConversationDO extends DurableObject<Env> {
 					.map((t) => t.tool)
 					.filter((t) => enabledToolNames.includes(t.name));
 
+				const resolvedProvider =
+					modelMeta?.provider ?? initialMeta.provider ?? (initialMeta.model ? "magpie" : null);
+				const resolvedModel = modelMeta?.id ?? initialMeta.model ?? null;
+
 				conv = await harness.root(BACKGROUND_CONTEXT, {
 					agent: {
-						...(modelMeta
-							? { model: { provider: modelMeta.provider, modelId: modelMeta.id } }
-							: initialMeta.provider && initialMeta.model
-								? { model: { provider: initialMeta.provider, modelId: initialMeta.model } }
-								: {}),
+						...(resolvedProvider && resolvedModel
+							? { model: { provider: resolvedProvider, modelId: resolvedModel } }
+							: {}),
 						thinkingLevel: (initialMeta.thinking as CloudThinkingLevel | null) ?? "off",
 						maxTurns: DEFAULT_MAX_TURNS,
 						tools: extTools,
@@ -844,10 +1106,30 @@ export class ConversationDO extends DurableObject<Env> {
 				initialMeta.conversation_id,
 				() => (this.#metaCache?.sealed ?? 0) === 1,
 				this.#sseIdleCloseMs,
+				() => (this.#metaCache?.exec_paused ?? 0) === 1,
 			);
 		} catch (err) {
 			this.#noteStorageError(err);
-			this.#openError = err;
+			if (isSchemaSkewError(err)) {
+				this.#permanentOpenError = err;
+			} else {
+				// Transient open error (or SQLITE_FULL): NEVER cache permanently — persist exponential backoff
+				// (`5 s -> 300 s`) so subsequent alarms retry open cleanly (Astra P1-03 + Opus P2-2).
+				const nextAttempts = Math.max(initialMeta.open_retry_attempts, this.#openRetryAttempts) + 1;
+				const nextRetryAt = this.#now() + computeBackoffMs(nextAttempts - 1);
+				this.#openRetryAttempts = nextAttempts;
+				this.#nextOpenRetryAt = nextRetryAt;
+				await this.#ensureDb()
+					.transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta SET open_retry_attempts = ?, next_open_retry_at = ? WHERE singleton = 1`,
+							nextAttempts,
+							nextRetryAt,
+						);
+					})
+					.catch(() => {});
+				await this.#readHostMeta().catch(() => {});
+			}
 			throw err;
 		}
 	}
@@ -860,6 +1142,15 @@ export class ConversationDO extends DurableObject<Env> {
 				getServiceTier: () => (this.#metaCache?.service_tier as CloudServiceTier | null) ?? null,
 				resolveCredential: async (providerId, signal) => this.#resolveProviderCredential(providerId, signal),
 				onControlPlaneUnavailable: async (reason) => this.#recordControlPlanePause(reason),
+				onBudgetYield: async (wakeAtMs) => this.#recordBudgetYield(wakeAtMs),
+				getActiveMessages: async () => {
+					if (!this.#conversation) return [];
+					const view = await this.#conversation.context(BACKGROUND_CONTEXT);
+					return view.messages;
+				},
+				getThinkingLevel: () => this.#metaCache?.thinking ?? null,
+				getSessionId: () => this.#metaCache?.session_id ?? null,
+				now: () => this.#now(),
 				baseFetch: this.#testBaseFetch,
 			},
 			this.#directProviders,
@@ -882,15 +1173,83 @@ export class ConversationDO extends DurableObject<Env> {
 	// -------------------------------------------------------------------------
 	// Edge Control-Plane Calls & Dynamic Credential Resolution
 
+	#getCachedConfig(budget: ServiceBindingBudget): EdgeConfigResponse | null {
+		const cached = this.#configCache;
+		if (!cached) return null;
+		if (cached.budget !== budget || cached.lifecycleGen !== this.#lifecycleGen) return null;
+		if (cached.config.lifecycleState !== "active") return null;
+		if (this.#configCacheTtlMs <= 0 || this.#now() - cached.fetchedAt >= this.#configCacheTtlMs) {
+			return null;
+		}
+		return cached.config;
+	}
+
+	#invalidateConfigCache(): void {
+		this.#configCache = null;
+	}
+
+	#hasConfigOrBudgetForNextTurn(): boolean {
+		const budget = this.#currentServiceBindingBudget();
+		return this.#getCachedConfig(budget) !== null || budget.canConsume("general");
+	}
+
+	async #recordBudgetYield(wakeAtMs: number): Promise<void> {
+		if (this.#purged) return;
+		const target = Math.max(this.#now() + 1_000, Math.trunc(wakeAtMs));
+		await this.#ensureDb()
+			.transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_meta
+					 SET budget_yield_pending = 1,
+					     budget_yield_until = CASE
+					         WHEN budget_yield_until IS NULL OR ? < budget_yield_until THEN ?
+					         ELSE budget_yield_until
+					     END
+					 WHERE singleton = 1`,
+					target,
+					target,
+				);
+			})
+			.catch(() => {});
+		await this.#readHostMeta().catch(() => {});
+		await this.#armEarliest(target).catch(() => {});
+	}
+
 	async #callEdgeConfig(
 		meta: HostMetaRow,
 		budget?: ServiceBindingBudget,
 		signal?: AbortSignal,
-	): Promise<{ status: number; body: Record<string, unknown> | null }> {
+		opts?: { bypassCache?: boolean; throwOnBudgetExhausted?: boolean },
+	): Promise<{
+		status: number;
+		body: Record<string, unknown> | null;
+		budgetExhausted?: boolean;
+		fromCache?: boolean;
+	}> {
 		const effectiveBudget = budget ?? this.#currentServiceBindingBudget();
-		if (!effectiveBudget.tryConsume("general")) {
-			return { status: 503, body: { error: "service_binding_budget_exhausted" } };
+		if (!opts?.bypassCache) {
+			const cached = this.#getCachedConfig(effectiveBudget);
+			if (cached) {
+				return {
+					status: 200,
+					body: cached as unknown as Record<string, unknown>,
+					fromCache: true,
+				};
+			}
 		}
+
+		if (!effectiveBudget.tryConsume("general")) {
+			// NEVER return synthetic 503 that masquerades as control-plane unavailability (Opus P1-1 / Astra P1-09)!
+			if (opts?.throwOnBudgetExhausted) {
+				throw new ServiceBindingBudgetExhaustedError();
+			}
+			return {
+				status: 0,
+				body: { error: "service_binding_budget_exhausted" },
+				budgetExhausted: true,
+			};
+		}
+
 		const relPath = "/__internal/cloud-conv/config";
 		const url = buildEdgeInternalUrl(
 			this.env.PIKA_BASE_PATH,
@@ -898,15 +1257,15 @@ export class ConversationDO extends DurableObject<Env> {
 			relPath,
 			`?conversationId=${encodeURIComponent(meta.conversation_id)}`,
 		);
-		const headers = await signCloudConvHeaders(this.env, {
-			dir: "c2e",
-			uid: meta.uid,
-			convId: meta.conversation_id,
-			method: "GET",
-			relPath,
-			nowMs: this.#now(),
-		});
 		try {
+			const headers = await signCloudConvHeaders(this.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "GET",
+				relPath,
+				nowMs: this.#now(),
+			});
 			const resp = await this.env.PIKA_EDGE.fetch(url, { method: "GET", headers, signal });
 			const text = await resp.text().catch(() => "");
 			let body: Record<string, unknown> | null = null;
@@ -918,16 +1277,32 @@ export class ConversationDO extends DurableObject<Env> {
 			} catch {
 				// non-JSON response
 			}
+			if (resp.status === 200 && body && (body as unknown as EdgeConfigResponse).lifecycleState === "active") {
+				this.#configCache = {
+					config: body as unknown as EdgeConfigResponse,
+					fetchedAt: this.#now(),
+					budget: effectiveBudget,
+					lifecycleGen: this.#lifecycleGen,
+				};
+			} else {
+				this.#invalidateConfigCache();
+			}
 			return { status: resp.status, body };
 		} catch {
+			this.#invalidateConfigCache();
 			return { status: 0, body: null };
 		}
 	}
 
-	async #fetchFreshConfigForRuntime(signal?: AbortSignal): Promise<EdgeConfigResponse | null> {
+	async #fetchFreshConfigForRuntime(
+		signal?: AbortSignal,
+		throwOnBudgetExhausted = false,
+	): Promise<EdgeConfigResponse | null> {
 		const meta = await this.#readHostMeta();
 		if (!meta) return null;
-		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal);
+		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal, {
+			throwOnBudgetExhausted,
+		});
 		if (res.status === 410 && res.body) {
 			if (
 				res.body.conversationId === meta.conversation_id &&
@@ -959,8 +1334,11 @@ export class ConversationDO extends DurableObject<Env> {
 			throw new Error(PIKA_CONTROL_PLANE_UNAVAILABLE);
 		}
 
-		// Always fetch live config from control plane sharing execution-scoped ServiceBindingBudget (P1-07)
-		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal);
+		// Share execution-scoped ServiceBindingBudget & short-TTL config cache; throw distinct
+		// ServiceBindingBudgetExhaustedError (NEVER PIKA_CONTROL_PLANE_UNAVAILABLE!) on budget exhaustion!
+		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal, {
+			throwOnBudgetExhausted: true,
+		});
 		if (res.status === 401 || res.status === 404 || res.status === 503 || res.status === 0 || res.status >= 500) {
 			throw new Error(PIKA_CONTROL_PLANE_UNAVAILABLE);
 		}
@@ -1104,14 +1482,6 @@ export class ConversationDO extends DurableObject<Env> {
 		const nextMetaSeq = meta.meta_seq + 1;
 		const relPath = `/__internal/cloud-conv/meta/${meta.conversation_id}`;
 		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, meta.uid, relPath);
-		const headers = await signCloudConvHeaders(this.env, {
-			dir: "c2e",
-			uid: meta.uid,
-			convId: meta.conversation_id,
-			method: "POST",
-			relPath,
-			nowMs: now,
-		});
 
 		const payload: Record<string, unknown> = {
 			archiveEpoch: capturedEpoch,
@@ -1128,6 +1498,14 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		try {
+			const headers = await signCloudConvHeaders(this.env, {
+				dir: "c2e",
+				uid: meta.uid,
+				convId: meta.conversation_id,
+				method: "POST",
+				relPath,
+				nowMs: now,
+			});
 			const resp = await this.env.PIKA_EDGE.fetch(url, {
 				method: "POST",
 				headers: { ...headers, "content-type": "application/json; charset=utf-8" },
@@ -1197,7 +1575,7 @@ export class ConversationDO extends DurableObject<Env> {
 			if (resp.status === 409) {
 				const errCode = extractApiErrorCode(respBody);
 				if (errCode === "stale_archive_epoch") {
-					const cfgRes = await this.#callEdgeConfig(meta, budget);
+					const cfgRes = await this.#callEdgeConfig(meta, budget, undefined, { bypassCache: true });
 					if (cfgRes.status === 410 && cfgRes.body) {
 						if (
 							cfgRes.body.conversationId === meta.conversation_id &&
@@ -1246,26 +1624,59 @@ export class ConversationDO extends DurableObject<Env> {
 	}
 
 	async #computeCloudStatus(meta: HostMetaRow): Promise<CloudStatus> {
-		if (meta.exec_paused === 1) return "paused";
 		if (meta.sealed === 1) return "idle";
 		if (this.#harness) {
 			try {
 				const live = await this.#harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				if (live?.run !== undefined) return "running";
 				const inbox = await this.#harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				if (inbox && inbox.items.length > 0) return "queued";
-				if (live?.runFailure !== undefined) {
-					return live.runFailure.reason === "aborted" ? "interrupted" : "error";
-				}
+				return computeCloudStatusFromDocs({
+					sealed: false,
+					execPaused: meta.exec_paused === 1,
+					live,
+					inboxCount: inbox?.items.length ?? 0,
+				});
 			} catch {
 				// fallback below
 			}
 		}
-		return "idle";
+		return meta.exec_paused === 1 ? "paused" : "idle";
 	}
 
 	// -------------------------------------------------------------------------
 	// Deadlock-free Archive Projector & Outbox Flusher
+
+	async #kickProjectionOnly(gen: number): Promise<void> {
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		await this.#runProjectionSerialized(gen);
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		await this.#reconcileAlarm().catch(() => {});
+	}
+
+	async #handleLiveTerminalTransition(gen: number, failureDetail: string | null): Promise<void> {
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		await this.#ensureDb()
+			.transaction(async (tx) => {
+				await tx.run(
+					`UPDATE host_meta
+					 SET meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = CASE
+					         WHEN ? IS NOT NULL THEN ?
+					         WHEN exec_paused = 1 THEN last_error
+					         ELSE NULL
+					     END
+					 WHERE singleton = 1 AND sealed = 0`,
+					failureDetail,
+					failureDetail ? failureDetail.slice(0, 256) : null,
+				);
+			})
+			.catch(() => {});
+		await this.#readHostMeta().catch(() => {});
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		await this.#flushPendingLanguageIfReady(gen).catch(() => {});
+		if (this.#purged || this.#lifecycleGen !== gen) return;
+		await this.#kickProjectionAndFlush(gen);
+	}
 
 	async #kickProjectionAndFlush(gen: number): Promise<void> {
 		if (this.#purged || this.#lifecycleGen !== gen) return;
@@ -1295,10 +1706,11 @@ export class ConversationDO extends DurableObject<Env> {
 			await this.#flushInFlight;
 			return;
 		}
+		let purgeConfirmed: PurgeConfirmedIdentity | undefined;
 		this.#flushInFlight = (async () => {
 			if (this.#purged || this.#lifecycleGen !== gen) return;
 			const db = this.#ensureDb();
-			await flushArchiveOutbox({
+			const res = await flushArchiveOutbox({
 				env: this.env,
 				db,
 				budget,
@@ -1307,19 +1719,21 @@ export class ConversationDO extends DurableObject<Env> {
 				fetchConfig: async () => {
 					const m = await this.#readHostMeta();
 					if (!m) return { status: 404, body: null };
-					return this.#callEdgeConfig(m, budget);
-				},
-				onPurgeConfirmed: async () => {
-					await this.#executePurge();
+					return this.#callEdgeConfig(m, budget, undefined, { bypassCache: true });
 				},
 				onConfigConverge: async (cfgObj) => {
 					await this.#convergeFromConfig(cfgObj as unknown as EdgeConfigResponse);
 				},
 			});
+			purgeConfirmed = res.purgeConfirmed;
 		})().finally(() => {
 			this.#flushInFlight = undefined;
 		});
 		await this.#flushInFlight;
+		// Execute purge AFTER `#flushInFlight` settles so `#executePurge()` NEVER self-waits on `#flushInFlight` (Astra P2-03)!
+		if (purgeConfirmed && !this.#purged && this.#lifecycleGen === gen) {
+			await this.#executePurge();
+		}
 	}
 
 	/**
@@ -1584,10 +1998,17 @@ export class ConversationDO extends DurableObject<Env> {
 	async #convergeFromConfig(
 		cfg: EdgeConfigResponse,
 	): Promise<{ ok: true } | { ok: false; status: number; code: string; message: string }> {
+		return this.#serializeConfig(() => this.#convergeFromConfigUnlocked(cfg));
+	}
+
+	async #convergeFromConfigUnlocked(
+		cfg: EdgeConfigResponse,
+	): Promise<{ ok: true } | { ok: false; status: number; code: string; message: string }> {
 		const meta = await this.#readHostMeta();
 		if (!meta) return { ok: true };
 
 		if (cfg.lifecycleState === "sealed") {
+			this.#invalidateConfigCache();
 			await this.#ensureDb().transaction(async (tx) => {
 				await tx.run(
 					`UPDATE host_meta
@@ -1596,6 +2017,11 @@ export class ConversationDO extends DurableObject<Env> {
 					     meta_retry_attempts = 0,
 					     control_retry_attempts = 0,
 					     config_sync_pending = 0,
+					     budget_yield_pending = 0,
+					     budget_yield_until = NULL,
+					     pending_language_pending = 0,
+					     pending_language = NULL,
+					     pending_language_revision = NULL,
 					     rejected_config_revision = NULL,
 					     next_meta_retry_at = NULL,
 					     next_archive_retry_at = NULL,
@@ -1638,7 +2064,7 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		if (cfg.configRevision > refreshed.applied_config_revision || refreshed.config_sync_pending === 1) {
-			const syncRes = await this.#applyConfigSyncLocal({
+			const syncRes = await this.#applyConfigSyncUnlocked({
 				configRevision: cfg.configRevision,
 				dataAccessMode: cfg.dataAccessMode,
 				provider: cfg.provider,
@@ -1707,6 +2133,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 		this.#inAlarmHandler = true;
 		const budget = this.#beginExecutionBudget(true);
+		this.#invalidateConfigCache();
 		try {
 			// Arm recovery alarm BEFORE harness.resume() — RETHROWING if setAlarm fails!
 			await this.#armEarliest(this.#now() + 60_000);
@@ -1716,7 +2143,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 				// 1. Converge `initializing` state against control plane
 				if (meta.state === "initializing") {
-					const cfgRes = await this.#callEdgeConfig(meta, budget);
+					const cfgRes = await this.#callEdgeConfig(meta, budget, undefined, { bypassCache: true });
 					if (cfgRes.status === 410 && cfgRes.body) {
 						if (
 							cfgRes.body.conversationId === meta.conversation_id &&
@@ -1769,7 +2196,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 				// 2. Control-plane pause recovery via atomic-eligibility `continue` + unconditional `pause_epoch` CAS!
 				if (refreshed.sealed === 0 && refreshed.exec_paused === 1) {
-					const cfgRes = await this.#callEdgeConfig(refreshed, budget);
+					const cfgRes = await this.#callEdgeConfig(refreshed, budget, undefined, { bypassCache: true });
 					if (cfgRes.status === 410 && cfgRes.body) {
 						if (
 							cfgRes.body.conversationId === refreshed.conversation_id &&
@@ -1834,7 +2261,7 @@ export class ConversationDO extends DurableObject<Env> {
 					(refreshed.config_sync_pending === 1 || refreshed.repair_pending === 1)
 				) {
 					// 2b. Retry pending config sync / repair convergence (P1-02)
-					const cfgRes = await this.#callEdgeConfig(refreshed, budget);
+					const cfgRes = await this.#callEdgeConfig(refreshed, budget, undefined, { bypassCache: true });
 					if (cfgRes.status === 410 && cfgRes.body) {
 						if (
 							cfgRes.body.conversationId === refreshed.conversation_id &&
@@ -1860,25 +2287,79 @@ export class ConversationDO extends DurableObject<Env> {
 
 				if (this.#purged || this.#lifecycleGen !== gen) return;
 
-				// 3. Resume Pi durable tasks if not sealed and not paused
+				// 3. Resume Pi durable tasks if not sealed and not paused — isolated in its own try/catch so
+				// a transient Pi open error NEVER prevents Step 4 outbox flushing (Opus P2-2 + Astra P1-03)!
+				let budgetYieldResumed = false;
 				const currentMeta = await this.#readHostMeta();
 				if (currentMeta && currentMeta.sealed === 0 && currentMeta.exec_paused === 0) {
-					const { harness } = await this.#ensureOpen();
-					this.#piWake = harness.wake();
-					if (this.#piWake.active || (this.#piWake.at !== undefined && this.#piWake.at <= this.#now())) {
-						harness.resume();
+					try {
+						const { harness } = await this.#ensureOpen();
+						if (currentMeta.budget_yield_pending === 1) {
+							budgetYieldResumed = true;
+							await this.#ensureDb().transaction(async (tx) => {
+								await tx.run(
+									`UPDATE host_meta SET budget_yield_pending = 0, budget_yield_until = NULL WHERE singleton = 1`,
+								);
+							});
+							await this.#readHostMeta();
+							// Wake any parked tool / afterTools BudgetYieldTask sleeping on BudgetYieldSignal
+							// immediately with this fresh 24-call alarm budget!
+							const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+							for (const taskInfo of inspection.tasks) {
+								const st = taskInfo.record.state;
+								if (st.status !== "sleeping" || !Array.isArray(st.signals)) continue;
+								for (const sig of st.signals) {
+									if (sig.signal === BUDGET_YIELD_SIGNAL_NAME) {
+										await harness
+											.signal(
+												taskInfo.record.id,
+												BudgetYieldSignal,
+												sig.key,
+												{ resumedAt: this.#now() },
+												BACKGROUND_CONTEXT,
+											)
+											.catch(() => {});
+									}
+								}
+							}
+						}
+						if (currentMeta.pending_language_pending === 1) {
+							await this.#flushPendingLanguageIfReady(gen).catch(() => {});
+						}
+						this.#piWake = harness.wake();
+						if (
+							this.#piWake.active ||
+							(this.#piWake.at !== undefined && this.#piWake.at <= this.#now()) ||
+							budgetYieldResumed
+						) {
+							harness.resume();
+						}
+					} catch (openErr) {
+						this.#noteStorageError(openErr);
+						// Continue to Step 4 so outbox/meta still drain when SQLite is readable!
 					}
 				}
 
-				// 4. Project committed entries & flush archive outbox & sync meta
-				if (!this.#purged && this.#lifecycleGen === gen) {
-					await this.#runProjectionSerialized(gen);
+				// 4. Project committed entries & flush archive outbox & sync meta.
+				// When an active budget-yielded multi-turn run just resumed with fresh budget, keep the
+				// fresh SB calls available for the active tool run (end-of-run commit flushes coalesced batch!).
+				if (!this.#purged && this.#lifecycleGen === gen && this.#permanentOpenError === undefined) {
+					await this.#runProjectionSerialized(gen).catch((e) => {
+						this.#noteStorageError(e);
+					});
 				}
-				if (!this.#purged && this.#lifecycleGen === gen) {
-					await this.#runFlushSerialized(gen, budget);
-				}
-				if (!this.#purged && this.#lifecycleGen === gen) {
-					await this.#syncMetaToEdge(budget);
+				const wm = await this.#ensureDb()
+					.get<WatermarkRow>(`SELECT * FROM host_archive_watermarks WHERE singleton = 1`)
+					.catch(() => undefined);
+				const outboxAtCap = (wm?.outbox_bytes ?? 0) >= MAX_OUTBOX_BYTES;
+				const deferForActiveRun = budgetYieldResumed && this.#isRunActive && !outboxAtCap;
+				if (!deferForActiveRun) {
+					if (!this.#purged && this.#lifecycleGen === gen) {
+						await this.#runFlushSerialized(gen, budget);
+					}
+					if (!this.#purged && this.#lifecycleGen === gen) {
+						await this.#syncMetaToEdge(budget);
+					}
 				}
 			} catch (err) {
 				this.#noteStorageError(err);
@@ -2028,6 +2509,12 @@ export class ConversationDO extends DurableObject<Env> {
 				const headerTimestamp = body.headerTimestamp ?? new Date(this.#now()).toISOString();
 				const modelMetaJson = body.modelMeta ? JSON.stringify(sanitizeWellFormed(body.modelMeta)) : null;
 				const initConfigRev = body.configRevision ?? 1;
+				const explicitInitProvider =
+					typeof body.provider === "string" && body.provider.trim().length > 0 ? body.provider.trim() : null;
+				const explicitInitModel =
+					typeof body.model === "string" && body.model.trim().length > 0 ? body.model.trim() : null;
+				const initModel = explicitInitModel ?? body.modelMeta?.id ?? null;
+				const initProvider = explicitInitProvider ?? body.modelMeta?.provider ?? (initModel ? "magpie" : null);
 
 				await this.#ensureDb().transaction(async (tx) => {
 					await tx.run(
@@ -2045,8 +2532,8 @@ export class ConversationDO extends DurableObject<Env> {
 						body.archiveEpoch ?? 1,
 						headerTimestamp,
 						modelMetaJson,
-						body.provider ?? body.modelMeta?.provider ?? null,
-						body.model ?? body.modelMeta?.id ?? null,
+						initProvider,
+						initModel,
 						body.thinking ?? "off",
 						body.serviceTier ?? "standard",
 						language,
@@ -2098,6 +2585,124 @@ export class ConversationDO extends DurableObject<Env> {
 	async #applyConfigSyncLocal(
 		body: ConfigSyncBody,
 	): Promise<{ ok: true; configRevision: number } | { ok: false; status: number; code: string; message: string }> {
+		return this.#serializeConfig(() => this.#applyConfigSyncUnlocked(body));
+	}
+
+	/**
+	 * Safely emits a hidden `pika.language` switch entry atomically inside ONE `conversation.commit`:
+	 * - Never triggers `startRun()` on a failed run with retained inbox (`live.run == null && inbox.items.length > 0`)!
+	 * - Enforces unified Inbox capacity (`inbox.items.length < 8` AND `totalBytes + encodedLangBytes <= 1 MiB`)!
+	 * Returns `"deferred"` when full or failed-run-with-retained-inbox so caller persists `pending_language`
+	 * in `host_meta` and emits it once capacity/idle allows (Astra P1-06).
+	 */
+	async #tryEmitLanguageSwitch(
+		conversation: Conversation,
+		opts: {
+			configRevision: number;
+			targetLang: string | null;
+			pinnedLang: string | null;
+			allowStartRunOnRetainedInbox?: boolean;
+		},
+	): Promise<"emitted" | "deferred"> {
+		const text = opts.targetLang
+			? languageSwitchText(opts.targetLang)
+			: languageResetText(opts.pinnedLang ?? undefined);
+		const langEntry = {
+			kind: "pika.language",
+			model: [{ role: "user" as const, content: text, timestamp: this.#now() }],
+			data: { content: text, display: false },
+		};
+		try {
+			return await conversation.commit(async (tx): Promise<"emitted" | "deferred"> => {
+				const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
+				if (adm.sealed) return "deferred";
+
+				const live = await tx.doc(LiveDoc, ROOT_CONVERSATION_ID);
+				const inbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
+				const isBusy = live.run !== undefined;
+
+				// Guard 1: Failed/aborted run with retained inbox -> NEVER trigger startRun() via passive language write!
+				if (!isBusy && inbox.items.length > 0 && !opts.allowStartRunOnRetainedInbox) {
+					return "deferred";
+				}
+
+				// Guard 2: Unified Inbox capacity when busy (`inbox.items.length < 8` AND `totalBytes + encoded <= 1 MiB`)
+				if (isBusy) {
+					const simulatedItem = {
+						id: 999_999_999,
+						mode: "write" as const,
+						entry: langEntry,
+					};
+					const projectedBytes = utf8ByteLength(JSON.stringify([...inbox.items, simulatedItem]));
+					if (inbox.items.length >= MAX_INBOX_ITEMS || projectedBytes > MAX_TOTAL_INBOX_BYTES) {
+						return "deferred";
+					}
+				}
+
+				await conversation.admit(tx, {
+					type: "write",
+					requestId: `lang-sync:${opts.configRevision}`,
+					entry: langEntry,
+				});
+
+				// Post-admit exact check (defense in depth — rolls back admit on any overflow!)
+				const updatedInbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
+				if (
+					updatedInbox.items.length > MAX_INBOX_ITEMS ||
+					utf8ByteLength(JSON.stringify(updatedInbox.items)) > MAX_TOTAL_INBOX_BYTES
+				) {
+					throw new Error("pika_language_inbox_capacity_exceeded");
+				}
+				return "emitted";
+			}, BACKGROUND_CONTEXT);
+		} catch (err) {
+			if (err instanceof Error && err.message === "pika_language_inbox_capacity_exceeded") {
+				return "deferred";
+			}
+			throw err;
+		}
+	}
+
+	async #flushPendingLanguageIfReady(gen: number): Promise<boolean> {
+		if (this.#purged || this.#lifecycleGen !== gen) return false;
+		const meta = await this.#readHostMeta();
+		if (
+			!meta ||
+			meta.sealed === 1 ||
+			meta.pending_language_pending !== 1 ||
+			meta.pending_language_revision === null
+		) {
+			return false;
+		}
+		if (!this.#conversation) return false;
+
+		const capturedRev = meta.pending_language_revision;
+		const outcome = await this.#tryEmitLanguageSwitch(this.#conversation, {
+			configRevision: capturedRev,
+			targetLang: meta.pending_language,
+			pinnedLang: meta.pinned_language,
+		});
+		if (outcome !== "emitted") return false;
+
+		await this.#ensureDb().transaction(async (tx) => {
+			await tx.run(
+				`UPDATE host_meta
+				 SET pending_language_pending = 0,
+				     pending_language = NULL,
+				     pending_language_revision = NULL
+				 WHERE singleton = 1 AND pending_language_revision = ?`,
+				capturedRev,
+			);
+		});
+		await this.#readHostMeta();
+		return true;
+	}
+
+	async #applyConfigSyncUnlocked(
+		body: ConfigSyncBody,
+	): Promise<{ ok: true; configRevision: number } | { ok: false; status: number; code: string; message: string }> {
+		const capturedGen = this.#lifecycleGen;
+		this.#invalidateConfigCache();
 		await this.#ensureHostSchemaColumns();
 		const meta = await this.#readHostMeta();
 		if (!meta) return { ok: false, status: 404, code: "not_found", message: "Conversation not initialized" };
@@ -2168,9 +2773,28 @@ export class ConversationDO extends DurableObject<Env> {
 			nextTools.memory = false;
 		}
 
-		// Check target model available input context window against current active context (RFC-010 §4.1.4 & P1-02)
-		const nextModelMeta = body.modelMeta !== undefined ? body.modelMeta : parseModelMeta(meta.model_meta_json);
-		if (nextModelMeta && nextModelMeta.contextWindow > 0) {
+		// Explicit `modelMeta` provider/model resolution (Astra P1-05):
+		// When `provider` is `null` or `undefined`, ALWAYS fall back to `modelMeta?.provider ?? meta.provider ?? "magpie"`!
+		let nextModelMeta = body.modelMeta !== undefined ? body.modelMeta : parseModelMeta(meta.model_meta_json);
+		const explicitProvider =
+			typeof body.provider === "string" && body.provider.trim().length > 0 ? body.provider.trim() : null;
+		const explicitModel =
+			typeof body.model === "string" && body.model.trim().length > 0 ? body.model.trim() : null;
+		const nextProvider = explicitProvider ?? nextModelMeta?.provider ?? meta.provider ?? "magpie";
+		const nextModel = explicitModel ?? nextModelMeta?.id ?? meta.model ?? null;
+		if (
+			body.modelMeta === undefined &&
+			nextModelMeta &&
+			nextModel &&
+			(nextModelMeta.id !== nextModel || nextModelMeta.provider !== nextProvider)
+		) {
+			nextModelMeta = { ...nextModelMeta, id: nextModel, provider: nextProvider };
+		}
+
+		// Check target model available input context window when switching/updating model (RFC-010 §4.1.4 & P1-02)
+		const modelChanged =
+			body.modelMeta !== undefined || body.model !== undefined || body.provider !== undefined;
+		if (modelChanged && nextModelMeta && nextModelMeta.contextWindow > 0) {
 			const { conversation } = await this.#ensureOpen();
 			const ctxView = await conversation.context(BACKGROUND_CONTEXT);
 			const activeBytes = estimateActiveContextBytes(ctxView.messages);
@@ -2186,7 +2810,7 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 		}
 
-		// Language handling: pin before first run; emit hidden custom message after first run!
+		// Language handling: pin before first run; emit hidden custom message (or defer if inbox full / failed-run-with-inbox) after first run!
 		let nextLang = meta.language;
 		let nextPinnedLang = meta.pinned_language;
 		let languageChanged = false;
@@ -2209,8 +2833,6 @@ export class ConversationDO extends DurableObject<Env> {
 			nextPinnedLang = nextLang;
 		}
 
-		const nextProvider = body.provider !== undefined ? body.provider : (nextModelMeta?.provider ?? meta.provider);
-		const nextModel = body.model !== undefined ? body.model : (nextModelMeta?.id ?? meta.model);
 		const nextThinking = body.thinking !== undefined ? body.thinking : meta.thinking;
 		const nextTier = body.serviceTier !== undefined ? body.serviceTier : meta.service_tier;
 
@@ -2218,12 +2840,19 @@ export class ConversationDO extends DurableObject<Env> {
 		// `conversation.configure(...)` and advance `config_revision` / `applied_config_revision`
 		// ONLY AFTER Pi configuration succeeds!
 		await this.#ensureDb().transaction(async (tx) => {
-			await tx.run(`UPDATE host_meta SET config_sync_pending = 1 WHERE singleton = 1`);
+			await tx.run(
+				`UPDATE host_meta SET config_sync_pending = 1 WHERE singleton = 1 AND sealed = 0 AND applied_config_revision <= ?`,
+				body.configRevision,
+			);
 		});
 		await this.#readHostMeta();
 
 		const { conversation } = await this.#ensureOpen();
 		this.#models = this.#buildModelsInstance(nextModelMeta);
+
+		let pendingLanguagePending = meta.pending_language_pending;
+		let pendingLanguageValue = meta.pending_language;
+		let pendingLanguageRevision = meta.pending_language_revision;
 
 		try {
 			if (this.#onBeforeConfigureForTest) {
@@ -2246,23 +2875,22 @@ export class ConversationDO extends DurableObject<Env> {
 				BACKGROUND_CONTEXT,
 			);
 
-			// Mid-session language switch: append hidden custom message so prompt prefix cache holds!
+			// Mid-session language switch: enforce unified inbox capacity & failed-run-with-inbox guard (Astra P1-06)!
 			if (hasPriorConversation && languageChanged) {
-				const text = nextLang
-					? languageSwitchText(nextLang)
-					: languageResetText(nextPinnedLang ?? undefined);
-				await conversation.submit(
-					{
-						type: "write",
-						requestId: `lang-sync:${body.configRevision}`,
-						entry: {
-							kind: "pika.language",
-							model: [{ role: "user", content: text, timestamp: this.#now() }],
-							data: { content: text, display: false },
-						},
-					},
-					BACKGROUND_CONTEXT,
-				);
+				const emitRes = await this.#tryEmitLanguageSwitch(conversation, {
+					configRevision: body.configRevision,
+					targetLang: nextLang,
+					pinnedLang: nextPinnedLang,
+				});
+				if (emitRes === "emitted") {
+					pendingLanguagePending = 0;
+					pendingLanguageValue = null;
+					pendingLanguageRevision = null;
+				} else {
+					pendingLanguagePending = 1;
+					pendingLanguageValue = nextLang;
+					pendingLanguageRevision = body.configRevision;
+				}
 			}
 		} catch (err) {
 			this.#noteStorageError(err);
@@ -2280,8 +2908,13 @@ export class ConversationDO extends DurableObject<Env> {
 			};
 		}
 
-		await this.#ensureDb().transaction(async (tx) => {
-			await tx.run(
+		if (this.#purged || this.#lifecycleGen !== capturedGen) {
+			return { ok: false, status: 409, code: "conversation_sealed", message: "Conversation lifecycle changed during config sync" };
+		}
+
+		// Revision + lifecycle + monotonic mode CAS (Astra P1-04): older overlapping syncs can NEVER overwrite a newer revision!
+		const updatedRows = await this.#ensureDb().transaction(async (tx) => {
+			return tx.runCounted(
 				`UPDATE host_meta
 				 SET state = 'active',
 				     init_check_at = NULL,
@@ -2298,9 +2931,15 @@ export class ConversationDO extends DurableObject<Env> {
 				     service_tier = ?,
 				     language = ?,
 				     pinned_language = ?,
+				     pending_language_pending = ?,
+				     pending_language = ?,
+				     pending_language_revision = ?,
 				     tools_json = ?,
 				     model_meta_json = ?
-				 WHERE singleton = 1`,
+				 WHERE singleton = 1
+				   AND sealed = 0
+				   AND applied_config_revision <= ?
+				   AND (data_access_mode = 'unrestricted' OR data_access_mode = ?)`,
 				body.configRevision,
 				body.configRevision,
 				nextMode,
@@ -2310,15 +2949,60 @@ export class ConversationDO extends DurableObject<Env> {
 				nextTier,
 				nextLang,
 				nextPinnedLang,
+				pendingLanguagePending,
+				pendingLanguageValue,
+				pendingLanguageRevision,
 				JSON.stringify(nextTools),
 				nextModelMeta ? JSON.stringify(sanitizeWellFormed(nextModelMeta)) : null,
+				body.configRevision,
+				nextMode,
 			);
 		});
 
-		await this.#readHostMeta();
+		const latestMeta = await this.#readHostMeta();
 		this.#models = this.#buildModelsInstance();
-		await this.#reconcileAlarm().catch(() => {});
 
+		if (updatedRows === 0) {
+			if (!latestMeta) {
+				return { ok: false, status: 404, code: "not_found", message: "Conversation not initialized" };
+			}
+			if (latestMeta.sealed === 1) {
+				return { ok: false, status: 409, code: "conversation_sealed", message: "Conversation is sealed" };
+			}
+			if (latestMeta.applied_config_revision > body.configRevision) {
+				return { ok: true, configRevision: latestMeta.applied_config_revision };
+			}
+			// Concurrent irreversible mode latch occurred mid-sync -> restore Pi configuration to latestMeta & return 409!
+			const latestTools = parseToolsJson(latestMeta.tools_json);
+			const latestEnabled = computeEnabledCloudToolNames(latestTools, latestMeta.data_access_mode);
+			const restoredTools = this.#registry!
+				.snapshot()
+				.tools()
+				.map((t) => t.tool)
+				.filter((t) => latestEnabled.includes(t.name));
+			await conversation
+				.configure(
+					{
+						...(latestMeta.provider && latestMeta.model
+							? { model: { provider: latestMeta.provider, modelId: latestMeta.model } }
+							: {}),
+						thinkingLevel: (latestMeta.thinking as CloudThinkingLevel | null) ?? "off",
+						maxTurns: DEFAULT_MAX_TURNS,
+						tools: restoredTools,
+					},
+					BACKGROUND_CONTEXT,
+				)
+				.catch(() => {});
+			const code = latestMeta.data_access_mode === "private_memory" ? "memory_already_exposed" : "memory_tainted";
+			return {
+				ok: false,
+				status: 409,
+				code,
+				message: `Concurrent data_access_mode latch to ${latestMeta.data_access_mode} rejected config revision ${body.configRevision}`,
+			};
+		}
+
+		await this.#reconcileAlarm().catch(() => {});
 		return { ok: true, configRevision: body.configRevision };
 	}
 
@@ -2490,6 +3174,13 @@ export class ConversationDO extends DurableObject<Env> {
 						     sealed_sha256 = ?,
 						     exec_paused = 0,
 						     paused_task_id = NULL,
+						     budget_yield_pending = 0,
+						     budget_yield_until = NULL,
+						     open_retry_attempts = 0,
+						     next_open_retry_at = NULL,
+						     pending_language_pending = 0,
+						     pending_language = NULL,
+						     pending_language_revision = NULL,
 						     config_sync_pending = 0,
 						     rejected_config_revision = NULL,
 						     repair_pending = 0,
@@ -2517,6 +3208,7 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 
 			await this.#readHostMeta();
+			this.#invalidateConfigCache();
 			this.#lifecycleGen += 1;
 			this.#piWake = harness.wake();
 			await this.#reconcileAlarm().catch(() => {});
@@ -2570,60 +3262,108 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		if (archiveEpoch === meta.archive_epoch) {
 			if (meta.session_id === sessionId) {
+				// Idempotent same-(session_id, archive_epoch) retry (Astra P1-01):
+				// verify unprojected entries / alarm state and reliably re-arm alarm BEFORE returning 200!
+				const gen = this.#lifecycleGen;
+				const hasUnprojected = await this.#hasUnprojectedEntries(meta.projected_entry_id);
+				if (hasUnprojected) {
+					this.#hasUnprojectedHint = true;
+					await this.#runProjectionSerialized(gen).catch(() => {});
+				}
+				try {
+					await this.#reconcileAlarm();
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					return {
+						ok: false,
+						status: 503,
+						code: "alarm_schedule_failed",
+						message: `Failed to reconcile archive-repair recovery alarm: ${msg}`,
+					};
+				}
 				return { ok: true };
 			}
 			return { ok: false, status: 409, code: "archive_epoch_conflict", message: "Same archiveEpoch with differing sessionId" };
 		}
 
-		await this.#ensureDb().transaction(async (tx) => {
-			await tx.run(`DELETE FROM host_archive_outbox`);
-			await tx.run(`DELETE FROM host_staged_refs`);
-			await tx.run(
-				`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 0, outbox_bytes = 0 WHERE singleton = 1`,
-			);
-			await tx.run(
-				`UPDATE host_meta
-				 SET session_id = ?,
-				     archive_epoch = ?,
-				     meta_seq = 0,
-				     flush_gen = flush_gen + 1,
-				     projected_entry_id = 0,
-				     last_projected_pika_id = NULL,
-				     last_snapshot_hash = NULL,
-				     folded_system_json = ?,
-				     reset_system_after_compaction = 0,
-				     current_max_batch_lines = ?,
-				     ok_batches_since_halve = 0,
-				     zero_progress_count = 0,
-				     reprepare_attempts = 0,
-				     stage_retry_count = 0,
-				     transport_400_count = 0,
-				     same_500_count = 0,
-				     last_500_offset = NULL,
-				     archive_retry_attempts = 0,
-				     uncertain_ingest_offset = NULL,
-				     projection_blocked_until_ack = 0,
-				     next_archive_retry_at = NULL,
-				     repair_pending = 0,
-				     archive_state = 'pending',
-				     meta_dirty = 1,
-				     meta_dirty_gen = meta_dirty_gen + 1,
-				     meta_retry_attempts = 0,
-				     next_meta_retry_at = NULL,
-				     last_error = NULL
-				 WHERE singleton = 1`,
-				sessionId,
-				archiveEpoch,
-				JSON.stringify(emptyFoldedSystem()),
-				DEFAULT_MAX_BATCH_LINES,
-			);
-		});
+		// Astra P1-01: arm recovery alarm (`now + 5_000`) BEFORE committing new `(session_id, archive_epoch)` in SQLite!
+		try {
+			await this.#withPreAdmitAlarm(5_000, async () => {
+				await this.#ensureDb().transaction(async (tx) => {
+					await tx.run(`DELETE FROM host_archive_outbox`);
+					await tx.run(`DELETE FROM host_staged_refs`);
+					await tx.run(
+						`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 0, outbox_bytes = 0 WHERE singleton = 1`,
+					);
+					await tx.run(
+						`UPDATE host_meta
+						 SET session_id = ?,
+						     archive_epoch = ?,
+						     meta_seq = 0,
+						     flush_gen = flush_gen + 1,
+						     projected_entry_id = 0,
+						     last_projected_pika_id = NULL,
+						     last_snapshot_hash = NULL,
+						     folded_system_json = ?,
+						     reset_system_after_compaction = 0,
+						     current_max_batch_lines = ?,
+						     ok_batches_since_halve = 0,
+						     zero_progress_count = 0,
+						     reprepare_attempts = 0,
+						     stage_retry_count = 0,
+						     transport_400_count = 0,
+						     same_500_count = 0,
+						     last_500_offset = NULL,
+						     archive_retry_attempts = 0,
+						     uncertain_ingest_offset = NULL,
+						     projection_blocked_until_ack = 0,
+						     next_archive_retry_at = NULL,
+						     repair_pending = 0,
+						     archive_state = 'pending',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     meta_retry_attempts = 0,
+						     next_meta_retry_at = NULL,
+						     last_error = NULL
+						 WHERE singleton = 1`,
+						sessionId,
+						archiveEpoch,
+						JSON.stringify(emptyFoldedSystem()),
+						DEFAULT_MAX_BATCH_LINES,
+					);
+				});
+			});
+		} catch (err) {
+			this.#noteStorageError(err);
+			if (isSqliteFullError(err)) {
+				throw err;
+			}
+			const msg = err instanceof Error ? err.message : String(err);
+			return {
+				ok: false,
+				status: 503,
+				code: "alarm_schedule_failed",
+				message: `Failed to arm pre-commit archive-repair recovery alarm: ${msg}`,
+			};
+		}
 
 		await this.#readHostMeta();
+		this.#invalidateConfigCache();
 		this.#hasUnprojectedHint = true;
 		const gen = this.#lifecycleGen;
 		await this.#runProjectionSerialized(gen).catch(() => {});
-		await this.#reconcileAlarm().catch(() => {});
+		// NEVER swallow `#reconcileAlarm()` errors — propagate 503 so PikaDO keeps `repair_state = 'pending'`!
+		try {
+			await this.#reconcileAlarm();
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return {
+				ok: false,
+				status: 503,
+				code: "alarm_schedule_failed",
+				message: `Failed to schedule archive-repair alarm after commit: ${msg}`,
+			};
+		}
 		return { ok: true };
 	}
 
@@ -2683,7 +3423,14 @@ export class ConversationDO extends DurableObject<Env> {
 			this.#models = undefined;
 			this.#db = undefined;
 			this.#metaCache = null;
-			this.#openError = undefined;
+			this.#configCache = null;
+			this.#permanentOpenError = undefined;
+			this.#piWakeLoaded = false;
+			this.#piWake = { active: false };
+			this.#openRetryAttempts = 0;
+			this.#nextOpenRetryAt = null;
+			this.#isRunActive = false;
+			this.#lastRunFailureTaskId = null;
 			this.#storageFullDetected = false;
 			this.#hostSchemaEnsured = false;
 			this.#activeBudget = null;
@@ -2707,20 +3454,21 @@ export class ConversationDO extends DurableObject<Env> {
 		let status: CloudStatus = meta.exec_paused === 1 ? "paused" : "idle";
 		let lastError = meta.last_error;
 
-		if (this.#openError === undefined) {
+		if (this.#permanentOpenError === undefined) {
 			try {
 				const { harness, conversation } = await this.#ensureOpen();
 				usage = (await harness.snapshot(UsageDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) ?? null;
 				const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				inboxCount = inbox?.items.length ?? 0;
 				const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-				if (meta.exec_paused === 1) status = "paused";
-				else if (meta.sealed === 1) status = "idle";
-				else if (live?.run !== undefined) status = "running";
-				else if (inboxCount > 0) status = "queued";
-				else if (live?.runFailure !== undefined) {
-					status = live.runFailure.reason === "aborted" ? "interrupted" : "error";
-					lastError = live.runFailure.detail ?? lastError;
+				status = computeCloudStatusFromDocs({
+					sealed: meta.sealed === 1,
+					execPaused: meta.exec_paused === 1,
+					live,
+					inboxCount,
+				});
+				if (live?.runFailure?.detail) {
+					lastError = live.runFailure.detail;
 				}
 				const modelMeta = parseModelMeta(meta.model_meta_json);
 				const ctxView = await conversation.context(BACKGROUND_CONTEXT);
@@ -2918,6 +3666,11 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		const { harness, conversation } = await this.#ensureOpen();
+		// Invalidate any stale /config cache on a fresh external user message so control-plane updates/outages are observed.
+		this.#invalidateConfigCache();
+		if (meta.pending_language_pending === 1) {
+			await this.#flushPendingLanguageIfReady(this.#lifecycleGen).catch(() => {});
+		}
 
 		// Active uncompacted context <= 4 MiB check + proactive compaction dedup at 256 KiB!
 		const ctxView = await conversation.context(BACKGROUND_CONTEXT);
@@ -2935,15 +3688,33 @@ export class ConversationDO extends DurableObject<Env> {
 			assertFitsContextWindow(normalized.rawContentBytes, modelMeta);
 		}
 
-		// Proactive compaction trigger at 256 KiB with no-op deduplication via `last_compaction_attempted_head`!
+		// Proactive compaction trigger at 256 KiB serialized under `#compactionQueue` with no-op deduplication
+		// via `last_compaction_attempted_head` AND unified inbox headroom check (Astra P1-06)!
 		const activeHead = ctxView.entries.length > 0 ? Number(ctxView.entries.at(-1)!.id) : 0;
 		if (
 			activeContextBytes >= PROACTIVE_COMPACT_BYTES &&
 			activeHead > 0 &&
 			meta.last_compaction_attempted_head !== activeHead
 		) {
-			const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-			if ((live?.compactions?.length ?? 0) === 0) {
+			await this.#serializeCompaction(async () => {
+				const latestMeta = await this.#readHostMeta();
+				if (!latestMeta || latestMeta.sealed === 1 || latestMeta.last_compaction_attempted_head === activeHead) {
+					return;
+				}
+				const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if ((live?.compactions?.length ?? 0) > 0) return;
+				const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction")) {
+					return;
+				}
+				if (
+					live?.run !== undefined &&
+					inbox &&
+					(inbox.items.length >= MAX_INBOX_ITEMS ||
+						utf8ByteLength(JSON.stringify(inbox.items)) + MAX_COMPACTION_SUMMARY_BYTES > MAX_TOTAL_INBOX_BYTES)
+				) {
+					return;
+				}
 				await this.#ensureDb().transaction(async (tx) => {
 					await tx.run(
 						`UPDATE host_meta SET last_compaction_attempted_head = ? WHERE singleton = 1`,
@@ -2953,7 +3724,7 @@ export class ConversationDO extends DurableObject<Env> {
 				await this.#withPreAdmitAlarm(60_000, async () => {
 					await conversation.compact(undefined, BACKGROUND_CONTEXT);
 				});
-			}
+			});
 		}
 
 		// Mark conversation active if it was still `initializing` and received a valid Edge-forwarded message
@@ -3056,19 +3827,6 @@ export class ConversationDO extends DurableObject<Env> {
 			if (meta.sealed === 1) {
 				return errorResponse(409, "conversation_sealed", "Cannot compact a sealed conversation");
 			}
-			const { harness, conversation } = await this.#ensureOpen();
-			const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-			if (live?.run !== undefined) {
-				return errorResponse(409, "conversation_busy", "Manual compaction is only allowed when conversation is idle");
-			}
-			if ((live?.compactions?.length ?? 0) >= 1) {
-				return errorResponse(409, "compaction_already_pending", "A compaction is already in progress");
-			}
-			const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-			if (inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction")) {
-				return errorResponse(409, "compaction_already_pending", "A compaction summary is already pending in inbox");
-			}
-
 			const rawInstructions =
 				typeof body.customInstructions === "string"
 					? body.customInstructions
@@ -3080,14 +3838,35 @@ export class ConversationDO extends DurableObject<Env> {
 					? sanitizeWellFormed(rawInstructions.trim().slice(0, 4096))
 					: undefined;
 
-			const taskId = await this.#withPreAdmitAlarm(60_000, async () => {
-				const id = await conversation.compact(instructions, BACKGROUND_CONTEXT);
-				harness.resume();
-				return id;
-			});
+			// Serialize manual compaction checks & task creation to prevent duplicate concurrent compaction tasks (Astra P1-06)!
+			return this.#serializeCompaction(async () => {
+				const latestMeta = await this.#readHostMeta();
+				if (!latestMeta) return errorResponse(404, "not_found", "Conversation not initialized");
+				if (latestMeta.sealed === 1) {
+					return errorResponse(409, "conversation_sealed", "Cannot compact a sealed conversation");
+				}
+				const { harness, conversation } = await this.#ensureOpen();
+				const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (live?.run !== undefined) {
+					return errorResponse(409, "conversation_busy", "Manual compaction is only allowed when conversation is idle");
+				}
+				if ((live?.compactions?.length ?? 0) >= 1) {
+					return errorResponse(409, "compaction_already_pending", "A compaction is already in progress");
+				}
+				const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction")) {
+					return errorResponse(409, "compaction_already_pending", "A compaction summary is already pending in inbox");
+				}
 
-			await this.#reconcileAlarm().catch(() => {});
-			return jsonResponse({ ok: true, command: "compact", taskId }, 202);
+				const taskId = await this.#withPreAdmitAlarm(60_000, async () => {
+					const id = await conversation.compact(instructions, BACKGROUND_CONTEXT);
+					harness.resume();
+					return id;
+				});
+
+				await this.#reconcileAlarm().catch(() => {});
+				return jsonResponse({ ok: true, command: "compact", taskId }, 202);
+			});
 		}
 
 		if (body.type === "continue") {
@@ -3095,6 +3874,49 @@ export class ConversationDO extends DurableObject<Env> {
 				return errorResponse(409, "conversation_sealed", "Cannot continue a sealed conversation");
 			}
 			const { harness, conversation } = await this.#ensureOpen();
+			this.#invalidateConfigCache();
+
+			// If a mid-session language switch was deferred due to a failed run with retained inbox,
+			// flush it safely now that the user explicitly requested continuing!
+			const latestMeta = await this.#readHostMeta();
+			if (
+				latestMeta &&
+				latestMeta.pending_language_pending === 1 &&
+				latestMeta.pending_language_revision !== null
+			) {
+				const capturedRev = latestMeta.pending_language_revision;
+				const emitted = await this.#tryEmitLanguageSwitch(conversation, {
+					configRevision: capturedRev,
+					targetLang: latestMeta.pending_language,
+					pinnedLang: latestMeta.pinned_language,
+					allowStartRunOnRetainedInbox: true,
+				}).catch(() => "deferred" as const);
+				if (emitted === "emitted") {
+					await this.#ensureDb().transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta
+							 SET pending_language_pending = 0,
+							     pending_language = NULL,
+							     pending_language_revision = NULL
+							 WHERE singleton = 1 AND pending_language_revision = ?`,
+							capturedRev,
+						);
+					});
+					await this.#readHostMeta();
+				}
+			}
+
+			// If emitting the pending language write on a retained inbox already started the run, return cleanly!
+			const liveAfterLang = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+			if (liveAfterLang?.run !== undefined) {
+				harness.resume();
+				await this.#reconcileAlarm().catch(() => {});
+				return jsonResponse(
+					{ ok: true, command: "continue", submissionId: liveAfterLang.run.inputs[0] ?? 0 },
+					202,
+				);
+			}
+
 			const subId = await this.#withPreAdmitAlarm(60_000, async () => {
 				const id = await conversation.commit(async (tx) => {
 					const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
@@ -3138,14 +3960,16 @@ export class ConversationDO extends DurableObject<Env> {
 			}
 
 			const storageFull =
-				this.#storageFullDetected || (this.#openError !== undefined && isSqliteFullError(this.#openError));
+				this.#storageFullDetected ||
+				(this.#permanentOpenError !== undefined && isSqliteFullError(this.#permanentOpenError));
 			const forceIncomplete = storageFull && meta.sealed === 0;
 			const db = this.#ensureDb();
 
-			// Pass 1 (O(1) memory): bounded streaming manifest computation & incremental SHA-256 (P0-02)
+			// Pass 1 (O(1) memory, atomic snapshot in ONE SQLite tx; Astra P1-02):
 			const manifest = await computeCanonicalExportManifest(db, {
 				forceIncomplete,
 				forceIncompleteReason: forceIncomplete ? "sqlite_full_unsealed" : undefined,
+				onAfterAtomicSnapshotForTest: this.#onAfterExportSnapshotForTest,
 			});
 
 			// P0-01: When sealed, verify ALL FOUR stored manifest fields match the computed stream!
@@ -3176,10 +4000,10 @@ export class ConversationDO extends DurableObject<Env> {
 				headers.set("X-Pika-Export-Incomplete", "1");
 			}
 
-			// Pass 2 (O(1) memory): lazy pull-based ReadableStream over fixed-size SQLite pages
+			// Pass 2 (O(1) memory): lazy pull-based ReadableStream bounded strictly to `manifest.snapshotMaxEntryId`
 			const stream = createCanonicalExportStream(db, {
 				conversationId: Number(ROOT_CONVERSATION_ID),
-				maxEntryId: manifest.sealedEntryCount > 0 ? manifest.sealedEntryId : 0,
+				maxEntryId: manifest.snapshotMaxEntryId,
 				inboxItems: manifest.inboxItems,
 				onDone: releaseOnce,
 			});
@@ -3217,6 +4041,7 @@ export class ConversationDO extends DurableObject<Env> {
 			meta.conversation_id,
 			() => (this.#metaCache?.sealed ?? 0) === 1,
 			this.#sseIdleCloseMs,
+			() => (this.#metaCache?.exec_paused ?? 0) === 1,
 		);
 		return this.#sseHub.subscribe(conversation, BACKGROUND_CONTEXT, {
 			afterEntry,
