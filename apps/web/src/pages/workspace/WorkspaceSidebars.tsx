@@ -150,6 +150,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						cloudLoadingMore={props.cloudCtrl.loadingMoreConversations}
 						onLoadMoreCloud={() => void props.cloudCtrl.loadMoreConversations()}
 						hasVerifiedCloudExport={props.cloudCtrl.hasVerifiedExport}
+						cloudVerifiedExports={props.cloudCtrl.verifiedExports}
+						onVerifyCloudBackupFile={props.cloudCtrl.verifyLocalBackupFile}
 						{...(props.conversationRuntime === "cloud" && props.cloudCtrl.selectedId
 							? { selectedCloudId: props.cloudCtrl.selectedId }
 							: {})}
@@ -162,12 +164,24 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 							props.onConversationRuntimeChange("cloud");
 							props.cloudCtrl.startNewDraft();
 						}}
-						onToggleCloudPin={(conv) => void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
-						onArchiveCloud={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: true })}
-						onUnarchiveCloud={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: false })}
-						onDeleteCloud={(conv) => void props.cloudCtrl.deleteConversation(conv)}
-						onRepairCloudArchive={(conv) => void props.cloudCtrl.repairArchive(conv.id)}
-						onExportCloud={(conv) => void props.cloudCtrl.exportConversation(conv.id)}
+						onToggleCloudPin={(conv) =>
+							void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })
+						}
+						onArchiveCloud={(conv) =>
+							void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })
+						}
+						onUnarchiveCloud={(conv) =>
+							void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })
+						}
+						onDeleteCloud={(conv, opts) =>
+							void props.cloudCtrl.deleteConversation(conv, { ...opts, allowNonSelected: true })
+						}
+						onRepairCloudArchive={(conv) =>
+							void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })
+						}
+						onExportCloud={(conv) =>
+							void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })
+						}
 					/>
 				) : domain === "bots" ? (
 					<BotsSidebar

@@ -1,10 +1,14 @@
 import type { CloudImageAttachment } from "../lib/cloud";
 
-/** RFC-010 §4.4.1 Stage 4 client-sized image limits (zero server-side Wasm image decoding). */
+/** RFC-010 §4.4.1 Stage 4 client-sized image & admission limits (zero server-side Wasm image decoding). */
 export const CLOUD_MAX_IMAGES = 2;
 export const CLOUD_MAX_IMAGE_BASE64_BYTES = 512 * 1024;
 export const CLOUD_IDLE_WIRE_BUDGET_BYTES = Math.floor(1.5 * 1024 * 1024) - 512;
 export const CLOUD_QUEUED_WIRE_BUDGET_BYTES = 512 * 1024;
+export const CLOUD_MAX_INBOX_ITEMS = 8;
+export const CLOUD_MAX_USER_INBOX_BYTES = 896 * 1024;
+export const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS = 4_096;
+export const CLOUD_BUDGET_WARN_RATIO = 0.85;
 
 export type CloudAllowedImageMime = CloudImageAttachment["mimeType"];
 
@@ -28,8 +32,67 @@ export interface CloudWireBudgetEstimate {
 	exceeds: boolean;
 }
 
+export interface CloudSendBudgetInput {
+	message: string;
+	images: readonly Pick<CloudImageAttachment, "data" | "mimeType">[];
+	queued: boolean;
+	contextWindow?: number | undefined;
+	maxTokens?: number | undefined;
+	existingContextTokens?: number | undefined;
+	pendingInboxCount?: number | undefined;
+	pendingInboxBytes?: number | undefined;
+}
+
+export interface CloudSendBudgetAssessment extends CloudWireBudgetEstimate {
+	rawContentBytes: number;
+	combinedWireBytes: number;
+	estimatedPromptTokens: number;
+	existingContextTokens: number;
+	totalEstimatedTokens: number;
+	availableInputTokens: number | null;
+	contextWindow: number | null;
+	effectiveMaxTokens: number | null;
+	pendingInboxCount: number;
+	pendingInboxBytes: number;
+	wireLimitExceeded: boolean;
+	inboxItemLimitExceeded: boolean;
+	inboxBytesLimitExceeded: boolean;
+	contextWindowExceeded: boolean;
+	approachingLimit: boolean;
+	severity: "none" | "warning" | "error";
+	warning: string | null;
+}
+
 function utf8ByteLength(text: string): number {
 	return new TextEncoder().encode(text).byteLength;
+}
+
+/** Matches Rust `split_rpc/cloud.rs` default `max_tokens` derivation when a model does not report `maxTokens`. */
+export function deriveCloudMaxTokens(contextWindow: number): number {
+	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0;
+	return Math.min(64_000, Math.max(4_096, Math.trunc(contextWindow / 4)));
+}
+
+/**
+ * Unified input context window calculation matching `workers/pika-conv/src/admission.ts`
+ * and Rust `available_input_context_window(context_window, max_tokens)`:
+ * reserves output `maxTokens` plus fixed 4,096-token system prompt headroom.
+ */
+export function availableInputContextWindow(contextWindow: number, maxTokens: number): number {
+	const ctxWin = Number.isFinite(contextWindow) ? Math.max(0, Math.trunc(contextWindow)) : 0;
+	const maxOut = Number.isFinite(maxTokens) ? Math.max(0, Math.trunc(maxTokens)) : 0;
+	return Math.max(0, ctxWin - maxOut - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS);
+}
+
+/** Conservative prompt token estimate matching `workers/pika-conv/src/admission.ts` (`Math.ceil(utf8Bytes / 3)`). */
+export function estimateCloudPromptTokens(utf8Bytes: number): number {
+	return Math.ceil(Math.max(0, utf8Bytes) / 3);
+}
+
+function formatCloudTokenCount(tokens: number): string {
+	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+	if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+	return String(tokens);
 }
 
 /** Estimates canonical projected line wire size for pre-send feedback in the Cloud composer. */
@@ -52,6 +115,135 @@ export function estimateCloudMessageWireBytes(
 	const wireBytes = utf8ByteLength(JSON.stringify(envelope)) + 1;
 	const limitBytes = queued ? CLOUD_QUEUED_WIRE_BUDGET_BYTES : CLOUD_IDLE_WIRE_BUDGET_BYTES;
 	return { wireBytes, limitBytes, queued, exceeds: wireBytes > limitBytes };
+}
+
+/**
+ * Evaluates full pre-send Cloud composer budget against server wire caps, queued inbox capacity
+ * (`<= 8` items, `<= 896 KiB` user inbox, `<= 512 KiB` queued item, `<= 1.5 MiB` idle placement),
+ * and the target model's `availableInputContextWindow(contextWindow, maxTokens)`.
+ */
+export function estimateCloudSendBudget(input: CloudSendBudgetInput): CloudSendBudgetAssessment {
+	const { message, images, queued } = input;
+	const wireEst = estimateCloudMessageWireBytes(message, images, queued);
+	const pendingInboxCount = Math.max(0, Math.trunc(input.pendingInboxCount ?? 0));
+	const pendingInboxBytes = Math.max(0, Math.trunc(input.pendingInboxBytes ?? 0));
+
+	const blocks: Array<Record<string, unknown>> = [];
+	if (message.length > 0) blocks.push({ type: "text", text: message });
+	for (const img of images) {
+		blocks.push({ type: "image", mimeType: img.mimeType, data: img.data });
+	}
+	const rawContent = blocks.length === 1 && blocks[0]!.type === "text" ? message : blocks;
+	const rawContentBytes = blocks.length > 0 ? utf8ByteLength(JSON.stringify(rawContent)) : 0;
+	const combinedWireBytes = wireEst.wireBytes + pendingInboxBytes;
+
+	const wireLimitExceeded = queued
+		? wireEst.wireBytes > CLOUD_QUEUED_WIRE_BUDGET_BYTES
+		: combinedWireBytes > CLOUD_IDLE_WIRE_BUDGET_BYTES;
+	const inboxItemLimitExceeded = queued && pendingInboxCount >= CLOUD_MAX_INBOX_ITEMS;
+	const inboxBytesLimitExceeded = queued && pendingInboxBytes + wireEst.wireBytes > CLOUD_MAX_USER_INBOX_BYTES;
+
+	const hasContextWindow =
+		typeof input.contextWindow === "number" && Number.isFinite(input.contextWindow) && input.contextWindow > 0;
+	const contextWindow = hasContextWindow ? Math.trunc(input.contextWindow!) : null;
+	const effectiveMaxTokens =
+		contextWindow !== null
+			? typeof input.maxTokens === "number" && Number.isFinite(input.maxTokens) && input.maxTokens >= 0
+				? Math.trunc(input.maxTokens)
+				: deriveCloudMaxTokens(contextWindow)
+			: null;
+	const availableInputTokens =
+		contextWindow !== null && effectiveMaxTokens !== null
+			? availableInputContextWindow(contextWindow, effectiveMaxTokens)
+			: null;
+
+	const existingContextTokens = Math.max(0, Math.trunc(input.existingContextTokens ?? 0));
+	const promptBytesForWindow = rawContentBytes + (!queued ? pendingInboxBytes : 0);
+	const estimatedPromptTokens = blocks.length > 0 ? estimateCloudPromptTokens(promptBytesForWindow) : 0;
+	const totalEstimatedTokens = estimatedPromptTokens + existingContextTokens;
+	const contextWindowExceeded =
+		blocks.length > 0 &&
+		availableInputTokens !== null &&
+		(estimatedPromptTokens > availableInputTokens || totalEstimatedTokens > availableInputTokens);
+
+	const hasDraftPayload = blocks.length > 0;
+	const approachingWire =
+		hasDraftPayload &&
+		!wireLimitExceeded &&
+		(queued
+			? wireEst.wireBytes >= CLOUD_QUEUED_WIRE_BUDGET_BYTES * CLOUD_BUDGET_WARN_RATIO
+			: combinedWireBytes >= CLOUD_IDLE_WIRE_BUDGET_BYTES * CLOUD_BUDGET_WARN_RATIO);
+	const approachingInbox =
+		hasDraftPayload &&
+		queued &&
+		!inboxItemLimitExceeded &&
+		!inboxBytesLimitExceeded &&
+		(pendingInboxCount >= CLOUD_MAX_INBOX_ITEMS - 1 ||
+			pendingInboxBytes + wireEst.wireBytes >= CLOUD_MAX_USER_INBOX_BYTES * CLOUD_BUDGET_WARN_RATIO);
+	const approachingContext =
+		hasDraftPayload &&
+		availableInputTokens !== null &&
+		availableInputTokens > 0 &&
+		!contextWindowExceeded &&
+		totalEstimatedTokens >= availableInputTokens * CLOUD_BUDGET_WARN_RATIO;
+	const approachingLimit = approachingWire || approachingInbox || approachingContext;
+
+	const exceeds = wireLimitExceeded || inboxItemLimitExceeded || inboxBytesLimitExceeded;
+
+	let severity: "none" | "warning" | "error" = "none";
+	let warning: string | null = null;
+	if (inboxItemLimitExceeded) {
+		severity = "error";
+		warning = `Queued inbox is full (${pendingInboxCount}/${CLOUD_MAX_INBOX_ITEMS} items). Wait for the active turn to drain before queuing more messages.`;
+	} else if (inboxBytesLimitExceeded) {
+		severity = "error";
+		warning = `Queued messages (${formatCloudKiB(pendingInboxBytes + wireEst.wireBytes)}) exceed the ${formatCloudKiB(CLOUD_MAX_USER_INBOX_BYTES)} queued inbox limit.`;
+	} else if (wireLimitExceeded) {
+		severity = "error";
+		warning = queued
+			? `Queued message (${formatCloudKiB(wireEst.wireBytes)}) exceeds the ${formatCloudKiB(CLOUD_QUEUED_WIRE_BUDGET_BYTES)} queued item limit.`
+			: pendingInboxBytes > 0
+				? `Combined pending queue + message (${formatCloudKiB(combinedWireBytes)}) exceeds the ${formatCloudKiB(CLOUD_IDLE_WIRE_BUDGET_BYTES)} limit.`
+				: `Message (${formatCloudKiB(wireEst.wireBytes)}) exceeds the ${formatCloudKiB(CLOUD_IDLE_WIRE_BUDGET_BYTES)} wire limit.`;
+	} else if (contextWindowExceeded && availableInputTokens !== null) {
+		severity = "warning";
+		const estimateLabel =
+			existingContextTokens > 0 && estimatedPromptTokens <= availableInputTokens
+				? `Estimated ~${formatCloudTokenCount(totalEstimatedTokens)} tokens (including existing context)`
+				: `Estimated ~${formatCloudTokenCount(estimatedPromptTokens)} tokens`;
+		warning = `${estimateLabel} exceeds this model's ${formatCloudTokenCount(availableInputTokens)} available input window (${formatCloudTokenCount(contextWindow!)} context − ${formatCloudTokenCount(effectiveMaxTokens!)} output − 4k reserve). Reduce text/image size or choose a larger-context model.`;
+	} else if (approachingContext && availableInputTokens !== null) {
+		severity = "warning";
+		warning = `Approaching this model's ${formatCloudTokenCount(availableInputTokens)} available input window (~${formatCloudTokenCount(totalEstimatedTokens)} tokens estimated).`;
+	} else if (approachingInbox) {
+		severity = "warning";
+		warning = `Queued inbox nearly full (${pendingInboxCount}/${CLOUD_MAX_INBOX_ITEMS} items · ${formatCloudKiB(pendingInboxBytes + wireEst.wireBytes)} / ${formatCloudKiB(CLOUD_MAX_USER_INBOX_BYTES)}).`;
+	} else if (approachingWire) {
+		severity = "warning";
+		warning = `Message is approaching the ${formatCloudKiB(wireEst.limitBytes)}${queued ? " queued" : ""} wire limit (${formatCloudKiB(queued ? wireEst.wireBytes : combinedWireBytes)}).`;
+	}
+
+	return {
+		...wireEst,
+		exceeds,
+		rawContentBytes,
+		combinedWireBytes,
+		estimatedPromptTokens,
+		existingContextTokens,
+		totalEstimatedTokens,
+		availableInputTokens,
+		contextWindow,
+		effectiveMaxTokens,
+		pendingInboxCount,
+		pendingInboxBytes,
+		wireLimitExceeded,
+		inboxItemLimitExceeded,
+		inboxBytesLimitExceeded,
+		contextWindowExceeded,
+		approachingLimit,
+		severity,
+		warning,
+	};
 }
 
 export function formatCloudKiB(bytes: number): string {

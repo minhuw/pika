@@ -71,15 +71,17 @@ import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadMode
 import { WorkingRing } from "../nodes/workspace/status";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
 import { useDraftLanguage } from "../nodes/workspace/threadCanvasHooks";
+import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
 import {
 	CLOUD_MAX_IMAGES,
 	type DownscaledCloudImage,
 	downscaleCloudImage,
-	estimateCloudMessageWireBytes,
+	estimateCloudSendBudget,
 	formatCloudKiB,
 } from "./imageDownscaler";
 import {
+	canContinueCloudStatus,
 	type CloudConversationsController,
 	type CloudStreamingState,
 	cloudConversationTitle,
@@ -423,6 +425,36 @@ function DataAccessLockNotice({ mode, tools }: { mode: CloudDataAccessMode; tool
 	);
 }
 
+/**
+ * Validates a candidate `(provider, modelId)` preference against the live `/api/v1/cloud/models`
+ * catalog, reusing it ONLY when it matches a configured Cloud provider and model; otherwise falls
+ * back cleanly to the first available Cloud model (preventing Node-only preferences like `anthropic/...`
+ * from creating unroutable Cloud conversations).
+ */
+export function resolveCloudDraftModel(
+	providers: readonly HarnessModelProvider[],
+	candidate?: { provider?: string; modelId?: string },
+): { provider?: string; modelId?: string } {
+	const configuredProviders = providers.filter((p) => p.configured && p.models.length > 0);
+	if (configuredProviders.length === 0) return {};
+	const candProvider = candidate?.provider?.trim();
+	const candModel = candidate?.modelId?.trim();
+	if (candProvider && candModel) {
+		const matchedProvider =
+			configuredProviders.find((p) => p.providerId === candProvider) ??
+			configuredProviders.find((p) => p.providerId.toLowerCase() === candProvider.toLowerCase());
+		if (matchedProvider) {
+			const matchedModel = matchedProvider.models.find((m) => m.id === candModel);
+			if (matchedModel) {
+				return { provider: matchedProvider.providerId, modelId: matchedModel.id };
+			}
+		}
+	}
+	const firstProvider = configuredProviders[0]!;
+	const firstModel = firstProvider.models[0]!;
+	return { provider: firstProvider.providerId, modelId: firstModel.id };
+}
+
 export interface CloudConversationCanvasProps {
 	ctrl: CloudConversationsController;
 	/** Whether physical nodes are also ready, enabling a Cloud ↔ Node draft switcher on new drafts. */
@@ -439,7 +471,10 @@ export function CloudConversationCanvas({
 	onOpenCloudSettings,
 	onQuickOpen,
 }: CloudConversationCanvasProps) {
-	const detail: CloudConversationDetail | undefined = ctrl.draftMode ? undefined : ctrl.activeDetail;
+	const isDraft = ctrl.draftMode || !ctrl.selectedId;
+	const detail: CloudConversationDetail | undefined =
+		!isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
+	const detailLoading = !isDraft && !detail;
 	const providers: readonly HarnessModelProvider[] = ctrl.models?.providers ?? [];
 	const capabilities = ctrl.capabilities;
 	const isSealed = detail?.lifecycleState === "sealed";
@@ -453,10 +488,14 @@ export function CloudConversationCanvas({
 	const hasVerifiedExport = Boolean(detail && isSealed && ctrl.hasVerifiedExport(detail));
 	const deleteBlockedByExport = Boolean(detail && requiresVerifiedExport && !hasVerifiedExport);
 	const running = isActiveCloudStatus(detail?.status);
+	const hasActiveStreaming = Boolean(
+		ctrl.streaming.text || ctrl.streaming.thinking || ctrl.streaming.activeTools.some((t) => t.status === "running"),
+	);
+	const isQueuedWithoutActiveRun = Boolean(detail && detail.status === "queued" && !hasActiveStreaming);
 	const canContinue = Boolean(
 		detail &&
 			!isReadOnly &&
-			(detail.status === "paused" || detail.status === "interrupted" || detail.status === "error"),
+			(detail.status === "queued" ? !hasActiveStreaming : canContinueCloudStatus(detail.status)),
 	);
 	const imagesEnabled = capabilities.has("images");
 
@@ -474,6 +513,9 @@ export function CloudConversationCanvas({
 
 	const [draftLanguage, setDraftLanguage] = useDraftLanguage();
 	const [draftTools, setDraftTools] = useState<CloudConversationTools>(() => ({ ...DEFAULT_CLOUD_TOOLS }));
+	const storedPrefModelRef = useRef<{ provider?: string; modelId?: string } | undefined>(undefined);
+	const userSelectedDraftModelRef = useRef(false);
+	const retryDeliveryRef = useRef<{ conversationId: string; delivery: CloudDeliveryMode } | null>(null);
 	const [draftModel, setDraftModel] = useState<{
 		provider?: string;
 		modelId?: string;
@@ -481,9 +523,13 @@ export function CloudConversationCanvas({
 		serviceTier?: ServiceTier;
 	}>(() => {
 		const prefs = loadModelPreferences();
+		storedPrefModelRef.current = prefs.lastModel
+			? { provider: prefs.lastModel.provider, modelId: prefs.lastModel.modelId }
+			: undefined;
+		const resolved = resolveCloudDraftModel(providers, storedPrefModelRef.current);
 		return {
-			...(prefs.lastModel?.provider ? { provider: prefs.lastModel.provider } : {}),
-			...(prefs.lastModel?.modelId ? { modelId: prefs.lastModel.modelId } : {}),
+			...(resolved.provider ? { provider: resolved.provider } : {}),
+			...(resolved.modelId ? { modelId: resolved.modelId } : {}),
 			thinking: isThinkingLevel(prefs.lastThinking) ? prefs.lastThinking : "medium",
 			serviceTier: prefs.lastServiceTier ?? "standard",
 		};
@@ -493,27 +539,44 @@ export function CloudConversationCanvas({
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 
-	// Default draft model to first available Cloud model when none selected yet.
+	// Validate draft model against live `/api/v1/cloud/models`; fall back cleanly to first available Cloud model.
 	useEffect(() => {
-		if (draftModel.provider && draftModel.modelId) return;
-		const firstProvider = providers.find((p) => p.configured && p.models.length > 0);
-		const firstModel = firstProvider?.models[0];
-		if (!firstProvider || !firstModel) return;
-		setDraftModel((prev) => ({
-			...prev,
-			provider: prev.provider || firstProvider.providerId,
-			modelId: prev.modelId || firstModel.id,
-		}));
-	}, [draftModel.modelId, draftModel.provider, providers]);
+		setDraftModel((prev) => {
+			const candidate = userSelectedDraftModelRef.current
+				? {
+						...(prev.provider ? { provider: prev.provider } : {}),
+						...(prev.modelId ? { modelId: prev.modelId } : {}),
+					}
+				: storedPrefModelRef.current;
+			const resolved = resolveCloudDraftModel(providers, candidate);
+			if (prev.provider === resolved.provider && prev.modelId === resolved.modelId) {
+				return prev;
+			}
+			const next: {
+				provider?: string;
+				modelId?: string;
+				thinking?: AgentThinkingLevel;
+				serviceTier?: ServiceTier;
+			} = { ...prev };
+			if (resolved.provider) next.provider = resolved.provider;
+			else delete next.provider;
+			if (resolved.modelId) next.modelId = resolved.modelId;
+			else delete next.modelId;
+			return next;
+		});
+	}, [providers]);
 
-	// Reset composer local attachments when switching conversations.
+	// Reset composer local attachments and dialogs when switching conversations.
 	const prevConvIdRef = useRef<string | undefined>(ctrl.selectedId);
 	useEffect(() => {
 		if (prevConvIdRef.current !== ctrl.selectedId) {
 			prevConvIdRef.current = ctrl.selectedId;
+			retryDeliveryRef.current = null;
 			setImages([]);
 			setImageError(null);
 			setRenaming(false);
+			setConfirmDelete(false);
+			setConfirmSeal(false);
 		}
 	}, [ctrl.selectedId]);
 
@@ -561,9 +624,30 @@ export function CloudConversationCanvas({
 	);
 	const activeMaker = inferMaker(activeProvider, activeModelId);
 
+	const activeContextWindow = activeModelMeta?.contextWindow ?? detail?.contextUsage?.contextWindow;
+	const activeMaxTokens = activeModelMeta?.maxTokens;
 	const wireBudget = useMemo(
-		() => estimateCloudMessageWireBytes(draft, images, running),
-		[draft, images, running],
+		() =>
+			estimateCloudSendBudget({
+				message: draft,
+				images,
+				queued: running,
+				contextWindow: activeContextWindow,
+				maxTokens: activeMaxTokens,
+				existingContextTokens: detail?.contextUsage?.tokens,
+				pendingInboxCount: detail?.pendingInboxCount,
+				pendingInboxBytes: ctrl.pendingInboxBytes,
+			}),
+		[
+			activeContextWindow,
+			activeMaxTokens,
+			ctrl.pendingInboxBytes,
+			detail?.contextUsage?.tokens,
+			detail?.pendingInboxCount,
+			draft,
+			images,
+			running,
+		],
 	);
 
 	const addImageFiles = async (files: FileList | File[]) => {
@@ -622,7 +706,8 @@ export function CloudConversationCanvas({
 	};
 
 	const handleSelectModel = (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => {
-		if (!detail) {
+		if (isDraft) {
+			userSelectedDraftModelRef.current = true;
 			setDraftModel((prev) => ({
 				...prev,
 				provider,
@@ -632,7 +717,7 @@ export function CloudConversationCanvas({
 			}));
 			return;
 		}
-		if (isReadOnly) return;
+		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
 		void ctrl.patchConversation(detail.id, {
 			provider,
 			model: modelId,
@@ -642,53 +727,65 @@ export function CloudConversationCanvas({
 	};
 
 	const handleThinkingChange = (level: AgentThinkingLevel) => {
-		if (!detail) {
+		if (isDraft) {
 			setDraftModel((prev) => ({ ...prev, thinking: level }));
 			return;
 		}
-		if (isReadOnly) return;
+		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
 		void ctrl.patchConversation(detail.id, { thinking: level });
 	};
 
 	const handleServiceTierChange = (tier: ServiceTier) => {
-		if (!detail) {
+		if (isDraft) {
 			setDraftModel((prev) => ({ ...prev, serviceTier: tier }));
 			return;
 		}
-		if (isReadOnly) return;
+		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
 		void ctrl.patchConversation(detail.id, { serviceTier: tier });
 	};
 
 	const handleLanguageChange = (language: string | undefined) => {
-		if (!detail) {
+		if (isDraft) {
 			setDraftLanguage(language);
 			return;
 		}
-		if (isReadOnly) return;
+		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
 		void ctrl.patchConversation(detail.id, { language: language ?? null });
 	};
 
 	const handleToggleTool = (key: "memory" | "web" | "mcp") => {
 		const nextVal = !activeTools[key];
-		if (!detail) {
+		if (isDraft) {
 			setDraftTools((prev) => ({ ...prev, [key]: nextVal }));
 			return;
 		}
-		if (isReadOnly) return;
+		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
 		void ctrl.patchConversation(detail.id, { tools: { ...activeTools, [key]: nextVal } });
 	};
 
-	const canSubmit = !isReadOnly && !ctrl.sending && !processingImages && !wireBudget.exceeds && (draft.trim().length > 0 || images.length > 0);
+	const canSubmit =
+		!isReadOnly &&
+		!detailLoading &&
+		!ctrl.sending &&
+		!processingImages &&
+		!wireBudget.exceeds &&
+		(draft.trim().length > 0 || images.length > 0);
 
 	const handleSubmit = async () => {
 		if (!canSubmit) return;
 		const text = draft.trim();
 		const attached = images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+		const submitDelivery: CloudDeliveryMode =
+			!isDraft && detail && retryDeliveryRef.current?.conversationId === detail.id
+				? retryDeliveryRef.current.delivery
+				: running
+					? delivery
+					: "prompt";
 		setDraft("");
 		setImages([]);
 		setImageError(null);
 		try {
-			if (!detail) {
+			if (isDraft) {
 				await ctrl.createAndSend({
 					message: text,
 					...(attached.length > 0 ? { images: attached } : {}),
@@ -699,14 +796,18 @@ export function CloudConversationCanvas({
 					...(draftLanguage ? { language: draftLanguage } : {}),
 					tools: draftTools,
 				});
-			} else {
+			} else if (detail && detail.id === ctrl.selectedId) {
 				await ctrl.sendMessage({
 					message: text,
 					...(attached.length > 0 ? { images: attached } : {}),
-					delivery: running ? delivery : "prompt",
+					delivery: submitDelivery,
 				});
+				retryDeliveryRef.current = null;
 			}
 		} catch {
+			if (!isDraft && detail) {
+				retryDeliveryRef.current = { conversationId: detail.id, delivery: submitDelivery };
+			}
 			// Restore draft on error so user never loses text or processed attachments.
 			setDraft((cur) => (cur ? cur : text));
 			if (attached.length > 0) {
@@ -723,14 +824,20 @@ export function CloudConversationCanvas({
 	};
 
 	const commitRename = () => {
-		if (!detail) return;
+		if (!detail || detail.id !== ctrl.selectedId) return;
 		const trimmed = renameDraft.trim();
 		setRenaming(false);
 		if (!trimmed || trimmed === (detail.name ?? "")) return;
 		void ctrl.patchConversation(detail.id, { name: trimmed });
 	};
 
-	const title = detail ? cloudConversationTitle(detail) : "New Cloud Conversation";
+	const title = detail
+		? cloudConversationTitle(detail)
+		: !isDraft
+			? ctrl.activeSummary
+				? cloudConversationTitle(ctrl.activeSummary)
+				: "Loading conversation…"
+			: "New Cloud Conversation";
 	const showCloudMagpieCta =
 		ctrl.actionErrorCode === "magpie_cloud_unconfigured" ||
 		Boolean(ctrl.actionError && /magpie_cloud_unconfigured|cloud magpie/i.test(ctrl.actionError));
@@ -799,7 +906,7 @@ export function CloudConversationCanvas({
 
 				<div className="flex shrink-0 items-center gap-1.5">
 					{/* Runtime switcher on draft when physical nodes are also ready */}
-					{!detail && canSwitchToNodeDraft && onSwitchToNodeDraft && (
+					{isDraft && canSwitchToNodeDraft && onSwitchToNodeDraft && (
 						<div
 							role="group"
 							aria-label="Conversation runtime"
@@ -950,7 +1057,7 @@ export function CloudConversationCanvas({
 									{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
 									{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
 									{hasVerifiedExport
-										? " · Export verified."
+										? " · Export checksum verified (confirm backup saved when deleting)."
 										: " Export and verify NDJSON checksum before deleting."}
 								</p>
 							</Callout>
@@ -1032,7 +1139,7 @@ export function CloudConversationCanvas({
 											: !ctrl.exportNotice.verified
 												? ctrl.exportNotice.verificationError ??
 													"Export checksum verification failed. Sealed deletion remains blocked."
-												: `Downloaded & verified ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}.`}
+												: `Export checksum verified for ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
 									</span>
 									<button
 										type="button"
@@ -1053,7 +1160,7 @@ export function CloudConversationCanvas({
 			{/* Transcript / empty draft canvas */}
 			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-cloud-transcript="">
 				<div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
-					{!detail ? (
+					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
 							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a cloud conversation</h2>
@@ -1066,6 +1173,11 @@ export function CloudConversationCanvas({
 									<span>Configure Cloud Magpie</span>
 								</Button>
 							)}
+						</div>
+					) : detailLoading ? (
+						<div className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle" role="status" data-cloud-loading-detail="">
+							<WorkingRing size={12} />
+							<span>Loading conversation…</span>
 						</div>
 					) : (
 						<>
@@ -1089,7 +1201,7 @@ export function CloudConversationCanvas({
 									<WorkingRing size={12} />
 									<span>Loading conversation…</span>
 								</div>
-							) : ctrl.messages.length === 0 && !running ? (
+							) : ctrl.messages.length === 0 && !running && !isQueuedWithoutActiveRun ? (
 								<p className="py-8 text-center text-[13px] text-subtle">No messages yet. Send a message below to begin.</p>
 							) : (
 								ctrl.messages.map((entry) => <CloudTranscriptEntry key={entry.id} entry={entry} />)
@@ -1097,7 +1209,21 @@ export function CloudConversationCanvas({
 
 							<LiveCloudStream streaming={ctrl.streaming} running={running} />
 
-							{detail.lastError && (
+							{isQueuedWithoutActiveRun && !detail?.lastError && (
+								<div
+									role="status"
+									data-cloud-queued-notice=""
+									className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-soft px-3.5 py-2.5 text-[12px] text-muted"
+								>
+									<span>
+										{detail?.pendingInboxCount && detail.pendingInboxCount > 1
+											? `${detail.pendingInboxCount} queued messages waiting to resume.`
+											: "Queued message waiting to resume."}
+									</span>
+								</div>
+							)}
+
+							{detail?.lastError && (
 								<div role="alert" data-cloud-last-error="" className="rounded-[8px] border border-red/25 bg-red-soft px-3.5 py-2.5 text-[12px] text-red">
 									<div className="flex items-center justify-between gap-2">
 										<span className="flex items-center gap-1.5 font-medium">
@@ -1271,16 +1397,34 @@ export function CloudConversationCanvas({
 									</div>
 								)}
 
+								{wireBudget.warning && (
+									<div
+										role={wireBudget.severity === "error" ? "alert" : "status"}
+										data-cloud-budget-warning=""
+										data-cloud-budget-severity={wireBudget.severity}
+										className={cx(
+											"flex items-start gap-1.5 border-b border-line px-3 py-1.5 text-[12px]",
+											wireBudget.severity === "error" ? "bg-red-soft text-red" : "bg-yellow-soft text-yellow",
+										)}
+									>
+										<AlertTriangle size={13} {...ICON} className="mt-0.5 shrink-0" />
+										<span>{wireBudget.warning}</span>
+									</div>
+								)}
+
 								{/* Textarea */}
 								<div className="px-3.5 pt-3 pb-1.5">
 									<textarea
 										ref={textareaRef}
 										rows={2}
 										value={draft}
-										onChange={(event) => setDraft(event.target.value)}
+										onChange={(event) => {
+											retryDeliveryRef.current = null;
+											setDraft(event.target.value);
+										}}
 										onKeyDown={handleKeyDown}
 										onPaste={handlePaste}
-										disabled={ctrl.sending}
+										disabled={ctrl.sending || detailLoading}
 										placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
 										aria-label="Cloud conversation message"
 										data-cloud-composer-input=""
@@ -1417,7 +1561,7 @@ export function CloudConversationCanvas({
 														key={item.key}
 														type="button"
 														aria-pressed={enabled}
-														disabled={capabilityMissing || lockedOut}
+														disabled={capabilityMissing || lockedOut || detailLoading}
 														onClick={() => handleToggleTool(item.key)}
 														data-cloud-tool={item.key}
 														data-active={enabled ? "true" : undefined}
@@ -1454,8 +1598,22 @@ export function CloudConversationCanvas({
 														<ChevronDown size={11} {...ICON} />
 													</DropdownMenuTrigger>
 													<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[152px]">
-														<DropdownMenuItem onClick={() => setDelivery("steer")}>Steer current turn</DropdownMenuItem>
-														<DropdownMenuItem onClick={() => setDelivery("follow_up")}>Queue follow-up</DropdownMenuItem>
+														<DropdownMenuItem
+															onClick={() => {
+																retryDeliveryRef.current = null;
+																setDelivery("steer");
+															}}
+														>
+															Steer current turn
+														</DropdownMenuItem>
+														<DropdownMenuItem
+															onClick={() => {
+																retryDeliveryRef.current = null;
+																setDelivery("follow_up");
+															}}
+														>
+															Queue follow-up
+														</DropdownMenuItem>
 													</DropdownMenuContent>
 												</DropdownMenu>
 
@@ -1493,26 +1651,18 @@ export function CloudConversationCanvas({
 			</div>
 
 			{confirmDelete && detail && (
-				<ConfirmDialog
-					title={`Delete “${cloudConversationTitle(detail)}”?`}
-					confirmLabel="Delete conversation"
-					confirmDisabled={deleteBlockedByExport}
-					onConfirm={() => {
-						if (deleteBlockedByExport) return;
+				<CloudDeleteConfirmDialog
+					conversation={detail}
+					drainMode={isDrainMode}
+					verifiedReceipt={verifiedReceipt}
+					hasVerifiedExport={hasVerifiedExport}
+					onVerifyLocalFile={ctrl.verifyLocalBackupFile}
+					onConfirm={(opts) => {
 						setConfirmDelete(false);
-						void ctrl.deleteConversation(detail);
+						void ctrl.deleteConversation(detail, opts);
 					}}
 					onCancel={() => setConfirmDelete(false)}
-				>
-					<p className="text-[13px] text-muted">
-						This permanently deletes this Cloud Conversation, withdraws its Archive mirror stream, and queues durable storage cleanup.
-						{isSealed && verifiedReceipt && hasVerifiedExport
-							? ` Verified export receipt (${verifiedReceipt.sealedSha256.slice(0, 12)}…) will be checked on delete.`
-							: requiresVerifiedExport
-								? " Export and verify the NDJSON checksum before deleting."
-								: ""}
-					</p>
-				</ConfirmDialog>
+				/>
 			)}
 
 			{confirmSeal && detail && (

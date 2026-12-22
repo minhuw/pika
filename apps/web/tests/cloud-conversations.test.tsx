@@ -2,16 +2,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
+import { CloudConversationCanvas, resolveCloudDraftModel } from "../src/cloud/CloudConversationCanvas";
 import {
+	availableInputContextWindow,
 	CLOUD_IDLE_WIRE_BUDGET_BYTES,
 	CLOUD_MAX_IMAGE_BASE64_BYTES,
 	CLOUD_QUEUED_WIRE_BUDGET_BYTES,
 	downscaleCloudImage,
 	estimateCloudMessageWireBytes,
+	estimateCloudSendBudget,
 } from "../src/cloud/imageDownscaler";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
-import { useCloudConversations } from "../src/cloud/useCloudConversations";
+import {
+	canContinueCloudStatus,
+	isActiveCloudStatus,
+	useCloudConversations,
+} from "../src/cloud/useCloudConversations";
 import {
 	CloudMagpieSettingsSection,
 	CloudMcpSettingsSection,
@@ -38,6 +44,7 @@ import {
 	toWellFormedString,
 	validateCloudHttpsOrigin,
 	verifyCloudExportResult,
+	verifyLocalCloudBackupFile,
 } from "../src/lib/cloud";
 import { deviceLabel, isCloudDevice } from "../src/lib/devices";
 import {
@@ -56,6 +63,7 @@ import { buildNodesSnapshot, createNodeEntry } from "../src/nodes/client/trust";
 import { LearnedSlashCommandsStore } from "../src/nodes/slash-commands";
 import { NodeSocket } from "../src/nodes/socket";
 import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
+import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { CloudRuntimeBadge, SessionManageActions } from "../src/session/manage";
 import { firstRender, renderApp } from "./support/render";
 import { createFakeServer } from "./support/server";
@@ -94,7 +102,7 @@ function makeConversation(overrides: Partial<CloudConversationDetail> = {}): Clo
 }
 
 function makeController(overrides: Partial<CloudConversationsController> = {}): CloudConversationsController {
-	const detail = makeConversation();
+	const detail = overrides.activeDetail ?? makeConversation();
 	const verifiedExports = overrides.verifiedExports ?? {};
 	return {
 		enabled: true,
@@ -143,7 +151,11 @@ function makeController(overrides: Partial<CloudConversationsController> = {}): 
 		actionErrorCode: undefined,
 		exportNotice: null,
 		verifiedExports,
+		confirmedBackups: {},
+		pendingInboxBytes: 0,
 		hasVerifiedExport: (conv) => (conv ? matchesVerifiedCloudExport(verifiedExports[conv.id], conv) : false),
+		hasConfirmedBackup: () => false,
+		verifyLocalBackupFile: vi.fn(async (conv, file) => verifyLocalCloudBackupFile(file, conv)),
 		selectConversation: vi.fn(),
 		startNewDraft: vi.fn(),
 		createAndSend: vi.fn(async () => detail),
@@ -1005,11 +1017,19 @@ describe("RFC-010 verifier cross-layer contract parity", () => {
 		expect(validateCloudHttpsOrigin("https://mcp.example.com/v1?a=1#frag", { allowPath: true, allowQuery: true }).ok).toBe(false);
 	});
 
-	it("normalizes POST /messages ok+numeric submissionId, GET /messages raw pi-durable entries+pagination, and live snapshot extraction", async () => {
+	it("normalizes POST /messages 202+string submissionId, GET /messages raw pi-durable entries+pagination, and live snapshot extraction", async () => {
 		const mockFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (init?.method === "POST" && url.includes("/messages")) {
-				return jsonResponse(200, { ok: true, submissionId: 99, requestId: "req_num_1", deduplicated: false, queued: true });
+				return jsonResponse(202, {
+					ok: true,
+					accepted: true,
+					submissionId: "99",
+					requestId: "req_num_1",
+					deduplicated: false,
+					queued: true,
+					status: "queued",
+				});
 			}
 			if (url.includes("/messages")) {
 				return jsonResponse(200, {
@@ -1334,10 +1354,14 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 		).rejects.toThrow(/verify/i);
 		expect(deleteUrls).toHaveLength(0);
 
-		// Deleting with matching manifest via UI ConfirmDialog sends the verified receipt's exact (sealedEntryId, sealedSha256)
+		// Deleting with matching manifest via UI ConfirmDialog requires explicit backup-saved confirmation (Astra P2-01)
+		// before enabling Delete conversation, then sends the verified receipt's exact (sealedEntryId, sealedSha256)
 		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!);
 		const confirmBtn = await screen.findByRole("button", { name: "Delete conversation" });
-		expect((confirmBtn as HTMLButtonElement).disabled).toBe(false);
+		expect((confirmBtn as HTMLButtonElement).disabled).toBe(true);
+		const confirmCheckbox = document.querySelector("[data-cloud-confirm-backup-saved]")!;
+		fireEvent.click(confirmCheckbox);
+		await waitFor(() => expect((confirmBtn as HTMLButtonElement).disabled).toBe(false));
 		fireEvent.click(confirmBtn);
 		await waitFor(() => expect(deleteUrls).toHaveLength(1));
 		expect(deleteUrls[0]).toContain("expectedSealedEntryId=2");
@@ -2052,5 +2076,728 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 			/>,
 		);
 		expect(document.querySelector("[data-cloud-service-tier]")).toBeNull();
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 9. RFC-010 R2 dual-review regressions (Opus P1-2/P1-3/P2-3/P2-4/P2-5/P2-10 & Astra P1-07/P1-08/P1-10/P2-01/P2-05)
+
+describe("RFC-010 R2 dual-review regressions", () => {
+	it("Opus P1-2: sidebar Delete row menu opens ConfirmDialog and NEVER deletes on 1 click", async () => {
+		const onDeleteCloud = vi.fn();
+		const activeConv = makeConversation({ id: "cc_side_del", name: "Important Architecture Thread" });
+		render(
+			<ConversationsSidebar
+				nodes={[]}
+				onSelect={vi.fn()}
+				onNewConversation={vi.fn()}
+				cloudEnabled
+				cloudConversations={[activeConv]}
+				selectedCloudId={activeConv.id}
+				onSelectCloud={vi.fn()}
+				onNewCloudConversation={vi.fn()}
+				onDeleteCloud={onDeleteCloud}
+			/>,
+		);
+
+		// Open row menu and click Delete…
+		fireEvent.click(document.querySelector("[data-cloud-row-menu='cc_side_del']")!);
+		const deleteItem = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-row-delete='cc_side_del']");
+			if (!el) throw new Error("missing sidebar delete item");
+			return el;
+		});
+		fireEvent.click(deleteItem);
+
+		// Single click MUST NOT delete; ConfirmDialog MUST open.
+		expect(onDeleteCloud).not.toHaveBeenCalled();
+		const confirmBtn = await screen.findByRole("button", { name: "Delete conversation" });
+		expect(confirmBtn).toBeTruthy();
+		expect(screen.getByText("Delete “Important Architecture Thread”?")).toBeTruthy();
+
+		// Clicking Cancel closes dialog without deleting.
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+		expect(onDeleteCloud).not.toHaveBeenCalled();
+		await waitFor(() => expect(screen.queryByRole("button", { name: "Delete conversation" })).toBeNull());
+
+		// Re-open and confirm -> calls onDeleteCloud once with target conversation.
+		fireEvent.click(document.querySelector("[data-cloud-row-menu='cc_side_del']")!);
+		const deleteItem2 = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-row-delete='cc_side_del']");
+			if (!el) throw new Error("missing sidebar delete item 2");
+			return el;
+		});
+		fireEvent.click(deleteItem2);
+		fireEvent.click(await screen.findByRole("button", { name: "Delete conversation" }));
+		expect(onDeleteCloud).toHaveBeenCalledTimes(1);
+		expect(onDeleteCloud.mock.calls[0]?.[0]).toMatchObject({ id: "cc_side_del" });
+	});
+
+	it("Opus P1-3 + Astra P1-10: validates Cloud draft model against live /api/v1/cloud/models and ignores unroutable Node preferences", async () => {
+		const cloudModels = {
+			providers: [
+				{
+					providerId: "magpie",
+					name: "Cloud Magpie",
+					configured: true,
+					models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", reasoning: true, contextWindow: 200_000 }],
+				},
+				{
+					providerId: "openai-direct",
+					name: "OpenAI Direct",
+					configured: true,
+					models: [{ id: "gpt-5", name: "GPT-5", reasoning: true, contextWindow: 128_000 }],
+				},
+			],
+			models: [
+				{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra", provider: "magpie", reasoning: true, contextWindow: 200_000 },
+				{ id: "gpt-5", name: "GPT-5", provider: "openai-direct", reasoning: true, contextWindow: 128_000 },
+			],
+		};
+
+		// Pure resolver checks
+		expect(resolveCloudDraftModel(cloudModels.providers, { provider: "anthropic", modelId: "claude-opus-4" })).toEqual({
+			provider: "magpie",
+			modelId: "gpt-6.2-astra",
+		});
+		expect(resolveCloudDraftModel(cloudModels.providers, { provider: "magpie", modelId: "nonexistent-model" })).toEqual({
+			provider: "magpie",
+			modelId: "gpt-6.2-astra",
+		});
+		expect(resolveCloudDraftModel(cloudModels.providers, { provider: "openai-direct", modelId: "gpt-5" })).toEqual({
+			provider: "openai-direct",
+			modelId: "gpt-5",
+		});
+		expect(resolveCloudDraftModel([], { provider: "anthropic", modelId: "claude-opus-4" })).toEqual({});
+
+		// Persist an unroutable Node preference (`anthropic/claude-opus-4`) in localStorage.
+		saveLastSelection({ provider: "anthropic", modelId: "claude-opus-4" });
+
+		// 1) Even while `/api/v1/cloud/models` is still loading, NEVER expose `anthropic` on the draft;
+		//    once Cloud models arrive, fall back cleanly to first available Cloud model (`magpie/gpt-6.2-astra`).
+		const createAndSend = vi.fn(async () => makeConversation({ provider: "magpie", model: "gpt-6.2-astra" }));
+		const loadingDraftCtrl = makeController({
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			activeSummary: undefined,
+			models: undefined,
+			loadingModels: true,
+			createAndSend,
+		});
+		const { rerender } = render(<CloudConversationCanvas ctrl={loadingDraftCtrl} />);
+		expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).not.toMatch(/claude-opus-4/i);
+
+		rerender(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					draftMode: true,
+					selectedId: undefined,
+					activeDetail: undefined,
+					activeSummary: undefined,
+					models: cloudModels,
+					loadingModels: false,
+					createAndSend,
+				})}
+			/>,
+		);
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/GPT-6\.2 Astra/i),
+		);
+
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello cloud" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		await waitFor(() => expect(createAndSend).toHaveBeenCalledTimes(1));
+		expect(createAndSend).toHaveBeenCalledWith(
+			expect.objectContaining({
+				provider: "magpie",
+				model: "gpt-6.2-astra",
+				message: "Hello cloud",
+			}),
+		);
+
+		// 2) When stored preference matches a live Cloud provider+model (`openai-direct/gpt-5`), reuse it!
+		cleanup();
+		saveLastSelection({ provider: "openai-direct", modelId: "gpt-5" });
+		const createWithValidPref = vi.fn(async () => makeConversation({ provider: "openai-direct", model: "gpt-5" }));
+		render(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					draftMode: true,
+					selectedId: undefined,
+					activeDetail: undefined,
+					activeSummary: undefined,
+					models: cloudModels,
+					loadingModels: false,
+					createAndSend: createWithValidPref,
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/GPT-5/i);
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Use direct OpenAI" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		await waitFor(() => expect(createWithValidPref).toHaveBeenCalledTimes(1));
+		expect(createWithValidPref).toHaveBeenCalledWith(
+			expect.objectContaining({
+				provider: "openai-direct",
+				model: "gpt-5",
+			}),
+		);
+	});
+
+	it("Astra P1-07 + Opus P2-3: shows Continue when status is queued with no active run and does NOT spin Thinking indefinitely", async () => {
+		expect(isActiveCloudStatus("running")).toBe(true);
+		expect(isActiveCloudStatus("queued")).toBe(false);
+		expect(canContinueCloudStatus("paused")).toBe(true);
+		expect(canContinueCloudStatus("interrupted")).toBe(true);
+		expect(canContinueCloudStatus("error")).toBe(true);
+		expect(canContinueCloudStatus("queued")).toBe(true);
+		expect(canContinueCloudStatus("running")).toBe(false);
+		expect(canContinueCloudStatus("idle")).toBe(false);
+
+		const commandsSent: Array<{ id: string; body: unknown }> = [];
+		const sseBody = [
+			'event: snapshot\ndata: {"status":"running","entries":[],"items":[],"snapshotTruncated":false}\n\n',
+			'event: message_update\ndata: {"type":"message_update","kind":"text_delta","delta":"Partial answer..."}\n\n',
+			'event: status\ndata: {"status":"queued"}\n\n',
+			'event: idle_close\ndata: {}\n\n',
+		].join("");
+
+		let detailStatus: CloudConversationDetail["status"] = "running";
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (init?.method === "POST" && url.includes("/commands")) {
+				const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+				commandsSent.push({ id: "cc_queued", body });
+				detailStatus = "running";
+				return jsonResponse(202, { ok: true, command: "continue", submissionId: "101" });
+			}
+			if (url.includes("/events")) {
+				return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_queued")) {
+				return jsonResponse(200, makeConversation({ id: "cc_queued", status: detailStatus, pendingInboxCount: 1 }));
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, {
+					items: [makeConversation({ id: "cc_queued", status: detailStatus, pendingInboxCount: 1 })],
+					nextCursor: null,
+				});
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		function QueuedHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_queued",
+			});
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<QueuedHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// After SSE transitions running -> queued (no active generation), Thinking… spinner MUST NOT render,
+		// queued notice renders, and Continue button is available.
+		const continueBtn = await waitFor(() => {
+			const btn = document.querySelector<HTMLButtonElement>("[data-cloud-continue]");
+			if (!btn) throw new Error("missing Continue button for queued status");
+			return btn;
+		});
+		expect(screen.queryByText("Thinking…")).toBeNull();
+		expect(document.querySelector("[data-cloud-queued-notice]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-abort]")).toBeNull();
+
+		// Clicking Continue sends POST /commands { type: "continue" }
+		fireEvent.click(continueBtn);
+		await waitFor(() => expect(commandsSent).toHaveLength(1));
+		expect(commandsSent[0]?.body).toEqual({ type: "continue" });
+	});
+
+	it("Astra P1-08 + Opus P2-4: reuses identical Idempotency-Key, requestId, and createdConversationId across uncertain retries, and mints fresh IDs on change or after settled results", async () => {
+		const createCalls: Array<{ idempotencyKey: string | null; body: unknown }> = [];
+		const messageCalls: Array<{ conversationId: string; requestId: string; message: string; delivery?: string }> = [];
+		let createAttempt = 0;
+		let messageAttempt = 0;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const headers = new Headers(init?.headers);
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+
+			if (method === "POST" && url.endsWith("/cloud/conversations")) {
+				createAttempt++;
+				createCalls.push({ idempotencyKey: headers.get("Idempotency-Key"), body });
+				if (createAttempt === 1) {
+					// Attempt 1: network drop before response arrives (uncertain error)
+					throw new TypeError("Failed to fetch");
+				}
+				return jsonResponse(201, makeConversation({ id: "cc_idem_1", status: "idle" }));
+			}
+
+			if (method === "POST" && url.includes("/messages")) {
+				messageAttempt++;
+				const match = /\/cloud\/conversations\/([^/]+)\/messages/.exec(url);
+				messageCalls.push({
+					conversationId: match?.[1] ?? "",
+					requestId: String(body?.requestId ?? ""),
+					message: String(body?.message ?? ""),
+					...(typeof body?.delivery === "string" ? { delivery: body.delivery } : {}),
+				});
+				if (messageAttempt === 1) {
+					// First message after create succeeded fails with uncertain 503
+					return jsonResponse(503, { error: "upstream_unavailable", message: "Transient 503" });
+				}
+				if (messageAttempt === 3) {
+					// Active conversation message fails with network drop (uncertain)
+					throw new TypeError("Network connection lost");
+				}
+				if (messageAttempt === 5) {
+					// Active conversation message fails with definitive 400 rejection
+					return jsonResponse(400, { error: "bad_request", message: "Definitive 400" });
+				}
+				return jsonResponse(202, {
+					ok: true,
+					accepted: true,
+					submissionId: String(100 + messageAttempt),
+					requestId: String(body?.requestId ?? ""),
+					deduplicated: false,
+					queued: false,
+					status: "running",
+				});
+			}
+
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_idem_1")) {
+				return jsonResponse(200, makeConversation({ id: "cc_idem_1", status: "running" }));
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function IdemHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+			});
+			latestCtrl = ctrl;
+			return <output data-testid="selected">{ctrl.selectedId ?? "draft"}</output>;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<IdemHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		const draftInput = { message: "Initial prompt", provider: "magpie", model: "claude-sonnet-5-5" };
+
+		// 1) Draft create attempt #1 drops on network -> uncertain error
+		await act(async () => {
+			await expect(latestCtrl.createAndSend(draftInput)).rejects.toThrow(/Failed to fetch/i);
+		});
+		expect(createCalls).toHaveLength(1);
+		const firstIdemKey = createCalls[0]!.idempotencyKey;
+		expect(firstIdemKey).toBeTruthy();
+
+		// 2) Draft retry #2 with identical content -> REUSES exact Idempotency-Key!
+		//    Create succeeds (`cc_idem_1`), then first message returns uncertain 503.
+		await act(async () => {
+			await expect(latestCtrl.createAndSend(draftInput)).rejects.toThrow();
+		});
+		expect(createCalls).toHaveLength(2);
+		expect(createCalls[1]!.idempotencyKey).toBe(firstIdemKey);
+		expect(messageCalls).toHaveLength(1);
+		expect(messageCalls[0]!.conversationId).toBe("cc_idem_1");
+		const firstMsgReqId = messageCalls[0]!.requestId;
+		expect(firstMsgReqId).toBeTruthy();
+
+		// 3) Draft retry #3 with identical content -> SKIPS POST /conversations (reuses createdConversationId `cc_idem_1`)
+		//    and REUSES exact same `requestId` on POST /messages!
+		await act(async () => {
+			await latestCtrl.createAndSend(draftInput);
+		});
+		expect(createCalls).toHaveLength(2);
+		expect(messageCalls).toHaveLength(2);
+		expect(messageCalls[1]!.conversationId).toBe("cc_idem_1");
+		expect(messageCalls[1]!.requestId).toBe(firstMsgReqId);
+		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_idem_1"));
+
+		// 4) Existing conversation sendMessage fails on network drop (attempt #3) -> retry reuses exact `requestId`!
+		await act(async () => {
+			await expect(latestCtrl.sendMessage({ message: "Follow up", delivery: "steer" })).rejects.toThrow(/Network/i);
+		});
+		expect(messageCalls).toHaveLength(3);
+		const followUpReqId = messageCalls[2]!.requestId;
+		expect(followUpReqId).not.toBe(firstMsgReqId);
+
+		await act(async () => {
+			await latestCtrl.sendMessage({ message: "Follow up", delivery: "steer" });
+		});
+		expect(messageCalls).toHaveLength(4);
+		expect(messageCalls[3]!.requestId).toBe(followUpReqId);
+
+		// 5) After settled 202 success, sending identical text again mints a FRESH `requestId`!
+		//    And when that attempt fails with definitive 400 (attempt #5), retrying mints ANOTHER fresh `requestId`!
+		await act(async () => {
+			await expect(latestCtrl.sendMessage({ message: "Follow up", delivery: "steer" })).rejects.toThrow();
+		});
+		expect(messageCalls).toHaveLength(5);
+		const reqId5 = messageCalls[4]!.requestId;
+		expect(reqId5).not.toBe(followUpReqId);
+
+		await act(async () => {
+			await latestCtrl.sendMessage({ message: "Follow up", delivery: "steer" });
+		});
+		expect(messageCalls).toHaveLength(6);
+		expect(messageCalls[5]!.requestId).not.toBe(reqId5);
+
+		// 6) Modifying delivery or message content after an uncertain failure mints a fresh `requestId`!
+		messageAttempt = 2; // next call (3) will throw uncertain network error
+		await act(async () => {
+			await expect(latestCtrl.sendMessage({ message: "Check logs", delivery: "steer" })).rejects.toThrow(/Network/i);
+		});
+		const steerReqId = messageCalls[6]!.requestId;
+		await act(async () => {
+			await latestCtrl.sendMessage({ message: "Check logs", delivery: "follow_up" });
+		});
+		expect(messageCalls[7]!.requestId).not.toBe(steerReqId);
+	});
+
+	it("Opus P2-5: clears stale activeDetail/messages/streaming immediately on conversation switch and blocks stale-ID actions while loading", async () => {
+		const conv1 = makeConversation({ id: "cc_one", name: "Conversation One", status: "running" });
+		const conv2 = makeConversation({ id: "cc_two", name: "Conversation Two", status: "idle" });
+
+		let resolveConv2!: (resp: Response) => void;
+		const conv2Gate = new Promise<Response>((resolve) => {
+			resolveConv2 = resolve;
+		});
+		const mutatedRequests: Array<{ method: string; url: string }> = [];
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			if (method !== "GET" || url.includes("/export")) {
+				mutatedRequests.push({ method, url });
+				return jsonResponse(200, { ok: true });
+			}
+			if (url.includes("/events")) {
+				return new Response(
+					'event: snapshot\ndata: {"status":"running","streamingText":"Live from One","entries":[],"items":[]}\n\nevent: idle_close\ndata: {}\n\n',
+					{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			if (url.includes("/cloud/conversations/cc_one/messages")) {
+				return jsonResponse(200, {
+					items: [{ id: 1, type: "message", role: "user", message: { role: "user", content: "Msg in One" } }],
+					hasMoreBefore: false,
+					hasMoreAfter: false,
+				});
+			}
+			if (url.includes("/cloud/conversations/cc_two/messages")) {
+				return conv2Gate.then(() =>
+					jsonResponse(200, {
+						items: [{ id: 10, type: "message", role: "user", message: { role: "user", content: "Msg in Two" } }],
+						hasMoreBefore: false,
+						hasMoreAfter: false,
+					}),
+				);
+			}
+			if (url.includes("/cloud/conversations/cc_one")) {
+				return jsonResponse(200, conv1);
+			}
+			if (url.includes("/cloud/conversations/cc_two")) {
+				return conv2Gate;
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [conv1, conv2], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function SwitchHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_one",
+			});
+			latestCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<SwitchHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// Wait for cc_one to fully hydrate with messages and streaming text.
+		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_one"));
+		await waitFor(() => expect(latestCtrl.messages).toHaveLength(1));
+		await waitFor(() => expect(latestCtrl.streaming.text).toBe("Live from One"));
+
+		// Switch to cc_two while cc_two's fetch is still pending!
+		act(() => {
+			latestCtrl.selectConversation("cc_two");
+		});
+
+		// Stale detail, messages, and streaming MUST be cleared IMMEDIATELY; canvas renders loading (never cc_one or draft hero).
+		expect(latestCtrl.selectedId).toBe("cc_two");
+		expect(latestCtrl.activeDetail).toBeUndefined();
+		expect(latestCtrl.messages).toEqual([]);
+		expect(latestCtrl.streaming).toEqual({ text: "", thinking: "", activeTools: [] });
+		expect(document.querySelector("[data-cloud-loading-detail]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-draft-empty]")).toBeNull();
+		expect(document.querySelector("[data-cloud-overflow]")).toBeNull();
+
+		// ALL active action handlers targeting stale cc_one (or still-loading cc_two) MUST reject without sending ANY HTTP request!
+		await expect(latestCtrl.patchConversation("cc_one", { tools: { memory: false } })).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.sendCommand("cc_one", { type: "abort" })).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.exportConversation("cc_one")).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.sealConversation("cc_one")).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.repairArchive("cc_one")).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.deleteConversation(conv1)).rejects.toThrow(/changed/i);
+		await expect(latestCtrl.sendMessage({ message: "Too early" })).rejects.toThrow(/changed/i);
+		expect(mutatedRequests).toHaveLength(0);
+
+		// Now resolve cc_two -> hydrates cleanly and displays Conversation Two.
+		resolveConv2(jsonResponse(200, conv2));
+		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_two"));
+		await waitFor(() => expect(latestCtrl.messages[0]?.id).toBe(10));
+		expect(document.querySelector("[data-cloud-conversation-title]")?.textContent).toBe("Conversation Two");
+	});
+
+	it("Astra P2-01: separates verified export checksum from explicit backup-saved confirmation and supports local file SHA-256 re-check", async () => {
+		const validNdjson = '{"type":"pi_entry","entry":{"id":1}}\n{"type":"pi_entry","entry":{"id":2}}\n';
+		const validSha = await computeCloudExportSha256(validNdjson);
+		const sealedConv = makeConversation({
+			id: "cc_p2_backup",
+			name: "Backup Verified Thread",
+			lifecycleState: "sealed",
+			sealedEntryId: 2,
+			sealedEntryCount: 2,
+			sealedInboxCount: 0,
+			sealedSha256: validSha,
+		});
+		const deleteUrls: string[] = [];
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (init?.method === "DELETE" && url.includes("/cloud/conversations/cc_p2_backup")) {
+				deleteUrls.push(url);
+				return jsonResponse(200, { ok: true });
+			}
+			if (url.includes("/export")) {
+				return new Response(validNdjson, {
+					status: 200,
+					headers: {
+						"Content-Type": "application/x-ndjson",
+						"X-Pika-Export-Sealed-Entry-Id": "2",
+						"X-Pika-Export-Count": "2",
+						"X-Pika-Export-Sha256": validSha,
+						"X-Pika-Export-Incomplete": "0",
+					},
+				});
+			}
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			if (url.includes("/cloud/conversations/cc_p2_backup")) return jsonResponse(200, sealedConv);
+			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [sealedConv], nextCursor: null });
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse", "drain"]);
+		const cloudMode: CloudMode = { enabled: true, acceptNew: false, drainMode: true, pauseExec: false };
+		let latestCtrl!: CloudConversationsController;
+
+		function BackupConfirmHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				cloudMode,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_p2_backup",
+			});
+			latestCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<BackupConfirmHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_p2_backup"));
+
+		// Export succeeds & verifies checksum, but backup-saved is NOT yet confirmed!
+		await act(async () => {
+			await latestCtrl.exportConversation("cc_p2_backup");
+		});
+		expect(latestCtrl.hasVerifiedExport(sealedConv)).toBe(true);
+		expect(latestCtrl.hasConfirmedBackup(sealedConv)).toBe(false);
+
+		// Calling deleteConversation directly without backupSavedConfirmed MUST fail!
+		await act(async () => {
+			await expect(latestCtrl.deleteConversation(sealedConv)).rejects.toThrow(/saved/i);
+		});
+		expect(latestCtrl.actionErrorCode).toBe("backup_save_confirmation_required");
+		expect(deleteUrls).toHaveLength(0);
+
+		// Open ConfirmDialog -> Delete conversation button MUST be disabled initially.
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!);
+		const confirmBtn = (await screen.findByRole("button", { name: "Delete conversation" })) as HTMLButtonElement;
+		expect(confirmBtn.disabled).toBe(true);
+
+		// Upload a tampered local file -> SHA-256 mismatch error shown, Delete remains disabled!
+		const fileInput = document.querySelector<HTMLInputElement>("[data-cloud-verify-backup-file]")!;
+		const badFile = new File(['{"corrupted":true}\n'], "wrong.ndjson", { type: "application/x-ndjson" });
+		fireEvent.change(fileInput, { target: { files: [badFile] } });
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-backup-file-status='mismatch']")).not.toBeNull(),
+		);
+		expect(confirmBtn.disabled).toBe(true);
+
+		// Upload the authentic saved local file -> SHA-256 matches sealedSha256, enables Delete conversation!
+		const goodFile = new File([validNdjson], "cc_p2_backup.ndjson", { type: "application/x-ndjson" });
+		fireEvent.change(fileInput, { target: { files: [goodFile] } });
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-backup-file-status='verified']")).not.toBeNull(),
+		);
+		expect(latestCtrl.hasConfirmedBackup(sealedConv)).toBe(true);
+		await waitFor(() => expect(confirmBtn.disabled).toBe(false));
+
+		// Confirm delete -> sends exact sealed manifest query params.
+		fireEvent.click(confirmBtn);
+		await waitFor(() => expect(deleteUrls).toHaveLength(1));
+		expect(deleteUrls[0]).toContain("expectedSealedEntryId=2");
+		expect(deleteUrls[0]).toContain(`expectedSealedSha256=${validSha}`);
+	});
+
+	it("Opus P2-10 + Astra P2-05: uses availableInputContextWindow(contextWindow, maxTokens) to warn accurately before sending", () => {
+		// Exact unified formula: Math.max(0, contextWindow - maxTokens - 4096)
+		expect(availableInputContextWindow(200_000, 50_000)).toBe(145_904);
+		expect(availableInputContextWindow(32_000, 8_000)).toBe(19_904);
+		expect(availableInputContextWindow(4_000, 2_000)).toBe(0);
+
+		// 1) A single 512 KiB base64 image (~174,787 estimated tokens) fits 1.5 MiB wire cap
+		//    but EXCEEDS a 200k-context / 50k-output model's 145,904 available input window!
+		const maxBase64Img = {
+			type: "image" as const,
+			mimeType: "image/png" as const,
+			data: "A".repeat(CLOUD_MAX_IMAGE_BASE64_BYTES),
+		};
+		const imgBudget = estimateCloudSendBudget({
+			message: "Describe this image",
+			images: [maxBase64Img],
+			queued: false,
+			contextWindow: 200_000,
+			maxTokens: 50_000,
+		});
+		expect(imgBudget.wireLimitExceeded).toBe(false);
+		expect(imgBudget.availableInputTokens).toBe(145_904);
+		expect(imgBudget.contextWindowExceeded).toBe(true);
+		expect(imgBudget.severity).toBe("warning");
+		expect(imgBudget.warning).toMatch(/146k available input window/i);
+
+		// 2) Approaching queued inbox item limit (8/8 items) blocks & warns accurately before sending.
+		const fullInboxBudget = estimateCloudSendBudget({
+			message: "One more follow-up",
+			images: [],
+			queued: true,
+			pendingInboxCount: 8,
+			pendingInboxBytes: 12_000,
+		});
+		expect(fullInboxBudget.inboxItemLimitExceeded).toBe(true);
+		expect(fullInboxBudget.exceeds).toBe(true);
+		expect(fullInboxBudget.severity).toBe("error");
+		expect(fullInboxBudget.warning).toMatch(/8\/8 items/i);
+
+		// 3) UI renders pre-send warning in CloudConversationCanvas when approaching target model's available input window!
+		const smallModelCtrl = makeController({
+			models: {
+				providers: [
+					{
+						providerId: "magpie",
+						name: "Cloud Magpie",
+						configured: true,
+						models: [{ id: "small-32k", name: "Small 32K", contextWindow: 32_000, maxTokens: 8_000 }],
+					},
+				],
+				models: [{ id: "small-32k", name: "Small 32K", provider: "magpie", contextWindow: 32_000, maxTokens: 8_000 }],
+			},
+			activeDetail: makeConversation({
+				provider: "magpie",
+				model: "small-32k",
+				contextUsage: { tokens: 16_500, contextWindow: 32_000, percent: 52 },
+			}),
+		});
+		render(<CloudConversationCanvas ctrl={smallModelCtrl} />);
+		// Typing ~4,000 tokens (12,000 bytes) + 16,500 existing tokens > 19,904 available input window
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, {
+			target: { value: "x".repeat(12_000) },
+		});
+		const banner = document.querySelector("[data-cloud-budget-warning]");
+		expect(banner).not.toBeNull();
+		expect(banner?.getAttribute("data-cloud-budget-severity")).toBe("warning");
+		expect(banner?.textContent).toMatch(/20k available input window/i);
 	});
 });

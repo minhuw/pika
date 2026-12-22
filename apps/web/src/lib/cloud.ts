@@ -302,6 +302,7 @@ export interface PutCloudMcpSettingsRequest {
 export interface CloudModelInfo extends HarnessModelOption {
 	provider: string;
 	api?: string;
+	maxTokens?: number;
 }
 
 export interface CloudModelsResponse {
@@ -339,15 +340,88 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export const CLOUD_MCP_MAX_SERVERS = MAX_CLOUD_MCP_SERVERS;
 
-/** Computes lowercase hex SHA-256 of UTF-8 text via WebCrypto (`crypto.subtle.digest`). */
-export async function computeCloudExportSha256(ndjson: string): Promise<string> {
+export type CloudLocalBackupVerificationResult =
+	| { verified: true; computedSha256: string; fileSize: number }
+	| { verified: false; reason: string; computedSha256?: string };
+
+/**
+ * Classifies whether a Cloud request failure is outcome-uncertain (network drop, abort/timeout,
+ * HTTP 408, or 5xx where the server may have committed before the response arrived) vs a
+ * definitive 4xx rejection (`400`, `401`, `403`, `404`, `409`, `410`, `413`, `415`, `422`, `429`).
+ */
+export function isUncertainCloudError(cause: unknown): boolean {
+	if (!(cause instanceof ApiError)) return true;
+	return cause.status === 0 || cause.status === 408 || cause.status >= 500;
+}
+
+/** Computes lowercase hex SHA-256 of raw bytes via WebCrypto (`crypto.subtle.digest`). */
+export async function computeCloudExportBytesSha256(data: ArrayBuffer | Uint8Array): Promise<string> {
 	const subtle = globalThis.crypto?.subtle;
 	if (!subtle || typeof subtle.digest !== "function") {
 		throw new Error("WebCrypto SHA-256 digest is unavailable in this browser context.");
 	}
-	const bytes = new TextEncoder().encode(ndjson);
-	const digest = await subtle.digest("SHA-256", bytes);
+	const src = data instanceof Uint8Array ? data : new Uint8Array(data);
+	const copy = new Uint8Array(src.byteLength);
+	copy.set(src);
+	const digest = await subtle.digest("SHA-256", copy);
 	return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Computes lowercase hex SHA-256 of UTF-8 text via WebCrypto (`crypto.subtle.digest`). */
+export async function computeCloudExportSha256(ndjson: string): Promise<string> {
+	return computeCloudExportBytesSha256(new TextEncoder().encode(ndjson));
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+	if (typeof blob.arrayBuffer === "function") {
+		return new Uint8Array(await blob.arrayBuffer());
+	}
+	const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+			else reject(new Error("Could not read local backup file."));
+		};
+		reader.onerror = () => reject(reader.error ?? new Error("Could not read local backup file."));
+		reader.readAsArrayBuffer(blob);
+	});
+	return new Uint8Array(buffer);
+}
+
+/**
+ * Re-verifies a user-selected local NDJSON backup file by computing its raw byte SHA-256 via WebCrypto
+ * and comparing against the conversation's sealed manifest (`sealedSha256`).
+ */
+export async function verifyLocalCloudBackupFile(
+	file: Blob,
+	expected: Pick<CloudConversationSummary, "sealedSha256">,
+): Promise<CloudLocalBackupVerificationResult> {
+	const expectedSha = expected.sealedSha256?.trim().toLowerCase() ?? "";
+	if (!SHA256_HEX_RE.test(expectedSha)) {
+		return {
+			verified: false,
+			reason: "Conversation is missing a valid 64-character sealed SHA-256 manifest.",
+		};
+	}
+	let bytes: Uint8Array;
+	let computedSha256: string;
+	try {
+		bytes = await readBlobBytes(file);
+		computedSha256 = await computeCloudExportBytesSha256(bytes);
+	} catch (cause) {
+		return {
+			verified: false,
+			reason: cause instanceof Error ? cause.message : "Unable to hash local backup file.",
+		};
+	}
+	if (computedSha256 !== expectedSha) {
+		return {
+			verified: false,
+			computedSha256,
+			reason: `Local file SHA-256 (${computedSha256.slice(0, 12)}…) does not match sealed manifest (${expectedSha.slice(0, 12)}…).`,
+		};
+	}
+	return { verified: true, computedSha256, fileSize: bytes.byteLength };
 }
 
 /**
@@ -688,11 +762,17 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 				const mr = m as Record<string, unknown>;
 				const id = String(mr.id ?? "");
 				if (!id) continue;
+				const rawMaxTokens = mr.maxTokens ?? mr.max_tokens ?? mr.outputTokenLimit;
+				const maxTokens =
+					typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
+						? Math.trunc(rawMaxTokens)
+						: undefined;
 				const opt: HarnessModelOption = {
 					id,
 					...(typeof mr.name === "string" ? { name: mr.name } : {}),
 					...(typeof mr.reasoning === "boolean" ? { reasoning: mr.reasoning } : {}),
 					...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
+					...(maxTokens !== undefined ? { maxTokens } : {}),
 					...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
 				};
 				const modelApi = typeof mr.api === "string" && mr.api.trim() ? mr.api.trim() : providerApi;
@@ -723,11 +803,17 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 		const id = String(mr.id ?? "");
 		if (!id) continue;
 		const provider = typeof mr.provider === "string" && mr.provider.trim() ? mr.provider.trim() : "magpie";
+		const rawMaxTokens = mr.maxTokens ?? mr.max_tokens ?? mr.outputTokenLimit;
+		const maxTokens =
+			typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
+				? Math.trunc(rawMaxTokens)
+				: undefined;
 		const opt: HarnessModelOption = {
 			id,
 			...(typeof mr.name === "string" ? { name: mr.name } : {}),
 			...(typeof mr.reasoning === "boolean" ? { reasoning: mr.reasoning } : {}),
 			...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
+			...(maxTokens !== undefined ? { maxTokens } : {}),
 			...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
 		};
 		const list = byProvider.get(provider) ?? [];

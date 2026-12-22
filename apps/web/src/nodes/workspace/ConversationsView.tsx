@@ -1,14 +1,15 @@
 import { AlertTriangle, AppWindow, Bookmark, Cloud, Download, Ellipsis, Globe, Pin, Plug, Plus, RefreshCw, Search, SquarePen } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { CloudDeleteConfirmDialog } from "../../cloud/CloudDeleteConfirmDialog";
 import { CloudStatusDot } from "../../cloud/CloudStatusDot";
-import { cloudConversationTitle } from "../../cloud/useCloudConversations";
+import { type CloudDeleteOptions, cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { copyText } from "../../lib/clipboard";
-import type { CloudConversationSummary } from "../../lib/cloud";
+import type { CloudConversationSummary, CloudLocalBackupVerificationResult, CloudVerifiedExportReceipt } from "../../lib/cloud";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
@@ -138,6 +139,11 @@ export interface ConversationsSidebarProps {
 	cloudLoadingMore?: boolean;
 	onLoadMoreCloud?: () => void;
 	hasVerifiedCloudExport?: (conv: CloudConversationSummary) => boolean;
+	cloudVerifiedExports?: Readonly<Record<string, CloudVerifiedExportReceipt>>;
+	onVerifyCloudBackupFile?: (
+		conv: CloudConversationSummary,
+		file: File,
+	) => Promise<CloudLocalBackupVerificationResult>;
 	selectedCloudId?: string;
 	isCloudDraft?: boolean;
 	onSelectCloud?: (id: string) => void;
@@ -145,7 +151,7 @@ export interface ConversationsSidebarProps {
 	onToggleCloudPin?: (conv: CloudConversationSummary) => void;
 	onArchiveCloud?: (conv: CloudConversationSummary) => void;
 	onUnarchiveCloud?: (conv: CloudConversationSummary) => void;
-	onDeleteCloud?: (conv: CloudConversationSummary) => void;
+	onDeleteCloud?: (conv: CloudConversationSummary, options?: CloudDeleteOptions) => void;
 	onRepairCloudArchive?: (conv: CloudConversationSummary) => void;
 	onExportCloud?: (conv: CloudConversationSummary) => void;
 }
@@ -155,12 +161,13 @@ export function ConversationsSidebar({
 	onPrefetchAgent, onTogglePin, onArchive, onDelete, onCollapse, commands,
 	cloudEnabled = false, cloudDrainMode = false, cloudAcceptNew = true, cloudConversations = [],
 	cloudShowArchived = false, onToggleCloudArchived, cloudHasMore = false, cloudLoadingMore = false, onLoadMoreCloud,
-	hasVerifiedCloudExport, selectedCloudId, isCloudDraft = false,
+	hasVerifiedCloudExport, cloudVerifiedExports, onVerifyCloudBackupFile, selectedCloudId, isCloudDraft = false,
 	onSelectCloud, onNewCloudConversation, onToggleCloudPin, onArchiveCloud, onUnarchiveCloud, onDeleteCloud, onRepairCloudArchive, onExportCloud,
 }: ConversationsSidebarProps) {
 	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
 	const listRef = useRef<HTMLDivElement>(null);
 	const rowMenu = useMenu();
+	const [pendingDeleteCloud, setPendingDeleteCloud] = useState<CloudConversationSummary | null>(null);
 	const { schedule: schedulePrefetch, cancel: cancelPrefetch } = useDebouncedAgentPrefetch(onPrefetchAgent);
 	const now = Date.now();
 	const conversations = useMemo(() => listConversations(nodes), [nodes]);
@@ -359,10 +366,10 @@ export function ConversationsSidebar({
 										<DropdownMenuItem
 											variant="destructive"
 											disabled={(isSealed || cloudDrainMode) && !(isSealed && hasVerifiedCloudExport?.(conv))}
-											onClick={() => onDeleteCloud(conv)}
+											onClick={() => setPendingDeleteCloud(conv)}
 											data-cloud-row-delete={conv.id}
 										>
-											Delete
+											Delete…
 										</DropdownMenuItem>
 									</>
 								)}
@@ -380,6 +387,9 @@ export function ConversationsSidebar({
 	] as const;
 
 	const totalShown = filtered.length + filteredCloud.length;
+	const livePendingDeleteCloud = pendingDeleteCloud
+		? (cloudConversations.find((c) => c.id === pendingDeleteCloud.id) ?? pendingDeleteCloud)
+		: null;
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-conversations-sidebar="">
@@ -525,6 +535,24 @@ export function ConversationsSidebar({
 				)}
 			</div>
 			{rowMenu.menu}
+			{livePendingDeleteCloud && onDeleteCloud && (
+				<CloudDeleteConfirmDialog
+					conversation={livePendingDeleteCloud}
+					drainMode={cloudDrainMode}
+					verifiedReceipt={cloudVerifiedExports?.[livePendingDeleteCloud.id]}
+					hasVerifiedExport={Boolean(
+						livePendingDeleteCloud.lifecycleState === "sealed" &&
+							hasVerifiedCloudExport?.(livePendingDeleteCloud),
+					)}
+					{...(onVerifyCloudBackupFile ? { onVerifyLocalFile: onVerifyCloudBackupFile } : {})}
+					onConfirm={(opts) => {
+						const target = livePendingDeleteCloud;
+						setPendingDeleteCloud(null);
+						onDeleteCloud(target, opts);
+					}}
+					onCancel={() => setPendingDeleteCloud(null)}
+				/>
+			)}
 		</div>
 	);
 }

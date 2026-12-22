@@ -12,6 +12,7 @@ export interface HarnessModelOption {
 	name?: string;
 	reasoning?: boolean;
 	contextWindow?: number;
+	maxTokens?: number;
 	cost?: AgentModelCost;
 }
 
@@ -42,6 +43,7 @@ export interface ModelMetadata {
 	modelName: string;
 	reasoning?: boolean;
 	contextWindow?: number;
+	maxTokens?: number;
 	cost?: AgentModelCost;
 	configured: boolean;
 }
@@ -199,6 +201,7 @@ export function findModelMetadata(
 			modelName: model.name?.trim() || model.id,
 			...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
 			...(model.contextWindow !== undefined && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+			...(model.maxTokens !== undefined && model.maxTokens > 0 ? { maxTokens: model.maxTokens } : {}),
 			...(model.cost ? { cost: model.cost } : {}),
 			configured: entry.configured,
 		};

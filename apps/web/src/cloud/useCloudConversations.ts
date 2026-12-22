@@ -14,20 +14,26 @@ import {
 	type CloudEventSubscription,
 	type CloudExportResult,
 	type CloudImageAttachment,
+	type CloudLocalBackupVerificationResult,
 	type CloudMessageEntry,
 	type CloudModelsResponse,
 	type CloudSseEvent,
 	type CloudTransportMode,
 	type CloudVerifiedExportReceipt,
+	computeCloudExportSha256,
 	extractLiveStreamFromSnapshot,
 	extractLiveToolsFromSnapshot,
 	generateCloudRequestId,
 	generateIdempotencyKey,
+	isUncertainCloudError,
 	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
+	toWellFormedString,
 	triggerCloudExportDownload,
 	verifyCloudExportResult,
+	verifyLocalCloudBackupFile,
 } from "../lib/cloud";
+import { estimateCloudMessageWireBytes } from "./imageDownscaler";
 import {
 	canSealCloudConversations,
 	invalidateHealthOnDegradedStatus,
@@ -88,13 +94,85 @@ export interface CloudExportNotice {
 	verificationError?: string | null;
 }
 
+export interface CloudBackupConfirmation {
+	sealedEntryId: number;
+	sealedSha256: string;
+	method: "checkbox" | "local_file";
+	confirmedAt: number;
+}
+
+export interface CloudActionOptions {
+	/** Explicitly allows actions originating from a left-sidebar row menu for a non-selected conversation. */
+	allowNonSelected?: boolean;
+}
+
+export interface CloudDeleteOptions extends CloudActionOptions {
+	/** Explicit user confirmation that the verified NDJSON backup file was saved locally (required for sealed/drain delete). */
+	backupSavedConfirmed?: boolean;
+}
+
+interface PendingCloudSubmission {
+	targetConversationId?: string;
+	createdConversationId?: string;
+	createdConversation?: CloudConversationDetail;
+	idempotencyKey?: string;
+	createConfigKey?: string;
+	requestId: string;
+	normalizedText: string;
+	delivery: CloudDeliveryMode;
+	imageDigest: string;
+}
+
 export function cloudConversationTitle(conv: Pick<CloudConversationSummary, "name" | "id">): string {
 	const name = conv.name?.trim();
 	return name ? name : "Untitled conversation";
 }
 
+/** True ONLY while a Cloud turn/generation is actively executing (`status === "running"`). */
 export function isActiveCloudStatus(status: CloudConversationStatus | undefined): boolean {
-	return status === "running" || status === "queued";
+	return status === "running";
+}
+
+/** True when a Cloud conversation can be resumed via the `continue` command (including `queued` with no active run). */
+export function canContinueCloudStatus(status: CloudConversationStatus | undefined): boolean {
+	return status === "paused" || status === "interrupted" || status === "error" || status === "queued";
+}
+
+function matchesConfirmedCloudBackup(
+	confirmation: CloudBackupConfirmation | undefined,
+	conv: Pick<CloudConversationSummary, "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
+): boolean {
+	if (!confirmation || !conv) return false;
+	if (conv.sealedEntryId == null || !conv.sealedSha256) return false;
+	return (
+		confirmation.sealedEntryId === conv.sealedEntryId &&
+		confirmation.sealedSha256.toLowerCase() === conv.sealedSha256.trim().toLowerCase()
+	);
+}
+
+async function computeCloudImageDigest(images?: readonly CloudImageAttachment[]): Promise<string> {
+	if (!images || images.length === 0) return "";
+	const raw = images.map((img) => `${img.mimeType}:${img.data}`).join("\n");
+	try {
+		return await computeCloudExportSha256(raw);
+	} catch {
+		return raw;
+	}
+}
+
+function computeCreateConfigKey(input: CloudCreateAndSendInput): string {
+	return JSON.stringify({
+		provider: input.provider ?? "",
+		model: input.model ?? "",
+		thinking: input.thinking ?? "",
+		serviceTier: input.serviceTier ?? "",
+		language: input.language ?? "",
+		tools: {
+			memory: input.tools?.memory ?? true,
+			web: input.tools?.web ?? false,
+			mcp: input.tools?.mcp ?? false,
+		},
+	});
 }
 
 function errorMessage(error: unknown): string {
@@ -184,19 +262,35 @@ export interface CloudConversationsController {
 	actionErrorCode: string | undefined;
 	exportNotice: CloudExportNotice | null;
 	verifiedExports: Readonly<Record<string, CloudVerifiedExportReceipt>>;
+	confirmedBackups: Readonly<Record<string, CloudBackupConfirmation>>;
+	pendingInboxBytes: number;
 	hasVerifiedExport: (
 		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
 	) => boolean;
+	hasConfirmedBackup: (
+		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
+	) => boolean;
+	verifyLocalBackupFile: (
+		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
+		file: Blob,
+	) => Promise<CloudLocalBackupVerificationResult>;
 	selectConversation: (id: string) => void;
 	startNewDraft: () => void;
 	createAndSend: (input: CloudCreateAndSendInput) => Promise<CloudConversationDetail>;
 	sendMessage: (input: CloudSendInput) => Promise<void>;
-	patchConversation: (id: string, patch: Parameters<CloudApiClient["patchConversation"]>[1]) => Promise<CloudConversationDetail>;
-	sendCommand: (id: string, command: CloudCommandRequest) => Promise<void>;
-	repairArchive: (id: string) => Promise<void>;
-	sealConversation: (id: string) => Promise<void>;
-	exportConversation: (id: string) => Promise<CloudExportResult>;
-	deleteConversation: (conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">) => Promise<void>;
+	patchConversation: (
+		id: string,
+		patch: Parameters<CloudApiClient["patchConversation"]>[1],
+		options?: CloudActionOptions,
+	) => Promise<CloudConversationDetail>;
+	sendCommand: (id: string, command: CloudCommandRequest, options?: CloudActionOptions) => Promise<void>;
+	repairArchive: (id: string, options?: CloudActionOptions) => Promise<void>;
+	sealConversation: (id: string, options?: CloudActionOptions) => Promise<void>;
+	exportConversation: (id: string, options?: CloudActionOptions) => Promise<CloudExportResult>;
+	deleteConversation: (
+		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
+		options?: CloudDeleteOptions,
+	) => Promise<void>;
 	loadEarlierMessages: () => Promise<void>;
 	refreshList: () => Promise<void>;
 	refreshModels: () => Promise<void>;
@@ -290,6 +384,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const [actionErrorCode, setActionErrorCode] = useState<string | undefined>(undefined);
 	const [exportNotice, setExportNotice] = useState<CloudExportNotice | null>(null);
 	const [verifiedExports, setVerifiedExports] = useState<Readonly<Record<string, CloudVerifiedExportReceipt>>>({});
+	const [confirmedBackups, setConfirmedBackups] = useState<Readonly<Record<string, CloudBackupConfirmation>>>({});
+	const [pendingInboxBytes, setPendingInboxBytes] = useState(0);
 
 	const subscriptionRef = useRef<CloudEventSubscription | null>(null);
 	const messagesRef = useRef<CloudMessageEntry[]>(messages);
@@ -300,6 +396,10 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	selectedIdRef.current = selectedId;
 	const verifiedExportsRef = useRef<Readonly<Record<string, CloudVerifiedExportReceipt>>>(verifiedExports);
 	verifiedExportsRef.current = verifiedExports;
+	const confirmedBackupsRef = useRef<Readonly<Record<string, CloudBackupConfirmation>>>(confirmedBackups);
+	confirmedBackupsRef.current = confirmedBackups;
+	const pendingSubmissionRef = useRef<PendingCloudSubmission | null>(null);
+	const pendingInboxBytesByIdRef = useRef<Record<string, number>>({});
 
 	// Contiguous catch-up cursor & live-entry buffer (RFC-010 P1-04):
 	// `syncedAfterEntryRef` advances ONLY once continuous coverage up to that ID is verified,
@@ -310,10 +410,32 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const catchUpInFlightRef = useRef<Promise<void> | null>(null);
 	const catchUpRerunRef = useRef<{ requested: boolean; gapFromEntry?: number }>({ requested: false });
 
-	// Sync external route `/workspace/cloud/:conversationId` changes.
+	const syncPendingInboxBytesForDetail = useCallback((detail: CloudConversationDetail) => {
+		if (detail.pendingInboxCount === 0 || detail.status === "idle") {
+			delete pendingInboxBytesByIdRef.current[detail.id];
+			if (selectedIdRef.current === detail.id) setPendingInboxBytes(0);
+		}
+	}, []);
+
+	// Sync external route `/workspace/cloud/:conversationId` changes (immediately clearing stale detail on switch).
 	useEffect(() => {
 		if (!routeConversationId) return;
+		if (selectedIdRef.current !== routeConversationId) {
+			setActiveDetail(undefined);
+			detailRef.current = undefined;
+			setMessages([]);
+			messagesRef.current = [];
+			setHasMoreBefore(false);
+			setStreaming(EMPTY_CLOUD_STREAMING);
+			setCompacting(false);
+			setLoadingDetail(true);
+			setPendingInboxBytes(pendingInboxBytesByIdRef.current[routeConversationId] ?? 0);
+			if (pendingSubmissionRef.current?.targetConversationId !== routeConversationId) {
+				pendingSubmissionRef.current = null;
+			}
+		}
 		setSelectedId(routeConversationId);
+		selectedIdRef.current = routeConversationId;
 		setDraftMode(false);
 	}, [routeConversationId]);
 
@@ -399,6 +521,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					]);
 					if (selectedIdRef.current !== id) return;
 					setActiveDetail(detail);
+					detailRef.current = detail;
+					syncPendingInboxBytesForDetail(detail);
 					upsertListSummary(detail);
 					const merged = mergeCloudMessages([], page.items);
 					setMessages(merged);
@@ -458,6 +582,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							const buffered = bufferedLiveEntriesRef.current.splice(0);
 							const combined = buffered.length > 0 ? [...page.items, ...buffered] : page.items;
 							setActiveDetail(detail);
+							detailRef.current = detail;
+							syncPendingInboxBytesForDetail(detail);
 							upsertListSummary(detail);
 							setMessages((prev) => mergeCloudMessages(prev, combined));
 							setHasMoreBefore(Boolean(page.hasMoreBefore));
@@ -520,6 +646,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						if (detailSettled.ok) {
 							const detail = detailSettled.value;
 							setActiveDetail(detail);
+							detailRef.current = detail;
+							syncPendingInboxBytesForDetail(detail);
 							upsertListSummary(detail);
 							if (!isActiveCloudStatus(detail.status)) {
 								setStreaming(EMPTY_CLOUD_STREAMING);
@@ -549,7 +677,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			catchUpInFlightRef.current = run;
 			return run;
 		},
-		[cloudApi, setErrorFromCause, upsertListSummary],
+		[cloudApi, setErrorFromCause, syncPendingInboxBytesForDetail, upsertListSummary],
 	);
 
 	const handleSseEvent = useCallback(
@@ -560,21 +688,28 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			if (frame.event === "snapshot" && payload) {
 				if (payload.conversation && typeof payload.conversation === "object") {
 					const conv = payload.conversation as CloudConversationDetail;
-					setActiveDetail((prev) => ({ ...(prev ?? conv), ...conv }));
+					setActiveDetail((prev) => {
+						const merged = { ...(prev ?? conv), ...conv };
+						detailRef.current = merged;
+						return merged;
+					});
+					syncPendingInboxBytesForDetail(conv);
 					upsertListSummary(conv);
 				} else if (typeof payload.status === "string") {
-					setActiveDetail((prev) =>
-						prev
-							? {
-									...prev,
-									status: payload.status as CloudConversationStatus,
-									...(typeof payload.archiveState === "string" ? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] } : {}),
-									...(typeof payload.dataAccessMode === "string"
-										? { dataAccessMode: payload.dataAccessMode as CloudConversationDetail["dataAccessMode"] }
-										: {}),
-								}
-							: prev,
-					);
+					setActiveDetail((prev) => {
+						if (!prev) return prev;
+						const updated: CloudConversationDetail = {
+							...prev,
+							status: payload.status as CloudConversationStatus,
+							...(typeof payload.archiveState === "string" ? { archiveState: payload.archiveState as CloudConversationDetail["archiveState"] } : {}),
+							...(typeof payload.dataAccessMode === "string"
+								? { dataAccessMode: payload.dataAccessMode as CloudConversationDetail["dataAccessMode"] }
+								: {}),
+						};
+						detailRef.current = updated;
+						syncPendingInboxBytesForDetail(updated);
+						return updated;
+					});
 				}
 				const rawEntries = Array.isArray(payload.items)
 					? payload.items
@@ -661,6 +796,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 							: {}),
 						...(typeof payload.updatedAt === "number" ? { updatedAt: payload.updatedAt } : {}),
 					};
+					detailRef.current = updated;
+					syncPendingInboxBytesForDetail(updated);
 					upsertListSummary(updated);
 					return updated;
 				});
@@ -797,7 +934,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				void hydrateConversation(id, { incremental: true });
 			}
 		},
-		[hydrateConversation, upsertListSummary],
+		[hydrateConversation, syncPendingInboxBytesForDetail, upsertListSummary],
 	);
 
 	// Hydrate + subscribe to active Cloud conversation stream (SSE or bounded polling fallback).
@@ -814,15 +951,26 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 		if (!enabled || !selectedId || draftMode) {
 			setActiveDetail(undefined);
+			detailRef.current = undefined;
 			setMessages([]);
+			messagesRef.current = [];
 			setHasMoreBefore(false);
+			setLoadingDetail(false);
+			setPendingInboxBytes(0);
 			setTransportMode("closed");
 			return;
 		}
 
 		let cancelled = false;
+		// Immediately drop any stale `activeDetail` belonging to a previously viewed conversation (Opus P2-5).
+		setActiveDetail((prev) => (prev?.id === selectedId ? prev : undefined));
+		if (detailRef.current?.id !== selectedId) {
+			detailRef.current = undefined;
+		}
 		setMessages([]);
+		messagesRef.current = [];
 		setHasMoreBefore(false);
+		setPendingInboxBytes(pendingInboxBytesByIdRef.current[selectedId] ?? 0);
 		setActionError(null);
 		setActionErrorCode(undefined);
 
@@ -936,10 +1084,33 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		};
 	}, [enabled, queryClient]);
 
+	const assertTargetMatchesActive = useCallback((id: string, options?: CloudActionOptions) => {
+		if (options?.allowNonSelected) return;
+		if (!selectedIdRef.current || selectedIdRef.current !== id || detailRef.current?.id !== id) {
+			throw new Error("Active conversation changed while loading; action cancelled.");
+		}
+	}, []);
+
 	const selectConversation = useCallback(
 		(id: string) => {
+			const changing = selectedIdRef.current !== id;
 			setDraftMode(false);
 			setSelectedId(id);
+			selectedIdRef.current = id;
+			if (changing) {
+				setActiveDetail(undefined);
+				detailRef.current = undefined;
+				setMessages([]);
+				messagesRef.current = [];
+				setHasMoreBefore(false);
+				setStreaming(EMPTY_CLOUD_STREAMING);
+				setCompacting(false);
+				setLoadingDetail(true);
+				setPendingInboxBytes(pendingInboxBytesByIdRef.current[id] ?? 0);
+				if (pendingSubmissionRef.current?.targetConversationId !== id) {
+					pendingSubmissionRef.current = null;
+				}
+			}
 			setActionError(null);
 			setActionErrorCode(undefined);
 			onNavigateCloud?.(id);
@@ -948,11 +1119,19 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	);
 
 	const startNewDraft = useCallback(() => {
+		pendingSubmissionRef.current = null;
 		setDraftMode(true);
 		setSelectedId(undefined);
+		selectedIdRef.current = undefined;
 		setActiveDetail(undefined);
+		detailRef.current = undefined;
 		setMessages([]);
+		messagesRef.current = [];
+		setHasMoreBefore(false);
+		setLoadingDetail(false);
+		setPendingInboxBytes(0);
 		setStreaming(EMPTY_CLOUD_STREAMING);
+		setCompacting(false);
 		setActionError(null);
 		setActionErrorCode(undefined);
 		onNavigateCloud?.(undefined);
@@ -964,33 +1143,105 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
-				const created = await cloudApi.createConversation(
-					{
-						...(input.provider ? { provider: input.provider } : {}),
-						...(input.model ? { model: input.model } : {}),
-						...(input.thinking ? { thinking: input.thinking } : {}),
-						...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-						...(input.language ? { language: input.language } : {}),
-						...(input.tools ? { tools: input.tools } : {}),
-					},
-					{ idempotencyKey: generateIdempotencyKey() },
-				);
-				upsertListSummary(created);
-				setActiveDetail(created);
+				const normalizedText = toWellFormedString(input.message);
+				const delivery: CloudDeliveryMode = "prompt";
+				const imageDigest = await computeCloudImageDigest(input.images);
+				const createConfigKey = computeCreateConfigKey(input);
+				const prev = pendingSubmissionRef.current;
+
+				const sameContent =
+					prev !== null &&
+					prev.normalizedText === normalizedText &&
+					prev.delivery === delivery &&
+					prev.imageDigest === imageDigest;
+				const sameCreateDraft =
+					prev !== null &&
+					prev.createConfigKey === createConfigKey &&
+					(prev.targetConversationId === undefined || prev.createdConversationId === prev.targetConversationId);
+
+				let submission: PendingCloudSubmission;
+				if (sameContent && sameCreateDraft && prev) {
+					submission = prev;
+				} else if (sameCreateDraft && prev?.createdConversationId && prev.createdConversation) {
+					// Conversation was already created before the user edited their first message:
+					// reuse the created conversation ID so no duplicate orphan conversation is minted,
+					// but mint a fresh `requestId` for the modified content.
+					submission = {
+						...prev,
+						requestId: generateCloudRequestId(),
+						normalizedText,
+						delivery,
+						imageDigest,
+					};
+				} else {
+					submission = {
+						idempotencyKey: generateIdempotencyKey(),
+						createConfigKey,
+						requestId: generateCloudRequestId(),
+						normalizedText,
+						delivery,
+						imageDigest,
+					};
+				}
+				pendingSubmissionRef.current = submission;
+
+				let created = submission.createdConversation;
+				if (!submission.createdConversationId || !created) {
+					try {
+						created = await cloudApi.createConversation(
+							{
+								...(input.provider ? { provider: input.provider } : {}),
+								...(input.model ? { model: input.model } : {}),
+								...(input.thinking ? { thinking: input.thinking } : {}),
+								...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
+								...(input.language ? { language: input.language } : {}),
+								...(input.tools ? { tools: input.tools } : {}),
+							},
+							{ idempotencyKey: submission.idempotencyKey! },
+						);
+					} catch (cause) {
+						if (!isUncertainCloudError(cause)) {
+							pendingSubmissionRef.current = null;
+						}
+						throw cause;
+					}
+					submission.createdConversationId = created.id;
+					submission.createdConversation = created;
+					submission.targetConversationId = created.id;
+					upsertListSummary(created);
+				}
+
+				try {
+					await cloudApi.sendMessage(created.id, {
+						requestId: submission.requestId,
+						message: normalizedText,
+						delivery,
+						...(input.images && input.images.length > 0 ? { images: input.images } : {}),
+					});
+				} catch (cause) {
+					if (!isUncertainCloudError(cause)) {
+						// Definitive rejection of the first message: settle pending identity and
+						// navigate onto the created conversation so edits submit there without creating a duplicate.
+						pendingSubmissionRef.current = null;
+						setActiveDetail(created);
+						detailRef.current = created;
+						setDraftMode(false);
+						setSelectedId(created.id);
+						selectedIdRef.current = created.id;
+						onNavigateCloud?.(created.id);
+					}
+					throw cause;
+				}
+
+				pendingSubmissionRef.current = null;
+				const runningDetail: CloudConversationDetail = { ...created, status: "running", updatedAt: Date.now() };
+				setActiveDetail(runningDetail);
+				detailRef.current = runningDetail;
 				setDraftMode(false);
 				setSelectedId(created.id);
 				selectedIdRef.current = created.id;
-				onNavigateCloud?.(created.id);
-
-				await cloudApi.sendMessage(created.id, {
-					requestId: generateCloudRequestId(),
-					message: input.message,
-					delivery: "prompt",
-					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-				});
-				const runningDetail: CloudConversationDetail = { ...created, status: "running", updatedAt: Date.now() };
-				setActiveDetail(runningDetail);
 				upsertListSummary(runningDetail);
+				onNavigateCloud?.(created.id);
 				subscriptionRef.current?.wake("submit");
 				return runningDetail;
 			} catch (cause) {
@@ -1007,25 +1258,74 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		async (input: CloudSendInput): Promise<void> => {
 			const id = selectedIdRef.current;
 			if (!id) throw new Error("No Cloud Conversation selected.");
+			if (detailRef.current?.id !== id) {
+				throw new Error("Active conversation changed while loading; action cancelled.");
+			}
 			setSending(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
+				const normalizedText = toWellFormedString(input.message);
+				const delivery: CloudDeliveryMode = input.delivery ?? "prompt";
+				const imageDigest = await computeCloudImageDigest(input.images);
+				const prev = pendingSubmissionRef.current;
+				const reuse =
+					prev !== null &&
+					prev.targetConversationId === id &&
+					prev.normalizedText === normalizedText &&
+					prev.delivery === delivery &&
+					prev.imageDigest === imageDigest;
+				const submission: PendingCloudSubmission = reuse
+					? prev
+					: {
+							targetConversationId: id,
+							requestId: generateCloudRequestId(),
+							normalizedText,
+							delivery,
+							imageDigest,
+						};
+				pendingSubmissionRef.current = submission;
+
 				const res = await cloudApi.sendMessage(id, {
-					requestId: generateCloudRequestId(),
-					message: input.message,
+					requestId: submission.requestId,
+					message: normalizedText,
 					...(input.delivery ? { delivery: input.delivery } : {}),
 					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
 				});
-				setActiveDetail((prev) => {
-					if (!prev || prev.id !== id) return prev;
-					const nextStatus = res.status ?? (isActiveCloudStatus(prev.status) ? prev.status : "running");
-					const updated: CloudConversationDetail = { ...prev, status: nextStatus, lastError: null, updatedAt: Date.now() };
+				pendingSubmissionRef.current = null;
+
+				if (res.queued) {
+					const est = estimateCloudMessageWireBytes(normalizedText, input.images ?? [], true);
+					const nextBytes = (pendingInboxBytesByIdRef.current[id] ?? 0) + est.wireBytes;
+					pendingInboxBytesByIdRef.current[id] = nextBytes;
+					if (selectedIdRef.current === id) setPendingInboxBytes(nextBytes);
+				}
+
+				setActiveDetail((prevDetail) => {
+					if (!prevDetail || prevDetail.id !== id) return prevDetail;
+					const nextStatus: CloudConversationStatus =
+						prevDetail.status === "running" && res.queued
+							? "running"
+							: (res.status ?? (isActiveCloudStatus(prevDetail.status) ? prevDetail.status : "running"));
+					const nextPendingCount = res.queued
+						? (prevDetail.pendingInboxCount ?? 0) + 1
+						: prevDetail.pendingInboxCount;
+					const updated: CloudConversationDetail = {
+						...prevDetail,
+						status: nextStatus,
+						lastError: null,
+						updatedAt: Date.now(),
+						...(nextPendingCount !== undefined ? { pendingInboxCount: nextPendingCount } : {}),
+					};
+					detailRef.current = updated;
 					upsertListSummary(updated);
 					return updated;
 				});
 				subscriptionRef.current?.wake("submit");
 			} catch (cause) {
+				if (!isUncertainCloudError(cause)) {
+					pendingSubmissionRef.current = null;
+				}
 				setErrorFromCause(cause);
 				throw cause;
 			} finally {
@@ -1036,7 +1336,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	);
 
 	const patchConversation = useCallback(
-		async (id: string, patch: Parameters<CloudApiClient["patchConversation"]>[1]): Promise<CloudConversationDetail> => {
+		async (
+			id: string,
+			patch: Parameters<CloudApiClient["patchConversation"]>[1],
+			options?: CloudActionOptions,
+		): Promise<CloudConversationDetail> => {
+			assertTargetMatchesActive(id, options);
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
@@ -1045,12 +1350,18 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				if (updated.archived && !showArchivedRef.current) {
 					if (selectedIdRef.current === id) {
 						setSelectedId(undefined);
+						selectedIdRef.current = undefined;
 						setDraftMode(true);
 						setActiveDetail(undefined);
+						detailRef.current = undefined;
 						onNavigateCloud?.(undefined);
 					}
 				} else if (selectedIdRef.current === id) {
-					setActiveDetail((prev) => ({ ...(prev ?? updated), ...updated }));
+					setActiveDetail((prev) => {
+						const merged = { ...(prev ?? updated), ...updated };
+						detailRef.current = merged;
+						return merged;
+					});
 				}
 				return updated;
 			} catch (cause) {
@@ -1058,18 +1369,25 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				throw cause;
 			}
 		},
-		[cloudApi, onNavigateCloud, setErrorFromCause, upsertListSummary],
+		[assertTargetMatchesActive, cloudApi, onNavigateCloud, setErrorFromCause, upsertListSummary],
 	);
 
 	const sendCommand = useCallback(
-		async (id: string, command: CloudCommandRequest): Promise<void> => {
+		async (id: string, command: CloudCommandRequest, options?: CloudActionOptions): Promise<void> => {
+			assertTargetMatchesActive(id, options);
 			setActionError(null);
 			setActionErrorCode(undefined);
 			if (command.type === "compact") setCompacting(true);
 			try {
 				const res = await cloudApi.sendCommand(id, command);
-				if (res.status && selectedIdRef.current === id) {
-					setActiveDetail((prev) => (prev ? { ...prev, status: res.status! } : prev));
+				const nextStatus = res.status ?? (command.type === "continue" ? "running" : undefined);
+				if (nextStatus && selectedIdRef.current === id) {
+					setActiveDetail((prev) => {
+						if (!prev || prev.id !== id) return prev;
+						const updated = { ...prev, status: nextStatus };
+						detailRef.current = updated;
+						return updated;
+					});
 				}
 				subscriptionRef.current?.wake(`command:${command.type}`);
 				if (command.type !== "compact") {
@@ -1081,27 +1399,29 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				throw cause;
 			}
 		},
-		[cloudApi, hydrateConversation, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, hydrateConversation, setErrorFromCause],
 	);
 
 	const repairArchive = useCallback(
-		async (id: string): Promise<void> => {
+		async (id: string, options?: CloudActionOptions): Promise<void> => {
+			assertTargetMatchesActive(id, options);
 			setRepairing(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
 			try {
 				const res = await cloudApi.repairArchive(id);
-				setActiveDetail((prev) =>
-					prev && prev.id === id
-						? {
-								...prev,
-								sessionId: res.sessionId,
-								archiveEpoch: res.archiveEpoch,
-								repairState: res.repairState,
-								archiveState: res.archiveState ?? "pending",
-							}
-						: prev,
-				);
+				setActiveDetail((prev) => {
+					if (!prev || prev.id !== id) return prev;
+					const updated: CloudConversationDetail = {
+						...prev,
+						sessionId: res.sessionId,
+						archiveEpoch: res.archiveEpoch,
+						repairState: res.repairState,
+						archiveState: res.archiveState ?? "pending",
+					};
+					detailRef.current = updated;
+					return updated;
+				});
 				await queryClient.invalidateQueries({ queryKey: CLOUD_CONVERSATIONS_KEY });
 			} catch (cause) {
 				setErrorFromCause(cause);
@@ -1110,11 +1430,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				setRepairing(false);
 			}
 		},
-		[cloudApi, queryClient, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, queryClient, setErrorFromCause],
 	);
 
 	const sealConversation = useCallback(
-		async (id: string): Promise<void> => {
+		async (id: string, options?: CloudActionOptions): Promise<void> => {
+			assertTargetMatchesActive(id, options);
 			setSealing(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1125,6 +1446,13 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					const next = { ...prev };
 					delete next[id];
 					verifiedExportsRef.current = next;
+					return next;
+				});
+				setConfirmedBackups((prev) => {
+					if (!(id in prev)) return prev;
+					const next = { ...prev };
+					delete next[id];
+					confirmedBackupsRef.current = next;
 					return next;
 				});
 				setActiveDetail((prev) => {
@@ -1138,6 +1466,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						sealedSha256: res.sealedSha256,
 						status: "idle",
 					};
+					detailRef.current = updated;
 					upsertListSummary(updated);
 					return updated;
 				});
@@ -1149,11 +1478,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				setSealing(false);
 			}
 		},
-		[cloudApi, setErrorFromCause, upsertListSummary],
+		[assertTargetMatchesActive, cloudApi, setErrorFromCause, upsertListSummary],
 	);
 
 	const exportConversation = useCallback(
-		async (id: string): Promise<CloudExportResult> => {
+		async (id: string, options?: CloudActionOptions): Promise<CloudExportResult> => {
+			assertTargetMatchesActive(id, options);
 			setExporting(true);
 			setActionError(null);
 			setActionErrorCode(undefined);
@@ -1185,6 +1515,15 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						: undefined;
 
 				const verification = await verifyCloudExportResult(result, expected);
+				// Always clear any prior backup-saved confirmation on a fresh export: checksum verification
+				// does NOT prove the browser finished saving the file to disk (Astra P2-01).
+				setConfirmedBackups((prev) => {
+					if (!(id in prev)) return prev;
+					const next = { ...prev };
+					delete next[id];
+					confirmedBackupsRef.current = next;
+					return next;
+				});
 				if (verification.verified) {
 					triggerCloudExportDownload(id, result);
 					setVerifiedExports((prev) => {
@@ -1232,7 +1571,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				setExporting(false);
 			}
 		},
-		[cloudApi, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, setErrorFromCause],
 	);
 
 	const hasVerifiedExport = useCallback(
@@ -1243,8 +1582,73 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[verifiedExports],
 	);
 
+	const hasConfirmedBackup = useCallback(
+		(conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined): boolean => {
+			if (!conv) return false;
+			return (
+				matchesVerifiedCloudExport(verifiedExports[conv.id], conv) &&
+				matchesConfirmedCloudBackup(confirmedBackups[conv.id], conv)
+			);
+		},
+		[confirmedBackups, verifiedExports],
+	);
+
+	const verifyLocalBackupFile = useCallback(
+		async (
+			conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
+			file: Blob,
+		): Promise<CloudLocalBackupVerificationResult> => {
+			const res = await verifyLocalCloudBackupFile(file, conv);
+			if (res.verified && conv.lifecycleState === "sealed" && conv.sealedEntryId != null) {
+				const sealedEntryId = conv.sealedEntryId;
+				const sealedSha256 = res.computedSha256;
+				if (!matchesVerifiedCloudExport(verifiedExportsRef.current[conv.id], conv)) {
+					setVerifiedExports((prev) => {
+						const next: Record<string, CloudVerifiedExportReceipt> = {
+							...prev,
+							[conv.id]: {
+								verified: true,
+								sealedEntryId,
+								sealedSha256,
+								count: null,
+							},
+						};
+						verifiedExportsRef.current = next;
+						return next;
+					});
+				}
+				setConfirmedBackups((prev) => {
+					const next: Record<string, CloudBackupConfirmation> = {
+						...prev,
+						[conv.id]: {
+							sealedEntryId,
+							sealedSha256,
+							method: "local_file",
+							confirmedAt: Date.now(),
+						},
+					};
+					confirmedBackupsRef.current = next;
+					return next;
+				});
+			} else if (!res.verified) {
+				setConfirmedBackups((prev) => {
+					if (!(conv.id in prev)) return prev;
+					const next = { ...prev };
+					delete next[conv.id];
+					confirmedBackupsRef.current = next;
+					return next;
+				});
+			}
+			return res;
+		},
+		[],
+	);
+
 	const deleteConversation = useCallback(
-		async (conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">): Promise<void> => {
+		async (
+			conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">,
+			options?: CloudDeleteOptions,
+		): Promise<void> => {
 			setActionError(null);
 			setActionErrorCode(undefined);
 
@@ -1264,14 +1668,29 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					setActionErrorCode("export_verification_required");
 					throw new Error(msg);
 				}
+				const backupConfirmed =
+					options?.backupSavedConfirmed === true ||
+					matchesConfirmedCloudBackup(confirmedBackupsRef.current[conv.id], conv);
+				if (!backupConfirmed) {
+					const msg = "Confirm that your verified NDJSON backup file is saved before deleting this sealed conversation.";
+					setActionError(msg);
+					setActionErrorCode("backup_save_confirmation_required");
+					throw new Error(msg);
+				}
 				deleteOptions = {
 					expectedSealedEntryId: receipt.sealedEntryId,
 					expectedSealedSha256: receipt.sealedSha256,
 				};
 			}
 
+			assertTargetMatchesActive(conv.id, options);
+
 			try {
 				await cloudApi.deleteConversation(conv.id, deleteOptions);
+				delete pendingInboxBytesByIdRef.current[conv.id];
+				if (pendingSubmissionRef.current?.targetConversationId === conv.id) {
+					pendingSubmissionRef.current = null;
+				}
 				setVerifiedExports((prev) => {
 					if (!(conv.id in prev)) return prev;
 					const next = { ...prev };
@@ -1279,12 +1698,23 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 					verifiedExportsRef.current = next;
 					return next;
 				});
+				setConfirmedBackups((prev) => {
+					if (!(conv.id in prev)) return prev;
+					const next = { ...prev };
+					delete next[conv.id];
+					confirmedBackupsRef.current = next;
+					return next;
+				});
 				removeFromList(conv.id);
 				if (selectedIdRef.current === conv.id) {
 					setSelectedId(undefined);
+					selectedIdRef.current = undefined;
 					setDraftMode(true);
 					setActiveDetail(undefined);
+					detailRef.current = undefined;
 					setMessages([]);
+					messagesRef.current = [];
+					setPendingInboxBytes(0);
 					setStreaming(EMPTY_CLOUD_STREAMING);
 					onNavigateCloud?.(undefined);
 				}
@@ -1293,7 +1723,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				throw cause;
 			}
 		},
-		[cloudApi, drainMode, onNavigateCloud, removeFromList, setErrorFromCause],
+		[assertTargetMatchesActive, cloudApi, drainMode, onNavigateCloud, removeFromList, setErrorFromCause],
 	);
 
 	const { hasNextPage, isFetchingNextPage, fetchNextPage } = listQuery;
@@ -1305,7 +1735,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const loadEarlierMessages = useCallback(async () => {
 		const id = selectedIdRef.current;
 		const oldest = messagesRef.current[0]?.id;
-		if (!id || oldest === undefined || loadingMore) return;
+		if (!id || detailRef.current?.id !== id || oldest === undefined || loadingMore) return;
 		setLoadingMore(true);
 		try {
 			const page = await cloudApi.listMessages(id, { beforeEntry: oldest, limit: CLOUD_MESSAGES_PAGE_LIMIT });
@@ -1332,6 +1762,12 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[conversations, selectedId],
 	);
 
+	// Never expose stale `activeDetail` belonging to a previously selected conversation (Opus P2-5).
+	const resolvedActiveDetail = useMemo(
+		() => (!draftMode && selectedId && activeDetail?.id === selectedId ? activeDetail : undefined),
+		[activeDetail, draftMode, selectedId],
+	);
+
 	return {
 		enabled,
 		capabilities,
@@ -1353,7 +1789,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		selectedId,
 		draftMode,
 		activeSummary,
-		activeDetail: activeDetail ?? (activeSummary ? { ...activeSummary } : undefined),
+		activeDetail: resolvedActiveDetail,
 		messages,
 		hasMoreBefore,
 		loadingDetail,
@@ -1369,7 +1805,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		actionErrorCode,
 		exportNotice,
 		verifiedExports,
+		confirmedBackups,
+		pendingInboxBytes,
 		hasVerifiedExport,
+		hasConfirmedBackup,
+		verifyLocalBackupFile,
 		selectConversation,
 		startNewDraft,
 		createAndSend,
