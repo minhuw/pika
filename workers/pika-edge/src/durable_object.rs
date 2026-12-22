@@ -36,7 +36,8 @@ mod wasm_do {
         do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
         do_cloud_conv_repair_begin, do_cloud_conv_repair_complete, do_cloud_conv_seal,
         do_cloud_conv_sync_purge_done, do_cloud_magpie_creds, do_cloud_maint_begin,
-        do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_commit_batch,
+        do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_cloud_model_sources,
+        do_commit_batch,
         do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
         do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_preflight, do_read_pin_page,
         do_read_sealed_fallback, do_read_tail_chunk, do_reconcile_alarm_inspect,
@@ -528,6 +529,11 @@ mod wasm_do {
                 "/__internal/cloud-magpie-creds" => {
                     let worker_cfg = crate::worker_config_from_env(&self.env);
                     let resp = do_cloud_magpie_creds(meta, &worker_cfg, uid);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-model-sources" => {
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_cloud_model_sources(meta, &worker_cfg, uid);
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-create" => {

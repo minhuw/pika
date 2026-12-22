@@ -13,6 +13,7 @@ use pika_backend::cloud_auth::{
     verify_cloud_conv_headers,
 };
 use pika_backend::maintenance::plan_alarm_jobs;
+use pika_backend::query::{QueryParams, parse_cloud_conversations_list_query};
 use pika_backend::route_table::{
     RouteId, RouteMatch, match_route, parse_empty_or_empty_json_object_body,
 };
@@ -23,13 +24,16 @@ use pika_backend::split_rpc::{
     CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
     CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch,
     CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq,
-    do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete,
-    do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create, do_cloud_conv_memory_read,
-    do_cloud_conv_meta, do_cloud_conv_patch, do_cloud_conv_repair_begin,
-    do_cloud_conv_repair_complete, do_cloud_conv_seal, do_cloud_conv_sync_purge_done,
-    do_cloud_maint_begin, do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_commit_batch,
+    build_cloud_models_response, do_cloud_conv_activate, do_cloud_conv_config,
+    do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_list,
+    do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
+    do_cloud_conv_patch, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
+    do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_maint_begin,
+    do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_cloud_model_sources, do_commit_batch,
     do_ingest_heads, do_job_begin, do_job_commit, do_reconcile_alarm_inspect,
-    parse_cloud_memory_create_body, worker_execute_sweep_gc, worker_prepare_ingest_for_caller,
+    normalize_direct_provider_models_list, normalize_magpie_models_list,
+    parse_cloud_memory_create_body, parse_conv_do_upstream_error, worker_execute_sweep_gc,
+    worker_prepare_ingest_for_caller,
 };
 use pika_backend::vault::{
     PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
@@ -1178,4 +1182,205 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
     );
     assert!(!web_conv.tools.memory);
     assert!(web_conv.tools.web);
+}
+
+// ============================================================================
+// 6. P0 #5 (`GET /models` provider="magpie" + Direct Providers),
+//    P1 #1 (`includeArchived`), & P1 #4 (Seal DO error preservation)
+// ============================================================================
+
+#[test]
+fn cloud_models_provider_routing_include_archived_and_seal_error_preservation() {
+    let h = WorkerHarness::new(cloud_cfg());
+
+    // 1. Neither Magpie Cloud nor Direct Providers configured -> 400 magpie_cloud_unconfigured
+    let empty_err = do_cloud_model_sources(&h.meta, &h.worker_cfg, DEFAULT_UID)
+        .into_result()
+        .unwrap_err();
+    assert_eq!(empty_err.status, 400);
+    assert_eq!(empty_err.code, "magpie_cloud_unconfigured");
+
+    // 2. Direct Provider ONLY (no Magpie Cloud) -> succeeds with magpie_cloud=None + direct_providers!
+    put_cloud_providers(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudProvidersRequest {
+            providers: vec![
+                PutCloudProviderInput {
+                    id: "anthropic-direct".to_owned(),
+                    name: Some("Anthropic Direct".to_owned()),
+                    api: Some("anthropic-messages".to_owned()),
+                    base_url: "https://api.anthropic.com/v1".to_owned(),
+                    api_key: Some("sk-ant-direct-12345".to_owned()),
+                    enabled: true,
+                    headers: BTreeMap::new(),
+                },
+                PutCloudProviderInput {
+                    id: "disabled-openai".to_owned(),
+                    name: Some("Disabled".to_owned()),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    api_key: Some("sk-disabled-12345".to_owned()),
+                    enabled: false,
+                    headers: BTreeMap::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let direct_only = do_cloud_model_sources(&h.meta, &h.worker_cfg, DEFAULT_UID)
+        .into_result()
+        .unwrap();
+    assert!(direct_only.magpie_cloud.is_none());
+    assert_eq!(direct_only.direct_providers.len(), 1);
+    assert_eq!(direct_only.direct_providers[0].id, "anthropic-direct");
+    assert_eq!(direct_only.direct_providers[0].api, "anthropic-messages");
+
+    // 3. Magpie Cloud + Direct Provider: Magpie `/v1/models` items MUST keep canonical `provider="magpie"`
+    //    (preserving upstream `owned_by`/`provider` as optional `ownedBy`, NEVER overwriting `provider`!)
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie-cloud.example.com".to_owned()),
+            api_key: Some("sk-magpie-cloud-xyz".to_owned()),
+        },
+    )
+    .unwrap();
+    let both = do_cloud_model_sources(&h.meta, &h.worker_cfg, DEFAULT_UID)
+        .into_result()
+        .unwrap();
+    assert!(both.magpie_cloud.is_some());
+    assert_eq!(both.direct_providers.len(), 1);
+
+    let magpie_raw = json!({
+        "object": "list",
+        "data": [
+            { "id": "claude-sonnet-4-5", "owned_by": "anthropic", "context_window": 200000 },
+            { "id": "gpt-5", "provider": "openai", "name": "GPT-5", "contextWindow": 128000 }
+        ]
+    });
+    let magpie_models = normalize_magpie_models_list(&magpie_raw);
+    assert_eq!(magpie_models.len(), 2);
+    assert_eq!(magpie_models[0]["provider"], "magpie");
+    assert_eq!(magpie_models[0]["ownedBy"], "anthropic");
+    assert_eq!(magpie_models[0]["contextWindow"], 200000);
+    assert_eq!(magpie_models[1]["provider"], "magpie");
+    assert_eq!(magpie_models[1]["ownedBy"], "openai");
+
+    // Direct provider `/models` supports OpenAI/Anthropic `data[]` and Gemini `models[]`, AND
+    // `build_cloud_models_response` keeps configured direct providers even with empty probed `models: []`!
+    let gemini_models = normalize_direct_provider_models_list(
+        &json!({
+            "models": [
+                { "name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "inputTokenLimit": 1000000 }
+            ]
+        }),
+        "gemini-direct",
+        "google-generative-ai",
+    );
+    assert_eq!(gemini_models.len(), 1);
+    assert_eq!(gemini_models[0]["id"], "gemini-2.5-pro");
+    assert_eq!(gemini_models[0]["provider"], "gemini-direct");
+    assert_eq!(gemini_models[0]["api"], "google-generative-ai");
+    assert_eq!(gemini_models[0]["contextWindow"], 1_000_000);
+
+    let combined = build_cloud_models_response(
+        Some(magpie_models),
+        vec![(both.direct_providers[0].clone(), Vec::new())],
+        1_767_225_600_000,
+    );
+    let provs = combined["providers"].as_array().unwrap();
+    assert_eq!(provs.len(), 2);
+    assert_eq!(provs[0]["id"], "magpie");
+    assert_eq!(provs[0]["configured"], true);
+    assert_eq!(provs[0]["models"].as_array().unwrap().len(), 2);
+    assert_eq!(provs[1]["id"], "anthropic-direct");
+    assert_eq!(provs[1]["api"], "anthropic-messages");
+    assert_eq!(provs[1]["configured"], true);
+    assert_eq!(provs[1]["models"].as_array().unwrap().len(), 0);
+
+    // 4. P1 #1: `GET /api/v1/cloud/conversations` `includeArchived` query parsing
+    let q_inc_true = parse_cloud_conversations_list_query(
+        &QueryParams::parse_strict("includeArchived=true&includeSealed=true").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_inc_true.archived, None);
+    assert!(q_inc_true.include_sealed);
+
+    let q_inc_one = parse_cloud_conversations_list_query(
+        &QueryParams::parse_strict("includeArchived=1").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_inc_one.archived, None);
+
+    let q_inc_false = parse_cloud_conversations_list_query(
+        &QueryParams::parse_strict("includeArchived=false").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_inc_false.archived, Some(false));
+
+    let q_arch_only = parse_cloud_conversations_list_query(
+        &QueryParams::parse_strict("archived=true").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(q_arch_only.archived, Some(true));
+
+    assert_eq!(
+        parse_cloud_conversations_list_query(
+            &QueryParams::parse_strict("archived=false&includeArchived=true").unwrap(),
+        )
+        .unwrap_err()
+        .status,
+        400
+    );
+    assert_eq!(
+        parse_cloud_conversations_list_query(
+            &QueryParams::parse_strict("includeArchived=yes").unwrap(),
+        )
+        .unwrap_err()
+        .status,
+        400
+    );
+
+    // 5. P1 #4: `parse_conv_do_upstream_error` preserves exact ConversationDO error codes & statuses
+    let del_err = parse_conv_do_upstream_error(
+        410,
+        br#"{"error":"conversation_deleted","message":"Conversation has been purged","conversationId":"cc_abc123","initNonce":"nonce1"}"#,
+        "cloud_conv_seal_failed",
+    );
+    assert_eq!(del_err.status, 410);
+    assert_eq!(del_err.code, "conversation_deleted");
+    assert_eq!(del_err.message, "Conversation has been purged");
+    assert_eq!(
+        del_err.details.as_deref(),
+        Some(&json!({ "conversationId": "cc_abc123", "initNonce": "nonce1" }))
+    );
+
+    let nested_err = parse_conv_do_upstream_error(
+        507,
+        br#"{"error":{"code":"storage_full","message":"DO SQLite quota exceeded"}}"#,
+        "cloud_conv_seal_failed",
+    );
+    assert_eq!(nested_err.status, 507);
+    assert_eq!(nested_err.code, "storage_full");
+    assert_eq!(nested_err.message, "DO SQLite quota exceeded");
+
+    let code_err = parse_conv_do_upstream_error(
+        404,
+        br#"{"code":"not_found","message":"Conversation not initialized"}"#,
+        "cloud_conv_seal_failed",
+    );
+    assert_eq!(code_err.status, 404);
+    assert_eq!(code_err.code, "not_found");
+    assert_eq!(code_err.message, "Conversation not initialized");
+
+    let raw_500 = parse_conv_do_upstream_error(500, b"unexpected crash", "cloud_conv_seal_failed");
+    assert_eq!(raw_500.status, 502);
+    assert_eq!(raw_500.code, "cloud_conv_seal_failed");
+    assert_eq!(raw_500.message, "unexpected crash");
 }

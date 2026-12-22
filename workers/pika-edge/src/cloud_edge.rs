@@ -9,17 +9,16 @@
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm {
-    use std::collections::BTreeMap;
     use std::pin::pin;
     use std::time::Duration;
 
-    use futures_util::future::{Either, select};
+    use futures_util::future::{Either, join_all, select};
     use futures_util::{StreamExt, stream};
     use pika_backend::auth::WorkerConfig;
     use pika_backend::cloud_auth::{
         AggregatedAuthStatus, HEADER_CONV_ID, HEADER_SCOPE, HmacDirection, WorkerAuthStatus,
-        sign_cloud_conv_headers, validate_cloud_https_origin, validate_cloud_uid,
-        validate_conversation_id, verify_cloud_conv_headers,
+        sign_cloud_conv_headers, validate_cloud_https_origin, validate_cloud_provider_base_url,
+        validate_cloud_uid, validate_conversation_id, verify_cloud_conv_headers,
     };
     use pika_backend::handlers::HttpResponse;
     use pika_backend::query::{
@@ -39,9 +38,12 @@ pub(crate) mod wasm {
         CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
         CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
         CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudDoRpcResult,
-        CloudMagpieCredsResp, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
-        CloudMemoryReadRpcReq, ReconcileAlarmResp, parse_cloud_memory_create_body,
+        CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
+        CloudModelSourcesResp, ReconcileAlarmResp, build_cloud_models_response,
+        normalize_direct_provider_models_list, normalize_magpie_models_list,
+        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
     };
+    use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
         CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
@@ -431,6 +433,63 @@ pub(crate) mod wasm {
     // GET /api/v1/cloud/models (EdgeWorker Direct Fetch)
     // ========================================================================
 
+    async fn probe_direct_provider_models(dp: &CloudDirectProviderPlain) -> Vec<Value> {
+        let Ok(validated_base) = validate_cloud_provider_base_url(&dp.base_url) else {
+            return Vec::new();
+        };
+        let models_url = format!("{}/models", validated_base.trim_end_matches('/'));
+        let headers = Headers::new();
+        match dp.api.as_str() {
+            "anthropic-messages" => {
+                let _ = headers.set("x-api-key", &dp.api_key);
+                let _ = headers.set("anthropic-version", "2023-06-01");
+            }
+            "google-generative-ai" => {
+                let _ = headers.set("x-goog-api-key", &dp.api_key);
+            }
+            _ => {
+                let _ = headers.set("authorization", &format!("Bearer {}", dp.api_key));
+            }
+        }
+        let _ = headers.set("accept", "application/json");
+        for (k, v) in &dp.headers {
+            if !k.eq_ignore_ascii_case("host")
+                && !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("x-api-key")
+                && !k.eq_ignore_ascii_case("x-goog-api-key")
+            {
+                let _ = headers.set(k, v);
+            }
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual);
+        let Ok(up_req) = Request::new_with_init(&models_url, &init) else {
+            return Vec::new();
+        };
+        let fetch = Fetch::Request(up_req);
+        let fetch_fut = fetch.send();
+        let mut up_resp = match select(pin!(fetch_fut), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await
+        {
+            Either::Left((Ok(r), _)) => r,
+            _ => return Vec::new(),
+        };
+        let status = up_resp.status_code();
+        if !(200..300).contains(&status) {
+            return Vec::new();
+        }
+        let Ok(body) = read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES).await
+        else {
+            return Vec::new();
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+            return Vec::new();
+        };
+        normalize_direct_provider_models_list(&parsed, &dp.id, &dp.api)
+    }
+
     pub(crate) async fn handle_edge_cloud_models(
         is_head: bool,
         _env: &Env,
@@ -438,100 +497,113 @@ pub(crate) mod wasm {
         uid: &str,
         req_id: &str,
     ) -> Result<Response> {
-        let creds: CloudMagpieCredsResp = match call_do_cloud_rpc(
+        let sources: CloudModelSourcesResp = match call_do_cloud_rpc(
             stub,
             uid,
             req_id,
-            "/__internal/cloud-magpie-creds",
+            "/__internal/cloud-model-sources",
             &json!({}),
-            64 * 1024,
+            128 * 1024,
         )
         .await
         {
-            Ok(c) => c,
+            Ok(s) => s,
             Err(api) => return api_err_resp(api, req_id),
         };
 
-        let origin = match validate_cloud_https_origin(&creds.base_url) {
-            Ok(o) => o,
-            Err(msg) => {
-                return api_err_resp(
-                    ApiError::new(400, "invalid_magpie_cloud_origin").with_message(msg),
-                    req_id,
-                );
-            }
-        };
+        let magpie_models = if let Some(creds) = sources.magpie_cloud {
+            let origin = match validate_cloud_https_origin(&creds.base_url) {
+                Ok(o) => o,
+                Err(msg) => {
+                    return api_err_resp(
+                        ApiError::new(400, "invalid_magpie_cloud_origin").with_message(msg),
+                        req_id,
+                    );
+                }
+            };
 
-        let models_url = format!("{}/v1/models", origin.trim_end_matches('/'));
-        let headers = Headers::new();
-        let _ = headers.set("authorization", &format!("Bearer {}", creds.api_key));
-        let _ = headers.set("accept", "application/json");
-        let mut init = RequestInit::new();
-        init.with_method(Method::Get)
-            .with_headers(headers)
-            .with_redirect(RequestRedirect::Manual);
-        let up_req = Request::new_with_init(&models_url, &init)?;
+            let models_url = format!("{}/v1/models", origin.trim_end_matches('/'));
+            let headers = Headers::new();
+            let _ = headers.set("authorization", &format!("Bearer {}", creds.api_key));
+            let _ = headers.set("accept", "application/json");
+            let mut init = RequestInit::new();
+            init.with_method(Method::Get)
+                .with_headers(headers)
+                .with_redirect(RequestRedirect::Manual);
+            let up_req = Request::new_with_init(&models_url, &init)?;
 
-        let fetch = Fetch::Request(up_req);
-        let fetch_fut = fetch.send();
-        let mut up_resp = match select(pin!(fetch_fut), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await {
-            Either::Left((Ok(r), _)) => r,
-            Either::Left((Err(e), _)) => {
-                return api_err_resp(
-                    ApiError::new(502, "upstream_fetch_failed").with_message(e.to_string()),
-                    req_id,
-                );
-            }
-            Either::Right((_, _)) => {
-                return api_err_resp(
-                    ApiError::new(504, "upstream_timeout")
-                        .with_message("Magpie models request timed out after 15s"),
-                    req_id,
-                );
-            }
-        };
-
-        let status = up_resp.status_code();
-        if (300..400).contains(&status) {
-            return api_err_resp(
-                ApiError::new(502, "upstream_redirect_rejected")
-                    .with_message("upstream Magpie models endpoint attempted a redirect"),
-                req_id,
-            );
-        }
-        let body = match read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                let code = if e.to_string().contains("exceeded") || e.to_string().contains("413") {
-                    "upstream_response_too_large"
-                } else {
-                    "upstream_read_failed"
+            let fetch = Fetch::Request(up_req);
+            let fetch_fut = fetch.send();
+            let mut up_resp =
+                match select(pin!(fetch_fut), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await {
+                    Either::Left((Ok(r), _)) => r,
+                    Either::Left((Err(e), _)) => {
+                        return api_err_resp(
+                            ApiError::new(502, "upstream_fetch_failed")
+                                .with_message(e.to_string()),
+                            req_id,
+                        );
+                    }
+                    Either::Right((_, _)) => {
+                        return api_err_resp(
+                            ApiError::new(504, "upstream_timeout")
+                                .with_message("Magpie models request timed out after 15s"),
+                            req_id,
+                        );
+                    }
                 };
+
+            let status = up_resp.status_code();
+            if (300..400).contains(&status) {
                 return api_err_resp(
-                    ApiError::new(502, code).with_message(e.to_string()),
+                    ApiError::new(502, "upstream_redirect_rejected")
+                        .with_message("upstream Magpie models endpoint attempted a redirect"),
                     req_id,
                 );
             }
-        };
-        if !(200..300).contains(&status) {
-            return api_err_resp(
-                ApiError::new(502, "upstream_error")
-                    .with_message(format!("upstream Magpie models returned HTTP {status}")),
-                req_id,
-            );
-        }
-
-        let parsed: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => {
+            let body = match read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES).await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let code =
+                        if e.to_string().contains("exceeded") || e.to_string().contains("413") {
+                            "upstream_response_too_large"
+                        } else {
+                            "upstream_read_failed"
+                        };
+                    return api_err_resp(
+                        ApiError::new(502, code).with_message(e.to_string()),
+                        req_id,
+                    );
+                }
+            };
+            if !(200..300).contains(&status) {
                 return api_err_resp(
-                    ApiError::new(502, "upstream_invalid_json"),
+                    ApiError::new(502, "upstream_error")
+                        .with_message(format!("upstream Magpie models returned HTTP {status}")),
                     req_id,
                 );
             }
+
+            let parsed: Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return api_err_resp(ApiError::new(502, "upstream_invalid_json"), req_id);
+                }
+            };
+            Some(normalize_magpie_models_list(&parsed))
+        } else {
+            None
         };
 
-        let normalized = normalize_cloud_models_response(&parsed, WasmClock.now_ms());
+        let probed_direct = join_all(sources.direct_providers.into_iter().map(|dp| async move {
+            let models = probe_direct_provider_models(&dp).await;
+            (dp, models)
+        }))
+        .await;
+
+        let normalized =
+            build_cloud_models_response(magpie_models, probed_direct, WasmClock.now_ms());
         if is_head {
             return streamed_response(
                 200,
@@ -544,69 +616,6 @@ pub(crate) mod wasm {
             );
         }
         json_resp(200, req_id, Vec::new(), &normalized)
-    }
-
-    fn normalize_cloud_models_response(raw: &Value, now_ms: i64) -> Value {
-        if raw.get("models").and_then(Value::as_array).is_some()
-            && raw.get("providers").and_then(Value::as_array).is_some()
-        {
-            return raw.clone();
-        }
-        let mut models = Vec::new();
-        let mut providers_map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        if let Some(data) = raw.get("data").and_then(Value::as_array) {
-            for item in data {
-                let Some(id) = item.get("id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let provider = item
-                    .get("provider")
-                    .or_else(|| item.get("owned_by"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("magpie")
-                    .to_owned();
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .to_owned();
-                let context_window = item
-                    .get("contextWindow")
-                    .or_else(|| item.get("context_window"))
-                    .and_then(Value::as_u64);
-                let reasoning = item.get("reasoning").and_then(Value::as_bool).unwrap_or(true);
-                let mut m = json!({
-                    "id": id,
-                    "name": name,
-                    "provider": provider,
-                    "reasoning": reasoning,
-                });
-                if let Some(cw) = context_window {
-                    m["contextWindow"] = Value::from(cw);
-                }
-                providers_map
-                    .entry(provider)
-                    .or_default()
-                    .push(m.clone());
-                models.push(m);
-            }
-        }
-        let providers: Vec<Value> = providers_map
-            .into_iter()
-            .map(|(pid, pmodels)| {
-                json!({
-                    "id": pid,
-                    "name": pid,
-                    "models": pmodels,
-                })
-            })
-            .collect();
-        json!({
-            "providers": providers,
-            "models": models,
-            "updatedAt": now_ms,
-        })
     }
 
     // ========================================================================
@@ -731,10 +740,12 @@ pub(crate) mod wasm {
                         match init_res {
                             Ok((st, _)) if (200..300).contains(&st) => {}
                             Ok((st, bytes)) => {
-                                let msg = String::from_utf8_lossy(&bytes);
                                 return api_err_resp(
-                                    ApiError::new(502, "cloud_conv_init_failed")
-                                        .with_message(format!("init returned HTTP {st}: {msg}")),
+                                    parse_conv_do_upstream_error(
+                                        st,
+                                        &bytes,
+                                        "cloud_conv_init_failed",
+                                    ),
                                     req_id,
                                 );
                             }
@@ -1074,8 +1085,7 @@ pub(crate) mod wasm {
                 };
                 if !(200..300).contains(&st) {
                     return api_err_resp(
-                        ApiError::new(if st == 404 || st == 409 || st == 410 { st } else { 502 }, "cloud_conv_seal_failed")
-                            .with_message(String::from_utf8_lossy(&bytes).into_owned()),
+                        parse_conv_do_upstream_error(st, &bytes, "cloud_conv_seal_failed"),
                         req_id,
                     );
                 }

@@ -194,17 +194,7 @@ fn preview_project_delete_resp<M: Meta>(meta: &M, project_key: &str) -> HttpResp
             }),
         ),
         Ok(None) => HttpResponse::err(404, "not_found"),
-        Err(err) => {
-            if let Some(pika_core::CoreError::CloudSessionActive { conversation_id }) =
-                err.downcast_ref::<pika_core::CoreError>()
-            {
-                return ApiError::new(409, "cloud_session_active")
-                    .with_message(format!("cloud session active: {conversation_id}"))
-                    .with_details(json!({ "conversationId": conversation_id }))
-                    .into_http_response();
-            }
-            HttpResponse::err(500, "internal_error")
-        }
+        Err(_) => HttpResponse::err(500, "internal_error"),
     }
 }
 

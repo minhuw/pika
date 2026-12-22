@@ -6,6 +6,7 @@
 name = "pika"
 main = "build/worker/shim.mjs"
 compatibility_date = "2025-09-06"
+compatibility_flags = ["enable_request_signal"]
 workers_dev = true
 
 [build]
@@ -39,6 +40,24 @@ max_batch_size = 1
 max_retries = 3
 dead_letter_queue = "pika-jobs-dlq"
 
+# Optional Cloud Conversations bindings (RFC-010; generated automatically by Terraform when enable_cloud_conv = true):
+# [[queues.producers]]
+# binding = "PIKA_CLOUD_JOBS"
+# queue = "pika-cloud-jobs"
+#
+# [[queues.consumers]]
+# queue = "pika-cloud-jobs"
+# max_batch_size = 1
+# max_retries = 3
+# dead_letter_queue = "pika-cloud-jobs-dlq"
+#
+# [[services]]
+# binding = "PIKA_CONV"
+# service = "pika-conv"
+#
+# [triggers]
+# crons = ["*/15 * * * *"]
+
 [limits]
 cpu_ms = 300000
 
@@ -52,7 +71,16 @@ PIKA_NODES_INSECURE = "false"
 PIKA_RELAY_ENABLED = "true"
 PIKA_AGENT_ENABLED = "true"
 PIKA_PUBLIC_ENABLED = "true"
+# Optional Cloud Conversations feature/ops flags (all default "false" when omitted):
+PIKA_CLOUD_CONV_ENABLED = "false"
+PIKA_CLOUD_CONV_ACCEPT_NEW = "false"
+PIKA_CLOUD_CONV_PAUSE_EXEC = "false"
+PIKA_CLOUD_CONV_DRAIN_MODE = "false"
+PIKA_CLOUD_CONV_INSECURE = "false"
 # Set built-in password auth secret via `wrangler secret put` (never commit secrets):
-# - PIKA_AUTH_PASSWORD_HASH (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
-# - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
-# - PIKA_VAULT_KEY          (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)
+# - PIKA_AUTH_PASSWORD_HASH      (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
+# - PIKA_AUTH_PASSWORD           (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
+# - PIKA_VAULT_KEY               (32-byte hex/base64 master key for AES-256-GCM synced Magpie & Cloud vaults)
+# - PIKA_CLOUD_CONV_SECRET       (PRIMARY shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)
+# - PIKA_CLOUD_CONV_SECRET_NEXT  (optional dual-secret rotation key for scripts/rotate-cloud-conv-secret.sh)
+# - PIKA_CLOUD_CONV_SEND_KEY     ("primary" | "next", active outbound HMAC key selector)

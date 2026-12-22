@@ -464,7 +464,7 @@ pub fn resolve_cloud_model_meta(
 }
 
 // ============================================================================
-// 1. Magpie Cloud Credentials RPC (for `GET /api/v1/cloud/models`)
+// 1. Magpie Cloud & Direct Provider Model Sources RPC (`GET /api/v1/cloud/models`)
 // ============================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -473,6 +473,15 @@ pub struct CloudMagpieCredsResp {
     pub base_url: String,
     pub api_key: String,
     pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudModelSourcesResp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magpie_cloud: Option<CloudMagpieCredsResp>,
+    #[serde(default)]
+    pub direct_providers: Vec<CloudDirectProviderPlain>,
 }
 
 pub fn do_cloud_magpie_creds<M: Meta>(
@@ -488,6 +497,331 @@ pub fn do_cloud_magpie_creds<M: Meta>(
         }),
         Err(e) => CloudDoRpcResult::err(CloudDoRpcError::from_vault(e)),
     }
+}
+
+/// Returns BOTH optional `vault:magpie_cloud` credentials AND enabled `vault:cloud_providers`
+/// for `GET /api/v1/cloud/models` (`RFC-010` §4.1.4 & §4.4.2).
+///
+/// Only fails with `400 magpie_cloud_unconfigured` when NEITHER Magpie Cloud NOR any enabled
+/// direct provider is configured; vault corruption / invalid-origin errors still fail closed.
+pub fn do_cloud_model_sources<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+) -> CloudDoRpcResult<CloudModelSourcesResp> {
+    let direct_providers = match resolve_cloud_direct_providers(meta, worker_cfg, uid, None) {
+        Ok(list) => list,
+        Err(e) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(e)),
+    };
+    let magpie_cloud = match resolve_magpie_cloud_credentials(meta, worker_cfg, uid) {
+        Ok(creds) => Some(CloudMagpieCredsResp {
+            base_url: creds.base_url,
+            api_key: creds.api_key,
+            revision: creds.revision,
+        }),
+        Err(e) if e.code == "magpie_cloud_unconfigured" && !direct_providers.is_empty() => None,
+        Err(e) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(e)),
+    };
+    CloudDoRpcResult::ok(CloudModelSourcesResp {
+        magpie_cloud,
+        direct_providers,
+    })
+}
+
+/// Normalizes a single model object fetched from `vault:magpie_cloud`'s `/v1/models`, always
+/// pinning canonical `"provider": "magpie"` so `workers/pika-conv` resolves `vault:magpie_cloud`
+/// and preserving any upstream `owned_by`/`provider` as optional `"ownedBy"` metadata.
+fn normalize_single_magpie_model(item: &Value) -> Option<Value> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    let owned_by = item
+        .get("ownedBy")
+        .or_else(|| item.get("owned_by"))
+        .or_else(|| item.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let context_window = item
+        .get("contextWindow")
+        .or_else(|| item.get("context_window"))
+        .and_then(Value::as_u64);
+    let reasoning = item
+        .get("reasoning")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let mut m = json!({
+        "id": id,
+        "name": name,
+        "provider": "magpie",
+        "reasoning": reasoning,
+    });
+    if let Some(ob) = owned_by {
+        m["ownedBy"] = Value::String(ob.to_owned());
+    }
+    if let Some(cw) = context_window {
+        m["contextWindow"] = Value::from(cw);
+    }
+    if let Some(cost) = item.get("cost").filter(|v| v.is_object()) {
+        m["cost"] = cost.clone();
+    }
+    if let Some(api) = item
+        .get("api")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        m["api"] = Value::String(api.to_owned());
+    }
+    Some(m)
+}
+
+/// Normalizes Magpie Cloud `/v1/models` responses (`{ data: [...] }`, `{ models: [...] }`, or
+/// `{ providers: [{ models: [...] }] }`) so every model carries canonical `"provider": "magpie"`
+/// and optional `"ownedBy"` metadata.
+pub fn normalize_magpie_models_list(raw: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(data) = raw.get("data").and_then(Value::as_array) {
+        for item in data {
+            if let Some(m) = normalize_single_magpie_model(item) {
+                out.push(m);
+            }
+        }
+        return out;
+    }
+    if let Some(models) = raw.get("models").and_then(Value::as_array) {
+        for item in models {
+            if let Some(m) = normalize_single_magpie_model(item) {
+                out.push(m);
+            }
+        }
+        return out;
+    }
+    if let Some(providers) = raw.get("providers").and_then(Value::as_array) {
+        for prov in providers {
+            let prov_label = prov
+                .get("id")
+                .or_else(|| prov.get("providerId"))
+                .and_then(Value::as_str);
+            if let Some(pmodels) = prov.get("models").and_then(Value::as_array) {
+                for item in pmodels {
+                    if let Some(mut m) = normalize_single_magpie_model(item) {
+                        if m.get("ownedBy").is_none()
+                            && let Some(pl) = prov_label.filter(|s| !s.is_empty())
+                        {
+                            m["ownedBy"] = Value::String(pl.to_owned());
+                        }
+                        out.push(m);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Normalizes a direct provider `/models` probe response (OpenAI/Anthropic `{ data: [...] }` or
+/// Google Gemini `{ models: [...] }`) under the configured direct `provider_id` and `api`.
+pub fn normalize_direct_provider_models_list(
+    raw: &Value,
+    provider_id: &str,
+    api: &str,
+) -> Vec<Value> {
+    let items = raw
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| raw.get("models").and_then(Value::as_array));
+    let Some(items) = items else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let raw_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| n.strip_prefix("models/").unwrap_or(n))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(id) = raw_id else {
+            continue;
+        };
+        let name = item
+            .get("displayName")
+            .or_else(|| item.get("display_name"))
+            .or_else(|| item.get("name"))
+            .and_then(Value::as_str)
+            .map(|n| n.strip_prefix("models/").unwrap_or(n).trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let context_window = item
+            .get("contextWindow")
+            .or_else(|| item.get("context_window"))
+            .or_else(|| item.get("inputTokenLimit"))
+            .and_then(Value::as_u64);
+        let reasoning = item
+            .get("reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut m = json!({
+            "id": id,
+            "name": name,
+            "provider": provider_id,
+            "api": api,
+            "reasoning": reasoning,
+        });
+        if let Some(cw) = context_window {
+            m["contextWindow"] = Value::from(cw);
+        }
+        if let Some(cost) = item.get("cost").filter(|v| v.is_object()) {
+            m["cost"] = cost.clone();
+        }
+        out.push(m);
+    }
+    out
+}
+
+/// Assembles the canonical `GET /api/v1/cloud/models` payload combining optional Cloud Magpie
+/// models (always under `"provider": "magpie"`) and all enabled Direct Cloud Providers (always
+/// emitting each provider entry with `configured: true`, even when `/models` probing returns empty).
+pub fn build_cloud_models_response(
+    magpie_models: Option<Vec<Value>>,
+    direct_entries: Vec<(CloudDirectProviderPlain, Vec<Value>)>,
+    now_ms: i64,
+) -> Value {
+    let mut providers = Vec::new();
+    let mut models = Vec::new();
+
+    if let Some(m_models) = magpie_models {
+        models.extend(m_models.iter().cloned());
+        providers.push(json!({
+            "id": "magpie",
+            "providerId": "magpie",
+            "name": "Cloud Magpie",
+            "configured": true,
+            "models": m_models,
+        }));
+    }
+
+    for (dp, dp_models) in direct_entries {
+        let display_name = dp.name.unwrap_or_else(|| dp.id.clone());
+        models.extend(dp_models.iter().cloned());
+        providers.push(json!({
+            "id": dp.id,
+            "providerId": dp.id,
+            "name": display_name,
+            "api": dp.api,
+            "baseUrl": dp.base_url,
+            "configured": true,
+            "models": dp_models,
+        }));
+    }
+
+    json!({
+        "providers": providers,
+        "models": models,
+        "updatedAt": now_ms,
+    })
+}
+
+/// Parses a non-2xx JSON error payload returned by `workers/pika-conv` (`ConversationDO`),
+/// preserving exact upstream `code`, `message`, `details`, and allowed HTTP status instead of
+/// masking errors like `conversation_deleted`, `not_found`, or `storage_full`.
+pub fn parse_conv_do_upstream_error(status: u16, bytes: &[u8], fallback_code: &str) -> ApiError {
+    let mapped_status = match status {
+        400 | 403 | 404 | 409 | 410 | 413 | 415 | 429 | 503 | 504 | 507 => status,
+        _ => 502,
+    };
+
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) {
+        let mut code_opt: Option<&str> = None;
+        let mut msg_opt: Option<&str> = None;
+        let mut details_opt: Option<Value> = None;
+
+        if let Some(err_val) = obj.get("error") {
+            if let Some(s) = err_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                code_opt = Some(s);
+                msg_opt = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                details_opt = obj.get("details").cloned();
+            } else if let Some(err_obj) = err_val.as_object() {
+                code_opt = err_obj
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                msg_opt = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("message").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                details_opt = err_obj
+                    .get("details")
+                    .or_else(|| obj.get("details"))
+                    .cloned();
+            }
+        } else if let Some(s) = obj
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            code_opt = Some(s);
+            msg_opt = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            details_opt = obj.get("details").cloned();
+        }
+
+        if let Some(code) = code_opt {
+            let mut api = ApiError::new(mapped_status, code);
+            if let Some(msg) = msg_opt {
+                api = api.with_message(msg);
+            }
+            if let Some(details) = details_opt {
+                api = api.with_details(details);
+            } else if mapped_status == 410
+                && code == "conversation_deleted"
+                && let (Some(cid), Some(nonce)) = (
+                    obj.get("conversationId").and_then(Value::as_str),
+                    obj.get("initNonce").and_then(Value::as_str),
+                )
+            {
+                api = api.with_details(json!({
+                    "conversationId": cid,
+                    "initNonce": nonce,
+                }));
+            }
+            return api;
+        }
+    }
+
+    let raw_msg = String::from_utf8_lossy(bytes);
+    let trimmed = raw_msg.trim();
+    let mut api = ApiError::new(mapped_status, fallback_code);
+    if !trimmed.is_empty() {
+        let clamped: String = trimmed.chars().take(512).collect();
+        api = api.with_message(clamped);
+    }
+    api
 }
 
 // ============================================================================

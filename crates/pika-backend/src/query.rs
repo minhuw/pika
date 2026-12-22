@@ -379,7 +379,17 @@ pub fn parse_cloud_conversations_list_query(
             )));
         }
     };
-    let archived = qp.opt_bool("archived")?;
+    let archived = match (qp.opt_bool("archived")?, qp.opt_bool("includeArchived")?) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::bad_request(
+                "archived and includeArchived cannot be used together",
+            ));
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(true)) => None,
+        (None, Some(false)) => Some(false),
+        (None, None) => None,
+    };
     let include_sealed = qp.opt_bool("includeSealed")?.unwrap_or(false);
     let cursor = qp
         .get("cursor")
