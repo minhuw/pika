@@ -15,6 +15,13 @@ with_secrets_bin="$script_dir/with-secrets.sh"
 state_dir="${PIKA_CLOUD_CONV_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pika/cloud-conv}"
 checkpoint_file=""
 lock_file="${PIKA_CLOUD_CONV_ROTATION_LOCK_FILE:-}"
+state_bucket="${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}"
+cf_api_base="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
+cf_api_base="${cf_api_base%/}"
+r2_key_rotation_lock="_pika-ops/cloud-conv/rotation-lock.json"
+r2_key_rotation_ckpt="_pika-ops/cloud-conv/rotation-checkpoint.json"
+current_host="$(hostname 2>/dev/null || echo unknown)"
+lease_id=""
 
 edge_url="${PIKA_EDGE_URL:-}"
 dwell_sec="${DWELL_SEC:-360}"
@@ -71,6 +78,9 @@ Options:
   --state-dir <dir>         Directory for non-secret checkpoint & lock file
   --checkpoint-file <path>  Override checkpoint JSON file path
   --lock-file <path>        Override cross-deploy lock file path
+  --state-bucket <bucket>   Shared Cloudflare R2 bucket for cross-machine rotation lock & checkpoint
+                            (default: $PIKA_CLOUD_DEPLOY_STATE_BUCKET; stores
+                            _pika-ops/cloud-conv/{rotation-lock,rotation-checkpoint}.json)
   --dwell-sec <seconds>     Dwell duration per phase (default: $DWELL_SEC or 360; enforced >= 360)
   --unsafe-test-dwell       Allow --dwell-sec < 360 strictly for mocked offline unit tests
   --resume                  Require an existing checkpoint and resume from the last unfinished step
@@ -90,6 +100,10 @@ Environment:
   WRANGLER_BIN                        Wrangler binary override
   PIKA_CLOUD_CONV_STATE_DIR           Directory holding rotation-checkpoint.json and rotation.lock
   PIKA_CLOUD_CONV_ROTATION_LOCK_FILE  Override path to rotation.lock (shared with scripts/deploy-edge.sh)
+  PIKA_CLOUD_DEPLOY_STATE_BUCKET      Shared R2 bucket for cross-machine rotation lock & checkpoint
+  CLOUDFLARE_ACCOUNT_ID               Cloudflare Account ID (required when --state-bucket is set)
+  CLOUDFLARE_API_TOKEN                Cloudflare API token with R2 edit scope (required when --state-bucket is set)
+  CLOUDFLARE_API_BASE_URL             Override Cloudflare API base URL (default: https://api.cloudflare.com/client/v4)
 EOF
 }
 
@@ -201,6 +215,16 @@ while (( $# > 0 )); do
       [[ -n "$lock_file" ]] || die "missing value for --lock-file"
       shift
       ;;
+    --state-bucket)
+      require_arg "$1" "$#"
+      state_bucket="$2"
+      shift 2
+      ;;
+    --state-bucket=*)
+      state_bucket="${1#*=}"
+      [[ -n "$state_bucket" ]] || die "missing value for --state-bucket"
+      shift
+      ;;
     --dwell-sec)
       require_arg "$1" "$#"
       dwell_sec="$2"
@@ -303,6 +327,213 @@ if (( status_only == 0 && dry_run == 0 )); then
   command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   [[ -d "$edge_dir" ]] || die "Edge Worker directory not found: $edge_dir"
   [[ -d "$conv_dir" ]] || die "Conv Worker directory not found: $conv_dir"
+fi
+
+r2_tmp_file=""
+dryrun_ckpt_tmp=""
+stage_lock_tmp=""
+stage_ckpt_tmp=""
+cleanup_tmp() {
+  local f
+  for f in "$r2_tmp_file" "$dryrun_ckpt_tmp" "$stage_lock_tmp" "$stage_ckpt_tmp"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      rm -f "$f"
+    fi
+  done
+}
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+lease_id="$(node --input-type=module -e 'import crypto from "node:crypto"; process.stdout.write(crypto.randomBytes(8).toString("hex"));')"
+
+r2_state_validate_bucket_and_creds() {
+  local bucket="$1"
+  [[ -n "$bucket" ]] || die "shared R2 state bucket name is empty"
+  if [[ ! "$bucket" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$bucket" == *".."* ]]; then
+    die "invalid R2 state bucket name: '${bucket}'"
+  fi
+  [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]] || die "CLOUDFLARE_ACCOUNT_ID is required when --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET is set"
+  [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]] || die "CLOUDFLARE_API_TOKEN is required when --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET is set"
+}
+
+R2_OBJ_STATUS=""
+R2_OBJ_BODY=""
+R2_OBJ_ERR=""
+r2_state_get_object() {
+  local bucket="$1"
+  local key="$2"
+  R2_OBJ_STATUS="error"
+  R2_OBJ_BODY=""
+  R2_OBJ_ERR=""
+
+  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
+  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-r2-get.XXXXXX")"
+  local http_code=""
+  local curl_rc=0
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
+      | curl -sS --max-time 30 -K - -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
+  )" || curl_rc=$?
+
+  if (( curl_rc != 0 )); then
+    rm -f "$r2_tmp_file"
+    r2_tmp_file=""
+    R2_OBJ_ERR="network failure reading R2 object '${bucket}/${key}' (curl exit ${curl_rc})"
+    return 0
+  fi
+
+  local verdict=""
+  verdict="$(
+    HTTP_CODE="$http_code" BODY_FILE="$r2_tmp_file" node --input-type=module -e '
+      import fs from "node:fs";
+      const code = Number(process.env.HTTP_CODE);
+      const body = fs.readFileSync(process.env.BODY_FILE, "utf8");
+      const trimmed = body.trim();
+      let parsed = null;
+      if (trimmed.startsWith("{")) {
+        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
+      }
+      const isNoSuchKey = (obj) =>
+        Boolean(
+          obj &&
+            obj.success === false &&
+            Array.isArray(obj.errors) &&
+            obj.errors.some((e) => Number(e?.code) === 10007),
+        );
+      if (code === 200) {
+        if (parsed && parsed.success === false && Array.isArray(parsed.errors)) {
+          if (isNoSuchKey(parsed)) {
+            process.stdout.write("missing");
+          } else {
+            process.stdout.write(`error:HTTP 200 with success=false (${JSON.stringify(parsed.errors)})`);
+          }
+        } else {
+          process.stdout.write("found");
+        }
+        process.exit(0);
+      }
+      if (code === 404) {
+        if (isNoSuchKey(parsed)) {
+          process.stdout.write("missing");
+        } else {
+          process.stdout.write(`error:HTTP 404 without R2 NoSuchKey code 10007 (body=${trimmed.slice(0, 200)})`);
+        }
+        process.exit(0);
+      }
+      process.stdout.write(`error:HTTP ${code} (body=${trimmed.slice(0, 200)})`);
+    '
+  )"
+
+  if [[ "$verdict" == "found" ]]; then
+    R2_OBJ_STATUS="found"
+    R2_OBJ_BODY="$(cat "$r2_tmp_file" 2>/dev/null || true)"
+  elif [[ "$verdict" == "missing" ]]; then
+    R2_OBJ_STATUS="missing"
+  else
+    R2_OBJ_STATUS="error"
+    R2_OBJ_ERR="${verdict#error:}"
+  fi
+
+  rm -f "$r2_tmp_file"
+  r2_tmp_file=""
+  return 0
+}
+
+r2_state_put_file() {
+  local bucket="$1"
+  local key="$2"
+  local src_file="$3"
+
+  r2_state_validate_bucket_and_creds "$bucket"
+  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
+  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-r2-put.XXXXXX")"
+  local http_code=""
+  local curl_rc=0
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
+      | curl -sS --max-time 30 -K - -X PUT --data-binary "@${src_file}" -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
+  )" || curl_rc=$?
+  local resp_body
+  resp_body="$(cat "$r2_tmp_file" 2>/dev/null || true)"
+  rm -f "$r2_tmp_file"
+  r2_tmp_file=""
+
+  if (( curl_rc != 0 )); then
+    die "failed to write remote R2 state '${bucket}/${key}' (curl exit ${curl_rc})"
+  fi
+
+  local put_ok=""
+  put_ok="$(
+    HTTP_CODE="$http_code" BODY="$resp_body" node --input-type=module -e '
+      const code = Number(process.env.HTTP_CODE);
+      const trimmed = (process.env.BODY ?? "").trim();
+      let parsed = null;
+      if (trimmed.startsWith("{")) {
+        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
+      }
+      if ((code === 200 || code === 201 || code === 204) && !(parsed && parsed.success === false)) {
+        process.stdout.write("ok");
+      } else {
+        process.stdout.write(`err:HTTP ${code} (${trimmed.slice(0, 200)})`);
+      }
+    '
+  )"
+  if [[ "$put_ok" != "ok" ]]; then
+    die "failed to write remote R2 state '${bucket}/${key}': ${put_ok#err:}"
+  fi
+}
+
+r2_state_delete_object() {
+  local bucket="$1"
+  local key="$2"
+
+  r2_state_validate_bucket_and_creds "$bucket"
+  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
+  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-r2-del.XXXXXX")"
+  local http_code=""
+  local curl_rc=0
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
+      | curl -sS --max-time 30 -K - -X DELETE -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
+  )" || curl_rc=$?
+  local resp_body
+  resp_body="$(cat "$r2_tmp_file" 2>/dev/null || true)"
+  rm -f "$r2_tmp_file"
+  r2_tmp_file=""
+
+  if (( curl_rc != 0 )); then
+    die "failed to delete remote R2 state '${bucket}/${key}' (curl exit ${curl_rc})"
+  fi
+
+  local del_ok=""
+  del_ok="$(
+    HTTP_CODE="$http_code" BODY="$resp_body" node --input-type=module -e '
+      const code = Number(process.env.HTTP_CODE);
+      const trimmed = (process.env.BODY ?? "").trim();
+      let parsed = null;
+      if (trimmed.startsWith("{")) {
+        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
+      }
+      const isNoSuchKey =
+        parsed &&
+        parsed.success === false &&
+        Array.isArray(parsed.errors) &&
+        parsed.errors.some((e) => Number(e?.code) === 10007);
+      if (((code === 200 || code === 204) && !(parsed && parsed.success === false)) || (code === 404 && isNoSuchKey)) {
+        process.stdout.write("ok");
+      } else {
+        process.stdout.write(`err:HTTP ${code} (${trimmed.slice(0, 200)})`);
+      }
+    '
+  )"
+  if [[ "$del_ok" != "ok" ]]; then
+    die "failed to delete remote R2 state '${bucket}/${key}': ${del_ok#err:}"
+  fi
+}
+
+if [[ -n "$state_bucket" ]]; then
+  r2_state_validate_bucket_and_creds "$state_bucket"
 fi
 
 # Non-secret 12-hex SHA-256 fingerprint (secret passed strictly via env, never argv).
@@ -452,19 +683,21 @@ ckpt_get_field() {
   '
 }
 
-# Atomically write non-secret lock file (mode 0600).
+# Atomically write non-secret lock file (mode 0600) and mirror to shared remote R2 state first.
 write_lock_file() {
   local phase_label="$1"
   local old_fp_val="$2"
   local new_fp_val="$3"
   mkdir -p "$(dirname "$lock_file")"
-  local tmp_lock
-  tmp_lock="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
-  chmod 600 "$tmp_lock"
-  LOCK_TMP="$tmp_lock" LOCK_PID="$$" LOCK_PHASE="$phase_label" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" node --input-type=module -e '
+  stage_lock_tmp="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
+  chmod 600 "$stage_lock_tmp"
+  LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" LOCK_PHASE="$phase_label" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" node --input-type=module -e '
     import fs from "node:fs";
     const payload = {
+      version: 1,
       pid: Number(process.env.LOCK_PID),
+      host: process.env.LOCK_HOST,
+      leaseId: process.env.LOCK_LEASE,
       phase: process.env.LOCK_PHASE,
       oldFp: process.env.OLD_FP || null,
       newFp: process.env.NEW_FP,
@@ -472,18 +705,21 @@ write_lock_file() {
     };
     fs.writeFileSync(process.env.LOCK_TMP, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
   '
-  mv -f "$tmp_lock" "$lock_file"
+  if [[ -n "$state_bucket" ]]; then
+    r2_state_put_file "$state_bucket" "$r2_key_rotation_lock" "$stage_lock_tmp"
+  fi
+  mv -f "$stage_lock_tmp" "$lock_file"
+  stage_lock_tmp=""
 }
 
-# Atomically initialize or update a step in the non-secret checkpoint JSON (mode 0600).
+# Atomically initialize non-secret checkpoint JSON (mode 0600) and mirror to shared remote R2 state first.
 init_checkpoint() {
   local old_fp_val="$1"
   local new_fp_val="$2"
   mkdir -p "$(dirname "$checkpoint_file")"
-  local tmp_ckpt
-  tmp_ckpt="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
-  chmod 600 "$tmp_ckpt"
-  CKPT_TMP="$tmp_ckpt" EDGE_URL="$edge_url" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" DWELL="$dwell_sec" node --input-type=module -e '
+  stage_ckpt_tmp="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
+  chmod 600 "$stage_ckpt_tmp"
+  CKPT_TMP="$stage_ckpt_tmp" EDGE_URL="$edge_url" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" DWELL="$dwell_sec" node --input-type=module -e '
     import fs from "node:fs";
     const now = new Date().toISOString();
     const payload = {
@@ -515,18 +751,21 @@ init_checkpoint() {
     };
     fs.writeFileSync(process.env.CKPT_TMP, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
   '
-  mv -f "$tmp_ckpt" "$checkpoint_file"
+  if [[ -n "$state_bucket" ]]; then
+    r2_state_put_file "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp"
+  fi
+  mv -f "$stage_ckpt_tmp" "$checkpoint_file"
+  stage_ckpt_tmp=""
 }
 
 mark_step_done() {
   local phase_label="$1"
   local step_name="$2"
-  local tmp_ckpt
-  local tmp_lock
-  tmp_ckpt="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
-  tmp_lock="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
-  chmod 600 "$tmp_ckpt" "$tmp_lock"
-  CKPT="$checkpoint_file" CKPT_TMP="$tmp_ckpt" LOCK_TMP="$tmp_lock" LOCK_PID="$$" PHASE="$phase_label" STEP="$step_name" OLD_FP="$old_fp" NEW_FP="$new_fp" node --input-type=module -e '
+  mkdir -p "$(dirname "$checkpoint_file")" "$(dirname "$lock_file")"
+  stage_ckpt_tmp="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
+  stage_lock_tmp="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
+  chmod 600 "$stage_ckpt_tmp" "$stage_lock_tmp"
+  CKPT="$checkpoint_file" CKPT_TMP="$stage_ckpt_tmp" LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" PHASE="$phase_label" STEP="$step_name" OLD_FP="$old_fp" NEW_FP="$new_fp" node --input-type=module -e '
     import fs from "node:fs";
     const now = new Date().toISOString();
     const c = JSON.parse(fs.readFileSync(process.env.CKPT, "utf8"));
@@ -535,7 +774,10 @@ mark_step_done() {
     c.updatedAt = now;
     fs.writeFileSync(process.env.CKPT_TMP, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
     const lockPayload = {
+      version: 1,
       pid: Number(process.env.LOCK_PID),
+      host: process.env.LOCK_HOST,
+      leaseId: process.env.LOCK_LEASE,
       phase: process.env.PHASE,
       oldFp: process.env.OLD_FP || null,
       newFp: process.env.NEW_FP,
@@ -543,8 +785,14 @@ mark_step_done() {
     };
     fs.writeFileSync(process.env.LOCK_TMP, JSON.stringify(lockPayload, null, 2) + "\n", { mode: 0o600 });
   '
-  mv -f "$tmp_ckpt" "$checkpoint_file"
-  mv -f "$tmp_lock" "$lock_file"
+  if [[ -n "$state_bucket" ]]; then
+    r2_state_put_file "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp"
+    r2_state_put_file "$state_bucket" "$r2_key_rotation_lock" "$stage_lock_tmp"
+  fi
+  mv -f "$stage_ckpt_tmp" "$checkpoint_file"
+  mv -f "$stage_lock_tmp" "$lock_file"
+  stage_ckpt_tmp=""
+  stage_lock_tmp=""
 }
 
 put_worker_secret() {
@@ -646,16 +894,36 @@ new_secret="${PIKA_CLOUD_CONV_SECRET_NEW:-}"
 
 if (( status_only == 1 )); then
   if [[ -f "$checkpoint_file" ]]; then
-    echo "rotate-cloud-conv-secret: checkpoint ($checkpoint_file):"
+    echo "rotate-cloud-conv-secret: local checkpoint ($checkpoint_file):"
     cat "$checkpoint_file"
   else
-    echo "rotate-cloud-conv-secret: no active checkpoint at $checkpoint_file"
+    echo "rotate-cloud-conv-secret: no active local checkpoint at $checkpoint_file"
   fi
   if [[ -e "$lock_file" ]]; then
-    echo "rotate-cloud-conv-secret: active lock ($lock_file):"
+    echo "rotate-cloud-conv-secret: active local lock ($lock_file):"
     cat "$lock_file"
   else
-    echo "rotate-cloud-conv-secret: no active lock at $lock_file"
+    echo "rotate-cloud-conv-secret: no active local lock at $lock_file"
+  fi
+  if [[ -n "$state_bucket" ]]; then
+    r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
+    if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+      die "failed to read remote checkpoint from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
+    elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+      echo "rotate-cloud-conv-secret: remote checkpoint (r2://${state_bucket}/${r2_key_rotation_ckpt}):"
+      printf '%s\n' "$R2_OBJ_BODY"
+    else
+      echo "rotate-cloud-conv-secret: no active remote checkpoint in r2://${state_bucket}/${r2_key_rotation_ckpt}"
+    fi
+    r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+    if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+      die "failed to read remote lock from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
+    elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+      echo "rotate-cloud-conv-secret: active remote lock (r2://${state_bucket}/${r2_key_rotation_lock}):"
+      printf '%s\n' "$R2_OBJ_BODY"
+    else
+      echo "rotate-cloud-conv-secret: no active remote lock in r2://${state_bucket}/${r2_key_rotation_lock}"
+    fi
   fi
   if [[ -n "$old_secret" || -n "$new_secret" ]]; then
     fetch_auth_status_any "$old_secret" "$new_secret" || die "$AUTH_STATUS_LAST_ERR"
@@ -676,6 +944,85 @@ if [[ -n "$old_secret" ]]; then
   old_fp="$(secret_fingerprint "$old_secret")"
 fi
 
+# Read shared remote R2 checkpoint & lock (when --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET is set)
+# and reconcile with local state for cross-machine crash recovery & mutual exclusion (P1-13).
+remote_ckpt_found=0
+remote_ckpt_body=""
+remote_lock_found=0
+remote_lock_body=""
+if [[ -n "$state_bucket" ]]; then
+  r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
+  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+    die "failed to read shared remote rotation checkpoint from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
+  elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    remote_ckpt_found=1
+    remote_ckpt_body="$R2_OBJ_BODY"
+  fi
+
+  r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+    die "failed to read shared remote rotation lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
+  elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    remote_lock_found=1
+    remote_lock_body="$R2_OBJ_BODY"
+  fi
+
+  if (( remote_ckpt_found == 1 )); then
+    # Validate remote checkpoint JSON and reconcile with any local checkpoint.
+    reconcile_out=""
+    reconcile_out="$(
+      REMOTE_BODY="$remote_ckpt_body" LOCAL_FILE="$checkpoint_file" node --input-type=module -e '
+        import fs from "node:fs";
+        let remote;
+        try { remote = JSON.parse(process.env.REMOTE_BODY); } catch { process.stdout.write("ERR\tinvalid JSON in remote checkpoint"); process.exit(0); }
+        if (!remote || typeof remote !== "object" || typeof remote.newFp !== "string" || !remote.steps || typeof remote.steps !== "object") {
+          process.stdout.write("ERR\tmalformed remote checkpoint structure");
+          process.exit(0);
+        }
+        const countDone = (c) => Object.values(c?.steps ?? {}).filter((v) => v === true).length;
+        let useRemote = true;
+        if (fs.existsSync(process.env.LOCAL_FILE)) {
+          let local;
+          try { local = JSON.parse(fs.readFileSync(process.env.LOCAL_FILE, "utf8")); } catch { local = null; }
+          if (local && typeof local === "object" && typeof local.newFp === "string") {
+            if (local.newFp !== remote.newFp) {
+              process.stdout.write(`ERR\tconflicting local checkpoint (newFp=${local.newFp}) vs remote checkpoint (newFp=${remote.newFp})`);
+              process.exit(0);
+            }
+            const lDone = countDone(local);
+            const rDone = countDone(remote);
+            if (lDone > rDone || (lDone === rDone && String(local.updatedAt ?? "") > String(remote.updatedAt ?? ""))) {
+              useRemote = false;
+            }
+          }
+        }
+        process.stdout.write(useRemote ? "USE_REMOTE\tok" : "USE_LOCAL\tok");
+      '
+    )"
+    local_rec_status=""
+    local_rec_msg=""
+    IFS=$'\t' read -r local_rec_status local_rec_msg <<< "$reconcile_out"
+    if [[ "$local_rec_status" == "ERR" ]]; then
+      die "remote rotation checkpoint in R2 bucket '${state_bucket}' is invalid or conflicting: ${local_rec_msg}"
+    fi
+    if [[ "$local_rec_status" == "USE_REMOTE" ]]; then
+      if (( dry_run == 1 )); then
+        dryrun_ckpt_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-remote-ckpt.XXXXXX")"
+        chmod 600 "$dryrun_ckpt_tmp"
+        printf '%s\n' "$remote_ckpt_body" > "$dryrun_ckpt_tmp"
+        checkpoint_file="$dryrun_ckpt_tmp"
+      else
+        mkdir -p "$(dirname "$checkpoint_file")"
+        tmp_hydrate="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
+        chmod 600 "$tmp_hydrate"
+        printf '%s\n' "$remote_ckpt_body" > "$tmp_hydrate"
+        mv -f "$tmp_hydrate" "$checkpoint_file"
+      fi
+      echo "rotate-cloud-conv-secret: hydrated rotation checkpoint from shared remote R2 bucket '${state_bucket}' (${r2_key_rotation_ckpt})"
+    fi
+  fi
+fi
+
 resuming=0
 if [[ -f "$checkpoint_file" ]]; then
   ckpt_new_fp="$(ckpt_get_field "newFp")"
@@ -693,15 +1040,18 @@ if [[ -f "$checkpoint_file" ]]; then
   echo "rotate-cloud-conv-secret: resuming existing rotation checkpoint ($checkpoint_file, phase=$(ckpt_get_field "phase"), newFp=${new_fp})"
 else
   if (( require_resume == 1 )); then
-    die "--resume specified, but no checkpoint file found at $checkpoint_file"
+    die "--resume specified, but no checkpoint file found locally ($checkpoint_file) or remotely (bucket=${state_bucket:-<unset>})"
   fi
   [[ -n "$old_secret" ]] || die "PIKA_CLOUD_CONV_SECRET_OLD (or PIKA_CLOUD_CONV_SECRET) is required to start a new rotation"
   if [[ -e "$lock_file" ]]; then
     die "rotation lock already exists at $lock_file without matching checkpoint $checkpoint_file; refusing to overwrite"
   fi
+  if (( remote_lock_found == 1 )); then
+    die "remote rotation lock already exists in R2 bucket '${state_bucket}' (${r2_key_rotation_lock}) without matching checkpoint; refusing to overwrite"
+  fi
 fi
 
-# Guard against two simultaneous active rotation processes on the same lock file.
+# Guard against two simultaneous active rotation processes on the same local or remote lock.
 if [[ -f "$lock_file" ]]; then
   existing_pid="$(
     LOCK_FILE="$lock_file" node --input-type=module -e '
@@ -717,11 +1067,37 @@ if [[ -f "$lock_file" ]]; then
   fi
 fi
 
+if (( remote_lock_found == 1 )); then
+  remote_lock_check="$(
+    BODY="$remote_lock_body" NEW_FP="$new_fp" CUR_HOST="$current_host" CUR_PID="$$" node --input-type=module -e '
+      let d;
+      try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:corrupt JSON in remote rotation lock"); process.exit(0); }
+      if (d?.newFp && d.newFp !== process.env.NEW_FP) {
+        process.stdout.write(`err:remote rotation lock targets newFp=${d.newFp}, which conflicts with requested newFp=${process.env.NEW_FP}`);
+        process.exit(0);
+      }
+      if (d?.host === process.env.CUR_HOST && Number.isInteger(d?.pid) && d.pid > 0 && String(d.pid) !== process.env.CUR_PID) {
+        process.stdout.write(`samehost_pid:${d.pid}`);
+        process.exit(0);
+      }
+      process.stdout.write("ok");
+    '
+  )"
+  if [[ "$remote_lock_check" == err:* ]]; then
+    die "${remote_lock_check#err:}"
+  elif [[ "$remote_lock_check" == samehost_pid:* ]]; then
+    rem_pid="${remote_lock_check#samehost_pid:}"
+    if kill -0 "$rem_pid" 2>/dev/null; then
+      die "another rotation process on this host (pid=${rem_pid}) currently holds remote R2 rotation lock in '${state_bucket}'"
+    fi
+  fi
+fi
+
 if (( dry_run == 1 )); then
   fetch_auth_status_any "$old_secret" "$new_secret" || die "$AUTH_STATUS_LAST_ERR"
   echo "rotate-cloud-conv-secret: [dry-run] authenticated via key_id=${AUTH_STATUS_KEY_USED}"
   echo "rotate-cloud-conv-secret: [dry-run] live auth-status=${AUTH_STATUS_BODY}"
-  echo "rotate-cloud-conv-secret: [dry-run] would rotate oldFp=${old_fp:-<resumed>} -> newFp=${new_fp} with dwell=${dwell_sec}s across $edge_dir and $conv_dir"
+  echo "rotate-cloud-conv-secret: [dry-run] would rotate oldFp=${old_fp:-<resumed>} -> newFp=${new_fp} with dwell=${dwell_sec}s across $edge_dir and $conv_dir (state_bucket=${state_bucket:-local-only})"
   exit 0
 fi
 
@@ -759,12 +1135,15 @@ if (( resuming == 0 )); then
 
   # Acquire persistent lock + initial non-secret checkpoint BEFORE first mutation.
   # NOTE: Lock and checkpoint are intentionally preserved on crash/error so deploys remain
-  # blocked and a subsequent run resumes deterministically.
+  # blocked and a subsequent run resumes deterministically (including on another machine).
   write_lock_file "phase1" "$old_fp" "$new_fp"
   init_checkpoint "$old_fp" "$new_fp"
 else
-  # Refresh lock PID & probe live auth-status using active PRIMARY or NEXT.
+  # Refresh lock lease/PID, ensure remote checkpoint is mirrored, & probe live auth-status using active PRIMARY or NEXT.
   write_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp"
+  if [[ -n "$state_bucket" && "$remote_ckpt_found" == "0" ]]; then
+    r2_state_put_file "$state_bucket" "$r2_key_rotation_ckpt" "$checkpoint_file"
+  fi
   fetch_auth_status_any "$old_secret" "$new_secret" || die "$AUTH_STATUS_LAST_ERR"
   echo "rotate-cloud-conv-secret: resumed live probe succeeded via key_id=${AUTH_STATUS_KEY_USED}"
 fi
@@ -891,5 +1270,9 @@ if [[ "$(ckpt_get_step "phase3c_verified")" != "true" ]]; then
   mark_step_done "done" "phase3c_verified"
 fi
 
+if [[ -n "$state_bucket" ]]; then
+  r2_state_delete_object "$state_bucket" "$r2_key_rotation_ckpt"
+  r2_state_delete_object "$state_bucket" "$r2_key_rotation_lock"
+fi
 rm -f "$checkpoint_file" "$lock_file"
-echo "rotate-cloud-conv-secret: rotation complete (primaryFp=${new_fp}, sendKey=primary, nextFp=null); checkpoint and lock released"
+echo "rotate-cloud-conv-secret: rotation complete (primaryFp=${new_fp}, sendKey=primary, nextFp=null); local & remote checkpoint and lock released"

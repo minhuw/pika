@@ -27,10 +27,14 @@ name: Deploy Cloudflare Edge
 #   - CLOUDFLARE_ZONE_ID         Cloudflare Zone ID for `PIKA_CUSTOM_DOMAIN` (Variable or Secret;
 #                                required when `PIKA_CUSTOM_DOMAIN` is set)
 #   - PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (RFC-005 §3.2)
-#   - PIKA_CLOUD_CONV_ENABLED    Optional boolean ('true') provisioning workers/pika-conv +
-#                                PIKA_CLOUD_JOBS queue + 15-min Cron Trigger (RFC-010 §4.2.6)
-#   - PIKA_EDGE_URL              Optional explicit Edge base URL for live /api/health &
-#                                auth-status verification (used when PIKA_CUSTOM_DOMAIN is unset)
+#   - PIKA_CLOUD_CONV_ENABLED          Optional boolean ('true') provisioning workers/pika-conv +
+#                                      PIKA_CLOUD_JOBS queue + 15-min Cron Trigger (RFC-010 §4.2.6)
+#   - PIKA_CLOUD_DEPLOY_STATE_BUCKET   Optional shared R2 bucket for `_pika-ops/cloud-conv/*`
+#                                      (`pi-durable-highwater.json`, `rotation-lock.json`,
+#                                      `rotation-checkpoint.json`); defaults to Terraform output
+#                                      `r2_bucket_name` whenever Cloud Conversations is enabled
+#   - PIKA_EDGE_URL                    Optional explicit Edge base URL for live /api/health &
+#                                      auth-status verification (used when PIKA_CUSTOM_DOMAIN is unset)
 #
 # Optional Runtime Worker Secrets (synced via `deploy-edge.sh` when present; NEVER in Terraform state):
 #   - PIKA_TURN_API_TOKEN        Cloudflare Realtime TURN API token (RFC-005 §3.2)
@@ -38,6 +42,10 @@ name: Deploy Cloudflare Edge
 #                                (RFC-006 §3.1.3); when set, automatically enables and deploys
 #                                `workers/pika-tail` (`TF_VAR_enable_tail_worker=true`) and syncs
 #                                the secret to both Workers (secret value never enters Terraform state)
+#   - PIKA_CLOUD_CONV_SECRET     PRIMARY shared HMAC secret for `workers/pika-edge` <-> `workers/pika-conv`
+#                                (required for signed GET /__internal/cloud-conv/auth-status verification
+#                                before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true)
+#   - PIKA_CLOUD_CONV_SECRET_NEXT Optional fallback NEXT HMAC secret during active 3-phase rotation
 #
 # Runtime Worker auth secrets (`PIKA_AUTH_PASSWORD_HASH` or `PIKA_AUTH_PASSWORD`) are NEVER
 # managed by Terraform or this workflow; set them once via `wrangler secret put` in `workers/pika-edge/`.
@@ -346,9 +354,20 @@ jobs:
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
           PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED }}
           PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
+          PIKA_CLOUD_CONV_SECRET_NEXT: ${{ secrets.PIKA_CLOUD_CONV_SECRET_NEXT }}
+          PIKA_CLOUD_DEPLOY_STATE_BUCKET: ${{ vars.PIKA_CLOUD_DEPLOY_STATE_BUCKET }}
           PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
         run: |
+          if [[ -z "${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}" ]]; then
+            tf_cloud_conv="$(terraform -chdir="$TF_DIR" output -raw enable_cloud_conv 2>/dev/null || echo "false")"
+            if [[ "$tf_cloud_conv" == "true" || "${PIKA_CLOUD_CONV_ENABLED:-}" == "true" ]]; then
+              tf_r2_bucket="$(terraform -chdir="$TF_DIR" output -raw r2_bucket_name 2>/dev/null || true)"
+              if [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
+                export PIKA_CLOUD_DEPLOY_STATE_BUCKET="$tf_r2_bucket"
+              fi
+            fi
+          fi
           extra_flags=()
           if [[ -n "${PIKA_TURN_API_TOKEN:-}" ]]; then
             extra_flags+=(--sync-turn-secret)
