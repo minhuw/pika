@@ -22,21 +22,22 @@ use pika_backend::split_rpc::{
     CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS, CLOUD_CRON_MAX_TENANTS, CloudConvAccessRpcReq,
     CloudConvActivateRpcReq, CloudConvActivateRpcResp, CloudConvConfigRpcReq,
     CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq,
-    CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
-    CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
-    CloudCronBackend, CloudCronListPage, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
-    CloudMemoryReadRpcReq, CloudToolsPatch, CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq,
-    JobBeginRpcResp, JobCommitRpcReq, ReconcileAlarmResp, available_input_context_window,
-    build_cloud_models_response, check_config_sync_upstream_result, cloud_active_tenant_key,
-    delete_cloud_active_tenant_marker_guarded, do_cloud_conv_activate, do_cloud_conv_config,
-    do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_list,
-    do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
-    do_cloud_conv_patch, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
-    do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_maint_begin, do_cloud_maint_commit,
-    do_cloud_maint_defer_disabled, do_cloud_model_sources, do_cloud_stage1_capability,
-    do_commit_batch, do_ingest_heads, do_job_begin, do_job_commit, do_reconcile_alarm_inspect,
-    normalize_direct_provider_models_list, normalize_magpie_models_list,
-    parse_cloud_memory_create_body, parse_conv_do_upstream_error, run_cloud_reconcile_cron_step,
+    CloudConvMetaRpcReq, CloudConvPatchRollbackRpcReq, CloudConvPatchRpcReq,
+    CloudConvRepairBeginRpcReq, CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq,
+    CloudConvSyncPurgeDoneRpcReq, CloudCronBackend, CloudCronListPage, CloudMaintBeginRpcReq,
+    CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, CommitBatchRpc,
+    CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq, ReconcileAlarmResp,
+    available_input_context_window, build_cloud_models_response, check_config_sync_upstream_result,
+    cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded, do_cloud_conv_activate,
+    do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get,
+    do_cloud_conv_list, do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
+    do_cloud_conv_patch, do_cloud_conv_patch_rollback, do_cloud_conv_repair_begin,
+    do_cloud_conv_repair_complete, do_cloud_conv_seal, do_cloud_conv_sync_purge_done,
+    do_cloud_maint_begin, do_cloud_maint_commit, do_cloud_maint_defer_disabled,
+    do_cloud_model_sources, do_cloud_stage1_capability, do_commit_batch, do_ingest_heads,
+    do_job_begin, do_job_commit, do_reconcile_alarm_inspect, normalize_direct_provider_models_list,
+    normalize_magpie_models_list, parse_cloud_memory_create_body, parse_conv_do_upstream_error,
+    parse_conv_status_active_context_tokens, run_cloud_reconcile_cron_step,
     worker_execute_sweep_gc, worker_prepare_ingest_for_caller,
 };
 use pika_backend::vault::{
@@ -2387,4 +2388,288 @@ async fn astra_p2_05_worker_execute_sweep_gc_enforces_page_and_wall_clock_budget
     assert_eq!(out2.succeeded_ids.len(), 2);
     assert!(out2.has_more);
     assert!(out2.stats.has_more);
+}
+
+#[test]
+fn astra_p1_02_bug1a_fail_closed_status_and_compensating_rollback() {
+    // 1. `parse_conv_status_active_context_tokens` MUST fail closed with 503
+    //    `cloud_conv_status_unavailable` on transport error, non-2xx, invalid JSON,
+    //    null `contextUsage`, or omitted `contextUsage.tokens`, while permitting `tokens: 0`.
+    assert_eq!(
+        parse_conv_status_active_context_tokens(Ok((
+            200,
+            br#"{"contextUsage":{"tokens":0,"contextWindow":200000,"percent":0}}"#,
+        )))
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_conv_status_active_context_tokens(Ok((
+            200,
+            br#"{"contextUsage":{"tokens":145904,"contextWindow":200000,"percent":73.0}}"#,
+        )))
+        .unwrap(),
+        145_904
+    );
+
+    let fail_cases: Vec<Result<(u16, &[u8]), pika_backend::ApiError>> = vec![
+        Ok((200, br#"{"contextUsage":null}"#)),
+        Ok((200, br#"{"contextUsage":{}}"#)),
+        Ok((200, br#"{}"#)),
+        Ok((200, b"not-json")),
+        Ok((503, br#"{"error":"isolate_busy"}"#)),
+        Ok((500, b"boom")),
+        Ok((404, br#"{"error":"not_found"}"#)),
+        Err(pika_backend::ApiError::new(504, "cloud_conv_timeout")),
+    ];
+    for case in fail_cases {
+        let err = parse_conv_status_active_context_tokens(case).unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "cloud_conv_status_unavailable");
+        assert!(err
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+    }
+
+    // 2. CAS-fenced compensating `PikaDO` rollback on `ConversationDO` 409 `config-sync` rejection:
+    //    restores prior config fields & `data_access_mode`, bumps `config_revision` monotonically,
+    //    rejects stale CAS revisions, and preserves concurrent out-of-band `private_memory` latches.
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-rollback-123".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            name: Some("Rollback Test".to_owned()),
+            provider: Some("magpie".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            thinking: Some("low".to_owned()),
+            service_tier: Some("standard".to_owned()),
+            language: Some("English".to_owned()),
+            tools: Some(CloudToolsPatch {
+                memory: Some(true),
+                web: Some(false),
+                mcp: Some(false),
+                browser: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    let conv_id = init_conv.id.clone();
+    do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+
+    // PATCH changes model, thinking, service_tier, language, and latches `external_tools`
+    // (forcing `tools.memory = false`).
+    let patched = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            provider: Some("magpie".to_owned()),
+            model: Some("gpt-4o".to_owned()),
+            thinking: Some(Some("high".to_owned())),
+            service_tier: Some(Some("fast".to_owned())),
+            language: Some(Some("Japanese".to_owned())),
+            tools: Some(CloudToolsPatch {
+                memory: None,
+                web: Some(true),
+                mcp: None,
+                browser: None,
+            }),
+            active_context_tokens: Some(10_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patched.conversation.config_revision, 2);
+    assert_eq!(
+        patched.conversation.data_access_mode,
+        CloudDataAccessMode::ExternalTools
+    );
+    assert_eq!(patched.conversation.model.as_deref(), Some("gpt-4o"));
+    assert!(!patched.conversation.tools.memory);
+    assert!(patched.conversation.tools.web);
+    let snap = patched
+        .previous_config
+        .expect("PATCH must return rollback snapshot");
+    assert_eq!(snap.expected_config_revision, 2);
+    assert_eq!(
+        snap.committed_data_access_mode,
+        CloudDataAccessMode::ExternalTools
+    );
+    assert_eq!(snap.data_access_mode, CloudDataAccessMode::Unrestricted);
+    assert_eq!(snap.model.as_deref(), Some("claude-sonnet-4-5"));
+
+    // Simulate ConversationDO returning 409 on `POST /__internal/config-sync`: execute rollback.
+    let rb = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            snapshot: snap.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb.rolled_back);
+    let restored_conv = rb.conversation.expect("rolled-back summary");
+    assert_eq!(restored_conv.config_revision, 3);
+    assert_eq!(
+        restored_conv.data_access_mode,
+        CloudDataAccessMode::Unrestricted
+    );
+    assert_eq!(restored_conv.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(restored_conv.thinking.as_deref(), Some("low"));
+    assert_eq!(restored_conv.service_tier.as_deref(), Some("standard"));
+    assert_eq!(restored_conv.language.as_deref(), Some("English"));
+    assert!(restored_conv.tools.memory);
+    assert!(!restored_conv.tools.web);
+
+    let restored_sync = rb.config_sync.expect("restored config_sync payload");
+    assert_eq!(restored_sync["configRevision"], 3);
+    assert_eq!(restored_sync["dataAccessMode"], "unrestricted");
+    assert_eq!(restored_sync["model"], "claude-sonnet-4-5");
+    assert_eq!(restored_sync["tools"]["memory"], true);
+    assert_eq!(restored_sync["tools"]["web"], false);
+    assert!(
+        restored_sync["modelMeta"].is_object(),
+        "restored config_sync must include resolved modelMeta"
+    );
+
+    // Reload directly from PikaDO SQLite to confirm persistence.
+    let reloaded = do_cloud_conv_get(
+        &h.meta,
+        &CloudConvAccessRpcReq {
+            id: conv_id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap()
+    .conversation;
+    assert_eq!(reloaded.config_revision, 3);
+    assert_eq!(reloaded.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(reloaded.data_access_mode, CloudDataAccessMode::Unrestricted);
+
+    // Stale CAS revision (2 != current 3) MUST NOT roll back or overwrite newer state!
+    let stale_rb = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            snapshot: snap,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!stale_rb.rolled_back);
+    assert!(stale_rb.conversation.is_none());
+    assert!(stale_rb.config_sync.is_none());
+
+    // Out-of-band `private_memory` latch preservation: PATCH model (rev 3 -> 4, Unrestricted ->
+    // Unrestricted), then latch `private_memory` via `do_cloud_conv_memory_read` (does not bump
+    // `config_revision`), then roll back rev 4 -> model reverts to `claude-sonnet-4-5` (rev 5)
+    // while `data_access_mode` MUST stay `PrivateMemory` (NEVER un-latched!).
+    let patched2 = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            model: Some("gpt-4o".to_owned()),
+            active_context_tokens: Some(10_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patched2.conversation.config_revision, 4);
+    assert_eq!(
+        patched2.conversation.data_access_mode,
+        CloudDataAccessMode::Unrestricted
+    );
+    let snap2 = patched2.previous_config.unwrap();
+
+    do_cloud_conv_memory_read(
+        &h.meta,
+        &h.clock,
+        &CloudMemoryReadRpcReq {
+            conversation_id: conv_id.clone(),
+            query: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+
+    let rb2 = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            snapshot: snap2,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb2.rolled_back);
+    let conv_after_rb2 = rb2.conversation.unwrap();
+    assert_eq!(conv_after_rb2.config_revision, 5);
+    assert_eq!(conv_after_rb2.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(
+        conv_after_rb2.data_access_mode,
+        CloudDataAccessMode::PrivateMemory
+    );
+    assert!(!conv_after_rb2.tools.web);
+    assert!(!conv_after_rb2.tools.mcp);
 }

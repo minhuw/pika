@@ -23,7 +23,8 @@ mod wasm_do {
         AuthNodeReq, AuthOwnerReq, CloudConvAccessRpcReq, CloudConvActivateRpcReq,
         CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq, CloudConvMetaRpcReq,
-        CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq, CloudConvRepairCompleteRpcReq,
+        CloudConvPatchRollbackRpcReq, CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
+        CloudConvRepairCompleteRpcReq,
         CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq,
         CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq,
         CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq, HerderRunPlanReq,
@@ -34,7 +35,8 @@ mod wasm_do {
         do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete,
         do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create,
         do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
-        do_cloud_conv_repair_begin, do_cloud_conv_repair_complete, do_cloud_conv_seal,
+        do_cloud_conv_patch_rollback, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
+        do_cloud_conv_seal,
         do_cloud_conv_sync_purge_done, do_cloud_freeze_bump, do_cloud_freeze_status,
         do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
         do_cloud_maint_defer_disabled, do_cloud_model_sources, do_cloud_stage1_capability,
@@ -590,6 +592,18 @@ mod wasm_do {
                     let parsed: CloudConvPatchRpcReq = parse_rpc!(&body);
                     let worker_cfg = crate::worker_config_from_env(&self.env);
                     let resp = do_cloud_conv_patch(
+                        meta,
+                        &worker_cfg,
+                        &clock,
+                        Some(cached_default_model_catalog()),
+                        &parsed,
+                    );
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-patch-rollback" => {
+                    let parsed: CloudConvPatchRollbackRpcReq = parse_rpc!(&body);
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_cloud_conv_patch_rollback(
                         meta,
                         &worker_cfg,
                         &clock,

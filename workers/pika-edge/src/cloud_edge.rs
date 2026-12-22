@@ -41,7 +41,8 @@ pub(crate) mod wasm {
         CloudConvAccessRpcReq, CloudConvAccessRpcResp, CloudConvActivateRpcReq,
         CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvDeleteRpcResp, CloudConvListRpcReq,
-        CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
+        CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRollbackRpcReq,
+        CloudConvPatchRollbackRpcResp, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
         CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
         CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
         CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudCronBackend,
@@ -51,7 +52,7 @@ pub(crate) mod wasm {
         cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded,
         normalize_direct_provider_models_list, normalize_magpie_models_list,
         parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-        run_cloud_reconcile_cron_step,
+        parse_conv_status_active_context_tokens, run_cloud_reconcile_cron_step,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
@@ -1035,10 +1036,34 @@ pub(crate) mod wasm {
                         return api_err_resp(ApiError::bad_request("invalid JSON body"), req_id);
                     }
                 };
-                // If changing model/provider, fetch live context tokens from ConversationDO `/status`
-                // so `PikaDO` can reject model window downgrades (`409 context_exceeds_target_model_window`).
+                // P1-02 Bug 1a: When changing model/provider, first verify lifecycle in PikaDO
+                // (so 400/404/410/409 sealed/initializing never wake a phantom ConversationDO or
+                // masquerade as 503), then fetch live context tokens from ConversationDO `/status`
+                // and FAIL CLOSED (`503 cloud_conv_status_unavailable`) if `/status` errors or
+                // omits `contextUsage.tokens` — NEVER bypass the PikaDO available-window check!
                 let active_context_tokens = if patch_req.provider.is_some() || patch_req.model.is_some() {
-                    call_pika_conv_json(
+                    let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
+                        stub,
+                        uid,
+                        req_id,
+                        "/__internal/cloud-conv-get",
+                        &CloudConvAccessRpcReq {
+                            id: conv_id.to_owned(),
+                        },
+                        64 * 1024,
+                    )
+                    .await
+                    {
+                        Ok(a) => a,
+                        Err(api) => return api_err_resp(api, req_id),
+                    };
+                    if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
+                        return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
+                    }
+                    if access.conversation.lifecycle_state != CloudLifecycleState::Active {
+                        return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                    }
+                    let status_res = call_pika_conv_json(
                         env,
                         cfg,
                         uid,
@@ -1051,19 +1076,17 @@ pub(crate) mod wasm {
                         Some(Duration::from_secs(5)),
                         64 * 1024,
                     )
-                    .await
-                    .ok()
-                    .and_then(|(st, bytes)| {
-                        (200..300)
-                            .contains(&st)
-                            .then(|| serde_json::from_slice::<Value>(&bytes).ok())
-                            .flatten()
-                    })
-                    .and_then(|v| {
-                        v.get("contextUsage")
-                            .and_then(|cu| cu.get("tokens"))
-                            .and_then(Value::as_u64)
-                    })
+                    .await;
+                    let parsed_tokens = match status_res {
+                        Ok((st, ref bytes)) => {
+                            parse_conv_status_active_context_tokens(Ok((st, bytes.as_slice())))
+                        }
+                        Err(api) => parse_conv_status_active_context_tokens(Err(api)),
+                    };
+                    match parsed_tokens {
+                        Ok(tokens) => Some(tokens),
+                        Err(api) => return api_err_resp(api, req_id),
+                    }
                 } else {
                     None
                 };
@@ -1108,6 +1131,44 @@ pub(crate) mod wasm {
                     Err(api) => check_config_sync_upstream_result(Err(api)),
                 };
                 if let Err(api) = sync_check {
+                    // P1-02 Bug 1a: If ConversationDO still returns a non-retryable `409`
+                    // (e.g., concurrent turn grew active context or racing `memory_already_exposed`)
+                    // after PikaDO committed, execute a CAS-fenced compensating PikaDO rollback
+                    // (bumping `config_revision` monotonically) and push the restored config so
+                    // PikaDO and ConversationDO never diverge in split-brain!
+                    if api.status == 409
+                        && let Some(snapshot) = patched.previous_config
+                        && let Ok(rb) = call_do_cloud_rpc::<_, CloudConvPatchRollbackRpcResp>(
+                            stub,
+                            uid,
+                            req_id,
+                            "/__internal/cloud-conv-patch-rollback",
+                            &CloudConvPatchRollbackRpcReq {
+                                uid: uid.to_owned(),
+                                id: conv_id.to_owned(),
+                                snapshot,
+                            },
+                            128 * 1024,
+                        )
+                        .await
+                        && rb.rolled_back
+                        && let Some(ref restored_sync) = rb.config_sync
+                    {
+                        let _ = call_pika_conv_json(
+                            env,
+                            cfg,
+                            uid,
+                            conv_id,
+                            "POST",
+                            "/__internal/config-sync",
+                            "",
+                            req_id,
+                            Some(restored_sync),
+                            Some(Duration::from_secs(5)),
+                            16 * 1024,
+                        )
+                        .await;
+                    }
                     return api_err_resp(api, req_id);
                 }
 

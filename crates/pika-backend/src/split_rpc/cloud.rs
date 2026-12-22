@@ -86,6 +86,48 @@ pub fn check_config_sync_upstream_result(
     }
 }
 
+/// Extracts `contextUsage.tokens` from `ConversationDO GET /status` on model/provider `PATCH`,
+/// strictly failing closed with `503 cloud_conv_status_unavailable` if `/status` errors, returns
+/// non-2xx, or omits `contextUsage.tokens` (`P1-02` Bug 1a).
+pub fn parse_conv_status_active_context_tokens(
+    res: Result<(u16, &[u8]), ApiError>,
+) -> Result<u64, ApiError> {
+    let unavailable = |msg: String| {
+        ApiError::new(503, "cloud_conv_status_unavailable")
+            .with_message(msg)
+            .with_no_store()
+    };
+    let (st, bytes) = match res {
+        Ok(pair) => pair,
+        Err(api) => {
+            let detail = if api.message.is_empty() {
+                api.code
+            } else {
+                format!("{}: {}", api.code, api.message)
+            };
+            return Err(unavailable(format!(
+                "unable to verify active context window before switching model ({detail})"
+            )));
+        }
+    };
+    if !(200..300).contains(&st) {
+        return Err(unavailable(format!(
+            "ConversationDO /status returned HTTP {st}; refusing model switch without context usage"
+        )));
+    }
+    let val: Value = serde_json::from_slice(bytes)
+        .map_err(|_| unavailable("ConversationDO /status returned invalid JSON".to_owned()))?;
+    val.get("contextUsage")
+        .and_then(|cu| cu.get("tokens"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            unavailable(
+                "ConversationDO /status omitted contextUsage.tokens; refusing model switch"
+                    .to_owned(),
+            )
+        })
+}
+
 // ============================================================================
 // HTTP-200 Typed RPC Envelope
 // ============================================================================
@@ -1423,11 +1465,53 @@ pub struct CloudConvPatchRpcReq {
     pub active_context_tokens: Option<u64>,
 }
 
+/// Pre-PATCH authoritative config snapshot captured inside the `PikaDO` PATCH transaction so
+/// `EdgeWorker` can execute a CAS-fenced compensating rollback if `ConversationDO` rejects
+/// `POST /__internal/config-sync` with a non-retryable `409` (`P1-02` Bug 1a).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRollbackSnapshot {
+    pub expected_config_revision: i64,
+    pub committed_data_access_mode: CloudDataAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub tools_json: String,
+    pub data_access_mode: CloudDataAccessMode,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvPatchRpcResp {
     pub conversation: CloudConversationSummary,
     pub config_sync: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_config: Option<CloudConvRollbackSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvPatchRollbackRpcReq {
+    pub uid: String,
+    pub id: String,
+    pub snapshot: CloudConvRollbackSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvPatchRollbackRpcResp {
+    pub rolled_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<CloudConversationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_sync: Option<Value>,
 }
 
 pub fn do_cloud_conv_patch<M: Meta>(
@@ -1627,9 +1711,21 @@ pub fn do_cloud_conv_patch<M: Meta>(
                     "tools": CloudToolsConfig::parse_json(&row.tools_json),
                     "modelMeta": model_meta,
                 });
+                let previous_config = Some(CloudConvRollbackSnapshot {
+                    expected_config_revision: row.config_revision,
+                    committed_data_access_mode: row.data_access_mode,
+                    provider: cur.provider,
+                    model: cur.model,
+                    thinking: cur.thinking,
+                    service_tier: cur.service_tier,
+                    language: cur.language,
+                    tools_json: cur.tools_json,
+                    data_access_mode: cur.data_access_mode,
+                });
                 Ok(Ok(CloudConvPatchRpcResp {
                     conversation: CloudConversationSummary::from_row(&row),
                     config_sync,
+                    previous_config,
                 }))
             }
             PatchCloudConversationOutcome::NotFound => {
@@ -1679,6 +1775,125 @@ pub fn do_cloud_conv_patch<M: Meta>(
     match tx_res {
         Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
         Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+/// CAS-fenced compensating rollback invoked by `EdgeWorker` when `ConversationDO` rejects
+/// `POST /__internal/config-sync` with a non-retryable `409` after `PikaDO` committed (`P1-02`
+/// Bug 1a). Restores `(provider, model, thinking, service_tier, language, tools_json,
+/// data_access_mode)` strictly iff `lifecycle_state = 'active'` and `config_revision ==
+/// expected_config_revision`, bumps `config_revision += 1` monotonically, and preserves any
+/// concurrent out-of-band `data_access_mode` latch (e.g., `private_memory`).
+pub fn do_cloud_conv_patch_rollback<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    catalog: Option<&ModelCatalogResponse>,
+    req: &CloudConvPatchRollbackRpcReq,
+) -> CloudDoRpcResult<CloudConvPatchRollbackRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let magpie_base_url = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid)
+        .ok()
+        .map(|c| c.base_url);
+    let direct_providers =
+        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, None).unwrap_or_default();
+    let now_ms = clock.now_ms();
+    let snap = &req.snapshot;
+
+    let tx_res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let Some(cur) = catalog::get_cloud_conversation(&t, &req.id)? else {
+            return Ok(None);
+        };
+        if cur.lifecycle_state != CloudLifecycleState::Active
+            || cur.config_revision != snap.expected_config_revision
+        {
+            return Ok(None);
+        }
+        let restored_mode = if cur.data_access_mode == snap.committed_data_access_mode {
+            snap.data_access_mode
+        } else {
+            cur.data_access_mode
+        };
+        let mut restored_tools = CloudToolsConfig::parse_json(&snap.tools_json);
+        restored_tools.browser = false;
+        if restored_mode == CloudDataAccessMode::ExternalTools {
+            restored_tools.memory = false;
+        } else if restored_mode == CloudDataAccessMode::PrivateMemory {
+            restored_tools.web = false;
+            restored_tools.mcp = false;
+        }
+        let restored_tools_json = restored_tools.to_json_string();
+        let next_rev = cur.config_revision.saturating_add(1);
+        let changed = t.execute(
+            "UPDATE cloud_conversations \
+             SET config_revision = ?2, \
+                 data_access_mode = ?3, \
+                 provider = ?4, \
+                 model = ?5, \
+                 thinking = ?6, \
+                 service_tier = ?7, \
+                 language = ?8, \
+                 tools_json = ?9, \
+                 updated_at = ?10 \
+             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?11",
+            sql_params!(
+                &req.id,
+                next_rev,
+                restored_mode.as_str(),
+                snap.provider.as_deref(),
+                snap.model.as_deref(),
+                snap.thinking.as_deref(),
+                snap.service_tier.as_deref(),
+                snap.language.as_deref(),
+                &restored_tools_json,
+                now_ms,
+                snap.expected_config_revision,
+            ),
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let updated = catalog::get_cloud_conversation(&t, &req.id)?;
+        Ok(updated)
+    });
+
+    match tx_res {
+        Ok(Some(row)) => {
+            let model_meta = resolve_cloud_model_meta(
+                row.provider.as_deref(),
+                row.model.as_deref(),
+                magpie_base_url.as_deref(),
+                &direct_providers,
+                catalog,
+            );
+            let config_sync = json!({
+                "configRevision": row.config_revision,
+                "dataAccessMode": row.data_access_mode.as_str(),
+                "provider": row.provider,
+                "model": row.model,
+                "thinking": row.thinking,
+                "serviceTier": row.service_tier,
+                "language": row.language,
+                "tools": CloudToolsConfig::parse_json(&row.tools_json),
+                "modelMeta": model_meta,
+            });
+            CloudDoRpcResult::ok(CloudConvPatchRollbackRpcResp {
+                rolled_back: true,
+                conversation: Some(CloudConversationSummary::from_row(&row)),
+                config_sync: Some(config_sync),
+            })
+        }
+        Ok(None) => CloudDoRpcResult::ok(CloudConvPatchRollbackRpcResp {
+            rolled_back: false,
+            conversation: None,
+            config_sync: None,
+        }),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
