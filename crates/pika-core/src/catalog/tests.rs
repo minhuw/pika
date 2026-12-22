@@ -32,7 +32,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         .unwrap();
 
     let expected = [
-        // 36 non-derived state tables
+        // 42 non-derived state tables
         "settings",
         "auth_sessions",
         "pkce_codes",
@@ -69,6 +69,12 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "bot_webhook_deliveries",
         "bot_runs",
         "bot_needs",
+        "cloud_conversations",
+        "deleted_cloud_conversations",
+        "withdrawn_cloud_sessions",
+        "pending_cloud_purges",
+        "cloud_idempotency_keys",
+        "cloud_memory_saves",
         // 22 catalog/derived/rollup/search/GC tables
         "streams",
         "tail_chunks",
@@ -93,7 +99,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 58);
+    assert_eq!(expected.len(), 64);
+    assert_eq!(NON_DERIVED_TABLES.len(), 42);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -116,7 +123,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 58);
+    assert_eq!(tables.len(), 64);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -138,6 +145,12 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "bot_webhook_deliveries",
         "bot_runs",
         "bot_needs",
+        "cloud_conversations",
+        "deleted_cloud_conversations",
+        "withdrawn_cloud_sessions",
+        "pending_cloud_purges",
+        "cloud_idempotency_keys",
+        "cloud_memory_saves",
     ] {
         assert!(non_derived_set.contains(required_non_derived));
     }
@@ -201,6 +214,12 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_segments_sidecar",
         "idx_tail_chunks_staged_object",
         "idx_retired_objects_prefix_key",
+        "idx_cloud_conversations_list",
+        "idx_cloud_conversations_init_deadline",
+        "idx_cloud_conversations_repair_deadline",
+        "idx_pending_cloud_purges_due",
+        "idx_cloud_idempotency_expires",
+        "idx_cloud_memory_saves_rate",
     ] {
         assert!(indexes.contains(idx), "missing index {idx}");
     }

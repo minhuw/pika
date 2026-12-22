@@ -7,7 +7,11 @@ use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 use crate::ws_state::{NodeChannelRow, OfflineOwnerRow, RelayPresenceRow};
 
+use super::BoundedSweepResult;
 use super::macros::encode_u64_as_i64;
+
+/// Default bounded batch size for [`sweep_expired_archived_project_rooms_bounded`] (`RFC-010` §4.1.3).
+pub const DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT: usize = 64;
 
 sql_table_row! {
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,14 +392,26 @@ pub fn prune_relay_remembered(tx: &mut dyn MetaTx, now_ms: i64) -> Result<usize>
     )
 }
 
-/// Sweeps `kind = 'project'` rooms whose `archived_at IS NOT NULL AND archived_at <= cutoff_ms`
-/// (30-day retention window per RFC-008 §4.2.3).
-pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64) -> Result<usize> {
-    let names: Vec<String> = tx.query_col(
+/// Sweeps up to `limit` `kind = 'project'` rooms whose `archived_at IS NOT NULL AND
+/// archived_at <= cutoff_ms` (30-day retention window per RFC-008 §4.2.3; bounded per RFC-010 §4.1.3).
+pub fn sweep_expired_archived_project_rooms_bounded(
+    tx: &mut dyn MetaTx,
+    cutoff_ms: i64,
+    limit: usize,
+) -> Result<BoundedSweepResult> {
+    let lim = limit.max(1);
+    let fetch_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut names: Vec<String> = tx.query_col(
         "SELECT name FROM relay_rooms
-         WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1",
-        sql_params!(cutoff_ms),
+         WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1
+         ORDER BY archived_at ASC, name ASC
+         LIMIT ?2",
+        sql_params!(cutoff_ms, fetch_lim),
     )?;
+    let has_more = names.len() > lim;
+    if has_more {
+        names.truncate(lim);
+    }
     let mut deleted = 0usize;
     for name in names {
         let p = sql_params!(&name);
@@ -403,7 +419,20 @@ pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64)
         tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
         deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
     }
-    Ok(deleted)
+    Ok(BoundedSweepResult {
+        count: deleted,
+        has_more,
+    })
+}
+
+/// Sweeps up to [`DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT`] (`64`) expired archived project rooms.
+pub fn sweep_expired_archived_project_rooms(tx: &mut dyn MetaTx, cutoff_ms: i64) -> Result<usize> {
+    Ok(sweep_expired_archived_project_rooms_bounded(
+        tx,
+        cutoff_ms,
+        DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT,
+    )?
+    .count)
 }
 
 // ============================================================================

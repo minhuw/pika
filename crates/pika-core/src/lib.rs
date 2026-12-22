@@ -30,6 +30,7 @@ use std::fmt;
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
+pub use catalog::{CLOUD_NODE_ID, MAX_CLOUD_ARCHIVAL_NOTES, MAX_CLOUD_CONVERSATIONS};
 pub use edge_store::{StoreError, StoreResult};
 pub use traits::{ObjResult, ObjectsError};
 
@@ -143,6 +144,10 @@ pub enum CoreError {
     MemPoolBusy(String),
     ScopeLimitExceeded(String),
     BadRequest(String),
+    Forbidden(String),
+    StaleArchiveEpoch(String),
+    ConversationSealed(String),
+    CloudSessionActive { conversation_id: String },
     Internal(anyhow::Error),
 }
 
@@ -152,8 +157,12 @@ impl CoreError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::PayloadTooLarge(_) => 413,
-            Self::Conflict(_) => 409,
+            Self::Conflict(_)
+            | Self::StaleArchiveEpoch(_)
+            | Self::ConversationSealed(_)
+            | Self::CloudSessionActive { .. } => 409,
             Self::NotFound(_) => 404,
+            Self::Forbidden(_) => 403,
             Self::ServiceUnavailable(_)
             | Self::BusySearch(_)
             | Self::CatalogRevConflict(_)
@@ -179,6 +188,12 @@ impl fmt::Display for CoreError {
             Self::MemPoolBusy(msg) => write!(f, "memory pool busy: {msg}"),
             Self::ScopeLimitExceeded(msg) => write!(f, "redaction scope limit exceeded: {msg}"),
             Self::BadRequest(msg) => write!(f, "bad request: {msg}"),
+            Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
+            Self::StaleArchiveEpoch(msg) => write!(f, "stale archive epoch: {msg}"),
+            Self::ConversationSealed(msg) => write!(f, "conversation sealed: {msg}"),
+            Self::CloudSessionActive { conversation_id } => {
+                write!(f, "cloud session active: {conversation_id}")
+            }
             Self::Internal(err) => write!(f, "{err:#}"),
         }
     }

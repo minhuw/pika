@@ -803,22 +803,48 @@ fn omit_section(message: &mut Map<String, Value>) {
     }
 }
 
-fn omit_nested_calls(nc: &mut Value) {
+fn omit_nested_calls(nc: &mut Value, memory_calls: &BTreeSet<String>) {
     for call in nc
         .get_mut("calls")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        if call["name"].as_str().is_some_and(is_memory_tool) {
+        let is_mem = call["name"].as_str().is_some_and(is_memory_tool)
+            || call["id"]
+                .as_str()
+                .is_some_and(|id| memory_calls.contains(id));
+        if is_mem {
             *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
         }
     }
 }
 
-/// Exact parity with `services/pika/src/read/redaction.rs:211-262`.
+fn nested_memory_with_calls(message: &Value, memory_calls: &BTreeSet<String>) -> bool {
+    if nested_memory(message) {
+        return true;
+    }
+    message
+        .get("details")
+        .and_then(|d| d.get("nestedCalls"))
+        .or_else(|| message.get("nestedCalls"))
+        .and_then(|nc| nc.get("calls"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|call| {
+            call.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| memory_calls.contains(id))
+        })
+}
+
+/// Exact parity with [`crate::redact::PikaOmitMemoryHook`] (`RFC-010` §4.3.3 item 5):
+/// non-object values (including malformed-JSON `Value::String` fallbacks) fail closed to
+/// `{"omitted":"memory"}` so unparseable lines never leak raw memory content.
 pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
     let Some(entry) = line.as_object_mut() else {
+        *line = omitted_marker();
         return;
     };
     let custom = entry.get("customType").and_then(Value::as_str) == Some(MEMORY_CUSTOM_TYPE);
@@ -842,7 +868,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
             let Some(message) = entry.get_mut("message") else {
                 return;
             };
-            let nested = nested_memory(message);
+            let nested = nested_memory_with_calls(message, memory_calls);
             let Some(message) = message.as_object_mut() else {
                 return;
             };
@@ -850,6 +876,10 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                 .get("toolName")
                 .and_then(Value::as_str)
                 .is_some_and(is_memory_tool);
+            let by_call_id = message
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| memory_calls.contains(id));
             match message.get("role").and_then(Value::as_str) {
                 Some("system") => omit_section(message),
                 Some("assistant") => {
@@ -868,7 +898,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                         }
                     }
                 }
-                Some("toolResult") if own || nested => {
+                Some("toolResult") if own || nested || by_call_id => {
                     message.insert(
                         "content".into(),
                         json!([{ "type": "text", "text": OMITTED_RESULT }]),
@@ -878,7 +908,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                             let had_other = d.keys().any(|k| k != "nestedCalls");
                             d.remove("nestedCalls").map(|nc| (nc, had_other))
                         }) {
-                            omit_nested_calls(&mut nc);
+                            omit_nested_calls(&mut nc, memory_calls);
                             let mut new_details = serde_json::Map::new();
                             if had_other {
                                 new_details.insert("omitted".into(), json!("memory"));
@@ -890,7 +920,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                         }
                     }
                     if let Some(nc) = message.get_mut("nestedCalls") {
-                        omit_nested_calls(nc);
+                        omit_nested_calls(nc, memory_calls);
                     }
                 }
                 _ => {}

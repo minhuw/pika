@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashSet};
 use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{self, chunk_params, placeholders};
+use crate::catalog::{self, CLOUD_NODE_ID, chunk_params, placeholders};
 use crate::search_seam::{self, Retraction};
 use crate::traits::{
     Clock, MAX_DELETE_BATCH_KEYS, Meta, MetaRead, MetaReadExt, MetaTx, Objects, SqlVal,
@@ -15,6 +15,64 @@ use crate::{
 
 /// Archived empty `#proj-*` rooms with messages are retained read-only for 30 days before GC.
 pub const ARCHIVED_PROJECT_ROOM_TTL_MS: i64 = 30 * 86_400 * 1000;
+
+/// Default bounded R2 prefix scan page budget per `SweepGc` invocation (`RFC-010` §4.1.3).
+pub const DEFAULT_PREFIX_DELETE_MAX_PAGES: usize = 2;
+
+/// Explicit 3-way outcome for bounded R2 prefix deletion (`RFC-010` §4.1.3 item 4):
+/// callers MUST only delete the `retired_objects` row on [`PrefixDeleteOutcome::Complete`].
+#[derive(Debug)]
+pub enum PrefixDeleteOutcome {
+    Complete { objects_deleted: usize },
+    Partial { objects_deleted: usize },
+    Failed { objects_deleted: usize, error: CoreError },
+}
+
+/// Deletes up to `max_pages` pages of objects under `prefix`.
+/// Returns `Complete` iff `list_page` reached EOF (`next_cursor.is_none()`) with zero errors,
+/// `Partial` if more pages remain after `max_pages`, or `Failed` on the first object-store error.
+pub async fn delete_prefix_bounded(
+    objs: &impl Objects,
+    prefix: &str,
+    max_pages: usize,
+) -> PrefixDeleteOutcome {
+    let page_limit = max_pages.max(1);
+    let mut cursor: Option<String> = None;
+    let mut objects_deleted = 0usize;
+    for _ in 0..page_limit {
+        match objs
+            .list_page(prefix, cursor.as_deref(), MAX_DELETE_BATCH_KEYS)
+            .await
+        {
+            Ok(page) => {
+                if !page.keys.is_empty() {
+                    let n = page.keys.len();
+                    if let Err(err) = chunked_delete_batch(objs, &page.keys).await {
+                        return PrefixDeleteOutcome::Failed {
+                            objects_deleted,
+                            error: CoreError::from(err),
+                        };
+                    }
+                    objects_deleted += n;
+                }
+                match page.next_cursor {
+                    None => return PrefixDeleteOutcome::Complete { objects_deleted },
+                    Some(next) => cursor = Some(next),
+                }
+            }
+            Err(ObjectsError::NotFound(_)) => {
+                return PrefixDeleteOutcome::Complete { objects_deleted };
+            }
+            Err(err) => {
+                return PrefixDeleteOutcome::Failed {
+                    objects_deleted,
+                    error: CoreError::from(err),
+                };
+            }
+        }
+    }
+    PrefixDeleteOutcome::Partial { objects_deleted }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GcStats {
@@ -83,6 +141,11 @@ pub async fn sweep_gc(
         let _ = catalog::sweep_expired_archived_project_rooms(
             tx,
             now_ms.saturating_sub(ARCHIVED_PROJECT_ROOM_TTL_MS),
+        )?;
+        let _ = catalog::sweep_expired_cloud_idempotency_keys(
+            tx,
+            now_ms,
+            catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
         )?;
         Ok(expired)
     })?;
@@ -416,6 +479,58 @@ fn retire_stream_objects(
     Ok(())
 }
 
+/// Orphan-GC-only descendant traversal (`RFC-010` §4.1.2 item 4): excludes protected cloud
+/// sessions (`initializing`, `active`, `sealed`) and stops before crossing into them so orphan
+/// cleanup never touches live cloud conversation subtrees. Explicit delete closures continue to
+/// use unmodified [`with_descendants`] so [`apply_delete_plan`] rejects with `CloudSessionActive`.
+fn with_descendants_orphan_scoped(
+    r: &dyn MetaRead,
+    roots: impl IntoIterator<Item = String>,
+) -> CoreResult<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut stack: Vec<String> = roots.into_iter().collect();
+    while let Some(id) = stack.pop() {
+        if r.exists(
+            "SELECT 1 FROM cloud_conversations \
+             WHERE session_id = ?1 \
+               AND lifecycle_state IN ('initializing', 'active', 'sealed') \
+             LIMIT 1",
+            sql_params![id.as_str()],
+        )? {
+            continue;
+        }
+        if !found.insert(id.clone()) {
+            continue;
+        }
+        stack.extend(r.query_col::<String>(
+            "SELECT s.id FROM sessions s \
+             WHERE s.parent_session_id = ?1 \
+               AND s.is_child_link = 1 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM cloud_conversations cc \
+                   WHERE cc.session_id = s.id \
+                     AND cc.lifecycle_state IN ('initializing', 'active', 'sealed') \
+               )",
+            sql_params![id],
+        )?);
+    }
+    Ok(found)
+}
+
+fn ensure_no_protected_cloud_sessions(
+    r: &dyn MetaRead,
+    sessions: &BTreeSet<String>,
+) -> CoreResult<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = sessions.iter().cloned().collect();
+    if let Some((_session_id, conversation_id)) = catalog::find_protected_cloud_session(r, &ids)? {
+        return Err(CoreError::CloudSessionActive { conversation_id });
+    }
+    Ok(())
+}
+
 fn apply_delete_plan(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -423,6 +538,9 @@ fn apply_delete_plan(
     plan: &DeletePlan,
     now_ms: i64,
 ) -> CoreResult<DeleteOutcome> {
+    // RFC-010 §4.1.2 forward guard: check the FULL unmodified session closure BEFORE mutating any table.
+    ensure_no_protected_cloud_sessions(tx, &plan.sessions)?;
+
     let delete_after = now_ms + cfg.grace_delete_ms;
     let mut parents: HashSet<String> = HashSet::new();
     let mut tombstones: Vec<String> = Vec::new();
@@ -545,6 +663,119 @@ fn apply_delete_plan(
     })
 }
 
+/// Non-cascading single-stream archive withdrawal for Cloud conversations (`RFC-010` §4.1.2):
+/// used exclusively by Cloud `DELETE`, `archive-repair`, and `initializing`-timeout GC.
+///
+/// 1. If a `streams` or `sessions` row exists for `session_id`, verifies `node_id == CLOUD_NODE_ID`
+///    (returning [`CoreError::Forbidden`] BEFORE mutating anything if owned by a physical node!).
+/// 2. Unconditionally inserts `session:<session_id>` into `deleted_streams` AND inserts
+///    `session_id` into `withdrawn_cloud_sessions(session_id, now_ms)` so linked physical children
+///    and grandchildren survive all subsequent ingests in [`delete_orphans_tx`].
+/// 3. If the stream/session row exists, withdraws strictly that single `session_id` (zero
+///    descendant cascade!) and retires ONLY its R2 objects with `grace_delete_ms` (`15 min`).
+pub fn withdraw_cloud_archive_stream_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    session_id: &str,
+    now_ms: i64,
+) -> CoreResult<bool> {
+    let skey = session_stream_key(session_id);
+    let stream_row = tx.query_opt(
+        "SELECT id, node_id FROM streams WHERE key = ?1",
+        sql_params![skey.as_str()],
+    )?;
+    let stream_sid = match stream_row {
+        Some(row) => {
+            let sid = row.get_i64(0)?;
+            let node_id = row.get_str(1)?;
+            if node_id != CLOUD_NODE_ID {
+                return Err(CoreError::Forbidden(format!(
+                    "cannot withdraw non-cloud stream {skey} owned by {node_id:?}"
+                )));
+            }
+            Some(sid)
+        }
+        None => None,
+    };
+
+    let session_row = tx.query_opt(
+        "SELECT sid, node_id, parent_session_id FROM sessions WHERE id = ?1",
+        sql_params![session_id],
+    )?;
+    let (session_sid, parent_session_id) = match session_row {
+        Some(row) => {
+            let sid = row.get_i64(0)?;
+            let node_id = row.get_str(1)?;
+            if node_id != CLOUD_NODE_ID {
+                return Err(CoreError::Forbidden(format!(
+                    "cannot withdraw non-cloud session {session_id} owned by {node_id:?}"
+                )));
+            }
+            let parent = row.get_opt_str(2)?.map(str::to_owned);
+            (Some(sid), parent)
+        }
+        None => (None, None),
+    };
+
+    catalog::insert_deleted_streams(tx, std::slice::from_ref(&skey), now_ms)?;
+    catalog::insert_withdrawn_cloud_session(tx, session_id, now_ms)?;
+
+    let Some(sid) = stream_sid.or(session_sid) else {
+        return Ok(false);
+    };
+
+    let sid_u32 = u32::try_from(sid)
+        .map_err(|_| CoreError::Internal(anyhow!("sid {sid} exceeds u32")))?;
+    let delete_after = now_ms + cfg.grace_delete_ms;
+
+    search_seam::retract_search(
+        tx,
+        Retraction::UpTo {
+            sid: sid_u32,
+            seq: u32::MAX,
+        },
+        now_ms,
+    )?;
+
+    retire_stream_objects(tx, uid, StreamBucket::Session, sid, sid_u32, delete_after)?;
+
+    for sql in [
+        "DELETE FROM session_models WHERE sid = ?1",
+        "DELETE FROM session_assistant_ids WHERE sid = ?1",
+        "DELETE FROM stream_tool_calls WHERE sid = ?1",
+        "DELETE FROM session_priced_calls WHERE sid = ?1",
+        "DELETE FROM session_links WHERE sid = ?1",
+        "DELETE FROM session_day WHERE sid = ?1",
+        "DELETE FROM session_activity_day WHERE sid = ?1",
+        "DELETE FROM tool_day WHERE sid = ?1",
+        "DELETE FROM session_commands WHERE sid = ?1",
+        "DELETE FROM tail_chunks WHERE stream_id = ?1",
+        "DELETE FROM segments WHERE stream_id = ?1",
+        "DELETE FROM sessions WHERE sid = ?1",
+        "DELETE FROM streams WHERE id = ?1",
+    ] {
+        tx.execute(sql, sql_params![sid])?;
+    }
+
+    for sql in [
+        "DELETE FROM hidden_sessions WHERE id = ?1",
+        "DELETE FROM relay_boards WHERE session_id = ?1",
+        "DELETE FROM memory_checkpoints WHERE session_id = ?1",
+    ] {
+        tx.execute(sql, sql_params![session_id])?;
+    }
+
+    if let Some(parent) = parent_session_id
+        && parent != session_id
+    {
+        catalog::recompute_session_child_count(tx, &parent)?;
+    }
+
+    catalog::bump_catalog_rev(tx)?;
+    Ok(true)
+}
+
 pub fn delete_session_tx(
     tx: &mut dyn MetaTx,
     cfg: &EngineConfig,
@@ -566,6 +797,8 @@ pub fn delete_project_by_key_tx(
     now_ms: i64,
 ) -> CoreResult<Option<DeleteOutcome>> {
     let plan = plan_project_by_key(tx, project_key)?;
+    // Reject BEFORE mutating `projects.published` if any session in closure is cloud-protected.
+    ensure_no_protected_cloud_sessions(tx, &plan.sessions)?;
     let mut published = catalog::get_published_projects(tx)?;
     let was_published = published.remove(project_key);
     if was_published {
@@ -594,16 +827,25 @@ pub fn delete_orphans_tx(
 ) -> CoreResult<Option<DeleteOutcome>> {
     let mut roots = Vec::new();
     for &id in session_ids {
-        // RFC-008 §4.1.3: late-arriving sessions are auto-deleted iff they carry
-        // `is_child_link = 1` (`pi-extensions.session-link`) pointing to a tombstoned parent
-        // session or reference a tombstoned `herder_run_id`. Plain `/fork` (`is_child_link = 0`)
-        // sessions referencing a deleted ancestor remain intact as independent roots.
+        // RFC-008 §4.1.3 + RFC-010 §4.1.2:
+        // - Exclude protected cloud sessions (`initializing`, `active`, `sealed`) from orphan roots.
+        // - Late-arriving sessions are auto-deleted iff they carry `is_child_link = 1` pointing to
+        //   a tombstoned parent session NOT in `withdrawn_cloud_sessions`, OR reference a tombstoned
+        //   `herder_run_id` (preserving independent Herder tombstone semantics).
         let is_orphan = tx
             .query_scalar::<bool>(
-                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 AND (
-                    (s.is_child_link = 1 AND EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'session:' || s.parent_session_id))
-                    OR EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'herder:' || s.herder_run_id)
-                ))",
+                "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.id = ?1 \
+                    AND NOT EXISTS( \
+                        SELECT 1 FROM cloud_conversations cc \
+                        WHERE cc.session_id = s.id \
+                          AND cc.lifecycle_state IN ('initializing', 'active', 'sealed') \
+                    ) \
+                    AND ( \
+                        (s.is_child_link = 1 \
+                         AND EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'session:' || s.parent_session_id) \
+                         AND NOT EXISTS(SELECT 1 FROM withdrawn_cloud_sessions WHERE session_id = s.parent_session_id)) \
+                        OR EXISTS(SELECT 1 FROM deleted_streams WHERE key = 'herder:' || s.herder_run_id) \
+                    ))",
                 sql_params![id],
             )?
             .unwrap_or(false);
@@ -614,8 +856,12 @@ pub fn delete_orphans_tx(
     if roots.is_empty() {
         return Ok(None);
     }
+    let sessions = with_descendants_orphan_scoped(tx, roots)?;
+    if sessions.is_empty() {
+        return Ok(None);
+    }
     let plan = DeletePlan {
-        sessions: with_descendants(tx, roots)?,
+        sessions,
         ..DeletePlan::default()
     };
     Ok(Some(apply_delete_plan(tx, cfg, uid, &plan, now_ms)?))

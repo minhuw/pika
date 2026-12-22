@@ -1,0 +1,2344 @@
+//! Cloud-hosted durable conversation catalog (`RFC-010` §4.1.1, §4.1.3, §4.2.5, §4.3.3).
+//!
+//! Strictly additive over `settings.schema_version = 1`, `wasm32`-clean, and respecting
+//! `MAX_BIND_PARAMS = 90` via [`super::chunk_params`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::gc::withdraw_cloud_archive_stream_tx;
+use crate::traits::{MetaRead, MetaReadExt, MetaTx, SqlVal, assert_bind_limit};
+use crate::util::cut_bytes;
+use crate::{CoreResult, EngineConfig, sql_params};
+
+use super::{
+    BoundedSweepResult, bump_u64_setting, chunk_params, dedup_strs, get_u64_setting, placeholders,
+    set_u64_setting,
+};
+
+/// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
+/// Never inserted into `nodes` or `node_agents`.
+pub const CLOUD_NODE_ID: &str = "__cloud__";
+
+/// Maximum non-deleted cloud conversations per tenant (`<= DO_MAX_SQL_LIMIT`).
+pub const MAX_CLOUD_CONVERSATIONS: usize = 500;
+
+/// Maximum live archival memory notes originating from cloud conversations (tracked via
+/// `cloud_memory_saves.note_id`, immune to owner edits overwriting `provenance`/`node_id`).
+pub const MAX_CLOUD_ARCHIVAL_NOTES: usize = 100;
+
+/// Maximum page size for `GET /api/v1/cloud/conversations`.
+pub const MAX_CLOUD_LIST_LIMIT: usize = 100;
+
+/// `settings` key for the monotonic tenant decommissioning freeze generation.
+pub const SETTING_CLOUD_FREEZE_GEN: &str = "cloud:freeze_gen";
+
+/// Default `initializing` reservation timeout (`30 s`).
+pub const CLOUD_INIT_DEADLINE_MS: i64 = 30_000;
+
+/// Lease duration when claiming a pending archive repair (`60 s`).
+pub const CLOUD_REPAIR_LEASE_MS: i64 = 60_000;
+
+/// Lease duration when claiming a pending DO purge (`120 s`).
+pub const CLOUD_PURGE_LEASE_MS: i64 = 120_000;
+
+/// Deferral window when `PIKA_CLOUD_JOBS` is absent or cloud purge is disabled (`300 s`).
+pub const CLOUD_DISABLED_DEFER_MS: i64 = 300_000;
+
+/// Maximum exponential backoff cap for failing DO purges (`1 h`; purges are never quarantined).
+pub const CLOUD_PURGE_MAX_BACKOFF_MS: i64 = 3_600_000;
+
+/// Attempt threshold at which failing DO purges emit a telemetry anomaly alert.
+pub const CLOUD_PURGE_ALERT_ATTEMPTS: i64 = 12;
+
+/// Follow-up alarm delay when due cloud maintenance work remains after a commit (`5 s`).
+pub const CLOUD_MAINT_FOLLOWUP_DUE_MS: i64 = 5_000;
+
+/// Create idempotency key TTL (`24 h`).
+pub const CLOUD_IDEMPOTENCY_TTL_MS: i64 = 86_400_000;
+
+/// Scope string for conversation creation idempotency keys.
+pub const CLOUD_IDEMPOTENCY_SCOPE_CREATE: &str = "conv_create";
+
+/// Default `tools_json` value matching DDL column default.
+pub const CLOUD_DEFAULT_TOOLS_JSON: &str =
+    r#"{"memory":true,"web":false,"mcp":false,"browser":false}"#;
+
+/// Maximum expired `initializing` rows folded per `CloudMaintenance` begin transaction.
+pub const CLOUD_MAINT_MAX_EXPIRED_INIT: usize = 32;
+
+/// Maximum pending archive repairs claimed per `CloudMaintenance` begin transaction.
+pub const CLOUD_MAINT_MAX_REPAIRS: usize = 4;
+
+/// Maximum pending DO purges claimed per `CloudMaintenance` begin transaction.
+pub const CLOUD_MAINT_MAX_PURGES: usize = 8;
+
+/// Default bounded sweep limit for expired `cloud_idempotency_keys` (`SweepGc`).
+pub const CLOUD_IDEMPOTENCY_SWEEP_LIMIT: usize = 128;
+
+/// Per-conversation sliding-window rate cap for cloud `memory_save` (`10 / hour`).
+pub const CLOUD_MEMORY_MAX_SAVES_PER_HOUR: i64 = 10;
+
+/// Sliding window for cloud `memory_save` rate limiting (`1 hour`).
+pub const CLOUD_MEMORY_RATE_WINDOW_MS: i64 = 3_600_000;
+
+const MAX_CLOUD_ERROR_BYTES: usize = 256;
+
+// ============================================================================
+// Lifecycle, Repair, Data-Access, & Status Enums
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudLifecycleState {
+    Initializing,
+    Active,
+    Sealed,
+    Deleting,
+}
+
+impl CloudLifecycleState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initializing => "initializing",
+            Self::Active => "active",
+            Self::Sealed => "sealed",
+            Self::Deleting => "deleting",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "initializing" => Ok(Self::Initializing),
+            "active" => Ok(Self::Active),
+            "sealed" => Ok(Self::Sealed),
+            "deleting" => Ok(Self::Deleting),
+            other => bail!("invalid cloud lifecycle_state {other:?}"),
+        }
+    }
+
+    /// Returns `true` for lifecycle states protected against regular session/project deletes
+    /// and orphan GC (`initializing`, `active`, `sealed`).
+    pub const fn is_protected(self) -> bool {
+        matches!(self, Self::Initializing | Self::Active | Self::Sealed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudRepairState {
+    #[default]
+    None,
+    Pending,
+}
+
+impl CloudRepairState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pending => "pending",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(Self::None),
+            "pending" => Ok(Self::Pending),
+            other => bail!("invalid cloud repair_state {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudDataAccessMode {
+    #[default]
+    Unrestricted,
+    PrivateMemory,
+    ExternalTools,
+}
+
+impl CloudDataAccessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unrestricted => "unrestricted",
+            Self::PrivateMemory => "private_memory",
+            Self::ExternalTools => "external_tools",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "unrestricted" => Ok(Self::Unrestricted),
+            "private_memory" => Ok(Self::PrivateMemory),
+            "external_tools" => Ok(Self::ExternalTools),
+            other => bail!("invalid cloud data_access_mode {other:?}"),
+        }
+    }
+
+    /// Strict monotonic transition rule (`RFC-010` §4.1.1):
+    /// `unrestricted -> private_memory` OR `unrestricted -> external_tools`; idempotent self-loop allowed.
+    pub const fn can_transition_to(self, target: Self) -> bool {
+        matches!(
+            (self, target),
+            (Self::Unrestricted, _)
+                | (Self::PrivateMemory, Self::PrivateMemory)
+                | (Self::ExternalTools, Self::ExternalTools)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudNameSource {
+    #[default]
+    Auto,
+    Owner,
+}
+
+impl CloudNameSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Owner => "owner",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "owner" => Ok(Self::Owner),
+            other => bail!("invalid cloud name_source {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudConversationStatus {
+    #[default]
+    Idle,
+    Running,
+    Queued,
+    Paused,
+    Interrupted,
+    Error,
+}
+
+impl CloudConversationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Queued => "queued",
+            Self::Paused => "paused",
+            Self::Interrupted => "interrupted",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "idle" => Ok(Self::Idle),
+            "running" => Ok(Self::Running),
+            "queued" => Ok(Self::Queued),
+            "paused" => Ok(Self::Paused),
+            "interrupted" => Ok(Self::Interrupted),
+            "error" => Ok(Self::Error),
+            other => bail!("invalid cloud status {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudArchiveState {
+    #[default]
+    Ok,
+    Pending,
+    Paused,
+    Desynced,
+}
+
+impl CloudArchiveState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Pending => "pending",
+            Self::Paused => "paused",
+            Self::Desynced => "desynced",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ok" => Ok(Self::Ok),
+            "pending" => Ok(Self::Pending),
+            "paused" => Ok(Self::Paused),
+            "desynced" => Ok(Self::Desynced),
+            other => bail!("invalid cloud archive_state {other:?}"),
+        }
+    }
+}
+
+// ============================================================================
+// Table Row Structs
+// ============================================================================
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudConversationRow => "cloud_conversations" (insert) {
+        pub id: String,
+        pub lifecycle_state: CloudLifecycleState {
+            decode = |c| CloudLifecycleState::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub init_deadline_ms: Option<i64>,
+        pub init_nonce: String,
+        pub config_revision: i64,
+        pub meta_seq: i64,
+        pub archive_epoch: i64,
+        pub repair_state: CloudRepairState {
+            decode = |c| CloudRepairState::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub repair_deadline_ms: Option<i64>,
+        pub sealed_entry_id: Option<i64>,
+        pub sealed_entry_count: Option<i64>,
+        pub sealed_inbox_count: Option<i64>,
+        pub sealed_sha256: Option<String>,
+        pub data_access_mode: CloudDataAccessMode {
+            decode = |c| CloudDataAccessMode::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub name: Option<String>,
+        pub name_source: CloudNameSource {
+            decode = |c| CloudNameSource::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub provider: Option<String>,
+        pub model: Option<String>,
+        pub thinking: Option<String>,
+        pub service_tier: Option<String>,
+        pub language: Option<String>,
+        pub tools_json: String,
+        pub session_id: String,
+        pub pinned: bool,
+        pub archived: bool,
+        pub status: CloudConversationStatus {
+            decode = |c| CloudConversationStatus::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub last_error: Option<String>,
+        pub archive_state: CloudArchiveState {
+            decode = |c| CloudArchiveState::parse(c.str()?),
+            encode = |v| Ok(SqlVal::Text(v.as_str().to_owned())),
+        },
+        pub created_at: i64,
+        pub updated_at: i64,
+        pub last_turn_at: Option<i64>,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct DeletedCloudConversationRow => "deleted_cloud_conversations" {
+        pub conversation_id: String,
+        pub init_nonce: String,
+        pub deleted_at: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct WithdrawnCloudSessionRow => "withdrawn_cloud_sessions" {
+        pub session_id: String,
+        pub withdrawn_at: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PendingCloudPurgeRow => "pending_cloud_purges" {
+        pub conversation_id: String,
+        pub init_nonce: String,
+        pub created_at: i64,
+        pub next_retry_at: i64,
+        pub claim_token: Option<String>,
+        pub attempts: i64,
+        pub last_error: Option<String>,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudIdempotencyKeyRow => "cloud_idempotency_keys" {
+        pub scope: String,
+        pub key: String,
+        pub req_hash: String,
+        pub resource_id: String,
+        pub created_at: i64,
+        pub expires_at: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct CloudMemorySaveRow => "cloud_memory_saves" (insert) {
+        pub conversation_id: String,
+        pub task_id: String,
+        pub note_id: String,
+        pub created_at: i64,
+    }
+}
+
+// ============================================================================
+// Tenant Freeze Generation (`settings` key `'cloud:freeze_gen'`)
+// ============================================================================
+
+pub fn get_cloud_freeze_gen(r: &dyn MetaRead) -> Result<u64> {
+    Ok(get_u64_setting(r, SETTING_CLOUD_FREEZE_GEN)?.unwrap_or(0))
+}
+
+pub fn bump_cloud_freeze_gen(tx: &mut dyn MetaTx) -> Result<u64> {
+    bump_u64_setting(tx, SETTING_CLOUD_FREEZE_GEN)
+}
+
+pub fn set_cloud_freeze_gen(tx: &mut dyn MetaTx, generation: u64) -> Result<()> {
+    set_u64_setting(tx, SETTING_CLOUD_FREEZE_GEN, generation)
+}
+
+// ============================================================================
+// Direct Lookups & Chunked Batch Queries
+// ============================================================================
+
+pub fn get_cloud_conversation(r: &dyn MetaRead, id: &str) -> Result<Option<CloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(id),
+        CloudConversationRow::from_row,
+    )
+}
+
+pub fn get_cloud_conversation_by_session_id(
+    r: &dyn MetaRead,
+    session_id: &str,
+) -> Result<Option<CloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE session_id = ?1",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(session_id),
+        CloudConversationRow::from_row,
+    )
+}
+
+pub fn get_deleted_cloud_conversation(
+    r: &dyn MetaRead,
+    conversation_id: &str,
+) -> Result<Option<DeletedCloudConversationRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE conversation_id = ?1",
+            DeletedCloudConversationRow::COLS,
+            DeletedCloudConversationRow::TABLE,
+        ),
+        sql_params!(conversation_id),
+        DeletedCloudConversationRow::from_row,
+    )
+}
+
+pub fn get_pending_cloud_purge(
+    r: &dyn MetaRead,
+    conversation_id: &str,
+) -> Result<Option<PendingCloudPurgeRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE conversation_id = ?1",
+            PendingCloudPurgeRow::COLS,
+            PendingCloudPurgeRow::TABLE,
+        ),
+        sql_params!(conversation_id),
+        PendingCloudPurgeRow::from_row,
+    )
+}
+
+pub fn insert_withdrawn_cloud_session(
+    tx: &mut dyn MetaTx,
+    session_id: &str,
+    withdrawn_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO withdrawn_cloud_sessions (session_id, withdrawn_at) VALUES (?1, ?2)",
+        sql_params!(session_id, withdrawn_at),
+    )?;
+    Ok(())
+}
+
+pub fn is_cloud_session_withdrawn(r: &dyn MetaRead, session_id: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM withdrawn_cloud_sessions WHERE session_id = ?1 LIMIT 1",
+        sql_params!(session_id),
+    )
+}
+
+pub fn get_withdrawn_cloud_session(
+    r: &dyn MetaRead,
+    session_id: &str,
+) -> Result<Option<WithdrawnCloudSessionRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE session_id = ?1",
+            WithdrawnCloudSessionRow::COLS,
+            WithdrawnCloudSessionRow::TABLE,
+        ),
+        sql_params!(session_id),
+        WithdrawnCloudSessionRow::from_row,
+    )
+}
+
+/// Counts non-deleted rows (`initializing`, `active`, `sealed`) toward `MAX_CLOUD_CONVERSATIONS`.
+pub fn count_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state != 'deleting'",
+        &[],
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Counts ALL rows in `cloud_conversations` (including `'deleting'`), used for decommissioning checks.
+pub fn count_all_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count("SELECT COUNT(*) FROM cloud_conversations", &[])?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Counts `'initializing'` rows in `cloud_conversations` (used for decommissioning drain check).
+pub fn count_initializing_cloud_conversations(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'initializing'",
+        &[],
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Counts rows in `pending_cloud_purges`.
+pub fn count_pending_cloud_purges(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count("SELECT COUNT(*) FROM pending_cloud_purges", &[])?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+/// Returns `true` iff `COUNT(cloud_conversations) == 0 && COUNT(pending_cloud_purges) == 0`.
+pub fn is_tenant_cloud_empty(r: &dyn MetaRead) -> Result<bool> {
+    Ok(count_all_cloud_conversations(r)? == 0 && count_pending_cloud_purges(r)? == 0)
+}
+
+/// Batch lookup mapping `session_id -> cloud_conversation_id` for non-deleting cloud conversations,
+/// strictly chunked within `MAX_BIND_PARAMS = 90` via [`super::chunk_params`].
+pub fn lookup_cloud_conversation_ids_by_sessions(
+    r: &dyn MetaRead,
+    session_ids: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if session_ids.is_empty() {
+        return Ok(out);
+    }
+    let unique = dedup_strs(session_ids);
+    for chunk in chunk_params(&unique, 0, 1) {
+        let sql = format!(
+            "SELECT session_id, id FROM cloud_conversations \
+             WHERE lifecycle_state IN ('initializing', 'active', 'sealed') \
+               AND session_id IN ({})",
+            placeholders(1, chunk.len())
+        );
+        let params: Vec<SqlVal> = chunk.iter().map(|&s| SqlVal::from(s)).collect();
+        assert_bind_limit(&params)?;
+        for row in r.query(&sql, &params)? {
+            out.insert(row.get_str(0)?.to_owned(), row.get_str(1)?.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `Some((session_id, conversation_id))` if ANY `session_id` in `session_ids` belongs to
+/// a protected (`initializing`, `active`, `sealed`) cloud conversation, chunked via `chunk_params`.
+pub fn find_protected_cloud_session(
+    r: &dyn MetaRead,
+    session_ids: &[String],
+) -> Result<Option<(String, String)>> {
+    if session_ids.is_empty() {
+        return Ok(None);
+    }
+    let unique = dedup_strs(session_ids);
+    let mut best: Option<(String, String)> = None;
+    for chunk in chunk_params(&unique, 0, 1) {
+        let sql = format!(
+            "SELECT session_id, id FROM cloud_conversations \
+             WHERE lifecycle_state IN ('initializing', 'active', 'sealed') \
+               AND session_id IN ({}) \
+             ORDER BY id ASC LIMIT 1",
+            placeholders(1, chunk.len())
+        );
+        let params: Vec<SqlVal> = chunk.iter().map(|&s| SqlVal::from(s)).collect();
+        assert_bind_limit(&params)?;
+        if let Some(row) = r.query_opt(&sql, &params)? {
+            let pair = (row.get_str(0)?.to_owned(), row.get_str(1)?.to_owned());
+            let take = match &best {
+                None => true,
+                Some((_, best_id)) => pair.1 < *best_id,
+            };
+            if take {
+                best = Some(pair);
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Returns the subset of `session_ids` currently referenced by any `cloud_conversations` row,
+/// chunked via `chunk_params`. Used by `plan_ingest_queries` to mark `IngestStreamPlan.cloud_owned`.
+pub fn filter_cloud_owned_sessions(
+    r: &dyn MetaRead,
+    session_ids: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    if session_ids.is_empty() {
+        return Ok(out);
+    }
+    let unique = dedup_strs(session_ids);
+    for chunk in chunk_params(&unique, 0, 1) {
+        let sql = format!(
+            "SELECT session_id FROM cloud_conversations WHERE session_id IN ({})",
+            placeholders(1, chunk.len())
+        );
+        let params: Vec<SqlVal> = chunk.iter().map(|&s| SqlVal::from(s)).collect();
+        assert_bind_limit(&params)?;
+        out.extend(r.query_col::<String>(&sql, &params)?);
+    }
+    Ok(out)
+}
+
+/// Returns `true` if `session_id` is owned by any `cloud_conversations` row.
+pub fn is_cloud_owned_session(r: &dyn MetaRead, session_id: &str) -> Result<bool> {
+    r.exists(
+        "SELECT 1 FROM cloud_conversations WHERE session_id = ?1 LIMIT 1",
+        sql_params!(session_id),
+    )
+}
+
+// ============================================================================
+// Create (`initializing`) + Idempotency + Quota + Freeze Gate
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateCloudConversationParams {
+    pub id: String,
+    pub init_nonce: String,
+    pub session_id: String,
+    pub init_deadline_ms: i64,
+    pub data_access_mode: CloudDataAccessMode,
+    pub name: Option<String>,
+    pub name_source: CloudNameSource,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub service_tier: Option<String>,
+    pub language: Option<String>,
+    pub tools_json: String,
+    pub idempotency_key: Option<String>,
+    pub req_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateCloudConversationOutcome {
+    /// Newly inserted row in `lifecycle_state = 'initializing'`.
+    Created(Box<CloudConversationRow>),
+    /// Tenant is frozen for decommissioning (`cloud:freeze_gen > 0`).
+    Frozen { freeze_gen: u64 },
+    /// Live idempotency key matched an already-`active` conversation.
+    IdempotentActive(Box<CloudConversationRow>),
+    /// Live idempotency key matched an unexpired `initializing` conversation (`init_deadline_ms > now_ms`).
+    IdempotentInitializing(Box<CloudConversationRow>),
+    /// Live idempotency key matched an already-`sealed` conversation.
+    IdempotentSealed(Box<CloudConversationRow>),
+    /// Live idempotency key matched an expired `initializing` or `deleting` conversation.
+    IdempotentExpired {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    /// Live idempotency key matched a permanently deleted conversation (`410`).
+    IdempotentDeleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    /// Live idempotency key exists with a differing canonical `req_hash` (`409`).
+    IdempotencyConflict,
+    /// Tenant reached `MAX_CLOUD_CONVERSATIONS` (`500`) non-deleted rows (`429`).
+    QuotaExceeded,
+}
+
+/// Atomically checks `cloud:freeze_gen`, evaluates `cloud_idempotency_keys` (before the 500 quota,
+/// replacing expired keys cleanly), checks `MAX_CLOUD_CONVERSATIONS`, and inserts an
+/// `'initializing'` row in `cloud_conversations`.
+pub fn create_cloud_conversation(
+    tx: &mut dyn MetaTx,
+    params: &CreateCloudConversationParams,
+    now_ms: i64,
+) -> Result<CreateCloudConversationOutcome> {
+    let freeze_gen = get_cloud_freeze_gen(tx)?;
+    if freeze_gen > 0 {
+        return Ok(CreateCloudConversationOutcome::Frozen { freeze_gen });
+    }
+
+    if let Some(idem_key) = params.idempotency_key.as_deref() {
+        let Some(req_hash) = params.req_hash.as_deref() else {
+            bail!("req_hash is required when idempotency_key is provided");
+        };
+        let existing = tx.query_opt_map(
+            &format!(
+                "SELECT {} FROM {} WHERE scope = ?1 AND key = ?2",
+                CloudIdempotencyKeyRow::COLS,
+                CloudIdempotencyKeyRow::TABLE,
+            ),
+            sql_params!(CLOUD_IDEMPOTENCY_SCOPE_CREATE, idem_key),
+            CloudIdempotencyKeyRow::from_row,
+        )?;
+        if let Some(row) = existing
+            && row.expires_at > now_ms
+        {
+            if row.req_hash != req_hash {
+                return Ok(CreateCloudConversationOutcome::IdempotencyConflict);
+            }
+            if let Some(del) = get_deleted_cloud_conversation(tx, &row.resource_id)? {
+                return Ok(CreateCloudConversationOutcome::IdempotentDeleted {
+                    conversation_id: del.conversation_id,
+                    init_nonce: del.init_nonce,
+                });
+            }
+            if let Some(conv) = get_cloud_conversation(tx, &row.resource_id)? {
+                return Ok(match conv.lifecycle_state {
+                    CloudLifecycleState::Active => {
+                        CreateCloudConversationOutcome::IdempotentActive(Box::new(conv))
+                    }
+                    CloudLifecycleState::Initializing
+                        if conv.init_deadline_ms.is_some_and(|d| d > now_ms) =>
+                    {
+                        CreateCloudConversationOutcome::IdempotentInitializing(Box::new(conv))
+                    }
+                    CloudLifecycleState::Sealed => {
+                        CreateCloudConversationOutcome::IdempotentSealed(Box::new(conv))
+                    }
+                    CloudLifecycleState::Initializing | CloudLifecycleState::Deleting => {
+                        CreateCloudConversationOutcome::IdempotentExpired {
+                            conversation_id: conv.id,
+                            init_nonce: conv.init_nonce,
+                        }
+                    }
+                });
+            }
+            return Ok(CreateCloudConversationOutcome::IdempotentExpired {
+                conversation_id: row.resource_id,
+                init_nonce: String::new(),
+            });
+        }
+        // Expired key (`expires_at <= now_ms`) falls through and is replaced cleanly below.
+    }
+
+    if count_cloud_conversations(tx)? >= MAX_CLOUD_CONVERSATIONS {
+        return Ok(CreateCloudConversationOutcome::QuotaExceeded);
+    }
+
+    let row = CloudConversationRow {
+        id: params.id.clone(),
+        lifecycle_state: CloudLifecycleState::Initializing,
+        init_deadline_ms: Some(params.init_deadline_ms),
+        init_nonce: params.init_nonce.clone(),
+        config_revision: 1,
+        meta_seq: 0,
+        archive_epoch: 1,
+        repair_state: CloudRepairState::None,
+        repair_deadline_ms: None,
+        sealed_entry_id: None,
+        sealed_entry_count: None,
+        sealed_inbox_count: None,
+        sealed_sha256: None,
+        data_access_mode: params.data_access_mode,
+        name: params.name.clone(),
+        name_source: params.name_source,
+        provider: params.provider.clone(),
+        model: params.model.clone(),
+        thinking: params.thinking.clone(),
+        service_tier: params.service_tier.clone(),
+        language: params.language.clone(),
+        tools_json: params.tools_json.clone(),
+        session_id: params.session_id.clone(),
+        pinned: false,
+        archived: false,
+        status: CloudConversationStatus::Idle,
+        last_error: None,
+        archive_state: CloudArchiveState::Ok,
+        created_at: now_ms,
+        updated_at: now_ms,
+        last_turn_at: None,
+    };
+    row.insert(tx)?;
+
+    if let (Some(idem_key), Some(req_hash)) = (
+        params.idempotency_key.as_deref(),
+        params.req_hash.as_deref(),
+    ) {
+        tx.execute(
+            "INSERT OR REPLACE INTO cloud_idempotency_keys \
+                (scope, key, req_hash, resource_id, created_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            sql_params!(
+                CLOUD_IDEMPOTENCY_SCOPE_CREATE,
+                idem_key,
+                req_hash,
+                &row.id,
+                now_ms,
+                now_ms.saturating_add(CLOUD_IDEMPOTENCY_TTL_MS),
+            ),
+        )?;
+    }
+
+    Ok(CreateCloudConversationOutcome::Created(Box::new(row)))
+}
+
+// ============================================================================
+// Atomic Purge UPSERT & Activation Deadline CAS
+// ============================================================================
+
+/// Atomic UPSERT into `pending_cloud_purges` that clears `claim_token = NULL`, invalidating any
+/// in-flight lease when a late `/__internal/init` or retry re-queues a purge (`RFC-010` §4.2.5).
+pub fn upsert_pending_cloud_purge(
+    tx: &mut dyn MetaTx,
+    conversation_id: &str,
+    init_nonce: &str,
+    now_ms: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO pending_cloud_purges \
+            (conversation_id, init_nonce, created_at, next_retry_at, claim_token, attempts) \
+         VALUES (?1, ?2, ?3, ?3, NULL, 0) \
+         ON CONFLICT(conversation_id) DO UPDATE SET \
+            init_nonce = excluded.init_nonce, \
+            next_retry_at = excluded.next_retry_at, \
+            claim_token = NULL",
+        sql_params!(conversation_id, init_nonce, now_ms),
+    )?;
+    Ok(())
+}
+
+fn transition_row_to_deleting_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    row: &CloudConversationRow,
+    now_ms: i64,
+) -> CoreResult<()> {
+    tx.execute(
+        "UPDATE cloud_conversations \
+         SET lifecycle_state = 'deleting', \
+             init_deadline_ms = NULL, \
+             repair_state = 'none', \
+             repair_deadline_ms = NULL, \
+             sealed_entry_id = NULL, \
+             sealed_entry_count = NULL, \
+             sealed_inbox_count = NULL, \
+             sealed_sha256 = NULL, \
+             updated_at = ?2 \
+         WHERE id = ?1",
+        sql_params!(&row.id, now_ms),
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO deleted_cloud_conversations (conversation_id, init_nonce, deleted_at) \
+         VALUES (?1, ?2, ?3)",
+        sql_params!(&row.id, &row.init_nonce, now_ms),
+    )?;
+    withdraw_cloud_archive_stream_tx(tx, cfg, uid, &row.session_id, now_ms)?;
+    upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivateCloudConversationOutcome {
+    /// CAS succeeded (`initializing -> active`, `init_deadline_ms = NULL`).
+    Activated(Box<CloudConversationRow>),
+    /// Row was already `active` with matching `init_nonce` (idempotent `200`).
+    AlreadyActive(Box<CloudConversationRow>),
+    /// Expired (`init_deadline_ms <= now_ms`), frozen (`cloud:freeze_gen > 0`), or already
+    /// deleting/deleted: folded into `deleting` (if still `initializing`) and queued for purge via
+    /// atomic UPSERT (`claim_token = NULL`).
+    RejectedAndPurgeQueued {
+        conversation_id: String,
+        init_nonce: String,
+        frozen: bool,
+    },
+    /// Conversation does not exist or `init_nonce` does not match an active/sealed conversation.
+    NotFoundOrNonceMismatch,
+}
+
+/// Activation CAS enforcing `init_deadline_ms > now_ms` and `cloud:freeze_gen == 0`
+/// (`RFC-010` §4.1.1 & §4.2.5). On expiry, freeze, or prior deletion with matching `init_nonce`,
+/// atomically folds an expired `initializing` row into `deleting` and executes the late-init
+/// atomic purge UPSERT (`claim_token = NULL`).
+pub fn activate_cloud_conversation_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    id: &str,
+    init_nonce: &str,
+    now_ms: i64,
+) -> CoreResult<ActivateCloudConversationOutcome> {
+    let freeze_gen = get_cloud_freeze_gen(tx)?;
+    if freeze_gen == 0 {
+        let updated = tx.execute(
+            "UPDATE cloud_conversations \
+             SET lifecycle_state = 'active', \
+                 init_deadline_ms = NULL, \
+                 updated_at = ?4 \
+             WHERE id = ?1 \
+               AND init_nonce = ?2 \
+               AND lifecycle_state = 'initializing' \
+               AND init_deadline_ms > ?3",
+            sql_params!(id, init_nonce, now_ms, now_ms),
+        )?;
+        if updated == 1 {
+            let row = get_cloud_conversation(tx, id)?
+                .ok_or_else(|| anyhow::anyhow!("activated cloud conversation {id} vanished"))?;
+            return Ok(ActivateCloudConversationOutcome::Activated(Box::new(row)));
+        }
+    }
+
+    if let Some(row) = get_cloud_conversation(tx, id)? {
+        if row.init_nonce != init_nonce {
+            return Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch);
+        }
+        match row.lifecycle_state {
+            CloudLifecycleState::Active => {
+                return Ok(ActivateCloudConversationOutcome::AlreadyActive(Box::new(row)));
+            }
+            CloudLifecycleState::Initializing => {
+                transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+                return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
+                    conversation_id: row.id,
+                    init_nonce: row.init_nonce,
+                    frozen: freeze_gen > 0,
+                });
+            }
+            CloudLifecycleState::Deleting => {
+                upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+                return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
+                    conversation_id: row.id,
+                    init_nonce: row.init_nonce,
+                    frozen: freeze_gen > 0,
+                });
+            }
+            CloudLifecycleState::Sealed => {
+                return Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch);
+            }
+        }
+    }
+
+    if let Some(del) = get_deleted_cloud_conversation(tx, id)?
+        && del.init_nonce == init_nonce
+    {
+        upsert_pending_cloud_purge(tx, &del.conversation_id, &del.init_nonce, now_ms)?;
+        return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
+            conversation_id: del.conversation_id,
+            init_nonce: del.init_nonce,
+            frozen: freeze_gen > 0,
+        });
+    }
+
+    Ok(ActivateCloudConversationOutcome::NotFoundOrNonceMismatch)
+}
+
+// ============================================================================
+// Listing (`order=updated|id`, `limit <= 100`, cursor keyset)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudListOrder {
+    #[default]
+    Updated,
+    Id,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "order", rename_all = "snake_case")]
+pub enum CloudListCursor {
+    Updated {
+        pinned: bool,
+        updated_at: i64,
+        id: String,
+    },
+    Id {
+        id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudListOptions {
+    pub order: CloudListOrder,
+    pub archived: Option<bool>,
+    pub include_sealed: bool,
+    pub limit: usize,
+    pub cursor: Option<CloudListCursor>,
+}
+
+impl Default for CloudListOptions {
+    fn default() -> Self {
+        Self {
+            order: CloudListOrder::Updated,
+            archived: None,
+            include_sealed: true,
+            limit: 50,
+            cursor: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudListPage {
+    pub items: Vec<CloudConversationRow>,
+    pub has_more: bool,
+    pub next_cursor: Option<CloudListCursor>,
+}
+
+/// Keyset-paginated listing of `cloud_conversations` supporting `order=updated` (UI default) and
+/// `order=id` (stable primary-key order for decommissioning enumeration), clamping `limit <= 100`.
+pub fn list_cloud_conversations(
+    r: &dyn MetaRead,
+    opts: &CloudListOptions,
+) -> Result<CloudListPage> {
+    let limit = opts.limit.clamp(1, MAX_CLOUD_LIST_LIMIT);
+    let fetch_limit = i64::try_from(limit + 1).unwrap_or(101);
+
+    let mut where_parts: Vec<String> = Vec::new();
+    let mut params: Vec<SqlVal> = Vec::new();
+
+    if opts.include_sealed {
+        where_parts.push("lifecycle_state IN ('active', 'sealed')".to_owned());
+    } else {
+        where_parts.push("lifecycle_state = 'active'".to_owned());
+    }
+
+    if let Some(archived) = opts.archived {
+        params.push(archived.into());
+        where_parts.push(format!("archived = ?{}", params.len()));
+    }
+
+    let order_clause = match opts.order {
+        CloudListOrder::Updated => {
+            if let Some(cursor) = &opts.cursor {
+                match cursor {
+                    CloudListCursor::Updated {
+                        pinned,
+                        updated_at,
+                        id,
+                    } => {
+                        params.push((*pinned).into());
+                        let p_idx = params.len();
+                        params.push((*updated_at).into());
+                        let u_idx = params.len();
+                        params.push(id.clone().into());
+                        let i_idx = params.len();
+                        where_parts.push(format!(
+                            "(pinned < ?{p_idx} \
+                             OR (pinned = ?{p_idx} AND updated_at < ?{u_idx}) \
+                             OR (pinned = ?{p_idx} AND updated_at = ?{u_idx} AND id < ?{i_idx}))"
+                        ));
+                    }
+                    CloudListCursor::Id { .. } => {
+                        bail!("cursor order mismatch: expected updated cursor");
+                    }
+                }
+            }
+            "ORDER BY pinned DESC, updated_at DESC, id DESC"
+        }
+        CloudListOrder::Id => {
+            if let Some(cursor) = &opts.cursor {
+                match cursor {
+                    CloudListCursor::Id { id } => {
+                        params.push(id.clone().into());
+                        where_parts.push(format!("id > ?{}", params.len()));
+                    }
+                    CloudListCursor::Updated { .. } => {
+                        bail!("cursor order mismatch: expected id cursor");
+                    }
+                }
+            }
+            "ORDER BY id ASC"
+        }
+    };
+
+    params.push(fetch_limit.into());
+    let lim_idx = params.len();
+    assert_bind_limit(&params)?;
+
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {} {} LIMIT ?{}",
+        CloudConversationRow::COLS,
+        CloudConversationRow::TABLE,
+        where_parts.join(" AND "),
+        order_clause,
+        lim_idx,
+    );
+    let mut rows = r.query_map(&sql, &params, CloudConversationRow::from_row)?;
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(|last| match opts.order {
+            CloudListOrder::Updated => CloudListCursor::Updated {
+                pinned: last.pinned,
+                updated_at: last.updated_at,
+                id: last.id.clone(),
+            },
+            CloudListOrder::Id => CloudListCursor::Id {
+                id: last.id.clone(),
+            },
+        })
+    } else {
+        None
+    };
+
+    Ok(CloudListPage {
+        items: rows,
+        has_more,
+        next_cursor,
+    })
+}
+
+// ============================================================================
+// PATCH (`active` only), Meta Update Callback, & Data-Access Latch
+// ============================================================================
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatchCloudConversation {
+    pub name: Option<Option<String>>,
+    pub name_source: Option<CloudNameSource>,
+    pub provider: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub thinking: Option<Option<String>>,
+    pub service_tier: Option<Option<String>>,
+    pub language: Option<Option<String>>,
+    pub tools_json: Option<String>,
+    pub data_access_mode: Option<CloudDataAccessMode>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatchCloudConversationOutcome {
+    Updated(Box<CloudConversationRow>),
+    NotFound,
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    Sealed,
+    NotActive(CloudLifecycleState),
+    /// Attempted to enable external tools after `private_memory` was already latched (`409`).
+    MemoryAlreadyExposed,
+    /// Attempted a non-monotonic `data_access_mode` transition.
+    InvalidDataAccessModeTransition {
+        from: CloudDataAccessMode,
+        to: CloudDataAccessMode,
+    },
+}
+
+/// Applies a config PATCH strictly to an `'active'` conversation, enforcing monotonic
+/// `data_access_mode` transitions and incrementing `config_revision`.
+pub fn patch_cloud_conversation(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    patch: &PatchCloudConversation,
+    now_ms: i64,
+) -> Result<PatchCloudConversationOutcome> {
+    let Some(mut row) = get_cloud_conversation(tx, id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            return Ok(PatchCloudConversationOutcome::Deleted {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+            });
+        }
+        return Ok(PatchCloudConversationOutcome::NotFound);
+    };
+
+    match row.lifecycle_state {
+        CloudLifecycleState::Sealed => return Ok(PatchCloudConversationOutcome::Sealed),
+        CloudLifecycleState::Deleting => {
+            return Ok(PatchCloudConversationOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Initializing => {
+            return Ok(PatchCloudConversationOutcome::NotActive(row.lifecycle_state));
+        }
+        CloudLifecycleState::Active => {}
+    }
+
+    if let Some(target_mode) = patch.data_access_mode {
+        if row.data_access_mode == CloudDataAccessMode::PrivateMemory
+            && target_mode == CloudDataAccessMode::ExternalTools
+        {
+            return Ok(PatchCloudConversationOutcome::MemoryAlreadyExposed);
+        }
+        if !row.data_access_mode.can_transition_to(target_mode) {
+            return Ok(
+                PatchCloudConversationOutcome::InvalidDataAccessModeTransition {
+                    from: row.data_access_mode,
+                    to: target_mode,
+                },
+            );
+        }
+        row.data_access_mode = target_mode;
+    }
+
+    if let Some(name) = &patch.name {
+        row.name = name.clone();
+    }
+    if let Some(name_source) = patch.name_source {
+        row.name_source = name_source;
+    }
+    if let Some(provider) = &patch.provider {
+        row.provider = provider.clone();
+    }
+    if let Some(model) = &patch.model {
+        row.model = model.clone();
+    }
+    if let Some(thinking) = &patch.thinking {
+        row.thinking = thinking.clone();
+    }
+    if let Some(service_tier) = &patch.service_tier {
+        row.service_tier = service_tier.clone();
+    }
+    if let Some(language) = &patch.language {
+        row.language = language.clone();
+    }
+    if let Some(tools_json) = &patch.tools_json {
+        row.tools_json = tools_json.clone();
+    }
+    if let Some(pinned) = patch.pinned {
+        row.pinned = pinned;
+    }
+    if let Some(archived) = patch.archived {
+        row.archived = archived;
+    }
+    row.config_revision = row.config_revision.saturating_add(1);
+    row.updated_at = now_ms;
+
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET config_revision = ?2, \
+             data_access_mode = ?3, \
+             name = ?4, \
+             name_source = ?5, \
+             provider = ?6, \
+             model = ?7, \
+             thinking = ?8, \
+             service_tier = ?9, \
+             language = ?10, \
+             tools_json = ?11, \
+             pinned = ?12, \
+             archived = ?13, \
+             updated_at = ?14 \
+         WHERE id = ?1 AND lifecycle_state = 'active'",
+        sql_params!(
+            &row.id,
+            row.config_revision,
+            row.data_access_mode.as_str(),
+            row.name.as_deref(),
+            row.name_source.as_str(),
+            row.provider.as_deref(),
+            row.model.as_deref(),
+            row.thinking.as_deref(),
+            row.service_tier.as_deref(),
+            row.language.as_deref(),
+            &row.tools_json,
+            row.pinned,
+            row.archived,
+            row.updated_at,
+        ),
+    )?;
+    if changed != 1 {
+        bail!("PATCH cloud_conversations failed to update active row {}", row.id);
+    }
+
+    Ok(PatchCloudConversationOutcome::Updated(Box::new(row)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudMetaCallback {
+    pub archive_epoch: i64,
+    pub meta_seq: i64,
+    pub status: Option<CloudConversationStatus>,
+    pub last_error: Option<Option<String>>,
+    pub archive_state: Option<CloudArchiveState>,
+    pub auto_name: Option<String>,
+    pub last_turn_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudMetaUpdateOutcome {
+    Updated(Box<CloudConversationRow>),
+    StaleArchiveEpoch {
+        expected_epoch: i64,
+    },
+    StaleMetaSeq {
+        current_meta_seq: i64,
+    },
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    NotFound,
+}
+
+/// Applies `/__internal/cloud-conv/meta/:id` callback (`RFC-010` §4.1.4):
+/// rejects deleted/deleting rows (`410`), rejects stale `(archive_epoch, meta_seq)`, and preserves
+/// owner-chosen titles (`name_source = 'owner'`).
+pub fn update_cloud_conversation_meta(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    cb: &CloudMetaCallback,
+    now_ms: i64,
+) -> Result<CloudMetaUpdateOutcome> {
+    if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+        return Ok(CloudMetaUpdateOutcome::Deleted {
+            conversation_id: del.conversation_id,
+            init_nonce: del.init_nonce,
+        });
+    }
+    let Some(mut row) = get_cloud_conversation(tx, id)? else {
+        return Ok(CloudMetaUpdateOutcome::NotFound);
+    };
+    if row.lifecycle_state == CloudLifecycleState::Deleting {
+        return Ok(CloudMetaUpdateOutcome::Deleted {
+            conversation_id: row.id,
+            init_nonce: row.init_nonce,
+        });
+    }
+    if cb.archive_epoch != row.archive_epoch {
+        return Ok(CloudMetaUpdateOutcome::StaleArchiveEpoch {
+            expected_epoch: row.archive_epoch,
+        });
+    }
+    if cb.meta_seq <= row.meta_seq {
+        return Ok(CloudMetaUpdateOutcome::StaleMetaSeq {
+            current_meta_seq: row.meta_seq,
+        });
+    }
+
+    row.meta_seq = cb.meta_seq;
+    if let Some(status) = cb.status {
+        row.status = status;
+    }
+    if let Some(last_error) = &cb.last_error {
+        row.last_error = last_error
+            .as_deref()
+            .map(|e| cut_bytes(e, MAX_CLOUD_ERROR_BYTES).to_owned());
+    }
+    if let Some(archive_state) = cb.archive_state {
+        row.archive_state = archive_state;
+    }
+    if row.name_source == CloudNameSource::Auto
+        && let Some(auto_name) = &cb.auto_name
+    {
+        row.name = Some(auto_name.clone());
+    }
+    if let Some(last_turn_at) = cb.last_turn_at {
+        row.last_turn_at = Some(row.last_turn_at.map_or(last_turn_at, |cur| cur.max(last_turn_at)));
+    }
+    row.updated_at = row.updated_at.max(now_ms);
+
+    tx.execute(
+        "UPDATE cloud_conversations \
+         SET meta_seq = ?2, \
+             status = ?3, \
+             last_error = ?4, \
+             archive_state = ?5, \
+             name = ?6, \
+             last_turn_at = ?7, \
+             updated_at = ?8 \
+         WHERE id = ?1 AND archive_epoch = ?9 AND meta_seq < ?2 AND lifecycle_state != 'deleting'",
+        sql_params!(
+            &row.id,
+            row.meta_seq,
+            row.status.as_str(),
+            row.last_error.as_deref(),
+            row.archive_state.as_str(),
+            row.name.as_deref(),
+            row.last_turn_at,
+            row.updated_at,
+            row.archive_epoch,
+        ),
+    )?;
+
+    Ok(CloudMetaUpdateOutcome::Updated(Box::new(row)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LatchDataAccessOutcome {
+    Latched(Box<CloudConversationRow>),
+    Tainted {
+        current: CloudDataAccessMode,
+    },
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    Sealed,
+    NotActive(CloudLifecycleState),
+    NotFound,
+}
+
+/// Atomically verifies `data_access_mode` compatibility and latches `target` (`private_memory` or
+/// `external_tools`) on an `'active'` conversation before returning or writing (`RFC-010` §4.3.3).
+pub fn latch_cloud_data_access_mode(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    target: CloudDataAccessMode,
+    now_ms: i64,
+) -> Result<LatchDataAccessOutcome> {
+    if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+        return Ok(LatchDataAccessOutcome::Deleted {
+            conversation_id: del.conversation_id,
+            init_nonce: del.init_nonce,
+        });
+    }
+    let Some(mut row) = get_cloud_conversation(tx, id)? else {
+        return Ok(LatchDataAccessOutcome::NotFound);
+    };
+    match row.lifecycle_state {
+        CloudLifecycleState::Sealed => return Ok(LatchDataAccessOutcome::Sealed),
+        CloudLifecycleState::Deleting => {
+            return Ok(LatchDataAccessOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Initializing => {
+            return Ok(LatchDataAccessOutcome::NotActive(row.lifecycle_state));
+        }
+        CloudLifecycleState::Active => {}
+    }
+    if !row.data_access_mode.can_transition_to(target) {
+        return Ok(LatchDataAccessOutcome::Tainted {
+            current: row.data_access_mode,
+        });
+    }
+    if row.data_access_mode != target {
+        row.data_access_mode = target;
+        row.updated_at = now_ms;
+        tx.execute(
+            "UPDATE cloud_conversations \
+             SET data_access_mode = ?2, updated_at = ?3 \
+             WHERE id = ?1 AND lifecycle_state = 'active'",
+            sql_params!(&row.id, target.as_str(), now_ms),
+        )?;
+    }
+    Ok(LatchDataAccessOutcome::Latched(Box::new(row)))
+}
+
+// ============================================================================
+// Irreversible Seal (`active -> sealed`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSealManifest {
+    /// Last committed `pi_entries.id` (`0` for empty conversations!).
+    pub sealed_entry_id: i64,
+    pub sealed_entry_count: i64,
+    pub sealed_inbox_count: i64,
+    pub sealed_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SealCloudConversationOutcome {
+    Sealed(Box<CloudConversationRow>),
+    AlreadySealed(Box<CloudConversationRow>),
+    ManifestConflict(Box<CloudConversationRow>),
+    InvalidLifecycle(CloudLifecycleState),
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    NotFound,
+}
+
+/// Irreversibly seals an `'active'` conversation with its complete manifest (`RFC-010` §4.1.1,
+/// §4.2.5), clearing `repair_state = 'none'` and `repair_deadline_ms = NULL` simultaneously.
+pub fn seal_cloud_conversation(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    manifest: &CloudSealManifest,
+    now_ms: i64,
+) -> Result<SealCloudConversationOutcome> {
+    if manifest.sealed_entry_id < 0
+        || manifest.sealed_entry_count < 0
+        || manifest.sealed_inbox_count < 0
+        || manifest.sealed_sha256.is_empty()
+    {
+        bail!("invalid cloud seal manifest");
+    }
+
+    let Some(row) = get_cloud_conversation(tx, id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            return Ok(SealCloudConversationOutcome::Deleted {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+            });
+        }
+        return Ok(SealCloudConversationOutcome::NotFound);
+    };
+
+    match row.lifecycle_state {
+        CloudLifecycleState::Sealed => {
+            if row.sealed_entry_id == Some(manifest.sealed_entry_id)
+                && row.sealed_entry_count == Some(manifest.sealed_entry_count)
+                && row.sealed_inbox_count == Some(manifest.sealed_inbox_count)
+                && row.sealed_sha256.as_deref() == Some(manifest.sealed_sha256.as_str())
+            {
+                return Ok(SealCloudConversationOutcome::AlreadySealed(Box::new(row)));
+            }
+            return Ok(SealCloudConversationOutcome::ManifestConflict(Box::new(row)));
+        }
+        CloudLifecycleState::Deleting => {
+            return Ok(SealCloudConversationOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Initializing => {
+            return Ok(SealCloudConversationOutcome::InvalidLifecycle(row.lifecycle_state));
+        }
+        CloudLifecycleState::Active => {}
+    }
+
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET lifecycle_state = 'sealed', \
+             repair_state = 'none', \
+             repair_deadline_ms = NULL, \
+             sealed_entry_id = ?2, \
+             sealed_entry_count = ?3, \
+             sealed_inbox_count = ?4, \
+             sealed_sha256 = ?5, \
+             updated_at = ?6 \
+         WHERE id = ?1 AND lifecycle_state = 'active'",
+        sql_params!(
+            id,
+            manifest.sealed_entry_id,
+            manifest.sealed_entry_count,
+            manifest.sealed_inbox_count,
+            &manifest.sealed_sha256,
+            now_ms,
+        ),
+    )?;
+    if changed != 1 {
+        bail!("seal_cloud_conversation failed to transition active row {id}");
+    }
+    let updated = get_cloud_conversation(tx, id)?
+        .ok_or_else(|| anyhow::anyhow!("sealed cloud conversation {id} vanished"))?;
+    Ok(SealCloudConversationOutcome::Sealed(Box::new(updated)))
+}
+
+// ============================================================================
+// Archive-Repair Begin & Completion CAS
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeginArchiveRepairOutcome {
+    Started {
+        row: Box<CloudConversationRow>,
+        withdrawn_session_id: String,
+    },
+    Sealed,
+    InvalidLifecycle(CloudLifecycleState),
+    Deleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    NotFound,
+}
+
+/// Begins an epoch-fenced archive repair on an `'active'` conversation (`RFC-010` §4.2.5):
+/// withdraws strictly the old archive stream (`withdraw_cloud_archive_stream_tx`, zero cascade),
+/// assigns `new_session_id`, bumps `archive_epoch += 1`, resets `meta_seq = 0`, and sets
+/// `repair_state = 'pending'` with `repair_deadline_ms = now_ms + CLOUD_REPAIR_LEASE_MS`.
+pub fn begin_cloud_archive_repair_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    id: &str,
+    new_session_id: &str,
+    now_ms: i64,
+) -> CoreResult<BeginArchiveRepairOutcome> {
+    let Some(row) = get_cloud_conversation(tx, id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            return Ok(BeginArchiveRepairOutcome::Deleted {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+            });
+        }
+        return Ok(BeginArchiveRepairOutcome::NotFound);
+    };
+
+    match row.lifecycle_state {
+        CloudLifecycleState::Sealed => return Ok(BeginArchiveRepairOutcome::Sealed),
+        CloudLifecycleState::Deleting => {
+            return Ok(BeginArchiveRepairOutcome::Deleted {
+                conversation_id: row.id,
+                init_nonce: row.init_nonce,
+            });
+        }
+        CloudLifecycleState::Initializing => {
+            return Ok(BeginArchiveRepairOutcome::InvalidLifecycle(row.lifecycle_state));
+        }
+        CloudLifecycleState::Active => {}
+    }
+
+    let old_session_id = row.session_id.clone();
+    withdraw_cloud_archive_stream_tx(tx, cfg, uid, &old_session_id, now_ms)?;
+
+    let repair_deadline_ms = now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS);
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET session_id = ?2, \
+             archive_epoch = archive_epoch + 1, \
+             meta_seq = 0, \
+             repair_state = 'pending', \
+             repair_deadline_ms = ?3, \
+             archive_state = 'pending', \
+             updated_at = ?4 \
+         WHERE id = ?1 AND lifecycle_state = 'active'",
+        sql_params!(id, new_session_id, repair_deadline_ms, now_ms),
+    )?;
+    if changed != 1 {
+        return Err(anyhow::anyhow!("archive-repair failed to update active row {id}").into());
+    }
+    let updated = get_cloud_conversation(tx, id)?
+        .ok_or_else(|| anyhow::anyhow!("cloud conversation {id} vanished during archive-repair"))?;
+    Ok(BeginArchiveRepairOutcome::Started {
+        row: Box::new(updated),
+        withdrawn_session_id: old_session_id,
+    })
+}
+
+/// Completion CAS for an archive repair (`RFC-010` §4.2.5):
+/// `WHERE id = ?1 AND lifecycle_state = 'active' AND archive_epoch = ?2 AND repair_state = 'pending'`.
+pub fn complete_cloud_archive_repair(
+    tx: &mut dyn MetaTx,
+    id: &str,
+    archive_epoch: i64,
+    now_ms: i64,
+) -> Result<bool> {
+    let changed = tx.execute(
+        "UPDATE cloud_conversations \
+         SET repair_state = 'none', \
+             repair_deadline_ms = NULL, \
+             updated_at = ?3 \
+         WHERE id = ?1 \
+           AND lifecycle_state = 'active' \
+           AND archive_epoch = ?2 \
+           AND repair_state = 'pending'",
+        sql_params!(id, archive_epoch, now_ms),
+    )?;
+    Ok(changed == 1)
+}
+
+// ============================================================================
+// DELETE (`{initializing, active, sealed} -> deleting`)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedSealedCondition<'a> {
+    pub entry_id: i64,
+    pub sha256: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteCloudConversationOutcome {
+    Deleting {
+        conversation_id: String,
+        init_nonce: String,
+        session_id: String,
+    },
+    AlreadyDeleting {
+        conversation_id: String,
+        init_nonce: String,
+    },
+    AlreadyDeleted(DeletedCloudConversationRow),
+    SealedConditionMismatch,
+    NotFound,
+}
+
+/// Transitions `{initializing, active, sealed} -> deleting`, clearing ALL `init_deadline_ms`,
+/// `repair_*`, and `sealed_*` columns simultaneously, inserting `deleted_cloud_conversations`,
+/// calling [`withdraw_cloud_archive_stream_tx`], and atomically UPSERTing `pending_cloud_purges`
+/// (`claim_token = NULL`).
+///
+/// When `require_sealed_match` is `true` (drain mode or sealed row conditional decommissioning),
+/// deletion requires `expected_sealed` to match `(sealed_entry_id, sealed_sha256)` on a `'sealed'`
+/// row, returning [`DeleteCloudConversationOutcome::SealedConditionMismatch`] otherwise.
+pub fn delete_cloud_conversation_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    id: &str,
+    expected_sealed: Option<ExpectedSealedCondition<'_>>,
+    require_sealed_match: bool,
+    now_ms: i64,
+) -> CoreResult<DeleteCloudConversationOutcome> {
+    let Some(row) = get_cloud_conversation(tx, id)? else {
+        if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            return Ok(DeleteCloudConversationOutcome::AlreadyDeleted(del));
+        }
+        return Ok(DeleteCloudConversationOutcome::NotFound);
+    };
+
+    if row.lifecycle_state == CloudLifecycleState::Deleting {
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_cloud_conversations (conversation_id, init_nonce, deleted_at) \
+             VALUES (?1, ?2, ?3)",
+            sql_params!(&row.id, &row.init_nonce, now_ms),
+        )?;
+        upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+        return Ok(DeleteCloudConversationOutcome::AlreadyDeleting {
+            conversation_id: row.id,
+            init_nonce: row.init_nonce,
+        });
+    }
+
+    let must_check_seal = require_sealed_match || expected_sealed.is_some();
+    if must_check_seal {
+        let matched = match expected_sealed {
+            Some(cond) => {
+                row.lifecycle_state == CloudLifecycleState::Sealed
+                    && row.sealed_entry_id == Some(cond.entry_id)
+                    && row.sealed_sha256.as_deref() == Some(cond.sha256)
+            }
+            None => false,
+        };
+        if !matched {
+            return Ok(DeleteCloudConversationOutcome::SealedConditionMismatch);
+        }
+    }
+
+    transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+
+    Ok(DeleteCloudConversationOutcome::Deleting {
+        conversation_id: row.id,
+        init_nonce: row.init_nonce,
+        session_id: row.session_id,
+    })
+}
+
+// ============================================================================
+// CloudMaintenance Begin / Commit / SkippedDisabled & Alarm Deadlines
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedCloudRepair {
+    pub conversation_id: String,
+    pub init_nonce: String,
+    pub session_id: String,
+    pub archive_epoch: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaimedCloudPurge {
+    pub conversation_id: String,
+    pub init_nonce: String,
+    pub claim_token: String,
+    pub attempts: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMaintenanceBegin {
+    pub expired_init_folded: usize,
+    pub repairs: Vec<ClaimedCloudRepair>,
+    pub purges: Vec<ClaimedCloudPurge>,
+    pub lease_alarm_ms: Option<i64>,
+}
+
+/// Atomic `PikaDO` begin transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5):
+/// 1. Folds up to `32` expired `initializing` rows (`init_deadline_ms <= now_ms`) into `deleting`
+///    + `deleted_cloud_conversations` + `withdraw_cloud_archive_stream_tx` + `pending_cloud_purges`.
+/// 2. Claims up to `4` due repairs (`lifecycle_state = 'active' AND repair_state = 'pending'
+///    AND repair_deadline_ms <= now_ms`), advancing `repair_deadline_ms = now_ms + 60_000`.
+/// 3. Claims up to `8` due `pending_cloud_purges` (`next_retry_at <= now_ms`), advancing
+///    `next_retry_at = now_ms + 120_000` with fresh per-purge `claim_token`.
+pub fn cloud_maintenance_begin_tx(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    now_ms: i64,
+    mut next_claim_token: impl FnMut() -> String,
+) -> CoreResult<CloudMaintenanceBegin> {
+    // 1. Fold up to 32 expired initializing rows.
+    let expired_init = tx.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1 \
+             ORDER BY init_deadline_ms ASC, id ASC LIMIT ?2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(now_ms, CLOUD_MAINT_MAX_EXPIRED_INIT as i64),
+        CloudConversationRow::from_row,
+    )?;
+    let expired_init_folded = expired_init.len();
+    for row in &expired_init {
+        transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
+    }
+
+    // 2. Claim up to 4 due repairs.
+    let repair_lease = now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS);
+    let due_repairs = tx.query(
+        "SELECT id, init_nonce, session_id, archive_epoch \
+         FROM cloud_conversations \
+         WHERE lifecycle_state = 'active' \
+           AND repair_state = 'pending' \
+           AND repair_deadline_ms <= ?1 \
+         ORDER BY repair_deadline_ms ASC, id ASC LIMIT ?2",
+        sql_params!(now_ms, CLOUD_MAINT_MAX_REPAIRS as i64),
+    )?;
+    let mut repairs = Vec::with_capacity(due_repairs.len());
+    for row in due_repairs {
+        let conversation_id = row.get_str(0)?.to_owned();
+        let init_nonce = row.get_str(1)?.to_owned();
+        let session_id = row.get_str(2)?.to_owned();
+        let archive_epoch = row.get_i64(3)?;
+        tx.execute(
+            "UPDATE cloud_conversations \
+             SET repair_deadline_ms = ?2 \
+             WHERE id = ?1 AND lifecycle_state = 'active' AND repair_state = 'pending'",
+            sql_params!(&conversation_id, repair_lease),
+        )?;
+        repairs.push(ClaimedCloudRepair {
+            conversation_id,
+            init_nonce,
+            session_id,
+            archive_epoch,
+        });
+    }
+
+    // 3. Claim up to 8 due purges.
+    let purge_lease = now_ms.saturating_add(CLOUD_PURGE_LEASE_MS);
+    let due_purges = tx.query(
+        "SELECT conversation_id, init_nonce, attempts \
+         FROM pending_cloud_purges \
+         WHERE next_retry_at <= ?1 \
+         ORDER BY next_retry_at ASC, conversation_id ASC LIMIT ?2",
+        sql_params!(now_ms, CLOUD_MAINT_MAX_PURGES as i64),
+    )?;
+    let mut purges = Vec::with_capacity(due_purges.len());
+    for row in due_purges {
+        let conversation_id = row.get_str(0)?.to_owned();
+        let init_nonce = row.get_str(1)?.to_owned();
+        let attempts = row.get_i64(2)?;
+        let claim_token = next_claim_token();
+        tx.execute(
+            "UPDATE pending_cloud_purges \
+             SET next_retry_at = ?2, claim_token = ?3 \
+             WHERE conversation_id = ?1",
+            sql_params!(&conversation_id, purge_lease, &claim_token),
+        )?;
+        purges.push(ClaimedCloudPurge {
+            conversation_id,
+            init_nonce,
+            claim_token,
+            attempts,
+        });
+    }
+
+    let lease_alarm_ms = match (!repairs.is_empty(), !purges.is_empty()) {
+        (true, true) => Some(repair_lease.min(purge_lease)),
+        (true, false) => Some(repair_lease),
+        (false, true) => Some(purge_lease),
+        (false, false) => compute_cloud_followup_alarm_ms(tx, now_ms)?,
+    };
+
+    Ok(CloudMaintenanceBegin {
+        expired_init_folded,
+        repairs,
+        purges,
+        lease_alarm_ms,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CloudRepairResult {
+    Completed {
+        conversation_id: String,
+        archive_epoch: i64,
+    },
+    Failed {
+        conversation_id: String,
+        archive_epoch: i64,
+        error: String,
+    },
+    SkippedDisabled {
+        conversation_id: String,
+        archive_epoch: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CloudPurgeResult {
+    Completed {
+        conversation_id: String,
+        claim_token: String,
+    },
+    Failed {
+        conversation_id: String,
+        claim_token: String,
+        error: String,
+    },
+    SkippedDisabled {
+        conversation_id: String,
+        claim_token: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMaintenanceCommitOutcome {
+    pub repairs_completed: usize,
+    pub purges_completed: usize,
+    pub purges_failed: usize,
+    /// Conversation IDs whose purge `attempts >= CLOUD_PURGE_ALERT_ATTEMPTS` (`12`).
+    pub alert_purge_conversation_ids: Vec<String>,
+    pub followup_alarm_ms: Option<i64>,
+    /// `true` iff `COUNT(cloud_conversations) == 0 && COUNT(pending_cloud_purges) == 0`.
+    pub tenant_cloud_empty: bool,
+}
+
+/// Computes capped exponential purge retry backoff (`5 s * 2^(attempts-1)`, capped at `1 h`).
+pub fn cloud_purge_backoff_ms(attempts: i64) -> i64 {
+    let exp = u32::try_from(attempts.saturating_sub(1).clamp(0, 12)).unwrap_or(12);
+    5_000i64
+        .saturating_mul(1i64 << exp)
+        .min(CLOUD_PURGE_MAX_BACKOFF_MS)
+}
+
+/// Atomic `PikaDO` commit transaction for `CloudMaintenance` (`RFC-010` §4.1.3 item 5).
+pub fn cloud_maintenance_commit_tx(
+    tx: &mut dyn MetaTx,
+    repair_results: &[CloudRepairResult],
+    purge_results: &[CloudPurgeResult],
+    now_ms: i64,
+) -> Result<CloudMaintenanceCommitOutcome> {
+    let mut repairs_completed = 0usize;
+    let mut purges_completed = 0usize;
+    let mut purges_failed = 0usize;
+    let mut alert_purge_conversation_ids = Vec::new();
+
+    for res in repair_results {
+        match res {
+            CloudRepairResult::Completed {
+                conversation_id,
+                archive_epoch,
+            } => {
+                if complete_cloud_archive_repair(tx, conversation_id, *archive_epoch, now_ms)? {
+                    repairs_completed += 1;
+                }
+            }
+            CloudRepairResult::Failed {
+                conversation_id,
+                archive_epoch,
+                error,
+            } => {
+                let err_cut = cut_bytes(error, MAX_CLOUD_ERROR_BYTES);
+                tx.execute(
+                    "UPDATE cloud_conversations \
+                     SET repair_deadline_ms = ?3, last_error = ?4, updated_at = ?5 \
+                     WHERE id = ?1 AND lifecycle_state = 'active' \
+                       AND archive_epoch = ?2 AND repair_state = 'pending'",
+                    sql_params!(
+                        conversation_id,
+                        *archive_epoch,
+                        now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS),
+                        err_cut,
+                        now_ms,
+                    ),
+                )?;
+            }
+            CloudRepairResult::SkippedDisabled {
+                conversation_id,
+                archive_epoch,
+            } => {
+                tx.execute(
+                    "UPDATE cloud_conversations \
+                     SET repair_deadline_ms = ?3 \
+                     WHERE id = ?1 AND lifecycle_state = 'active' \
+                       AND archive_epoch = ?2 AND repair_state = 'pending'",
+                    sql_params!(
+                        conversation_id,
+                        *archive_epoch,
+                        now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS),
+                    ),
+                )?;
+            }
+        }
+    }
+
+    for res in purge_results {
+        match res {
+            CloudPurgeResult::Completed {
+                conversation_id,
+                claim_token,
+            } => {
+                let removed = tx.execute(
+                    "DELETE FROM pending_cloud_purges \
+                     WHERE conversation_id = ?1 AND claim_token = ?2",
+                    sql_params!(conversation_id, claim_token),
+                )?;
+                if removed == 1 {
+                    tx.execute(
+                        "DELETE FROM cloud_conversations \
+                         WHERE id = ?1 AND lifecycle_state = 'deleting'",
+                        sql_params!(conversation_id),
+                    )?;
+                    purges_completed += 1;
+                }
+            }
+            CloudPurgeResult::Failed {
+                conversation_id,
+                claim_token,
+                error,
+            } => {
+                let err_cut = cut_bytes(error, MAX_CLOUD_ERROR_BYTES);
+                if let Some(row) = get_pending_cloud_purge(tx, conversation_id)? {
+                    let next_attempts = row.attempts.saturating_add(1);
+                    if next_attempts >= CLOUD_PURGE_ALERT_ATTEMPTS {
+                        alert_purge_conversation_ids.push(conversation_id.clone());
+                    }
+                    if row.claim_token.as_deref() == Some(claim_token.as_str()) {
+                        let next_retry_at =
+                            now_ms.saturating_add(cloud_purge_backoff_ms(next_attempts));
+                        tx.execute(
+                            "UPDATE pending_cloud_purges \
+                             SET attempts = ?2, next_retry_at = ?3, claim_token = NULL, last_error = ?4 \
+                             WHERE conversation_id = ?1 AND claim_token = ?5",
+                            sql_params!(
+                                conversation_id,
+                                next_attempts,
+                                next_retry_at,
+                                err_cut,
+                                claim_token,
+                            ),
+                        )?;
+                    } else {
+                        // Stale claim_token mismatch: still record attempt & error without
+                        // overwriting a newer lease or late-init UPSERT (`RFC-010` §4.1.3).
+                        tx.execute(
+                            "UPDATE pending_cloud_purges \
+                             SET attempts = ?2, last_error = ?3 \
+                             WHERE conversation_id = ?1",
+                            sql_params!(conversation_id, next_attempts, err_cut),
+                        )?;
+                    }
+                    purges_failed += 1;
+                }
+            }
+            CloudPurgeResult::SkippedDisabled {
+                conversation_id,
+                claim_token,
+            } => {
+                tx.execute(
+                    "UPDATE pending_cloud_purges \
+                     SET next_retry_at = ?2, claim_token = NULL \
+                     WHERE conversation_id = ?1 AND claim_token = ?3",
+                    sql_params!(
+                        conversation_id,
+                        now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS),
+                        claim_token,
+                    ),
+                )?;
+            }
+        }
+    }
+
+    let followup_alarm_ms = compute_cloud_followup_alarm_ms(tx, now_ms)?;
+    let tenant_cloud_empty = is_tenant_cloud_empty(tx)?;
+
+    Ok(CloudMaintenanceCommitOutcome {
+        repairs_completed,
+        purges_completed,
+        purges_failed,
+        alert_purge_conversation_ids,
+        followup_alarm_ms,
+        tenant_cloud_empty,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDisabledDeferOutcome {
+    pub deferred_initializing: usize,
+    pub deferred_repairs: usize,
+    pub deferred_purges: usize,
+    pub next_alarm_ms: i64,
+}
+
+/// Direct `SkippedDisabled` deferral committed in `PikaDO::alarm()` whenever `PIKA_CLOUD_JOBS` is
+/// absent or Cloud purge is disabled (`RFC-010` §4.1.3 item 2). Pushes all due `init_deadline_ms`,
+/// `repair_deadline_ms`, and `pending_cloud_purges.next_retry_at` forward by `+300_000 ms` with
+/// `claim_token = NULL`, leaving `attempts` unchanged, eliminating `5 s` alarm spin loops.
+pub fn defer_due_cloud_maintenance_disabled_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+) -> Result<CloudDisabledDeferOutcome> {
+    let next_alarm_ms = now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS);
+    let deferred_initializing = tx.execute(
+        "UPDATE cloud_conversations \
+         SET init_deadline_ms = ?2 \
+         WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1",
+        sql_params!(now_ms, next_alarm_ms),
+    )?;
+    let deferred_repairs = tx.execute(
+        "UPDATE cloud_conversations \
+         SET repair_deadline_ms = ?2 \
+         WHERE lifecycle_state = 'active' AND repair_state = 'pending' AND repair_deadline_ms <= ?1",
+        sql_params!(now_ms, next_alarm_ms),
+    )?;
+    let deferred_purges = tx.execute(
+        "UPDATE pending_cloud_purges \
+         SET next_retry_at = ?2, claim_token = NULL \
+         WHERE next_retry_at <= ?1",
+        sql_params!(now_ms, next_alarm_ms),
+    )?;
+    Ok(CloudDisabledDeferOutcome {
+        deferred_initializing,
+        deferred_repairs,
+        deferred_purges,
+        next_alarm_ms,
+    })
+}
+
+/// Split due/future alarm deadline summary (`RFC-010` §4.1.3 item 2: never clamps due timestamps
+/// to `now_ms + 1_000`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudAlarmDeadlines {
+    pub has_due: bool,
+    pub next_future_ms: Option<i64>,
+}
+
+fn min_future_i64(r: &dyn MetaRead, sql: &str, now_ms: i64) -> Result<Option<i64>> {
+    r.query_opt(sql, sql_params!(now_ms))?
+        .map(|row| row.get_opt_i64(0))
+        .transpose()
+        .map(Option::flatten)
+}
+
+/// Queries split due (`<= now_ms`) and future (`> now_ms`) deadlines across `CloudMaintenance`
+/// tables (`cloud_conversations.init_deadline_ms`, `cloud_conversations.repair_deadline_ms`,
+/// `pending_cloud_purges.next_retry_at`).
+pub fn inspect_cloud_maintenance_deadlines(
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> Result<CloudAlarmDeadlines> {
+    let has_due = r.exists(
+        "SELECT 1 FROM cloud_conversations \
+         WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM cloud_conversations \
+         WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
+           AND repair_deadline_ms <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )? || r.exists(
+        "SELECT 1 FROM pending_cloud_purges WHERE next_retry_at <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )?;
+
+    let f_init = min_future_i64(
+        r,
+        "SELECT MIN(init_deadline_ms) FROM cloud_conversations \
+         WHERE lifecycle_state = 'initializing' AND init_deadline_ms > ?1",
+        now_ms,
+    )?;
+    let f_repair = min_future_i64(
+        r,
+        "SELECT MIN(repair_deadline_ms) FROM cloud_conversations \
+         WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
+           AND repair_deadline_ms > ?1",
+        now_ms,
+    )?;
+    let f_purge = min_future_i64(
+        r,
+        "SELECT MIN(next_retry_at) FROM pending_cloud_purges WHERE next_retry_at > ?1",
+        now_ms,
+    )?;
+
+    let next_future_ms = [f_init, f_repair, f_purge].into_iter().flatten().min();
+    Ok(CloudAlarmDeadlines {
+        has_due,
+        next_future_ms,
+    })
+}
+
+/// Queries split due (`<= now_ms`) and future (`> now_ms`) deadlines for `cloud_idempotency_keys`
+/// (scheduled on `SweepGc`).
+pub fn inspect_cloud_idempotency_deadlines(
+    r: &dyn MetaRead,
+    now_ms: i64,
+) -> Result<CloudAlarmDeadlines> {
+    let has_due = r.exists(
+        "SELECT 1 FROM cloud_idempotency_keys WHERE expires_at <= ?1 LIMIT 1",
+        sql_params!(now_ms),
+    )?;
+    let next_future_ms = min_future_i64(
+        r,
+        "SELECT MIN(expires_at) FROM cloud_idempotency_keys WHERE expires_at > ?1",
+        now_ms,
+    )?;
+    Ok(CloudAlarmDeadlines {
+        has_due,
+        next_future_ms,
+    })
+}
+
+/// Computes `followup_alarm_ms` after a `CloudMaintenance` commit (`RFC-010` §4.1.3):
+/// covers remaining due work (`now_ms + 5_000`) and `MIN(future deadlines)`.
+pub fn compute_cloud_followup_alarm_ms(r: &dyn MetaRead, now_ms: i64) -> Result<Option<i64>> {
+    let d = inspect_cloud_maintenance_deadlines(r, now_ms)?;
+    let mut next = d.next_future_ms;
+    if d.has_due {
+        let due_retry = now_ms.saturating_add(CLOUD_MAINT_FOLLOWUP_DUE_MS);
+        next = Some(next.map_or(due_retry, |f| f.min(due_retry)));
+    }
+    Ok(next)
+}
+
+// ============================================================================
+// Permanent `cloud_memory_saves` Dedup, Hourly Rate, & Archival Cap
+// ============================================================================
+
+pub fn get_cloud_memory_save(
+    r: &dyn MetaRead,
+    conversation_id: &str,
+    task_id: &str,
+) -> Result<Option<CloudMemorySaveRow>> {
+    r.query_opt_map(
+        &format!(
+            "SELECT {} FROM {} WHERE conversation_id = ?1 AND task_id = ?2",
+            CloudMemorySaveRow::COLS,
+            CloudMemorySaveRow::TABLE,
+        ),
+        sql_params!(conversation_id, task_id),
+        CloudMemorySaveRow::from_row,
+    )
+}
+
+pub fn insert_cloud_memory_save(tx: &mut dyn MetaTx, row: &CloudMemorySaveRow) -> Result<()> {
+    row.insert(tx)
+}
+
+/// Counts cloud memory saves created by `conversation_id` at `created_at >= since_ms`
+/// (e.g., `since_ms = now_ms - CLOUD_MEMORY_RATE_WINDOW_MS` for the `<= 10/hr` rate cap).
+pub fn count_cloud_memory_saves_since(
+    r: &dyn MetaRead,
+    conversation_id: &str,
+    since_ms: i64,
+) -> Result<i64> {
+    r.query_count(
+        "SELECT COUNT(*) FROM cloud_memory_saves \
+         WHERE conversation_id = ?1 AND created_at >= ?2",
+        sql_params!(conversation_id, since_ms),
+    )
+}
+
+/// Counts live cloud-origin archival memory notes by joining `cloud_memory_saves.note_id` against
+/// `memory_notes` (`deleted_at IS NULL AND tier = 'archival'`), remaining immune to owner edits
+/// overwriting `memory_notes.provenance` or `memory_notes.node_id` (`RFC-010` §4.3.3).
+pub fn count_live_cloud_archival_notes(r: &dyn MetaRead) -> Result<usize> {
+    let n = r.query_count(
+        "SELECT COUNT(*) \
+         FROM cloud_memory_saves cms \
+         JOIN memory_notes mn ON mn.id = cms.note_id \
+         WHERE mn.deleted_at IS NULL AND mn.tier = 'archival'",
+        &[],
+    )?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+// ============================================================================
+// Bounded Sweep of Expired `cloud_idempotency_keys`
+// ============================================================================
+
+/// Deletes up to `limit` expired `cloud_idempotency_keys` (`expires_at <= now_ms`) and reports
+/// `has_more` (`RFC-010` §4.1.3 item 4, default `CLOUD_IDEMPOTENCY_SWEEP_LIMIT = 128`).
+pub fn sweep_expired_cloud_idempotency_keys(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+    limit: usize,
+) -> Result<BoundedSweepResult> {
+    let lim = limit.max(1);
+    let fetch_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
+    let rows = tx.query(
+        "SELECT scope, key FROM cloud_idempotency_keys \
+         WHERE expires_at <= ?1 \
+         ORDER BY expires_at ASC, scope ASC, key ASC \
+         LIMIT ?2",
+        sql_params!(now_ms, fetch_lim),
+    )?;
+    let has_more = rows.len() > lim;
+    let take_n = rows.len().min(lim);
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(take_n);
+    for row in rows.into_iter().take(take_n) {
+        pairs.push((row.get_str(0)?.to_owned(), row.get_str(1)?.to_owned()));
+    }
+
+    let mut deleted = 0usize;
+    for chunk in chunk_params(&pairs, 0, 2) {
+        let mut conds = Vec::with_capacity(chunk.len());
+        let mut params = Vec::with_capacity(chunk.len() * 2);
+        for (i, (scope, key)) in chunk.iter().enumerate() {
+            let p1 = i * 2 + 1;
+            let p2 = p1 + 1;
+            conds.push(format!("(scope = ?{p1} AND key = ?{p2})"));
+            params.push(SqlVal::Text(scope.clone()));
+            params.push(SqlVal::Text(key.clone()));
+        }
+        assert_bind_limit(&params)?;
+        let sql = format!(
+            "DELETE FROM cloud_idempotency_keys WHERE {}",
+            conds.join(" OR ")
+        );
+        deleted += tx.execute(&sql, &params)?;
+    }
+
+    Ok(BoundedSweepResult {
+        count: deleted,
+        has_more,
+    })
+}

@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{self, ObjectIntentRow, SegmentRow, TailChunkRow, TailLineInput};
+use crate::catalog::{
+    self, CLOUD_NODE_ID, CloudLifecycleState, ObjectIntentRow, SegmentRow, TailChunkRow,
+    TailLineInput,
+};
 use crate::fold::{
     self, ExtractedLine, FoldState, TailLineFacts, encode_tail_facts, extract_line,
     fold_herder_lines, fold_session_lines_with_prices,
@@ -118,6 +121,27 @@ pub struct BatchResponse {
     pub streams: BTreeMap<String, StreamLength>,
     #[serde(default)]
     pub missing_blobs: Vec<String>,
+    /// Additive stream keys tombstoned during a `CloudConv` ingest (`RFC-010` §4.1.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_streams: Vec<String>,
+}
+
+/// Authenticated identity of a Cloud Conversation DO caller (`RFC-010` §4.1.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudIngestCaller {
+    pub conversation_id: String,
+    pub session_id: String,
+    pub archive_epoch: i64,
+}
+
+/// Caller identity enforced symmetrically in both prepare and commit (`RFC-010` §4.1.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IngestCaller {
+    #[default]
+    PhysicalNode,
+    CloudConv(CloudIngestCaller),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +217,8 @@ fn default_true() -> bool {
 pub struct StreamHeadPlan {
     pub id: i64,
     pub kind: String,
+    #[serde(default)]
+    pub device: String,
     pub length: i64,
     pub sealed_len: i64,
     pub line_count: i64,
@@ -210,6 +236,10 @@ pub struct IngestStreamPlan {
     pub queried_overlap_start: u64,
     #[serde(default)]
     pub queried_overlap_end: u64,
+    /// Authoritatively `true` when the queried `session:<sid>` is owned by a `cloud_conversations`
+    /// row (even before the first stream row is inserted) or has `streams.node_id == "__cloud__"`.
+    #[serde(default)]
+    pub cloud_owned: bool,
 }
 
 /// Sans-I/O Stage-1 snapshot produced by [`plan_ingest`] / [`plan_ingest_queries`] from `MetaRead`.
@@ -231,8 +261,19 @@ pub enum PrepareOutcome {
 pub enum CommitOutcome {
     Committed(BatchResponse),
     Reprepare,
-    Conflict { key: String, length: u64 },
-    Gap { key: String, length: u64 },
+    Conflict {
+        key: String,
+        length: u64,
+    },
+    Gap {
+        key: String,
+        length: u64,
+    },
+    /// Authoritative `410 conversation_deleted` verdict (`RFC-010` §4.1.2) triggering full tx rollback.
+    ConversationDeleted {
+        conversation_id: String,
+        init_nonce: String,
+    },
 }
 
 fn parse_stream_kind(kind: &str) -> CoreResult<(PdxStreamKind, &'static str)> {
@@ -412,13 +453,22 @@ pub fn plan_ingest_queries(
         )));
     }
     let check_keys: Vec<String> = stream_queries.iter().map(|q| q.key.clone()).collect();
+    let queried_session_ids: Vec<String> = stream_queries
+        .iter()
+        .filter_map(|q| q.key.strip_prefix("session:").map(str::to_owned))
+        .collect();
 
     let deleted_keys = catalog::filter_deleted_streams(r, &check_keys)?;
+    let cloud_session_ids = catalog::filter_cloud_owned_sessions(r, &queried_session_ids)?;
     let mut streams = BTreeMap::new();
     for q in stream_queries {
         if deleted_keys.contains(&q.key) || streams.contains_key(&q.key) {
             continue;
         }
+        let session_cloud_owned = q
+            .key
+            .strip_prefix("session:")
+            .is_some_and(|sid| cloud_session_ids.contains(sid));
         let row = catalog::get_stream_by_key(r, &q.key)?;
         let snap = match row {
             Some(sr) => {
@@ -582,10 +632,12 @@ pub fn plan_ingest_queries(
                         None
                     };
 
+                let cloud_owned = session_cloud_owned || sr.device == CLOUD_NODE_ID;
                 IngestStreamPlan {
                     stream: Some(StreamHeadPlan {
                         id: sr.id,
                         kind: sr.kind,
+                        device: sr.device,
                         length: sr.length,
                         sealed_len: sr.sealed_len,
                         line_count: sr.line_count,
@@ -595,9 +647,13 @@ pub fn plan_ingest_queries(
                     covering_segments,
                     queried_overlap_start,
                     queried_overlap_end,
+                    cloud_owned,
                 }
             }
-            None => IngestStreamPlan::default(),
+            None => IngestStreamPlan {
+                cloud_owned: session_cloud_owned,
+                ..IngestStreamPlan::default()
+            },
         };
         streams.insert(q.key.clone(), snap);
     }
@@ -672,21 +728,49 @@ struct Phase1StreamState {
 }
 
 /// Stage 2 (`execute_ingest`, pure `Objects` + CPU, zero `Meta`, consuming `batch` by value):
-///
-/// Runs in two ordered phases (`RFC-009` §6.1 `4A.1`/`4A.2`/`4A.3`/`4A.4`):
-/// - **Phase 1 (Inline streams):** Validates syntax/caps/gaps/overlaps, extracts inline lines,
-///   verifies exact serialized JSON size of `CommitBatchRpc` (`<= 3 MiB`) BEFORE uploading any
-///   inline `tail/` `.pjl` objects, registers intents via async `&self` [`IntentSink`] BEFORE
-///   uploading, appends every `tail/` key to `staged_intent_keys`, and drops inline `lines` (`-8 MiB`).
-/// - **Phase 2 (Single staged line):** Runs 0-B `head_size` pre-check, streams the single staged
-///   object into a single exact-capacity `Vec<u8>` verifying SHA-256 + canonical `\n` + UTF-8,
-///   verifies any sealed overlap (deriving exact footer `base_seq`), extracts line facts, checks
-///   `inline_commit_bytes + staged_extracted_bytes <= 3 MiB` BEFORE registering/uploading the
-///   staged `tail/` `.pjl`, streams `&raw` through `StreamingPjlWriter`, and drops `raw`.
+/// defaults to [`IngestCaller::PhysicalNode`]. See [`execute_ingest_for_caller`] for Cloud callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_ingest<O, I>(
     cfg: &EngineConfig,
     uid: &str,
+    plan: &IngestPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: Batch,
+    on_intents: &I,
+    permit: Option<&mut MemPermit>,
+) -> CoreResult<PrepareOutcome>
+where
+    O: Objects,
+    I: IntentSink,
+{
+    execute_ingest_for_caller(
+        cfg,
+        uid,
+        &IngestCaller::PhysicalNode,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        batch,
+        on_intents,
+        permit,
+    )
+    .await
+}
+
+/// Stage 2 (`execute_ingest_for_caller`, pure `Objects` + CPU, zero `Meta`, consuming `batch` by value):
+/// enforces bidirectional caller ownership (`RFC-010` §4.1.2) BEFORE gap/kind/overlap checks,
+/// returning [`PrepareOutcome::Conflict`] for physical-node ownership conflicts and
+/// [`CoreError::Forbidden`] for unauthorized Cloud caller targets.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_ingest_for_caller<O, I>(
+    cfg: &EngineConfig,
+    uid: &str,
+    caller: &IngestCaller,
     plan: &IngestPlan,
     objs: &O,
     codec: &dyn ZstdCodec,
@@ -739,6 +823,16 @@ where
     // Phase 1: Validate heads/overlaps & extract ALL inline streams before any R2 upload.
     // =========================================================================
     for (s, (stream_kind, name)) in batch.streams.into_iter().zip(parsed_kinds) {
+        if let IngestCaller::CloudConv(cloud) = caller {
+            let expected_key = gc::session_stream_key(&cloud.session_id);
+            if s.kind != "session" || s.key != expected_key {
+                return Err(CoreError::Forbidden(format!(
+                    "cloud caller for {} cannot write stream {} (kind {})",
+                    cloud.conversation_id, s.key, s.kind
+                )));
+            }
+        }
+
         if plan.deleted_keys.contains(&s.key) {
             let wire_total = s.total_wire_bytes();
             let mut raw_wire_lens: Vec<u64> = s.lines.iter().map(|l| l.len() as u64 + 1).collect();
@@ -774,6 +868,40 @@ where
         }
 
         let snap = plan.streams.get(&s.key).unwrap_or(&empty_snap);
+
+        // RFC-010 §4.1.2 symmetric prepare ownership guard (BEFORE gap/kind/overlap checks!).
+        match caller {
+            IngestCaller::PhysicalNode => {
+                let is_cloud_stream = snap.cloud_owned
+                    || snap
+                        .stream
+                        .as_ref()
+                        .is_some_and(|st| st.device == CLOUD_NODE_ID);
+                if is_cloud_stream {
+                    let cur_len = snap
+                        .stream
+                        .as_ref()
+                        .map(|st| u64::try_from(st.length).unwrap_or(0))
+                        .unwrap_or(0);
+                    return Ok(PrepareOutcome::Conflict {
+                        key: s.key,
+                        length: cur_len,
+                    });
+                }
+            }
+            IngestCaller::CloudConv(_) => {
+                if let Some(existing) = &snap.stream
+                    && !existing.device.is_empty()
+                    && existing.device != CLOUD_NODE_ID
+                {
+                    return Err(CoreError::Forbidden(format!(
+                        "cloud caller cannot write physical-node stream {}",
+                        s.key
+                    )));
+                }
+            }
+        }
+
         let has_lines = s.has_any_lines();
         let inline_wire_total: u64 = s.lines.iter().map(|l| l.len() as u64 + 1).sum();
         let inline_end_off = s
@@ -1393,11 +1521,42 @@ pub async fn prepare_batch(
     prepare_batch_with_permit(cfg, uid, meta, objs, codec, clock, id_gen, batch, None).await
 }
 
-/// Native convenience wrapper forwarding an active [`MemPermit`] into [`execute_ingest`].
+/// Native convenience wrapper forwarding an active [`MemPermit`] into [`execute_ingest`]
+/// (`IngestCaller::PhysicalNode`).
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_batch_with_permit(
     cfg: &EngineConfig,
     uid: &str,
+    meta: &impl Meta,
+    objs: &impl Objects,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: Batch,
+    permit: Option<&mut MemPermit>,
+) -> CoreResult<PrepareOutcome> {
+    prepare_batch_for_caller(
+        cfg,
+        uid,
+        &IngestCaller::PhysicalNode,
+        meta,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        batch,
+        permit,
+    )
+    .await
+}
+
+/// Native convenience wrapper forwarding both [`IngestCaller`] and [`MemPermit`] into
+/// [`execute_ingest_for_caller`].
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_batch_for_caller(
+    cfg: &EngineConfig,
+    uid: &str,
+    caller: &IngestCaller,
     meta: &impl Meta,
     objs: &impl Objects,
     codec: &dyn ZstdCodec,
@@ -1411,9 +1570,10 @@ pub async fn prepare_batch_with_permit(
         .read(|r| Ok(plan_ingest(r, &batch)?))
         .map_err(|e| e.downcast::<CoreError>().unwrap_or_else(CoreError::Internal))?;
     let intent_sink = MetaIntentSink(meta);
-    execute_ingest(
+    execute_ingest_for_caller(
         cfg,
         uid,
+        caller,
         &plan,
         objs,
         codec,
@@ -1538,12 +1698,8 @@ fn verify_tail_overlap(
     Ok(Ok(new_start_idx))
 }
 
-/// Phase 2 (`commit_batch`): strictly synchronous inside an open `Meta::tx`.
-///
-/// **IMPORTANT:** If `commit_batch` returns `Ok(CommitOutcome::Conflict { .. })` or
-/// `Ok(CommitOutcome::Gap { .. })`, the caller MUST roll back the `Meta::tx` (see
-/// [`commit_batch_tx`]) so zero partial writes from earlier streams/documents persist!
-/// On `Ok(CommitOutcome::Reprepare)`, zero mutations have been performed.
+/// Phase 2 (`commit_batch`): strictly synchronous inside an open `Meta::tx`, defaulting to
+/// [`IngestCaller::PhysicalNode`]. See [`commit_batch_for_caller`] for Cloud callers.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_batch(
     tx: &mut dyn MetaTx,
@@ -1555,6 +1711,96 @@ pub fn commit_batch(
     codec: &dyn ZstdCodec,
     prepared: &PreparedBatch,
 ) -> CoreResult<CommitOutcome> {
+    commit_batch_for_caller(
+        tx,
+        cfg,
+        uid,
+        device,
+        &IngestCaller::PhysicalNode,
+        now_ms,
+        prices,
+        codec,
+        prepared,
+    )
+}
+
+/// Phase 2 (`commit_batch_for_caller`): strictly synchronous inside an open `Meta::tx`, enforcing
+/// bidirectional stream ownership (`RFC-010` §4.1.2).
+///
+/// **IMPORTANT:** If `commit_batch_for_caller` returns any non-[`CommitOutcome::Committed`] outcome
+/// (`Conflict`, `Gap`, `Reprepare`, `ConversationDeleted`) or `Err`, the caller MUST roll back the
+/// entire `Meta::tx` (see [`commit_batch_tx_for_caller`]) so zero partial writes persist.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_batch_for_caller(
+    tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
+    device: &str,
+    caller: &IngestCaller,
+    now_ms: i64,
+    prices: &PriceTable,
+    codec: &dyn ZstdCodec,
+    prepared: &PreparedBatch,
+) -> CoreResult<CommitOutcome> {
+    // 0. Bidirectional caller ownership pre-check BEFORE `dead.contains`, overlap verification,
+    //    or `object_intents` consumption (`RFC-010` §4.1.2).
+    let effective_device: &str = match caller {
+        IngestCaller::PhysicalNode => {
+            if device == CLOUD_NODE_ID {
+                return Err(CoreError::Forbidden(
+                    "physical node caller cannot use reserved __cloud__ device id".to_owned(),
+                ));
+            }
+            device
+        }
+        IngestCaller::CloudConv(cloud) => {
+            if let Some(del) = catalog::get_deleted_cloud_conversation(tx, &cloud.conversation_id)?
+            {
+                return Ok(CommitOutcome::ConversationDeleted {
+                    conversation_id: del.conversation_id,
+                    init_nonce: del.init_nonce,
+                });
+            }
+            let Some(conv) = catalog::get_cloud_conversation(tx, &cloud.conversation_id)? else {
+                return Err(CoreError::NotFound(format!(
+                    "cloud conversation {} not found",
+                    cloud.conversation_id
+                )));
+            };
+            match conv.lifecycle_state {
+                CloudLifecycleState::Deleting => {
+                    return Ok(CommitOutcome::ConversationDeleted {
+                        conversation_id: conv.id,
+                        init_nonce: conv.init_nonce,
+                    });
+                }
+                CloudLifecycleState::Sealed => {
+                    return Err(CoreError::ConversationSealed(format!(
+                        "cloud conversation {} is sealed",
+                        conv.id
+                    )));
+                }
+                CloudLifecycleState::Initializing | CloudLifecycleState::Active => {}
+            }
+            if conv.session_id != cloud.session_id || conv.archive_epoch != cloud.archive_epoch {
+                return Err(CoreError::StaleArchiveEpoch(format!(
+                    "cloud conversation {} expects session={} epoch={}, got session={} epoch={}",
+                    conv.id, conv.session_id, conv.archive_epoch, cloud.session_id, cloud.archive_epoch
+                )));
+            }
+            let expected_key = gc::session_stream_key(&cloud.session_id);
+            for stream in &prepared.streams {
+                if stream.kind_str != "session" || stream.key != expected_key {
+                    return Err(CoreError::Forbidden(format!(
+                        "cloud caller for {} cannot write stream {} (kind {})",
+                        cloud.conversation_id, stream.key, stream.kind_str
+                    )));
+                }
+            }
+            CLOUD_NODE_ID
+        }
+    };
+
     // 1. Load tombstones (read-only) and verify ALL sealed-overlap preconditions BEFORE mutating
     // object_intents or any stream/catalog rows (guarantees 0 mutations on `Reprepare`).
     let all_tombstone_keys: Vec<String> =
@@ -1631,19 +1877,50 @@ pub fn commit_batch(
     for stream in &prepared.streams {
         if dead.contains(&stream.key) {
             retire_chunk_objects(&stream.chunks, &mut retired_unused);
-            response
-                .streams
-                .entry(stream.key.clone())
-                .and_modify(|sl| sl.length = sl.length.max(stream.end_off))
-                .or_insert(StreamLength {
-                    length: stream.end_off,
-                });
+            match caller {
+                IngestCaller::PhysicalNode => {
+                    response
+                        .streams
+                        .entry(stream.key.clone())
+                        .and_modify(|sl| sl.length = sl.length.max(stream.end_off))
+                        .or_insert(StreamLength {
+                            length: stream.end_off,
+                        });
+                }
+                IngestCaller::CloudConv(_) => {
+                    if !response.deleted_streams.contains(&stream.key) {
+                        response.deleted_streams.push(stream.key.clone());
+                    }
+                }
+            }
             continue;
         }
 
         let existing = catalog::get_stream_by_key(tx, &stream.key)?;
         let (sr, mut fold, meta_changed) = match existing {
             Some(row) => {
+                // RFC-010 §4.1.2 authoritative ownership guard BEFORE kind/gap/overlap checks.
+                match caller {
+                    IngestCaller::PhysicalNode => {
+                        let cloud_owned = row.device == CLOUD_NODE_ID
+                            || (stream.stream_kind == PdxStreamKind::Session
+                                && catalog::is_cloud_owned_session(tx, &stream.name)?);
+                        if cloud_owned {
+                            return Ok(CommitOutcome::Conflict {
+                                key: stream.key.clone(),
+                                length: u64::try_from(row.length).unwrap_or(0),
+                            });
+                        }
+                    }
+                    IngestCaller::CloudConv(_) => {
+                        if row.device != CLOUD_NODE_ID {
+                            return Err(CoreError::Forbidden(format!(
+                                "cloud caller cannot write physical-node stream {}",
+                                stream.key
+                            )));
+                        }
+                    }
+                }
                 if row.kind != stream.kind_str {
                     return Err(CoreError::BadRequest(format!(
                         "stream {} is a {} stream",
@@ -1658,6 +1935,15 @@ pub fn commit_batch(
                 (row, fold, meta_changed)
             }
             None => {
+                if matches!(caller, IngestCaller::PhysicalNode)
+                    && stream.stream_kind == PdxStreamKind::Session
+                    && catalog::is_cloud_owned_session(tx, &stream.name)?
+                {
+                    return Ok(CommitOutcome::Conflict {
+                        key: stream.key.clone(),
+                        length: 0,
+                    });
+                }
                 if stream.offset > 0 {
                     return Ok(CommitOutcome::Gap {
                         key: stream.key.clone(),
@@ -1668,10 +1954,14 @@ pub fn commit_batch(
                     tx,
                     &stream.key,
                     &stream.kind_str,
-                    device,
+                    effective_device,
                     stream.meta_json.as_deref(),
                 )?;
-                let mut fold = new_fold_state(stream.stream_kind, stream.name.clone(), device.to_owned());
+                let mut fold = new_fold_state(
+                    stream.stream_kind,
+                    stream.name.clone(),
+                    effective_device.to_owned(),
+                );
                 // Create initial catalog row (`sessions` or `herder_runs`)
                 match &mut fold {
                     FoldState::Session(sf) => {
@@ -1920,7 +2210,7 @@ pub fn commit_batch(
                 tx,
                 sr.id,
                 &stream.name,
-                device,
+                effective_device,
                 stream.goal_md.as_deref(),
                 stream.plan_md.as_deref(),
             )?;
@@ -1964,9 +2254,8 @@ impl std::fmt::Display for RollbackOutcome {
 
 impl std::error::Error for RollbackOutcome {}
 
-/// Executes [`commit_batch`] inside `meta.tx`, guaranteeing full transaction rollback whenever
-/// `Conflict`, `Gap`, `Reprepare`, or any `CoreError` occurs so zero partial rows persist across
-/// streams, `documents`, `search_hot`, or `object_intents`.
+/// Executes [`commit_batch`] inside `meta.tx` for [`IngestCaller::PhysicalNode`], guaranteeing
+/// full transaction rollback on any non-`Committed` outcome or `CoreError`.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_batch_tx(
     meta: &impl Meta,
@@ -1978,8 +2267,37 @@ pub fn commit_batch_tx(
     codec: &dyn ZstdCodec,
     prepared: &PreparedBatch,
 ) -> CoreResult<CommitOutcome> {
+    commit_batch_tx_for_caller(
+        meta,
+        cfg,
+        uid,
+        device,
+        &IngestCaller::PhysicalNode,
+        now_ms,
+        prices,
+        codec,
+        prepared,
+    )
+}
+
+/// Executes [`commit_batch_for_caller`] inside `meta.tx`, guaranteeing full transaction rollback
+/// whenever `Conflict`, `Gap`, `Reprepare`, `ConversationDeleted`, or any `CoreError` occurs so
+/// zero partial rows persist across streams, `search_hot`, or `object_intents`.
+#[allow(clippy::too_many_arguments)]
+pub fn commit_batch_tx_for_caller(
+    meta: &impl Meta,
+    cfg: &EngineConfig,
+    uid: &str,
+    device: &str,
+    caller: &IngestCaller,
+    now_ms: i64,
+    prices: &PriceTable,
+    codec: &dyn ZstdCodec,
+    prepared: &PreparedBatch,
+) -> CoreResult<CommitOutcome> {
     let res = meta.tx(|tx| {
-        match commit_batch(tx, cfg, uid, device, now_ms, prices, codec, prepared) {
+        match commit_batch_for_caller(tx, cfg, uid, device, caller, now_ms, prices, codec, prepared)
+        {
             Ok(outcome @ CommitOutcome::Committed(_)) => Ok(outcome),
             Ok(rollback) => Err(anyhow::Error::new(RollbackOutcome::Outcome(rollback))),
             Err(e) => Err(anyhow::Error::new(RollbackOutcome::Error(e))),

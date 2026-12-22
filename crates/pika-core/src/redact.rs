@@ -17,6 +17,10 @@ use edge_store::redact::json::{
 };
 
 const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
+/// Conservative JSON stub emitted when a line cannot be safely parsed as a JSON object while
+/// memory omission is active (`RFC-010` §4.3.3 item 5).
+pub const OMITTED_MEMORY_LINE_STR: &str = r#"{"omitted":"memory"}"#;
+pub const OMITTED_MEMORY_LINE_JSON: &[u8] = OMITTED_MEMORY_LINE_STR.as_bytes();
 use crate::fold::{CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, is_memory_tool};
 use crate::read_pin::{OMITTED_RESULT, OMITTED_SECTION};
 use crate::{CoreError, CoreResult};
@@ -98,7 +102,11 @@ pub fn scrub_content(value: &mut Value) -> CoreResult<()> {
 
 // ---- Pure zero-Write `PikaOmitMemoryHook` -------------------------------------------------------------------
 
-fn nested_calls_slice_has_memory(s: &str, nc_start: usize) -> bool {
+fn nested_calls_slice_has_memory(
+    s: &str,
+    nc_start: usize,
+    memory_calls: &BTreeSet<String>,
+) -> bool {
     let mut found = false;
     for_each_obj_field(s, nc_start, |key, v_start, _v_end| {
         if key != "calls" || s.as_bytes().get(v_start) != Some(&b'[') {
@@ -115,6 +123,13 @@ fn nested_calls_slice_has_memory(s: &str, nc_start: usize) -> bool {
                         if ck == "name"
                             && let Some(name) = decode_small_json_string(s, cs, ce, 128)
                             && is_memory_tool(&name)
+                        {
+                            found = true;
+                            return false;
+                        }
+                        if ck == "id"
+                            && let Some(id) = decode_small_json_string(s, cs, ce, 256)
+                            && memory_calls.contains(&id)
                         {
                             found = true;
                             return false;
@@ -169,16 +184,22 @@ fn peek_section_memory_span(s: &str, obj_start: usize) -> Option<(usize, usize)>
     span
 }
 
-fn classify_message_state(s: &str, msg_start: usize) -> PikaObjState {
+fn classify_message_state(
+    s: &str,
+    msg_start: usize,
+    memory_calls: &BTreeSet<String>,
+) -> PikaObjState {
     let mut role: Option<String> = None;
     let mut tool_name: Option<String> = None;
+    let mut tool_call_id: Option<String> = None;
     let mut nested_mem = false;
     for_each_obj_field(s, msg_start, |k, vs, ve| {
         match k {
             "role" => role = decode_small_json_string(s, vs, ve, 32),
             "toolName" => tool_name = decode_small_json_string(s, vs, ve, 128),
+            "toolCallId" => tool_call_id = decode_small_json_string(s, vs, ve, 256),
             "nestedCalls" if s.as_bytes().get(vs) == Some(&b'{') => {
-                if nested_calls_slice_has_memory(s, vs) {
+                if nested_calls_slice_has_memory(s, vs, memory_calls) {
                     nested_mem = true;
                 }
             }
@@ -186,7 +207,7 @@ fn classify_message_state(s: &str, msg_start: usize) -> PikaObjState {
                 for_each_obj_field(s, vs, |dk, dvs, _dve| {
                     if dk == "nestedCalls"
                         && s.as_bytes().get(dvs) == Some(&b'{')
-                        && nested_calls_slice_has_memory(s, dvs)
+                        && nested_calls_slice_has_memory(s, dvs, memory_calls)
                     {
                         nested_mem = true;
                         return false;
@@ -203,7 +224,13 @@ fn classify_message_state(s: &str, msg_start: usize) -> PikaObjState {
             section_mem_span: peek_section_memory_span(s, msg_start),
         },
         Some("assistant") => PikaObjState::MessageAssistant,
-        Some("toolResult") if tool_name.as_deref().is_some_and(is_memory_tool) || nested_mem => {
+        Some("toolResult")
+            if tool_name.as_deref().is_some_and(is_memory_tool)
+                || tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| memory_calls.contains(id))
+                || nested_mem =>
+        {
             PikaObjState::MessageToolResultOmit { saw_content: false }
         }
         _ => PikaObjState::None,
@@ -245,13 +272,23 @@ fn is_omitted_assistant_tool_call(
     is_tc && is_mem
 }
 
-fn is_memory_nested_call(s: &str, call_start: usize) -> bool {
+fn is_memory_nested_call(s: &str, call_start: usize, memory_calls: &BTreeSet<String>) -> bool {
     let mut is_mem = false;
     for_each_obj_field(s, call_start, |k, vs, ve| {
-        if k == "name" {
-            is_mem = decode_small_json_string(s, vs, ve, 128)
+        if k == "name"
+            && decode_small_json_string(s, vs, ve, 128)
                 .as_deref()
-                .is_some_and(is_memory_tool);
+                .is_some_and(is_memory_tool)
+        {
+            is_mem = true;
+            return false;
+        }
+        if k == "id"
+            && decode_small_json_string(s, vs, ve, 256)
+                .as_deref()
+                .is_some_and(|id| memory_calls.contains(id))
+        {
+            is_mem = true;
             return false;
         }
         true
@@ -359,6 +396,14 @@ impl JsonStreamHook for OwnedPikaOmitMemoryHook {
     ) -> Option<Cow<'static, [u8]>> {
         PikaOmitMemoryHook::new(&self.memory_calls).on_object_end(state, first_field)
     }
+
+    fn on_invalid_json(&self, line: &str) -> Option<Cow<'static, [u8]>> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_invalid_json(line)
+    }
+
+    fn on_non_object_root(&self, line: &str) -> Option<Cow<'static, [u8]>> {
+        PikaOmitMemoryHook::new(&self.memory_calls).on_non_object_root(line)
+    }
 }
 
 impl JsonStreamHook for PikaOmitMemoryHook<'_> {
@@ -416,7 +461,7 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                 }
             }
             PikaObjState::NestedCallsArray => {
-                if is_obj && is_memory_nested_call(s, elem_start) {
+                if is_obj && is_memory_nested_call(s, elem_start, self.memory_calls) {
                     ArrayElementAction::Recurse(PikaObjState::OmitCallObj {
                         keep: &["id", "name", "status", "durationMs"],
                         seen_mask: 0,
@@ -473,7 +518,7 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                 FieldAction::Recurse {
                     replace_sub: None,
                     content_mode: true,
-                    child_state: classify_message_state(s, val_start),
+                    child_state: classify_message_state(s, val_start, self.memory_calls),
                 }
             }
             PikaObjState::MessageAssistant if key == "content" && val_first == Some(b'[') => {
@@ -627,6 +672,14 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
             _ => None,
         }
     }
+
+    fn on_invalid_json(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+        Some(Cow::Borrowed(OMITTED_MEMORY_LINE_JSON))
+    }
+
+    fn on_non_object_root(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+        Some(Cow::Borrowed(OMITTED_MEMORY_LINE_JSON))
+    }
 }
 
 /// Per-container state machine for [`HerderEventHook`] (`RFC-009` §6.1 `4A.5`).
@@ -709,6 +762,7 @@ impl JsonStreamHook for HerderEventHook {
 
 /// Applies ONLY [`PikaOmitMemoryHook`] + lone-surrogate normalization to `line` without scrubbing
 /// secrets (used by Owner `?omit_memory=1` so Owner credentials are never silently redacted).
+/// Malformed or non-object JSON lines fail closed to [`OMITTED_MEMORY_LINE_STR`].
 pub fn omit_memory_line_streaming<W: Write>(
     line: &str,
     memory_calls: &BTreeSet<String>,
@@ -716,6 +770,45 @@ pub fn omit_memory_line_streaming<W: Write>(
 ) -> CoreResult<()> {
     let hook = PikaOmitMemoryHook::new(memory_calls);
     apply_json_hook_only_streaming(line, &hook, out).map_err(CoreError::from)
+}
+
+/// Produces a bounded `<= max_bytes` UTF-8 preview string with uniform [`PikaOmitMemoryHook`]
+/// memory omission (`RFC-010` §4.3.3 item 5). When `scope` is `Some`, also applies secret
+/// scrubbing (`Public` / `Agent` scope); when `scope` is `None`, runs `hook_only` (Owner
+/// `?omit_memory=1` `> 8,192`-token previews). Malformed or non-object lines fail closed to
+/// [`OMITTED_MEMORY_LINE_STR`] instead of leaking raw memory content.
+pub fn omit_memory_preview_bounded(
+    text: &str,
+    memory_calls: &BTreeSet<String>,
+    scope: Option<&PikaScope<'_>>,
+    max_bytes: usize,
+) -> CoreResult<String> {
+    let hook = PikaOmitMemoryHook::new(memory_calls);
+    let mut cursor = match scope {
+        Some(sc) => sc.new_json_scrub_cursor(text, &hook, true)?,
+        None => JsonScrubCursor::new_hook_only(text, &hook).map_err(CoreError::from)?,
+    };
+    let mut preview_bytes = Vec::with_capacity(max_bytes.min(text.len().max(OMITTED_MEMORY_LINE_JSON.len())));
+    while preview_bytes.len() < max_bytes {
+        let want = (max_bytes - preview_bytes.len()).max(4096);
+        let chunk_opt = match scope {
+            Some(sc) => sc.next_json_scrub_chunk(&mut cursor, text, &hook, want)?,
+            None => cursor
+                .next_chunk_hook_only(text, &hook, want)
+                .map_err(CoreError::from)?,
+        };
+        let Some(chunk) = chunk_opt else {
+            break;
+        };
+        let take = chunk.len().min(max_bytes - preview_bytes.len());
+        preview_bytes.extend_from_slice(&chunk[..take]);
+    }
+    let valid_len = match std::str::from_utf8(&preview_bytes) {
+        Ok(s) => s.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    preview_bytes.truncate(valid_len);
+    String::from_utf8(preview_bytes).map_err(|e| CoreError::Internal(e.into()))
 }
 
 // ---- `PikaScope` newtype ------------------------------------------------------------------------------------
@@ -996,12 +1089,13 @@ mod tests {
         assert!(!content.contains("MEM_TEXT_12345"));
         assert!(content.contains(secret), "owner secret must be preserved in hook_only mode");
 
-        // 2. Invalid JSON with secret > 256 KiB: emitted as quoted string verbatim, no secret scrubbing
+        // 2. Invalid JSON with > 256 KiB payload: fails closed to conservative omitted stub
+        //    (`RFC-010` §4.3.3 item 5) so malformed lines can never leak memory content.
         let raw_non_json = format!("not json {big_pad} {secret}");
         let mut out2 = Vec::new();
         omit_memory_line_streaming(&raw_non_json, &mem_calls, &mut out2).unwrap();
         let v2: Value = serde_json::from_slice(&out2).unwrap();
-        assert_eq!(v2.as_str().unwrap(), raw_non_json);
+        assert_eq!(v2, serde_json::json!({"omitted": "memory"}));
     }
 
     #[test]
@@ -1182,14 +1276,12 @@ mod tests {
             let streamed_val: Value = serde_json::from_str(&streamed).unwrap();
 
             // Compare against in-memory Value reference (`omit_memory` + `apply_value`)
-            let expected_val: Value = match crate::util::parse_json_lenient(l) {
-                Ok(mut v) => {
-                    crate::read_pin::omit_memory(&mut v, &mem_calls);
-                    scope.apply_value(&mut v).unwrap();
-                    v
-                }
-                Err(_) => Value::String(scope.apply_text(l).unwrap().into_owned()),
+            let mut expected_val: Value = match crate::util::parse_json_lenient(l) {
+                Ok(v) => v,
+                Err(_) => Value::String(l.to_owned()),
             };
+            crate::read_pin::omit_memory(&mut expected_val, &mem_calls);
+            scope.apply_value(&mut expected_val).unwrap();
             assert_eq!(streamed_val, expected_val, "parity mismatch on line: {l}");
         }
     }

@@ -804,6 +804,24 @@ pub trait JsonStreamHook {
         state: &Self::ObjState,
         first_field: bool,
     ) -> Option<Cow<'static, [u8]>>;
+
+    /// Optional conservative replacement JSON literal emitted when the input line cannot be
+    /// safely parsed as valid JSON (malformed JSON or nesting exceeding `MAX_STACK`).
+    ///
+    /// Defaults to `None` (domain-blind plain-text quoted-string fallback). Hooks enforcing
+    /// mandatory omission (such as Pika's memory omission) override this to fail closed with a
+    /// conservative omitted stub so malformed lines can never bypass omission.
+    fn on_invalid_json(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+        None
+    }
+
+    /// Optional conservative replacement JSON literal emitted when the input line is valid JSON
+    /// whose root token is not a JSON object (`{...}`), e.g., a bare string or array.
+    ///
+    /// Defaults to `None` (normal domain-blind traversal).
+    fn on_non_object_root(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+        None
+    }
 }
 
 /// Identity hook: visits every field and array element in `content_mode = true` with no omissions.
@@ -2775,6 +2793,9 @@ pub(super) fn stream_scrub_json_line_with_hook<H: JsonStreamHook>(
 ) -> StoreResult<()> {
     let budget = VerifyBudget::new(line.len().saturating_mul(4).saturating_add(65_536));
     let Some(image_objs) = validate_and_collect_image_objs(line) else {
+        if let Some(replacement) = hook.on_invalid_json(line) {
+            return write_bytes(out, &replacement);
+        }
         // Invalid JSON fallback: stream directly into `out` without a 32-64 MiB intermediate buffer.
         let Some(known) = known else {
             return write_json_quoted(line, out);
@@ -2792,6 +2813,15 @@ pub(super) fn stream_scrub_json_line_with_hook<H: JsonStreamHook>(
         return write_bytes(out, b"\"");
     };
 
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    json_blanks(line, &mut pos);
+    if bytes.get(pos) != Some(&b'{')
+        && let Some(replacement) = hook.on_non_object_root(line)
+    {
+        return write_bytes(out, &replacement);
+    }
+
     // Pre-scan keys BEFORE emitting byte 0 so bomb/overflow lines fail closed cleanly.
     let key_plan = match known {
         Some(k) => scan_redacted_key_objects(line, hook, k, &budget)?,
@@ -2801,9 +2831,6 @@ pub(super) fn stream_scrub_json_line_with_hook<H: JsonStreamHook>(
         },
     };
 
-    let bytes = line.as_bytes();
-    let mut pos = 0usize;
-    json_blanks(line, &mut pos);
     let root_cm = hook.root_content_mode();
     let root_state = if bytes.get(pos) == Some(&b'{') {
         hook.root_state(line, pos)

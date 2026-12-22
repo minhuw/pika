@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::sql_params;
 use crate::traits::{MAX_BIND_PARAMS, MetaTx, RowCursor, SqlVal, assert_bind_limit};
@@ -11,6 +12,7 @@ use crate::traits::{MAX_BIND_PARAMS, MetaTx, RowCursor, SqlVal, assert_bind_limi
 mod macros;
 
 mod bots;
+mod cloud;
 mod ddl;
 mod nodes;
 mod schema;
@@ -19,6 +21,14 @@ mod sessions;
 mod streams;
 #[cfg(test)]
 mod tests;
+
+/// Result of a SQL-bounded GC/cleanup sweep (`RFC-010` §4.1.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoundedSweepResult {
+    pub count: usize,
+    pub has_more: bool,
+}
 
 pub use bots::{
     BotAutomationRow, BotCounts, BotNeedRow, BotRow, BotRunRow, BotWebhookDeliveryRow,
@@ -36,20 +46,56 @@ pub use bots::{
     touch_bot_automation_run, touch_bot_webhook_delivery, update_bot, update_bot_automation,
     update_bot_need, update_bot_run, update_bot_webhook, upsert_bot_need, upsert_bot_run,
 };
+pub use cloud::{
+    ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_DEFAULT_TOOLS_JSON,
+    CLOUD_DISABLED_DEFER_MS, CLOUD_IDEMPOTENCY_SCOPE_CREATE, CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
+    CLOUD_IDEMPOTENCY_TTL_MS, CLOUD_INIT_DEADLINE_MS, CLOUD_MAINT_FOLLOWUP_DUE_MS,
+    CLOUD_MAINT_MAX_EXPIRED_INIT, CLOUD_MAINT_MAX_PURGES, CLOUD_MAINT_MAX_REPAIRS,
+    CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CLOUD_NODE_ID,
+    CLOUD_PURGE_ALERT_ATTEMPTS, CLOUD_PURGE_LEASE_MS, CLOUD_PURGE_MAX_BACKOFF_MS,
+    CLOUD_REPAIR_LEASE_MS, ClaimedCloudPurge, ClaimedCloudRepair, CloudAlarmDeadlines,
+    CloudArchiveState, CloudConversationRow, CloudConversationStatus, CloudDataAccessMode,
+    CloudDisabledDeferOutcome, CloudIdempotencyKeyRow, CloudLifecycleState, CloudListCursor,
+    CloudListOptions, CloudListOrder, CloudListPage, CloudMaintenanceBegin,
+    CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback, CloudMetaUpdateOutcome,
+    CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState, CloudSealManifest,
+    CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
+    DeletedCloudConversationRow, ExpectedSealedCondition, LatchDataAccessOutcome,
+    MAX_CLOUD_ARCHIVAL_NOTES, MAX_CLOUD_CONVERSATIONS, MAX_CLOUD_LIST_LIMIT,
+    PatchCloudConversation, PatchCloudConversationOutcome, PendingCloudPurgeRow,
+    SETTING_CLOUD_FREEZE_GEN, SealCloudConversationOutcome, WithdrawnCloudSessionRow,
+    activate_cloud_conversation_tx, begin_cloud_archive_repair_tx, bump_cloud_freeze_gen,
+    cloud_maintenance_begin_tx, cloud_maintenance_commit_tx, cloud_purge_backoff_ms,
+    complete_cloud_archive_repair, compute_cloud_followup_alarm_ms, count_all_cloud_conversations,
+    count_cloud_conversations, count_cloud_memory_saves_since,
+    count_initializing_cloud_conversations, count_live_cloud_archival_notes,
+    count_pending_cloud_purges, create_cloud_conversation,
+    defer_due_cloud_maintenance_disabled_tx, delete_cloud_conversation_tx,
+    filter_cloud_owned_sessions, find_protected_cloud_session, get_cloud_conversation,
+    get_cloud_conversation_by_session_id, get_cloud_freeze_gen, get_cloud_memory_save,
+    get_deleted_cloud_conversation, get_pending_cloud_purge, get_withdrawn_cloud_session,
+    insert_cloud_memory_save,
+    insert_withdrawn_cloud_session, inspect_cloud_idempotency_deadlines,
+    inspect_cloud_maintenance_deadlines, is_cloud_owned_session, is_cloud_session_withdrawn,
+    is_tenant_cloud_empty, latch_cloud_data_access_mode, list_cloud_conversations,
+    lookup_cloud_conversation_ids_by_sessions, patch_cloud_conversation, seal_cloud_conversation,
+    set_cloud_freeze_gen, sweep_expired_cloud_idempotency_keys, update_cloud_conversation_meta,
+    upsert_pending_cloud_purge,
+};
 pub use ddl::{CATALOG_SCHEMA_SQL, NON_DERIVED_TABLES, REINDEX_CLEAR_TABLES};
 pub use nodes::{
-    JoinTicketRow, NodeRow, OwnerTokenRow, PendingNodeDeleteRow, PkceCodeRow, RateLimitRow,
-    channels_for_owner_token, check_rate_limit, claim_join_ticket, consume_rate_limit,
-    delete_node_channel, delete_node_channels_for_conn, delete_owner_token,
-    delete_pending_node_delete, delete_rate_limit, delete_relay_presence, get_join_ticket,
-    get_node_by_id, get_node_by_token_hash, get_node_channel, get_owner_token_by_hash,
-    get_rate_limit, get_relay_presence, insert_join_ticket, insert_node, insert_owner_token,
-    insert_pending_node_delete, insert_pkce_code, list_pending_node_deletes,
+    DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, JoinTicketRow, NodeRow, OwnerTokenRow,
+    PendingNodeDeleteRow, PkceCodeRow, RateLimitRow, channels_for_owner_token, check_rate_limit,
+    claim_join_ticket, consume_rate_limit, delete_node_channel, delete_node_channels_for_conn,
+    delete_owner_token, delete_pending_node_delete, delete_rate_limit, delete_relay_presence,
+    get_join_ticket, get_node_by_id, get_node_by_token_hash, get_node_channel,
+    get_owner_token_by_hash, get_rate_limit, get_relay_presence, insert_join_ticket, insert_node,
+    insert_owner_token, insert_pending_node_delete, insert_pkce_code, list_pending_node_deletes,
     list_relay_remembered, mark_relay_conn_offline, mark_relay_presence_offline,
     online_conns_for_token_hash, prune_expired_join_tickets, prune_expired_pkce_codes,
     prune_rate_limits_with_prefix, prune_relay_remembered, record_rate_limit_hit,
-    sweep_expired_archived_project_rooms, take_pkce_code, touch_owner_token, upsert_node_channel,
-    upsert_relay_presence,
+    sweep_expired_archived_project_rooms, sweep_expired_archived_project_rooms_bounded,
+    take_pkce_code, touch_owner_token, upsert_node_channel, upsert_relay_presence,
 };
 pub use schema::{
     SCHEMA_USER_VERSION, SETTING_CATALOG_REV, SETTING_DERIVED_GENERATION, SETTING_FLUSHED_HOT_SEQ,
@@ -84,15 +130,16 @@ pub use sessions::{
     upsert_stream_tool_call_assistant, upsert_stream_tool_call_result, upsert_tool_day,
 };
 pub use streams::{
-    ObjectIntentRow, PlannedTailChunk, RetiredObjectRow, SegmentRow, StreamRow,
-    TailChunkIndexProj, TailChunkRow, TailContiguityAudit, TailLineInput,
-    audit_tail_contiguity_lag, consume_unexpired_intents, delete_retired_ids,
+    DEFAULT_EXPIRE_INTENTS_LIMIT, ObjectIntentRow, PlannedTailChunk,
+    RETIRED_OBJECT_RETRY_BACKOFF_MS, RetiredObjectRow, SegmentRow, StreamRow, TailChunkIndexProj,
+    TailChunkRow, TailContiguityAudit, TailLineInput, audit_tail_contiguity_lag,
+    backoff_failed_retired_ids, consume_unexpired_intents, defer_retired_ids, delete_retired_ids,
     delete_tail_chunks_upto, estimated_tail_chunk_bytes, expire_intents_to_retired,
-    filter_deleted_streams, find_tail_chunk_covering_offset, get_stream_by_id, get_stream_by_key,
-    insert_deleted_streams, insert_object_intents, insert_retired_object, insert_segment,
-    insert_stream, insert_tail_chunk, is_stream_deleted, list_due_retired, list_segments,
-    list_segments_covering, list_segments_fallback_page, list_segments_pinned_page,
-    list_tail_chunks, list_tail_chunks_index_page,
+    expire_intents_to_retired_bounded, filter_deleted_streams, find_tail_chunk_covering_offset,
+    get_stream_by_id, get_stream_by_key, insert_deleted_streams, insert_object_intents,
+    insert_retired_object, insert_segment, insert_stream, insert_tail_chunk, is_stream_deleted,
+    list_due_retired, list_segments, list_segments_covering, list_segments_fallback_page,
+    list_segments_pinned_page, list_tail_chunks, list_tail_chunks_index_page,
     list_tail_chunks_range, max_tail_chunk_seq, plan_tail_chunk_splits, quarantine_stream,
     record_stream_seal_attempt, reset_stream_seal_attempt, update_stream_head,
     update_stream_ingest, update_stream_seal,

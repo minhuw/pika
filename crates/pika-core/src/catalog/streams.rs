@@ -12,10 +12,16 @@ use crate::util::serde_b64;
 
 use super::macros::encode_u64_checked;
 use super::{
-    PoisonJobAction, TAIL_CHUNK_SPLIT_THRESHOLD, assert_fold_bound, assert_row_bound,
-    chunk_params, dedup_strs, delete_in_chunks, placeholders, record_poison_attempt,
-    tuple_placeholders,
+    BoundedSweepResult, PoisonJobAction, TAIL_CHUNK_SPLIT_THRESHOLD, assert_fold_bound,
+    assert_row_bound, chunk_params, dedup_strs, delete_in_chunks, placeholders,
+    record_poison_attempt, tuple_placeholders,
 };
+
+/// Default bounded batch size for [`expire_intents_to_retired_bounded`] (`RFC-010` §4.1.3).
+pub const DEFAULT_EXPIRE_INTENTS_LIMIT: usize = 256;
+
+/// Fixed retry backoff (`5 min`) for failed `retired_objects` deletions (`RFC-010` §4.1.3).
+pub const RETIRED_OBJECT_RETRY_BACKOFF_MS: i64 = 300_000;
 
 pub fn estimated_tail_chunk_bytes(
     inline_bytes: Option<&[u8]>,
@@ -460,32 +466,76 @@ pub fn consume_unexpired_intents(
     Ok(true)
 }
 
-pub fn expire_intents_to_retired(
+/// Moves up to `limit` expired `object_intents` (`expires_at <= now_ms`) into `retired_objects`
+/// with `delete_after`, reporting `has_more` (`RFC-010` §4.1.3 item 4).
+pub fn expire_intents_to_retired_bounded(
     tx: &mut dyn MetaTx,
     now_ms: i64,
     delete_after: i64,
-) -> Result<usize> {
+    limit: usize,
+) -> Result<BoundedSweepResult> {
+    let lim = limit.max(1);
+    let fetch_lim = i64::try_from(lim.saturating_add(1)).unwrap_or(i64::MAX);
     let expired = tx.query(
-        "DELETE FROM object_intents WHERE expires_at <= ?1 RETURNING key, upload_id",
-        sql_params!(now_ms),
+        "SELECT key, upload_id FROM object_intents \
+         WHERE expires_at <= ?1 \
+         ORDER BY expires_at ASC, key ASC \
+         LIMIT ?2",
+        sql_params!(now_ms, fetch_lim),
     )?;
-    let count = expired.len();
-    for chunk in chunk_params(&expired, 0, 4) {
+    let has_more = expired.len() > lim;
+    let take_n = expired.len().min(lim);
+    if take_n == 0 {
+        return Ok(BoundedSweepResult {
+            count: 0,
+            has_more: false,
+        });
+    }
+
+    let mut keys: Vec<String> = Vec::with_capacity(take_n);
+    let mut rows: Vec<(String, Option<String>)> = Vec::with_capacity(take_n);
+    for row in expired.into_iter().take(take_n) {
+        let key = row.get_str(0)?.to_owned();
+        let upload_id = row.get_opt_str(1)?.map(str::to_owned);
+        keys.push(key.clone());
+        rows.push((key, upload_id));
+    }
+
+    delete_in_chunks(tx, "DELETE FROM object_intents WHERE key IN", &keys)?;
+
+    for chunk in chunk_params(&rows, 0, 4) {
         let sql = format!(
             "INSERT INTO retired_objects (key_or_prefix, upload_id, is_prefix, delete_after) VALUES {}",
             tuple_placeholders(1, chunk.len(), 4)
         );
         let mut params = Vec::with_capacity(chunk.len() * 4);
-        for row in chunk {
-            params.push(row.get_str(0)?.into());
-            params.push(row.get_opt_str(1)?.into());
+        for (key, upload_id) in chunk {
+            params.push(SqlVal::Text(key.clone()));
+            params.push(upload_id.clone().into());
             params.push(0i64.into());
             params.push(delete_after.into());
         }
         assert_bind_limit(&params)?;
         tx.execute(&sql, &params)?;
     }
-    Ok(count)
+    Ok(BoundedSweepResult {
+        count: take_n,
+        has_more,
+    })
+}
+
+pub fn expire_intents_to_retired(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+    delete_after: i64,
+) -> Result<usize> {
+    Ok(expire_intents_to_retired_bounded(
+        tx,
+        now_ms,
+        delete_after,
+        DEFAULT_EXPIRE_INTENTS_LIMIT,
+    )?
+    .count)
 }
 
 sql_table_row! {
@@ -533,6 +583,41 @@ pub fn list_due_retired(
 
 pub fn delete_retired_ids(tx: &mut dyn MetaTx, ids: &[i64]) -> Result<usize> {
     delete_in_chunks(tx, "DELETE FROM retired_objects WHERE id IN", ids)
+}
+
+/// Advances `retired_objects.delete_after` for `ids` (chunked within `MAX_BIND_PARAMS = 90`),
+/// rotating failing rows behind subsequent due rows without schema changes (`RFC-010` §4.1.3).
+pub fn defer_retired_ids(
+    tx: &mut dyn MetaTx,
+    ids: &[i64],
+    next_delete_after: i64,
+) -> Result<usize> {
+    let mut updated = 0usize;
+    for chunk in chunk_params(ids, 1, 1) {
+        let sql = format!(
+            "UPDATE retired_objects SET delete_after = ?1 WHERE id IN ({})",
+            placeholders(2, chunk.len())
+        );
+        let mut params = Vec::with_capacity(1 + chunk.len());
+        params.push(next_delete_after.into());
+        params.extend(chunk.iter().copied().map(SqlVal::from));
+        assert_bind_limit(&params)?;
+        updated += tx.execute(&sql, &params)?;
+    }
+    Ok(updated)
+}
+
+/// Advances `retired_objects.delete_after = now_ms + 300_000` for `failed_retired_ids` (`RFC-010` §4.1.3).
+pub fn backoff_failed_retired_ids(
+    tx: &mut dyn MetaTx,
+    failed_retired_ids: &[i64],
+    now_ms: i64,
+) -> Result<usize> {
+    defer_retired_ids(
+        tx,
+        failed_retired_ids,
+        now_ms.saturating_add(RETIRED_OBJECT_RETRY_BACKOFF_MS),
+    )
 }
 
 pub fn is_stream_deleted(r: &dyn MetaRead, key: &str) -> Result<bool> {

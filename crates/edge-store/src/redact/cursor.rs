@@ -1105,6 +1105,10 @@ struct ValidJsonCursorState<S> {
 enum JsonCursorMode<S> {
     ValidJson(Box<ValidJsonCursorState<S>>),
     InvalidJson(PlainTextJsonEscapeCursor),
+    StaticLiteral {
+        bytes: Cow<'static, [u8]>,
+        pos: usize,
+    },
 }
 
 /// Non-self-referential pull-based JSON streaming redactor driving a pure zero-`Write`
@@ -1159,12 +1163,31 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
         };
 
         let Some(image_objs) = validate_and_collect_image_objs(line) else {
+            if let Some(bytes) = hook.on_invalid_json(line) {
+                return Ok(Self {
+                    mode: JsonCursorMode::StaticLiteral { bytes, pos: 0 },
+                });
+            }
             return Ok(Self {
                 mode: JsonCursorMode::InvalidJson(PlainTextJsonEscapeCursor::for_raw_line(
                     scrub_secrets,
                 )),
             });
         };
+
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        json_blanks(line, &mut pos);
+        if bytes.get(pos) != Some(&b'{')
+            && let Some(replacement) = hook.on_non_object_root(line)
+        {
+            return Ok(Self {
+                mode: JsonCursorMode::StaticLiteral {
+                    bytes: replacement,
+                    pos: 0,
+                },
+            });
+        }
 
         let budget = VerifyBudget::new(line.len().saturating_mul(4).saturating_add(65_536));
         let key_plan = match known {
@@ -1175,9 +1198,6 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
             },
         };
 
-        let bytes = line.as_bytes();
-        let mut pos = 0usize;
-        json_blanks(line, &mut pos);
         let root_cm = hook.root_content_mode();
         let root_state = if bytes.get(pos) == Some(&b'{') {
             hook.root_state(line, pos)
@@ -1243,6 +1263,16 @@ impl<H: JsonStreamHook> JsonScrubCursor<H> {
     ) -> StoreResult<Option<Vec<u8>>> {
         match &mut self.mode {
             JsonCursorMode::InvalidJson(cursor) => cursor.next_chunk_opt(line, scope, max_bytes),
+            JsonCursorMode::StaticLiteral { bytes, pos } => {
+                let max_bytes = max_bytes.max(1);
+                if *pos >= bytes.len() {
+                    return Ok(None);
+                }
+                let end = (*pos).saturating_add(max_bytes).min(bytes.len());
+                let chunk = bytes[*pos..end].to_vec();
+                *pos = end;
+                Ok(Some(chunk))
+            }
             JsonCursorMode::ValidJson(st) => st.next_chunk(line, scope, hook, max_bytes),
         }
     }
@@ -2580,5 +2610,114 @@ mod tests {
         assert_eq!(total_bytes, line.len());
         assert!(max_chunk <= 64 * 1024);
         assert!(chunks >= 384);
+    }
+
+    #[test]
+    fn json_scrub_cursor_and_stream_honor_hook_invalid_json_and_non_object_root_override() {
+        struct FailClosedHook;
+
+        impl JsonStreamHook for FailClosedHook {
+            type ObjState = ();
+
+            fn root_state(&self, _s: &str, _obj_start: usize) -> Self::ObjState {}
+
+            fn on_array_element(
+                &self,
+                _state: &Self::ObjState,
+                _s: &str,
+                _elem_start: usize,
+            ) -> ArrayElementAction<Self::ObjState> {
+                ArrayElementAction::Recurse(())
+            }
+
+            fn on_field(
+                &self,
+                _state: &mut Self::ObjState,
+                _key: &str,
+                _s: &str,
+                _val_start: usize,
+            ) -> FieldAction<Self::ObjState> {
+                FieldAction::Recurse {
+                    replace_sub: None,
+                    content_mode: true,
+                    child_state: (),
+                }
+            }
+
+            fn on_object_end(
+                &self,
+                _state: &Self::ObjState,
+                _first_field: bool,
+            ) -> Option<Cow<'static, [u8]>> {
+                None
+            }
+
+            fn on_invalid_json(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+                Some(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+
+            fn on_non_object_root(&self, _line: &str) -> Option<Cow<'static, [u8]>> {
+                Some(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+        }
+
+        let marker = "GOLDEN_SECRET_MEM_MARKER_XYZ";
+        let deep_invalid = format!("{} \"{}\"", "[".repeat(1200), marker);
+        let samples = [
+            format!(r#"{{"type":"custom","data":"{marker}"#),
+            format!("plain non-json with {marker}"),
+            deep_invalid,
+            format!(r#""{marker}""#),
+            format!(r#"["{marker}"]"#),
+        ];
+
+        let scope = std_scope();
+        for sample in &samples {
+            // 1. Streaming writer (both hook_only and scrub_secrets = true)
+            let mut hook_only_buf = Vec::new();
+            apply_json_hook_only_streaming(sample, &FailClosedHook, &mut hook_only_buf).unwrap();
+            assert_eq!(hook_only_buf, br#"{"omitted":"memory"}"#);
+
+            let scrubbed = scope.scrub_line_with_hook(sample, &FailClosedHook).unwrap();
+            assert_eq!(scrubbed, r#"{"omitted":"memory"}"#);
+
+            // 2. Pull cursor across tiny and large chunk sizes
+            for max_bytes in [1usize, 7, 17, 64 * 1024] {
+                let mut cur_hook = JsonScrubCursor::new_hook_only(sample, &FailClosedHook).unwrap();
+                let mut out_hook = Vec::new();
+                while let Some(ch) = cur_hook
+                    .next_chunk_hook_only(sample, &FailClosedHook, max_bytes)
+                    .unwrap()
+                {
+                    assert!(!ch.is_empty() && ch.len() <= max_bytes);
+                    out_hook.extend_from_slice(&ch);
+                }
+                assert_eq!(out_hook, br#"{"omitted":"memory"}"#);
+
+                let mut cur_scrub =
+                    JsonScrubCursor::new(sample, &scope, &FailClosedHook, true).unwrap();
+                let mut out_scrub = Vec::new();
+                while let Some(ch) = cur_scrub
+                    .next_chunk(sample, &scope, &FailClosedHook, max_bytes)
+                    .unwrap()
+                {
+                    assert!(!ch.is_empty() && ch.len() <= max_bytes);
+                    out_scrub.extend_from_slice(&ch);
+                }
+                assert_eq!(out_scrub, br#"{"omitted":"memory"}"#);
+            }
+        }
+
+        // 3. NoopHook preserves domain-blind plain-text fallback on invalid JSON
+        let bad = format!("plain invalid {marker}");
+        let mut noop_cur = JsonScrubCursor::new_hook_only(&bad, &NoopHook).unwrap();
+        let mut noop_out = Vec::new();
+        while let Some(ch) = noop_cur.next_chunk_hook_only(&bad, &NoopHook, 64).unwrap() {
+            noop_out.extend_from_slice(&ch);
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&noop_out).unwrap(),
+            serde_json::Value::String(bad)
+        );
     }
 }

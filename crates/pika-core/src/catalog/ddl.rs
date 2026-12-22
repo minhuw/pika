@@ -38,6 +38,12 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "bot_webhook_deliveries",
     "bot_runs",
     "bot_needs",
+    "cloud_conversations",
+    "deleted_cloud_conversations",
+    "withdrawn_cloud_sessions",
+    "pending_cloud_purges",
+    "cloud_idempotency_keys",
+    "cloud_memory_saves",
 ];
 
 /// Derived projection, rollup, and search index tables rebuilt by `pika reindex`.
@@ -64,7 +70,7 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
 
 pub const CATALOG_SCHEMA_SQL: &str = r#"
 -- ============================================================================
--- A. Non-Derived State Tables (36 tables)
+-- A. Non-Derived State Tables (42 tables)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -537,6 +543,103 @@ CREATE TABLE IF NOT EXISTS bot_needs (
     resolved_at INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_bot_needs_bot ON bot_needs(bot_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS cloud_conversations (
+    id                 TEXT PRIMARY KEY,
+    lifecycle_state    TEXT NOT NULL DEFAULT 'initializing'
+                       CHECK (lifecycle_state IN ('initializing', 'active', 'sealed', 'deleting')),
+    init_deadline_ms   INTEGER,
+    init_nonce         TEXT NOT NULL,
+    config_revision    INTEGER NOT NULL DEFAULT 1,
+    meta_seq           INTEGER NOT NULL DEFAULT 0,
+    archive_epoch      INTEGER NOT NULL DEFAULT 1,
+    repair_state       TEXT NOT NULL DEFAULT 'none'
+                       CHECK (repair_state IN ('none', 'pending')),
+    repair_deadline_ms INTEGER,
+    sealed_entry_id    INTEGER,
+    sealed_entry_count INTEGER,
+    sealed_inbox_count INTEGER,
+    sealed_sha256      TEXT,
+    data_access_mode   TEXT NOT NULL DEFAULT 'unrestricted'
+                       CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
+    name               TEXT,
+    name_source        TEXT NOT NULL DEFAULT 'auto' CHECK (name_source IN ('auto', 'owner')),
+    provider           TEXT,
+    model              TEXT,
+    thinking           TEXT CHECK (thinking IS NULL OR thinking IN ('off','minimal','low','medium','high','xhigh','max')),
+    service_tier       TEXT CHECK (service_tier IS NULL OR service_tier IN ('standard','fast','flex')),
+    language           TEXT,
+    tools_json         TEXT NOT NULL DEFAULT '{"memory":true,"web":false,"mcp":false,"browser":false}',
+    session_id         TEXT NOT NULL UNIQUE,
+    pinned             INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    archived           INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    status             TEXT NOT NULL DEFAULT 'idle'
+                       CHECK (status IN ('idle','running','queued','paused','interrupted','error')),
+    last_error         TEXT,
+    archive_state      TEXT NOT NULL DEFAULT 'ok'
+                       CHECK (archive_state IN ('ok','pending','paused','desynced')),
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    last_turn_at       INTEGER,
+    CHECK ((lifecycle_state = 'initializing') = (init_deadline_ms IS NOT NULL)),
+    CHECK ((repair_state = 'pending') = (repair_deadline_ms IS NOT NULL)),
+    CHECK (lifecycle_state = 'active' OR repair_state = 'none'),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_id IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_entry_count IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_inbox_count IS NOT NULL)),
+    CHECK ((lifecycle_state = 'sealed') = (sealed_sha256 IS NOT NULL))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_list
+    ON cloud_conversations(lifecycle_state, archived, pinned DESC, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_init_deadline
+    ON cloud_conversations(init_deadline_ms ASC) WHERE lifecycle_state = 'initializing';
+CREATE INDEX IF NOT EXISTS idx_cloud_conversations_repair_deadline
+    ON cloud_conversations(repair_deadline_ms ASC) WHERE lifecycle_state = 'active' AND repair_state = 'pending';
+
+CREATE TABLE IF NOT EXISTS deleted_cloud_conversations (
+    conversation_id TEXT PRIMARY KEY,
+    init_nonce      TEXT NOT NULL,
+    deleted_at      INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS withdrawn_cloud_sessions (
+    session_id   TEXT PRIMARY KEY,
+    withdrawn_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS pending_cloud_purges (
+    conversation_id TEXT PRIMARY KEY,
+    init_nonce      TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    next_retry_at   INTEGER NOT NULL,
+    claim_token     TEXT,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_pending_cloud_purges_due
+    ON pending_cloud_purges(next_retry_at ASC);
+
+CREATE TABLE IF NOT EXISTS cloud_idempotency_keys (
+    scope       TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    req_hash    TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    PRIMARY KEY (scope, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_idempotency_expires
+    ON cloud_idempotency_keys(expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS cloud_memory_saves (
+    conversation_id TEXT NOT NULL,
+    task_id         TEXT NOT NULL,
+    note_id         TEXT NOT NULL UNIQUE,
+    created_at      INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, task_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cloud_memory_saves_rate
+    ON cloud_memory_saves(conversation_id, created_at ASC);
 
 -- ============================================================================
 -- B. Catalog, Derived, Rollup, Search, & GC Tables (22 tables)

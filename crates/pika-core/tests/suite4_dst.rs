@@ -2250,6 +2250,12 @@ impl StorageSim {
                 self.cov.batches_reprepare += 1;
                 self.trace.record(step, "commit -> Reprepare [0 mutations]");
             }
+            Ok(CommitOutcome::ConversationDeleted { conversation_id, .. }) => {
+                self.trace.fail(
+                    step,
+                    &format!("unexpected ConversationDeleted({conversation_id}) for physical-node DST batch"),
+                );
+            }
             Err(e) => {
                 self.trace.fail(step, &format!("unexpected CoreError from commit_batch_tx on valid-kind batch: {e}"));
             }
