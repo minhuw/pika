@@ -95,6 +95,9 @@ export interface CreateCloudConversationRequest {
 	serviceTier?: ServiceTier;
 	language?: string;
 	tools?: Partial<CloudConversationTools>;
+	contextWindow?: number;
+	maxTokens?: number;
+	api?: string;
 }
 
 export interface PatchCloudConversationRequest {
@@ -107,6 +110,9 @@ export interface PatchCloudConversationRequest {
 	tools?: Partial<CloudConversationTools>;
 	pinned?: boolean;
 	archived?: boolean;
+	contextWindow?: number;
+	maxTokens?: number;
+	api?: string;
 }
 
 export interface CloudImageAttachment {
@@ -234,6 +240,18 @@ export const CLOUD_PROVIDER_API_PROTOCOLS = [
 	"google-generative-ai",
 ] as const;
 
+export const CLOUD_MODEL_HINT_APIS: ReadonlySet<string> = new Set([
+	"openai-completions",
+	"openai-responses",
+	"anthropic-messages",
+	"google-generative-ai",
+]);
+
+export const CLOUD_MIN_CONTEXT_WINDOW = 4_096;
+export const CLOUD_MAX_CONTEXT_WINDOW = 10_000_000;
+export const CLOUD_MIN_MAX_TOKENS = 256;
+export const CLOUD_MAX_MAX_TOKENS = 1_000_000;
+
 export type CloudProviderApiProtocol = (typeof CLOUD_PROVIDER_API_PROTOCOLS)[number];
 
 export interface CloudProviderConfigView {
@@ -244,6 +262,8 @@ export interface CloudProviderConfigView {
 	hasApiKey: boolean;
 	keyHint: string | null;
 	enabled: boolean;
+	contextWindow?: number | null;
+	maxTokens?: number | null;
 	updatedAt?: number | null;
 }
 
@@ -254,6 +274,8 @@ export interface CloudProviderConfigInput {
 	baseUrl: string;
 	apiKey?: string;
 	enabled?: boolean;
+	contextWindow?: number;
+	maxTokens?: number;
 }
 
 export interface CloudProvidersSettingsResponse {
@@ -551,6 +573,67 @@ export function toWellFormedString(value: string): string {
 	return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
 }
 
+/**
+ * Validates optional `contextWindow`, `maxTokens`, and `api` model metadata hints against
+ * Rust `split_rpc/cloud.rs` bounds (`[4_096, 10_000_000]`, `[256, 1_000_000]`, `maxTokens < contextWindow`),
+ * returning only valid fields safe to send on create/PATCH.
+ */
+export function sanitizeCloudModelMetaHints(hints: {
+	contextWindow?: number | undefined;
+	maxTokens?: number | undefined;
+	api?: string | undefined;
+}): { contextWindow?: number; maxTokens?: number; api?: string } {
+	const cw =
+		typeof hints.contextWindow === "number" &&
+		Number.isFinite(hints.contextWindow) &&
+		Math.trunc(hints.contextWindow) >= CLOUD_MIN_CONTEXT_WINDOW &&
+		Math.trunc(hints.contextWindow) <= CLOUD_MAX_CONTEXT_WINDOW
+			? Math.trunc(hints.contextWindow)
+			: undefined;
+	const rawMt =
+		typeof hints.maxTokens === "number" &&
+		Number.isFinite(hints.maxTokens) &&
+		Math.trunc(hints.maxTokens) >= CLOUD_MIN_MAX_TOKENS &&
+		Math.trunc(hints.maxTokens) <= CLOUD_MAX_MAX_TOKENS
+			? Math.trunc(hints.maxTokens)
+			: undefined;
+	const mt = rawMt !== undefined && (cw === undefined || rawMt < cw) ? rawMt : undefined;
+	const trimmedApi = hints.api?.trim();
+	const api = trimmedApi && CLOUD_MODEL_HINT_APIS.has(trimmedApi) ? trimmedApi : undefined;
+	return {
+		...(cw !== undefined ? { contextWindow: cw } : {}),
+		...(mt !== undefined ? { maxTokens: mt } : {}),
+		...(api ? { api } : {}),
+	};
+}
+
+/** Validates user-entered optional direct-provider `contextWindow` / `maxTokens` caps, returning an error message if invalid. */
+export function validateCloudProviderModelLimits(
+	contextWindow: number | undefined,
+	maxTokens: number | undefined,
+): string | null {
+	if (
+		contextWindow !== undefined &&
+		(!Number.isSafeInteger(contextWindow) ||
+			contextWindow < CLOUD_MIN_CONTEXT_WINDOW ||
+			contextWindow > CLOUD_MAX_CONTEXT_WINDOW)
+	) {
+		return `Context window must be an integer between ${CLOUD_MIN_CONTEXT_WINDOW.toLocaleString("en")} and ${CLOUD_MAX_CONTEXT_WINDOW.toLocaleString("en")}.`;
+	}
+	if (
+		maxTokens !== undefined &&
+		(!Number.isSafeInteger(maxTokens) ||
+			maxTokens < CLOUD_MIN_MAX_TOKENS ||
+			maxTokens > CLOUD_MAX_MAX_TOKENS)
+	) {
+		return `Max output tokens must be an integer between ${CLOUD_MIN_MAX_TOKENS.toLocaleString("en")} and ${CLOUD_MAX_MAX_TOKENS.toLocaleString("en")}.`;
+	}
+	if (contextWindow !== undefined && maxTokens !== undefined && maxTokens >= contextWindow) {
+		return "Max output tokens must be smaller than context window.";
+	}
+	return null;
+}
+
 export function isValidCloudRequestId(value: string): boolean {
 	if (!REQUEST_ID_RE.test(value)) return false;
 	return !RESERVED_REQUEST_ID_PREFIXES.some((prefix) => value.startsWith(prefix));
@@ -755,6 +838,14 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 			const name = String(p.name ?? providerId);
 			const providerApi = typeof p.api === "string" && p.api.trim() ? p.api.trim() : undefined;
 			if (providerApi) providerApis[providerId] = providerApi;
+			const providerCw =
+				typeof p.contextWindow === "number" && Number.isFinite(p.contextWindow) && p.contextWindow > 0
+					? Math.trunc(p.contextWindow)
+					: undefined;
+			const providerMt =
+				typeof p.maxTokens === "number" && Number.isFinite(p.maxTokens) && p.maxTokens > 0
+					? Math.trunc(p.maxTokens)
+					: undefined;
 			const rawModels = Array.isArray(p.models) ? p.models : [];
 			const mapped: HarnessModelOption[] = [];
 			for (const m of rawModels) {
@@ -762,16 +853,28 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 				const mr = m as Record<string, unknown>;
 				const id = String(mr.id ?? "");
 				if (!id) continue;
+				const modelCw =
+					typeof mr.contextWindow === "number" && Number.isFinite(mr.contextWindow) && mr.contextWindow > 0
+						? Math.trunc(mr.contextWindow)
+						: undefined;
+				const contextWindow =
+					modelCw !== undefined && providerCw !== undefined
+						? Math.min(modelCw, providerCw)
+						: (modelCw ?? providerCw);
 				const rawMaxTokens = mr.maxTokens ?? mr.max_tokens ?? mr.outputTokenLimit;
-				const maxTokens =
+				const modelMt =
 					typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
 						? Math.trunc(rawMaxTokens)
 						: undefined;
+				const maxTokens =
+					modelMt !== undefined && providerMt !== undefined
+						? Math.min(modelMt, providerMt)
+						: (modelMt ?? providerMt);
 				const opt: HarnessModelOption = {
 					id,
 					...(typeof mr.name === "string" ? { name: mr.name } : {}),
 					...(typeof mr.reasoning === "boolean" ? { reasoning: mr.reasoning } : {}),
-					...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
+					...(contextWindow !== undefined ? { contextWindow } : {}),
 					...(maxTokens !== undefined ? { maxTokens } : {}),
 					...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
 				};
@@ -1200,7 +1303,14 @@ export class CloudApiClient {
 		for (const p of body.providers) {
 			const validated = validateCloudHttpsOrigin(p.baseUrl, { allowPath: true });
 			if (!validated.ok) return Promise.reject(new Error(`${p.name || p.id}: ${validated.error}`));
-			normalizedProviders.push({ ...p, baseUrl: validated.normalized });
+			const limitErr = validateCloudProviderModelLimits(p.contextWindow, p.maxTokens);
+			if (limitErr) return Promise.reject(new Error(`${p.name || p.id}: ${limitErr}`));
+			normalizedProviders.push({
+				...p,
+				baseUrl: validated.normalized,
+				...(p.contextWindow !== undefined ? { contextWindow: p.contextWindow } : {}),
+				...(p.maxTokens !== undefined ? { maxTokens: p.maxTokens } : {}),
+			});
 		}
 		return this.sendJson("settings/cloud-providers", "PUT", { providers: normalizedProviders });
 	}
@@ -1272,6 +1382,11 @@ export class CloudApiClient {
 	): Promise<CloudConversationDetail> {
 		const key = options?.idempotencyKey?.trim() || generateIdempotencyKey();
 		const sanitizedLanguage = body.language !== undefined ? normalizeAgentLanguage(body.language) : undefined;
+		const hints = sanitizeCloudModelMetaHints({
+			contextWindow: body.contextWindow,
+			maxTokens: body.maxTokens,
+			api: body.api,
+		});
 		const payload: CreateCloudConversationRequest = {
 			...(body.name !== undefined ? { name: toWellFormedString(body.name) } : {}),
 			...(body.provider ? { provider: body.provider } : {}),
@@ -1280,6 +1395,7 @@ export class CloudApiClient {
 			...(body.serviceTier ? { serviceTier: body.serviceTier } : {}),
 			...(sanitizedLanguage ? { language: sanitizedLanguage } : {}),
 			...(body.tools ? { tools: { memory: body.tools.memory ?? true, web: body.tools.web ?? false, mcp: body.tools.mcp ?? false } } : {}),
+			...hints,
 		};
 		const raw = await this.sendJson<unknown>("cloud/conversations", "POST", payload, {}, { "Idempotency-Key": key });
 		return normalizeConversationDetail(raw);
@@ -1291,7 +1407,9 @@ export class CloudApiClient {
 	}
 
 	async patchConversation(id: string, body: PatchCloudConversationRequest): Promise<CloudConversationDetail> {
-		const payload: PatchCloudConversationRequest = { ...body };
+		const { contextWindow, maxTokens, api, ...rest } = body;
+		const hints = sanitizeCloudModelMetaHints({ contextWindow, maxTokens, api });
+		const payload: PatchCloudConversationRequest = { ...rest, ...hints };
 		if (typeof payload.name === "string") payload.name = toWellFormedString(payload.name);
 		if (typeof payload.language === "string") {
 			const norm = normalizeAgentLanguage(payload.language);

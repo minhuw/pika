@@ -67,10 +67,19 @@ function utf8ByteLength(text: string): number {
 	return new TextEncoder().encode(text).byteLength;
 }
 
-/** Matches Rust `split_rpc/cloud.rs` default `max_tokens` derivation when a model does not report `maxTokens`. */
+/**
+ * Matches Rust `split_rpc/cloud.rs` default `max_tokens` derivation when a model does not report `maxTokens`:
+ * `(context_window / 4).clamp(1_024, 64_000).min(context_window.saturating_sub(4_096).clamp(256, 1_000_000))`.
+ */
 export function deriveCloudMaxTokens(contextWindow: number): number {
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0;
-	return Math.min(64_000, Math.max(4_096, Math.trunc(contextWindow / 4)));
+	const cw = Math.trunc(contextWindow);
+	const quarter = Math.max(1_024, Math.min(64_000, Math.trunc(cw / 4)));
+	const maxAllowedOutput = Math.max(
+		256,
+		Math.min(1_000_000, Math.max(0, cw - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)),
+	);
+	return Math.min(quarter, maxAllowedOutput);
 }
 
 /**

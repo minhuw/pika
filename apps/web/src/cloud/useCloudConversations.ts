@@ -76,6 +76,9 @@ export interface CloudCreateAndSendInput {
 	serviceTier?: ServiceTier;
 	language?: string;
 	tools?: Partial<CloudConversationTools>;
+	contextWindow?: number;
+	maxTokens?: number;
+	api?: string;
 }
 
 export interface CloudSendInput {
@@ -167,6 +170,9 @@ function computeCreateConfigKey(input: CloudCreateAndSendInput): string {
 		thinking: input.thinking ?? "",
 		serviceTier: input.serviceTier ?? "",
 		language: input.language ?? "",
+		contextWindow: input.contextWindow ?? null,
+		maxTokens: input.maxTokens ?? null,
+		api: input.api ?? "",
 		tools: {
 			memory: input.tools?.memory ?? true,
 			web: input.tools?.web ?? false,
@@ -1196,6 +1202,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 								...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
 								...(input.language ? { language: input.language } : {}),
 								...(input.tools ? { tools: input.tools } : {}),
+								...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+								...(input.maxTokens !== undefined ? { maxTokens: input.maxTokens } : {}),
+								...(input.api ? { api: input.api } : {}),
 							},
 							{ idempotencyKey: submission.idempotencyKey! },
 						);

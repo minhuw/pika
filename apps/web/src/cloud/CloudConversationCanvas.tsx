@@ -56,6 +56,7 @@ import {
 	cloudApiSupportsServiceTier,
 	DEFAULT_CLOUD_TOOLS,
 	normalizeCloudMessageEntry,
+	sanitizeCloudModelMetaHints,
 } from "../lib/cloud";
 import { classifyImageContent } from "../lib/safe-image";
 import type { CloudCapability } from "../lib/types";
@@ -705,6 +706,23 @@ export function CloudConversationCanvas({
 		}
 	};
 
+	const resolveDiscoveredModelHints = (provider: string | undefined, modelId: string | undefined) => {
+		const meta = findModelMetadata(providers, provider, modelId);
+		const catalogModels = ctrl.models?.models ?? [];
+		const exact = modelId
+			? catalogModels.find((m) => m.id === modelId && (!provider || m.provider === provider))
+			: undefined;
+		const providerApi = provider
+			? (ctrl.models?.providerApis?.[provider] ??
+				catalogModels.find((m) => m.provider === provider && m.api)?.api)
+			: undefined;
+		return sanitizeCloudModelMetaHints({
+			contextWindow: meta?.contextWindow ?? exact?.contextWindow,
+			maxTokens: meta?.maxTokens ?? exact?.maxTokens,
+			api: exact?.api ?? providerApi,
+		});
+	};
+
 	const handleSelectModel = (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => {
 		if (isDraft) {
 			userSelectedDraftModelRef.current = true;
@@ -718,9 +736,11 @@ export function CloudConversationCanvas({
 			return;
 		}
 		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
+		const hints = resolveDiscoveredModelHints(provider, modelId);
 		void ctrl.patchConversation(detail.id, {
 			provider,
 			model: modelId,
+			...hints,
 			...(serviceTier ? { serviceTier } : {}),
 			...(thinking ? { thinking } : {}),
 		});
@@ -786,11 +806,13 @@ export function CloudConversationCanvas({
 		setImageError(null);
 		try {
 			if (isDraft) {
+				const hints = resolveDiscoveredModelHints(draftModel.provider, draftModel.modelId);
 				await ctrl.createAndSend({
 					message: text,
 					...(attached.length > 0 ? { images: attached } : {}),
 					...(draftModel.provider ? { provider: draftModel.provider } : {}),
 					...(draftModel.modelId ? { model: draftModel.modelId } : {}),
+					...hints,
 					...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
 					...(supportsServiceTier && draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
 					...(draftLanguage ? { language: draftLanguage } : {}),

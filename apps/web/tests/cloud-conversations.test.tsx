@@ -8,6 +8,7 @@ import {
 	CLOUD_IDLE_WIRE_BUDGET_BYTES,
 	CLOUD_MAX_IMAGE_BASE64_BYTES,
 	CLOUD_QUEUED_WIRE_BUDGET_BYTES,
+	deriveCloudMaxTokens,
 	downscaleCloudImage,
 	estimateCloudMessageWireBytes,
 	estimateCloudSendBudget,
@@ -41,8 +42,10 @@ import {
 	mapCloudStatusToAgentRunState,
 	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
+	sanitizeCloudModelMetaHints,
 	toWellFormedString,
 	validateCloudHttpsOrigin,
+	validateCloudProviderModelLimits,
 	verifyCloudExportResult,
 	verifyLocalCloudBackupFile,
 } from "../src/lib/cloud";
@@ -931,7 +934,12 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 
 		// Stage 4 Direct Cloud Providers (preserving URL paths like /v1 + selecting API protocol)
 		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
-		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-provider-add]")!));
+		const addBtn = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-provider-add]");
+			if (!el) throw new Error("missing add provider button");
+			return el;
+		});
+		fireEvent.click(addBtn);
 		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "openrouter" } });
 		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, { target: { value: "https://openrouter.ai/api/v1" } });
 		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-or-1" } });
@@ -2799,5 +2807,222 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		expect(banner).not.toBeNull();
 		expect(banner?.getAttribute("data-cloud-budget-severity")).toBe("warning");
 		expect(banner?.textContent).toMatch(/20k available input window/i);
+	});
+
+	it("R3 P1 #2: aligns deriveCloudMaxTokens with Rust, forwards discovered contextWindow/maxTokens/api on create & PATCH, and saves optional provider limits", async () => {
+		// 1) Exact Rust parity for deriveCloudMaxTokens(cw) across small, medium, and large windows
+		expect(deriveCloudMaxTokens(4_096)).toBe(256);
+		expect(deriveCloudMaxTokens(4_500)).toBe(404);
+		expect(deriveCloudMaxTokens(8_192)).toBe(2_048);
+		expect(deriveCloudMaxTokens(12_000)).toBe(3_000);
+		expect(deriveCloudMaxTokens(32_000)).toBe(8_000);
+		expect(deriveCloudMaxTokens(200_000)).toBe(50_000);
+		expect(deriveCloudMaxTokens(1_000_000)).toBe(64_000);
+
+		expect(
+			sanitizeCloudModelMetaHints({ contextWindow: 32_768, maxTokens: 4_096, api: "anthropic-messages" }),
+		).toEqual({
+			contextWindow: 32_768,
+			maxTokens: 4_096,
+			api: "anthropic-messages",
+		});
+		expect(
+			sanitizeCloudModelMetaHints({ contextWindow: 1_000, maxTokens: 4_096, api: "unknown-api" }),
+		).toEqual({
+			maxTokens: 4_096,
+		});
+		expect(validateCloudProviderModelLimits(32_768, 4_096)).toBeNull();
+		expect(validateCloudProviderModelLimits(4_096, 4_096)).toMatch(/smaller than context window/i);
+		expect(validateCloudProviderModelLimits(1_024, undefined)).toMatch(/between 4,096/i);
+
+		// 2) Wire forwarding on createConversation + patchConversation via useCloudConversations & CloudConversationCanvas
+		const wireBodies: Array<{ method: string; url: string; body: Record<string, unknown> }> = [];
+		const discoveredModels = {
+			providers: [
+				{
+					id: "direct-32k",
+					providerId: "direct-32k",
+					name: "Direct 32K",
+					api: "anthropic-messages",
+					configured: true,
+					contextWindow: 32_768,
+					maxTokens: 4_096,
+					models: [
+						{ id: "mini-32k", name: "Mini 32K", contextWindow: 32_768, maxTokens: 4_096 },
+						{ id: "tiny-8k", name: "Tiny 8K", contextWindow: 8_192, maxTokens: 2_048 },
+					],
+				},
+			],
+		};
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+			if ((method === "POST" || method === "PATCH") && body && !url.includes("/messages")) {
+				wireBodies.push({ method, url, body });
+			}
+			if (method === "POST" && url.endsWith("/cloud/conversations")) {
+				return jsonResponse(201, makeConversation({ id: "cc_hints", provider: "direct-32k", model: "mini-32k" }));
+			}
+			if (method === "PATCH" && url.includes("/cloud/conversations/cc_hints")) {
+				return jsonResponse(
+					200,
+					makeConversation({
+						id: "cc_hints",
+						provider: String(body?.provider ?? "direct-32k"),
+						model: String(body?.model ?? "tiny-8k"),
+					}),
+				);
+			}
+			if (method === "POST" && url.includes("/messages")) {
+				return jsonResponse(202, {
+					ok: true,
+					accepted: true,
+					submissionId: "77",
+					requestId: String(body?.requestId ?? ""),
+					deduplicated: false,
+					queued: false,
+					status: "running",
+				});
+			}
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_hints")) {
+				return jsonResponse(200, makeConversation({ id: "cc_hints", provider: "direct-32k", model: "mini-32k" }));
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, discoveredModels);
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function HintsHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+			});
+			latestCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<HintsHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/Mini 32K/i),
+		);
+
+		// Draft create sends discovered contextWindow, maxTokens, and api on POST /cloud/conversations
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello 32k" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		await waitFor(() => expect(wireBodies.some((w) => w.method === "POST")).toBe(true));
+		const createReq = wireBodies.find((w) => w.method === "POST")!;
+		expect(createReq.body).toMatchObject({
+			provider: "direct-32k",
+			model: "mini-32k",
+			contextWindow: 32_768,
+			maxTokens: 4_096,
+			api: "anthropic-messages",
+		});
+
+		// Switching model in CloudConversationCanvas forwards discovered hints on PATCH /cloud/conversations/:id
+		await waitFor(() => expect(latestCtrl.activeDetail?.id).toBe("cc_hints"));
+		fireEvent.click(document.querySelector("[data-cloud-model-trigger]")!);
+		const tinyOption = await screen.findByText(/Tiny 8K/i);
+		fireEvent.click(tinyOption);
+		await waitFor(() => expect(wireBodies.some((w) => w.method === "PATCH")).toBe(true));
+		const patchReq = wireBodies.find((w) => w.method === "PATCH")!;
+		expect(patchReq.body).toMatchObject({
+			provider: "direct-32k",
+			model: "tiny-8k",
+			contextWindow: 8_192,
+			maxTokens: 2_048,
+			api: "anthropic-messages",
+		});
+
+		// 3) Direct Cloud Providers settings form validates and persists optional contextWindow & maxTokens
+		cleanup();
+		const providerPuts: Array<Record<string, unknown>> = [];
+		const settingsFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+			if (url.includes("/settings/cloud-providers") && method === "PUT" && body) {
+				providerPuts.push(body);
+				return jsonResponse(200, {
+					vaultConfigured: true,
+					revision: 1,
+					updatedAt: 1_798_000_000_000,
+					providers: (body.providers as Array<Record<string, unknown>>).map((p) => ({
+						...p,
+						hasApiKey: true,
+						keyHint: "…1234",
+					})),
+				});
+			}
+			return jsonResponse(200, { vaultConfigured: true, revision: 0, updatedAt: null, providers: [] });
+		};
+
+		const settingsQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", settingsFetch)}>
+				<QueryClientProvider client={settingsQc}>
+					<CloudProvidersSettingsSection />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
+		const addBtn = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-provider-add]");
+			if (!el) throw new Error("missing add provider button");
+			return el;
+		});
+		fireEvent.click(addBtn);
+		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "local-vllm" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, {
+			target: { value: "https://llm.example.com/v1" },
+		});
+		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-vllm-1" } });
+
+		// Invalid maxTokens >= contextWindow is rejected inline before PUT
+		fireEvent.change(document.querySelector("[data-cloud-provider-context-window='0']")!, { target: { value: "8192" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-max-tokens='0']")!, { target: { value: "8192" } });
+		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		expect(await screen.findByText(/smaller than context window/i)).toBeTruthy();
+		expect(providerPuts).toHaveLength(0);
+
+		// Valid optional contextWindow & maxTokens are saved in PUT /settings/cloud-providers
+		fireEvent.change(document.querySelector("[data-cloud-provider-context-window='0']")!, {
+			target: { value: "32768" },
+		});
+		fireEvent.change(document.querySelector("[data-cloud-provider-max-tokens='0']")!, { target: { value: "4096" } });
+		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		await waitFor(() => expect(providerPuts).toHaveLength(1));
+		expect((providerPuts[0]?.providers as Array<Record<string, unknown>>)?.[0]).toMatchObject({
+			id: "local-vllm",
+			contextWindow: 32_768,
+			maxTokens: 4_096,
+		});
 	});
 });

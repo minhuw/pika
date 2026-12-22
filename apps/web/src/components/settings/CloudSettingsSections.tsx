@@ -14,6 +14,7 @@ import {
 	type CloudProviderConfigInput,
 	type CloudProvidersSettingsResponse,
 	validateCloudHttpsOrigin,
+	validateCloudProviderModelLimits,
 } from "../../lib/cloud";
 import { invalidateHealthCache, invalidateHealthOnDegradedStatus } from "../../lib/relay";
 import { SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
@@ -358,9 +359,19 @@ interface EditableCloudProvider {
 	baseUrl: string;
 	apiKey: string;
 	enabled: boolean;
+	contextWindowText: string;
+	maxTokensText: string;
 	originalBaseUrl: string | null;
 	hasApiKey: boolean;
 	keyHint: string | null;
+}
+
+function parseOptionalPositiveInt(raw: string): { ok: true; value: number | undefined } | { ok: false } {
+	const trimmed = raw.trim();
+	if (!trimmed) return { ok: true, value: undefined };
+	if (!/^\d+$/.test(trimmed)) return { ok: false };
+	const num = Number(trimmed);
+	return Number.isSafeInteger(num) ? { ok: true, value: num } : { ok: false };
 }
 
 export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMagpieSettingsSectionProps) {
@@ -390,6 +401,8 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 			baseUrl: p.baseUrl,
 			apiKey: "",
 			enabled: p.enabled,
+			contextWindowText: p.contextWindow != null ? String(p.contextWindow) : "",
+			maxTokensText: p.maxTokens != null ? String(p.maxTokens) : "",
 			originalBaseUrl: p.baseUrl,
 			hasApiKey: p.hasApiKey,
 			keyHint: p.keyHint,
@@ -449,6 +462,8 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				baseUrl: "",
 				apiKey: "",
 				enabled: true,
+				contextWindowText: "",
+				maxTokensText: "",
 				originalBaseUrl: null,
 				hasApiKey: false,
 				keyHint: null,
@@ -485,6 +500,21 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				setFormError(`${row.name || id}: API key is required when adding a provider or changing its Base URL origin.`);
 				return;
 			}
+			const parsedCw = parseOptionalPositiveInt(row.contextWindowText);
+			if (!parsedCw.ok) {
+				setFormError(`${row.name || id}: Context window must be a whole number of tokens.`);
+				return;
+			}
+			const parsedMt = parseOptionalPositiveInt(row.maxTokensText);
+			if (!parsedMt.ok) {
+				setFormError(`${row.name || id}: Max output tokens must be a whole number of tokens.`);
+				return;
+			}
+			const limitErr = validateCloudProviderModelLimits(parsedCw.value, parsedMt.value);
+			if (limitErr) {
+				setFormError(`${row.name || id}: ${limitErr}`);
+				return;
+			}
 			payload.push({
 				id,
 				...(row.name.trim() ? { name: row.name.trim() } : {}),
@@ -492,6 +522,8 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				baseUrl: validated.normalized,
 				...(trimmedKey ? { apiKey: trimmedKey } : {}),
 				enabled: row.enabled,
+				...(parsedCw.value !== undefined ? { contextWindow: parsedCw.value } : {}),
+				...(parsedMt.value !== undefined ? { maxTokens: parsedMt.value } : {}),
 			});
 		}
 		setFormError(null);
@@ -648,6 +680,47 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 													))}
 												</SelectContent>
 											</Select>
+										</div>
+
+										<div className="grid gap-2 sm:grid-cols-2">
+											<Input
+												type="number"
+												inputMode="numeric"
+												min={4096}
+												max={10000000}
+												step={1}
+												value={row.contextWindowText}
+												disabled={busy}
+												onChange={(e) => {
+													setDirty(true);
+													setFormError(null);
+													setRows((prev) =>
+														prev.map((r, i) => (i === idx ? { ...r, contextWindowText: e.target.value } : r)),
+													);
+												}}
+												placeholder="Context window (optional, e.g. 32768)"
+												aria-label={`Provider context window ${idx + 1}`}
+												data-cloud-provider-context-window={idx}
+											/>
+											<Input
+												type="number"
+												inputMode="numeric"
+												min={256}
+												max={1000000}
+												step={1}
+												value={row.maxTokensText}
+												disabled={busy}
+												onChange={(e) => {
+													setDirty(true);
+													setFormError(null);
+													setRows((prev) =>
+														prev.map((r, i) => (i === idx ? { ...r, maxTokensText: e.target.value } : r)),
+													);
+												}}
+												placeholder="Max output tokens (optional, e.g. 8192)"
+												aria-label={`Provider max output tokens ${idx + 1}`}
+												data-cloud-provider-max-tokens={idx}
+											/>
 										</div>
 									</div>
 								))}
