@@ -41,8 +41,10 @@ import { collectDiagnostics } from "./diagnostics.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { Files } from "./files.ts";
+import { LspManager, type LspManagerOptions } from "./lsp.ts";
+import { MemoryBudget } from "./memory.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
-import { BUILD_NUMBER, VERSION, type Paths } from "./paths.ts";
+import { BUILD_NUMBER, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, type Paths } from "./paths.ts";
 import { RtcManager, type RtcManagerOptions, type RtcPeer } from "./rtc.ts";
 import { checkLinuxLinger, detectServicePlatform, type LingerStatus } from "./service.ts";
 import { account, spawnCommand, spawnEnv, SpawnError, type Account } from "./spawn.ts";
@@ -130,6 +132,9 @@ export interface DaemonOptions {
 	modelsOptions?: Partial<ModelsManagerOptions>;
 	browserOptions?: Partial<BrowserManagerOptions>;
 	rtcOptions?: Partial<RtcManagerOptions>;
+	/** Test/E2E override for the compile-time `LSP_ENABLED` release-freeze gate (always `false` on win32). */
+	enableLsp?: boolean;
+	lspOptions?: Partial<LspManagerOptions>;
 	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
 	onUpgradeStaged?: (ctx: {
 		releaseDir: string;
@@ -156,6 +161,12 @@ const ADMIN_ONLY_REQUESTS = new Set<Request["type"]>([
 	"models.logout",
 	"models.sync_magpie",
 	"node.upgrade",
+	"lsp.restart",
+	"lsp.trust_root",
+	"lsp.config_set",
+	"lsp.install",
+	"lsp.install_cancel",
+	"lsp.uninstall",
 ]);
 
 const RTC_TERM_ALLOWED_TYPES = new Set<string>(["term.attach", "term.input", "term.resize", "term.detach"]);
@@ -180,6 +191,7 @@ function mapNotFound<T>(fn: () => T): T {
 export class Daemon {
 	readonly paths: Paths;
 	readonly account: Account;
+	readonly memoryBudget: MemoryBudget;
 	readonly files: Files;
 	readonly checkouts: Checkouts;
 	readonly fffHost: FffHost;
@@ -188,6 +200,8 @@ export class Daemon {
 	readonly models: ModelsManager;
 	readonly browser: BrowserManager;
 	readonly rtc: RtcManager;
+	readonly lsp: LspManager | undefined;
+	#lspEnabled: boolean;
 	#terminals = new Map<string, Pty>();
 	#peers = new Set<Peer>();
 	#rtcTermPeers = new Map<string, Peer>();
@@ -211,12 +225,19 @@ export class Daemon {
 		this.account = options.account ?? account();
 		this.#log = options.log ?? (() => {});
 		this.#lingerStatus = detectServicePlatform() === "linux" ? checkLinuxLinger().status : "not_applicable";
+		this.#lspEnabled = (options.enableLsp ?? LSP_ENABLED) && LSP_PLATFORM_SUPPORTED;
+		this.memoryBudget =
+			options.agentOptions?.memoryBudget ??
+			new MemoryBudget(
+				options.agentOptions?.memoryProvider ? { memoryProvider: options.agentOptions.memoryProvider } : {},
+			);
 
 		this.files = new Files({
 			uploads: this.paths.uploads,
 			nodeHome: this.paths.home,
 			userHome: this.account.home,
 			maxJsonBytes: (peer) => this.effectiveProducerBudget(peer),
+			...(this.#lspEnabled ? { onFileWritten: (writtenPath: string) => this.lsp?.onFileWritten(writtenPath) } : {}),
 			log: this.#log,
 		});
 
@@ -240,6 +261,16 @@ export class Daemon {
 			...options.modelsOptions,
 		});
 
+		const baseOnMemoryPressure = options.agentOptions?.onMemoryPressure;
+		const onMemoryPressure =
+			this.#lspEnabled || baseOnMemoryPressure
+				? async () => {
+						const lspFreed = this.lsp ? await this.lsp.evictForMemoryPressure() : false;
+						const extraFreed = baseOnMemoryPressure ? await baseOnMemoryPressure() : false;
+						return lspFreed || extraFreed;
+					}
+				: undefined;
+
 		this.agents = new AgentManager({
 			paths: this.paths,
 			config: () => this.config(),
@@ -255,6 +286,8 @@ export class Daemon {
 			lookupModelInfo: (providerId, modelId) => this.models.lookupCachedModel(providerId, modelId),
 			resolveModelInfo: (providerId, modelId) => this.models.resolveModelInfo(providerId, modelId),
 			...options.agentOptions,
+			memoryBudget: this.memoryBudget,
+			...(onMemoryPressure ? { onMemoryPressure } : {}),
 		});
 
 		this.bots = new BotManager({
@@ -299,6 +332,24 @@ export class Daemon {
 			log: this.#log,
 			...options.browserOptions,
 		});
+
+		if (this.#lspEnabled) {
+			this.lsp = new LspManager({
+				paths: this.paths,
+				config: () => this.config(),
+				saveConfig: (config) => saveConfig(this.paths, config),
+				rawWorkspaceRoots: () => this.checkouts.rawWorkspaceRoots(),
+				memoryBudget: this.memoryBudget,
+				isPeerRegistered: (peer) => this.#peers.has(peer),
+				effectiveProducerBudget: (peer) => this.effectiveProducerBudget(peer),
+				hasLiveAgents: () => this.agents.liveCount > 0,
+				hasQueuedAgents: () => this.agents.list().agents.some((a) => a.runState === "queued"),
+				notifyMemoryReclaimed: () => this.agents.notifyMemoryReclaimed(),
+				userHome: this.account.home,
+				log: this.#log,
+				...options.lspOptions,
+			});
+		}
 
 		this.checkouts.poke();
 		this.#scheduleCwdPoll(timing.foregroundPollMs);
@@ -358,7 +409,7 @@ export class Daemon {
 			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
 			role: peer?.role ?? "member",
-			capabilities: [...CAPABILITIES],
+			capabilities: projectCapabilities(CAPABILITIES, this.#lspEnabled),
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
 				maxSnapshotBytes: LIMITS.maxSnapshotBytes,
@@ -389,6 +440,7 @@ export class Daemon {
 		this.browser.detachPeer(peer);
 		this.models.cancelPeer(peer);
 		this.agents.detachPeer(peer);
+		this.lsp?.detachPeer(peer);
 		this.files.closePeer(peer);
 	}
 
@@ -396,6 +448,7 @@ export class Daemon {
 	onClientRevoked(fingerprint: string, reason = "client_removed"): void {
 		this.rtc.onClientRemoved(fingerprint);
 		this.browser.revokeFingerprint(fingerprint, reason);
+		this.lsp?.onClientRevoked(fingerprint);
 		this.#detachMatchingRtcTermPeers((tp) => tp.clientFingerprint === fingerprint);
 	}
 
@@ -740,7 +793,10 @@ export class Daemon {
 						rttMs: () => this.#options.rttMs?.(),
 						rtcStats: () => this.rtc.stats(),
 						coalescingStats: () => this.agents.coalescingStats(),
-						workerStderrTails: () => this.agents.workerStderrTails(),
+						workerStderrTails: () => ({
+							...this.agents.workerStderrTails(),
+							...(this.lsp ? this.lsp.stderrTails() : {}),
+						}),
 						lingerStatus: () => this.#lingerStatus,
 					},
 					{ includeLogs: request.includeLogs === true, role: peer.role ?? "member" },
@@ -822,6 +878,29 @@ export class Daemon {
 			case "rtc.clipboard":
 				await this.rtc.clipboard(this.#requireRtcPeer(peer), request);
 				return {};
+
+			// RFC-011 Automatic LSP support
+			case "lsp.status":
+			case "lsp.open":
+			case "lsp.change":
+			case "lsp.save":
+			case "lsp.close":
+			case "lsp.request":
+			case "lsp.read_target":
+			case "lsp.restart":
+			case "lsp.trust_root":
+			case "lsp.config_set":
+			case "lsp.install":
+			case "lsp.install_cancel":
+			case "lsp.uninstall": {
+				if (!this.#lspEnabled || !this.lsp) {
+					throw new NodeError("unsupported", "LSP is not enabled on this node");
+				}
+				if (!this.#peers.has(peer)) {
+					throw new NodeError("unsupported", "LSP requires a registered peer");
+				}
+				return await this.lsp.request(peer, request);
+			}
 
 			default:
 				return this.files.request(peer, request);
@@ -995,6 +1074,17 @@ export class Daemon {
 			case "rtc.ice":
 				this.rtc.handleIce(this.#requireRtcPeer(peer), notice);
 				return;
+			case "lsp.focus":
+			case "lsp.cancel": {
+				if (!this.#lspEnabled || !this.lsp) {
+					throw new NodeError("unsupported", "LSP is not enabled on this node");
+				}
+				if (!this.#peers.has(peer)) {
+					throw new NodeError("unsupported", "LSP requires a registered peer");
+				}
+				this.lsp.notice(peer, notice);
+				return;
+			}
 		}
 	}
 
@@ -1315,6 +1405,7 @@ export class Daemon {
 			if (changed) {
 				this.#broadcast({ type: "checkouts.changed", checkouts: list.checkouts, truncated: list.truncated });
 				this.agents.reconcileCheckouts(list.checkouts);
+				this.lsp?.onCheckoutsScanned();
 			}
 			for (const pty of this.#terminals.values()) this.#place(pty);
 		});
@@ -1419,6 +1510,7 @@ export class Daemon {
 
 	async #releaseWorktree(checkout: Checkout, worktree: Worktree, force: boolean): Promise<void> {
 		await this.#pollCwds();
+		await this.lsp?.onWorktreeRemoved(worktree.path);
 		const using = () =>
 			[...this.#terminals.values()].filter(
 				(pty) => !pty.terminal.exited && pty.placed?.checkoutId === checkout.id && pty.placed.worktreePath === worktree.path,
@@ -1446,6 +1538,7 @@ export class Daemon {
 		this.rtc.dispose();
 		const botsDone = this.bots.dispose();
 		const modelsDone = this.models.dispose();
+		const lspDone = this.lsp ? this.lsp.dispose() : Promise.resolve();
 		const ptys = [...this.#terminals.values()];
 		for (const pty of ptys) pty.terminal.kill("SIGHUP");
 		const agentsDone = this.agents.shutdown();
@@ -1456,7 +1549,7 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([botsDone, agentsDone, modelsDone, this.fffHost.dispose()]);
+		await Promise.allSettled([botsDone, agentsDone, modelsDone, lspDone, this.fffHost.dispose()]);
 	}
 }
 

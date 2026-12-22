@@ -43,6 +43,85 @@ export interface NodeRelayConfig {
 	sideAnswerSeconds?: number;
 }
 
+export interface NodeLspTrustedRoot {
+	projectRoot: string;
+	serverId: string;
+	trustedAt?: number;
+	rootDev?: string;
+	rootIno?: string;
+	rootBirthtimeMs?: number;
+	[key: string]: unknown;
+}
+
+export interface NodeLspConfig {
+	installPolicy?: string;
+	idleMinutes?: number;
+	maxServers?: number;
+	disabledServers?: string[];
+	trustedRoots?: NodeLspTrustedRoot[];
+	[key: string]: unknown;
+}
+
+export interface EffectiveLspConfig {
+	installPolicy: "prompt" | "auto" | "manual";
+	idleMinutes: number;
+	maxServers: number;
+	disabledServers: string[];
+	trustedRoots: NodeLspTrustedRoot[];
+}
+
+export const DEFAULT_LSP_IDLE_MINUTES = 10;
+export const DEFAULT_LSP_MAX_SERVERS = 6;
+
+/** Derives clamped runtime LSP settings from raw `config.lsp` without ever throwing on malformed/future fields. */
+export function effectiveLspConfig(config: Config): EffectiveLspConfig {
+	const raw = config.lsp && typeof config.lsp === "object" && !Array.isArray(config.lsp) ? config.lsp : undefined;
+	const installPolicy: "prompt" | "auto" | "manual" =
+		raw?.installPolicy === "auto" || raw?.installPolicy === "manual" || raw?.installPolicy === "prompt"
+			? raw.installPolicy
+			: "prompt";
+	const rawIdle = typeof raw?.idleMinutes === "number" && Number.isFinite(raw.idleMinutes) ? Math.floor(raw.idleMinutes) : DEFAULT_LSP_IDLE_MINUTES;
+	const idleMinutes = Math.max(1, Math.min(120, rawIdle));
+	const rawMax = typeof raw?.maxServers === "number" && Number.isFinite(raw.maxServers) ? Math.floor(raw.maxServers) : DEFAULT_LSP_MAX_SERVERS;
+	const maxServers = Math.max(1, Math.min(16, rawMax));
+	const disabledServers: string[] = [];
+	if (Array.isArray(raw?.disabledServers)) {
+		const seen = new Set<string>();
+		for (const item of raw.disabledServers) {
+			if (typeof item === "string" && item.trim().length > 0 && !seen.has(item)) {
+				seen.add(item);
+				disabledServers.push(item);
+				if (disabledServers.length >= 64) break;
+			}
+		}
+	}
+	const trustedRoots: NodeLspTrustedRoot[] = [];
+	if (Array.isArray(raw?.trustedRoots)) {
+		const seen = new Set<string>();
+		for (const item of raw.trustedRoots) {
+			if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+			const rec = item as Record<string, unknown>;
+			if (typeof rec.projectRoot !== "string" || !rec.projectRoot.startsWith("/") || typeof rec.serverId !== "string" || !rec.serverId) continue;
+			const key = `${rec.projectRoot}\0${rec.serverId}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			trustedRoots.push({
+				...rec,
+				projectRoot: rec.projectRoot,
+				serverId: rec.serverId,
+				...(typeof rec.trustedAt === "number" && Number.isFinite(rec.trustedAt) ? { trustedAt: rec.trustedAt } : {}),
+				...(typeof rec.rootDev === "string" ? { rootDev: rec.rootDev } : {}),
+				...(typeof rec.rootIno === "string" ? { rootIno: rec.rootIno } : {}),
+				...(typeof rec.rootBirthtimeMs === "number" && Number.isFinite(rec.rootBirthtimeMs)
+					? { rootBirthtimeMs: rec.rootBirthtimeMs }
+					: {}),
+			});
+			if (trustedRoots.length >= 64) break;
+		}
+	}
+	return { installPolicy, idleMinutes, maxServers, disabledServers, trustedRoots };
+}
+
 export interface Config {
 	version: 1;
 	server?: ServerConfig;
@@ -75,6 +154,8 @@ export interface Config {
 	rtcHelperPath?: string;
 	/** Opt-in agent module names to load into `agent-host` workers (e.g. `["council"]`). */
 	optionalModules?: string[];
+	/** Optional RFC-011 LSP settings; preserved raw across sequential load/save cycles. */
+	lsp?: NodeLspConfig;
 }
 
 export const CREDENTIAL = /^pkn_[A-Za-z0-9_-]{43}$/;
@@ -135,6 +216,7 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"buildNumber",
 	"rtcHelperPath",
 	"optionalModules",
+	"lsp",
 ]);
 
 interface CachedConfigEntry {
@@ -350,6 +432,10 @@ function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 			}
 		}
 		if (modules.length > 0) config.optionalModules = modules;
+	}
+	if (raw.lsp !== undefined) {
+		// Preserve raw `config.lsp` byte-semantically across load/save without failing closed on unknown/future fields.
+		config.lsp = structuredClone(raw.lsp) as NodeLspConfig;
 	}
 	return config;
 }
