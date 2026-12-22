@@ -466,28 +466,21 @@ function handleMockR2Request(
 	}
 
 	if (method === "DELETE") {
+		// Verifier P1 #1: Cloudflare R2 does NOT support conditional DELETE (If-Match / If-None-Match)!
+		if (ifMatch !== undefined || ifNoneMatch !== undefined) {
+			res.writeHead(400, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					success: false,
+					errors: [{ code: 10041, message: "Cloudflare R2 does not support conditional DELETE (If-Match/If-None-Match)" }],
+				}),
+			);
+			return true;
+		}
 		if (!store.has(key)) {
-			if (ifMatch !== undefined) {
-				res.writeHead(412, { "content-type": "application/json" });
-				res.end(JSON.stringify({ success: false, errors: [{ code: 10040, message: "Precondition Failed (key missing)" }] }));
-				return true;
-			}
 			res.writeHead(404, { "content-type": "application/json" });
 			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
 			return true;
-		}
-		if (ifMatch !== undefined) {
-			const currentEtag = etagMap.get(key);
-			if (!currentEtag || currentEtag !== ifMatch) {
-				res.writeHead(412, { "content-type": "application/json" });
-				res.end(
-					JSON.stringify({
-						success: false,
-						errors: [{ code: 10040, message: `Precondition Failed (DELETE If-Match expected=${ifMatch} actual=${currentEtag ?? "<missing>"})` }],
-					}),
-				);
-				return true;
-			}
 		}
 		store.delete(key);
 		etagMap.delete(key);
@@ -787,7 +780,7 @@ printf 'enable=%s enabled=%s accept=%s pause=%s drain=%s insecure=%s\\n' \\
 	});
 });
 
-describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and safety guards", { timeout: 30_000 }, () => {
+describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and safety guards", { timeout: 90_000 }, () => {
 	const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
 	const convTpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
 	const tailTpl = readFileSync(path.join(tfDir, "templates", "tail-wrangler.toml.tftpl"), "utf8");
@@ -1475,6 +1468,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		);
 
 		let injectHighwater412 = false;
+		let injectDeployLockAcquire412 = false;
 		const { baseUrl } = await startMockServer((req, res, body) => {
 			if (
 				handleMockR2Request(req, res, body, r2Store, {
@@ -1482,6 +1476,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 					failMode: (method, key) => {
 						if (injectHighwater412 && method === "PUT" && key === highwaterKey) {
 							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (injected)" }] } };
+						}
+						if (injectDeployLockAcquire412 && method === "PUT" && key === deployLockKey) {
+							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (race on lock)" }] } };
 						}
 						return null;
 					},
@@ -1509,26 +1506,47 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(blocked.stderr).toContain("remote-r2:pika-objects/_pika-ops/cloud-conv/pi-durable-highwater.json");
 		expect(readWranglerCalls(blockedFixture.wranglerLog)).toEqual([]);
 
-		// 2. Concurrent deploy lock contention: existing deploy-lock.json causes If-None-Match: * -> HTTP 412 fail closed!
-		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, leaseId: "other-runner-lease", host: "runner-a" }));
+		// 2a. Active deploy-lock.json blocks concurrent deploy with ZERO wrangler calls!
+		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "active", leaseId: "other-runner-lease", host: "runner-a" }));
 		const contendedFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const contended = await runDeploy(contendedFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 		expect(contended.status).not.toBe(0);
-		expect(contended.stderr).toContain("412 Precondition Failed");
+		expect(contended.stderr).toContain("active R2 deploy lock already held");
 		expect(readWranglerCalls(contendedFixture.wranglerLog)).toEqual([]);
 		r2Store.delete(deployLockKey);
 
-		// 3. Concurrent high-water CAS contention (If-Match -> 412) fails closed BEFORE calling wrangler deploy!
+		// 2b. Concurrent race on initial If-None-Match: * lock acquire (HTTP 412) fails closed with ZERO wrangler calls!
+		injectDeployLockAcquire412 = true;
+		const raceCreateFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
+		const raceCreate = await runDeploy(raceCreateFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(raceCreate.status).not.toBe(0);
+		expect(raceCreate.stderr).toContain("412 Precondition Failed");
+		expect(readWranglerCalls(raceCreateFixture.wranglerLog)).toEqual([]);
+		injectDeployLockAcquire412 = false;
+
+		// 3. Concurrent high-water CAS contention (If-Match -> 412) fails closed BEFORE calling wrangler deploy and writes released tombstone!
 		injectHighwater412 = true;
 		const casFailFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const casFail = await runDeploy(casFailFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 		expect(casFail.status).not.toBe(0);
 		expect(casFail.stderr).toContain("412 Precondition Failed");
 		expect(readWranglerCalls(casFailFixture.wranglerLog)).toEqual([]);
-		expect(r2Store.has(deployLockKey)).toBe(false);
+		const casFailLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		expect(casFailLock.state).toBe("released");
+		expect(typeof casFailLock.releasedAt).toBe("number");
 		injectHighwater412 = false;
 
-		// 4. Explicit --allow-conv-downgrade succeeds WITHOUT lowering the monotonic remote high-water mark!
+		// 3b. Concurrent race on released -> active re-acquisition (PUT If-Match -> 412) fails closed with ZERO wrangler calls!
+		injectDeployLockAcquire412 = true;
+		const raceReacquireFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
+		const raceReacquire = await runDeploy(raceReacquireFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(raceReacquire.status).not.toBe(0);
+		expect(raceReacquire.stderr).toContain("412 Precondition Failed");
+		expect(readWranglerCalls(raceReacquireFixture.wranglerLog)).toEqual([]);
+		injectDeployLockAcquire412 = false;
+
+		// 4. Explicit --allow-conv-downgrade re-acquires released tombstone via PUT If-Match and preserves monotonic high-water!
+		r2Requests.length = 0;
 		const overrideFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.10.0" });
 		const overridden = await runDeploy(overrideFixture, ["--allow-conv-downgrade", "--skip-verify"], {
 			CLOUDFLARE_API_BASE_URL: baseUrl,
@@ -1537,7 +1555,14 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		const afterOverride = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
 		expect(afterOverride.piDurableVersion).toBe("1.11.0");
 		expect(afterOverride.pendingVersion).toBeNull();
-		expect(r2Store.has(deployLockKey)).toBe(false);
+		const afterOverrideLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		expect(afterOverrideLock.state).toBe("released");
+		expect(typeof afterOverrideLock.releasedAt).toBe("number");
+		// Re-acquisition from released tombstone AND release both used conditional PUT If-Match (ZERO DELETE)!
+		const overrideLockPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === deployLockKey);
+		expect(overrideLockPuts.length).toBe(2);
+		expect(overrideLockPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
+		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
 
 		// 5. Astra P0-02 crash-mid-deploy: deploying 1.12.0 crashes inside wrangler deploy AFTER recording pendingVersion=1.12.0!
 		const crashFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0", failDeployWorker: "pika-conv" });
@@ -1555,7 +1580,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(postCrashBlocked.stderr).toContain("pendingVersion");
 		expect(readWranglerCalls(postCrashDowngradeFixture.wranglerLog)).toEqual([]);
 
-		// 7. Subsequent 1.12.0 deploy reconciles leftover pendingVersion=1.12.0, confirms piDurableVersion=1.12.0 + clears pendingVersion, and uses conditional R2 headers!
+		// 7. Subsequent 1.12.0 deploy (starting from missing deploy-lock -> If-None-Match: *) reconciles leftover pendingVersion=1.12.0,
+		//    confirms piDurableVersion=1.12.0 + clears pendingVersion, and releases deploy-lock via PUT If-Match tombstone!
+		r2Store.delete(deployLockKey);
 		r2Requests.length = 0;
 		const reconcileFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const reconciled = await runDeploy(reconcileFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
@@ -1564,15 +1591,26 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		const finalHw = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
 		expect(finalHw.piDurableVersion).toBe("1.12.0");
 		expect(finalHw.pendingVersion).toBeNull();
-		expect(r2Store.has(deployLockKey)).toBe(false);
+		const finalLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		expect(finalLock.state).toBe("released");
+		expect(typeof finalLock.releasedAt).toBe("number");
 
-		// Verify conditional R2 headers: lock acquire used If-None-Match: *, highwater updates & lock delete used If-Match!
+		// Verify conditional R2 headers: initial acquire used If-None-Match: *, release & highwater updates used PUT If-Match, ZERO DELETE!
 		expect(r2Requests.some((r) => r.method === "PUT" && r.key === deployLockKey && r.ifNoneMatch === "*")).toBe(true);
-		expect(r2Requests.some((r) => r.method === "DELETE" && r.key === deployLockKey && Boolean(r.ifMatch))).toBe(true);
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === deployLockKey && Boolean(r.ifMatch))).toBe(true);
+		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
 		const hwPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === highwaterKey);
 		expect(hwPuts.length).toBe(2);
 		expect(hwPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
-	});
+
+		// Verify mock R2 server strictly rejects conditional DELETE (If-Match) with HTTP 400 (Cloudflare R2 does not support it).
+		const delRes = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/${deployLockKey}`, {
+			method: "DELETE",
+			headers: { "if-match": '"any-etag"' },
+		});
+		expect(delRes.status).toBe(400);
+		expect(await delRes.text()).toContain("does not support conditional DELETE");
+	}, 90_000);
 
 	it("P1-13: fresh CI runner sees remote R2 rotation lock and refuses deploy with zero wrangler calls", async () => {
 		const r2Store = new Map<string, string>();
@@ -1877,7 +1915,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 	});
 });
 
-describe("scripts/rotate-cloud-conv-secret.sh 3-phase rotation & Phase 3a crash recovery", { timeout: 30_000 }, () => {
+describe("scripts/rotate-cloud-conv-secret.sh 3-phase rotation & Phase 3a crash recovery", { timeout: 90_000 }, () => {
 	interface MockWorkerKeyState {
 		primary: string;
 		next: string | null;
@@ -2429,11 +2467,17 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			{ worker: "conv", action: "delete", secretName: "PIKA_CLOUD_CONV_SECRET_NEXT" },
 		]);
 
-		// Remote R2 lock & checkpoint are cleanly deleted after Phase 3c!
-		expect(r2Store.has(lockKey)).toBe(false);
-		expect(r2Store.has(ckptKey)).toBe(false);
+		// Remote R2 lock & checkpoint are cleanly released as conditional PUT tombstones after Phase 3c!
+		const releasedLock = JSON.parse(r2Store.get(lockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		const releasedCkpt = JSON.parse(r2Store.get(ckptKey)!) as { state: string; leaseId: string; releasedAt: number };
+		expect(releasedLock.state).toBe("released");
+		expect(typeof releasedLock.leaseId).toBe("string");
+		expect(typeof releasedLock.releasedAt).toBe("number");
+		expect(releasedCkpt.state).toBe("released");
+		expect(releasedCkpt.leaseId).toBe(releasedLock.leaseId);
+		expect(typeof releasedCkpt.releasedAt).toBe("number");
 
-		// 4. Fresh CI runner C can now deploy cleanly!
+		// 4. Fresh CI runner C sees released rotation tombstone and can now deploy cleanly!
 		const ciFixtureUnblocked = createDeployFixture(ciOutputs);
 		const ciUnblockedRes = await spawnAsync(
 			deployEdgeScript,
@@ -2469,7 +2513,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		);
 		expect(ciUnblockedRes.status, ciUnblockedRes.stdout + ciUnblockedRes.stderr).toBe(0);
 		expect(readWranglerCalls(ciFixtureUnblocked.wranglerLog).map((c) => c.worker)).toEqual(["pika-conv", "pika-edge"]);
-	}, 30_000);
+	}, 90_000);
 
 	it("Opus P2-13 + Astra P1-12: defaults STATE_BUCKET from Terraform r2_bucket_name, enforces conditional R2 If-None-Match/If-Match 412 & leaseId fencing, and enforces Phase 2 telemetry gate", async () => {
 		const oldSecret = "p213-old-primary-secret-111111";
@@ -2615,39 +2659,54 @@ exit 1
 		expect(blockedCmd.stderr).toContain("telemetry gate command failed");
 		expect(harness.readCluster().calls.some((c) => c.secretName === "PIKA_CLOUD_CONV_SECRET")).toBe(false);
 
-		// 4. Resume with passing --telemetry-check-cmd -> completes full rotation cleanly using If-Match CAS!
+		// 4. Resume with passing --telemetry-check-cmd -> completes full rotation cleanly using PUT If-Match tombstones (ZERO DELETE)!
 		r2Requests.length = 0;
 		const finished = await runDefaultBucketRotate(["--resume", "--telemetry-check-cmd", "exit 0"]);
 		expect(finished.status, finished.stdout + finished.stderr).toBe(0);
 		expect(finished.stdout).toContain("telemetry gate command passed");
 		expect(finished.stdout).toContain("update GitHub Actions secret PIKA_CLOUD_CONV_SECRET");
-		expect(r2Store.has(lockKey)).toBe(false);
-		expect(r2Store.has(ckptKey)).toBe(false);
+		const releasedLock = JSON.parse(r2Store.get(lockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		const releasedCkpt = JSON.parse(r2Store.get(ckptKey)!) as { state: string; leaseId: string; releasedAt: number };
+		expect(releasedLock.state).toBe("released");
+		expect(typeof releasedLock.releasedAt).toBe("number");
+		expect(releasedCkpt.state).toBe("released");
+		expect(typeof releasedCkpt.releasedAt).toBe("number");
 
-		// Verify ALL lock/checkpoint updates & deletes sent conditional If-Match headers!
+		// Verify ALL lock/checkpoint updates & tombstone releases sent conditional PUT If-Match headers and ZERO DELETE!
 		const lockPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === lockKey);
 		const ckptPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === ckptKey);
-		const lockDeletes = r2Requests.filter((r) => r.method === "DELETE" && r.key === lockKey);
 		expect(lockPuts.length).toBeGreaterThan(0);
 		expect(lockPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
 		expect(ckptPuts.length).toBeGreaterThan(0);
 		expect(ckptPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
-		expect(lockDeletes.length).toBe(1);
-		expect(Boolean(lockDeletes[0]?.ifMatch)).toBe(true);
-	}, 60_000);
+		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
+	}, 90_000);
 
-	it("Astra P1-12: blocks rotation while R2 deploy-lock.json is active and fails closed on mid-rotation leaseId hijack", async () => {
+	it("Astra P1-12: released -> active rotation lock re-acquisition uses PUT If-Match (rejects 412 race), ignores released deploy-lock tombstone, blocks active deploy-lock, and detects mid-rotation leaseId hijack", async () => {
 		const oldSecret = "hijack-old-primary-secret-11111";
 		const newSecret = "hijack-new-target-secret-22222";
 		const harness = createRotationHarness(oldSecret);
 		const r2Store = new Map<string, string>();
+		const r2Requests: MockR2RequestRecord[] = [];
 		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
 		const deployLockKey = "_pika-ops/cloud-conv/deploy-lock.json";
+		let injectLockRace412 = false;
 		let hijackAfterFirstPut = false;
 		let hijacked = false;
 
 		const { baseUrl } = await startMockServer((req, res, body) => {
-			if (handleMockR2Request(req, res, body, r2Store)) {
+			if (
+				handleMockR2Request(req, res, body, r2Store, {
+					requests: r2Requests,
+					failMode: (method, key) => {
+						if (injectLockRace412 && method === "PUT" && key === lockKey) {
+							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (race on released tombstone)" }] } };
+						}
+						return null;
+					},
+				})
+			) {
 				// Simulate another machine hijacking rotation-lock.json right after the initial checkpoint is created!
 				if (
 					hijackAfterFirstPut &&
@@ -2661,6 +2720,7 @@ exit 1
 						lockKey,
 						JSON.stringify({
 							version: 1,
+							state: "active",
 							host: "rogue-host",
 							pid: 12345,
 							leaseId: "hijacked-lease-9999",
@@ -2701,7 +2761,7 @@ exit 1
 			res.writeHead(404).end();
 		});
 
-		const runRotate = () =>
+		const runRotate = (stateDirPath = harness.stateDir) =>
 			spawnAsync(
 				rotateScript,
 				[
@@ -2715,7 +2775,7 @@ exit 1
 					"--wrangler-bin",
 					harness.mockWrangler,
 					"--state-dir",
-					harness.stateDir,
+					stateDirPath,
 					"--state-bucket",
 					"pika-objects",
 					"--dwell-sec",
@@ -2738,18 +2798,43 @@ exit 1
 			);
 
 		// 1. Active deploy-lock.json in R2 MUST block starting secret rotation!
-		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, leaseId: "active-deploy-lease" }));
+		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "active", leaseId: "active-deploy-lease" }));
 		const blockedByDeploy = await runRotate();
 		expect(blockedByDeploy.status).not.toBe(0);
 		expect(blockedByDeploy.stderr).toContain("active remote deploy lock");
 		expect(harness.readCluster().calls).toEqual([]);
-		r2Store.delete(deployLockKey);
 
-		// 2. External leaseId hijack after lock acquisition MUST fail closed on owner-fenced mark_step_done!
+		// 2. Released deploy-lock tombstone + released rotation lock/checkpoint tombstones:
+		//    - Concurrent 412 race on released -> active re-acquisition MUST fail closed!
+		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "released", leaseId: "prev-deploy", releasedAt: Date.now() }));
+		const releasedLockEtag = setMockR2Object(
+			r2Store,
+			lockKey,
+			JSON.stringify({ version: 1, state: "released", leaseId: "prev-rot", releasedAt: Date.now() }),
+		);
+		const releasedCkptEtag = setMockR2Object(
+			r2Store,
+			ckptKey,
+			JSON.stringify({ version: 1, state: "released", leaseId: "prev-rot", releasedAt: Date.now() }),
+		);
+		injectLockRace412 = true;
+		r2Requests.length = 0;
+		const racedReacquire = await runRotate(makeTempDir("pika-rot-race-"));
+		expect(racedReacquire.status).not.toBe(0);
+		expect(racedReacquire.stderr).toContain("412 Precondition Failed");
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === lockKey && r.ifMatch === releasedLockEtag)).toBe(true);
+		expect(harness.readCluster().calls).toEqual([]);
+		injectLockRace412 = false;
+
+		// 3. Re-acquire released -> active via PUT If-Match on BOTH lock & checkpoint, then external leaseId hijack MUST fail closed!
 		hijackAfterFirstPut = true;
-		const hijackedRes = await runRotate();
+		r2Requests.length = 0;
+		const hijackedRes = await runRotate(makeTempDir("pika-rot-hijack-"));
 		expect(hijackedRes.status).not.toBe(0);
 		expect(hijackedRes.stderr).toContain("leaseId mismatch");
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === lockKey && r.ifMatch === releasedLockEtag)).toBe(true);
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === ckptKey && r.ifMatch === releasedCkptEtag)).toBe(true);
+		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
 	}, 30_000);
 });
 

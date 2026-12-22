@@ -1476,75 +1476,8 @@ r2_state_put_object_conditional() {
   return 0
 }
 
-# Helper: conditional DELETE of an object from shared remote Cloudflare R2 bucket via direct REST API.
-# Always requires non-empty cond_etag and sends If-Match: "<etag>".
-# Sets globals: R2_DEL_STATUS ("ok" | "precondition_failed" | "error"), R2_DEL_ERR.
-R2_DEL_STATUS=""
-R2_DEL_ERR=""
-r2_state_delete_object_conditional() {
-  local bucket="$1"
-  local key="$2"
-  local cond_etag="$3"
-  R2_DEL_STATUS="error"
-  R2_DEL_ERR=""
-
-  r2_state_validate_bucket_and_creds "$bucket"
-  local norm_etag
-  norm_etag="$(format_etag_for_if_match "$cond_etag")"
-  if [[ -z "$norm_etag" ]]; then
-    R2_DEL_ERR="missing ETag for conditional If-Match DELETE on '${bucket}/${key}'"
-    return 0
-  fi
-
-  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
-  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-r2-del-resp.XXXXXX")"
-  local http_code=""
-  local curl_rc=0
-  http_code="$(
-    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
-      | curl -sS --max-time 30 -K - -H "If-Match: ${norm_etag}" -X DELETE -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
-  )" || curl_rc=$?
-  local resp_body=""
-  resp_body="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-  rm -f "$r2_tmp_file"
-  r2_tmp_file=""
-
-  if (( curl_rc != 0 )); then
-    R2_DEL_ERR="network failure deleting remote R2 state '${bucket}/${key}' (curl exit ${curl_rc})"
-    return 0
-  fi
-  if [[ "$http_code" == "412" ]]; then
-    R2_DEL_STATUS="precondition_failed"
-    R2_DEL_ERR="HTTP 412 Precondition Failed (${resp_body:0:200})"
-    return 0
-  fi
-
-  local del_ok=""
-  del_ok="$(
-    HTTP_CODE="$http_code" BODY="$resp_body" node --input-type=module -e '
-      const code = Number(process.env.HTTP_CODE);
-      const trimmed = (process.env.BODY ?? "").trim();
-      let parsed = null;
-      if (trimmed.startsWith("{")) {
-        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
-      }
-      if ((code === 200 || code === 204) && !(parsed && parsed.success === false)) {
-        process.stdout.write("ok");
-      } else {
-        process.stdout.write(`err:HTTP ${code} (${trimmed.slice(0, 200)})`);
-      }
-    '
-  )"
-  if [[ "$del_ok" == "ok" ]]; then
-    R2_DEL_STATUS="ok"
-  else
-    R2_DEL_STATUS="error"
-    R2_DEL_ERR="${del_ok#err:}"
-  fi
-  return 0
-}
-
 # Helper: check remote R2 rotation lock (fails closed on read error; refuses deploy if active).
+# Released tombstones (`{"state":"released",...}`) do not block deploys.
 check_remote_rotation_lock() {
   local bucket="$1"
   r2_state_validate_bucket_and_creds "$bucket"
@@ -1554,6 +1487,24 @@ check_remote_rotation_lock() {
     die "refusing deployment: failed to read remote cloud-conv rotation lock from R2 bucket '${bucket}' (${R2_OBJ_ERR}). Use '--edge-only' for emergency Edge-only rollback without touching workers/pika-conv."
   fi
   if [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    local lock_state=""
+    lock_state="$(
+      BODY="$R2_OBJ_BODY" node --input-type=module -e '
+        try {
+          const d = JSON.parse(process.env.BODY);
+          if (d && typeof d === "object" && d.state === "released") {
+            process.stdout.write("released");
+          } else {
+            process.stdout.write("active");
+          }
+        } catch {
+          process.stdout.write("active");
+        }
+      '
+    )"
+    if [[ "$lock_state" == "released" ]]; then
+      return 0
+    fi
     local lock_summary
     lock_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
     die "refusing deployment: active remote cloud-conv secret rotation lock exists in R2 bucket '${bucket}' (${r2_key_rotation_lock}: ${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying."
@@ -1654,7 +1605,10 @@ read_remote_pi_durable_highwater() {
   REMOTE_PI_DURABLE_PENDING_LEASE="$hw_lease"
 }
 
-# Helper: acquire atomic R2 deploy lock using If-None-Match: * (Astra P0-02 + P1-12).
+# Helper: acquire atomic R2 deploy lock using conditional PUT (Astra P0-02 + P1-12):
+# - GET 404 -> PUT with If-None-Match: *
+# - GET {"state":"released"} -> PUT with If-Match: "<etag>" (failing closed on HTTP 412!)
+# - GET active/unknown -> fail closed immediately.
 acquire_remote_deploy_lock() {
   local bucket="$1"
   local target_pi_ver="$2"
@@ -1663,6 +1617,40 @@ acquire_remote_deploy_lock() {
 
   # Re-verify no active rotation lock immediately before acquiring deploy lock.
   check_remote_rotation_lock "$bucket"
+
+  local acquire_mode="create"
+  local acquire_etag=""
+  r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+    die "refusing deployment: failed to read remote R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (${R2_OBJ_ERR})"
+  elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    local lock_state=""
+    lock_state="$(
+      BODY="$R2_OBJ_BODY" node --input-type=module -e '
+        try {
+          const d = JSON.parse(process.env.BODY);
+          if (d && typeof d === "object" && d.state === "released") {
+            process.stdout.write("released");
+          } else {
+            process.stdout.write("active");
+          }
+        } catch {
+          process.stdout.write("active");
+        }
+      '
+    )"
+    if [[ "$lock_state" == "released" ]]; then
+      if [[ -z "$R2_OBJ_ETAG" ]]; then
+        die "refusing deployment: released R2 deploy lock tombstone '${bucket}/${r2_key_deploy_lock}' returned no ETag for conditional If-Match re-acquisition"
+      fi
+      acquire_mode="match"
+      acquire_etag="$R2_OBJ_ETAG"
+    else
+      local existing_summary=""
+      existing_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
+      die "refusing deployment: active R2 deploy lock already held at '${bucket}/${r2_key_deploy_lock}' (existing=${existing_summary:-locked}). Another deploy is in flight or crashed mid-deploy."
+    fi
+  fi
 
   if [[ -z "$deploy_lease_id" ]]; then
     deploy_lease_id="$(node --input-type=module -e 'import crypto from "node:crypto"; process.stdout.write(crypto.randomBytes(8).toString("hex"));')"
@@ -1681,6 +1669,7 @@ acquire_remote_deploy_lock() {
       const now = new Date().toISOString();
       process.stdout.write(JSON.stringify({
         version: 1,
+        state: "active",
         leaseId: process.env.LEASE_ID,
         host: process.env.ACTOR,
         pid: Number(process.env.LOCK_PID),
@@ -1693,15 +1682,19 @@ acquire_remote_deploy_lock() {
     '
   )"
 
-  echo "deploy-edge: acquiring atomic R2 deploy lock in '${bucket}/${r2_key_deploy_lock}' (If-None-Match: *, leaseId=${deploy_lease_id})"
-  r2_state_put_object_conditional "$bucket" "$r2_key_deploy_lock" "$lock_payload" "create" ""
+  if [[ "$acquire_mode" == "create" ]]; then
+    echo "deploy-edge: acquiring atomic R2 deploy lock in '${bucket}/${r2_key_deploy_lock}' (If-None-Match: *, leaseId=${deploy_lease_id})"
+  else
+    echo "deploy-edge: re-acquiring released R2 deploy lock in '${bucket}/${r2_key_deploy_lock}' (If-Match: ${acquire_etag}, leaseId=${deploy_lease_id})"
+  fi
+  r2_state_put_object_conditional "$bucket" "$r2_key_deploy_lock" "$lock_payload" "$acquire_mode" "$acquire_etag"
   if [[ "$R2_PUT_STATUS" == "precondition_failed" ]]; then
     local existing_summary=""
     r2_state_get_object "$bucket" "$r2_key_deploy_lock"
     if [[ "$R2_OBJ_STATUS" == "found" ]]; then
       existing_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
     fi
-    die "refusing deployment: failed to acquire atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (${R2_PUT_ERR}; existing=${existing_summary:-locked}). Another deploy is in flight or crashed mid-deploy."
+    die "refusing deployment: failed to acquire atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (${R2_PUT_ERR}; existing=${existing_summary:-locked}). Another deploy won the lock concurrently."
   elif [[ "$R2_PUT_STATUS" != "ok" ]]; then
     die "refusing deployment: failed to acquire atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}': ${R2_PUT_ERR}"
   fi
@@ -1722,7 +1715,9 @@ acquire_remote_deploy_lock() {
   deploy_lock_held=1
 }
 
-# Helper: owner-fenced release of atomic R2 deploy lock (GET -> verify leaseId -> DELETE with If-Match).
+# Helper: owner-fenced release of atomic R2 deploy lock via conditional PUT tombstone
+# (`{"state":"released","leaseId":"<id>","releasedAt":<ms>}` with If-Match: "<etag>";
+# Cloudflare R2 does not support conditional DELETE If-Match).
 release_remote_deploy_lock() {
   local bucket="$1"
   local strict_mode="${2:-1}"
@@ -1739,8 +1734,26 @@ release_remote_deploy_lock() {
     return 1
   fi
 
-  local current_lease
-  current_lease="$(BODY="$R2_OBJ_BODY" node --input-type=module -e 'try { process.stdout.write(String(JSON.parse(process.env.BODY)?.leaseId ?? "")); } catch {}')"
+  local lock_meta=""
+  lock_meta="$(
+    BODY="$R2_OBJ_BODY" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(`${String(d?.state ?? "active")}\t${String(d?.leaseId ?? "")}`);
+      } catch {
+        process.stdout.write("corrupt\t");
+      }
+    '
+  )"
+  local current_state="" current_lease=""
+  IFS=$'\t' read -r current_state current_lease <<< "$lock_meta"
+  if [[ "$current_state" == "released" ]]; then
+    deploy_lock_held=0
+    if (( strict_mode == 1 )); then
+      die "refusing to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}': lock was already released externally"
+    fi
+    return 1
+  fi
   if [[ "$current_lease" != "$deploy_lease_id" ]]; then
     deploy_lock_held=0
     if (( strict_mode == 1 )); then
@@ -1756,16 +1769,28 @@ release_remote_deploy_lock() {
     return 1
   fi
 
-  r2_state_delete_object_conditional "$bucket" "$r2_key_deploy_lock" "$R2_OBJ_ETAG"
+  local release_payload
+  release_payload="$(
+    LEASE_ID="$deploy_lease_id" node --input-type=module -e '
+      process.stdout.write(JSON.stringify({
+        version: 1,
+        state: "released",
+        leaseId: process.env.LEASE_ID,
+        releasedAt: Date.now(),
+      }, null, 2));
+    '
+  )"
+
+  r2_state_put_object_conditional "$bucket" "$r2_key_deploy_lock" "$release_payload" "match" "$R2_OBJ_ETAG"
   deploy_lock_held=0
   deploy_lock_etag=""
-  if [[ "$R2_DEL_STATUS" != "ok" ]]; then
+  if [[ "$R2_PUT_STATUS" != "ok" ]]; then
     if (( strict_mode == 1 )); then
-      die "failed to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}' with If-Match: ${R2_DEL_ERR}"
+      die "failed to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}' via conditional PUT tombstone (If-Match): ${R2_PUT_ERR}"
     fi
     return 1
   fi
-  echo "deploy-edge: released atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (leaseId=${deploy_lease_id})"
+  echo "deploy-edge: released atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' via conditional PUT tombstone (leaseId=${deploy_lease_id})"
   return 0
 }
 

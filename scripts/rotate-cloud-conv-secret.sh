@@ -28,6 +28,10 @@ current_host="$(hostname 2>/dev/null || echo unknown)"
 lease_id=""
 remote_lock_etag=""
 remote_ckpt_etag=""
+remote_lock_released=0
+remote_lock_released_etag=""
+remote_ckpt_released=0
+remote_ckpt_released_etag=""
 
 edge_url="${PIKA_EDGE_URL:-}"
 dwell_sec="${DWELL_SEC:-360}"
@@ -633,55 +637,43 @@ r2_state_put_file_conditional() {
   R2_PUT_ETAG="$p_val"
 }
 
-r2_state_delete_object_conditional() {
+# Helper: write owner-fenced released tombstone (`{"state":"released","leaseId":"<id>","releasedAt":<ms>}`)
+# via conditional PUT If-Match (Cloudflare R2 does not support conditional DELETE If-Match).
+r2_state_write_released_tombstone() {
   local bucket="$1"
   local key="$2"
   local cond_etag="$3"
+  local tomb_tmp
+  tomb_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-tomb.XXXXXX")"
+  chmod 600 "$tomb_tmp"
+  LOCK_LEASE="$lease_id" TOMB_FILE="$tomb_tmp" node --input-type=module -e '
+    import fs from "node:fs";
+    const payload = {
+      version: 1,
+      state: "released",
+      leaseId: process.env.LOCK_LEASE,
+      releasedAt: Date.now(),
+    };
+    fs.writeFileSync(process.env.TOMB_FILE, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+  '
+  r2_state_put_file_conditional "$bucket" "$key" "$tomb_tmp" "match" "$cond_etag"
+  rm -f "$tomb_tmp"
+}
 
-  r2_state_validate_bucket_and_creds "$bucket"
-  local norm_etag
-  norm_etag="$(format_etag_for_if_match "$cond_etag")"
-  [[ -n "$norm_etag" ]] || die "missing ETag for conditional If-Match DELETE on '${bucket}/${key}'"
-
-  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
-  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-r2-del.XXXXXX")"
-  local http_code=""
-  local curl_rc=0
-  http_code="$(
-    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
-      | curl -sS --max-time 30 -K - -H "If-Match: ${norm_etag}" -X DELETE -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
-  )" || curl_rc=$?
-  local resp_body
-  resp_body="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-  rm -f "$r2_tmp_file"
-  r2_tmp_file=""
-
-  if (( curl_rc != 0 )); then
-    die "failed to delete remote R2 state '${bucket}/${key}' (curl exit ${curl_rc})"
-  fi
-  if [[ "$http_code" == "412" ]]; then
-    die "conditional R2 delete failed for '${bucket}/${key}': HTTP 412 Precondition Failed (lock/checkpoint modified by another process)"
-  fi
-
-  local del_ok=""
-  del_ok="$(
-    HTTP_CODE="$http_code" BODY="$resp_body" node --input-type=module -e '
-      const code = Number(process.env.HTTP_CODE);
-      const trimmed = (process.env.BODY ?? "").trim();
-      let parsed = null;
-      if (trimmed.startsWith("{")) {
-        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
-      }
-      if ((code === 200 || code === 204) && !(parsed && parsed.success === false)) {
-        process.stdout.write("ok");
-      } else {
-        process.stdout.write(`err:HTTP ${code} (${trimmed.slice(0, 200)})`);
+r2_json_is_released() {
+  local body="$1"
+  local st=""
+  st="$(
+    BODY="$body" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(d && typeof d === "object" && d.state === "released" ? "released" : "active");
+      } catch {
+        process.stdout.write("active");
       }
     '
   )"
-  if [[ "$del_ok" != "ok" ]]; then
-    die "failed to delete remote R2 state '${bucket}/${key}': ${del_ok#err:}"
-  fi
+  [[ "$st" == "released" ]]
 }
 
 if [[ -n "$state_bucket" ]]; then
@@ -835,7 +827,7 @@ ckpt_get_field() {
   '
 }
 
-# Helper: verify remote R2 lock ownership (leaseId + tracked ETag) and return current ETag.
+# Helper: verify remote R2 lock ownership (active state + leaseId + tracked ETag) and return current ETag.
 REMOTE_VERIFIED_ETAG=""
 verify_remote_lock_ownership() {
   local bucket="$1"
@@ -846,6 +838,9 @@ verify_remote_lock_ownership() {
   fi
   if [[ -z "$R2_OBJ_ETAG" ]]; then
     die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': missing ETag header"
+  fi
+  if r2_json_is_released "$R2_OBJ_BODY"; then
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': lock was already released externally"
   fi
   local cur_lease
   cur_lease="$(BODY="$R2_OBJ_BODY" node --input-type=module -e 'try { process.stdout.write(String(JSON.parse(process.env.BODY)?.leaseId ?? "")); } catch {}')"
@@ -873,6 +868,7 @@ acquire_or_takeover_lock_file() {
     import fs from "node:fs";
     const payload = {
       version: 1,
+      state: "active",
       pid: Number(process.env.LOCK_PID),
       host: process.env.LOCK_HOST,
       leaseId: process.env.LOCK_LEASE,
@@ -898,7 +894,8 @@ acquire_or_takeover_lock_file() {
   stage_lock_tmp=""
 }
 
-# Atomically initialize non-secret checkpoint JSON (mode 0600) and mirror to shared remote R2 state via If-None-Match: *.
+# Atomically initialize non-secret checkpoint JSON (mode 0600) and mirror to shared remote R2 state
+# via If-None-Match: * (when missing) or If-Match: "<etag>" (when overwriting a released tombstone).
 init_checkpoint() {
   local old_fp_val="$1"
   local new_fp_val="$2"
@@ -910,6 +907,7 @@ init_checkpoint() {
     const now = new Date().toISOString();
     const payload = {
       version: 1,
+      state: "active",
       leaseId: process.env.LOCK_LEASE,
       edgeUrl: process.env.EDGE_URL,
       oldFp: process.env.OLD_FP || null,
@@ -939,7 +937,11 @@ init_checkpoint() {
     fs.writeFileSync(process.env.CKPT_TMP, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
   '
   if [[ -n "$state_bucket" ]]; then
-    r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "create" ""
+    if (( remote_ckpt_released == 1 )); then
+      r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "match" "$remote_ckpt_released_etag"
+    else
+      r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "create" ""
+    fi
     remote_ckpt_etag="$R2_PUT_ETAG"
     if [[ -z "$remote_ckpt_etag" ]]; then
       r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
@@ -965,6 +967,7 @@ mark_step_done() {
     import fs from "node:fs";
     const now = new Date().toISOString();
     const c = JSON.parse(fs.readFileSync(process.env.CKPT, "utf8"));
+    c.state = "active";
     c.leaseId = process.env.LOCK_LEASE;
     c.phase = process.env.PHASE;
     c.steps[process.env.STEP] = true;
@@ -972,6 +975,7 @@ mark_step_done() {
     fs.writeFileSync(process.env.CKPT_TMP, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
     const lockPayload = {
       version: 1,
+      state: "active",
       pid: Number(process.env.LOCK_PID),
       host: process.env.LOCK_HOST,
       leaseId: process.env.LOCK_LEASE,
@@ -1179,7 +1183,7 @@ if (( status_only == 1 )); then
     r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
     if [[ "$R2_OBJ_STATUS" == "error" ]]; then
       die "failed to read remote checkpoint from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
-    elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
       echo "rotate-cloud-conv-secret: remote checkpoint (r2://${state_bucket}/${r2_key_rotation_ckpt}):"
       printf '%s\n' "$R2_OBJ_BODY"
     else
@@ -1188,7 +1192,7 @@ if (( status_only == 1 )); then
     r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
     if [[ "$R2_OBJ_STATUS" == "error" ]]; then
       die "failed to read remote lock from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
-    elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
       echo "rotate-cloud-conv-secret: active remote lock (r2://${state_bucket}/${r2_key_rotation_lock}):"
       printf '%s\n' "$R2_OBJ_BODY"
     else
@@ -1224,7 +1228,7 @@ if [[ -n "$state_bucket" ]]; then
   r2_state_get_object "$state_bucket" "$r2_key_deploy_lock"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
     die "failed to read shared remote deploy lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
-  elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+  elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
     die "refusing secret rotation: active remote deploy lock exists in R2 bucket '${state_bucket}' (${r2_key_deploy_lock}); wait for deploy to finish before rotating secrets"
   fi
 
@@ -1232,18 +1236,30 @@ if [[ -n "$state_bucket" ]]; then
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
     die "failed to read shared remote rotation checkpoint from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
   elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
-    remote_ckpt_found=1
-    remote_ckpt_body="$R2_OBJ_BODY"
-    remote_ckpt_etag="$R2_OBJ_ETAG"
+    if r2_json_is_released "$R2_OBJ_BODY"; then
+      [[ -n "$R2_OBJ_ETAG" ]] || die "released remote checkpoint '${state_bucket}/${r2_key_rotation_ckpt}' returned no ETag for conditional If-Match re-acquisition"
+      remote_ckpt_released=1
+      remote_ckpt_released_etag="$R2_OBJ_ETAG"
+    else
+      remote_ckpt_found=1
+      remote_ckpt_body="$R2_OBJ_BODY"
+      remote_ckpt_etag="$R2_OBJ_ETAG"
+    fi
   fi
 
   r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
     die "failed to read shared remote rotation lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
   elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
-    remote_lock_found=1
-    remote_lock_body="$R2_OBJ_BODY"
-    remote_lock_etag="$R2_OBJ_ETAG"
+    if r2_json_is_released "$R2_OBJ_BODY"; then
+      [[ -n "$R2_OBJ_ETAG" ]] || die "released remote rotation lock '${state_bucket}/${r2_key_rotation_lock}' returned no ETag for conditional If-Match re-acquisition"
+      remote_lock_released=1
+      remote_lock_released_etag="$R2_OBJ_ETAG"
+    else
+      remote_lock_found=1
+      remote_lock_body="$R2_OBJ_BODY"
+      remote_lock_etag="$R2_OBJ_ETAG"
+    fi
   fi
 
   if (( remote_ckpt_found == 1 )); then
@@ -1412,16 +1428,23 @@ if (( resuming == 0 )); then
   fi
   echo "rotate-cloud-conv-secret: pre-Phase 1 verified (${pre_res#ok:})"
 
-  # Acquire persistent lock via atomic If-None-Match: * + initial non-secret checkpoint BEFORE first mutation.
+  # Acquire persistent lock via atomic conditional PUT (If-None-Match: * on missing, or
+  # If-Match: "<etag>" when transitioning from a released tombstone) + initial non-secret checkpoint.
   # NOTE: Lock and checkpoint are intentionally preserved on crash/error so deploys remain
   # blocked and a subsequent run resumes deterministically (including on another machine).
-  acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "create" ""
+  if (( remote_lock_released == 1 )); then
+    acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "match" "$remote_lock_released_etag"
+  else
+    acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "create" ""
+  fi
   init_checkpoint "$old_fp" "$new_fp"
 else
   # Atomically take over (If-Match) or create (If-None-Match) remote lock lease, bind checkpoint leaseId,
   # and probe live auth-status using active PRIMARY or NEXT.
   if (( remote_lock_found == 1 )); then
     acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "match" "$remote_lock_etag"
+  elif (( remote_lock_released == 1 )); then
+    acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "match" "$remote_lock_released_etag"
   else
     acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "create" ""
   fi
@@ -1431,14 +1454,17 @@ else
     CKPT="$checkpoint_file" CKPT_TMP="$stage_ckpt_tmp" LOCK_LEASE="$lease_id" node --input-type=module -e '
       import fs from "node:fs";
       const c = JSON.parse(fs.readFileSync(process.env.CKPT, "utf8"));
+      c.state = "active";
       c.leaseId = process.env.LOCK_LEASE;
       c.updatedAt = new Date().toISOString();
       fs.writeFileSync(process.env.CKPT_TMP, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
     '
-    if (( remote_ckpt_found == 0 )); then
-      r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "create" ""
-    else
+    if (( remote_ckpt_found == 1 )); then
       r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "match" "$remote_ckpt_etag"
+    elif (( remote_ckpt_released == 1 )); then
+      r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "match" "$remote_ckpt_released_etag"
+    else
+      r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$stage_ckpt_tmp" "create" ""
     fi
     remote_ckpt_etag="$R2_PUT_ETAG"
     if [[ -z "$remote_ckpt_etag" ]]; then
@@ -1607,17 +1633,20 @@ if [[ -n "$state_bucket" ]]; then
   r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
     die "failed to read remote checkpoint before owner-fenced release: ${R2_OBJ_ERR}"
-  elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
+  elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
     cur_ckpt_lease="$(BODY="$R2_OBJ_BODY" node --input-type=module -e 'try { process.stdout.write(String(JSON.parse(process.env.BODY)?.leaseId ?? "")); } catch {}')"
     if [[ -n "$cur_ckpt_lease" && "$cur_ckpt_lease" != "$lease_id" ]]; then
-      die "refusing to delete remote checkpoint '${state_bucket}/${r2_key_rotation_ckpt}': leaseId mismatch (expected=${lease_id}, observed=${cur_ckpt_lease})"
+      die "refusing to release remote checkpoint '${state_bucket}/${r2_key_rotation_ckpt}': leaseId mismatch (expected=${lease_id}, observed=${cur_ckpt_lease})"
     fi
-    r2_state_delete_object_conditional "$state_bucket" "$r2_key_rotation_ckpt" "$R2_OBJ_ETAG"
+    if [[ -n "$remote_ckpt_etag" && "$R2_OBJ_ETAG" != "$remote_ckpt_etag" ]]; then
+      die "refusing to release remote checkpoint '${state_bucket}/${r2_key_rotation_ckpt}': ETag drift (expected=${remote_ckpt_etag}, observed=${R2_OBJ_ETAG})"
+    fi
+    r2_state_write_released_tombstone "$state_bucket" "$r2_key_rotation_ckpt" "$R2_OBJ_ETAG"
   fi
-  r2_state_delete_object_conditional "$state_bucket" "$r2_key_rotation_lock" "$lock_del_etag"
+  r2_state_write_released_tombstone "$state_bucket" "$r2_key_rotation_lock" "$lock_del_etag"
 fi
 rm -f "$checkpoint_file" "$lock_file"
-echo "rotate-cloud-conv-secret: rotation complete (primaryFp=${new_fp}, sendKey=primary, nextFp=null); local & remote checkpoint and lock released"
+echo "rotate-cloud-conv-secret: rotation complete (primaryFp=${new_fp}, sendKey=primary, nextFp=null); local & remote checkpoint and lock released (tombstone)"
 cat <<EOF
 
 rotate-cloud-conv-secret: IMPORTANT — update GitHub Actions secret PIKA_CLOUD_CONV_SECRET

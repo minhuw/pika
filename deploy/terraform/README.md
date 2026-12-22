@@ -223,16 +223,18 @@ Whenever `enable_cloud_conv = true` and the rendered Edge config sets `PIKA_CLOU
 
 ### Shared Remote R2 Atomic Locking, Two-Phase High-Water Mark, & Secret-Rotation State
 
-To keep local operator workstations and ephemeral GitHub Actions runners strictly consistent, `scripts/deploy-edge.sh` and `scripts/rotate-cloud-conv-secret.sh` store shared non-secret operational state in Cloudflare R2 (`PIKA_CLOUD_DEPLOY_STATE_BUCKET` / `--state-bucket`, defaulting automatically to Terraform output `r2_bucket_name` in BOTH scripts) using conditional R2 REST headers (`If-None-Match: *` for atomic lock acquisition, `If-Match: "<etag>"` for owner-fenced CAS updates and lock release — failing closed on HTTP `412 Precondition Failed` or `leaseId` mismatch):
+To keep local operator workstations and ephemeral GitHub Actions runners strictly consistent, `scripts/deploy-edge.sh` and `scripts/rotate-cloud-conv-secret.sh` store shared non-secret operational state in Cloudflare R2 (`PIKA_CLOUD_DEPLOY_STATE_BUCKET` / `--state-bucket`, defaulting automatically to Terraform output `r2_bucket_name` in BOTH scripts) using conditional R2 `PUT` headers (`If-None-Match: *` on first creation, `If-Match: "<etag>"` on `released -> active` re-acquisition, CAS updates, and owner-fenced `active -> released` tombstones `{"state":"released","leaseId":"<id>","releasedAt":<ms>}` — never `DELETE If-Match`, which Cloudflare R2 does not support — failing closed on HTTP `412 Precondition Failed` or `leaseId` mismatch):
 
-- `_pika-ops/cloud-conv/deploy-lock.json` — Atomic cross-machine deploy mutex acquired with `If-None-Match: *` before deploying `workers/pika-conv` and released via owner-fenced `leaseId` + `If-Match`.
+- `_pika-ops/cloud-conv/deploy-lock.json` — Atomic cross-machine deploy mutex acquired with `If-None-Match: *` (on 404) or `If-Match: "<etag>"` (from a `state: "released"` tombstone) before deploying `workers/pika-conv` and released via owner-fenced `leaseId` + conditional `PUT If-Match` tombstone.
 - `_pika-ops/cloud-conv/pi-durable-highwater.json` — Two-phase intent-first monotonic `@earendil-works/pi-durable` high-water mark: records `pendingVersion` via conditional `If-None-Match`/`If-Match` BEFORE `wrangler deploy`, confirms `piDurableVersion = max(piDurableVersion, pendingVersion)` + clears `pendingVersion` after deploy succeeds, and blocks any downgrade below `max(piDurableVersion, pendingVersion)` even if a deploy crashes mid-flight. `scripts/deploy-edge.sh` **fails closed** if the state bucket is unreadable; `--edge-only` emergency rollback leaves `workers/pika-conv` untouched and stays resilient to R2 outages.
-- `_pika-ops/cloud-conv/rotation-lock.json` — Atomic cross-machine mutual exclusion lock (`If-None-Match: *` acquire, `leaseId` + `If-Match` renewal/takeover/release) blocking concurrent deploys across workstations and CI runners during active 3-phase secret rotation.
-- `_pika-ops/cloud-conv/rotation-checkpoint.json` — Non-secret phase/step checkpoint updated via `If-Match` allowing another machine or fresh CI runner to resume a crashed rotation deterministically via:
+- `_pika-ops/cloud-conv/rotation-lock.json` — Atomic cross-machine mutual exclusion lock (`If-None-Match: *` or `If-Match` on `released` tombstone to acquire; `leaseId` + `If-Match` renewal/takeover/release tombstone) blocking concurrent deploys across workstations and CI runners during active 3-phase secret rotation.
+- `_pika-ops/cloud-conv/rotation-checkpoint.json` — Non-secret phase/step checkpoint updated via `If-Match` and released via conditional `PUT If-Match` tombstone, allowing another machine or fresh CI runner to resume a crashed rotation deterministically via:
 
 ```bash
 ./scripts/rotate-cloud-conv-secret.sh --resume --edge-url https://pika.example.com
 ```
+
+> **Live-account R2 conditional-PUT preflight check:** Cloudflare's primary documented conditional `PUT` (`If-None-Match: *` / `If-Match: "<etag>"`) contract is on R2's S3-compatible endpoint (`https://<account_id>.r2.cloudflarestorage.com`) and Workers bindings, while these scripts target the R2 REST API under `CLOUDFLARE_API_BASE_URL` (default `https://api.cloudflare.com/client/v4`). Before first production enablement, verify once against your live Cloudflare account that `PUT` with `If-None-Match: *` on an existing key and `PUT` with a stale `If-Match` ETag return HTTP `412 Precondition Failed` on your configured `CLOUDFLARE_API_BASE_URL`.
 
 ### Lossless Sealed Decommissioning Runbook (`workers/pika-conv`)
 
