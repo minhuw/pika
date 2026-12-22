@@ -53,6 +53,7 @@ import {
 	type CloudDataAccessMode,
 	type CloudDeliveryMode,
 	type CloudMessageEntry,
+	cloudApiSupportsServiceTier,
 	DEFAULT_CLOUD_TOOLS,
 	normalizeCloudMessageEntry,
 } from "../lib/cloud";
@@ -539,6 +540,21 @@ export function CloudConversationCanvas({
 		() => findModelMetadata(providers, activeProvider, activeModelId),
 		[activeModelId, activeProvider, providers],
 	);
+	const activeModelApi = useMemo(() => {
+		const models = ctrl.models?.models ?? [];
+		const exact = activeModelId
+			? models.find((m) => m.id === activeModelId && (!activeProvider || m.provider === activeProvider))
+			: undefined;
+		if (exact?.api) return exact.api;
+		if (activeProvider) {
+			const fromProvider = ctrl.models?.providerApis?.[activeProvider];
+			if (fromProvider) return fromProvider;
+			const sameProviderModel = models.find((m) => m.provider === activeProvider && m.api);
+			if (sameProviderModel?.api) return sameProviderModel.api;
+		}
+		return undefined;
+	}, [activeModelId, activeProvider, ctrl.models?.models, ctrl.models?.providerApis]);
+	const supportsServiceTier = cloudApiSupportsServiceTier(activeModelApi);
 	const activeCleanModel = useMemo(
 		() => cleanModelLabel(activeModelMeta?.modelName, activeModelId, undefined, activeModelMeta?.contextWindow),
 		[activeModelId, activeModelMeta?.contextWindow, activeModelMeta?.modelName],
@@ -679,7 +695,7 @@ export function CloudConversationCanvas({
 					...(draftModel.provider ? { provider: draftModel.provider } : {}),
 					...(draftModel.modelId ? { model: draftModel.modelId } : {}),
 					...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
-					...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+					...(supportsServiceTier && draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
 					...(draftLanguage ? { language: draftLanguage } : {}),
 					tools: draftTools,
 				});
@@ -1323,8 +1339,9 @@ export function CloudConversationCanvas({
 												{...(activeProvider ? { provider: activeProvider } : {})}
 												{...(activeModelId ? { modelId: activeModelId } : {})}
 												thinking={activeThinking}
-												serviceTier={activeServiceTier}
-												onChangeServiceTier={handleServiceTierChange}
+												{...(supportsServiceTier
+													? { serviceTier: activeServiceTier, onChangeServiceTier: handleServiceTierChange }
+													: {})}
 												open={modelPickerOpen}
 												onOpenChange={setModelPickerOpen}
 												renderTrigger={false}
@@ -1341,33 +1358,35 @@ export function CloudConversationCanvas({
 											includeMax
 										/>
 
-										{/* Service tier (standard | fast | flex) */}
-										<DropdownMenu modal={false}>
-											<DropdownMenuTrigger
-												type="button"
-												aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
-												data-cloud-service-tier=""
-												className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
-											>
-												<ServiceTierIcon tier={activeServiceTier} size={12} />
-												<span>{TIER_META[activeServiceTier].name}</span>
-												<ChevronDown size={11} {...ICON} className="opacity-65" />
-											</DropdownMenuTrigger>
-											<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
-												{SERVICE_TIERS.map((tier) => (
-													<DropdownMenuItem
-														key={tier}
-														onClick={() => handleServiceTierChange(tier)}
-														data-cloud-tier-option={tier}
-													>
-														<DropdownMenuIcon>
-															{tier === activeServiceTier ? <Check size={12} {...ICON} /> : <ServiceTierIcon tier={tier} size={12} />}
-														</DropdownMenuIcon>
-														<span>{TIER_META[tier].name}</span>
-													</DropdownMenuItem>
-												))}
-											</DropdownMenuContent>
-										</DropdownMenu>
+										{/* Service tier (standard | fast | flex) — OpenAI-family protocols only */}
+										{supportsServiceTier && (
+											<DropdownMenu modal={false}>
+												<DropdownMenuTrigger
+													type="button"
+													aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
+													data-cloud-service-tier=""
+													className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+												>
+													<ServiceTierIcon tier={activeServiceTier} size={12} />
+													<span>{TIER_META[activeServiceTier].name}</span>
+													<ChevronDown size={11} {...ICON} className="opacity-65" />
+												</DropdownMenuTrigger>
+												<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
+													{SERVICE_TIERS.map((tier) => (
+														<DropdownMenuItem
+															key={tier}
+															onClick={() => handleServiceTierChange(tier)}
+															data-cloud-tier-option={tier}
+														>
+															<DropdownMenuIcon>
+																{tier === activeServiceTier ? <Check size={12} {...ICON} /> : <ServiceTierIcon tier={tier} size={12} />}
+															</DropdownMenuIcon>
+															<span>{TIER_META[tier].name}</span>
+														</DropdownMenuItem>
+													))}
+												</DropdownMenuContent>
+											</DropdownMenu>
+										)}
 
 										{/* Response language */}
 										<ComposerLanguagePicker

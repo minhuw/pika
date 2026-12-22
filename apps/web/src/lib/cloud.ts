@@ -307,7 +307,26 @@ export interface CloudModelInfo extends HarnessModelOption {
 export interface CloudModelsResponse {
 	providers: HarnessModelProvider[];
 	models: CloudModelInfo[];
+	providerApis?: Record<string, string>;
 	updatedAt?: number | null;
+}
+
+const CLOUD_SERVICE_TIER_APIS = new Set<string>([
+	"openai-completions",
+	"openai-responses",
+	"openai-codex-responses",
+	"azure-openai-responses",
+]);
+
+/**
+ * Whether a Cloud model API protocol supports OpenAI-style `service_tier` (`RFC-010` P2-01).
+ * Returns true when `api` is omitted (default Magpie / N-1 server) or an OpenAI-family API;
+ * returns false for non-OpenAI direct providers (`anthropic-messages`, `google-generative-ai`).
+ */
+export function cloudApiSupportsServiceTier(api: string | undefined | null): boolean {
+	const normalized = api?.trim().toLowerCase();
+	if (!normalized) return true;
+	return CLOUD_SERVICE_TIER_APIS.has(normalized);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -654,11 +673,14 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 	if (Array.isArray(rec.providers)) {
 		const providers: HarnessModelProvider[] = [];
 		const models: CloudModelInfo[] = [];
+		const providerApis: Record<string, string> = {};
 		for (const item of rec.providers) {
 			if (!item || typeof item !== "object") continue;
 			const p = item as Record<string, unknown>;
 			const providerId = String(p.providerId ?? p.id ?? "magpie");
 			const name = String(p.name ?? providerId);
+			const providerApi = typeof p.api === "string" && p.api.trim() ? p.api.trim() : undefined;
+			if (providerApi) providerApis[providerId] = providerApi;
 			const rawModels = Array.isArray(p.models) ? p.models : [];
 			const mapped: HarnessModelOption[] = [];
 			for (const m of rawModels) {
@@ -673,8 +695,9 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 					...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
 					...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
 				};
+				const modelApi = typeof mr.api === "string" && mr.api.trim() ? mr.api.trim() : providerApi;
 				mapped.push(opt);
-				models.push({ ...opt, provider: providerId, ...(typeof mr.api === "string" ? { api: mr.api } : {}) });
+				models.push({ ...opt, provider: providerId, ...(modelApi ? { api: modelApi } : {}) });
 			}
 			providers.push({
 				providerId,
@@ -683,7 +706,12 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 				models: mapped,
 			});
 		}
-		return { providers, models, ...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}) };
+		return {
+			providers,
+			models,
+			...(Object.keys(providerApis).length > 0 ? { providerApis } : {}),
+			...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}),
+		};
 	}
 
 	const rawList = Array.isArray(rec.models) ? rec.models : Array.isArray(rec.data) ? rec.data : [];

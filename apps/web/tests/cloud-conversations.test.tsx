@@ -25,6 +25,7 @@ import {
 	type CloudConversationDetail,
 	type CloudConversationSummary,
 	type CloudMessageEntry,
+	cloudApiSupportsServiceTier,
 	computeCloudExportSha256,
 	createSseParser,
 	DEFAULT_CLOUD_TOOLS,
@@ -1929,5 +1930,127 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 		expect(unmatchedPill).not.toBeNull();
 		expect(unmatchedPill.getAttribute("data-cloud-tool-status")).toBe("error");
 		expect(unmatchedPill.textContent).toMatch(/web_search/);
+	});
+
+	it("P2-01: hides Service Tier picker for non-OpenAI direct providers (anthropic-messages, google-generative-ai) and keeps it visible for OpenAI-family / default Magpie", async () => {
+		// Pure helper checks
+		expect(cloudApiSupportsServiceTier(undefined)).toBe(true);
+		expect(cloudApiSupportsServiceTier(null)).toBe(true);
+		expect(cloudApiSupportsServiceTier("openai-completions")).toBe(true);
+		expect(cloudApiSupportsServiceTier("openai-responses")).toBe(true);
+		expect(cloudApiSupportsServiceTier("openai-codex-responses")).toBe(true);
+		expect(cloudApiSupportsServiceTier("azure-openai-responses")).toBe(true);
+		expect(cloudApiSupportsServiceTier("anthropic-messages")).toBe(false);
+		expect(cloudApiSupportsServiceTier("google-generative-ai")).toBe(false);
+
+		// Verify CloudApiClient.listModels propagates provider-level `api` to both models and providerApis
+		const modelsClient = new CloudApiClient(
+			new PikaApi("/", async () =>
+				jsonResponse(200, {
+					providers: [
+						{
+							id: "magpie",
+							providerId: "magpie",
+							name: "Cloud Magpie",
+							configured: true,
+							models: [{ id: "gpt-6.2-astra", name: "GPT-6.2 Astra" }],
+						},
+						{
+							id: "openai-direct",
+							providerId: "openai-direct",
+							name: "OpenAI Direct",
+							api: "openai-responses",
+							configured: true,
+							models: [{ id: "gpt-5", name: "GPT-5" }],
+						},
+						{
+							id: "anthropic-direct",
+							providerId: "anthropic-direct",
+							name: "Anthropic Direct",
+							api: "anthropic-messages",
+							configured: true,
+							models: [{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" }],
+						},
+						{
+							id: "google-direct",
+							providerId: "google-direct",
+							name: "Google Direct",
+							api: "google-generative-ai",
+							configured: true,
+							models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }],
+						},
+					],
+				}),
+			),
+		);
+		const normalizedModels = await modelsClient.listModels();
+		expect(normalizedModels.providerApis).toEqual({
+			"openai-direct": "openai-responses",
+			"anthropic-direct": "anthropic-messages",
+			"google-direct": "google-generative-ai",
+		});
+		expect(normalizedModels.models.find((m) => m.id === "claude-sonnet-4-5")?.api).toBe("anthropic-messages");
+		expect(normalizedModels.models.find((m) => m.id === "gemini-2.5-pro")?.api).toBe("google-generative-ai");
+
+		// 1) Default Magpie (no `api` field) -> Service Tier picker visible
+		const { rerender } = render(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					models: normalizedModels,
+					activeDetail: makeConversation({ provider: "magpie", model: "gpt-6.2-astra" }),
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-service-tier]")).not.toBeNull();
+
+		// 2) OpenAI direct (`openai-responses`) -> Service Tier picker visible
+		rerender(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					models: normalizedModels,
+					activeDetail: makeConversation({ provider: "openai-direct", model: "gpt-5" }),
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-service-tier]")).not.toBeNull();
+
+		// 3) OpenAI completions (`openai-completions`) -> Service Tier picker visible
+		rerender(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					models: {
+						...normalizedModels,
+						models: [
+							...normalizedModels.models,
+							{ id: "gpt-4o", name: "GPT-4o", provider: "openrouter", api: "openai-completions" },
+						],
+					},
+					activeDetail: makeConversation({ provider: "openrouter", model: "gpt-4o" }),
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-service-tier]")).not.toBeNull();
+
+		// 4) Anthropic direct (`anthropic-messages`) -> Service Tier picker hidden
+		rerender(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					models: normalizedModels,
+					activeDetail: makeConversation({ provider: "anthropic-direct", model: "claude-sonnet-4-5" }),
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-service-tier]")).toBeNull();
+
+		// 5) Google direct (`google-generative-ai`) -> Service Tier picker hidden
+		rerender(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					models: normalizedModels,
+					activeDetail: makeConversation({ provider: "google-direct", model: "gemini-2.5-pro" }),
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-service-tier]")).toBeNull();
 	});
 });
