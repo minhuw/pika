@@ -1,3 +1,48 @@
+use anyhow::{Result, anyhow};
+use pika_core::traits::{
+    SqlRow, SqlRowCounts, SqlVal, assert_bind_limit, record_query_row_counts,
+};
+
+/// Minimal execution driver shared between Cloudflare Durable Object `SqlStorage` (`wasm32`)
+/// and host-side mock DO SQLite tests (`Opus P0-1`).
+pub trait DoSqlDriver {
+    /// Executes `sql` with `params`, drains the entire cursor, and returns
+    /// `(rows, billing_rows_read, billing_rows_written)`.
+    fn exec_and_drain(&self, sql: &str, params: &[SqlVal]) -> Result<(Vec<SqlRow>, u64, u64)>;
+}
+
+/// Executes a write statement on Cloudflare DO SQLite, records workerd's billing `rows_read` /
+/// `rows_written` for telemetry, and queries `SELECT changes()` to return the true SQLite
+/// modified-row count (matching `rusqlite::Connection::execute` even when secondary index writes
+/// cause `cursor.rowsWritten` to be `>= 2`, `Opus P0-1`).
+pub fn execute_with_changes<D: DoSqlDriver>(
+    driver: &D,
+    sql: &str,
+    params: &[SqlVal],
+) -> Result<usize> {
+    assert_bind_limit(params)?;
+    let (_rows, rows_read, rows_written) = driver.exec_and_drain(sql, params)?;
+    record_query_row_counts(SqlRowCounts {
+        rows_read,
+        rows_written,
+        vm_steps: 0,
+        fullscan_steps: 0,
+    });
+    let (change_rows, _, _) = driver.exec_and_drain("SELECT changes()", &[])?;
+    let changed = match change_rows.first().and_then(|row| row.0.first()) {
+        Some(SqlVal::Int(n)) if *n >= 0 => usize::try_from(*n)
+            .map_err(|e| anyhow!("DO SQLite SELECT changes() overflow: {e}"))?,
+        Some(SqlVal::Real(f)) if f.is_finite() && *f >= 0.0 && f.fract() == 0.0 => *f as usize,
+        Some(other) => {
+            return Err(anyhow!(
+                "DO SQLite SELECT changes() returned unexpected value: {other:?}"
+            ));
+        }
+        None => return Err(anyhow!("DO SQLite SELECT changes() returned no rows")),
+    };
+    Ok(changed)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_impl {
     use std::cell::Cell;
@@ -12,6 +57,8 @@ mod wasm_impl {
     use wasm_bindgen::closure::ScopedClosure;
     use wasm_bindgen::prelude::*;
     use worker::{SqlCursor, SqlStorage, SqlStorageValue, Storage};
+
+    use super::{DoSqlDriver, execute_with_changes};
 
     #[wasm_bindgen]
     extern "C" {
@@ -148,27 +195,45 @@ mod wasm_impl {
 
     fn exec_with_params(sql: &SqlStorage, query: &str, params: &[SqlVal]) -> Result<SqlCursor> {
         assert_bind_limit(params)?;
-        let bound = params
-            .iter()
-            .map(to_sql_storage_val)
-            .collect::<Result<Vec<_>>>()?;
-        sql.exec(query, Some(bound))
+        let bound = if params.is_empty() {
+            None
+        } else {
+            Some(
+                params
+                    .iter()
+                    .map(to_sql_storage_val)
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        };
+        sql.exec(query, bound)
             .map_err(|e| anyhow!("DO SQLite exec error: {e}"))
     }
 
-    fn collect_rows(cursor: SqlCursor) -> Result<Vec<SqlRow>> {
+    fn drain_cursor_rows(cursor: SqlCursor) -> Result<(Vec<SqlRow>, u64, u64)> {
         let mut out = Vec::new();
         for item in cursor.raw() {
             let row = item.map_err(|e| anyhow!("DO SQLite row error: {e}"))?;
             out.push(SqlRow(row.into_iter().map(from_sql_storage_val).collect()));
         }
+        Ok((out, cursor.rows_read() as u64, cursor.rows_written() as u64))
+    }
+
+    fn collect_rows(cursor: SqlCursor) -> Result<Vec<SqlRow>> {
+        let (out, rows_read, rows_written) = drain_cursor_rows(cursor)?;
         record_query_row_counts(SqlRowCounts {
-            rows_read: cursor.rows_read() as u64,
-            rows_written: cursor.rows_written() as u64,
+            rows_read,
+            rows_written,
             vm_steps: 0,
             fullscan_steps: 0,
         });
         Ok(out)
+    }
+
+    impl DoSqlDriver for SqlStorage {
+        fn exec_and_drain(&self, sql: &str, params: &[SqlVal]) -> Result<(Vec<SqlRow>, u64, u64)> {
+            let cursor = exec_with_params(self, sql, params)?;
+            drain_cursor_rows(cursor)
+        }
     }
 
     impl MetaRead for DoMetaRead<'_> {
@@ -195,18 +260,7 @@ mod wasm_impl {
 
     impl MetaTx for DoMetaTx<'_> {
         fn execute(&mut self, sql: &str, params: &[SqlVal]) -> Result<usize> {
-            let cursor = exec_with_params(self.sql, sql, params)?;
-            for item in cursor.raw() {
-                item.map_err(|e| anyhow!("DO SQLite execute drain error: {e}"))?;
-            }
-            let written = cursor.rows_written();
-            record_query_row_counts(SqlRowCounts {
-                rows_read: cursor.rows_read() as u64,
-                rows_written: written as u64,
-                vm_steps: 0,
-                fullscan_steps: 0,
-            });
-            Ok(written)
+            execute_with_changes(self.sql, sql, params)
         }
 
         fn execute_batch(&mut self, sql: &str) -> Result<()> {

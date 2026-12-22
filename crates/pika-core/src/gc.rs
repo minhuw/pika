@@ -221,14 +221,15 @@ pub async fn sweep_gc(
     }
 
     let mut succeeded_ids: Vec<i64> = Vec::new();
+    let mut failed_ids: Vec<i64> = Vec::new();
     let mut single_items: Vec<(i64, String)> = Vec::new();
     let mut objects_deleted = 0usize;
     let mut multiparts_aborted = 0usize;
     let mut pages_used_total = 0usize;
     let mut first_err: Option<CoreError> = None;
 
-    for row in due {
-        if clock.now_ms() >= deadline_ms {
+    for (idx, row) in due.into_iter().enumerate() {
+        if idx > 0 && clock.now_ms() >= deadline_ms {
             has_more = true;
             break;
         }
@@ -243,6 +244,7 @@ pub async fn sweep_gc(
                     }
                 }
                 Err(err) => {
+                    failed_ids.push(row.id);
                     first_err.get_or_insert_with(|| CoreError::from(err));
                 }
             }
@@ -279,6 +281,7 @@ pub async fn sweep_gc(
                     error,
                 } => {
                     objects_deleted += n;
+                    failed_ids.push(row.id);
                     first_err.get_or_insert(error);
                 }
             }
@@ -287,8 +290,10 @@ pub async fn sweep_gc(
         }
     }
 
-    for chunk in single_items.chunks(MAX_DELETE_BATCH_KEYS) {
-        if clock.now_ms() >= deadline_ms {
+    // Guarantee at least one retired deletion batch executes before enforcing the 20 s wall-clock
+    // deadline so multipart aborts cannot cause a zero-progress loop (`Opus P2-11`).
+    for (batch_idx, chunk) in single_items.chunks(MAX_DELETE_BATCH_KEYS).enumerate() {
+        if batch_idx > 0 && clock.now_ms() >= deadline_ms {
             has_more = true;
             break;
         }
@@ -301,13 +306,14 @@ pub async fn sweep_gc(
                 }
             }
             Err(err) if chunk.len() == 1 => {
+                failed_ids.push(chunk[0].0);
                 first_err.get_or_insert_with(|| CoreError::from(err));
             }
             Err(err) => {
                 // Isolate individual failures so a single poison key does not block healthy keys.
                 first_err.get_or_insert_with(|| CoreError::from(err));
-                for (id, key) in chunk {
-                    if clock.now_ms() >= deadline_ms {
+                for (item_idx, (id, key)) in chunk.iter().enumerate() {
+                    if (batch_idx > 0 || item_idx > 0) && clock.now_ms() >= deadline_ms {
                         has_more = true;
                         break;
                     }
@@ -317,6 +323,7 @@ pub async fn sweep_gc(
                             succeeded_ids.push(*id);
                         }
                         Err(e) => {
+                            failed_ids.push(*id);
                             first_err.get_or_insert_with(|| CoreError::from(e));
                         }
                     }
@@ -325,10 +332,22 @@ pub async fn sweep_gc(
         }
     }
 
-    let retired_deleted = if succeeded_ids.is_empty() {
+    let retired_deleted = if succeeded_ids.is_empty() && failed_ids.is_empty() {
         0
     } else {
-        meta.tx(|tx| catalog::delete_retired_ids(tx, &succeeded_ids))?
+        let backoff_now_ms = clock.now_ms();
+        meta.tx(|tx| {
+            let deleted = if succeeded_ids.is_empty() {
+                0
+            } else {
+                catalog::delete_retired_ids(tx, &succeeded_ids)?
+            };
+            if !failed_ids.is_empty() {
+                // Rotate failing retired rows behind healthy rows (`Astra P2-04`).
+                catalog::backoff_failed_retired_ids(tx, &failed_ids, backoff_now_ms)?;
+            }
+            Ok(deleted)
+        })?
     };
 
     if let Some(err) = first_err {
@@ -1025,9 +1044,18 @@ mod tests {
         assert_eq!(err.http_status(), 503);
         assert_eq!(objs.inner.aborted.lock().unwrap().len(), 1);
 
-        // Single rows succeeded -> removed from retired_objects; failed prefix row retained!
+        // Single rows succeeded -> removed from retired_objects; failed prefix row retained and
+        // backed off by `RETIRED_OBJECT_RETRY_BACKOFF_MS` so it does not starve healthy items!
+        assert!(
+            meta.read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
+                .unwrap()
+                .is_empty()
+        );
+        let later = clock
+            .now_ms()
+            .saturating_add(catalog::RETIRED_OBJECT_RETRY_BACKOFF_MS);
         let remaining = meta
-            .read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
+            .read(|r| catalog::list_due_retired(r, later, 50))
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert!(remaining[0].is_prefix);
@@ -1035,13 +1063,15 @@ mod tests {
         assert!(!objs.inner.map.lock().unwrap().contains_key("u/default/staging/s1"));
         assert!(!objs.inner.map.lock().unwrap().contains_key("u/default/staging/s2"));
 
-        // Second sweep drains the remaining prefix object and clears retired_objects to 0.
-        let stats = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap();
+        // Once the retry backoff window elapses, second sweep drains the remaining prefix object
+        // and clears retired_objects to 0.
+        let retry_clock = FixedClock(later);
+        let stats = sweep_gc(&cfg, &meta, &objs, &retry_clock, 50).await.unwrap();
         assert_eq!(stats.retired_deleted, 1);
         assert_eq!(stats.objects_deleted, 1);
         assert!(objs.inner.map.lock().unwrap().is_empty());
         assert!(
-            meta.read(|r| catalog::list_due_retired(r, clock.now_ms(), 50))
+            meta.read(|r| catalog::list_due_retired(r, retry_clock.now_ms(), 50))
                 .unwrap()
                 .is_empty()
         );

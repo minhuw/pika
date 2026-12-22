@@ -23,9 +23,10 @@ pub fn is_tail_ingest_route(rel_path: &str) -> bool {
     normalize_path(rel_path).trim_start_matches('/') == "__internal/tail-ingest"
 }
 
-/// Returns `true` ONLY for the exact 6 dynamic-HMAC-authenticated Cloud Conversation internal
-/// routes exposed on `EdgeWorker` (`RFC-010` §4.1.4 item 1):
+/// Returns `true` ONLY for the exact 7 dynamic-HMAC-authenticated Cloud Conversation internal
+/// routes exposed on `EdgeWorker` (`RFC-010` §4.1.4 item 1, `Astra P0-03`):
 /// - `GET /__internal/cloud-conv/auth-status`
+/// - `GET /__internal/cloud-conv/tenants`
 /// - `GET /__internal/cloud-conv/config`
 /// - `POST /__internal/cloud-conv/meta/:id`
 /// - `PUT /__internal/cloud-conv/ingest/stage-line`
@@ -36,6 +37,7 @@ pub fn is_cloud_conv_internal_route(rel_path: &str) -> bool {
     if matches!(
         trimmed,
         "__internal/cloud-conv/auth-status"
+            | "__internal/cloud-conv/tenants"
             | "__internal/cloud-conv/config"
             | "__internal/cloud-conv/ingest/stage-line"
             | "__internal/cloud-conv/ingest/batch"

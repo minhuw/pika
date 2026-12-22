@@ -481,6 +481,14 @@ fn decode_opt_str(raw: Option<&str>, max_bytes: usize) -> Option<String> {
     raw.and_then(|v| raw_str_prefix_str(v, max_bytes).map(|(s, _)| s))
 }
 
+fn decode_opt_tool_call_id(raw: Option<&str>) -> Option<String> {
+    decode_opt_str(raw, redact::TOOL_CALL_ID_MAX_BYTES).map(|mut s| {
+        let keep = redact::truncate_tool_call_id(&s).len();
+        s.truncate(keep);
+        s
+    })
+}
+
 fn decode_opt_int(raw: Option<&str>) -> Option<i64> {
     let v = raw?;
     if v.len() > 64 {
@@ -1081,7 +1089,7 @@ pub fn extract_line(
                                     None
                                 }
                             };
-                            let call_id = decode_opt_str(bid, 256);
+                            let call_id = decode_opt_tool_call_id(bid);
                             let name = decode_opt_str(bname, 256);
                             let is_mem = name.as_deref().is_some_and(is_memory_tool);
 
@@ -1328,7 +1336,7 @@ pub fn extract_line(
                     }
                 }
                 Some("toolResult") => {
-                    let call_id = decode_opt_str(msg.tool_call_id, 256);
+                    let call_id = decode_opt_tool_call_id(msg.tool_call_id);
                     if let Some(cid) = &call_id {
                         tool_call_ids.push(cid.clone());
                     }
@@ -1952,7 +1960,7 @@ pub fn rehydrate_line_facts_for_pdx(
                         ordinal += 1;
                         total_count = total_count.saturating_add(1);
                         let part = u16::try_from(ordinal).ok();
-                        let Some(call_id) = decode_opt_str(bid, 256) else {
+                        let Some(call_id) = decode_opt_tool_call_id(bid) else {
                             return;
                         };
                         let name = decode_opt_str(bname, 256);

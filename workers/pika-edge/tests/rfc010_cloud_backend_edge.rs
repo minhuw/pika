@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::WorkerHarness;
 use pika_backend::auth::{AuthMode, WorkerConfig};
@@ -337,6 +337,8 @@ fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
                 api_key: Some("sk-openai-test-9999".to_owned()),
                 headers: BTreeMap::new(),
                 enabled: true,
+                context_window: None,
+                max_tokens: None,
             }],
         },
     )
@@ -604,6 +606,7 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
             mcp: Some(false),
             browser: None,
         }),
+        ..Default::default()
     };
     let CloudConvCreateRpcResp::NeedsInit {
         conversation: init_conv,
@@ -1221,6 +1224,8 @@ fn cloud_models_provider_routing_include_archived_and_seal_error_preservation() 
                     api_key: Some("sk-ant-direct-12345".to_owned()),
                     enabled: true,
                     headers: BTreeMap::new(),
+                    context_window: None,
+                    max_tokens: None,
                 },
                 PutCloudProviderInput {
                     id: "disabled-openai".to_owned(),
@@ -1230,6 +1235,8 @@ fn cloud_models_provider_routing_include_archived_and_seal_error_preservation() 
                     api_key: Some("sk-disabled-12345".to_owned()),
                     enabled: false,
                     headers: BTreeMap::new(),
+                    context_window: None,
+                    max_tokens: None,
                 },
             ],
         },
@@ -2672,4 +2679,1336 @@ fn astra_p1_02_bug1a_fail_closed_status_and_compensating_rollback() {
     );
     assert!(!conv_after_rb2.tools.web);
     assert!(!conv_after_rb2.tools.mcp);
+}
+
+// ============================================================================
+// 10. R2 Dual-Review Regressions (Opus P0-1, P1-3, P2-1/6/7/8/9/10/11;
+//     Astra P0-03, P1-04/05/07/10/11, P2-03/05)
+// ============================================================================
+
+#[test]
+fn opus_p0_1_do_meta_execute_uses_select_changes_despite_inflated_workerd_rows_written() {
+    use std::sync::Mutex;
+    use pika_core::catalog::CloudNameSource;
+    use pika_core::traits::{Meta, MetaRead, MetaTx, SqlRow, SqlVal};
+    use pika_edge::do_meta::{DoSqlDriver, execute_with_changes};
+
+    /// Simulates Cloudflare `workerd` DO SQLite where `cursor.rowsWritten` counts BOTH the table
+    /// write AND secondary index writes (e.g., `rowsWritten = changed + 2 >= 3` when updating
+    /// `cloud_conversations.updated_at`, which participates in `idx_cloud_conversations_list`),
+    /// while `SELECT changes()` returns the true SQLite modified-row count!
+    struct MockWorkerdSqlDriver {
+        conn: Mutex<rusqlite::Connection>,
+        last_rows_written: std::sync::atomic::AtomicU64,
+    }
+
+    impl MockWorkerdSqlDriver {
+        fn new_in_memory() -> Self {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            Self {
+                conn: Mutex::new(conn),
+                last_rows_written: std::sync::atomic::AtomicU64::new(0),
+            }
+        }
+
+        fn to_rusqlite_params(params: &[SqlVal]) -> Vec<rusqlite::types::Value> {
+            params
+                .iter()
+                .map(|v| match v {
+                    SqlVal::Null => rusqlite::types::Value::Null,
+                    SqlVal::Int(i) => rusqlite::types::Value::Integer(*i),
+                    SqlVal::Real(f) => rusqlite::types::Value::Real(*f),
+                    SqlVal::Text(s) => rusqlite::types::Value::Text(s.clone()),
+                    SqlVal::Blob(b) => rusqlite::types::Value::Blob(b.clone()),
+                })
+                .collect()
+        }
+
+        fn from_rusqlite_ref(v: rusqlite::types::ValueRef<'_>) -> SqlVal {
+            match v {
+                rusqlite::types::ValueRef::Null => SqlVal::Null,
+                rusqlite::types::ValueRef::Integer(i) => SqlVal::Int(i),
+                rusqlite::types::ValueRef::Real(f) => SqlVal::Real(f),
+                rusqlite::types::ValueRef::Text(b) => {
+                    SqlVal::Text(String::from_utf8_lossy(b).into_owned())
+                }
+                rusqlite::types::ValueRef::Blob(b) => SqlVal::Blob(b.to_vec()),
+            }
+        }
+    }
+
+    impl DoSqlDriver for MockWorkerdSqlDriver {
+        fn exec_and_drain(
+            &self,
+            sql: &str,
+            params: &[SqlVal],
+        ) -> anyhow::Result<(Vec<SqlRow>, u64, u64)> {
+            let conn = self.conn.lock().unwrap();
+            let bound = Self::to_rusqlite_params(params);
+            let mut stmt = conn.prepare(sql)?;
+            let col_count = stmt.column_count();
+            if col_count > 0 {
+                let mut rows_out = Vec::new();
+                let mut rows = stmt.query(rusqlite::params_from_iter(bound.iter()))?;
+                while let Some(r) = rows.next()? {
+                    let mut vals = Vec::with_capacity(col_count);
+                    for i in 0..col_count {
+                        vals.push(Self::from_rusqlite_ref(r.get_ref(i)?));
+                    }
+                    rows_out.push(SqlRow(vals));
+                }
+                Ok((rows_out, 1, 0))
+            } else {
+                let changed = stmt.execute(rusqlite::params_from_iter(bound.iter()))?;
+                // Inflate workerd billing `rowsWritten` to simulate table + secondary index writes
+                // (e.g. `rowsWritten = 3` for a 1-row UPDATE!).
+                let inflated_rows_written = if changed > 0 {
+                    (changed as u64).saturating_add(2)
+                } else {
+                    0
+                };
+                self.last_rows_written
+                    .store(inflated_rows_written, std::sync::atomic::Ordering::SeqCst);
+                Ok((Vec::new(), 1, inflated_rows_written))
+            }
+        }
+    }
+
+    struct MockWorkerdDoMeta {
+        driver: MockWorkerdSqlDriver,
+    }
+
+    impl MockWorkerdDoMeta {
+        fn new() -> Self {
+            let m = Self {
+                driver: MockWorkerdSqlDriver::new_in_memory(),
+            };
+            m.tx(|tx| pika_core::catalog::init_schema(tx)).unwrap();
+            m
+        }
+    }
+
+    struct MockTx<'a>(&'a MockWorkerdSqlDriver);
+
+    impl MetaRead for MockTx<'_> {
+        fn query(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Vec<SqlRow>> {
+            Ok(self.0.exec_and_drain(sql, params)?.0)
+        }
+        fn query_opt(&self, sql: &str, params: &[SqlVal]) -> anyhow::Result<Option<SqlRow>> {
+            Ok(self.query(sql, params)?.into_iter().next())
+        }
+    }
+
+    impl MetaTx for MockTx<'_> {
+        fn execute(&mut self, sql: &str, params: &[SqlVal]) -> anyhow::Result<usize> {
+            execute_with_changes(self.0, sql, params)
+        }
+        fn execute_batch(&mut self, sql: &str) -> anyhow::Result<()> {
+            self.0.conn.lock().unwrap().execute_batch(sql)?;
+            Ok(())
+        }
+    }
+
+    impl Meta for MockWorkerdDoMeta {
+        fn read<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&dyn MetaRead) -> anyhow::Result<R>,
+        {
+            let reader = MockTx(&self.driver);
+            f(&reader)
+        }
+        fn tx<F, R>(&self, f: F) -> anyhow::Result<R>
+        where
+            F: FnOnce(&mut dyn MetaTx) -> anyhow::Result<R>,
+        {
+            self.driver.conn.lock().unwrap().execute_batch("BEGIN")?;
+            let mut tx = MockTx(&self.driver);
+            match f(&mut tx) {
+                Ok(v) => {
+                    self.driver.conn.lock().unwrap().execute_batch("COMMIT")?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = self.driver.conn.lock().unwrap().execute_batch("ROLLBACK");
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    let meta = MockWorkerdDoMeta::new();
+    let worker_cfg = cloud_cfg();
+    let engine_cfg = pika_core::EngineConfig::default();
+    let clock = common::ManualClock::new(1_767_225_600_000);
+    let id_gen = common::SeqIdGen::new();
+    let cat = default_model_catalog();
+
+    put_magpie_cloud_settings(
+        &meta,
+        &clock,
+        &worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-p0-test-123".to_owned()),
+        },
+    )
+    .unwrap();
+
+    // 1. Create -> Activate CAS (`updated == 1` despite `rowsWritten == 3`!)
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &meta,
+        &worker_cfg,
+        &clock,
+        &id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            name: Some("Workerd Test".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    let cid = init_conv.id.clone();
+
+    let act = do_cloud_conv_activate(
+        &meta,
+        &engine_cfg,
+        &clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: cid.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(
+        matches!(act, CloudConvActivateRpcResp::Activated { .. }),
+        "activate CAS must see changes()==1 and return Activated (not AlreadyActive!) even when rowsWritten==3"
+    );
+    assert_eq!(
+        meta.driver
+            .last_rows_written
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "mock workerd driver must have reported inflated rowsWritten=3"
+    );
+
+    // 2. PATCH (`changed == 1` despite `rowsWritten == 3`!)
+    let patched = do_cloud_conv_patch(
+        &meta,
+        &worker_cfg,
+        &clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: cid.clone(),
+            name: Some(Some("Renamed on Workerd".to_owned())),
+            pinned: Some(true),
+            model: Some("gpt-4o".to_owned()),
+            active_context_tokens: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patched.conversation.name.as_deref(), Some("Renamed on Workerd"));
+    assert_eq!(patched.conversation.name_source, CloudNameSource::Owner);
+    assert!(patched.conversation.pinned);
+    assert_eq!(patched.conversation.model.as_deref(), Some("gpt-4o"));
+    assert_eq!(
+        meta.driver
+            .last_rows_written
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+
+    // 3. PATCH rollback (`changed == 1` despite `rowsWritten == 3`, AND stale rev returns `changes()==0`!)
+    let snap = patched.previous_config.unwrap();
+    let rb = do_cloud_conv_patch_rollback(
+        &meta,
+        &worker_cfg,
+        &clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: cid.clone(),
+            snapshot: snap.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb.rolled_back);
+    assert_eq!(rb.conversation.as_ref().unwrap().name.as_deref(), Some("Workerd Test"));
+    assert!(!rb.conversation.as_ref().unwrap().pinned);
+    let stale_rb = do_cloud_conv_patch_rollback(
+        &meta,
+        &worker_cfg,
+        &clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: cid.clone(),
+            snapshot: snap,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!stale_rb.rolled_back);
+
+    // 4. Archive-repair begin & complete (`changed == 1` despite `rowsWritten == 3`!)
+    let repair = do_cloud_conv_repair_begin(
+        &meta,
+        &engine_cfg,
+        &clock,
+        &id_gen,
+        &CloudConvRepairBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: cid.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(repair.archive_epoch, 2);
+    let wrong_epoch = do_cloud_conv_repair_complete(
+        &meta,
+        &clock,
+        &CloudConvRepairCompleteRpcReq {
+            id: cid.clone(),
+            archive_epoch: 99,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!wrong_epoch.completed);
+    let done_repair = do_cloud_conv_repair_complete(
+        &meta,
+        &clock,
+        &CloudConvRepairCompleteRpcReq {
+            id: cid.clone(),
+            archive_epoch: 2,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(done_repair.completed);
+
+    // 5. Seal (`changed == 1` despite `rowsWritten == 3`!)
+    let sealed = do_cloud_conv_seal(
+        &meta,
+        &clock,
+        &CloudConvSealRpcReq {
+            id: cid,
+            manifest: CloudSealManifest {
+                sealed_entry_id: 7,
+                sealed_entry_count: 7,
+                sealed_inbox_count: 0,
+                sealed_sha256: "a".repeat(64),
+            },
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(sealed.lifecycle_state, CloudLifecycleState::Sealed);
+}
+
+#[tokio::test]
+async fn astra_p0_03_fail_closed_historical_and_active_tenant_registry_and_paginated_inventory() {
+    use pika_backend::cloud_auth::{HmacDirection, sign_cloud_conv_headers, verify_cloud_conv_headers};
+    use pika_backend::query::{QueryParams, parse_cloud_internal_tenants_query};
+    use pika_backend::route_table::{RouteId, RouteMatch, match_route};
+    use pika_backend::routing::is_cloud_conv_internal_route;
+    use pika_backend::split_rpc::{
+        CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_HISTORICAL_TENANTS_PREFIX, CloudCronBackend,
+        CloudCronListPage, ReconcileAlarmResp, cloud_active_tenant_key,
+        cloud_historical_tenant_key, delete_cloud_active_tenant_marker_guarded,
+        list_cloud_tenants_page, register_cloud_tenant_markers,
+    };
+
+    struct RegistryMockBackend {
+        objects: std::sync::Mutex<BTreeMap<String, String>>,
+        fail_put_prefix: std::sync::Mutex<Option<String>>,
+        fail_reconcile_after_delete: std::sync::Mutex<Option<String>>,
+        fail_reconcile_now: std::sync::Mutex<BTreeSet<String>>,
+        tenant_empty: std::sync::Mutex<BTreeMap<String, bool>>,
+        now_ms: std::sync::atomic::AtomicI64,
+    }
+
+    impl RegistryMockBackend {
+        fn new() -> Self {
+            Self {
+                objects: std::sync::Mutex::new(BTreeMap::new()),
+                fail_put_prefix: std::sync::Mutex::new(None),
+                fail_reconcile_after_delete: std::sync::Mutex::new(None),
+                fail_reconcile_now: std::sync::Mutex::new(BTreeSet::new()),
+                tenant_empty: std::sync::Mutex::new(BTreeMap::new()),
+                now_ms: std::sync::atomic::AtomicI64::new(1_767_225_600_000),
+            }
+        }
+    }
+
+    impl CloudCronBackend for RegistryMockBackend {
+        async fn get_text(&self, key: &str) -> Result<Option<String>, String> {
+            Ok(self.objects.lock().unwrap().get(key).cloned())
+        }
+        async fn put_text(&self, key: &str, body: String) -> Result<(), String> {
+            if let Some(ref bad_prefix) = *self.fail_put_prefix.lock().unwrap()
+                && key.starts_with(bad_prefix)
+            {
+                return Err("injected R2 PUT failure".to_owned());
+            }
+            self.objects.lock().unwrap().insert(key.to_owned(), body);
+            Ok(())
+        }
+        async fn delete_key(&self, key: &str) -> Result<(), String> {
+            self.objects.lock().unwrap().remove(key);
+            if let Some(uid) = self.fail_reconcile_after_delete.lock().unwrap().take() {
+                self.fail_reconcile_now.lock().unwrap().insert(uid);
+            }
+            Ok(())
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> Result<CloudCronListPage, String> {
+            let objs = self.objects.lock().unwrap();
+            let mut matched: Vec<String> = objs
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .filter(|k| cursor.is_none_or(|c| k.as_str() > c))
+                .cloned()
+                .collect();
+            let truncated = matched.len() > limit;
+            if truncated {
+                matched.truncate(limit);
+            }
+            let next_cursor = if truncated {
+                matched.last().cloned()
+            } else {
+                None
+            };
+            Ok(CloudCronListPage {
+                keys: matched,
+                truncated,
+                cursor: next_cursor,
+            })
+        }
+        async fn reconcile_tenant(&self, uid: &str) -> Result<ReconcileAlarmResp, String> {
+            if self.fail_reconcile_now.lock().unwrap().contains(uid) {
+                return Err("DO unreachable during post-delete recheck".to_owned());
+            }
+            let empty = *self.tenant_empty.lock().unwrap().get(uid).unwrap_or(&true);
+            Ok(ReconcileAlarmResp {
+                alarm_armed: !empty,
+                next_alarm_ms: None,
+                tenant_cloud_empty: empty,
+            })
+        }
+        fn now_ms(&self) -> i64 {
+            self.now_ms.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    // 1. Route & dynamic HMAC contract for `GET /__internal/cloud-conv/tenants`
+    assert!(is_cloud_conv_internal_route("/__internal/cloud-conv/tenants"));
+    let matched = match_route("/__internal/cloud-conv/tenants");
+    assert!(matches!(
+        matched,
+        RouteMatch::Matched(ref m) if m.id == RouteId::InternalCloudConvTenants
+    ));
+    assert!(RouteId::InternalCloudConvTenants.allows_method("GET"));
+    assert!(!RouteId::InternalCloudConvTenants.allows_method("POST"));
+    assert!(RouteId::InternalCloudConvTenants.is_cloud_internal_route());
+
+    let cfg = cloud_cfg();
+    let secrets = cfg.cloud_conv_secrets();
+    let now = 1_767_225_600_000;
+    let signed = sign_cloud_conv_headers(
+        &secrets,
+        HmacDirection::C2e,
+        "",
+        "",
+        "GET",
+        "/__internal/cloud-conv/tenants",
+        "",
+        now,
+    )
+    .unwrap();
+    assert!(
+        verify_cloud_conv_headers(
+            &signed,
+            "GET",
+            &secrets,
+            HmacDirection::C2e,
+            "",
+            "",
+            "/__internal/cloud-conv/tenants",
+            false,
+            now + 100,
+        )
+        .is_ok()
+    );
+    let tq = parse_cloud_internal_tenants_query(
+        &QueryParams::parse_strict("limit=2&cursor=abc").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tq.limit, 2);
+    assert_eq!(tq.cursor.as_deref(), Some("abc"));
+
+    // 2. Fail-closed registration when historical OR active R2 PUT fails -> 503 cloud_tenant_registry_unavailable!
+    let backend = RegistryMockBackend::new();
+    *backend.fail_put_prefix.lock().unwrap() = Some(CLOUD_HISTORICAL_TENANTS_PREFIX.to_owned());
+    let err_hist = register_cloud_tenant_markers(&backend, "alice").await.unwrap_err();
+    assert_eq!(err_hist.status, 503);
+    assert_eq!(err_hist.code, "cloud_tenant_registry_unavailable");
+
+    *backend.fail_put_prefix.lock().unwrap() = Some("cloud-active-tenants/".to_owned());
+    let err_act = register_cloud_tenant_markers(&backend, "alice").await.unwrap_err();
+    assert_eq!(err_act.status, 503);
+    assert_eq!(err_act.code, "cloud_tenant_registry_unavailable");
+    *backend.fail_put_prefix.lock().unwrap() = None;
+
+    // 3. Successful registration writes BOTH historical (`firstSeenAt`) and active markers; re-register preserves `firstSeenAt`!
+    for uid in ["alice", "bob", "carol"] {
+        register_cloud_tenant_markers(&backend, uid).await.unwrap();
+    }
+    let alice_hist_v1: Value = serde_json::from_str(
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .get(&cloud_historical_tenant_key("alice"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alice_hist_v1["uid"], "alice");
+    let first_seen = alice_hist_v1["firstSeenAt"].as_i64().unwrap();
+    backend
+        .now_ms
+        .fetch_add(60_000, std::sync::atomic::Ordering::SeqCst);
+    register_cloud_tenant_markers(&backend, "alice").await.unwrap();
+    let alice_hist_v2: Value = serde_json::from_str(
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .get(&cloud_historical_tenant_key("alice"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(alice_hist_v2["firstSeenAt"].as_i64().unwrap(), first_seen);
+
+    // 4. Guarded delete:
+    //    - If post-delete `reconcile_tenant` returns `Err(...)`, MUST conservatively re-PUT active marker & return `false`!
+    //    - NEVER deletes `cloud-historical-tenants/*`!
+    backend.tenant_empty.lock().unwrap().insert("bob".to_owned(), true);
+    *backend.fail_reconcile_after_delete.lock().unwrap() = Some("bob".to_owned());
+    assert!(
+        !delete_cloud_active_tenant_marker_guarded(&backend, "bob").await,
+        "post-delete recheck error must conservatively restore active marker and return false"
+    );
+    assert!(
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&cloud_active_tenant_key("bob"))
+    );
+    assert!(
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&cloud_historical_tenant_key("bob"))
+    );
+
+    //    - Cleanly emptied `carol`: active marker deleted, PERMANENT historical marker RETAINED!
+    backend.tenant_empty.lock().unwrap().insert("carol".to_owned(), true);
+    assert!(delete_cloud_active_tenant_marker_guarded(&backend, "carol").await);
+    assert!(
+        !backend
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&cloud_active_tenant_key("carol"))
+    );
+    assert!(
+        backend
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&cloud_historical_tenant_key("carol")),
+        "historical tenant record MUST NEVER be deleted when tenant empties"
+    );
+
+    // Add `_cursor.json` to ensure inventory skips it cleanly.
+    backend
+        .put_text(
+            CLOUD_ACTIVE_TENANTS_CURSOR_KEY,
+            json!({ "cursor": null, "updatedAt": 1 }).to_string(),
+        )
+        .await
+        .unwrap();
+
+    // 5. Paginated `list_cloud_tenants_page` (`limit = 2`) enumerates ALL 3 historical & 2 active tenants!
+    let mut all_hist = BTreeSet::new();
+    let mut all_active = BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = list_cloud_tenants_page(&backend, cursor.as_deref(), 2)
+            .await
+            .unwrap();
+        for e in page.historical_tenants {
+            assert!(e.key.starts_with(CLOUD_HISTORICAL_TENANTS_PREFIX));
+            all_hist.insert(e.uid);
+        }
+        for e in page.active_tenants {
+            assert!(e.key.starts_with("cloud-active-tenants/"));
+            all_active.insert(e.uid);
+        }
+        pages += 1;
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 10, "pagination must terminate cleanly");
+    }
+    assert_eq!(
+        all_hist,
+        BTreeSet::from(["alice".to_owned(), "bob".to_owned(), "carol".to_owned()])
+    );
+    assert_eq!(
+        all_active,
+        BTreeSet::from(["alice".to_owned(), "bob".to_owned()])
+    );
+
+    // 6. Corrupt historical marker fails closed (`500 cloud_tenant_registry_corrupt`)!
+    backend
+        .objects
+        .lock()
+        .unwrap()
+        .insert(cloud_historical_tenant_key("corrupt"), "not-json".to_owned());
+    let corrupt_err = list_cloud_tenants_page(&backend, None, 100)
+        .await
+        .unwrap_err();
+    assert_eq!(corrupt_err.status, 500);
+    assert_eq!(corrupt_err.code, "cloud_tenant_registry_corrupt");
+}
+
+#[test]
+fn opus_p1_3_p2_8_p2_10_and_astra_p1_05_p1_10_provider_routing_least_privilege_and_bounded_models() {
+    use pika_backend::split_rpc::{
+        CloudModelMetaHints, MAX_CLOUD_MODELS_PER_PROVIDER, MAX_CLOUD_MODELS_RESPONSE_BYTES,
+        MAX_CLOUD_MODELS_TOTAL, resolve_cloud_model_meta_with_hints,
+    };
+
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie-cloud.example.com".to_owned()),
+            api_key: Some("sk-magpie-only-123".to_owned()),
+        },
+    )
+    .unwrap();
+    put_cloud_providers(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudProvidersRequest {
+            providers: vec![
+                PutCloudProviderInput {
+                    id: "openai-direct".to_owned(),
+                    name: Some("OpenAI Direct".to_owned()),
+                    api: Some("openai-responses".to_owned()),
+                    base_url: "https://api.openai.com/v1".to_owned(),
+                    api_key: Some("sk-openai-direct-secret".to_owned()),
+                    enabled: true,
+                    headers: BTreeMap::new(),
+                    context_window: Some(32_000),
+                    max_tokens: Some(4_096),
+                },
+                PutCloudProviderInput {
+                    id: "anthropic-direct".to_owned(),
+                    name: Some("Anthropic Direct".to_owned()),
+                    api: Some("anthropic-messages".to_owned()),
+                    base_url: "https://api.anthropic.com/v1".to_owned(),
+                    api_key: Some("sk-ant-direct-secret".to_owned()),
+                    enabled: true,
+                    headers: BTreeMap::new(),
+                    context_window: None,
+                    max_tokens: None,
+                },
+                PutCloudProviderInput {
+                    id: "disabled-direct".to_owned(),
+                    name: Some("Disabled".to_owned()),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: "https://api.example.com/v1".to_owned(),
+                    api_key: Some("sk-disabled-secret".to_owned()),
+                    enabled: false,
+                    headers: BTreeMap::new(),
+                    context_window: None,
+                    max_tokens: None,
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    // 1. Opus P1-3: Unconfigured / disabled provider rejected with `400 cloud_provider_unconfigured`
+    //    even when Magpie Cloud IS configured!
+    for bad_provider in ["anthropic", "disabled-direct", "nonexistent"] {
+        let err = do_cloud_conv_create(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &h.id_gen,
+            None,
+            &CloudConvCreateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                provider: Some(bad_provider.to_owned()),
+                model: Some("claude-sonnet-4-5".to_owned()),
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "cloud_provider_unconfigured");
+    }
+
+    // 2. Astra P1-05: Omitted/empty `provider` normalizes to `Some("magpie")` at write time!
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: magpie_conv,
+        init_nonce,
+        init_body,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        None,
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            provider: None,
+            model: Some("model-a".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert_eq!(magpie_conv.provider.as_deref(), Some("magpie"));
+    assert_eq!(init_body["provider"], "magpie");
+    assert_eq!(init_body["modelMeta"]["provider"], "magpie");
+
+    do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: magpie_conv.id.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+
+    // Simulate legacy row where `provider` column was SQL NULL, then PATCH only `{ model: "model-b" }`
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "UPDATE cloud_conversations SET provider = NULL WHERE id = ?1",
+                pika_core::sql_params!(&magpie_conv.id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Opus P2-8: `/__internal/cloud-conv/config` on NULL provider treats it strictly as `"magpie"`
+    // and returns ZERO `directProviders` credentials!
+    let legacy_cfg = do_cloud_conv_config(
+        &h.meta,
+        &h.worker_cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: magpie_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(legacy_cfg["provider"], "magpie");
+    assert_eq!(legacy_cfg["magpieCloud"]["apiKey"], "sk-magpie-only-123");
+    assert!(
+        legacy_cfg["directProviders"].as_array().unwrap().is_empty(),
+        "missing/empty provider MUST NOT release ANY direct provider keys!"
+    );
+
+    // Model-only PATCH on legacy NULL-provider row populates `provider = "magpie"` in DB & config_sync!
+    let patched_b = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: magpie_conv.id.clone(),
+            model: Some("model-b".to_owned()),
+            active_context_tokens: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patched_b.conversation.provider.as_deref(), Some("magpie"));
+    assert_eq!(patched_b.config_sync["provider"], "magpie");
+    assert_eq!(patched_b.config_sync["modelMeta"]["provider"], "magpie");
+    assert_eq!(patched_b.config_sync["modelMeta"]["id"], "model-b");
+
+    // 3. Opus P2-10 + Astra P1-10: Direct provider with configured 32K/4K limits enforces
+    //    `available = 32_000 - 4_096 - 4_096 = 23_808` (NOT blind 200K/50K)!
+    let patch_over_32k = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: magpie_conv.id.clone(),
+            provider: Some("openai-direct".to_owned()),
+            model: Some("small-custom-32k".to_owned()),
+            active_context_tokens: Some(23_809),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(patch_over_32k.status, 409);
+    assert_eq!(patch_over_32k.code, "context_exceeds_target_model_window");
+
+    // Within 23_808 succeeds and preserves direct provider `api`, `contextWindow`, `maxTokens`!
+    let patch_ok_32k = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        None,
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: magpie_conv.id.clone(),
+            provider: Some("openai-direct".to_owned()),
+            model: Some("small-custom-32k".to_owned()),
+            active_context_tokens: Some(23_808),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patch_ok_32k.config_sync["modelMeta"]["api"], "openai-responses");
+    assert_eq!(patch_ok_32k.config_sync["modelMeta"]["contextWindow"], 32_000);
+    assert_eq!(patch_ok_32k.config_sync["modelMeta"]["maxTokens"], 4_096);
+
+    // Opus P2-8: Direct provider `/config` (without `tools.web`) releases ONLY `openai-direct`,
+    // ZERO other direct providers AND `magpieCloud: null`!
+    let direct_cfg = do_cloud_conv_config(
+        &h.meta,
+        &h.worker_cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: magpie_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(direct_cfg["magpieCloud"].is_null());
+    let dps = direct_cfg["directProviders"].as_array().unwrap();
+    assert_eq!(dps.len(), 1);
+    assert_eq!(dps[0]["id"], "openai-direct");
+    assert_eq!(dps[0]["apiKey"], "sk-openai-direct-secret");
+
+    // Discovery hints clamp conservatively even below catalog defaults:
+    let cat = default_model_catalog();
+    let clamped = resolve_cloud_model_meta_with_hints(
+        Some("magpie"),
+        Some("claude-sonnet-4-5"),
+        Some("https://magpie-cloud.example.com"),
+        &[],
+        Some(&cat),
+        CloudModelMetaHints {
+            context_window: Some(16_384),
+            max_tokens: Some(2_048),
+            api: Some("anthropic-messages"),
+        },
+    )
+    .unwrap();
+    assert_eq!(clamped["contextWindow"], 16_384);
+    assert_eq!(clamped["maxTokens"], 2_048);
+    assert_eq!(clamped["api"], "anthropic-messages");
+
+    // 4. Astra P1-10: Bounded `/models` caps (`<= 256/provider`, `<= 1024 total`, `<= 2 MiB JSON`)!
+    let raw_400 = json!({
+        "data": (0..400).map(|i| json!({
+            "id": format!("m-{i:04}"),
+            "context_window": 32_000,
+            "max_tokens": 4_096,
+        })).collect::<Vec<_>>()
+    });
+    let norm_magpie = normalize_magpie_models_list(&raw_400);
+    assert_eq!(norm_magpie.len(), MAX_CLOUD_MODELS_PER_PROVIDER);
+    assert_eq!(norm_magpie[0]["maxTokens"], 4_096);
+
+    let norm_direct = normalize_direct_provider_models_list(&raw_400, "p0", "openai-completions");
+    assert_eq!(norm_direct.len(), MAX_CLOUD_MODELS_PER_PROVIDER);
+    assert_eq!(norm_direct[0]["maxTokens"], 4_096);
+
+    let many_providers: Vec<_> = (0..6)
+        .map(|p| {
+            let dp = pika_backend::vault::CloudDirectProviderPlain {
+                id: format!("prov-{p}"),
+                name: Some(format!("Provider {p}")),
+                api: "openai-completions".to_owned(),
+                base_url: format!("https://p{p}.example.com/v1"),
+                api_key: "sk-test".to_owned(),
+                headers: BTreeMap::new(),
+                context_window: None,
+                max_tokens: None,
+            };
+            let ms: Vec<Value> = (0..300)
+                .map(|i| json!({ "id": format!("p{p}-m{i}"), "name": format!("M{i}"), "provider": format!("prov-{p}") }))
+                .collect();
+            (dp, ms)
+        })
+        .collect();
+    let bounded = build_cloud_models_response(Some(norm_magpie), many_providers, 1_000);
+    assert_eq!(
+        bounded["models"].as_array().unwrap().len(),
+        MAX_CLOUD_MODELS_TOTAL
+    );
+    for prov in bounded["providers"].as_array().unwrap() {
+        assert!(prov["models"].as_array().unwrap().len() <= MAX_CLOUD_MODELS_PER_PROVIDER);
+    }
+    assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_CLOUD_MODELS_RESPONSE_BYTES);
+
+    // Byte-cap enforcement when models carry huge metadata:
+    let big_models: Vec<Value> = (0..256)
+        .map(|i| {
+            json!({
+                "id": format!("big-{i}"),
+                "name": "x".repeat(8 * 1024),
+                "provider": "magpie",
+            })
+        })
+        .collect();
+    let byte_capped = build_cloud_models_response(Some(big_models), Vec::new(), 1_000);
+    let serialized_len = serde_json::to_vec(&byte_capped).unwrap().len();
+    assert!(
+        serialized_len <= MAX_CLOUD_MODELS_RESPONSE_BYTES,
+        "serialized /models response ({serialized_len} B) must stay <= 2 MiB"
+    );
+    assert!(byte_capped["models"].as_array().unwrap().len() < 256);
+}
+
+#[test]
+fn astra_p1_04_opus_p2_1_p2_7_unified_language_metadata_patch_and_full_4xx_rollback() {
+    use pika_backend::split_rpc::{
+        MAX_CLOUD_LANGUAGE_CHARS, normalize_agent_language, normalize_cloud_language,
+        should_rollback_config_sync_error,
+    };
+    use pika_core::catalog::CloudNameSource;
+
+    // 1. Unified language rules (`1..=40` Unicode code points, reject C0/C1 controls on raw input,
+    //    reject `"default"` / `"reset"` case-insensitively with `400 invalid_language`)!
+    assert_eq!(MAX_CLOUD_LANGUAGE_CHARS, 40);
+    assert_eq!(normalize_cloud_language(None).unwrap(), None);
+    assert_eq!(normalize_cloud_language(Some("")).unwrap(), None);
+    assert_eq!(
+        normalize_cloud_language(Some("  English  ")).unwrap().as_deref(),
+        Some("English")
+    );
+    assert_eq!(
+        normalize_agent_language(Some(&"a".repeat(40))).unwrap().unwrap().len(),
+        40
+    );
+    assert_eq!(
+        normalize_agent_language(Some(&"😀".repeat(40)))
+            .unwrap()
+            .unwrap()
+            .chars()
+            .count(),
+        40
+    );
+    for invalid in [
+        "   ",
+        "\tEnglish",
+        "English\n",
+        "bad\u{0085}c1",
+        "default",
+        "DEFAULT",
+        "  Default  ",
+        "reset",
+        "ReSeT",
+        &"a".repeat(41),
+        &"a".repeat(64),
+        &"😀".repeat(41),
+    ] {
+        let err = normalize_cloud_language(Some(invalid)).unwrap_err();
+        assert_eq!(err.status, 400, "expected 400 for {invalid:?}");
+        assert_eq!(err.code, "invalid_language", "expected invalid_language for {invalid:?}");
+    }
+
+    // 2. Rollback decision covers ALL non-retryable 4xx (400, 403, 409, etc.), NOT transient 429/5xx!
+    for s in [400u16, 403, 409, 413, 415, 422] {
+        assert!(should_rollback_config_sync_error(s), "status {s} must roll back");
+    }
+    for s in [404u16, 410, 429, 500, 502, 503, 504] {
+        assert!(!should_rollback_config_sync_error(s), "status {s} must NOT roll back");
+    }
+
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-lang-123".to_owned()),
+        },
+    )
+    .unwrap();
+
+    // Create rejects `"default"` and 41-char language BEFORE touching SQLite.
+    let bad_create = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        None,
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            language: Some("default".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(bad_create.status, 400);
+    assert_eq!(bad_create.code, "invalid_language");
+
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        None,
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            name: Some("Original Title".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            language: Some("English".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+
+    // 3. Opus P2-1: Metadata-only PATCH sets `needs_config_sync == false` & leaves `config_revision` unchanged!
+    let meta_req = CloudConvPatchRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        id: init_conv.id.clone(),
+        name: Some(Some("Metadata Renamed".to_owned())),
+        pinned: Some(true),
+        archived: Some(false),
+        ..Default::default()
+    };
+    assert!(!meta_req.has_runtime_config_changes());
+    let meta_patch = do_cloud_conv_patch(&h.meta, &h.worker_cfg, &h.clock, None, &meta_req)
+        .into_result()
+        .unwrap();
+    assert!(!meta_patch.needs_config_sync);
+    assert_eq!(meta_patch.conversation.config_revision, 1);
+    assert_eq!(meta_patch.conversation.name.as_deref(), Some("Metadata Renamed"));
+    assert!(meta_patch.conversation.pinned);
+
+    // 4. Astra P1-04: Mixed PATCH (`name`, `pinned`, `archived` + `model`) followed by rollback
+    //    MUST atomically restore ALL fields (including `name`, `name_source`, `pinned`, `archived`)!
+    let mixed_req = CloudConvPatchRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        id: init_conv.id.clone(),
+        name: Some(None), // clear name -> name_source = Auto
+        pinned: Some(false),
+        archived: Some(true),
+        model: Some("gpt-4o".to_owned()),
+        active_context_tokens: Some(1_000),
+        ..Default::default()
+    };
+    assert!(mixed_req.has_runtime_config_changes());
+    let mixed_patch = do_cloud_conv_patch(&h.meta, &h.worker_cfg, &h.clock, None, &mixed_req)
+        .into_result()
+        .unwrap();
+    assert!(mixed_patch.needs_config_sync);
+    assert_eq!(mixed_patch.conversation.config_revision, 2);
+    assert_eq!(mixed_patch.conversation.name, None);
+    assert_eq!(mixed_patch.conversation.name_source, CloudNameSource::Auto);
+    assert!(!mixed_patch.conversation.pinned);
+    assert!(mixed_patch.conversation.archived);
+
+    let rb = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        None,
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            snapshot: mixed_patch.previous_config.unwrap(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb.rolled_back);
+    let restored = rb.conversation.unwrap();
+    assert_eq!(restored.config_revision, 3);
+    assert_eq!(restored.name.as_deref(), Some("Metadata Renamed"));
+    assert_eq!(restored.name_source, CloudNameSource::Owner);
+    assert!(restored.pinned);
+    assert!(!restored.archived);
+    assert_eq!(restored.model.as_deref(), Some("claude-sonnet-4-5"));
+}
+
+#[tokio::test]
+async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_auth_purge_health_gc() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use pika_backend::split_rpc::{
+        CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS, CloudDoRpcError, CloudDoRpcResult,
+        check_config_sync_upstream_result, is_cloud_purge_confirmed, merge_cloud_conv_status,
+        parse_conv_do_upstream_error, resolve_cloud_maint_defer_alarm, worker_execute_sweep_gc,
+    };
+    use pika_core::catalog::{CloudDisabledDeferOutcome, RetiredObjectRow};
+    use pika_core::gc::MAX_SWEEP_WALL_MS;
+    use pika_core::mem_cap::{IsolateRole, MemOpClass};
+    use pika_core::traits::{
+        Clock, MaybeSend, MultipartUploadedPart, ObjResult, ObjectListPage, Objects,
+    };
+
+    // 1. Astra P1-07 + Opus P2-6: `GET /:id` merges live `status` and `lastError` alongside usage!
+    let mut detail = json!({
+        "id": "cc_test_1",
+        "status": "running",
+        "lastError": null,
+    });
+    merge_cloud_conv_status(
+        &mut detail,
+        &json!({
+            "status": "error",
+            "lastError": "upstream rate limited",
+            "usage": { "inputTokens": 120 },
+            "contextUsage": { "tokens": 500, "contextWindow": 200000, "percent": 0.3 },
+            "pendingInboxCount": 2,
+        }),
+    );
+    assert_eq!(detail["status"], "error");
+    assert_eq!(detail["lastError"], "upstream rate limited");
+    assert_eq!(detail["usage"]["inputTokens"], 120);
+    assert_eq!(detail["contextUsage"]["tokens"], 500);
+    assert_eq!(detail["pendingInboxCount"], 2);
+    merge_cloud_conv_status(&mut detail, &json!({ "status": "idle", "lastError": null }));
+    assert_eq!(detail["status"], "idle");
+    assert!(detail["lastError"].is_null());
+
+    // 2. Astra P1-11: `do_cloud_maint_defer_disabled` error handling arms conservative recovery
+    //    alarm (`<= now_ms + 30 s`) and propagates Err instead of silently dropping the alarm chain!
+    let now = 1_000_000;
+    let ok_defer = CloudDoRpcResult::ok(CloudDisabledDeferOutcome {
+        folded_initializing: 0,
+        deferred_repairs: 1,
+        deferred_purges: 0,
+        next_alarm_ms: now + 300_000,
+    });
+    assert_eq!(
+        resolve_cloud_maint_defer_alarm(&ok_defer, None, None, now).unwrap(),
+        now + 300_000
+    );
+    let err_defer: CloudDoRpcResult<CloudDisabledDeferOutcome> =
+        CloudDoRpcResult::err(CloudDoRpcError::new(500, "internal_error").with_message("sqlite busy"));
+    let (recovery_ms, msg) =
+        resolve_cloud_maint_defer_alarm(&err_defer, None, None, now).unwrap_err();
+    assert_eq!(recovery_ms, now + CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS);
+    assert!(msg.contains("sqlite busy"));
+    // Respects earlier `plan_next_alarm_ms` when sooner than `+30 s`:
+    let (sooner_ms, _) =
+        resolve_cloud_maint_defer_alarm(&err_defer, Some(now + 5_000), None, now).unwrap_err();
+    assert_eq!(sooner_ms, now + 5_000);
+
+    // 3. Opus P2-9: Internal `PIKA_CONV` HTTP `401` maps strictly to `502 cloud_conv_upstream_auth_error`!
+    let mapped_401 = parse_conv_do_upstream_error(401, br#"{"error":"unauthorized"}"#, "fallback");
+    assert_eq!(mapped_401.status, 502);
+    assert_eq!(mapped_401.code, "cloud_conv_upstream_auth_error");
+    let sync_401 = check_config_sync_upstream_result(Ok((401, br#"{"error":"unauthorized"}"#)))
+        .unwrap_err();
+    assert_eq!(sync_401.status, 502);
+    assert_eq!(sync_401.code, "cloud_conv_upstream_auth_error");
+
+    // 4. Astra P2-03: Purge confirmation requires EXACT HTTP 200 with `{ "ok": true }`!
+    assert!(is_cloud_purge_confirmed(200, br#"{"ok":true}"#));
+    assert!(is_cloud_purge_confirmed(200, br#"{"ok":true,"purged":true}"#));
+    for (st, body) in [
+        (204u16, b"".as_slice()),
+        (202, br#"{"ok":true}"#),
+        (201, br#"{"ok":true}"#),
+        (200, b""),
+        (200, b"{}"),
+        (200, br#"{"ok":false}"#),
+        (200, br#"{"ok":"true"}"#),
+        (500, br#"{"ok":true}"#),
+    ] {
+        assert!(
+            !is_cloud_purge_confirmed(st, body),
+            "status={st} body={} must NOT confirm purge",
+            String::from_utf8_lossy(body)
+        );
+    }
+
+    // 5. Astra P2-05: `/api/health` includes `"cloud_conversations"` in `features` in
+    //    `pauseExec`-only mode (matching `cloudMode`)!
+    let mut pause_only_cfg = cloud_cfg();
+    pause_only_cfg.cloud_conv_enabled = false;
+    pause_only_cfg.cloud_conv_accept_new = false;
+    pause_only_cfg.cloud_conv_drain_mode = false;
+    pause_only_cfg.cloud_conv_pause_exec = true;
+    let mut h_pause = WorkerHarness::new(pause_only_cfg);
+    let health_resp = h_pause.call("/api/health", "GET", vec![], Vec::new()).await;
+    assert_eq!(health_resp.status, 200);
+    let hv: Value = serde_json::from_slice(&health_resp.body).unwrap();
+    let feats: Vec<&str> = hv["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        feats.contains(&"cloud_conversations"),
+        "pauseExec-only mode must include cloud_conversations in /api/health features: {feats:?}"
+    );
+    assert_eq!(
+        hv["cloudMode"],
+        json!({
+            "enabled": false,
+            "acceptNew": false,
+            "drainMode": false,
+            "pauseExec": true,
+        })
+    );
+
+    // 6. Opus P2-11: `worker_execute_sweep_gc` guarantees at least 1 retired deletion batch
+    //    executes after slow multipart aborts exhaust the 20 s wall-clock deadline!
+    struct SlowAbortClock(Arc<AtomicI64>);
+    impl Clock for SlowAbortClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    struct SlowAbortObjs {
+        clock_ms: Arc<AtomicI64>,
+        delete_batches: AtomicUsize,
+    }
+    impl Objects for SlowAbortObjs {
+        async fn head_size(&self, _k: &str) -> ObjResult<u64> { Ok(0) }
+        async fn put(&self, _k: &str, _b: Vec<u8>) -> ObjResult<()> { Ok(()) }
+        async fn create_multipart(&self, _k: &str) -> ObjResult<String> { Ok("u".into()) }
+        async fn upload_multipart_part(&self, _k: &str, _u: &str, _n: u16, _b: &[u8]) -> ObjResult<MultipartUploadedPart> {
+            Ok(MultipartUploadedPart { part_number: 1, etag: "e".into(), size: 0 })
+        }
+        async fn complete_multipart(&self, _k: &str, _u: &str, _p: &[MultipartUploadedPart]) -> ObjResult<()> { Ok(()) }
+        async fn abort_multipart(&self, _k: &str, _u: &str) -> ObjResult<()> {
+            self.clock_ms.fetch_add(6_000, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn get_range(&self, _k: &str, _s: u64, _e: u64) -> ObjResult<Vec<u8>> { Ok(Vec::new()) }
+        async fn get_stream<F>(&self, _k: &str, _on: &mut F) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> anyhow::Result<()> + MaybeSend,
+        {
+            Ok(())
+        }
+        async fn delete_batch(&self, _keys: &[String]) -> ObjResult<()> {
+            self.delete_batches.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn list_page(&self, _p: &str, _c: Option<&str>, _l: usize) -> ObjResult<ObjectListPage> {
+            Ok(ObjectListPage { keys: Vec::new(), next_cursor: None })
+        }
+    }
+    let cm = Arc::new(AtomicI64::new(100_000));
+    let clk = SlowAbortClock(Arc::clone(&cm));
+    let objs = SlowAbortObjs {
+        clock_ms: Arc::clone(&cm),
+        delete_batches: AtomicUsize::new(0),
+    };
+    let due: Vec<RetiredObjectRow> = (1..=5)
+        .map(|id| RetiredObjectRow {
+            id,
+            key_or_prefix: format!("u/default/mp/{id}.bin"),
+            upload_id: Some(format!("up-{id}")),
+            is_prefix: false,
+            delete_after: 10_000,
+        })
+        .collect();
+    let caps = pika_backend::platform::IsolateCaps::for_role(IsolateRole::QueueWorker);
+    let permit = caps.try_acquire(MemOpClass::QueueSweepGc).unwrap();
+    let out = worker_execute_sweep_gc(&objs, &clk, &permit, 0, due)
+        .await
+        .unwrap();
+    assert!(clk.now_ms() >= 100_000 + MAX_SWEEP_WALL_MS);
+    assert!(
+        objs.delete_batches.load(Ordering::SeqCst) >= 1,
+        "worker_execute_sweep_gc must execute at least 1 delete_batch after slow multipart aborts"
+    );
+    assert!(
+        !out.succeeded_ids.is_empty(),
+        "worker_execute_sweep_gc must delete at least 1 retired item to prevent zero-progress loop"
+    );
+    assert!(out.has_more);
 }

@@ -908,6 +908,13 @@ fn default_true() -> bool {
     true
 }
 
+/// Conservative bounds for optional direct-provider / discovery `contextWindow` and `maxTokens`
+/// caps (`Opus P2-10`, `Astra P1-10`).
+pub const MIN_CLOUD_CONTEXT_WINDOW: u64 = 4_096;
+pub const MAX_CLOUD_CONTEXT_WINDOW: u64 = 10_000_000;
+pub const MIN_CLOUD_MAX_TOKENS: u64 = 256;
+pub const MAX_CLOUD_MAX_TOKENS: u64 = 1_000_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudProviderVaultEntry {
@@ -922,6 +929,10 @@ pub struct CloudProviderVaultEntry {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -952,6 +963,10 @@ pub struct PutCloudProviderInput {
     pub enabled: bool,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -971,6 +986,10 @@ pub struct CloudDirectProviderPlain {
     pub api_key: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
 }
 
 fn validate_cloud_id(raw: &str, label: &str) -> Result<String, VaultError> {
@@ -1052,7 +1071,7 @@ pub fn get_cloud_providers_view<M: Meta>(
         .providers
         .iter()
         .map(|p| {
-            json!({
+            let mut obj = json!({
                 "id": p.id,
                 "name": p.name,
                 "api": p.api,
@@ -1062,7 +1081,14 @@ pub fn get_cloud_providers_view<M: Meta>(
                 "enabled": p.enabled,
                 "headers": p.headers,
                 "updatedAt": (p.updated_at > 0).then_some(p.updated_at),
-            })
+            });
+            if let Some(cw) = p.context_window {
+                obj["contextWindow"] = json!(cw);
+            }
+            if let Some(mt) = p.max_tokens {
+                obj["maxTokens"] = json!(mt);
+            }
+            obj
         })
         .collect();
     Ok(json!({
@@ -1124,6 +1150,37 @@ pub fn put_cloud_providers<M: Meta, C: Clock + ?Sized>(
         }
         let base_url = validate_cloud_provider_base_url(&item.base_url)
             .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
+        if let Some(cw) = item.context_window
+            && !(MIN_CLOUD_CONTEXT_WINDOW..=MAX_CLOUD_CONTEXT_WINDOW).contains(&cw)
+        {
+            return Err(VaultError::new(
+                400,
+                "invalid_model_limits",
+                format!(
+                    "contextWindow must be between {MIN_CLOUD_CONTEXT_WINDOW} and {MAX_CLOUD_CONTEXT_WINDOW}."
+                ),
+            ));
+        }
+        if let Some(mt) = item.max_tokens
+            && !(MIN_CLOUD_MAX_TOKENS..=MAX_CLOUD_MAX_TOKENS).contains(&mt)
+        {
+            return Err(VaultError::new(
+                400,
+                "invalid_model_limits",
+                format!(
+                    "maxTokens must be between {MIN_CLOUD_MAX_TOKENS} and {MAX_CLOUD_MAX_TOKENS}."
+                ),
+            ));
+        }
+        if let (Some(cw), Some(mt)) = (item.context_window, item.max_tokens)
+            && mt >= cw
+        {
+            return Err(VaultError::new(
+                400,
+                "invalid_model_limits",
+                "maxTokens must be smaller than contextWindow.",
+            ));
+        }
         let headers = sanitize_custom_headers(item.headers)?;
         let name = item
             .name
@@ -1178,6 +1235,8 @@ pub fn put_cloud_providers<M: Meta, C: Clock + ?Sized>(
             key_hint,
             enabled: item.enabled,
             headers,
+            context_window: item.context_window,
+            max_tokens: item.max_tokens,
             updated_at: now_ms,
         });
     }
@@ -1216,6 +1275,12 @@ pub fn resolve_cloud_direct_providers<M: Meta>(
     uid: &str,
     filter_provider_id: Option<&str>,
 ) -> Result<Vec<CloudDirectProviderPlain>, VaultError> {
+    if let Some(pid) = filter_provider_id {
+        let trimmed = pid.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("magpie") {
+            return Ok(Vec::new());
+        }
+    }
     let Some(record) = load_cloud_providers_record(meta)? else {
         return Ok(Vec::new());
     };
@@ -1225,7 +1290,7 @@ pub fn resolve_cloud_direct_providers<M: Meta>(
             continue;
         }
         if let Some(pid) = filter_provider_id
-            && entry.id != pid
+            && !entry.id.eq_ignore_ascii_case(pid.trim())
         {
             continue;
         }
@@ -1243,6 +1308,8 @@ pub fn resolve_cloud_direct_providers<M: Meta>(
             base_url,
             api_key,
             headers: entry.headers,
+            context_window: entry.context_window,
+            max_tokens: entry.max_tokens,
         });
     }
     Ok(out)

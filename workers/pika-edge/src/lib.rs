@@ -2642,8 +2642,8 @@ mod entrypoints {
             return json_err(404, &req_id, "not_found");
         }
 
-        // Handle the exact 6 `/__internal/cloud-conv/*` callbacks BEFORE tenant allowlist / PikaDO
-        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls and `auth-status` works with `uid=""`.
+        // Handle the exact 7 `/__internal/cloud-conv/*` callbacks BEFORE tenant allowlist / PikaDO
+        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls and `auth-status` / `tenants` work with `uid=""`.
         if is_cloud_conv_internal_route(&resolved.rel_path) {
             let matched = match match_route(&resolved.rel_path) {
                 RouteMatch::Matched(m) => m,

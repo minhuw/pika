@@ -444,6 +444,7 @@ pub fn preflight_http_request<M: Meta>(
             PreflightAuth::Owner(principal)
         }
         RouteId::InternalCloudConvAuthStatus
+        | RouteId::InternalCloudConvTenants
         | RouteId::InternalCloudConvConfig
         | RouteId::InternalCloudConvMeta
         | RouteId::InternalCloudConvIngestStageLine

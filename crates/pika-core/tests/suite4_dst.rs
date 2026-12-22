@@ -2932,8 +2932,12 @@ impl StorageSim {
         self.prepared_queue.clear();
         self.deferred_pins.clear();
 
-        // Advance clock past intent_ttl + grace_delete + 4 * max_skew so ALL intents & retired rows become due.
-        let jump = self.cfg.intent_ttl_ms + self.cfg.grace_delete_ms + DST_MAX_SKEW_MS * 4 + 10;
+        // Advance clock past intent_ttl + grace_delete + retired backoff + 4 * max_skew so ALL intents & retired rows become due.
+        let jump = self.cfg.intent_ttl_ms
+            + self.cfg.grace_delete_ms
+            + pika_core::catalog::RETIRED_OBJECT_RETRY_BACKOFF_MS
+            + DST_MAX_SKEW_MS * 4
+            + 10;
         self.clock.advance(jump);
 
         // Drain sweep_gc until quiescent.
@@ -4913,9 +4917,13 @@ impl SearchSim {
             );
         }
 
-        // 4. Advance clock past intent_ttl + grace_delete + 4*max_skew and drain `sweep_gc`.
+        // 4. Advance clock past intent_ttl + grace_delete + retired backoff + 4*max_skew and drain `sweep_gc`.
         self.clock.advance(
-            self.cfg.intent_ttl_ms + self.cfg.grace_delete_ms + DST_MAX_SKEW_MS * 4 + 10,
+            self.cfg.intent_ttl_ms
+                + self.cfg.grace_delete_ms
+                + pika_core::catalog::RETIRED_OBJECT_RETRY_BACKOFF_MS
+                + DST_MAX_SKEW_MS * 4
+                + 10,
         );
         for _ in 0..64 {
             let stats = run_to_ready(sweep_gc(

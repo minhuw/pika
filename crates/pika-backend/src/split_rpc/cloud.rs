@@ -34,7 +34,8 @@ use crate::cloud_auth::{
 };
 use crate::memory::{create_cloud_archival_note_tx, read_cloud_user_memory_bounded_tx};
 use crate::vault::{
-    CloudDirectProviderPlain, VaultError, resolve_cloud_direct_providers,
+    CloudDirectProviderPlain, MAX_CLOUD_CONTEXT_WINDOW, MAX_CLOUD_MAX_TOKENS,
+    MIN_CLOUD_CONTEXT_WINDOW, MIN_CLOUD_MAX_TOKENS, VaultError, resolve_cloud_direct_providers,
     resolve_cloud_mcp_servers, resolve_magpie_cloud_credentials,
 };
 use crate::ws_hub::{WsTransport, broadcast_cloud_conv_status};
@@ -47,11 +48,27 @@ pub const CLOUD_LIST_MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum name length for Cloud conversations.
 pub const MAX_CLOUD_CONVERSATION_NAME_CHARS: usize = 120;
 
-/// Maximum language string length for Cloud conversations.
-pub const MAX_CLOUD_LANGUAGE_CHARS: usize = 64;
+/// Maximum language string length for Cloud conversations (`1..=40` Unicode code points,
+/// identical to `packages/protocol/src/protocol.ts` and `workers/pika-conv/src/limits.ts`).
+pub const MAX_CLOUD_LANGUAGE_CHARS: usize = 40;
 
 /// Maximum `Idempotency-Key` / `taskId` length.
 pub const MAX_CLOUD_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+/// Hard per-provider model cap for `GET /api/v1/cloud/models` (`Astra P1-10`).
+pub const MAX_CLOUD_MODELS_PER_PROVIDER: usize = 256;
+
+/// Hard total model cap across all providers for `GET /api/v1/cloud/models` (`Astra P1-10`).
+pub const MAX_CLOUD_MODELS_TOTAL: usize = 1_024;
+
+/// Hard total serialized response byte cap for `GET /api/v1/cloud/models` (`2 MiB`, `Astra P1-10`).
+pub const MAX_CLOUD_MODELS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum concurrent direct-provider `/models` probes in `GET /api/v1/cloud/models` (`Astra P1-10`).
+pub const MAX_CLOUD_MODEL_PROBE_CONCURRENCY: usize = 4;
+
+/// Conservative recovery alarm delay (`30 s`) when `do_cloud_maint_defer_disabled` fails (`Astra P1-11`).
+pub const CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS: i64 = 30_000;
 
 /// System prompt & framing token reserve subtracted alongside `maxTokens` when validating model
 /// context-window switches (`RFC-010` §4.1.4, P1-02; matches `workers/pika-conv/src/admission.ts`).
@@ -72,6 +89,11 @@ pub fn check_config_sync_upstream_result(
 ) -> Result<(), ApiError> {
     match res {
         Ok((st, _)) if (200..300).contains(&st) => Ok(()),
+        Ok((401, bytes)) => Err(parse_conv_do_upstream_error(
+            401,
+            bytes,
+            "cloud_conv_upstream_auth_error",
+        )),
         Ok((st, bytes)) if (400..500).contains(&st) => Err(parse_conv_do_upstream_error(
             st,
             bytes,
@@ -84,6 +106,88 @@ pub fn check_config_sync_upstream_result(
         )),
         Err(api) => Err(api),
     }
+}
+
+/// Returns `true` when an upstream `POST /__internal/config-sync` error status represents a
+/// non-retryable `4xx` rejection (`400`, `403`, `409`, `413`, `415`, `422`) requiring a
+/// compensating `PikaDO` rollback (`Astra P1-04`, `Opus P2-7`).
+pub const fn should_rollback_config_sync_error(status: u16) -> bool {
+    matches!(status, 400 | 403 | 409 | 413 | 415 | 422)
+}
+
+/// Strictly verifies `ConversationDO POST /__internal/purge` completion (`Astra P2-03`):
+/// requires exact HTTP `200` AND JSON body `{ "ok": true }` before deleting `pending_cloud_purges`.
+pub fn is_cloud_purge_confirmed(status: u16, body: &[u8]) -> bool {
+    if status != 200 {
+        return false;
+    }
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+        == Some(true)
+}
+
+/// Merges live `ConversationDO GET /status` fields (`status`, `lastError`, `usage`,
+/// `contextUsage`, `pendingInboxCount`) into the `PikaDO` conversation detail JSON (`Astra P1-07`,
+/// `Opus P2-6`) so stale PikaDO metadata never masks newer DO state.
+pub fn merge_cloud_conv_status(detail: &mut Value, status_val: &Value) {
+    let (Some(dst), Some(src)) = (detail.as_object_mut(), status_val.as_object()) else {
+        return;
+    };
+    if let Some(st) = src.get("status").and_then(Value::as_str)
+        && matches!(
+            st,
+            "idle" | "running" | "queued" | "paused" | "interrupted" | "error"
+        )
+    {
+        dst.insert("status".to_owned(), Value::String(st.to_owned()));
+    }
+    if let Some(last_err) = src.get("lastError")
+        && (last_err.is_null() || last_err.is_string())
+    {
+        dst.insert("lastError".to_owned(), last_err.clone());
+    }
+    for key in ["usage", "contextUsage", "pendingInboxCount"] {
+        if let Some(v) = src.get(key) {
+            dst.insert(key.to_owned(), v.clone());
+        }
+    }
+}
+
+/// Inspects a `do_cloud_maint_defer_disabled` RPC envelope inside `PikaDO::alarm()` (`Astra P1-11`):
+/// - On `ok && Some(data)`: returns `Ok(data.next_alarm_ms)` (`+300 s` disabled deferral).
+/// - On failure (`!ok` or `data.is_none()`): returns `Err((recovery_alarm_ms, detail))` where
+///   `recovery_alarm_ms = min(plan_next_alarm_ms, next_ws_ms, now_ms + 30_000)` so the caller arms
+///   a conservative recovery alarm AND returns an error to trigger Cloudflare alarm retries.
+pub fn resolve_cloud_maint_defer_alarm(
+    defer: &CloudDoRpcResult<CloudDisabledDeferOutcome>,
+    plan_next_alarm_ms: Option<i64>,
+    next_ws_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<i64, (i64, String)> {
+    if defer.ok
+        && let Some(ref d) = defer.data
+    {
+        return Ok(d.next_alarm_ms);
+    }
+    let detail = defer
+        .error
+        .as_ref()
+        .map(|e| match e.message.as_deref() {
+            Some(m) if !m.is_empty() => format!("{}: {m}", e.code),
+            _ => e.code.clone(),
+        })
+        .unwrap_or_else(|| "missing data in disabled deferral RPC result".to_owned());
+    let recovery = [
+        plan_next_alarm_ms,
+        next_ws_ms,
+        Some(now_ms.saturating_add(CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS)),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or_else(|| now_ms.saturating_add(CLOUD_MAINT_DEFER_RECOVERY_ALARM_MS));
+    Err((recovery, detail))
 }
 
 /// Extracts `contextUsage.tokens` from `ConversationDO GET /status` on model/provider `PATCH`,
@@ -306,16 +410,94 @@ pub fn validate_service_tier(raw: Option<&str>) -> Result<Option<String>, CloudD
     }
 }
 
+/// Normalizes and validates an agent response language identically to
+/// `packages/protocol/src/protocol.ts` and `workers/pika-conv/src/limits.ts` (`Astra P1-04`,
+/// `Opus P2-7`):
+/// - `None` or empty `""` -> `Ok(None)` (clear / unset)
+/// - Rejects any C0/C1 control char on the raw string (before trimming)
+/// - Trims whitespace and requires `1..=40` Unicode scalar values
+/// - Rejects case-insensitive `"default"` and `"reset"` with `400 invalid_language`
 pub fn normalize_agent_language(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(CloudDoRpcError::new(400, "invalid_language")
+            .with_message("language must not contain control characters"));
+    }
+    let trimmed = raw.trim();
+    let char_len = trimmed.chars().count();
+    if !(1..=MAX_CLOUD_LANGUAGE_CHARS).contains(&char_len)
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("reset")
+    {
+        return Err(CloudDoRpcError::new(400, "invalid_language").with_message(format!(
+            "language must be 1..={MAX_CLOUD_LANGUAGE_CHARS} Unicode characters and not \"default\" or \"reset\""
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Alias for [`normalize_agent_language`].
+pub fn normalize_cloud_language(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    normalize_agent_language(raw)
+}
+
+/// Normalizes an omitted or empty Cloud conversation provider ID strictly to `"magpie"`
+/// (`Astra P1-05`, `Opus P2-8`).
+pub fn normalize_cloud_provider_id(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    match trimmed {
+        None => "magpie".to_owned(),
+        Some(p) if p.eq_ignore_ascii_case("magpie") => "magpie".to_owned(),
+        Some(p) => p.to_owned(),
+    }
+}
+
+pub fn validate_cloud_model_api(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if s.chars().count() > MAX_CLOUD_LANGUAGE_CHARS || s.chars().any(char::is_control) {
+    if matches!(
+        s,
+        "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai"
+    ) {
+        Ok(Some(s.to_owned()))
+    } else {
+        Err(CloudDoRpcError::new(400, "bad_request").with_message(
+            "api must be one of openai-completions, openai-responses, anthropic-messages, google-generative-ai",
+        ))
+    }
+}
+
+pub fn validate_cloud_model_limits(
+    context_window: Option<u64>,
+    max_tokens: Option<u64>,
+) -> Result<(), CloudDoRpcError> {
+    if let Some(cw) = context_window
+        && !(MIN_CLOUD_CONTEXT_WINDOW..=MAX_CLOUD_CONTEXT_WINDOW).contains(&cw)
+    {
         return Err(CloudDoRpcError::new(400, "bad_request").with_message(format!(
-            "language must be at most {MAX_CLOUD_LANGUAGE_CHARS} characters without control characters"
+            "contextWindow must be between {MIN_CLOUD_CONTEXT_WINDOW} and {MAX_CLOUD_CONTEXT_WINDOW}"
         )));
     }
-    Ok(Some(s.to_owned()))
+    if let Some(mt) = max_tokens
+        && !(MIN_CLOUD_MAX_TOKENS..=MAX_CLOUD_MAX_TOKENS).contains(&mt)
+    {
+        return Err(CloudDoRpcError::new(400, "bad_request").with_message(format!(
+            "maxTokens must be between {MIN_CLOUD_MAX_TOKENS} and {MAX_CLOUD_MAX_TOKENS}"
+        )));
+    }
+    if let (Some(cw), Some(mt)) = (context_window, max_tokens)
+        && mt >= cw
+    {
+        return Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message("maxTokens must be smaller than contextWindow"));
+    }
+    Ok(())
 }
 
 pub fn validate_conversation_name(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
@@ -426,6 +608,15 @@ impl CloudConversationSummary {
     }
 }
 
+/// Optional validated discovery / override hints honored conservatively during model metadata
+/// resolution (`Opus P2-10`, `Astra P1-10`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CloudModelMetaHints<'a> {
+    pub context_window: Option<u64>,
+    pub max_tokens: Option<u64>,
+    pub api: Option<&'a str>,
+}
+
 /// Resolves active model metadata (`CloudModelDescriptor` matching `workers/pika-conv/src/types.ts`)
 /// from the Model Catalog + configured direct providers or Magpie Cloud base URL.
 pub fn resolve_cloud_model_meta(
@@ -435,18 +626,36 @@ pub fn resolve_cloud_model_meta(
     direct_providers: &[CloudDirectProviderPlain],
     catalog: Option<&ModelCatalogResponse>,
 ) -> Option<Value> {
+    resolve_cloud_model_meta_with_hints(
+        provider,
+        model,
+        magpie_base_url,
+        direct_providers,
+        catalog,
+        CloudModelMetaHints::default(),
+    )
+}
+
+/// Resolves active model metadata while conservatively honoring validated `contextWindow`,
+/// `maxTokens`, and `api` from direct provider config and/or `/models` discovery (`Opus P2-10`,
+/// `Astra P1-10`).
+pub fn resolve_cloud_model_meta_with_hints(
+    provider: Option<&str>,
+    model: Option<&str>,
+    magpie_base_url: Option<&str>,
+    direct_providers: &[CloudDirectProviderPlain],
+    catalog: Option<&ModelCatalogResponse>,
+    hints: CloudModelMetaHints<'_>,
+) -> Option<Value> {
     let model_id = model?.trim();
     if model_id.is_empty() {
         return None;
     }
-    let provider_id = provider
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("magpie");
+    let provider_id = normalize_cloud_provider_id(provider);
 
     let direct_match = direct_providers
         .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(provider_id));
+        .find(|p| p.id.eq_ignore_ascii_case(&provider_id));
 
     let catalog_entry = catalog.and_then(|cat| {
         let model_lower = model_id.to_ascii_lowercase();
@@ -461,13 +670,52 @@ pub fn resolve_cloud_model_meta(
         })
     });
 
-    let context_window = catalog_entry
+    let catalog_cw = catalog_entry
         .map(|e| e.context_window)
-        .filter(|&w| w > 0)
+        .filter(|&w| w > 0);
+    let provider_cw = direct_match
+        .and_then(|p| p.context_window)
+        .filter(|&w| (MIN_CLOUD_CONTEXT_WINDOW..=MAX_CLOUD_CONTEXT_WINDOW).contains(&w));
+    let hint_cw = hints
+        .context_window
+        .filter(|&w| (MIN_CLOUD_CONTEXT_WINDOW..=MAX_CLOUD_CONTEXT_WINDOW).contains(&w));
+
+    // Conservatively pick the smallest configured/discovered/catalog context window when any cap
+    // is known, avoiding blind 200K fallback on smaller models (`Astra P1-10`, `Opus P2-10`).
+    let context_window = [catalog_cw, provider_cw, hint_cw]
+        .into_iter()
+        .flatten()
+        .min()
         .unwrap_or(200_000);
-    let max_tokens = (context_window / 4).clamp(4_096, 64_000);
+
+    let max_allowed_output = context_window
+        .saturating_sub(CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)
+        .clamp(MIN_CLOUD_MAX_TOKENS, MAX_CLOUD_MAX_TOKENS);
+    let provider_max = direct_match
+        .and_then(|p| p.max_tokens)
+        .filter(|&t| (MIN_CLOUD_MAX_TOKENS..=MAX_CLOUD_MAX_TOKENS).contains(&t));
+    let hint_max = hints
+        .max_tokens
+        .filter(|&t| (MIN_CLOUD_MAX_TOKENS..=MAX_CLOUD_MAX_TOKENS).contains(&t));
+    let max_tokens = match [provider_max, hint_max].into_iter().flatten().min() {
+        Some(explicit) => explicit.min(max_allowed_output),
+        None => (context_window / 4)
+            .clamp(1_024, 64_000)
+            .min(max_allowed_output),
+    };
+
+    let validated_hint_api = hints.api.map(str::trim).filter(|s| {
+        matches!(
+            *s,
+            "openai-completions"
+                | "openai-responses"
+                | "anthropic-messages"
+                | "google-generative-ai"
+        )
+    });
     let api = direct_match
         .map(|p| p.api.as_str())
+        .or(validated_hint_api)
         .unwrap_or("openai-completions");
     let base_url = direct_match
         .map(|p| p.base_url.as_str())
@@ -488,7 +736,7 @@ pub fn resolve_cloud_model_meta(
         );
     }
     obj.insert("api".to_owned(), Value::String(api.to_owned()));
-    obj.insert("provider".to_owned(), Value::String(provider_id.to_owned()));
+    obj.insert("provider".to_owned(), Value::String(provider_id));
     if let Some(url) = base_url {
         let eff_url = if direct_match.is_some() {
             url.to_owned()
@@ -595,6 +843,13 @@ fn normalize_single_magpie_model(item: &Value) -> Option<Value> {
         .get("contextWindow")
         .or_else(|| item.get("context_window"))
         .and_then(Value::as_u64);
+    let max_tokens = item
+        .get("maxTokens")
+        .or_else(|| item.get("max_tokens"))
+        .or_else(|| item.get("max_output_tokens"))
+        .or_else(|| item.get("outputTokenLimit"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
     let reasoning = item
         .get("reasoning")
         .and_then(Value::as_bool)
@@ -611,6 +866,9 @@ fn normalize_single_magpie_model(item: &Value) -> Option<Value> {
     }
     if let Some(cw) = context_window {
         m["contextWindow"] = Value::from(cw);
+    }
+    if let Some(mt) = max_tokens {
+        m["maxTokens"] = Value::from(mt);
     }
     if let Some(cost) = item.get("cost").filter(|v| v.is_object()) {
         m["cost"] = cost.clone();
@@ -633,6 +891,9 @@ pub fn normalize_magpie_models_list(raw: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(data) = raw.get("data").and_then(Value::as_array) {
         for item in data {
+            if out.len() >= MAX_CLOUD_MODELS_PER_PROVIDER {
+                break;
+            }
             if let Some(m) = normalize_single_magpie_model(item) {
                 out.push(m);
             }
@@ -641,6 +902,9 @@ pub fn normalize_magpie_models_list(raw: &Value) -> Vec<Value> {
     }
     if let Some(models) = raw.get("models").and_then(Value::as_array) {
         for item in models {
+            if out.len() >= MAX_CLOUD_MODELS_PER_PROVIDER {
+                break;
+            }
             if let Some(m) = normalize_single_magpie_model(item) {
                 out.push(m);
             }
@@ -648,13 +912,16 @@ pub fn normalize_magpie_models_list(raw: &Value) -> Vec<Value> {
         return out;
     }
     if let Some(providers) = raw.get("providers").and_then(Value::as_array) {
-        for prov in providers {
+        'outer: for prov in providers {
             let prov_label = prov
                 .get("id")
                 .or_else(|| prov.get("providerId"))
                 .and_then(Value::as_str);
             if let Some(pmodels) = prov.get("models").and_then(Value::as_array) {
                 for item in pmodels {
+                    if out.len() >= MAX_CLOUD_MODELS_PER_PROVIDER {
+                        break 'outer;
+                    }
                     if let Some(mut m) = normalize_single_magpie_model(item) {
                         if m.get("ownedBy").is_none()
                             && let Some(pl) = prov_label.filter(|s| !s.is_empty())
@@ -671,7 +938,8 @@ pub fn normalize_magpie_models_list(raw: &Value) -> Vec<Value> {
 }
 
 /// Normalizes a direct provider `/models` probe response (OpenAI/Anthropic `{ data: [...] }` or
-/// Google Gemini `{ models: [...] }`) under the configured direct `provider_id` and `api`.
+/// Google Gemini `{ models: [...] }`) under the configured direct `provider_id` and `api`,
+/// capped to `<= MAX_CLOUD_MODELS_PER_PROVIDER` (`256`) models.
 pub fn normalize_direct_provider_models_list(
     raw: &Value,
     provider_id: &str,
@@ -686,6 +954,9 @@ pub fn normalize_direct_provider_models_list(
     };
     let mut out = Vec::new();
     for item in items {
+        if out.len() >= MAX_CLOUD_MODELS_PER_PROVIDER {
+            break;
+        }
         let raw_id = item
             .get("id")
             .and_then(Value::as_str)
@@ -712,6 +983,13 @@ pub fn normalize_direct_provider_models_list(
             .or_else(|| item.get("context_window"))
             .or_else(|| item.get("inputTokenLimit"))
             .and_then(Value::as_u64);
+        let max_tokens = item
+            .get("maxTokens")
+            .or_else(|| item.get("max_tokens"))
+            .or_else(|| item.get("max_output_tokens"))
+            .or_else(|| item.get("outputTokenLimit"))
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0);
         let reasoning = item
             .get("reasoning")
             .and_then(Value::as_bool)
@@ -726,6 +1004,9 @@ pub fn normalize_direct_provider_models_list(
         if let Some(cw) = context_window {
             m["contextWindow"] = Value::from(cw);
         }
+        if let Some(mt) = max_tokens {
+            m["maxTokens"] = Value::from(mt);
+        }
         if let Some(cost) = item.get("cost").filter(|v| v.is_object()) {
             m["cost"] = cost.clone();
         }
@@ -736,38 +1017,84 @@ pub fn normalize_direct_provider_models_list(
 
 /// Assembles the canonical `GET /api/v1/cloud/models` payload combining optional Cloud Magpie
 /// models (always under `"provider": "magpie"`) and all enabled Direct Cloud Providers (always
-/// emitting each provider entry with `configured: true`, even when `/models` probing returns empty).
+/// emitting each provider entry with `configured: true`, even when `/models` probing returns empty),
+/// strictly enforcing `<= 256` models/provider, `<= 1024` total models, and `<= 2 MiB` total
+/// serialized JSON (`Astra P1-10`).
 pub fn build_cloud_models_response(
     magpie_models: Option<Vec<Value>>,
     direct_entries: Vec<(CloudDirectProviderPlain, Vec<Value>)>,
     now_ms: i64,
 ) -> Value {
-    let mut providers = Vec::new();
-    let mut models = Vec::new();
-
+    // Pre-build provider shells so we reserve their exact serialized byte cost BEFORE admitting
+    // models, guaranteeing every configured provider appears even if models saturate the 2 MiB cap.
+    let mut shells: Vec<(Value, Vec<Value>)> = Vec::with_capacity(1 + direct_entries.len());
     if let Some(m_models) = magpie_models {
-        models.extend(m_models.iter().cloned());
-        providers.push(json!({
-            "id": "magpie",
-            "providerId": "magpie",
-            "name": "Cloud Magpie",
-            "configured": true,
-            "models": m_models,
-        }));
+        shells.push((
+            json!({
+                "id": "magpie",
+                "providerId": "magpie",
+                "name": "Cloud Magpie",
+                "configured": true,
+                "models": [],
+            }),
+            m_models,
+        ));
     }
-
     for (dp, dp_models) in direct_entries {
         let display_name = dp.name.unwrap_or_else(|| dp.id.clone());
-        models.extend(dp_models.iter().cloned());
-        providers.push(json!({
+        let mut shell = json!({
             "id": dp.id,
             "providerId": dp.id,
             "name": display_name,
             "api": dp.api,
             "baseUrl": dp.base_url,
             "configured": true,
-            "models": dp_models,
-        }));
+            "models": [],
+        });
+        if let Some(cw) = dp.context_window {
+            shell["contextWindow"] = Value::from(cw);
+        }
+        if let Some(mt) = dp.max_tokens {
+            shell["maxTokens"] = Value::from(mt);
+        }
+        shells.push((shell, dp_models));
+    }
+
+    let base_envelope_bytes = json_serialized_len(&json!({
+        "providers": [],
+        "models": [],
+        "updatedAt": now_ms,
+    }));
+    let shells_bytes: usize = shells
+        .iter()
+        .map(|(s, _)| json_serialized_len(s).saturating_add(1))
+        .sum();
+    let mut running_bytes = base_envelope_bytes.saturating_add(shells_bytes);
+    let mut total_models = 0usize;
+    let mut providers = Vec::with_capacity(shells.len());
+    let mut models = Vec::new();
+
+    for (mut shell, raw_models) in shells {
+        let mut admitted = Vec::new();
+        for m in raw_models {
+            if admitted.len() >= MAX_CLOUD_MODELS_PER_PROVIDER
+                || total_models >= MAX_CLOUD_MODELS_TOTAL
+            {
+                break;
+            }
+            // Each admitted model is serialized twice: once inside `providers[i].models` and once
+            // inside top-level `models` (plus `,` separator overhead).
+            let m_bytes = json_serialized_len(&m).saturating_add(1).saturating_mul(2);
+            if running_bytes.saturating_add(m_bytes) > MAX_CLOUD_MODELS_RESPONSE_BYTES {
+                break;
+            }
+            running_bytes = running_bytes.saturating_add(m_bytes);
+            total_models += 1;
+            models.push(m.clone());
+            admitted.push(m);
+        }
+        shell["models"] = Value::Array(admitted);
+        providers.push(shell);
     }
 
     json!({
@@ -780,7 +1107,14 @@ pub fn build_cloud_models_response(
 /// Parses a non-2xx JSON error payload returned by `workers/pika-conv` (`ConversationDO`),
 /// preserving exact upstream `code`, `message`, `details`, and allowed HTTP status instead of
 /// masking errors like `conversation_deleted`, `not_found`, or `storage_full`.
+/// Crucially maps internal `PIKA_CONV` HTTP `401` strictly to `502 cloud_conv_upstream_auth_error`
+/// so browser/Desktop clients are never logged out by internal HMAC misconfiguration (`Opus P2-9`).
 pub fn parse_conv_do_upstream_error(status: u16, bytes: &[u8], fallback_code: &str) -> ApiError {
+    if status == 401 {
+        return ApiError::new(502, "cloud_conv_upstream_auth_error")
+            .with_message("upstream conversation worker rejected internal authentication")
+            .with_no_store();
+    }
     let mapped_status = match status {
         400 | 403 | 404 | 409 | 410 | 413 | 415 | 429 | 503 | 504 | 507 => status,
         _ => 502,
@@ -890,6 +1224,12 @@ pub struct CloudConvCreateRpcReq {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<CloudToolsPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -953,7 +1293,7 @@ pub fn do_cloud_conv_create<M: Meta>(
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
-    let provider = match validate_provider_or_model_id("provider", req.provider.as_deref()) {
+    let raw_provider = match validate_provider_or_model_id("provider", req.provider.as_deref()) {
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
@@ -961,6 +1301,13 @@ pub fn do_cloud_conv_create<M: Meta>(
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
+    let validated_api = match validate_cloud_model_api(req.api.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    if let Err(e) = validate_cloud_model_limits(req.context_window, req.max_tokens) {
+        return CloudDoRpcResult::err(e);
+    }
     let thinking = match validate_thinking_level(req.thinking.as_deref()) {
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
@@ -1003,23 +1350,40 @@ pub fn do_cloud_conv_create<M: Meta>(
         }
     };
 
-    // Verify Magpie Cloud OR matching enabled direct provider is configured (zero fallback to `vault:magpie`).
-    let magpie_creds = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid);
-    let direct_providers =
-        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, provider.as_deref())
-            .unwrap_or_default();
-    let has_matching_direct = provider.as_deref().is_some_and(|pid| {
-        direct_providers
-            .iter()
-            .any(|p| p.id.eq_ignore_ascii_case(pid))
-    });
-    let magpie_base_url = match magpie_creds {
-        Ok(creds) => Some(creds.base_url),
-        Err(err) if !has_matching_direct => {
-            return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err));
-        }
-        Err(_) => None,
-    };
+    // Always normalize omitted/empty provider to `"magpie"` at write time AND strictly validate
+    // that resolved provider is either `"magpie"` (requiring `vault:magpie_cloud`, zero fallback
+    // to `vault:magpie`) OR matches an enabled entry in `vault:cloud_providers` (`Opus P1-3`,
+    // `Astra P1-05`).
+    let normalized_provider = normalize_cloud_provider_id(raw_provider.as_deref());
+    let (canonical_provider, magpie_base_url, direct_providers) =
+        if normalized_provider == "magpie" {
+            match resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid) {
+                Ok(creds) => ("magpie".to_owned(), Some(creds.base_url), Vec::new()),
+                Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+            }
+        } else {
+            let direct_list = match resolve_cloud_direct_providers(
+                meta,
+                worker_cfg,
+                &req.uid,
+                Some(&normalized_provider),
+            ) {
+                Ok(list) => list,
+                Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+            };
+            let Some(matched) = direct_list
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(&normalized_provider))
+            else {
+                return CloudDoRpcResult::err(
+                    CloudDoRpcError::new(400, "cloud_provider_unconfigured").with_message(format!(
+                        "provider \"{normalized_provider}\" is not configured or enabled"
+                    )),
+                );
+            };
+            (matched.id.clone(), None, direct_list)
+        };
+    let provider = Some(canonical_provider);
 
     let now_ms = clock.now_ms();
     let name_source = if name.is_some() {
@@ -1079,12 +1443,17 @@ pub fn do_cloud_conv_create<M: Meta>(
     match outcome {
         CreateCloudConversationOutcome::Created(row)
         | CreateCloudConversationOutcome::IdempotentInitializing(row) => {
-            let model_meta = resolve_cloud_model_meta(
+            let model_meta = resolve_cloud_model_meta_with_hints(
                 row.provider.as_deref(),
                 row.model.as_deref(),
                 magpie_base_url.as_deref(),
                 &direct_providers,
                 catalog,
+                CloudModelMetaHints {
+                    context_window: req.context_window,
+                    max_tokens: req.max_tokens,
+                    api: validated_api.as_deref(),
+                },
             );
             let init_body = build_init_body(&req.uid, &row, model_meta);
             let init_nonce = row.init_nonce.clone();
@@ -1463,16 +1832,57 @@ pub struct CloudConvPatchRpcReq {
     /// Optional live active context tokens reported by `ConversationDO /status` before switching models.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
 }
 
-/// Pre-PATCH authoritative config snapshot captured inside the `PikaDO` PATCH transaction so
-/// `EdgeWorker` can execute a CAS-fenced compensating rollback if `ConversationDO` rejects
-/// `POST /__internal/config-sync` with a non-retryable `409` (`P1-02` Bug 1a).
+impl CloudConvPatchRpcReq {
+    /// Returns `true` when this PATCH touches ANY runtime configuration synced to `ConversationDO`
+    /// (`provider`, `model`, `thinking`, `serviceTier`, `language`, `tools`, `dataAccessMode`, or
+    /// model metadata hints). Metadata-only PATCHes (`name`, `pinned`, `archived`) return `false`
+    /// and skip `/status` and `/__internal/config-sync` (`Opus P2-1`).
+    pub const fn has_runtime_config_changes(&self) -> bool {
+        self.provider.is_some()
+            || self.model.is_some()
+            || self.thinking.is_some()
+            || self.service_tier.is_some()
+            || self.language.is_some()
+            || self.tools.is_some()
+            || self.data_access_mode.is_some()
+            || self.context_window.is_some()
+            || self.max_tokens.is_some()
+            || self.api.is_some()
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// Pre-PATCH authoritative config & metadata snapshot captured inside the `PikaDO` PATCH
+/// transaction so `EdgeWorker` can execute a CAS-fenced compensating rollback if `ConversationDO`
+/// rejects `POST /__internal/config-sync` with a non-retryable `4xx` (`Astra P1-04`, `Opus P2-7`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvRollbackSnapshot {
     pub expected_config_revision: i64,
     pub committed_data_access_mode: CloudDataAccessMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub name: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<CloudNameSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1492,6 +1902,8 @@ pub struct CloudConvRollbackSnapshot {
 pub struct CloudConvPatchRpcResp {
     pub conversation: CloudConversationSummary,
     pub config_sync: Value,
+    #[serde(default = "default_true_bool")]
+    pub needs_config_sync: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_config: Option<CloudConvRollbackSnapshot>,
 }
@@ -1536,7 +1948,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
     let validated_provider = match &req.provider {
         None => None,
         Some(s) => match validate_provider_or_model_id("provider", Some(s)) {
-            Ok(v) => Some(v),
+            Ok(v) => Some(normalize_cloud_provider_id(v.as_deref())),
             Err(e) => return CloudDoRpcResult::err(e),
         },
     };
@@ -1547,6 +1959,13 @@ pub fn do_cloud_conv_patch<M: Meta>(
             Err(e) => return CloudDoRpcResult::err(e),
         },
     };
+    let validated_api = match validate_cloud_model_api(req.api.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    if let Err(e) = validate_cloud_model_limits(req.context_window, req.max_tokens) {
+        return CloudDoRpcResult::err(e);
+    }
     let validated_thinking = match &req.thinking {
         None => None,
         Some(None) => Some(None),
@@ -1581,11 +2000,11 @@ pub fn do_cloud_conv_patch<M: Meta>(
         );
     }
 
-    let magpie_base_url = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid)
-        .ok()
-        .map(|c| c.base_url);
-    let direct_providers =
-        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, None).unwrap_or_default();
+    let magpie_creds_res = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid);
+    let magpie_base_url = magpie_creds_res.as_ref().ok().map(|c| c.base_url.clone());
+    let direct_providers_res = resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, None);
+    let direct_providers = direct_providers_res.as_ref().ok().cloned().unwrap_or_default();
+    let needs_config_sync = req.has_runtime_config_changes();
 
     let now_ms = clock.now_ms();
     let tx_res = meta.tx(|tx| {
@@ -1618,22 +2037,65 @@ pub fn do_cloud_conv_patch<M: Meta>(
             )));
         }
 
+        // Normalize effective provider (`None`/empty -> `"magpie"`) and validate routability
+        // whenever `provider` or `model` is being modified (`Opus P1-3`, `Astra P1-05`).
+        let mut resolved_provider = validated_provider
+            .clone()
+            .unwrap_or_else(|| normalize_cloud_provider_id(cur.provider.as_deref()));
+        let provider_or_model_changed = validated_provider.is_some() || validated_model.is_some();
+        if provider_or_model_changed {
+            if resolved_provider == "magpie" {
+                if let Err(ref err) = magpie_creds_res {
+                    return Ok(Err(CloudDoRpcError::from_vault(err.clone())));
+                }
+            } else {
+                if let Err(ref err) = direct_providers_res {
+                    return Ok(Err(CloudDoRpcError::from_vault(err.clone())));
+                }
+                let Some(matched) = direct_providers
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(&resolved_provider))
+                else {
+                    return Ok(Err(CloudDoRpcError::new(400, "cloud_provider_unconfigured")
+                        .with_message(format!(
+                            "provider \"{resolved_provider}\" is not configured or enabled"
+                        ))));
+                };
+                resolved_provider = matched.id.clone();
+            }
+        }
+        let patch_provider = if provider_or_model_changed
+            || (needs_config_sync
+                && cur
+                    .provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none())
+        {
+            Some(Some(resolved_provider.clone()))
+        } else {
+            None
+        };
+
         // Context-window downgrade check (`RFC-010` §4.1.4, P1-02): uses unified
         // `available_input_context_window(contextWindow, maxTokens)` matching `workers/pika-conv`.
-        let eff_provider = validated_provider
-            .as_ref()
-            .map_or(cur.provider.as_deref(), |v| v.as_deref());
         let eff_model = validated_model
             .as_ref()
             .map_or(cur.model.as_deref(), |v| v.as_deref());
-        let model_meta = resolve_cloud_model_meta(
-            eff_provider,
+        let model_meta = resolve_cloud_model_meta_with_hints(
+            Some(resolved_provider.as_str()),
             eff_model,
             magpie_base_url.as_deref(),
             &direct_providers,
             catalog,
+            CloudModelMetaHints {
+                context_window: req.context_window,
+                max_tokens: req.max_tokens,
+                api: validated_api.as_deref(),
+            },
         );
-        if (validated_provider.is_some() || validated_model.is_some())
+        if provider_or_model_changed
             && let Some(active_tokens) = req.active_context_tokens
             && let Some(target_window) = model_meta
                 .as_ref()
@@ -1644,7 +2106,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 .as_ref()
                 .and_then(|m| m.get("maxTokens"))
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| (target_window / 4).clamp(4_096, 64_000));
+                .unwrap_or_else(|| (target_window / 4).clamp(1_024, 64_000));
             let available_tokens =
                 available_input_context_window(target_window, target_max_tokens);
             if active_tokens > available_tokens {
@@ -1686,7 +2148,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
         let patch = PatchCloudConversation {
             name: validated_name.clone(),
             name_source,
-            provider: validated_provider.clone(),
+            provider: patch_provider,
             model: validated_model.clone(),
             thinking: validated_thinking.clone(),
             service_tier: validated_service_tier.clone(),
@@ -1700,10 +2162,11 @@ pub fn do_cloud_conv_patch<M: Meta>(
         let outcome = catalog::patch_cloud_conversation(&mut t, &req.id, &patch, now_ms)?;
         match outcome {
             PatchCloudConversationOutcome::Updated(row) => {
+                let sync_provider = normalize_cloud_provider_id(row.provider.as_deref());
                 let config_sync = json!({
                     "configRevision": row.config_revision,
                     "dataAccessMode": row.data_access_mode.as_str(),
-                    "provider": row.provider,
+                    "provider": sync_provider,
                     "model": row.model,
                     "thinking": row.thinking,
                     "serviceTier": row.service_tier,
@@ -1714,6 +2177,10 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 let previous_config = Some(CloudConvRollbackSnapshot {
                     expected_config_revision: row.config_revision,
                     committed_data_access_mode: row.data_access_mode,
+                    name: Some(cur.name),
+                    name_source: Some(cur.name_source),
+                    pinned: Some(cur.pinned),
+                    archived: Some(cur.archived),
                     provider: cur.provider,
                     model: cur.model,
                     thinking: cur.thinking,
@@ -1725,6 +2192,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 Ok(Ok(CloudConvPatchRpcResp {
                     conversation: CloudConversationSummary::from_row(&row),
                     config_sync,
+                    needs_config_sync,
                     previous_config,
                 }))
             }
@@ -1829,23 +2297,38 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
             restored_tools.mcp = false;
         }
         let restored_tools_json = restored_tools.to_json_string();
+        let restored_name = snap
+            .name
+            .as_ref()
+            .map_or(cur.name.as_deref(), |opt| opt.as_deref());
+        let restored_name_source = snap.name_source.unwrap_or(cur.name_source);
+        let restored_pinned = snap.pinned.unwrap_or(cur.pinned);
+        let restored_archived = snap.archived.unwrap_or(cur.archived);
         let next_rev = cur.config_revision.saturating_add(1);
         let changed = t.execute(
             "UPDATE cloud_conversations \
              SET config_revision = ?2, \
                  data_access_mode = ?3, \
-                 provider = ?4, \
-                 model = ?5, \
-                 thinking = ?6, \
-                 service_tier = ?7, \
-                 language = ?8, \
-                 tools_json = ?9, \
-                 updated_at = ?10 \
-             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?11",
+                 name = ?4, \
+                 name_source = ?5, \
+                 pinned = ?6, \
+                 archived = ?7, \
+                 provider = ?8, \
+                 model = ?9, \
+                 thinking = ?10, \
+                 service_tier = ?11, \
+                 language = ?12, \
+                 tools_json = ?13, \
+                 updated_at = ?14 \
+             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?15",
             sql_params!(
                 &req.id,
                 next_rev,
                 restored_mode.as_str(),
+                restored_name,
+                restored_name_source.as_str(),
+                restored_pinned,
+                restored_archived,
                 snap.provider.as_deref(),
                 snap.model.as_deref(),
                 snap.thinking.as_deref(),
@@ -1872,10 +2355,11 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
                 &direct_providers,
                 catalog,
             );
+            let sync_provider = normalize_cloud_provider_id(row.provider.as_deref());
             let config_sync = json!({
                 "configRevision": row.config_revision,
                 "dataAccessMode": row.data_access_mode.as_str(),
-                "provider": row.provider,
+                "provider": sync_provider,
                 "model": row.model,
                 "thinking": row.thinking,
                 "serviceTier": row.service_tier,
@@ -2345,13 +2829,29 @@ pub fn do_cloud_conv_config<M: Meta>(
         }
     };
 
-    let magpie_cloud = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid).ok();
-    // Scope direct provider credential release strictly to the conversation's persisted provider (`RFC-010` §5 #1).
-    let direct_providers =
-        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, row.provider.as_deref())
-            .unwrap_or_default();
+    // Least-privilege credential release (`RFC-010` §5 #1, `Opus P2-8`):
+    // - Missing/empty `provider` is treated strictly as `"magpie"` -> returns ONLY `magpieCloud`,
+    //   ZERO `directProviders` keys.
+    // - Direct provider -> returns ONLY that single provider's credential (and only includes
+    //   `magpieCloud` when `tools.web` is enabled in a non-`private_memory` conversation for
+    //   Magpie web search).
+    let effective_provider = normalize_cloud_provider_id(row.provider.as_deref());
     let mut tools = CloudToolsConfig::parse_json(&row.tools_json);
     tools.browser = false;
+    let is_magpie = effective_provider == "magpie";
+    let needs_magpie_for_web =
+        tools.web && row.data_access_mode != CloudDataAccessMode::PrivateMemory;
+    let magpie_cloud = if is_magpie || needs_magpie_for_web {
+        resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid).ok()
+    } else {
+        None
+    };
+    let direct_providers = if is_magpie {
+        Vec::new()
+    } else {
+        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, Some(&effective_provider))
+            .unwrap_or_default()
+    };
     let remote_mcp_records = if tools.mcp && row.data_access_mode != CloudDataAccessMode::PrivateMemory {
         resolve_cloud_mcp_servers(meta, worker_cfg, &req.uid).unwrap_or_default()
     } else {
@@ -2359,7 +2859,7 @@ pub fn do_cloud_conv_config<M: Meta>(
     };
 
     let model_meta = resolve_cloud_model_meta(
-        row.provider.as_deref(),
+        Some(effective_provider.as_str()),
         row.model.as_deref(),
         magpie_cloud.as_ref().map(|m| m.base_url.as_str()),
         &direct_providers,
@@ -2376,7 +2876,7 @@ pub fn do_cloud_conv_config<M: Meta>(
         "dataAccessMode": row.data_access_mode.as_str(),
         "name": row.name,
         "nameSource": row.name_source.as_str(),
-        "provider": row.provider,
+        "provider": effective_provider,
         "model": row.model,
         "thinking": row.thinking,
         "serviceTier": row.service_tier,
@@ -3048,6 +3548,10 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
 /// R2 prefix tracking active cloud tenants for 15-min Cron `/__internal/reconcile-alarm`.
 pub const CLOUD_ACTIVE_TENANTS_PREFIX: &str = "cloud-active-tenants/";
 
+/// Permanent R2 audit prefix recording EVERY tenant that has ever created a Cloud conversation
+/// (`Astra P0-03`). NEVER deleted when a tenant empties.
+pub const CLOUD_HISTORICAL_TENANTS_PREFIX: &str = "cloud-historical-tenants/";
+
 /// R2 key persisting the rolling pagination cursor for 15-min Cron (`P1-09`).
 /// Skipped when iterating tenant markers under [`CLOUD_ACTIVE_TENANTS_PREFIX`].
 pub const CLOUD_ACTIVE_TENANTS_CURSOR_KEY: &str = "cloud-active-tenants/_cursor.json";
@@ -3055,10 +3559,19 @@ pub const CLOUD_ACTIVE_TENANTS_CURSOR_KEY: &str = "cloud-active-tenants/_cursor.
 /// Hard ceiling on tenants reconciled per 15-min Cron invocation.
 pub const CLOUD_CRON_MAX_TENANTS: usize = 64;
 
-/// Deterministic R2 marker key for a Cloud tenant (`cloud-active-tenants/<sha256(uid)>.json`).
+/// Deterministic R2 active-tenant marker key (`cloud-active-tenants/<sha256(uid)>.json`).
 pub fn cloud_active_tenant_key(uid: &str) -> String {
     format!(
         "{CLOUD_ACTIVE_TENANTS_PREFIX}{}.json",
+        sha256_hex(uid.as_bytes())
+    )
+}
+
+/// Deterministic permanent R2 historical-tenant audit key
+/// (`cloud-historical-tenants/<sha256(uid)>.json`, `Astra P0-03`).
+pub fn cloud_historical_tenant_key(uid: &str) -> String {
+    format!(
+        "{CLOUD_HISTORICAL_TENANTS_PREFIX}{}.json",
         sha256_hex(uid.as_bytes())
     )
 }
@@ -3113,12 +3626,71 @@ pub trait CloudCronBackend {
     fn now_ms(&self) -> i64;
 }
 
-/// Race-safe R2 active-tenant marker deletion (`P1-09`):
-/// 1. Re-checks `is_tenant_cloud_empty` on `PikaDO` BEFORE deleting the R2 marker.
-/// 2. If non-empty (e.g., concurrent conversation creation), aborts deletion and ensures the
-///    marker is present.
-/// 3. After deleting the R2 marker, performs a post-delete `is_tenant_cloud_empty` barrier check
-///    and immediately restores the marker if a concurrent create landed mid-delete.
+/// Fail-closed tenant registration executed BEFORE `initializing -> active` activation CAS
+/// (`Astra P0-03`): writes BOTH the permanent `cloud-historical-tenants/<sha256(uid)>.json`
+/// (`{ uid, firstSeenAt }`) record AND the active `cloud-active-tenants/<sha256(uid)>.json`
+/// (`{ uid, updatedAt }`) marker, failing closed with `503 cloud_tenant_registry_unavailable` if
+/// either R2 write fails!
+pub async fn register_cloud_tenant_markers<B: CloudCronBackend>(
+    backend: &B,
+    uid: &str,
+) -> Result<(), ApiError> {
+    let now_ms = backend.now_ms();
+    let hist_key = cloud_historical_tenant_key(uid);
+    let already_recorded = match backend.get_text(&hist_key).await {
+        Ok(Some(existing)) => serde_json::from_str::<Value>(&existing)
+            .ok()
+            .and_then(|v| v.get("uid").and_then(Value::as_str).map(|u| u == uid))
+            .unwrap_or(false),
+        Ok(None) => false,
+        Err(err) => {
+            return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
+                .with_message(format!("failed to read historical tenant registry: {err}"))
+                .with_no_store());
+        }
+    };
+    if !already_recorded {
+        let hist_payload = json!({
+            "uid": uid,
+            "firstSeenAt": now_ms,
+        })
+        .to_string();
+        backend
+            .put_text(&hist_key, hist_payload)
+            .await
+            .map_err(|err| {
+                ApiError::new(503, "cloud_tenant_registry_unavailable")
+                    .with_message(format!("failed to write historical tenant marker: {err}"))
+                    .with_no_store()
+            })?;
+    }
+
+    let active_key = cloud_active_tenant_key(uid);
+    let active_payload = json!({
+        "uid": uid,
+        "updatedAt": now_ms,
+    })
+    .to_string();
+    backend
+        .put_text(&active_key, active_payload)
+        .await
+        .map_err(|err| {
+            ApiError::new(503, "cloud_tenant_registry_unavailable")
+                .with_message(format!("failed to write active tenant marker: {err}"))
+                .with_no_store()
+        })?;
+    Ok(())
+}
+
+/// Race-safe R2 active-tenant marker deletion (`P1-09`, `Astra P0-03`):
+/// 1. NEVER deletes `cloud-historical-tenants/*`.
+/// 2. Re-checks `is_tenant_cloud_empty` on `PikaDO` BEFORE deleting `cloud-active-tenants/*`.
+/// 3. If non-empty (e.g., concurrent conversation creation), aborts deletion and ensures the
+///    active marker is present.
+/// 4. After deleting `cloud-active-tenants/*`, performs a post-delete `is_tenant_cloud_empty`
+///    barrier check: ONLY `Ok(post)` with `post.tenant_cloud_empty == true` returns `true`! On
+///    `Ok(non-empty)` OR `Err(_)` (unreachable/erroring DO), CONSERVATIVELY re-PUTs
+///    `cloud-active-tenants/<sha256(uid)>.json` and returns `false`!
 pub async fn delete_cloud_active_tenant_marker_guarded<B: CloudCronBackend>(
     backend: &B,
     uid: &str,
@@ -3139,18 +3711,199 @@ pub async fn delete_cloud_active_tenant_marker_guarded<B: CloudCronBackend>(
     if backend.delete_key(&key).await.is_err() {
         return false;
     }
-    if let Ok(post) = backend.reconcile_tenant(uid).await
-        && !post.tenant_cloud_empty
-    {
-        let _ = backend
-            .put_text(
-                &key,
-                json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
-            )
-            .await;
-        return false;
+    match backend.reconcile_tenant(uid).await {
+        Ok(post) if post.tenant_cloud_empty => true,
+        Ok(_) | Err(_) => {
+            let _ = backend
+                .put_text(
+                    &key,
+                    json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
+                )
+                .await;
+            false
+        }
     }
-    true
+}
+
+/// Single tenant entry returned by `GET /__internal/cloud-conv/tenants` (`Astra P0-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTenantInventoryEntry {
+    pub uid: String,
+    pub key: String,
+}
+
+/// Paginated global tenant inventory response for `GET /__internal/cloud-conv/tenants` (`Astra P0-03`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTenantsInventoryResp {
+    pub historical_tenants: Vec<CloudTenantInventoryEntry>,
+    pub active_tenants: Vec<CloudTenantInventoryEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudTenantsCursorToken {
+    phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r2_cursor: Option<String>,
+}
+
+fn encode_tenants_cursor(phase: &str, r2_cursor: Option<String>) -> String {
+    let raw = serde_json::to_vec(&CloudTenantsCursorToken {
+        phase: phase.to_owned(),
+        r2_cursor,
+    })
+    .unwrap_or_default();
+    hex::encode(raw)
+}
+
+fn decode_tenants_cursor(raw: &str) -> Result<CloudTenantsCursorToken, ApiError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|_| ApiError::bad_request("invalid tenants inventory cursor"))?;
+    let tok: CloudTenantsCursorToken = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad_request("invalid tenants inventory cursor"))?;
+    if !matches!(tok.phase.as_str(), "historical" | "active") {
+        return Err(ApiError::bad_request("invalid tenants inventory cursor phase"));
+    }
+    Ok(tok)
+}
+
+async fn hydrate_tenant_entries<B: CloudCronBackend>(
+    backend: &B,
+    keys: Vec<String>,
+    skip_cursor_key: bool,
+    allow_missing_object: bool,
+) -> Result<Vec<CloudTenantInventoryEntry>, ApiError> {
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        if skip_cursor_key && key == CLOUD_ACTIVE_TENANTS_CURSOR_KEY {
+            continue;
+        }
+        let text = match backend.get_text(&key).await {
+            Ok(Some(t)) => t,
+            Ok(None) if allow_missing_object => continue,
+            Ok(None) => {
+                return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
+                    .with_message(format!("historical tenant marker vanished during read: {key}"))
+                    .with_no_store());
+            }
+            Err(err) => {
+                return Err(ApiError::new(503, "cloud_tenant_registry_unavailable")
+                    .with_message(format!("failed to read tenant marker {key}: {err}"))
+                    .with_no_store());
+            }
+        };
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+            ApiError::new(500, "cloud_tenant_registry_corrupt")
+                .with_message(format!("tenant marker {key} contains invalid JSON"))
+                .with_no_store()
+        })?;
+        let Some(uid) = parsed.get("uid").and_then(Value::as_str) else {
+            return Err(ApiError::new(500, "cloud_tenant_registry_corrupt")
+                .with_message(format!("tenant marker {key} is missing uid"))
+                .with_no_store());
+        };
+        if !validate_cloud_uid(uid) {
+            return Err(ApiError::new(500, "cloud_tenant_registry_corrupt")
+                .with_message(format!("tenant marker {key} contains invalid uid"))
+                .with_no_store());
+        }
+        out.push(CloudTenantInventoryEntry {
+            uid: uid.to_owned(),
+            key,
+        });
+    }
+    Ok(out)
+}
+
+/// Lists paginated global Cloud tenants across BOTH permanent `cloud-historical-tenants/` and
+/// active `cloud-active-tenants/` R2 registries for `GET /__internal/cloud-conv/tenants`
+/// (`Astra P0-03`). Fails closed on R2 listing/read errors or corrupt markers.
+pub async fn list_cloud_tenants_page<B: CloudCronBackend>(
+    backend: &B,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<CloudTenantsInventoryResp, ApiError> {
+    let page_limit = limit.clamp(1, 200);
+    let tok = match cursor {
+        Some(raw) => decode_tenants_cursor(raw)?,
+        None => CloudTenantsCursorToken {
+            phase: "historical".to_owned(),
+            r2_cursor: None,
+        },
+    };
+
+    if tok.phase == "historical" {
+        let hist_page = backend
+            .list_page(
+                CLOUD_HISTORICAL_TENANTS_PREFIX,
+                tok.r2_cursor.as_deref(),
+                page_limit,
+            )
+            .await
+            .map_err(|err| {
+                ApiError::new(503, "cloud_tenant_registry_unavailable")
+                    .with_message(format!("failed to list historical tenants: {err}"))
+                    .with_no_store()
+            })?;
+        let historical_tenants =
+            hydrate_tenant_entries(backend, hist_page.keys, false, false).await?;
+        if hist_page.truncated && hist_page.cursor.is_some() {
+            return Ok(CloudTenantsInventoryResp {
+                historical_tenants,
+                active_tenants: Vec::new(),
+                next_cursor: Some(encode_tenants_cursor("historical", hist_page.cursor)),
+            });
+        }
+        // Historical prefix finished: include the first page of active tenants in the same response.
+        let active_page = backend
+            .list_page(CLOUD_ACTIVE_TENANTS_PREFIX, None, page_limit)
+            .await
+            .map_err(|err| {
+                ApiError::new(503, "cloud_tenant_registry_unavailable")
+                    .with_message(format!("failed to list active tenants: {err}"))
+                    .with_no_store()
+            })?;
+        let active_tenants =
+            hydrate_tenant_entries(backend, active_page.keys, true, true).await?;
+        let next_cursor = if active_page.truncated && active_page.cursor.is_some() {
+            Some(encode_tenants_cursor("active", active_page.cursor))
+        } else {
+            None
+        };
+        return Ok(CloudTenantsInventoryResp {
+            historical_tenants,
+            active_tenants,
+            next_cursor,
+        });
+    }
+
+    let active_page = backend
+        .list_page(
+            CLOUD_ACTIVE_TENANTS_PREFIX,
+            tok.r2_cursor.as_deref(),
+            page_limit,
+        )
+        .await
+        .map_err(|err| {
+            ApiError::new(503, "cloud_tenant_registry_unavailable")
+                .with_message(format!("failed to list active tenants: {err}"))
+                .with_no_store()
+        })?;
+    let active_tenants = hydrate_tenant_entries(backend, active_page.keys, true, true).await?;
+    let next_cursor = if active_page.truncated && active_page.cursor.is_some() {
+        Some(encode_tenants_cursor("active", active_page.cursor))
+    } else {
+        None
+    };
+    Ok(CloudTenantsInventoryResp {
+        historical_tenants: Vec::new(),
+        active_tenants,
+        next_cursor,
+    })
 }
 
 /// Runs one bounded 15-min Cron reconciliation tick with a persisted rolling cursor in R2

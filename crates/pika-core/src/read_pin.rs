@@ -803,6 +803,11 @@ fn omit_section(message: &mut Map<String, Value>) {
     }
 }
 
+fn is_memory_call_id(memory_calls: &BTreeSet<String>, id: &str) -> bool {
+    memory_calls.contains(crate::redact::truncate_tool_call_id(id))
+        || (id.len() > crate::redact::TOOL_CALL_ID_MAX_BYTES && memory_calls.contains(id))
+}
+
 fn omit_nested_calls(nc: &mut Value, memory_calls: &BTreeSet<String>) {
     for call in nc
         .get_mut("calls")
@@ -813,7 +818,7 @@ fn omit_nested_calls(nc: &mut Value, memory_calls: &BTreeSet<String>) {
         let is_mem = call["name"].as_str().is_some_and(is_memory_tool)
             || call["id"]
                 .as_str()
-                .is_some_and(|id| memory_calls.contains(id));
+                .is_some_and(|id| is_memory_call_id(memory_calls, id));
         if is_mem {
             *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
         }
@@ -835,7 +840,7 @@ fn nested_memory_with_calls(message: &Value, memory_calls: &BTreeSet<String>) ->
         .any(|call| {
             call.get("id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| memory_calls.contains(id))
+                .is_some_and(|id| is_memory_call_id(memory_calls, id))
         })
 }
 
@@ -879,7 +884,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
             let by_call_id = message
                 .get("toolCallId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| memory_calls.contains(id));
+                .is_some_and(|id| is_memory_call_id(memory_calls, id));
             match message.get("role").and_then(Value::as_str) {
                 Some("system") => omit_section(message),
                 Some("assistant") => {
@@ -892,7 +897,7 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                         let is_mem = block["name"].as_str().is_some_and(is_memory_tool)
                             || block["id"]
                                 .as_str()
-                                .is_some_and(|id| memory_calls.contains(id));
+                                .is_some_and(|id| is_memory_call_id(memory_calls, id));
                         if block["type"] == "toolCall" && is_mem {
                             *block = omitted_call(block, &["type", "id", "name"]);
                         }
@@ -1215,7 +1220,7 @@ pub fn redact_and_finish_public_trace(
                 summary,
             } => {
                 let is_mem = name.as_deref().is_some_and(is_memory_tool)
-                    || memory_calls.contains(call_id);
+                    || is_memory_call_id(memory_calls, call_id);
                 if is_mem {
                     summary.clear();
                 } else if !summary.is_empty() {

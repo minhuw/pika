@@ -45,7 +45,7 @@ mod wasm_do {
         do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_preflight, do_read_pin_page,
         do_read_sealed_fallback, do_read_tail_chunk, do_reconcile_alarm_inspect,
         do_register_intents, do_search_plan_budgeted, do_search_resolve, do_session_read_plan,
-        do_stream_deleted,
+        do_stream_deleted, resolve_cloud_maint_defer_alarm,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -1019,6 +1019,8 @@ mod wasm_do {
 
             // RFC-010 §4.1.3 #2: When `PIKA_CLOUD_JOBS` is absent or Cloud purge is disabled,
             // execute `SkippedDisabled` deferral (`+300 s`) directly in SQLite so alarm() never spins!
+            // Astra P1-11: Inspect `defer.ok` / `defer.data`; if deferral fails, arm a conservative
+            // recovery alarm (`<= now_ms + 30 s`) and return an error so Cloudflare retries fire.
             let mut defer_next_alarm_ms: Option<i64> = None;
             let mut cloud_jobs_to_send: Vec<JobMessage> = Vec::new();
             if !plan.cloud_jobs.is_empty() {
@@ -1026,8 +1028,25 @@ mod wasm_do {
                     cloud_jobs_to_send = plan.cloud_jobs.clone();
                 } else {
                     let defer = do_cloud_maint_defer_disabled(&counted_meta, &cfg, &clock, &uid);
-                    if let Some(d) = defer.data {
-                        defer_next_alarm_ms = Some(d.next_alarm_ms);
+                    match resolve_cloud_maint_defer_alarm(
+                        &defer,
+                        plan.next_alarm_ms,
+                        next_ws_ms,
+                        now_ms,
+                    ) {
+                        Ok(next_ms) => {
+                            defer_next_alarm_ms = Some(next_ms);
+                        }
+                        Err((recovery_alarm_ms, detail)) => {
+                            console_warn!(
+                                "pika cloud_maint_defer_disabled failed for uid={uid}: {detail}; arming recovery alarm at {recovery_alarm_ms}"
+                            );
+                            let _ = self.schedule_alarm_at(recovery_alarm_ms).await;
+                            self.finish_do_event(start_ms, "alarm", Some(counters.as_ref()));
+                            return Err(worker::Error::RustError(format!(
+                                "cloud maintenance disabled deferral failed: {detail}"
+                            )));
+                        }
                     }
                 }
             }

@@ -2271,3 +2271,449 @@ async fn astra_p2_05_native_sweep_gc_enforces_total_page_and_wall_clock_budgets(
     let rem_slow = meta.read(|r| catalog::list_due_retired(r, 300_000, 100)).unwrap();
     assert_eq!(rem_slow.len(), 3);
 }
+
+// ============================================================================
+// 9. R2 Dual-Review Regressions: Opus P2-11, P2-14 & Astra P2-04 & Opus P2-1
+// ============================================================================
+
+#[tokio::test]
+async fn opus_p2_14_long_tool_call_id_truncation_parity_across_extract_redact_and_read_pin() {
+    use pika_core::redact::{
+        OMITTED_MEMORY_LINE_STR, TOOL_CALL_ID_MAX_BYTES, decode_json_tool_call_id,
+        omit_memory_line_streaming, truncate_tool_call_id,
+    };
+
+    const MARKER: &str = "P2_14_SECRET_MEMORY_TOKEN_987654321";
+
+    // Case 1: > 256-byte ASCII toolCallId (300 bytes)
+    let long_ascii_id = format!("tc_ascii_{}", "x".repeat(300));
+    assert!(long_ascii_id.len() > TOOL_CALL_ID_MAX_BYTES);
+
+    // Case 2: Multi-byte UTF-8 boundary crossing byte 256: 254 ASCII bytes + 4-byte emoji + tail
+    let long_utf8_id = format!("{}😀tail_after_emoji", "u".repeat(254));
+    assert_eq!(truncate_tool_call_id(&long_utf8_id).len(), 254);
+
+    // Case 3: JSON-escaped multi-byte char `\u4e2d` (3 UTF-8 bytes) crossing byte 256 (255 + 3 = 258)
+    let escaped_raw = format!(r#""{}\u4e2d_tail""#, "e".repeat(255));
+    let decoded_escaped = decode_json_tool_call_id(&escaped_raw, 0, escaped_raw.len()).unwrap();
+    assert_eq!(decoded_escaped.len(), 255);
+    let unescaped_id = format!("{}\u{4e2d}_tail", "e".repeat(255));
+    assert_eq!(decoded_escaped, truncate_tool_call_id(&unescaped_id));
+
+    for (case_name, call_id) in [
+        ("long_ascii_300b", long_ascii_id),
+        ("utf8_emoji_crossing_256b", long_utf8_id),
+        ("json_escaped_cjk_crossing_256b", unescaped_id),
+    ] {
+        let h = CoreHarness::new().with_uid_device("u1", "node-1");
+        let prices = empty_prices();
+        let sid = format!("s_p2_14_{case_name}");
+        let skey = format!("session:{sid}");
+
+        let assistant_line = json!({
+            "type": "message",
+            "id": "a1",
+            "timestamp": TS1,
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "toolCall",
+                    "id": call_id,
+                    "name": "memory_read",
+                    "arguments": { "query": MARKER }
+                }]
+            }
+        })
+        .to_string();
+        // toolResult uses non-memory toolName `"codemode"` so ONLY `toolCallId` identifies it!
+        let tool_result_line = json!({
+            "type": "message",
+            "id": "tr1",
+            "timestamp": TS1,
+            "message": {
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": "codemode",
+                "content": [{ "type": "text", "text": MARKER }],
+                "details": { "secret": MARKER }
+            }
+        })
+        .to_string();
+        // Nested call whose `name` is non-memory `"wrapper"` and ONLY `id` matches `memory_calls`!
+        let nested_by_id_line = json!({
+            "type": "message",
+            "id": "tr2",
+            "timestamp": TS1,
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "outer-normal-call",
+                "toolName": "codemode",
+                "content": [{ "type": "text", "text": MARKER }],
+                "details": {
+                    "nestedCalls": {
+                        "calls": [{
+                            "id": call_id,
+                            "name": "wrapper",
+                            "status": "ok",
+                            "arguments": { "q": MARKER }
+                        }]
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        h.ingest_session(
+            &prices,
+            &skey,
+            0,
+            vec![
+                hdr_line(&sid, "/tmp", None, TS0),
+                assistant_line.clone(),
+                tool_result_line.clone(),
+                nested_by_id_line.clone(),
+            ],
+            None,
+        )
+        .await;
+
+        let pin = h
+            .meta
+            .read(|r| Ok(acquire_read_pin(r, &h.cfg, &skey, ReadScope::Owner, h.clock.now_ms())?))
+            .unwrap();
+        let expected_prefix = truncate_tool_call_id(&call_id);
+        assert!(
+            pin.memory_calls.contains(expected_prefix),
+            "{case_name}: extracted memory_calls must contain truncated prefix (len={})",
+            expected_prefix.len()
+        );
+        assert!(
+            pin.memory_calls
+                .iter()
+                .all(|id| id.len() <= TOOL_CALL_ID_MAX_BYTES),
+            "{case_name}: all indexed memory_calls must be <= 256 bytes"
+        );
+
+        for (line_name, raw_line) in [
+            ("assistant", &assistant_line),
+            ("toolResult_by_id", &tool_result_line),
+            ("nested_by_id", &nested_by_id_line),
+        ] {
+            // 1. Streaming redaction (`PikaOmitMemoryHook`)
+            let mut stream_out = Vec::new();
+            omit_memory_line_streaming(raw_line, &pin.memory_calls, &mut stream_out).unwrap();
+            let stream_str = String::from_utf8(stream_out).unwrap();
+            assert!(
+                !stream_str.contains(MARKER),
+                "{case_name}/{line_name}: streaming omit_memory leaked MARKER: {stream_str}"
+            );
+            assert_ne!(stream_str, OMITTED_MEMORY_LINE_STR);
+
+            // 2. Full `redact_raw_line`
+            let raw_redacted = redact_raw_line(raw_line, &pin.memory_calls).unwrap();
+            assert!(
+                !raw_redacted.contains(MARKER),
+                "{case_name}/{line_name}: redact_raw_line leaked MARKER: {raw_redacted}"
+            );
+
+            // 3. DOM `omit_memory`
+            let mut dom: serde_json::Value = serde_json::from_str(raw_line).unwrap();
+            omit_memory(&mut dom, &pin.memory_calls);
+            let dom_str = dom.to_string();
+            assert!(
+                !dom_str.contains(MARKER),
+                "{case_name}/{line_name}: DOM omit_memory leaked MARKER: {dom_str}"
+            );
+        }
+
+        // 4. `redact_and_finish_public_trace` with full > 256-byte call_id
+        let mut trace = pika_core::read_pin::PublicTrace {
+            turns: vec![],
+            records: vec![pika_core::read_pin::PublicTraceRecord::Tool {
+                name: Some("codemode".to_owned()),
+                call_id: call_id.clone(),
+                summary: format!("leaked {MARKER}"),
+            }],
+            children: vec![],
+        };
+        pika_core::read_pin::redact_and_finish_public_trace(&mut trace, &pin.memory_calls).unwrap();
+        let pika_core::read_pin::PublicTraceRecord::Tool { summary, .. } = &trace.records[0] else {
+            panic!("expected Tool record");
+        };
+        assert!(
+            summary.is_empty(),
+            "{case_name}: public trace tool summary must be cleared for long memory toolCallId"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opus_p2_11_and_astra_p2_04_native_sweep_gc_guaranteed_progress_and_failed_backoff() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use pika_core::gc::{MAX_SWEEP_WALL_MS, sweep_gc};
+    use pika_core::traits::{
+        MaybeSend, MultipartUploadedPart, ObjResult, ObjectListPage, Objects, ObjectsError,
+    };
+
+    struct SharedClock(Arc<AtomicI64>);
+    impl Clock for SharedClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FaultyProgressObjects {
+        inner: common::MemoryObjects,
+        clock_ms: Arc<AtomicI64>,
+        advance_ms_per_abort: i64,
+        fail_keys: Mutex<BTreeSet<String>>,
+        delete_batch_calls: AtomicUsize,
+    }
+
+    impl Objects for FaultyProgressObjects {
+        async fn head_size(&self, key: &str) -> ObjResult<u64> {
+            self.inner.head_size(key).await
+        }
+        async fn put(&self, key: &str, bytes: Vec<u8>) -> ObjResult<()> {
+            self.inner.put(key, bytes).await
+        }
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            self.inner.create_multipart(key).await
+        }
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<MultipartUploadedPart> {
+            self.inner
+                .upload_multipart_part(key, upload_id, part_number, data)
+                .await
+        }
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            self.inner.complete_multipart(key, upload_id, parts).await
+        }
+        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+            if self.advance_ms_per_abort > 0 {
+                self.clock_ms
+                    .fetch_add(self.advance_ms_per_abort, Ordering::SeqCst);
+            }
+            self.inner.abort_multipart(key, upload_id).await
+        }
+        async fn get_range(&self, key: &str, start: u64, end_excl: u64) -> ObjResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_excl).await
+        }
+        async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> anyhow::Result<()> + MaybeSend,
+        {
+            self.inner.get_stream(key, on_chunk).await
+        }
+        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
+            self.delete_batch_calls.fetch_add(1, Ordering::SeqCst);
+            let has_bad = {
+                let bad = self.fail_keys.lock().unwrap();
+                keys.iter().any(|k| bad.contains(k))
+            };
+            if has_bad {
+                return Err(ObjectsError::Transient(anyhow::anyhow!(
+                    "injected poison delete failure"
+                )));
+            }
+            self.inner.delete_batch(keys).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> ObjResult<ObjectListPage> {
+            self.inner.list_page(prefix, cursor, limit).await
+        }
+    }
+
+    // 1. Opus P2-11: Slow multipart aborts consume >= 20 s (`MAX_SWEEP_WALL_MS`), yet native
+    //    `sweep_gc` MUST execute at least 1 retired deletion batch before stopping (zero-progress
+    //    loop impossible!).
+    let cfg = EngineConfig::default();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let clock_ms = Arc::new(AtomicI64::new(100_000));
+    let clock = SharedClock(Arc::clone(&clock_ms));
+    let objs = FaultyProgressObjects {
+        inner: common::MemoryObjects::default(),
+        clock_ms: Arc::clone(&clock_ms),
+        advance_ms_per_abort: 6_000, // 4 aborts = 24_000 ms >= 20_000 ms wall deadline!
+        fail_keys: Mutex::new(BTreeSet::new()),
+        delete_batch_calls: AtomicUsize::new(0),
+    };
+    for i in 0..5 {
+        let key = format!("u/u1/mp/{i:02}.bin");
+        objs.put(&key, vec![i as u8]).await.unwrap();
+        meta.tx(|tx| {
+            catalog::insert_retired_object(tx, &key, Some(&format!("up-{i}")), false, 50_000)
+        })
+        .unwrap();
+    }
+
+    let stats = sweep_gc(&cfg, &meta, &objs, &clock, 50).await.unwrap();
+    assert!(clock.now_ms() >= 100_000 + MAX_SWEEP_WALL_MS);
+    assert!(
+        objs.delete_batch_calls.load(Ordering::SeqCst) >= 1,
+        "at least 1 single-item delete_batch must run after slow multipart aborts"
+    );
+    assert!(
+        stats.retired_deleted >= 1,
+        "native sweep_gc must make strictly positive progress after multipart aborts"
+    );
+    assert!(stats.has_more);
+
+    // 2. Astra P2-04: Head-of-line poison items in native `sweep_gc` are backed off via
+    //    `backoff_failed_retired_ids()` so healthy rows behind them (exceeding batch_limit) make
+    //    immediate progress on the next tick, while `Partial` prefixes stay immediately due!
+    let meta2 = RusqliteMeta::in_memory_initialized().unwrap();
+    let clock2_ms = Arc::new(AtomicI64::new(500_000));
+    let clock2 = SharedClock(Arc::clone(&clock2_ms));
+    let objs2 = FaultyProgressObjects {
+        inner: common::MemoryObjects::default(),
+        clock_ms: Arc::clone(&clock2_ms),
+        advance_ms_per_abort: 0,
+        fail_keys: Mutex::new(BTreeSet::from([
+            "u/u1/poison/0.bin".to_owned(),
+            "u/u1/poison/1.bin".to_owned(),
+        ])),
+        delete_batch_calls: AtomicUsize::new(0),
+    };
+    for key in [
+        "u/u1/poison/0.bin",
+        "u/u1/poison/1.bin",
+        "u/u1/healthy/2.bin",
+        "u/u1/healthy/3.bin",
+    ] {
+        objs2.put(key, vec![1]).await.unwrap();
+    }
+    meta2
+        .tx(|tx| {
+            catalog::insert_retired_object(tx, "u/u1/poison/0.bin", None, false, 100_000)?;
+            catalog::insert_retired_object(tx, "u/u1/poison/1.bin", None, false, 100_001)?;
+            catalog::insert_retired_object(tx, "u/u1/healthy/2.bin", None, false, 100_002)?;
+            catalog::insert_retired_object(tx, "u/u1/healthy/3.bin", None, false, 100_003)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Tick 1 with batch_limit = 2 hits only the 2 poison rows -> returns Err AND backs them off!
+    let err = sweep_gc(&cfg, &meta2, &objs2, &clock2, 2).await.unwrap_err();
+    assert_eq!(err.http_status(), 503);
+
+    // Tick 2 at the EXACT same timestamp skips the backed-off poison rows and deletes BOTH healthy rows!
+    let tick2 = sweep_gc(&cfg, &meta2, &objs2, &clock2, 2).await.unwrap();
+    assert_eq!(tick2.retired_deleted, 2);
+    assert_eq!(tick2.objects_deleted, 2);
+    assert!(
+        meta2
+            .read(|r| catalog::list_due_retired(r, clock2.now_ms(), 10))
+            .unwrap()
+            .is_empty(),
+        "poison rows must be backed off by RETIRED_OBJECT_RETRY_BACKOFF_MS"
+    );
+
+    // After backoff elapses (and failures clear), the 2 poison rows become due again and drain!
+    objs2.fail_keys.lock().unwrap().clear();
+    clock2_ms.fetch_add(catalog::RETIRED_OBJECT_RETRY_BACKOFF_MS, Ordering::SeqCst);
+    let tick3 = sweep_gc(&cfg, &meta2, &objs2, &clock2, 10).await.unwrap();
+    assert_eq!(tick3.retired_deleted, 2);
+
+    // Verify `Partial` prefix row is NOT backed off (remains due immediately for next tick!).
+    let meta3 = RusqliteMeta::in_memory_initialized().unwrap();
+    let clock3_ms = Arc::new(AtomicI64::new(900_000));
+    let clock3 = SharedClock(Arc::clone(&clock3_ms));
+    let objs3 = common::MemoryObjects::default();
+    let big_prefix = "u/u1/big_partial/";
+    let two_pages = pika_core::traits::MAX_DELETE_BATCH_KEYS * pika_core::gc::DEFAULT_PREFIX_DELETE_MAX_PAGES;
+    let total_keys = two_pages + 1;
+    for i in 0..total_keys {
+        objs3
+            .put(&format!("{big_prefix}{i:05}.bin"), vec![1])
+            .await
+            .unwrap();
+    }
+    meta3
+        .tx(|tx| catalog::insert_retired_object(tx, big_prefix, None, true, 800_000))
+        .unwrap();
+    let p1 = sweep_gc(&cfg, &meta3, &objs3, &clock3, 10).await.unwrap();
+    assert!(p1.has_more);
+    assert_eq!(p1.retired_deleted, 0);
+    assert_eq!(p1.objects_deleted, two_pages);
+    // MUST still be due at the exact same clock timestamp (NOT backed off by +300s)!
+    let still_due = meta3
+        .read(|r| catalog::list_due_retired(r, clock3.now_ms(), 10))
+        .unwrap();
+    assert_eq!(still_due.len(), 1);
+    let p2 = sweep_gc(&cfg, &meta3, &objs3, &clock3, 10).await.unwrap();
+    assert!(!p2.has_more);
+    assert_eq!(p2.retired_deleted, 1);
+    assert_eq!(p2.objects_deleted, 1);
+}
+
+#[test]
+fn opus_p2_1_metadata_only_patch_preserves_config_revision() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_meta", "s_meta", 30_000), 1_000)?;
+        catalog::activate_cloud_conversation_tx(tx, &cfg, "u1", "cc_meta", "nonce_cc_meta", 1_100)?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Metadata-only PATCH (`name`, `pinned`, `archived`) MUST NOT increment `config_revision`!
+    let PatchCloudConversationOutcome::Updated(after_meta) = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_meta",
+                &PatchCloudConversation {
+                    name: Some(Some("Renamed Only".to_owned())),
+                    name_source: Some(CloudNameSource::Owner),
+                    pinned: Some(true),
+                    archived: Some(true),
+                    ..Default::default()
+                },
+                2_000,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(after_meta.config_revision, 1);
+    assert_eq!(after_meta.name.as_deref(), Some("Renamed Only"));
+    assert!(after_meta.pinned);
+    assert!(after_meta.archived);
+
+    // Runtime config PATCH (`model`) MUST increment `config_revision`!
+    let PatchCloudConversationOutcome::Updated(after_model) = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_meta",
+                &PatchCloudConversation {
+                    model: Some(Some("gpt-4o".to_owned())),
+                    ..Default::default()
+                },
+                3_000,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(after_model.config_revision, 2);
+}

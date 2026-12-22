@@ -419,13 +419,27 @@ async fn test_seal_rehydrate_read_pin_concurrent_seal_redaction_and_gc() {
     let err = sweep_gc(&h.cfg, &h.meta, &h.objs, &h.clock, 50).await.unwrap_err();
     assert_eq!(err.http_status(), 503);
     assert_eq!(h.objs.aborted.lock().unwrap().len(), 1);
-    assert_eq!(
-        h.meta.read(|r| catalog::list_due_retired(r, h.clock.now_ms(), 10)).unwrap().len(),
-        1
+    assert!(
+        h.meta
+            .read(|r| catalog::list_due_retired(r, h.clock.now_ms(), 10))
+            .unwrap()
+            .iter()
+            .all(|row| row.key_or_prefix != "u/default/orphan")
     );
+    h.clock.advance(catalog::RETIRED_OBJECT_RETRY_BACKOFF_MS);
+    let due_after_backoff = h
+        .meta
+        .read(|r| catalog::list_due_retired(r, h.clock.now_ms(), 10))
+        .unwrap();
+    assert!(
+        due_after_backoff
+            .iter()
+            .any(|row| row.key_or_prefix == "u/default/orphan")
+    );
+    let expected_due = due_after_backoff.len();
 
     let stats = sweep_gc(&h.cfg, &h.meta, &h.objs, &h.clock, 50).await.unwrap();
-    assert_eq!(stats.retired_deleted, 1);
+    assert_eq!(stats.retired_deleted, expected_due);
     assert_eq!(
         h.meta.read(|r| catalog::list_due_retired(r, h.clock.now_ms(), 10)).unwrap().len(),
         0

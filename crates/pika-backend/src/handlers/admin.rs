@@ -79,7 +79,10 @@ where
             features.push(flag);
         }
     }
-    if env.worker_cfg.cloud_conv_any_active() {
+    let cloud_mode_visible = env.worker_cfg.cloud_conv_enabled
+        || env.worker_cfg.cloud_conv_drain_mode
+        || env.worker_cfg.cloud_conv_pause_exec;
+    if cloud_mode_visible {
         features.push("cloud_conversations");
     }
     let mount_base = user_mount_base(&env.worker_cfg.base_path, env.uid, req.explicit_user_mount);
@@ -102,10 +105,7 @@ where
     } else if env.worker_cfg.cloud_conv_drain_mode {
         body["cloudCapabilities"] = json!(["drain"]);
     }
-    if env.worker_cfg.cloud_conv_enabled
-        || env.worker_cfg.cloud_conv_drain_mode
-        || env.worker_cfg.cloud_conv_pause_exec
-    {
+    if cloud_mode_visible {
         body["cloudMode"] = json!({
             "enabled": env.worker_cfg.cloud_conv_enabled,
             "acceptNew": env.worker_cfg.cloud_conv_accept_new,

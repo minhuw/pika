@@ -59,6 +59,7 @@ pub enum RouteId {
     // Internal & health
     InternalTailIngest,
     InternalCloudConvAuthStatus,
+    InternalCloudConvTenants,
     InternalCloudConvConfig,
     InternalCloudConvMeta,
     InternalCloudConvIngestStageLine,
@@ -254,6 +255,10 @@ fn build_router() -> matchit::Router<RouteId> {
         (
             "/__internal/cloud-conv/auth-status",
             RouteId::InternalCloudConvAuthStatus,
+        ),
+        (
+            "/__internal/cloud-conv/tenants",
+            RouteId::InternalCloudConvTenants,
         ),
         (
             "/__internal/cloud-conv/config",
@@ -678,6 +683,7 @@ impl RouteId {
 
             Self::Health
             | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::NodeWs
             | Self::NodeSyncMagpie
@@ -820,6 +826,7 @@ impl RouteId {
         matches!(
             self,
             Self::InternalCloudConvAuthStatus
+                | Self::InternalCloudConvTenants
                 | Self::InternalCloudConvConfig
                 | Self::InternalCloudConvMeta
                 | Self::InternalCloudConvIngestStageLine
@@ -924,6 +931,7 @@ impl RouteId {
 
             Self::InternalTailIngest
             | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::InternalCloudConvMeta
             | Self::InternalCloudConvIngestStageLine
@@ -996,6 +1004,7 @@ impl RouteId {
         match self {
             Self::InternalTailIngest
             | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvTenants
             | Self::InternalCloudConvConfig
             | Self::InternalCloudConvMeta
             | Self::InternalCloudConvIngestStageLine

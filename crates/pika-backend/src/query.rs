@@ -543,6 +543,38 @@ pub fn parse_cloud_internal_memory_query(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudInternalTenantsQuery {
+    pub cursor: Option<String>,
+    pub limit: usize,
+}
+
+/// Parses pagination parameters for `GET /__internal/cloud-conv/tenants` (`Astra P0-03`).
+pub fn parse_cloud_internal_tenants_query(
+    qp: &QueryParams,
+) -> Result<CloudInternalTenantsQuery, ApiError> {
+    let limit = match qp.opt_int::<usize>("limit")? {
+        None => 100,
+        Some(n) if (1..=200).contains(&n) => n,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "limit must be an integer from 1 to 200",
+            ));
+        }
+    };
+    let cursor = match qp.get("cursor") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request("cursor must not be empty"));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    Ok(CloudInternalTenantsQuery { cursor, limit })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

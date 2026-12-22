@@ -1452,7 +1452,16 @@ pub fn patch_cloud_conversation(
     if let Some(archived) = patch.archived {
         row.archived = archived;
     }
-    row.config_revision = row.config_revision.saturating_add(1);
+    let runtime_config_changed = patch.provider.is_some()
+        || patch.model.is_some()
+        || patch.thinking.is_some()
+        || patch.service_tier.is_some()
+        || patch.language.is_some()
+        || patch.tools_json.is_some()
+        || patch.data_access_mode.is_some();
+    if runtime_config_changed {
+        row.config_revision = row.config_revision.saturating_add(1);
+    }
     row.updated_at = now_ms;
 
     let changed = tx.execute(

@@ -55,8 +55,8 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
     let mut multiparts_aborted = 0usize;
     let mut pages_used_total = 0usize;
 
-    for row in due {
-        if clock.now_ms() >= deadline_ms {
+    for (idx, row) in due.into_iter().enumerate() {
+        if idx > 0 && clock.now_ms() >= deadline_ms {
             has_more = true;
             break;
         }
@@ -114,8 +114,10 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         }
     }
 
-    for chunk in single_items.chunks(MAX_DELETE_BATCH_KEYS) {
-        if clock.now_ms() >= deadline_ms {
+    // Guarantee at least one retired deletion batch executes before enforcing the 20 s wall-clock
+    // deadline so multipart aborts cannot cause a zero-progress loop (`Opus P2-11`).
+    for (batch_idx, chunk) in single_items.chunks(MAX_DELETE_BATCH_KEYS).enumerate() {
+        if batch_idx > 0 && clock.now_ms() >= deadline_ms {
             has_more = true;
             break;
         }
@@ -127,8 +129,8 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
             failed_ids.push(chunk[0].0);
         } else {
             // Isolate individual failures so a single poison key does not block healthy keys.
-            for (id, key) in chunk {
-                if clock.now_ms() >= deadline_ms {
+            for (item_idx, (id, key)) in chunk.iter().enumerate() {
+                if (batch_idx > 0 || item_idx > 0) && clock.now_ms() >= deadline_ms {
                     has_more = true;
                     break;
                 }

@@ -16,6 +16,39 @@ use edge_store::redact::json::{
     decode_small_json_string, for_each_obj_field, json_blanks, json_end, write_json_quoted,
 };
 
+/// Maximum UTF-8 byte length for indexed `toolCallId` values across extraction (`fold/extract.rs`),
+/// streaming memory omission (`redact.rs`), and DOM memory omission (`read_pin.rs`) (`Opus P2-14`).
+pub const TOOL_CALL_ID_MAX_BYTES: usize = 256;
+
+/// Truncates a decoded `toolCallId` to the exact `<= 256`-byte UTF-8 char-boundary prefix used by
+/// `fold/extract.rs` when indexing `tool_calls.call_id`.
+pub fn truncate_tool_call_id(id: &str) -> &str {
+    if id.len() <= TOOL_CALL_ID_MAX_BYTES {
+        return id;
+    }
+    let mut end = TOOL_CALL_ID_MAX_BYTES;
+    while end > 0 && !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &id[..end]
+}
+
+/// Decodes a JSON string span `s[start..end]` into its canonical `<= 256`-byte UTF-8 char-boundary
+/// `toolCallId` prefix without failing when the raw JSON string exceeds 256 bytes (`Opus P2-14`).
+pub fn decode_json_tool_call_id(s: &str, start: usize, end: usize) -> Option<String> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') || end < start + 2 || bytes.get(end - 1) != Some(&b'"') {
+        return None;
+    }
+    let inner = &bytes[start + 1..end - 1];
+    let mut out = String::with_capacity(inner.len().min(TOOL_CALL_ID_MAX_BYTES));
+    let mut pos = 0usize;
+    decode_json_string_chunk(inner, &mut pos, &mut out, TOOL_CALL_ID_MAX_BYTES);
+    let keep = truncate_tool_call_id(&out).len();
+    out.truncate(keep);
+    Some(out)
+}
+
 const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 /// Conservative JSON stub emitted when a line cannot be safely parsed as a JSON object while
 /// memory omission is active (`RFC-010` §4.3.3 item 5).
@@ -128,7 +161,7 @@ fn nested_calls_slice_has_memory(
                             return false;
                         }
                         if ck == "id"
-                            && let Some(id) = decode_small_json_string(s, cs, ce, 256)
+                            && let Some(id) = decode_json_tool_call_id(s, cs, ce)
                             && memory_calls.contains(&id)
                         {
                             found = true;
@@ -197,7 +230,7 @@ fn classify_message_state(
         match k {
             "role" => role = decode_small_json_string(s, vs, ve, 32),
             "toolName" => tool_name = decode_small_json_string(s, vs, ve, 128),
-            "toolCallId" => tool_call_id = decode_small_json_string(s, vs, ve, 256),
+            "toolCallId" => tool_call_id = decode_json_tool_call_id(s, vs, ve),
             "nestedCalls" if s.as_bytes().get(vs) == Some(&b'{') => {
                 if nested_calls_slice_has_memory(s, vs, memory_calls) {
                     nested_mem = true;
@@ -259,7 +292,7 @@ fn is_omitted_assistant_tool_call(
                     is_mem = true;
                 }
             }
-            "id" if decode_small_json_string(s, vs, ve, 256)
+            "id" if decode_json_tool_call_id(s, vs, ve)
                 .as_deref()
                 .is_some_and(|id| memory_calls.contains(id)) =>
             {
@@ -284,7 +317,7 @@ fn is_memory_nested_call(s: &str, call_start: usize, memory_calls: &BTreeSet<Str
             return false;
         }
         if k == "id"
-            && decode_small_json_string(s, vs, ve, 256)
+            && decode_json_tool_call_id(s, vs, ve)
                 .as_deref()
                 .is_some_and(|id| memory_calls.contains(id))
         {

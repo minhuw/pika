@@ -9,9 +9,10 @@
 
 pub use pika_backend::split_rpc::{
     CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_ACTIVE_TENANTS_PREFIX, CLOUD_CRON_MAX_TENANTS,
-    CloudCronBackend, CloudCronCursorState, CloudCronListPage, CloudCronReconcileStats,
-    cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded,
-    run_cloud_reconcile_cron_step,
+    CLOUD_HISTORICAL_TENANTS_PREFIX, CloudCronBackend, CloudCronCursorState, CloudCronListPage,
+    CloudCronReconcileStats, CloudTenantInventoryEntry, CloudTenantsInventoryResp,
+    cloud_active_tenant_key, cloud_historical_tenant_key, delete_cloud_active_tenant_marker_guarded,
+    list_cloud_tenants_page, register_cloud_tenant_markers, run_cloud_reconcile_cron_step,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -19,7 +20,7 @@ pub(crate) mod wasm {
     use std::pin::pin;
     use std::time::Duration;
 
-    use futures_util::future::{Either, join_all, select};
+    use futures_util::future::{Either, select};
     use futures_util::{StreamExt, stream};
     use pika_backend::auth::WorkerConfig;
     use pika_backend::cloud_auth::{
@@ -31,6 +32,7 @@ pub(crate) mod wasm {
     use pika_backend::query::{
         QueryParams, parse_cloud_conversations_list_query, parse_cloud_delete_query,
         parse_cloud_internal_conv_id_query, parse_cloud_internal_memory_query,
+        parse_cloud_internal_tenants_query,
     };
     use pika_backend::route_table::{
         MAX_EMPTY_ACTION_BODY_BYTES, MatchedRoute, RouteId, parse_empty_or_empty_json_object_body,
@@ -48,11 +50,13 @@ pub(crate) mod wasm {
         CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudCronBackend,
         CloudCronListPage, CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
         CloudMemoryReadRpcReq, CloudModelSourcesResp, CloudStage1CapabilityResp,
-        ReconcileAlarmResp, build_cloud_models_response, check_config_sync_upstream_result,
-        cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded,
+        MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, build_cloud_models_response,
+        check_config_sync_upstream_result, delete_cloud_active_tenant_marker_guarded,
+        is_cloud_purge_confirmed, list_cloud_tenants_page, merge_cloud_conv_status,
         normalize_direct_provider_models_list, normalize_magpie_models_list,
         parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-        parse_conv_status_active_context_tokens, run_cloud_reconcile_cron_step,
+        parse_conv_status_active_context_tokens, register_cloud_tenant_markers,
+        run_cloud_reconcile_cron_step, should_rollback_config_sync_error,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
@@ -338,6 +342,14 @@ pub(crate) mod wasm {
             Ok(r) => r,
             Err(api) => return api_err_resp(api, req_id),
         };
+        // Opus P2-9: Never leak internal PIKA_CONV HTTP 401 to browser/Desktop clients.
+        if web_resp.status() == 401 {
+            return api_err_resp(
+                ApiError::new(502, "cloud_conv_upstream_auth_error")
+                    .with_message("upstream conversation worker rejected internal authentication"),
+                req_id,
+            );
+        }
 
         let mut resp = Response::from(web_resp);
         let hdrs = resp.headers_mut();
@@ -401,6 +413,12 @@ pub(crate) mod wasm {
         let web_resp = fetch_js_with_optional_timeout(&rpc, &url, &web_init, timeout).await?;
         let mut resp = Response::from(web_resp);
         let status = resp.status_code();
+        // Opus P2-9: Never leak internal PIKA_CONV HTTP 401 to browser/Desktop clients.
+        if status == 401 {
+            return Err(ApiError::new(502, "cloud_conv_upstream_auth_error")
+                .with_message("upstream conversation worker rejected internal authentication")
+                .with_no_store());
+        }
         let bytes = read_response_bounded(&mut resp, max_resp_bytes)
             .await
             .map_err(|_| {
@@ -496,13 +514,34 @@ pub(crate) mod wasm {
         }
     }
 
-    async fn mark_cloud_tenant_active_best_effort(env: &Env, uid: &str) {
-        let Ok(bucket) = env.bucket("PIKA_OBJECTS") else {
-            return;
+    /// Fail-closed tenant registration (`Astra P0-03`): writes BOTH permanent
+    /// `cloud-historical-tenants/<sha256(uid)>.json` and active
+    /// `cloud-active-tenants/<sha256(uid)>.json` before conversation activation succeeds.
+    async fn register_cloud_tenant_markers_strict(
+        env: &Env,
+        uid: &str,
+        req_id: &str,
+    ) -> std::result::Result<(), ApiError> {
+        let bucket = env.bucket("PIKA_OBJECTS").map_err(|_| {
+            ApiError::new(503, "cloud_tenant_registry_unavailable")
+                .with_message("PIKA_OBJECTS binding is unavailable for cloud tenant registry")
+                .with_no_store()
+        })?;
+        let namespace = env.durable_object("PIKA_DO").map_err(|_| {
+            ApiError::new(503, "cloud_tenant_registry_unavailable")
+                .with_message("PIKA_DO binding is unavailable for cloud tenant registry")
+                .with_no_store()
+        })?;
+        let backend = EdgeCloudCronBackend {
+            bucket,
+            namespace,
+            req_id,
         };
-        let key = cloud_active_tenant_key(uid);
-        let payload = json!({ "uid": uid, "updatedAt": WasmClock.now_ms() }).to_string();
-        let _ = bucket.put(key, payload).execute().await;
+        register_cloud_tenant_markers(&backend, uid).await
+    }
+
+    async fn ensure_cloud_tenant_markers_best_effort(env: &Env, uid: &str, req_id: &str) {
+        let _ = register_cloud_tenant_markers_strict(env, uid, req_id).await;
     }
 
     async fn delete_cloud_active_tenant_marker(env: &Env, uid: &str, req_id: &str) {
@@ -565,19 +604,22 @@ pub(crate) mod wasm {
         let Ok(up_req) = Request::new_with_init(&models_url, &init) else {
             return Vec::new();
         };
-        let fetch = Fetch::Request(up_req);
-        let fetch_fut = fetch.send();
-        let mut up_resp = match select(pin!(fetch_fut), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await
-        {
-            Either::Left((Ok(r), _)) => r,
-            _ => return Vec::new(),
+        // Opus P2-12: Wrap BOTH upstream `fetch` AND response body read inside the SAME 15 s timeout.
+        let fetch_and_read = async {
+            let mut up_resp = Fetch::Request(up_req).send().await.ok()?;
+            let status = up_resp.status_code();
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES)
+                .await
+                .ok()
         };
-        let status = up_resp.status_code();
-        if !(200..300).contains(&status) {
-            return Vec::new();
-        }
-        let Ok(body) = read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES).await
-        else {
+        let Some(body) = (match select(pin!(fetch_and_read), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await
+        {
+            Either::Left((body_opt, _)) => body_opt,
+            Either::Right((_, _)) => None,
+        }) else {
             return Vec::new();
         };
         let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
@@ -628,18 +670,38 @@ pub(crate) mod wasm {
                 .with_redirect(RequestRedirect::Manual);
             let up_req = Request::new_with_init(&models_url, &init)?;
 
-            let fetch = Fetch::Request(up_req);
-            let fetch_fut = fetch.send();
-            let mut up_resp =
-                match select(pin!(fetch_fut), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await {
-                    Either::Left((Ok(r), _)) => r,
-                    Either::Left((Err(e), _)) => {
-                        return api_err_resp(
-                            ApiError::new(502, "upstream_fetch_failed")
-                                .with_message(e.to_string()),
-                            req_id,
-                        );
-                    }
+            // Opus P2-12: Wrap BOTH upstream `fetch` AND response body read inside the SAME 15 s timeout.
+            let fetch_and_read = async {
+                let mut up_resp = Fetch::Request(up_req).send().await.map_err(|e| {
+                    ApiError::new(502, "upstream_fetch_failed").with_message(e.to_string())
+                })?;
+                let status = up_resp.status_code();
+                if (300..400).contains(&status) {
+                    return Err(ApiError::new(502, "upstream_redirect_rejected")
+                        .with_message("upstream Magpie models endpoint attempted a redirect"));
+                }
+                let body = read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES)
+                    .await
+                    .map_err(|e| {
+                        let code = if e.to_string().contains("exceeded")
+                            || e.to_string().contains("413")
+                        {
+                            "upstream_response_too_large"
+                        } else {
+                            "upstream_read_failed"
+                        };
+                        ApiError::new(502, code).with_message(e.to_string())
+                    })?;
+                if !(200..300).contains(&status) {
+                    return Err(ApiError::new(502, "upstream_error")
+                        .with_message(format!("upstream Magpie models returned HTTP {status}")));
+                }
+                Ok(body)
+            };
+            let body =
+                match select(pin!(fetch_and_read), pin!(Delay::from(CLOUD_MODELS_TIMEOUT))).await {
+                    Either::Left((Ok(b), _)) => b,
+                    Either::Left((Err(api), _)) => return api_err_resp(api, req_id),
                     Either::Right((_, _)) => {
                         return api_err_resp(
                             ApiError::new(504, "upstream_timeout")
@@ -648,38 +710,6 @@ pub(crate) mod wasm {
                         );
                     }
                 };
-
-            let status = up_resp.status_code();
-            if (300..400).contains(&status) {
-                return api_err_resp(
-                    ApiError::new(502, "upstream_redirect_rejected")
-                        .with_message("upstream Magpie models endpoint attempted a redirect"),
-                    req_id,
-                );
-            }
-            let body = match read_response_bounded(&mut up_resp, MAX_CLOUD_MODELS_RESP_BYTES).await
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    let code =
-                        if e.to_string().contains("exceeded") || e.to_string().contains("413") {
-                            "upstream_response_too_large"
-                        } else {
-                            "upstream_read_failed"
-                        };
-                    return api_err_resp(
-                        ApiError::new(502, code).with_message(e.to_string()),
-                        req_id,
-                    );
-                }
-            };
-            if !(200..300).contains(&status) {
-                return api_err_resp(
-                    ApiError::new(502, "upstream_error")
-                        .with_message(format!("upstream Magpie models returned HTTP {status}")),
-                    req_id,
-                );
-            }
 
             let parsed: Value = match serde_json::from_slice(&body) {
                 Ok(v) => v,
@@ -692,11 +722,16 @@ pub(crate) mod wasm {
             None
         };
 
-        let probed_direct = join_all(sources.direct_providers.into_iter().map(|dp| async move {
-            let models = probe_direct_provider_models(&dp).await;
-            (dp, models)
-        }))
-        .await;
+        // Astra P1-10: Bound direct provider probe concurrency to `<= 4` (never 16-way `join_all`).
+        let probed_direct: Vec<(CloudDirectProviderPlain, Vec<Value>)> =
+            stream::iter(sources.direct_providers)
+                .map(|dp| async move {
+                    let models = probe_direct_provider_models(&dp).await;
+                    (dp, models)
+                })
+                .buffered(MAX_CLOUD_MODEL_PROBE_CONCURRENCY)
+                .collect()
+                .await;
 
         let normalized =
             build_cloud_models_response(magpie_models, probed_direct, WasmClock.now_ms());
@@ -863,7 +898,12 @@ pub(crate) mod wasm {
                         init_body,
                         ..
                     } => {
-                        mark_cloud_tenant_active_best_effort(env, uid).await;
+                        // Astra P0-03: Fail closed BEFORE ConversationDO init / activation CAS if
+                        // permanent historical or active tenant R2 marker registration fails!
+                        if let Err(api) = register_cloud_tenant_markers_strict(env, uid, req_id).await
+                        {
+                            return api_err_resp(api, req_id);
+                        }
                         let init_res = call_pika_conv_json(
                             env,
                             cfg,
@@ -925,7 +965,7 @@ pub(crate) mod wasm {
                                 ..
                             } => {
                                 // Best-effort immediate purge after late-init CAS rejection.
-                                if let Ok((st, _)) = call_pika_conv_json(
+                                if let Ok((st, bytes)) = call_pika_conv_json(
                                     env,
                                     cfg,
                                     uid,
@@ -939,7 +979,7 @@ pub(crate) mod wasm {
                                     16 * 1024,
                                 )
                                 .await
-                                    && (200..300).contains(&st)
+                                    && is_cloud_purge_confirmed(st, &bytes)
                                 {
                                     let _ = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
                                         stub,
@@ -1013,13 +1053,8 @@ pub(crate) mod wasm {
                 .await
                     && (200..300).contains(&st)
                     && let Ok(status_val) = serde_json::from_slice::<Value>(&bytes)
-                    && let (Some(dst), Some(src)) = (merged.as_object_mut(), status_val.as_object())
                 {
-                    for key in ["usage", "contextUsage", "pendingInboxCount"] {
-                        if let Some(v) = src.get(key) {
-                            dst.insert(key.to_owned(), v.clone());
-                        }
-                    }
+                    merge_cloud_conv_status(&mut merged, &status_val);
                 }
                 json_resp(200, req_id, Vec::new(), &merged)
             }
@@ -1108,8 +1143,14 @@ pub(crate) mod wasm {
                     Err(api) => return api_err_resp(api, req_id),
                 };
 
+                // Opus P2-1: Metadata-only PATCH (`name`, `pinned`, `archived`) skips both
+                // `GET /status` and `POST /__internal/config-sync`.
+                if !patch_req.has_runtime_config_changes() || !patched.needs_config_sync {
+                    return json_resp(200, req_id, Vec::new(), &patched.conversation);
+                }
+
                 // Push updated authoritative config to ConversationDO and NEVER silently ignore
-                // `409`/4xx or upstream sync errors (`P1-02`).
+                // `400`/`409`/4xx or upstream sync errors (`P1-02`, `Astra P1-04`, `Opus P2-7`).
                 let sync_res = call_pika_conv_json(
                     env,
                     cfg,
@@ -1131,12 +1172,11 @@ pub(crate) mod wasm {
                     Err(api) => check_config_sync_upstream_result(Err(api)),
                 };
                 if let Err(api) = sync_check {
-                    // P1-02 Bug 1a: If ConversationDO still returns a non-retryable `409`
-                    // (e.g., concurrent turn grew active context or racing `memory_already_exposed`)
-                    // after PikaDO committed, execute a CAS-fenced compensating PikaDO rollback
-                    // (bumping `config_revision` monotonically) and push the restored config so
-                    // PikaDO and ConversationDO never diverge in split-brain!
-                    if api.status == 409
+                    // Astra P1-04 / Opus P2-7: If ConversationDO returns ANY non-retryable 4xx
+                    // (e.g., 400 invalid_language or 409 context_exceeds_target_model_window /
+                    // memory_already_exposed) after PikaDO committed, execute a CAS-fenced
+                    // compensating PikaDO rollback restoring ALL fields atomically!
+                    if should_rollback_config_sync_error(api.status)
                         && let Some(snapshot) = patched.previous_config
                         && let Ok(rb) = call_do_cloud_rpc::<_, CloudConvPatchRollbackRpcResp>(
                             stub,
@@ -1203,7 +1243,7 @@ pub(crate) mod wasm {
 
                 // Best-effort synchronous purge if PIKA_CONV is bound and row wasn't already fully gone.
                 if !del_resp.already_deleted
-                    && let Ok((st, _)) = call_pika_conv_json(
+                    && let Ok((st, bytes)) = call_pika_conv_json(
                         env,
                         cfg,
                         uid,
@@ -1217,7 +1257,7 @@ pub(crate) mod wasm {
                         16 * 1024,
                     )
                     .await
-                    && (200..300).contains(&st)
+                    && is_cloud_purge_confirmed(st, &bytes)
                     && let Ok(sync_done) = call_do_cloud_rpc::<_, CloudConvSyncPurgeDoneRpcResp>(
                         stub,
                         uid,
@@ -1680,9 +1720,12 @@ pub(crate) mod wasm {
 
         let secrets = cfg.cloud_conv_secrets();
         // 2. Feature / drain gate (`503 cloud_conv_disabled`)
-        // `auth-status` is active whenever secrets are configured OR cloud/drain is active so
-        // secret rotation & bootstrap can run before enabling user traffic.
-        let gate_ok = if matched.id == RouteId::InternalCloudConvAuthStatus {
+        // `auth-status` and `tenants` are active whenever secrets are configured OR cloud/drain is
+        // active so secret rotation, bootstrap, and decommissioning audits can run cleanly.
+        let gate_ok = if matches!(
+            matched.id,
+            RouteId::InternalCloudConvAuthStatus | RouteId::InternalCloudConvTenants
+        ) {
             secrets.has_any_secret() || cfg.cloud_conv_any_active()
         } else {
             cfg.cloud_conv_any_active()
@@ -1799,6 +1842,89 @@ pub(crate) mod wasm {
                 req_id,
                 Vec::new(),
                 &agg,
+            )?));
+        }
+
+        // Special case: `GET /__internal/cloud-conv/tenants` (operator dynamic HMAC with `uid=""`,
+        // `convId=""`, `scopeExtra=""`, `relPath="/__internal/cloud-conv/tenants"`; paginated
+        // listing of ALL permanent historical & active tenants from R2 for global decommissioning
+        // audits, `Astra P0-03`).
+        if matched.id == RouteId::InternalCloudConvTenants {
+            if let Err(api) = verify_cloud_conv_headers(
+                &headers_vec,
+                &method_str,
+                &secrets,
+                HmacDirection::C2e,
+                "",
+                "",
+                "/__internal/cloud-conv/tenants",
+                false,
+                now_ms,
+            ) {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    api, req_id,
+                )?));
+            }
+            let qp = match QueryParams::parse_strict(raw_query) {
+                Ok(q) => q,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            let parsed_q = match parse_cloud_internal_tenants_query(&qp) {
+                Ok(q) => q,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            let bucket = match env.bucket("PIKA_OBJECTS") {
+                Ok(b) => b,
+                Err(_) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::new(503, "cloud_tenant_registry_unavailable")
+                            .with_message("PIKA_OBJECTS binding is unavailable"),
+                        req_id,
+                    )?));
+                }
+            };
+            let namespace = match env.durable_object("PIKA_DO") {
+                Ok(n) => n,
+                Err(_) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::new(503, "cloud_tenant_registry_unavailable")
+                            .with_message("PIKA_DO binding is unavailable"),
+                        req_id,
+                    )?));
+                }
+            };
+            let backend = EdgeCloudCronBackend {
+                bucket,
+                namespace,
+                req_id,
+            };
+            let inv = match list_cloud_tenants_page(
+                &backend,
+                parsed_q.cursor.as_deref(),
+                parsed_q.limit,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(api) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        api, req_id,
+                    )?));
+                }
+            };
+            return Ok(CloudInternalDispatchOutcome::Responded(json_resp(
+                200,
+                req_id,
+                Vec::new(),
+                &inv,
             )?));
         }
 
@@ -2298,10 +2424,12 @@ pub(crate) mod wasm {
                     )
                     .await
                     {
-                        Ok((st, _)) if (200..300).contains(&st) => CloudPurgeResult::Completed {
-                            conversation_id: p.conversation_id,
-                            claim_token: p.claim_token,
-                        },
+                        Ok((st, bytes)) if is_cloud_purge_confirmed(st, &bytes) => {
+                            CloudPurgeResult::Completed {
+                                conversation_id: p.conversation_id,
+                                claim_token: p.claim_token,
+                            }
+                        }
                         Ok((st, bytes)) => CloudPurgeResult::Failed {
                             conversation_id: p.conversation_id,
                             claim_token: p.claim_token,
@@ -2339,8 +2467,8 @@ pub(crate) mod wasm {
         if outcome.tenant_cloud_empty {
             delete_cloud_active_tenant_marker(env, uid, req_id).await;
         } else {
-            // Re-ensure the R2 active-tenant marker whenever the tenant is non-empty (`P1-09`).
-            mark_cloud_tenant_active_best_effort(env, uid).await;
+            // Re-ensure both historical & active tenant markers whenever the tenant is non-empty (`P1-09`, `Astra P0-03`).
+            ensure_cloud_tenant_markers_best_effort(env, uid, req_id).await;
         }
         true
     }
