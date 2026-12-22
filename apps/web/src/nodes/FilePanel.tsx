@@ -1225,7 +1225,14 @@ function FileStatus({ tab, store, nodeName }: { tab: FileTab; store: EditorStore
 						</div>
 					)}
 					{tab.compare && disk.kind !== "deleted" && (
-						<div className="mt-1 text-[12px] text-muted">Left: the file on {nodeName}. Right: your buffer, still editable.</div>
+						<div className="mt-1 text-[12px] text-muted">
+							Left: the file on {nodeName}. Right: your buffer, still editable.
+							{tab.body.kind === "text" && disk.hasLeadingBom !== undefined && disk.hasLeadingBom !== tab.body.hasLeadingBom && (
+								<span className="ml-2 text-ink" data-compare-bom-change="">
+									({disk.hasLeadingBom ? "UTF-8 BOM added on disk" : "UTF-8 BOM removed on disk"})
+								</span>
+							)}
+						</div>
 					)}
 				</div>
 			)}

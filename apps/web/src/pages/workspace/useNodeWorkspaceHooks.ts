@@ -189,7 +189,7 @@ export function useEditors(
 			if (!store) {
 				store = new EditorStore();
 				// A store first asked for on a route change, with no new snapshot to run the effect below, has its files now.
-				store.setFiles(latestClient.current?.files(node));
+				void store.setFiles(latestClient.current?.files(node));
 				store.subscribe(syncDirty);
 				editors.current.set(node, store);
 			}
@@ -199,7 +199,7 @@ export function useEditors(
 	);
 	// Each store follows its node's channel: undefined while disconnected, a new file layer on each new channel.
 	useEffect(() => {
-		for (const [node, store] of editors.current) store.setFiles(client?.files(node));
+		for (const [node, store] of editors.current) void store.setFiles(client?.files(node));
 	}, [client, snapshot]);
 	useEffect(() => {
 		const stores = editors.current;

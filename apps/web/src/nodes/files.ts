@@ -119,6 +119,28 @@ export function decodeText(encoding: "utf8" | "base64", data: string): string {
 	return bytes ? new TextDecoder().decode(bytes) : "";
 }
 
+/**
+ * Lexically normalizes redundant POSIX path segments (`.`, `..`, repeated slashes, trailing slash except `/`)
+ * without resolving symlinks, so equivalent spellings share one tab key and Monaco model URI.
+ */
+export function normalizePosixPath(path: string): string {
+	if (!path) return path;
+	const isAbsolute = path.startsWith("/");
+	const parts = path.split("/");
+	const out: string[] = [];
+	for (const part of parts) {
+		if (!part || part === ".") continue;
+		if (part === "..") {
+			if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+			else if (!isAbsolute) out.push("..");
+			continue;
+		}
+		out.push(part);
+	}
+	if (isAbsolute) return `/${out.join("/")}`;
+	return out.join("/") || ".";
+}
+
 /** The part of a path after its last slash. */
 export const baseName = (path: string): string => path.slice(path.lastIndexOf("/") + 1) || path;
 

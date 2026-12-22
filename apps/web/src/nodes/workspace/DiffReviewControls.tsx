@@ -4,7 +4,7 @@ import { cx } from "../../components/ui";
 import { NodeRequestError } from "../channel";
 import { sanitize, type Expected } from "../contract";
 import type { DiffTab, EditorStore } from "../editor";
-import { baseName } from "../files";
+import { baseName, normalizePosixPath } from "../files";
 import { formatReviewCommentsPrompt, revertSingleHunk, type DiffHunk, type ReviewComment } from "./reviewComments";
 
 const HUNK_BTN_CLASS =
@@ -23,10 +23,10 @@ export async function applyDiffHunkRevert(store: EditorStore, tab: DiffTab, hunk
 	const nextText = revertSingleHunk(tab.original, tab.modified, hunk);
 	if (nextText === tab.modified) return false;
 
-	const openFileKey = `file:${tab.path}`;
+	const openFileKey = `file:${normalizePosixPath(tab.path)}`;
 	const openFileTab = store.tab(openFileKey);
 	if (openFileTab?.kind === "file" && openFileTab.body.kind === "text") {
-		store.edit(openFileKey, nextText);
+		store.replaceRawText(openFileKey, nextText);
 		const saved = await store.save(openFileKey);
 		if (saved !== "saved") {
 			throw new Error(saved === "conflict" ? "File changed on disk before hunk revert could be saved." : "Could not save reverted hunk.");

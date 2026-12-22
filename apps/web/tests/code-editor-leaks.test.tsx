@@ -31,8 +31,8 @@ beforeAll(() => {
 
 const fileTab = (path: string, text: string, extra: Partial<FileTab> = {}): FileTab => ({
 	kind: "file", key: `file:${path}`, path, name: path.slice(path.lastIndexOf("/") + 1) || path,
-	body: { kind: "text", text, saved: text, stat: { size: text.length, mtimeMs: 1, hash: "h1" } },
-	saving: false, compare: false, watched: true, ...extra,
+	body: { kind: "text", text, saved: text, stat: { size: text.length, mtimeMs: 1, hash: "h1" }, hasLeadingBom: false, savedHasLeadingBom: false },
+	saving: false, compare: false, watched: true, tabIncarnation: 1, mutationEpoch: 0, verifySeq: 0, localRevision: 0, loadInFlight: false, ...extra,
 });
 const editorEl = (tab: FileTab, open: string[], scope = "node-1") => (
 	<CodeEditor scope={scope} tab={tab} open={open} theme="dark" onChange={vi.fn()} onSave={vi.fn()} />
