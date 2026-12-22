@@ -1,6 +1,7 @@
 /** Pure workspace tab-group split tree model (MRU close fallback, pinned tabs, previews, closed-tab history). */
 
 import type { DiffMode } from "../changes";
+import { normalizePosixPath } from "../files";
 import { leaf, leaves, parseTree, placeBeside, removeLeaf, setRatio, siblingOf, type GroupTree, type Side, type TreePath } from "./layout-tree";
 import { paneLeaf, paneLeaves, parsePanes, removePane, type PaneTree } from "./panes";
 
@@ -80,8 +81,8 @@ export const CLOSED_LIMIT = 20;
 
 let counter = 0;
 export const newId = (prefix: string): string => `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-export const fileTabId = (path: string): string => `file:${path}`;
-export const diffTabId = (path: string, mode: DiffMode): string => `diff:${mode}:${path}`;
+export const fileTabId = (path: string): string => `file:${normalizePosixPath(path)}`;
+export const diffTabId = (path: string, mode: DiffMode): string => `diff:${mode}:${normalizePosixPath(path)}`;
 export const agentTabId = (agentId: string): string => `agent:${agentId}`;
 export const browserTabId = (agentId: string): string => `browser:${agentId}`;
 export const desktopTabId = (nodeId: string, displayId?: string): string => (displayId ? `desktop:${nodeId}:${displayId}` : `desktop:${nodeId}`);
@@ -101,15 +102,22 @@ export const terminalTab = (terminalId: string, id = newId("term:")): TerminalTa
 	focused: terminalId,
 	pinned: false,
 });
-export const fileTab = (path: string, preview = false): FileTab => ({ kind: "file", id: fileTabId(path), path, preview, pinned: false });
-export const diffTab = (path: string, mode: DiffMode, from?: string): DiffTab => ({
-	kind: "diff",
-	id: diffTabId(path, mode),
-	path,
-	mode,
-	...(from ? { from } : {}),
-	pinned: false,
-});
+export const fileTab = (path: string, preview = false): FileTab => {
+	const normalized = normalizePosixPath(path);
+	return { kind: "file", id: fileTabId(normalized), path: normalized, preview, pinned: false };
+};
+export const diffTab = (path: string, mode: DiffMode, from?: string): DiffTab => {
+	const normalized = normalizePosixPath(path);
+	const normalizedFrom = from ? normalizePosixPath(from) : undefined;
+	return {
+		kind: "diff",
+		id: diffTabId(normalized, mode),
+		path: normalized,
+		mode,
+		...(normalizedFrom ? { from: normalizedFrom } : {}),
+		pinned: false,
+	};
+};
 export const agentTab = (agentId: string, mountKey?: string): AgentTab => ({
 	kind: "agent",
 	id: agentTabId(agentId),
@@ -407,15 +415,33 @@ export function restoreWorkspace(value: unknown): Workspace | undefined {
 	}
 	const groups: Record<string, Group> = {};
 	const placed = new Set<string>();
+	const normalizeStoredTabId = (id: unknown): string | undefined => {
+		if (typeof id !== "string") return undefined;
+		if (id.startsWith("file:")) return fileTabId(id.slice(5));
+		return id;
+	};
 	for (const item of stored.groups as unknown[]) {
 		if (!item || typeof item !== "object") continue;
 		const group = item as Record<string, unknown>;
 		if (typeof group.id !== "string" || !Array.isArray(group.tabOrder)) continue;
-		const order = (group.tabOrder as unknown[]).filter((id): id is string => typeof id === "string" && Boolean(tabs[id]) && !placed.has(id));
-		for (const id of order) placed.add(id);
+		const order: string[] = [];
+		for (const rawId of group.tabOrder as unknown[]) {
+			const id = normalizeStoredTabId(rawId);
+			if (id && tabs[id] && !placed.has(id)) {
+				placed.add(id);
+				order.push(id);
+			}
+		}
 		const pinnedFirst = [...order.filter((id) => tabs[id]!.pinned), ...order.filter((id) => !tabs[id]!.pinned)];
-		const mru = Array.isArray(group.mru) ? (group.mru as unknown[]).filter((id): id is string => typeof id === "string" && pinnedFirst.includes(id)) : [];
-		const active = typeof group.activeTabId === "string" && pinnedFirst.includes(group.activeTabId) ? group.activeTabId : (mru.at(-1) ?? pinnedFirst[0]);
+		const mru: string[] = [];
+		if (Array.isArray(group.mru)) {
+			for (const rawId of group.mru as unknown[]) {
+				const id = normalizeStoredTabId(rawId);
+				if (id && pinnedFirst.includes(id) && !mru.includes(id)) mru.push(id);
+			}
+		}
+		const normalizedActive = normalizeStoredTabId(group.activeTabId);
+		const active = normalizedActive && pinnedFirst.includes(normalizedActive) ? normalizedActive : (mru.at(-1) ?? pinnedFirst[0]);
 		groups[group.id] = { id: group.id, tabOrder: pinnedFirst, mru, ...(active ? { activeTabId: active } : {}) };
 	}
 	for (const id of Object.keys(tabs)) if (!placed.has(id)) delete tabs[id];

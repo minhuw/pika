@@ -1,31 +1,128 @@
 import { useEffect, useRef } from "react";
 import type { Theme } from "../lib/theme";
 import type { DiffTab, EditorTab, FileTab } from "./editor";
+import { normalizePosixPath } from "./files";
 import { MONO_FONT_FAMILY } from "./fonts";
 import { languageFor } from "./language";
 import { monaco, themeName } from "./monaco/setup";
 
 /**
  * Monaco for Workspace's editor tabs; this module is the page's lazily loaded Monaco chunk. Each file tab keeps
- * one text model while it is open (its undo history and view state survive switching tabs); the store holds the
- * buffer's text, which the model follows and reports back to.
+ * one ref-counted text model under a deterministic `/fs`-prefixed `pika-node://` URI while it is open (its undo
+ * history and view state survive switching tabs); the store holds the single-BOM-stripped buffer text, which the
+ * model normalizes, follows, and reports back to.
  */
 
-interface Entry {
+export const MONACO_EOL_LF = 0 as monaco.editor.EndOfLineSequence;
+export const MONACO_EOL_CRLF = 1 as monaco.editor.EndOfLineSequence;
+
+/**
+ * Computes the dominant EOL using Monaco's exact `PieceTreeTextBufferFactory._getEOL` rule with
+ * `defaultEOL` pinned to LF (`"\n"`), then normalizes all line endings (`\r\n`, `\r`, `\n`) to it.
+ */
+export function normalizeTextForModel(bodyText: string): {
+	eol: "\n" | "\r\n";
+	eolSequence: monaco.editor.EndOfLineSequence;
+	normalizedText: string;
+} {
+	let cr = 0;
+	let lf = 0;
+	let crlf = 0;
+	for (let i = 0; i < bodyText.length; i++) {
+		const ch = bodyText.charCodeAt(i);
+		if (ch === 13) {
+			if (i + 1 < bodyText.length && bodyText.charCodeAt(i + 1) === 10) {
+				crlf += 1;
+				i += 1;
+			} else {
+				cr += 1;
+			}
+		} else if (ch === 10) {
+			lf += 1;
+		}
+	}
+	const totalEOLCount = cr + lf + crlf;
+	const totalCRCount = cr + crlf;
+	const useCrlf = totalEOLCount > 0 && totalCRCount > totalEOLCount / 2;
+	const eol: "\n" | "\r\n" = useCrlf ? "\r\n" : "\n";
+	const eolSequence = useCrlf ? MONACO_EOL_CRLF : MONACO_EOL_LF;
+	const needsReplace = useCrlf ? cr > 0 || lf > 0 : cr > 0 || crlf > 0;
+	const normalizedText = needsReplace ? bodyText.replace(/\r\n|\r|\n/g, eol) : bodyText;
+	return { eol, eolSequence, normalizedText };
+}
+
+/**
+ * Builds a deterministic `/fs`-prefixed `pika-node://` URI via `monaco.Uri.from`.
+ * Prefixing `path` with `/fs` prevents Monaco's URI normalizer from lowercasing POSIX drive-letter-like
+ * directory prefixes (`/A:/x.ts` vs `/a:/x.ts`), while `Uri.from` preserves `#` and `?` in filenames.
+ */
+export function buildNodeFileUri(nodeId: string, rawAbsPath: string, query?: string): monaco.Uri {
+	const normalized = normalizePosixPath(rawAbsPath);
+	const abs = normalized.startsWith("/") ? normalized : `/${normalized}`;
+	return monaco.Uri.from({
+		scheme: "pika-node",
+		authority: encodeURIComponent(nodeId),
+		path: `/fs${abs}`,
+		...(query !== undefined ? { query } : {}),
+	});
+}
+
+/** Decodes a `/fs`-prefixed `pika-node://` URI back into its `(nodeId, path)` pair. */
+export function parseNodeFileUri(uri: monaco.Uri): { nodeId: string; path: string } | undefined {
+	if (uri.scheme !== "pika-node" || !uri.path.startsWith("/fs/")) return undefined;
+	try {
+		return {
+			nodeId: decodeURIComponent(uri.authority),
+			path: uri.path.slice(3),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Creates a Monaco `ITextModel` from single-BOM-stripped `bodyText` without double-stripping any literal
+ * leading `\uFEFF` character, pinning `defaultEOL = LF`, bypassing the undo stack on initial population,
+ * and running `detectIndentation(true, 4)` to preserve tab / 2-space file indentation.
+ */
+export function createNormalizedModel(
+	bodyText: string,
+	languageId: string,
+	uri?: monaco.Uri,
+): { model: monaco.editor.ITextModel; normalizedText: string; eolSequence: monaco.editor.EndOfLineSequence } {
+	const { eolSequence, normalizedText } = normalizeTextForModel(bodyText);
+	const model = monaco.editor.createModel("", languageId, uri);
+	model.setEOL(eolSequence);
+	if (normalizedText.length > 0) {
+		model.applyEdits([{ range: model.getFullModelRange(), text: normalizedText }]);
+	}
+	model.detectIndentation(true, 4);
+	return { model, normalizedText, eolSequence };
+}
+
+export interface ModelEntry {
 	scope: string;
 	key: string;
+	path: string;
 	model: monaco.editor.ITextModel;
-	/** The text the model and the store last agreed on. */
+	/** The EOL-normalized text the model and the store last agreed on. */
 	text: string;
 	view?: monaco.editor.ICodeEditorViewState | null;
 	/** How many mounted editors currently display this model; disposal waits until it drops to zero. */
 	attached: number;
+	/** Deferred disposal flag set when pruned while still attached (avoids duplicate-URI crashes). */
+	pendingDispose: boolean;
+	/** Monotonic counter incremented every time a fresh `ITextModel` is created. */
+	modelIncarnation: number;
+	/** Monotonic counter incremented every time an external reload updates this model. */
+	reloadGeneration: number;
+	/** True while an undo/redo-safe EOL + text reload is running (suppresses intermediate feedback). */
+	reloading: boolean;
 }
 
-const models = new Map<string, Entry>();
-const scopeOwners = new Map<string, Set<symbol>>();
 const EMPTY_OPEN: ReadonlySet<string> = new Set();
 const entryKey = (scope: string, key: string) => `${scope}\0${key}`;
+const language = (path: string) => languageFor(path, monaco.languages.getLanguages());
 
 const OPTIONS: monaco.editor.IEditorOptions = {
 	automaticLayout: true,
@@ -37,59 +134,154 @@ const OPTIONS: monaco.editor.IEditorOptions = {
 	renderLineHighlight: "line",
 };
 
-const language = (path: string) => languageFor(path, monaco.languages.getLanguages());
-
-function attach(entry: Entry): void {
-	entry.attached += 1;
+function clearMarkersAndDispose(model: monaco.editor.ITextModel): void {
+	if (typeof monaco.editor.getModelMarkers === "function" && typeof monaco.editor.setModelMarkers === "function" && model.uri) {
+		const markers = monaco.editor.getModelMarkers({ resource: model.uri });
+		if (markers.length > 0) {
+			const owners = new Set(markers.map((marker) => marker.owner));
+			for (const owner of owners) {
+				monaco.editor.setModelMarkers(model, owner, []);
+			}
+		}
+	}
+	model.dispose();
 }
 
-function detach(entry: Entry): void {
-	if (entry.attached > 0) entry.attached -= 1;
-	if (entry.attached === 0 && models.get(entryKey(entry.scope, entry.key)) !== entry) {
-		entry.model.dispose();
+/**
+ * Ref-counted Monaco model registry keyed by `(scope, normalizedFileKey)`.
+ * Never removes an entry from `#models` while `attached > 0`, deferring disposal until `detach()` drops
+ * `attached` to zero so deterministic `pika-node://` URIs never collide in Monaco's `ModelService`.
+ */
+export class ModelRegistry {
+	#models = new Map<string, ModelEntry>();
+	#scopeOwners = new Map<string, Set<symbol>>();
+	#reloadListeners = new Set<(entry: ModelEntry) => void>();
+	#nextModelIncarnation = 0;
+
+	get size(): number {
+		return this.#models.size;
+	}
+
+	peek(scope: string, keyOrPath: string): ModelEntry | undefined {
+		const key = keyOrPath.startsWith("file:") ? `file:${normalizePosixPath(keyOrPath.slice(5))}` : `file:${normalizePosixPath(keyOrPath)}`;
+		return this.#models.get(entryKey(scope, key));
+	}
+
+	subscribeReload(listener: (entry: ModelEntry) => void): () => void {
+		this.#reloadListeners.add(listener);
+		return () => this.#reloadListeners.delete(listener);
+	}
+
+	attach(entry: ModelEntry): void {
+		entry.attached += 1;
+	}
+
+	detach(entry: ModelEntry): void {
+		if (entry.attached > 0) entry.attached -= 1;
+		if (entry.attached === 0 && entry.pendingDispose) {
+			const mapKey = entryKey(entry.scope, entry.key);
+			if (this.#models.get(mapKey) === entry) {
+				this.#disposeEntry(mapKey, entry);
+			} else if (!entry.model.isDisposed?.()) {
+				clearMarkersAndDispose(entry.model);
+			}
+		}
+	}
+
+	modelFor(scope: string, tab: Pick<FileTab, "key" | "path">, text: string): ModelEntry {
+		const normalizedPath = normalizePosixPath(tab.path);
+		const normalizedKey = `file:${normalizedPath}`;
+		const mapKey = entryKey(scope, normalizedKey);
+		const { eolSequence, normalizedText } = normalizeTextForModel(text);
+		let entry = this.#models.get(mapKey);
+		if (!entry) {
+			const uri = buildNodeFileUri(scope, normalizedPath);
+			const { model } = createNormalizedModel(text, language(normalizedPath), uri);
+			entry = {
+				scope,
+				key: normalizedKey,
+				path: normalizedPath,
+				model,
+				text: normalizedText,
+				attached: 0,
+				pendingDispose: false,
+				modelIncarnation: ++this.#nextModelIncarnation,
+				reloadGeneration: 0,
+				reloading: false,
+			};
+			this.#models.set(mapKey, entry);
+			return entry;
+		}
+		// Re-acquiring an attached model cancels any deferred disposal queued by pruneModels().
+		entry.pendingDispose = false;
+		if (entry.text !== normalizedText) {
+			const currentEol = entry.model.getEOL() === "\r\n" ? MONACO_EOL_CRLF : MONACO_EOL_LF;
+			entry.reloading = true;
+			entry.text = normalizedText;
+			entry.reloadGeneration += 1;
+			try {
+				entry.model.pushStackElement();
+				if (currentEol !== eolSequence) {
+					entry.model.pushEOL(eolSequence);
+					entry.model.pushStackElement();
+				}
+				entry.model.pushEditOperations([], [{ range: entry.model.getFullModelRange(), text: normalizedText }], () => null);
+				entry.model.pushStackElement();
+			} finally {
+				entry.reloading = false;
+			}
+			for (const listener of [...this.#reloadListeners]) listener(entry);
+		}
+		return entry;
+	}
+
+	/** Drops unattached models (and marks attached models `pendingDispose = true`) for tabs no longer open in `scope`. */
+	pruneModels(scope: string, open: ReadonlySet<string>): void {
+		const normalizedOpen = new Set<string>();
+		for (const key of open) {
+			normalizedOpen.add(key.startsWith("file:") ? `file:${normalizePosixPath(key.slice(5))}` : key);
+		}
+		for (const [mapKey, entry] of [...this.#models]) {
+			if (entry.scope === scope && !normalizedOpen.has(entry.key)) {
+				if (entry.attached > 0) {
+					entry.pendingDispose = true;
+				} else {
+					this.#disposeEntry(mapKey, entry);
+				}
+			}
+		}
+	}
+
+	retainScope(scope: string, owner: symbol): void {
+		let owners = this.#scopeOwners.get(scope);
+		if (!owners) {
+			owners = new Set();
+			this.#scopeOwners.set(scope, owners);
+		}
+		owners.add(owner);
+	}
+
+	releaseScope(scope: string, owner: symbol): void {
+		const owners = this.#scopeOwners.get(scope);
+		if (!owners || !owners.delete(owner)) return;
+		if (owners.size === 0) {
+			this.#scopeOwners.delete(scope);
+			this.pruneModels(scope, EMPTY_OPEN);
+		}
+	}
+
+	#disposeEntry(mapKey: string, entry: ModelEntry): void {
+		this.#models.delete(mapKey);
+		entry.pendingDispose = false;
+		clearMarkersAndDispose(entry.model);
 	}
 }
 
-function modelFor(scope: string, tab: FileTab, text: string): Entry {
-	const mapKey = entryKey(scope, tab.key);
-	let entry = models.get(mapKey);
-	if (!entry) {
-		entry = { scope, key: tab.key, model: monaco.editor.createModel(text, language(tab.path)), text, attached: 0 };
-		models.set(mapKey, entry);
-	} else if (entry.text !== text) {
-		// A reload or an external change the store took in: an edit, so undo can go back past it.
-		entry.text = text;
-		entry.model.pushEditOperations([], [{ range: entry.model.getFullModelRange(), text }], () => null);
-	}
-	return entry;
-}
+export const modelRegistry = new ModelRegistry();
 
 /** Drops the models and saved view states of tabs no longer open in `scope`. */
 export function pruneModels(scope: string, open: ReadonlySet<string>): void {
-	for (const [mapKey, entry] of models) {
-		if (entry.scope === scope && !open.has(entry.key)) {
-			models.delete(mapKey);
-			if (entry.attached === 0) entry.model.dispose();
-		}
-	}
-}
-
-function retainScope(scope: string, owner: symbol): void {
-	let owners = scopeOwners.get(scope);
-	if (!owners) {
-		owners = new Set();
-		scopeOwners.set(scope, owners);
-	}
-	owners.add(owner);
-}
-
-function releaseScope(scope: string, owner: symbol): void {
-	const owners = scopeOwners.get(scope);
-	if (!owners || !owners.delete(owner)) return;
-	if (owners.size === 0) {
-		scopeOwners.delete(scope);
-		pruneModels(scope, EMPTY_OPEN);
-	}
+	modelRegistry.pruneModels(scope, open);
 }
 
 /** What the page can do with the diff on screen. */
@@ -187,14 +379,14 @@ function ScopeLease({ scope, open }: { scope: string; open: readonly string[] })
 
 	useEffect(() => {
 		const owner = ownerRef.current!;
-		retainScope(scope, owner);
-		return () => releaseScope(scope, owner);
+		modelRegistry.retainScope(scope, owner);
+		return () => modelRegistry.releaseScope(scope, owner);
 	}, [scope]);
 
 	// After the views' effects, which have moved to the tab now shown. Several editors show at once (one per group),
 	// so one going away drops nothing while another remains in the scope; when the last leaves the scope, releaseScope prunes.
 	useEffect(() => {
-		pruneModels(scope, new Set(openRef.current));
+		modelRegistry.pruneModels(scope, new Set(openRef.current));
 	}, [scope, openKey]);
 
 	return null;
@@ -214,7 +406,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 	const { scope, tab, theme } = props;
 	const host = useRef<HTMLDivElement>(null);
 	const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-	const current = useRef<Entry | undefined>(undefined);
+	const current = useRef<ModelEntry | undefined>(undefined);
 	const handlers = useHandlers(props);
 	const initialTheme = useRef(theme);
 	const text = tab.body.kind === "text" ? tab.body.text : "";
@@ -228,7 +420,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 		});
 		const changes = editor.onDidChangeModelContent(() => {
 			const active = current.current;
-			if (!active || active.scope !== handlers.current.scope) return;
+			if (!active || active.reloading || active.scope !== handlers.current.scope) return;
 			const next = active.model.getValue();
 			if (next === active.text) return;
 			active.text = next;
@@ -248,7 +440,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			selection?.dispose();
 			changes.dispose();
 			editor.setModel(null);
-			if (active) detach(active);
+			if (active) modelRegistry.detach(active);
 			current.current = undefined;
 			editor.dispose();
 			editorRef.current = null;
@@ -257,14 +449,14 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 
 	useEffect(() => {
 		const editor = editorRef.current!;
-		const entry = modelFor(scope, tab, text);
+		const entry = modelRegistry.modelFor(scope, tab, text);
 		if (editor.getModel() === entry.model) return;
 		const previous = current.current;
 		if (previous) previous.view = editor.saveViewState();
 		current.current = entry;
-		attach(entry);
+		modelRegistry.attach(entry);
 		editor.setModel(entry.model);
-		if (previous) detach(previous);
+		if (previous) modelRegistry.detach(previous);
 		if (entry.view) editor.restoreViewState(entry.view);
 	}, [scope, tab, text]);
 
@@ -280,7 +472,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 	return <div ref={host} className="min-h-0 flex-1" data-code-editor={tab.path} />;
 }
 
-/** The node's content on the left, read-only, against the buffer on the right, which stays editable. */
+/** The node's content on the left, read-only (excluded from LSP), against the shared editable buffer on the right. */
 function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 	const { scope, tab, disk, theme } = props;
 	const host = useRef<HTMLDivElement>(null);
@@ -291,14 +483,21 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 	latest.current = { tab, text };
 
 	useEffect(() => {
-		const buffer = modelFor(scope, latest.current.tab, latest.current.text);
-		attach(buffer);
-		const original = monaco.editor.createModel(disk, buffer.model.getLanguageId());
-		const diff = monaco.editor.createDiffEditor(host.current!, { ...OPTIONS, originalEditable: false, theme: themeName(initialTheme.current) });
+		const buffer = modelRegistry.modelFor(scope, latest.current.tab, latest.current.text);
+		modelRegistry.attach(buffer);
+		// Temporary `original` model uses default `inmemory://` URI (never `pika-node://`), excluding it from LSP bindings,
+		// while sharing `createNormalizedModel` so literal leading `\uFEFF` and EOL normalization match the editable buffer.
+		const { model: original } = createNormalizedModel(disk, buffer.model.getLanguageId());
+		const diff = monaco.editor.createDiffEditor(host.current!, {
+			...OPTIONS,
+			originalEditable: false,
+			theme: themeName(initialTheme.current),
+		});
 		diff.setModel({ original, modified: buffer.model });
 		const modified = diff.getModifiedEditor();
 		modified.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => handlers.current.onSave(buffer.key));
 		const changes = buffer.model.onDidChangeContent(() => {
+			if (buffer.reloading) return;
 			const next = buffer.model.getValue();
 			if (next === buffer.text) return;
 			buffer.text = next;
@@ -309,22 +508,22 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 			changes.dispose();
 			diff.setModel(null);
 			diff.dispose();
-			original.dispose();
-			detach(buffer);
+			clearMarkersAndDispose(original);
+			modelRegistry.detach(buffer);
 		};
 		// The disk's text is fixed for one comparison: a newer one remounts this view (its key).
 	}, [handlers, scope, tab.key, disk]);
 
 	useEffect(() => {
-		modelFor(scope, tab, text);
+		modelRegistry.modelFor(scope, tab, text);
 	}, [scope, tab, text]);
 
 	return <div ref={host} className="min-h-0 flex-1" data-compare-editor={tab.path} />;
 }
 
 /**
- * A read-only diff of two versions of a file, from git; it follows the tab's text as the store refreshes it. Side by
- * side stays side by side however narrow the panel, as the toggle says.
+ * A read-only diff of two versions of a file, from git (uses temporary `inmemory://` models excluded from LSP);
+ * it follows the tab's text as the store refreshes it. Side by side stays side by side however narrow the panel.
  */
 function DiffView({
 	tab,
@@ -340,7 +539,11 @@ function DiffView({
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
-	const diffRef = useRef<{ diff: monaco.editor.IStandaloneDiffEditor; original: monaco.editor.ITextModel; modified: monaco.editor.ITextModel } | null>(null);
+	const diffRef = useRef<{
+		diff: monaco.editor.IStandaloneDiffEditor;
+		original: monaco.editor.ITextModel;
+		modified: monaco.editor.ITextModel;
+	} | null>(null);
 	const initialTheme = useRef(theme);
 	const initialInline = useRef(inline);
 	const report = useRef(onDiff);

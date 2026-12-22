@@ -63,6 +63,7 @@ class NoopResizeObserver implements ResizeObserver {
 }
 
 globalThis.ResizeObserver = NoopResizeObserver;
+installMatchMedia(false);
 
 beforeEach(() => {
 	localStorage.clear();

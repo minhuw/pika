@@ -8,9 +8,20 @@ export interface SelectionStub {
 	isEmpty: () => boolean;
 }
 
+export interface FakeMonacoUri {
+	scheme: string;
+	authority: string;
+	path: string;
+	query: string;
+	fragment: string;
+	toString: () => string;
+}
+
 export interface FakeMonacoModel {
 	id: number;
+	uri: FakeMonacoUri;
 	value: string;
+	eol: "\n" | "\r\n";
 	language: string;
 	disposed: boolean;
 	listeners: Set<() => void>;
@@ -18,6 +29,13 @@ export interface FakeMonacoModel {
 	setValue: (next: string) => void;
 	getValueLength: () => number;
 	getLanguageId: () => string;
+	getEOL: () => "\n" | "\r\n";
+	setEOL: (eol: number) => void;
+	pushEOL: (eol: number) => void;
+	pushStackElement: () => void;
+	applyEdits: (edits: { text: string }[]) => void;
+	detectIndentation: ReturnType<typeof vi.fn>;
+	isDisposed: () => boolean;
 	getFullModelRange: () => { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number };
 	getValueInRange: (sel: SelectionStub) => string;
 	pushEditOperations: ReturnType<typeof vi.fn>;
@@ -124,14 +142,28 @@ export function createMonacoMock() {
 		return editor;
 	};
 
-	const createModel = vi.fn((initial: string, language = "typescript"): FakeMonacoModel => {
+	const markersByResource = new Map<string, Map<string, unknown[]>>();
+	const makeUri = (parts: { scheme?: string; authority?: string; path?: string; query?: string; fragment?: string }): FakeMonacoUri => {
+		const scheme = parts.scheme ?? "inmemory";
+		const authority = (parts.authority ?? "").toLowerCase();
+		const path = parts.path ?? "";
+		const query = parts.query ?? "";
+		const fragment = parts.fragment ?? "";
+		const str = `${scheme}://${authority}${path}${query ? `?${query}` : ""}${fragment ? `#${fragment}` : ""}`;
+		return { scheme, authority, path, query, fragment, toString: () => str };
+	};
+
+	const createModel = vi.fn((initial: string, language = "typescript", uri?: FakeMonacoUri): FakeMonacoModel => {
 		const id = ++nextModelId;
+		const resolvedUri = uri ?? makeUri({ scheme: "inmemory", authority: "model", path: `/${id}` });
 		events.push(`createModel(m${id})`);
 		const listeners = new Set<() => void>();
 		const fire = () => { for (const fn of [...listeners]) fn(); };
 		const model: FakeMonacoModel = {
 			id,
+			uri: resolvedUri,
 			value: initial,
+			eol: "\n",
 			language,
 			disposed: false,
 			listeners,
@@ -139,6 +171,22 @@ export function createMonacoMock() {
 			setValue: (next: string) => { model.value = next; fire(); },
 			getValueLength: () => model.value.length,
 			getLanguageId: () => model.language,
+			getEOL: () => model.eol,
+			setEOL: (eol: number) => {
+				model.eol = eol === 1 ? "\r\n" : "\n";
+				model.value = model.value.replace(/\r\n|\r|\n/g, model.eol);
+			},
+			pushEOL: (eol: number) => {
+				model.eol = eol === 1 ? "\r\n" : "\n";
+				model.value = model.value.replace(/\r\n|\r|\n/g, model.eol);
+				fire();
+			},
+			pushStackElement: () => {},
+			applyEdits: (edits: { text: string }[]) => {
+				if (edits[0]) model.value = edits[0].text;
+			},
+			detectIndentation: vi.fn(),
+			isDisposed: () => model.disposed,
 			getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: Math.max(1, model.value.split("\n").length), endColumn: model.value.length + 1 }),
 			getValueInRange: (sel: SelectionStub) => model.value.split("\n").slice(Math.max(0, sel.startLineNumber - 1), sel.endLineNumber).join("\n"),
 			pushEditOperations: vi.fn((_sel: unknown, edits: { text: string }[]) => {
@@ -188,6 +236,27 @@ export function createMonacoMock() {
 		return diff;
 	});
 
+	const setModelMarkers = vi.fn((model: FakeMonacoModel, owner: string, markers: unknown[]) => {
+		const key = model.uri.toString();
+		let byOwner = markersByResource.get(key);
+		if (!byOwner) {
+			byOwner = new Map();
+			markersByResource.set(key, byOwner);
+		}
+		if (markers.length === 0) byOwner.delete(owner);
+		else byOwner.set(owner, markers);
+	});
+	const getModelMarkers = vi.fn((filter?: { resource?: FakeMonacoUri }) => {
+		const out: Array<{ owner: string }> = [];
+		const target = filter?.resource?.toString();
+		for (const [res, byOwner] of markersByResource) {
+			if (target && res !== target) continue;
+			for (const [owner, list] of byOwner) {
+				for (const item of list) out.push({ ...(item as object), owner });
+			}
+		}
+		return out;
+	});
 	const setTheme = vi.fn();
 	const reset = () => {
 		nextModelId = 0;
@@ -195,9 +264,12 @@ export function createMonacoMock() {
 		models.length = 0;
 		editors.length = 0;
 		diffEditors.length = 0;
+		markersByResource.clear();
 		createModel.mockClear();
 		create.mockClear();
 		createDiffEditor.mockClear();
+		setModelMarkers.mockClear();
+		getModelMarkers.mockClear();
 		setTheme.mockClear();
 	};
 
@@ -209,13 +281,16 @@ export function createMonacoMock() {
 		createModel,
 		create,
 		createDiffEditor,
+		setModelMarkers,
+		getModelMarkers,
 		setTheme,
 		reset,
 		monaco: {
+			Uri: { from: makeUri },
 			KeyMod: { CtrlCmd: 2048 },
 			KeyCode: { KeyS: 49 },
 			languages: { getLanguages: () => [{ id: "typescript", extensions: [".ts", ".tsx"] }] },
-			editor: { setTheme, createModel, create, createDiffEditor },
+			editor: { EndOfLineSequence: { LF: 0, CRLF: 1 }, setTheme, createModel, create, createDiffEditor, setModelMarkers, getModelMarkers },
 		},
 	};
 }
