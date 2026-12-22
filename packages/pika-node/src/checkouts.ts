@@ -68,6 +68,8 @@ export function execGit(args: string[], options: { timeout?: number; maxBuffer?:
     });
 }
 
+type GitRunner = (cwd: string, args: string[], timeout?: number) => Promise<GitResult>;
+
 /** Runs git in `cwd`; never rejects. `code` is null when git could not run or timed out. */
 async function git(cwd: string, args: string[], timeout = 10_000): Promise<GitResult> {
     const result = await execGit(["-C", cwd, ...args], { timeout });
@@ -202,7 +204,10 @@ const rawName = (commonDir: string): string => {
 // ---------------------------------------------------------------------------------------------------------------
 // Locating paths
 
-type Located = { kind: "git"; commonDir: string; at: string } | { kind: "folder"; path: string };
+type Located =
+    | { kind: "git"; commonDir: string; at: string }
+    | { kind: "folder"; path: string }
+    | { kind: "transient_error"; path: string };
 
 /** A directory's real path: `not_found` when it does not exist, `not_a_directory` for anything else. */
 async function realDirectory(path: string): Promise<string> {
@@ -215,17 +220,17 @@ async function realDirectory(path: string): Promise<string> {
 
 /**
  * What `path` belongs to: the git common dir's real path (`at` is where to ask git about it), else the folder itself.
- * Undefined when the directory is gone or git did not answer. `--git-common-dir` is printed relative to the cwd by git
- * before 2.31 (and sometimes after), so it is resolved against it.
+ * Returns `transient_error` when git timed out or failed to spawn, and `undefined` when the directory is gone.
+ * `--git-common-dir` is printed relative to the cwd by git before 2.31 (and sometimes after), so it is resolved against it.
  */
-async function locate(path: string): Promise<Located | undefined> {
+async function locate(path: string, runGit: GitRunner = git): Promise<Located | undefined> {
     let real: string;
     try {
         real = await realpath(path);
         if (!(await stat(real)).isDirectory()) return undefined;
     } catch { return undefined; }
-    const result = await git(real, ["rev-parse", "--git-common-dir"], 5_000);
-    if (result.code === null) return undefined;
+    const result = await runGit(real, ["rev-parse", "--git-common-dir"], 5_000);
+    if (result.code === null) return { kind: "transient_error", path: real };
     if (result.code !== 0) return { kind: "folder", path: real };
     const printed = result.stdout.replace(/\r?\n$/, "");
     try { return { kind: "git", commonDir: await realpath(resolve(real, printed)), at: real }; }
@@ -266,7 +271,12 @@ async function mapLimit<T, R>(items: T[], limit: number, each: (item: T) => Prom
 type WatchFilter = { include: Set<string> | null; ignore?: Set<string> };
 
 /** A scanned checkout and what to watch for it. */
-interface Found { checkout: Checkout; watch: Map<string, WatchFilter> }
+interface Found {
+    checkout: Checkout;
+    watch: Map<string, WatchFilter>;
+    rawRoots: string[];
+    transientFailure?: boolean;
+}
 
 const INTERNAL_WORKTREE_ADMIN_NAME_RE = /^(?:(?:ro|rw)-[0-9a-f]{8,}|w-\d+-[0-9a-f]{6,})(?:-\d+)?$/;
 
@@ -307,18 +317,29 @@ async function readProjectJson(checkout: string) {
 }
 
 /** A git checkout from its common dir: worktrees, remotes, and `project.json`, by `resolveRepository`'s rules. */
-async function gitCheckout(commonDir: string, at: string, source: Checkout["source"], config: Config, log: (line: string) => void): Promise<Found> {
+async function gitCheckout(
+    commonDir: string,
+    at: string,
+    source: Checkout["source"],
+    config: Config,
+    log: (line: string) => void,
+    runGit: GitRunner = git,
+): Promise<Found> {
     const id = checkoutId(commonDir);
     const [listed, remotes] = await Promise.all([
-        git(at, ["worktree", "list", "--porcelain", "-z"]),
-        git(at, ["config", "-z", "--get-regexp", "^(remote\\..*\\.url|url\\..*\\.insteadof)$"]),
+        runGit(at, ["worktree", "list", "--porcelain", "-z"]),
+        runGit(at, ["config", "-z", "--get-regexp", "^(remote\\..*\\.url|url\\..*\\.insteadof)$"]),
     ]);
-    if (listed.code !== 0) log(`checkout ${commonDir}: git worktree list failed: ${gitMessage(listed)}`);
+    const transientFailure = listed.code !== 0;
+    if (transientFailure) log(`checkout ${commonDir}: git worktree list failed: ${gitMessage(listed)}`);
     let all = listed.code === 0 ? parseWorktrees(listed.stdout) : [];
     all = await Promise.all(all.map(async worktree => {
         try { return { ...worktree, path: await realpath(worktree.path) }; }
         catch { return worktree; }
     }));
+    // Capture ALL canonical worktree roots BEFORE internal-worktree filtering and LIMITS.maxWorktrees truncation.
+    const rawRootSet = new Set<string>();
+    for (const worktree of all) rawRootSet.add(worktree.path);
     const internalPaths = new Set<string>();
     const visible: Worktree[] = [];
     for (const worktree of all) {
@@ -330,6 +351,10 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
     // The rules of resolveRepository (extensions/pika/repository.ts): `project.json` lives in the main checkout, the
     // common dir's parent for a `.git` dir.
     const checkoutDir = win32.basename(commonDir) === ".git" ? dirname(commonDir) : undefined;
+    if (transientFailure) {
+        rawRootSet.add(at);
+        if (checkoutDir) rawRootSet.add(checkoutDir);
+    }
     const projectConfig = checkoutDir ? await readProjectJson(checkoutDir) : undefined;
     const { info } = decideRepository({
         folder: projectFromCommonDir(commonDir),
@@ -369,7 +394,7 @@ async function gitCheckout(commonDir: string, at: string, source: Checkout["sour
         source, settings: config.checkoutSettings?.[id] ?? {}, worktrees,
         ...(visible.length > worktrees.length ? { truncated: true as const } : {}),
     };
-    return { checkout, watch };
+    return { checkout, watch, rawRoots: [...rawRootSet], ...(transientFailure ? { transientFailure: true } : {}) };
 }
 
 function folderCheckout(path: string, source: Checkout["source"], config: Config): Found {
@@ -379,6 +404,7 @@ function folderCheckout(path: string, source: Checkout["source"], config: Config
     return {
         checkout: { id, kind: "folder", path, project, name: name ?? project, ...(name ? { named: true as const } : {}), source, settings: {}, worktrees: [] },
         watch: new Map(),
+        rawRoots: [path],
     };
 }
 
@@ -397,7 +423,7 @@ export async function resolveDirectoryProjectIdentity(cwd: string, nodeId: strin
         /* keep given path if realpath fails */
     }
     const located = await locate(realCwd);
-    if (!located || located.kind === "folder") {
+    if (!located || located.kind === "folder" || located.kind === "transient_error") {
         const root = located?.path ?? realCwd;
         return deriveProjectIdentity({
             nodeId,
@@ -443,6 +469,8 @@ export interface CheckoutsOptions {
     maxJsonBytes?: () => number;
     /** Optional test hook overriding `git clone` execution. */
     execClone?: (args: string[], env: NodeJS.ProcessEnv) => Promise<GitBytesResult>;
+    /** Optional test hook overriding read-only scan git commands (`rev-parse`, `worktree list`, `config`). */
+    execGit?: (args: string[], options?: { timeout?: number }) => Promise<GitBytesResult>;
 }
 
 export interface WorktreeCreated { checkout: Checkout; worktree: Worktree; main: string }
@@ -451,6 +479,8 @@ export class Checkouts {
     #options: CheckoutsOptions;
     /** Every checkout the last scan found, hidden ones included, by id. */
     #all = new Map<string, Checkout>();
+    #rawWorkspaceRoots = new Set<string>();
+    #hasScannedOnce = false;
     #list: CheckoutList = { checkouts: [], truncated: false };
     /** The last list `scanned` reported as changed, encoded. */
     #sent: string | undefined;
@@ -471,6 +501,28 @@ export class Checkouts {
 
     /** The list as of the last scan. */
     get list(): CheckoutList { return this.#list; }
+
+    /**
+     * Canonical pre-truncation workspace root inventory covering all Git worktrees (including hidden
+     * checkouts, internal orchestration worktrees, and linked worktrees beyond `LIMITS.maxWorktrees`)
+     * plus all configured non-Git folders. Awaits the initial or currently running scan and retains
+     * last-known-good roots on transient scan failures.
+     */
+    async rawWorkspaceRoots(): Promise<ReadonlySet<string>> {
+        const inflight = this.#next ?? this.#current;
+        if (inflight) {
+            await inflight.catch(() => {});
+        } else if (!this.#hasScannedOnce && !this.#disposed) {
+            await this.scan().catch(() => {});
+        }
+        return new Set(this.#rawWorkspaceRoots);
+    }
+
+    #runGit: GitRunner = async (cwd, args, timeout = 10_000) => {
+        const runner = this.#options.execGit ?? execGit;
+        const result = await runner(["-C", cwd, ...args], { timeout });
+        return { code: result.code, stdout: result.stdout.toString("utf8"), stderr: result.stderr.toString("utf8") };
+    };
 
     /** Scans in the background (a watched change, a terminal moved), WATCH_DEBOUNCE_MS after the last call. */
     poke(): void {
@@ -507,19 +559,39 @@ export class Checkouts {
             ...(await discover(roots(config))).map(path => ({ path, source: "discovered" as const })),
             ...[...new Set(this.#options.terminalCwds())].map(path => ({ path, source: "terminal" as const })),
         ];
-        const located = await mapLimit(candidates, GIT_CONCURRENCY, candidate => locate(candidate.path));
+        const located = await mapLimit(candidates, GIT_CONCURRENCY, candidate => locate(candidate.path, this.#runGit));
         // Dedupe: every path folds into its common dir's real path (or, configured only, the folder's); the first source wins.
-        const groups = new Map<string, { located: Located; source: Checkout["source"] }>();
+        const groups = new Map<string, { located: Exclude<Located, { kind: "transient_error" }>; source: Checkout["source"] }>();
         candidates.forEach((candidate, index) => {
             const found = located[index];
-            if (!found || (found.kind === "folder" && candidate.source !== "configured")) return;
+            if (!found || found.kind === "transient_error" || (found.kind === "folder" && candidate.source !== "configured")) return;
             const key = found.kind === "git" ? found.commonDir : found.path;
             if (!groups.has(key)) groups.set(key, { located: found, source: candidate.source });
         });
         const found = await mapLimit([...groups.values()], GIT_CONCURRENCY, async ({ located, source }) => located.kind === "git"
-            ? gitCheckout(located.commonDir, located.at, source, config, this.#options.log)
+            ? gitCheckout(located.commonDir, located.at, source, config, this.#options.log, this.#runGit)
             : folderCheckout(located.path, source, config));
         if (this.#disposed) return this.#list;
+        const hadTransientFailure =
+            located.some(item => item?.kind === "transient_error") ||
+            found.some(item => item.transientFailure === true);
+        if (hadTransientFailure) {
+            for (const item of found) {
+                for (const root of item.rawRoots) this.#rawWorkspaceRoots.add(root);
+            }
+            located.forEach((item, index) => {
+                if (item?.kind === "transient_error" && candidates[index]?.source !== "terminal") {
+                    this.#rawWorkspaceRoots.add(item.path);
+                }
+            });
+        } else {
+            const nextRawRoots = new Set<string>();
+            for (const item of found) {
+                for (const root of item.rawRoots) nextRawRoots.add(root);
+            }
+            this.#rawWorkspaceRoots = nextRawRoots;
+        }
+        this.#hasScannedOnce = true;
         this.#all = new Map(found.map(item => [item.checkout.id, item.checkout]));
         const hidden = new Set(config.hiddenCheckouts ?? []);
         const visible = found.filter(item => !hidden.has(item.checkout.id));

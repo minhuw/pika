@@ -16,7 +16,16 @@ import {
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
 } from "@pika/protocol/protocol";
 
-interface Watch { id: string; peer: Peer; path: string; file: boolean; watcher: FSWatcher; timer: NodeJS.Timeout | undefined; kind: "change" | "rename" | undefined }
+interface Watch {
+    id: string;
+    peer: Peer;
+    path: string;
+    file: boolean;
+    watcher: FSWatcher;
+    timer: NodeJS.Timeout | undefined;
+    kind: "change" | "rename" | undefined;
+    needsRearm: boolean;
+}
 interface Upload { id: string; peer: Peer; path: string; partial: string; size: number; received: number; hash: Hash; idle: NodeJS.Timeout }
 
 export interface FilesOptions {
@@ -28,6 +37,11 @@ export interface FilesOptions {
     userHome?: string;
     /** Optional dynamic producer inner JSON byte budget (defaults to `producerJsonBudgetForFrame()`, `<= 700 KiB`). */
     maxJsonBytes?: (peer?: Peer) => number;
+    /** Optional callback fired after a successful `fs.write` (used by LSP symlink-chain revalidation). */
+    onFileWritten?: (requestedPath: string) => void;
+    /** Optional test overrides for deterministic watch concurrency & rename-rearm testing. */
+    statFn?: typeof stat;
+    watchFn?: typeof watchPath;
     log: (line: string) => void;
 }
 
@@ -305,9 +319,15 @@ const day = (now: Date): string => `${now.getFullYear()}-${String(now.getMonth()
 export class Files {
     #options: FilesOptions;
     #watches = new Map<string, Watch>();
+    #pendingWatchCounts = new Map<Peer, number>();
+    #closedPeers = new WeakSet<Peer>();
+    #disposed = false;
     #uploads = new Map<string, Upload>();
 
     constructor(options: FilesOptions) { this.#options = options; }
+
+    /** Active registered watches across all peers (useful for tests & diagnostics). */
+    get activeWatchCount(): number { return this.#watches.size; }
 
     #assertAllowed(path: string): void {
         if (!this.#options.nodeHome) return;
@@ -430,24 +450,62 @@ export class Files {
             throw error;
         }
         const info = await stat(path);
-        return { size: info.size, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) };
+        const result: Stat = { size: info.size, mtimeMs: Math.floor(info.mtimeMs), hash: sha256(content) };
+        try {
+            this.#options.onFileWritten?.(path);
+        } catch (error) {
+            this.#options.log(`onFileWritten hook failed for ${path}: ${asNodeError(error).message}`);
+        }
+        return result;
     }
 
     // -----------------------------------------------------------------------------------------------------------
     // Watches
 
+    #peerWatchCount(peer: Peer): number {
+        let count = this.#pendingWatchCounts.get(peer) ?? 0;
+        for (const watch of this.#watches.values()) {
+            if (watch.peer === peer) count++;
+        }
+        return count;
+    }
+
     async watch(peer: Peer, path: string): Promise<string> {
         this.#assertAllowed(path);
-        if ([...this.#watches.values()].filter(watch => watch.peer === peer).length >= LIMITS.maxWatchesPerChannel) {
+        if (this.#disposed || peer.closed || this.#closedPeers.has(peer)) {
+            throw new NodeError("exited", "peer closed or files service shut down");
+        }
+        if (this.#peerWatchCount(peer) >= LIMITS.maxWatchesPerChannel) {
             throw new NodeError("limit", `at most ${LIMITS.maxWatchesPerChannel} watches per channel`);
         }
-        const info = await stat(path);
-        const id = randomBytes(9).toString("base64url");
-        const watcher = watchPath(path, { persistent: false });
-        const watch: Watch = { id, peer, path, file: !info.isDirectory(), watcher, timer: undefined, kind: undefined };
-        this.#attach(watch, watcher);
-        this.#watches.set(id, watch);
-        return id;
+        this.#pendingWatchCounts.set(peer, (this.#pendingWatchCounts.get(peer) ?? 0) + 1);
+        let reserved = true;
+        const releaseReservation = () => {
+            if (!reserved) return;
+            reserved = false;
+            const next = (this.#pendingWatchCounts.get(peer) ?? 1) - 1;
+            if (next <= 0) this.#pendingWatchCounts.delete(peer);
+            else this.#pendingWatchCounts.set(peer, next);
+        };
+        try {
+            const info = await (this.#options.statFn ?? stat)(path);
+            if (this.#disposed || peer.closed || this.#closedPeers.has(peer)) {
+                throw new NodeError("exited", "peer closed or files service shut down");
+            }
+            const id = randomBytes(9).toString("base64url");
+            const watcher = (this.#options.watchFn ?? watchPath)(path, { persistent: false });
+            if (this.#disposed || peer.closed || this.#closedPeers.has(peer)) {
+                try { watcher.close(); } catch { /* ignore */ }
+                throw new NodeError("exited", "peer closed or files service shut down");
+            }
+            const watch: Watch = { id, peer, path, file: !info.isDirectory(), watcher, timer: undefined, kind: undefined, needsRearm: false };
+            this.#attach(watch, watcher);
+            this.#watches.set(id, watch);
+            releaseReservation();
+            return id;
+        } finally {
+            releaseReservation();
+        }
     }
 
     /**
@@ -455,28 +513,59 @@ export class Files {
      * (as `fs.write` and most editors save) would go silent after its first event; the watch moves to the new file.
      */
     #arm(watch: Watch): void {
-        const watcher = watchPath(watch.path, { persistent: false });
+        const watcher = (this.#options.watchFn ?? watchPath)(watch.path, { persistent: false });
         watch.watcher = watcher;
         this.#attach(watch, watcher);
     }
 
     #attach(watch: Watch, watcher: FSWatcher): void {
         watcher.on("change", (event: string) => {
+            if (watch.watcher !== watcher || !this.#watches.has(watch.id)) return;
+            if (this.#disposed || watch.peer.closed || this.#closedPeers.has(watch.peer)) {
+                this.#endWatch(watch);
+                return;
+            }
             watch.kind = watch.kind === "rename" || event === "rename" ? "rename" : "change";
             watch.timer ??= setTimeout(() => this.#fire(watch), timing.watchCoalesceMs);
-            if (event === "rename" && watch.file && watch.watcher === watcher && existsSync(watch.path)) {
-                watcher.close();
-                try { this.#arm(watch); }
-                catch { /* gone again: the timer reports it */ }
+            if (event === "rename" && watch.file) {
+                if (existsSync(watch.path)) {
+                    watcher.close();
+                    try {
+                        this.#arm(watch);
+                        watch.needsRearm = false;
+                    } catch {
+                        // Gone momentarily between existsSync and watchPath; retry cleanly in #fire.
+                        watch.needsRearm = true;
+                    }
+                } else {
+                    // Transient ENOENT (unlink + recreate); re-arm in #fire if the file reappears.
+                    watch.needsRearm = true;
+                }
             }
         });
-        watcher.on("error", () => this.#fire(watch, true));
+        watcher.on("error", () => {
+            if (watch.watcher !== watcher || !this.#watches.has(watch.id)) return;
+            this.#fire(watch, true);
+        });
     }
 
     #fire(watch: Watch, failed = false): void {
         watch.timer = undefined;
         if (!this.#watches.has(watch.id)) return;
-        const gone = failed || !existsSync(watch.path);
+        if (this.#disposed || watch.peer.closed || this.#closedPeers.has(watch.peer)) {
+            this.#endWatch(watch);
+            return;
+        }
+        let gone = failed || !existsSync(watch.path);
+        if (!gone && watch.file && watch.needsRearm) {
+            try { watch.watcher.close(); } catch { /* ignore */ }
+            try {
+                this.#arm(watch);
+                watch.needsRearm = false;
+            } catch {
+                gone = true;
+            }
+        }
         watch.peer.send({ type: "fs.changed", watch: watch.id, path: watch.path, kind: gone ? "gone" : watch.kind ?? "change" });
         watch.kind = undefined;
         if (gone) this.#endWatch(watch);
@@ -484,8 +573,11 @@ export class Files {
 
     #endWatch(watch: Watch): void {
         this.#watches.delete(watch.id);
-        if (watch.timer) clearTimeout(watch.timer);
-        watch.watcher.close();
+        if (watch.timer) {
+            clearTimeout(watch.timer);
+            watch.timer = undefined;
+        }
+        try { watch.watcher.close(); } catch { /* ignore */ }
     }
 
     // -----------------------------------------------------------------------------------------------------------
@@ -697,11 +789,13 @@ export class Files {
 
     /** A channel closed: its watches end and its uploads are deleted. */
     closePeer(peer: Peer): void {
+        this.#closedPeers.add(peer);
         for (const watch of [...this.#watches.values()]) if (watch.peer === peer) this.#endWatch(watch);
         for (const upload of [...this.#uploads.values()]) if (upload.peer === peer) void this.#cancelUpload(upload);
     }
 
     shutdown(): void {
+        this.#disposed = true;
         for (const watch of [...this.#watches.values()]) this.#endWatch(watch);
         for (const upload of [...this.#uploads.values()]) void this.#cancelUpload(upload);
     }
