@@ -4,6 +4,7 @@
 name = ${jsonencode(worker_name)}
 main = "build/worker/shim.mjs"
 compatibility_date = ${jsonencode(compatibility_date)}
+compatibility_flags = ["enable_request_signal"]
 workers_dev = ${workers_dev}%{ if enable_tail_worker }
 tail_consumers = [{ service = ${jsonencode(tail_worker_name)} }]%{ endif }
 
@@ -36,7 +37,24 @@ queue = ${jsonencode(queue_name)}
 queue = ${jsonencode(queue_name)}
 max_batch_size = ${queue_max_batch_size}
 max_retries = ${queue_max_retries}
-dead_letter_queue = ${jsonencode(dlq_name)}
+dead_letter_queue = ${jsonencode(dlq_name)}%{ if enable_cloud_conv }
+
+[[queues.producers]]
+binding = "PIKA_CLOUD_JOBS"
+queue = ${jsonencode(cloud_queue_name)}
+
+[[queues.consumers]]
+queue = ${jsonencode(cloud_queue_name)}
+max_batch_size = 1
+max_retries = ${queue_max_retries}
+dead_letter_queue = ${jsonencode(cloud_dlq_name)}
+
+[[services]]
+binding = "PIKA_CONV"
+service = ${jsonencode(conv_worker_name)}
+
+[triggers]
+crons = ["*/15 * * * *"]%{ endif }
 
 [limits]
 cpu_ms = ${worker_cpu_ms}
@@ -50,11 +68,19 @@ PIKA_NODES_ENABLED = ${jsonencode(pika_nodes_enabled ? "true" : "false")}
 PIKA_NODES_INSECURE = ${jsonencode(pika_nodes_insecure ? "true" : "false")}
 PIKA_RELAY_ENABLED = ${jsonencode(pika_relay_enabled ? "true" : "false")}
 PIKA_AGENT_ENABLED = ${jsonencode(pika_agent_enabled ? "true" : "false")}
-PIKA_PUBLIC_ENABLED = ${jsonencode(pika_public_enabled ? "true" : "false")}%{ if cloudflare_turn_key_id != "" }
+PIKA_PUBLIC_ENABLED = ${jsonencode(pika_public_enabled ? "true" : "false")}
+PIKA_CLOUD_CONV_ENABLED = ${jsonencode(pika_cloud_conv_enabled ? "true" : "false")}
+PIKA_CLOUD_CONV_ACCEPT_NEW = ${jsonencode(pika_cloud_conv_accept_new ? "true" : "false")}
+PIKA_CLOUD_CONV_PAUSE_EXEC = ${jsonencode(pika_cloud_conv_pause_exec ? "true" : "false")}
+PIKA_CLOUD_CONV_DRAIN_MODE = ${jsonencode(pika_cloud_conv_drain_mode ? "true" : "false")}
+PIKA_CLOUD_CONV_INSECURE = ${jsonencode(pika_cloud_conv_insecure ? "true" : "false")}%{ if cloudflare_turn_key_id != "" }
 PIKA_TURN_KEY_ID = ${jsonencode(cloudflare_turn_key_id)}%{ endif }
 # Set runtime secrets via `wrangler secret put` (never in Terraform state or git):
-# - PIKA_AUTH_PASSWORD_HASH (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
-# - PIKA_AUTH_PASSWORD      (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
-# - PIKA_TURN_API_TOKEN     (Cloudflare Realtime TURN API token for POST /api/v1/rtc/ice-servers, RFC-005 §3.2)
-# - PIKA_TAIL_INGEST_SECRET (shared secret authenticating workers/pika-tail -> /__internal/tail-ingest, RFC-006 §3.1.3)
-# - PIKA_VAULT_KEY          (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)
+# - PIKA_AUTH_PASSWORD_HASH      (recommended: pbkdf2_sha256$<iters>$<salt_b64url>$<hash_b64url> or sha256$<hex>)
+# - PIKA_AUTH_PASSWORD           (fallback plaintext password if PIKA_AUTH_PASSWORD_HASH is unset)
+# - PIKA_TURN_API_TOKEN          (Cloudflare Realtime TURN API token for POST /api/v1/rtc/ice-servers, RFC-005 §3.2)
+# - PIKA_TAIL_INGEST_SECRET      (shared secret authenticating workers/pika-tail -> /__internal/tail-ingest, RFC-006 §3.1.3)
+# - PIKA_VAULT_KEY               (32-byte hex/base64 master key for AES-256-GCM synced Magpie settings vault)
+# - PIKA_CLOUD_CONV_SECRET       (PRIMARY shared HMAC secret for workers/pika-edge <-> workers/pika-conv, RFC-010 §4.2.6)
+# - PIKA_CLOUD_CONV_SECRET_NEXT  (optional dual-secret rotation key for scripts/rotate-cloud-conv-secret.sh)
+# - PIKA_CLOUD_CONV_SEND_KEY     ("primary" | "next", active outbound HMAC key selector)

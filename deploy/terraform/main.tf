@@ -95,6 +95,39 @@ resource "cloudflare_queue" "jobs_dlq" {
   }
 }
 
+resource "cloudflare_queue" "cloud_jobs" {
+  count = var.enable_cloud_conv ? 1 : 0
+
+  account_id = var.account_id
+  queue_name = var.cloud_queue_name
+
+  lifecycle {
+    precondition {
+      condition     = var.cloud_queue_name != var.queue_name && var.cloud_queue_name != var.dlq_name
+      error_message = "cloud_queue_name must differ from queue_name and dlq_name."
+    }
+
+    precondition {
+      condition     = var.conv_worker_name != var.worker_name && (!var.enable_tail_worker || var.conv_worker_name != var.tail_worker_name)
+      error_message = "conv_worker_name must differ from worker_name and tail_worker_name."
+    }
+  }
+}
+
+resource "cloudflare_queue" "cloud_jobs_dlq" {
+  count = var.enable_cloud_conv ? 1 : 0
+
+  account_id = var.account_id
+  queue_name = var.cloud_dlq_name
+
+  lifecycle {
+    precondition {
+      condition     = var.cloud_dlq_name != var.cloud_queue_name && var.cloud_dlq_name != var.queue_name && var.cloud_dlq_name != var.dlq_name
+      error_message = "cloud_dlq_name must differ from cloud_queue_name, queue_name, and dlq_name."
+    }
+  }
+}
+
 resource "cloudflare_workers_custom_domain" "pika" {
   count = local.has_custom_domain ? 1 : 0
 

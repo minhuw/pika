@@ -6,9 +6,10 @@ This directory provisions Pika's persistent Cloudflare infrastructure using an *
   - R2 object bucket (`pika-objects`) and optional preview bucket (`pika-objects-preview`), each with a 24h incomplete-multipart lifecycle rule (`cloudflare_r2_bucket_lifecycle`, RFC-001 §5.4)
   - Cloudflare Queues (`pika-jobs` and dead-letter queue `pika-jobs-dlq`)
   - Optional Workers Custom Domain (`cloudflare_workers_custom_domain`, disabled by default until after the first deploy)
-  - Optional Cloudflare Realtime TURN Key ID (`cloudflare_turn_key_id` → `PIKA_TURN_KEY_ID`, RFC-005 §3.2) and optional `pika-tail` consumer (`enable_tail_worker` → `tail_consumers` + `tail_wrangler_toml`, RFC-006 §3.1.3)
-  - Single-source-of-truth `wrangler_toml` (and `tail_wrangler_toml`) outputs rendered from `templates/` (no `local_file` resource)
-- **Wrangler** (`scripts/deploy-edge.sh`) syncs `workers/pika-edge/wrangler.toml` (and `workers/pika-tail/wrangler.toml` when enabled) from Terraform remote state, builds `apps/web/dist`, and deploys `workers/pika-tail` (when enabled) and `workers/pika-edge` (`ASSETS` + SQLite `PikaDO`).
+  - Optional Cloudflare Realtime TURN Key ID (`cloudflare_turn_key_id` → `PIKA_TURN_KEY_ID`, RFC-005 §3.2), optional `pika-tail` consumer (`enable_tail_worker` → `tail_consumers` + `tail_wrangler_toml`, RFC-006 §3.1.3), and optional Cloud Conversations Worker (`enable_cloud_conv` → dedicated `PIKA_CLOUD_JOBS` queue + DLQ, `PIKA_CONV` Service Binding, 15-minute Cron Trigger, and `conv_wrangler_toml`, RFC-010 §4.2.1 & §4.2.6)
+  - Single-source-of-truth `wrangler_toml` (plus `tail_wrangler_toml` and `conv_wrangler_toml`) outputs rendered from `templates/` (no `local_file` resource)
+- **Wrangler** (`scripts/deploy-edge.sh`) syncs `workers/pika-edge/wrangler.toml` (plus `workers/pika-tail/wrangler.toml` and `workers/pika-conv/wrangler.toml` when enabled) from Terraform remote state, builds `apps/web/dist`, and executes the deterministic deployment DAG (first-time `E₀` bootstrap via Cloudflare REST API probe if missing → `workers/pika-tail` → `workers/pika-conv` → `workers/pika-edge`).
+- **Secret rotation** (`scripts/rotate-cloud-conv-secret.sh`) performs resumable 3-phase dual-key HMAC rotation across `workers/pika-edge` and `workers/pika-conv` with an active deploy lock and Edge-aggregated `/__internal/cloud-conv/auth-status` fingerprint verification.
 - **Credential layer** (`scripts/with-secrets.sh`, `scripts/tf-edge.sh`, `scripts/deploy-edge.sh`) resolves scoped 1Password `op://...` references from a gitignored repo-root `.env.op` locally while strictly bypassing 1Password in CI.
 
 ## Prerequisites
@@ -80,6 +81,7 @@ wrangler r2 bucket create pika-tfstate
   - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain` *(setting it automatically attaches the custom domain; pass `TF_VAR_custom_domain=""` on initial bootstrap if it's already in `.env.op`)*
   - `PIKA_TURN_KEY_ID` → `TF_VAR_cloudflare_turn_key_id`
   - `PIKA_TAIL_INGEST_SECRET` → sets `TF_VAR_enable_tail_worker=true` when non-empty *(the secret value itself is never passed to Terraform or stored in state)*
+  - `PIKA_CLOUD_CONV_ENABLED` → sets `TF_VAR_enable_cloud_conv=true|false` consistently with CI *(all 5 runtime `PIKA_CLOUD_CONV_*` vars still default to `"false"` until explicitly toggled)*
 
   On `./scripts/tf-edge.sh init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and you do not pass `-backend=false` or `-backend-config`), it automatically passes `-backend-config` for `bucket`, `key` (`${TF_STATE_KEY:-pika/edge/terraform.tfstate}`), and the R2 S3 endpoint.
 
@@ -128,9 +130,12 @@ terraform -chdir=deploy/terraform apply
 
 Useful flags:
 
-- `--sync-only` — write `workers/pika-edge/wrangler.toml` without building or deploying
+- `--sync-only` — write `wrangler.toml` file(s) without building or deploying
 - `--skip-web-build` — reuse an existing `apps/web/dist` build
+- `--edge-only` — rollback mode: deploy only `workers/pika-edge`, leaving `workers/pika-conv` untouched
+- `--allow-conv-downgrade` — override the `@earendil-works/pi-durable` forward-only guard (permitted ONLY when zero `ConversationDO` instances opened under the newer version)
 - `--sync-auth-secret` — pipe `PIKA_AUTH_PASSWORD_HASH` (preferred) or `PIKA_AUTH_PASSWORD` from env / `.env.op` into `wrangler secret put` via stdin without echoing the secret
+- `--sync-cloud-conv-secret` — push `PIKA_CLOUD_CONV_SECRET` and `PIKA_CLOUD_CONV_SEND_KEY` (default `primary`) to both `workers/pika-edge` and `workers/pika-conv`
 - `--no-op` — bypass local 1Password secret loading even if `.env.op` exists
 - `--dry-run` — verify Terraform output and print planned actions without modifying files or deploying
 - `--tf-bin <bin>` — override Terraform/OpenTofu binary (auto-detects `terraform`, then `tofu`)

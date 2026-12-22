@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Sync workers/pika-edge/wrangler.toml from Terraform state, build apps/web/dist,
-# and deploy the Cloudflare Worker (workers/pika-edge).
+# Sync wrangler.toml file(s) from Terraform state, build apps/web/dist,
+# and deploy Cloudflare Worker(s) (`workers/pika-edge`, optional `workers/pika-tail`,
+# and optional `workers/pika-conv` per RFC-010 §4.2.6).
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,20 +9,33 @@ repo_root="$(cd "$script_dir/.." && pwd)"
 
 tf_dir="$repo_root/deploy/terraform"
 worker_dir="$repo_root/workers/pika-edge"
-wrangler_toml="$worker_dir/wrangler.toml"
 tail_worker_dir="$repo_root/workers/pika-tail"
-tail_wrangler_toml="$tail_worker_dir/wrangler.toml"
+conv_worker_dir="$repo_root/workers/pika-conv"
 web_dist_dir="$repo_root/apps/web/dist"
 with_secrets_bin="$script_dir/with-secrets.sh"
 
+cloud_conv_state_dir="${PIKA_CLOUD_CONV_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pika/cloud-conv}"
+rotation_lock_file="${PIKA_CLOUD_CONV_ROTATION_LOCK_FILE:-$cloud_conv_state_dir/rotation.lock}"
+cf_api_base="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
+cf_api_base="${cf_api_base%/}"
+
 tf_bin="${TF_BIN:-}"
 wrangler_bin="${WRANGLER_BIN:-wrangler}"
+verify_url="${PIKA_EDGE_URL:-}"
+expected_health_version="${PIKA_EXPECTED_HEALTH_VERSION:-}"
+verify_attempts="${PIKA_VERIFY_ATTEMPTS:-5}"
+verify_interval_sec="${PIKA_VERIFY_INTERVAL_SEC:-2}"
+
 sync_only=0
 skip_web_build=0
+skip_verify=0
 dry_run=0
+edge_only=0
+allow_conv_downgrade=0
 sync_auth_secret=0
 sync_turn_secret=0
 sync_tail_secret=0
+sync_cloud_conv_secret=0
 no_op=0
 wrangler_args=()
 
@@ -34,38 +48,68 @@ usage() {
   cat <<'EOF'
 Usage: scripts/deploy-edge.sh [options] [-- <extra wrangler deploy args>]
 
-Syncs workers/pika-edge/wrangler.toml from Terraform output (`wrangler_toml`),
-builds apps/web/dist, and deploys workers/pika-edge with Wrangler.
+Syncs workers/pika-edge/wrangler.toml (and optional workers/pika-tail/wrangler.toml,
+workers/pika-conv/wrangler.toml) from Terraform outputs, builds apps/web/dist,
+and deploys the Cloudflare Worker DAG with Wrangler:
+  1. Refuses deployment if an active cloud-conv secret rotation lock exists.
+  2. When enable_cloud_conv=true (and not --edge-only):
+     - Probes Edge Worker existence strictly via Cloudflare Workers REST API
+       (`GET /accounts/{id}/workers/scripts/{name}`, checking HTTP 404 + codes 10007/10090).
+     - Runs no-write E0 bootstrap deploy ONLY if Edge Worker does not exist yet.
+     - Deploys workers/pika-tail (if enabled), then workers/pika-conv, then workers/pika-edge.
+     - Verifies live /api/health and Edge-aggregated GET /__internal/cloud-conv/auth-status
+       key fingerprints when configured.
 
 When run locally with a `.env.op` file (and not in CI), automatically wraps
 itself via `scripts/with-secrets.sh --scope cloudflare` to load missing
 Cloudflare/R2 credentials from 1Password.
 
 Options:
-  --tf-bin <bin>      Terraform/OpenTofu binary (default: $TF_BIN, else auto-detect terraform, then tofu)
-  --tf-dir <dir>      Terraform configuration directory (default: deploy/terraform)
-  --sync-only         Only write wrangler.toml file(s); skip web build and wrangler deploy
-  --skip-web-build    Skip `pnpm run build:web` (expects apps/web/dist to already exist)
-  --sync-auth-secret  Push PIKA_AUTH_PASSWORD_HASH (preferred) or PIKA_AUTH_PASSWORD via `wrangler secret put`
-  --sync-turn-secret  Push PIKA_TURN_API_TOKEN to workers/pika-edge via `wrangler secret put`
-  --sync-tail-secret  Push PIKA_TAIL_INGEST_SECRET to workers/pika-edge (and workers/pika-tail when enabled)
-  --no-op             Bypass local 1Password secret loading even if `.env.op` exists
-  --dry-run           Validate Terraform output and print planned actions without writing files or deploying
-  -h, --help          Show this help text
+  --tf-bin <bin>               Terraform/OpenTofu binary (default: $TF_BIN, else terraform, then tofu)
+  --tf-dir <dir>               Terraform configuration directory (default: deploy/terraform)
+  --edge-dir <dir>             Edge Worker directory (default: workers/pika-edge)
+  --tail-dir <dir>             Tail Worker directory (default: workers/pika-tail)
+  --conv-dir <dir>             Cloud Conv Worker directory (default: workers/pika-conv)
+  --web-dist-dir <dir>         Built web dist directory (default: apps/web/dist)
+  --rotation-lock-file <path>  Rotation lock file path (default: $PIKA_CLOUD_CONV_ROTATION_LOCK_FILE)
+  --verify-url <url>           Override live Edge base URL for /api/health & auth-status verification
+  --expected-health-version <v> Require /api/health .version to equal <v>
+  --sync-only                  Only write wrangler.toml file(s); skip web build and wrangler deploy
+  --skip-web-build             Skip `pnpm run build:web` (expects web dist dir to already exist)
+  --skip-verify                Skip post-deploy live /api/health & auth-status verification
+  --edge-only                  Rollback mode: deploy ONLY workers/pika-edge, leaving workers/pika-conv untouched
+  --allow-conv-downgrade       Override forward-only @earendil-works/pi-durable downgrade guard (ONLY if zero DOs opened on newer version)
+  --sync-auth-secret           Push PIKA_AUTH_PASSWORD_HASH (preferred) or PIKA_AUTH_PASSWORD via `wrangler secret put`
+  --sync-turn-secret           Push PIKA_TURN_API_TOKEN to workers/pika-edge via `wrangler secret put`
+  --sync-tail-secret           Push PIKA_TAIL_INGEST_SECRET to workers/pika-edge (and workers/pika-tail when enabled)
+  --sync-cloud-conv-secret     Push PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to edge & conv workers
+  --no-op                      Bypass local 1Password secret loading even if `.env.op` exists
+  --dry-run                    Validate Terraform outputs, lock, and guards without writing files or deploying
+  -h, --help                   Show this help text
 
 Environment:
-  TF_BIN                   Fallback Terraform/OpenTofu binary when --tf-bin is omitted
-  WRANGLER_BIN             Wrangler binary name or path (default: wrangler)
-  CLOUDFLARE_API_TOKEN     Cloudflare API token used by wrangler deploy
-  CLOUDFLARE_ACCOUNT_ID    Cloudflare Account ID (optional if configured in wrangler/env)
-  R2_ACCESS_KEY_ID         R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID if unset)
-  R2_SECRET_ACCESS_KEY     R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
-  PIKA_AUTH_PASSWORD_HASH  Optional PBKDF2/SHA-256 auth hash pushed by --sync-auth-secret
-  PIKA_AUTH_PASSWORD       Optional fallback plaintext password pushed by --sync-auth-secret
-  PIKA_TURN_API_TOKEN      Optional Cloudflare Realtime TURN API token pushed by --sync-turn-secret
-  PIKA_TAIL_INGEST_SECRET  Optional pika-tail shared ingest secret pushed by --sync-tail-secret
-  PIKA_NO_OP, CI           Bypass 1Password when set to 1/true
-  PIKA_OP_ENV_FILE         Override default `.env.op` path
+  TF_BIN                              Fallback Terraform/OpenTofu binary when --tf-bin is omitted
+  WRANGLER_BIN                        Wrangler binary name or path (default: wrangler)
+  CLOUDFLARE_API_TOKEN                Cloudflare API token used by REST API probe & wrangler deploy
+  CLOUDFLARE_ACCOUNT_ID               Cloudflare Account ID (required for direct REST API probe when enable_cloud_conv=true)
+  CLOUDFLARE_API_BASE_URL             Override Cloudflare API base URL (default: https://api.cloudflare.com/client/v4)
+  R2_ACCESS_KEY_ID                    R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID if unset)
+  R2_SECRET_ACCESS_KEY                R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
+  PIKA_EDGE_URL                       Explicit Edge base URL for live verification
+  PIKA_CUSTOM_DOMAIN                  Optional custom domain hostname for live verification
+  PIKA_CLOUD_CONV_ENABLED             When truthy, requires Terraform enable_cloud_conv output to be true
+  PIKA_CLOUD_CONV_SECRET              PRIMARY shared HMAC secret (for --sync-cloud-conv-secret & auth-status verification)
+  PIKA_CLOUD_CONV_SECRET_NEXT         Optional NEXT shared HMAC secret (for auth-status fallback verification)
+  PIKA_CLOUD_CONV_SEND_KEY            Active send key selector for --sync-cloud-conv-secret (default: primary)
+  PIKA_CLOUD_CONV_STATE_DIR           Local state dir for rotation lock & pi-durable version tracking
+  PIKA_CLOUD_CONV_ROTATION_LOCK_FILE  Override path to secret rotation lock file
+  PIKA_CONV_LIVE_PI_DURABLE_VERSION   Optional override for live deployed @earendil-works/pi-durable version check
+  PIKA_AUTH_PASSWORD_HASH             Optional PBKDF2/SHA-256 auth hash pushed by --sync-auth-secret
+  PIKA_AUTH_PASSWORD                  Optional fallback plaintext password pushed by --sync-auth-secret
+  PIKA_TURN_API_TOKEN                 Optional Cloudflare Realtime TURN API token pushed by --sync-turn-secret
+  PIKA_TAIL_INGEST_SECRET             Optional pika-tail shared ingest secret pushed by --sync-tail-secret
+  PIKA_NO_OP, CI                      Bypass 1Password when set to 1/true
+  PIKA_OP_ENV_FILE                    Override default `.env.op` path
 EOF
 }
 
@@ -127,12 +171,94 @@ while (( $# > 0 )); do
       [[ -n "$tf_dir" ]] || die "missing value for --tf-dir"
       shift
       ;;
+    --edge-dir)
+      require_arg "$1" "$#"
+      worker_dir="$2"
+      shift 2
+      ;;
+    --edge-dir=*)
+      worker_dir="${1#*=}"
+      [[ -n "$worker_dir" ]] || die "missing value for --edge-dir"
+      shift
+      ;;
+    --tail-dir)
+      require_arg "$1" "$#"
+      tail_worker_dir="$2"
+      shift 2
+      ;;
+    --tail-dir=*)
+      tail_worker_dir="${1#*=}"
+      [[ -n "$tail_worker_dir" ]] || die "missing value for --tail-dir"
+      shift
+      ;;
+    --conv-dir)
+      require_arg "$1" "$#"
+      conv_worker_dir="$2"
+      shift 2
+      ;;
+    --conv-dir=*)
+      conv_worker_dir="${1#*=}"
+      [[ -n "$conv_worker_dir" ]] || die "missing value for --conv-dir"
+      shift
+      ;;
+    --web-dist-dir)
+      require_arg "$1" "$#"
+      web_dist_dir="$2"
+      shift 2
+      ;;
+    --web-dist-dir=*)
+      web_dist_dir="${1#*=}"
+      [[ -n "$web_dist_dir" ]] || die "missing value for --web-dist-dir"
+      shift
+      ;;
+    --rotation-lock-file)
+      require_arg "$1" "$#"
+      rotation_lock_file="$2"
+      shift 2
+      ;;
+    --rotation-lock-file=*)
+      rotation_lock_file="${1#*=}"
+      [[ -n "$rotation_lock_file" ]] || die "missing value for --rotation-lock-file"
+      shift
+      ;;
+    --verify-url)
+      require_arg "$1" "$#"
+      verify_url="$2"
+      shift 2
+      ;;
+    --verify-url=*)
+      verify_url="${1#*=}"
+      [[ -n "$verify_url" ]] || die "missing value for --verify-url"
+      shift
+      ;;
+    --expected-health-version)
+      require_arg "$1" "$#"
+      expected_health_version="$2"
+      shift 2
+      ;;
+    --expected-health-version=*)
+      expected_health_version="${1#*=}"
+      [[ -n "$expected_health_version" ]] || die "missing value for --expected-health-version"
+      shift
+      ;;
     --sync-only)
       sync_only=1
       shift
       ;;
     --skip-web-build)
       skip_web_build=1
+      shift
+      ;;
+    --skip-verify)
+      skip_verify=1
+      shift
+      ;;
+    --edge-only)
+      edge_only=1
+      shift
+      ;;
+    --allow-conv-downgrade)
+      allow_conv_downgrade=1
       shift
       ;;
     --sync-auth-secret)
@@ -145,6 +271,10 @@ while (( $# > 0 )); do
       ;;
     --sync-tail-secret)
       sync_tail_secret=1
+      shift
+      ;;
+    --sync-cloud-conv-secret)
+      sync_cloud_conv_secret=1
       shift
       ;;
     --no-op)
@@ -174,6 +304,10 @@ while (( $# > 0 )); do
   esac
 done
 
+wrangler_toml="$worker_dir/wrangler.toml"
+tail_wrangler_toml="$tail_worker_dir/wrangler.toml"
+conv_wrangler_toml="$conv_worker_dir/wrangler.toml"
+
 # Auto-wrap via `scripts/with-secrets.sh --scope cloudflare` locally when `.env.op` exists.
 if (( no_op == 0 )) \
   && ! is_truthy "${PIKA_NO_OP:-}" \
@@ -184,6 +318,12 @@ if (( no_op == 0 )) \
   if [[ -f "$op_env_file" && -x "$with_secrets_bin" ]]; then
     exec "$with_secrets_bin" --scope cloudflare --env-file "$op_env_file" -- "$script_dir/deploy-edge.sh" ${orig_args[@]+"${orig_args[@]}"}
   fi
+fi
+
+# Refuse deployment if an active cloud-conv secret rotation lock exists (RFC-010 §4.2.6).
+if (( sync_only == 0 )) && [[ -e "$rotation_lock_file" ]]; then
+  lock_summary="$(tr '\n' ' ' < "$rotation_lock_file" 2>/dev/null | head -c 256 || true)"
+  die "refusing deployment: active cloud-conv secret rotation lock exists at $rotation_lock_file (${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh' before deploying."
 fi
 
 # Map unified R2 credentials for Terraform remote state without overwriting explicit AWS_* vars.
@@ -214,6 +354,16 @@ if (( sync_tail_secret == 1 )) && [[ -z "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
   die "--sync-tail-secret requires PIKA_TAIL_INGEST_SECRET to be set in the environment or .env.op"
 fi
 
+if (( sync_cloud_conv_secret == 1 )); then
+  if [[ -z "${PIKA_CLOUD_CONV_SECRET:-}" ]]; then
+    die "--sync-cloud-conv-secret requires PIKA_CLOUD_CONV_SECRET to be set in the environment or .env.op"
+  fi
+  cloud_conv_send_key="${PIKA_CLOUD_CONV_SEND_KEY:-primary}"
+  if [[ "$cloud_conv_send_key" != "primary" && "$cloud_conv_send_key" != "next" ]]; then
+    die "PIKA_CLOUD_CONV_SEND_KEY must be 'primary' or 'next' (got '$cloud_conv_send_key')"
+  fi
+fi
+
 # Auto-detect terraform or tofu unless explicitly specified.
 if [[ -z "$tf_bin" ]]; then
   if command -v terraform >/dev/null 2>&1; then
@@ -237,32 +387,486 @@ if (( dry_run == 0 )); then
     fi
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
     command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
-  elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 )); then
+  elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 || sync_cloud_conv_secret == 1 )); then
     command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   fi
 fi
 
 tmp_file=""
 tail_tmp_file=""
+conv_tmp_file=""
 tail_log_tmp=""
 bootstrap_toml=""
+probe_body_tmp=""
 cleanup() {
-  if [[ -n "$tmp_file" && -f "$tmp_file" ]]; then
-    rm -f "$tmp_file"
-  fi
-  if [[ -n "$tail_tmp_file" && -f "$tail_tmp_file" ]]; then
-    rm -f "$tail_tmp_file"
-  fi
-  if [[ -n "$tail_log_tmp" && -f "$tail_log_tmp" ]]; then
-    rm -f "$tail_log_tmp"
-  fi
-  if [[ -n "$bootstrap_toml" && -f "$bootstrap_toml" ]]; then
-    rm -f "$bootstrap_toml"
-  fi
+  local f
+  for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$probe_body_tmp"; do
+    if [[ -n "$f" && -f "$f" ]]; then
+      rm -f "$f"
+    fi
+  done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# Helper: compute non-secret 12-hex SHA-256 fingerprint without exposing secret on argv.
+secret_fingerprint() {
+  local secret_val="$1"
+  SECRET_VAL="$secret_val" node --input-type=module -e '
+    import crypto from "node:crypto";
+    process.stdout.write(
+      crypto.createHash("sha256").update(process.env.SECRET_VAL ?? "", "utf8").digest("hex").slice(0, 12),
+    );
+  '
+}
+
+# Helper: sign GET /__internal/cloud-conv/auth-status using RFC-010 §4.1.4 UTF-8-length-prefixed HMAC-SHA256.
+sign_auth_status_hmac() {
+  local secret_val="$1"
+  local key_id="$2"
+  local timestamp_ms="$3"
+  local dir="${4:-c2e}"
+  SECRET_VAL="$secret_val" KEY_ID="$key_id" TS_MS="$timestamp_ms" HMAC_DIR="$dir" node --input-type=module -e '
+    import crypto from "node:crypto";
+    const msg = [
+      "pika-cloud-conv/v1",
+      process.env.HMAC_DIR,
+      process.env.KEY_ID,
+      process.env.TS_MS,
+      "0:",
+      "0:",
+      "GET",
+      "/__internal/cloud-conv/auth-status",
+      "0:",
+    ].join("\n");
+    process.stdout.write(
+      crypto.createHmac("sha256", Buffer.from(process.env.SECRET_VAL ?? "", "utf8")).update(msg, "utf8").digest("hex"),
+    );
+  '
+}
+
+# Helper: extract local @earendil-works/pi-durable exact version from workers/pika-conv/package.json.
+read_local_pi_durable_version() {
+  local pkg_json="$conv_worker_dir/package.json"
+  if [[ ! -f "$pkg_json" ]]; then
+    return 0
+  fi
+  PKG_JSON="$pkg_json" node --input-type=module -e '
+    import fs from "node:fs";
+    const pkg = JSON.parse(fs.readFileSync(process.env.PKG_JSON, "utf8"));
+    const ver = pkg?.dependencies?.["@earendil-works/pi-durable"] ?? "";
+    process.stdout.write(String(ver).replace(/^[~^=]/, ""));
+  '
+}
+
+# Helper: compare two SemVer triples; prints -1 (a < b), 0 (a == b), 1 (a > b).
+compare_semver() {
+  VER_A="$1" VER_B="$2" node --input-type=module -e '
+    const parse = (s) => {
+      const m = /^(\d+)\.(\d+)\.(\d+)/.exec((s ?? "").trim());
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3])];
+    };
+    const a = parse(process.env.VER_A);
+    const b = parse(process.env.VER_B);
+    if (!a || !b) {
+      process.stdout.write("unknown");
+      process.exit(0);
+    }
+    for (let i = 0; i < 3; i++) {
+      if (a[i] < b[i]) { process.stdout.write("-1"); process.exit(0); }
+      if (a[i] > b[i]) { process.stdout.write("1"); process.exit(0); }
+    }
+    process.stdout.write("0");
+  '
+}
+
+# Helper: probe Worker existence strictly via direct Cloudflare Workers REST API.
+# Returns 0 if Worker exists (HTTP 200), returns 1 ONLY on structured HTTP 404 with Cloudflare
+# error code 10007 or 10090, and aborts immediately (die) on auth/network/unexpected errors.
+probe_cloudflare_worker_exists() {
+  local account_id="$1"
+  local target_worker_name="$2"
+
+  [[ -n "$account_id" ]] || die "CLOUDFLARE_ACCOUNT_ID is required for direct Cloudflare Workers REST API probe when enable_cloud_conv=true"
+  [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]] || die "CLOUDFLARE_API_TOKEN is required for direct Cloudflare Workers REST API probe when enable_cloud_conv=true"
+  command -v curl >/dev/null 2>&1 || die "'curl' not found in PATH (required for Cloudflare Workers REST API probe)"
+
+  local probe_url="${cf_api_base}/accounts/${account_id}/workers/scripts/${target_worker_name}"
+  probe_body_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-cf-probe.XXXXXX")"
+
+  local http_code=""
+  local curl_rc=0
+  http_code="$(
+    printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
+      | curl -sS --max-time 30 -K - -o "$probe_body_tmp" -w '%{http_code}' "$probe_url"
+  )" || curl_rc=$?
+
+  if (( curl_rc != 0 )); then
+    rm -f "$probe_body_tmp"
+    probe_body_tmp=""
+    die "Cloudflare Workers REST API probe network failure for '${target_worker_name}' (curl exit ${curl_rc}); aborting instead of assuming E0 bootstrap"
+  fi
+
+  local verdict=""
+  verdict="$(
+    HTTP_CODE="$http_code" BODY_FILE="$probe_body_tmp" node --input-type=module -e '
+      import fs from "node:fs";
+      const code = Number(process.env.HTTP_CODE);
+      const body = fs.readFileSync(process.env.BODY_FILE, "utf8");
+      const trimmed = body.trim();
+      let parsed = null;
+      if (trimmed.startsWith("{")) {
+        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
+      }
+      const hasNotFoundCode = (obj) =>
+        Boolean(
+          obj &&
+            obj.success === false &&
+            Array.isArray(obj.errors) &&
+            obj.errors.some((e) => Number(e?.code) === 10007 || Number(e?.code) === 10090),
+        );
+
+      if (code === 200) {
+        if (parsed && parsed.success === false) {
+          if (hasNotFoundCode(parsed)) {
+            process.stdout.write("missing");
+          } else {
+            process.stdout.write(`error:HTTP 200 with success=false (${JSON.stringify(parsed.errors ?? [])})`);
+          }
+        } else {
+          process.stdout.write("exists");
+        }
+        process.exit(0);
+      }
+
+      if (code === 404) {
+        if (hasNotFoundCode(parsed)) {
+          process.stdout.write("missing");
+        } else {
+          process.stdout.write(`error:HTTP 404 without Cloudflare script-not-found code 10007/10090 (body=${trimmed.slice(0, 200)})`);
+        }
+        process.exit(0);
+      }
+
+      process.stdout.write(`error:HTTP ${code} (body=${trimmed.slice(0, 200)})`);
+    '
+  )"
+
+  rm -f "$probe_body_tmp"
+  probe_body_tmp=""
+
+  case "$verdict" in
+    exists)
+      return 0
+      ;;
+    missing)
+      return 1
+      ;;
+    error:*)
+      die "Cloudflare Workers REST API probe failed for '${target_worker_name}': ${verdict#error:}"
+      ;;
+    *)
+      die "Cloudflare Workers REST API probe returned unexpected verdict for '${target_worker_name}': ${verdict}"
+      ;;
+  esac
+}
+
+# Helper: build temporary no-write E0 bootstrap wrangler.toml (strips tail_consumers and PIKA_CONV
+# service binding, and forces all 5 PIKA_CLOUD_CONV_* vars to "false").
+build_e0_bootstrap_toml() {
+  local src_toml="$1"
+  local dst_toml="$2"
+  SRC_TOML="$src_toml" DST_TOML="$dst_toml" node --input-type=module -e '
+    import fs from "node:fs";
+    const src = fs.readFileSync(process.env.SRC_TOML, "utf8");
+    const lines = src.split(/\r?\n/);
+    const out = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*tail_consumers\s*=/.test(line)) {
+        i++;
+        continue;
+      }
+      if (/^\s*\[\[services\]\]\s*$/.test(line)) {
+        const block = [line];
+        i++;
+        while (i < lines.length && !/^\s*\[/.test(lines[i])) {
+          block.push(lines[i]);
+          i++;
+        }
+        if (/binding\s*=\s*"PIKA_CONV"/.test(block.join("\n"))) {
+          continue;
+        }
+        out.push(...block);
+        continue;
+      }
+      const m = /^(\s*PIKA_CLOUD_CONV_(?:ENABLED|ACCEPT_NEW|PAUSE_EXEC|DRAIN_MODE|INSECURE)\s*=\s*).+$/.exec(line);
+      if (m) {
+        out.push(`${m[1]}"false"`);
+        i++;
+        continue;
+      }
+      out.push(line);
+      i++;
+    }
+    fs.writeFileSync(process.env.DST_TOML, out.join("\n"), "utf8");
+  '
+}
+
+# Helper: extract a quoted TOML string var value from a wrangler.toml file.
+read_toml_string_var() {
+  local toml_file="$1"
+  local key="$2"
+  TOML_FILE="$toml_file" TOML_KEY="$key" node --input-type=module -e '
+    import fs from "node:fs";
+    const text = fs.readFileSync(process.env.TOML_FILE, "utf8");
+    const key = process.env.TOML_KEY.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"`, "m");
+    const m = re.exec(text);
+    if (m) process.stdout.write(m[1]);
+  '
+}
+
+# Helper: normalize PIKA_BASE_PATH identically to crates/pika-backend/src/routing.rs.
+normalize_base_path() {
+  local raw="${1:-/}"
+  if [[ -z "$raw" || "$raw" == "/" ]]; then
+    printf ''
+    return
+  fi
+  raw="${raw%/}"
+  if [[ "$raw" != /* ]]; then
+    raw="/$raw"
+  fi
+  printf '%s' "$raw"
+}
+
+# Helper: resolve live Edge Worker base URL from --verify-url / PIKA_EDGE_URL / custom domain / Cloudflare subdomain API.
+resolve_live_edge_url() {
+  local toml_file="$1"
+  local edge_name="$2"
+  local custom_domain_tf="$3"
+  local workers_dev_tf="$4"
+
+  if [[ -n "$verify_url" ]]; then
+    printf '%s' "${verify_url%/}"
+    return 0
+  fi
+
+  local base_path
+  base_path="$(normalize_base_path "$(read_toml_string_var "$toml_file" "PIKA_BASE_PATH")")"
+
+  local domain="${PIKA_CUSTOM_DOMAIN:-}"
+  if [[ -z "$domain" && -n "$custom_domain_tf" && "$custom_domain_tf" != "null" ]]; then
+    domain="$custom_domain_tf"
+  fi
+  if [[ -n "$domain" ]]; then
+    printf 'https://%s%s' "$domain" "$base_path"
+    return 0
+  fi
+
+  if is_truthy "$workers_dev_tf" && [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]] && command -v curl >/dev/null 2>&1; then
+    local sub_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain"
+    local sub_resp=""
+    sub_resp="$(
+      printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
+        | curl -fsS --max-time 15 -K - "$sub_url" 2>/dev/null || true
+    )"
+    if [[ -n "$sub_resp" ]]; then
+      local subdomain=""
+      subdomain="$(
+        SUB_RESP="$sub_resp" node --input-type=module -e '
+          try {
+            const parsed = JSON.parse(process.env.SUB_RESP);
+            if (parsed?.success && typeof parsed?.result?.subdomain === "string" && parsed.result.subdomain) {
+              process.stdout.write(parsed.result.subdomain);
+            }
+          } catch {}
+        '
+      )"
+      if [[ -n "$subdomain" && -n "$edge_name" ]]; then
+        printf 'https://%s.%s.workers.dev%s' "$edge_name" "$subdomain" "$base_path"
+        return 0
+      fi
+    fi
+  fi
+
+  return 0
+}
+
+# Helper: verify live /api/health endpoint.
+verify_live_health() {
+  local base_url="$1"
+  local accept_new_val="$2"
+  local health_url="${base_url%/}/api/health"
+  echo "deploy-edge: verifying live health at $health_url"
+
+  local attempt=1
+  local last_body=""
+  local last_err=""
+  while (( attempt <= verify_attempts )); do
+    local body=""
+    if body="$(curl -fsS --max-time 15 "$health_url" 2>/dev/null)"; then
+      last_body="$body"
+      local check_res=""
+      check_res="$(
+        BODY="$body" EXPECTED_VER="$expected_health_version" ACCEPT_NEW="$accept_new_val" EDGE_ONLY="$edge_only" node --input-type=module -e '
+          let parsed;
+          try { parsed = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:invalid JSON"); process.exit(0); }
+          const ver = typeof parsed?.version === "string" ? parsed.version : "";
+          if (!ver) { process.stdout.write("err:missing version field"); process.exit(0); }
+          if (process.env.EXPECTED_VER && ver !== process.env.EXPECTED_VER) {
+            process.stdout.write(`err:version=${ver} expected=${process.env.EXPECTED_VER}`);
+            process.exit(0);
+          }
+          if (process.env.ACCEPT_NEW === "true" && process.env.EDGE_ONLY !== "1") {
+            const features = Array.isArray(parsed?.features) ? parsed.features : [];
+            if (!features.includes("cloud_conversations")) {
+              process.stdout.write("err:PIKA_CLOUD_CONV_ACCEPT_NEW=true but /api/health features lacks cloud_conversations");
+              process.exit(0);
+            }
+          }
+          process.stdout.write(`ok:${ver}`);
+        '
+      )"
+      if [[ "$check_res" == ok:* ]]; then
+        echo "deploy-edge: verified live /api/health (version=${check_res#ok:})"
+        return 0
+      fi
+      last_err="${check_res#err:}"
+    else
+      last_err="HTTP/network error"
+    fi
+    if (( attempt < verify_attempts )); then
+      echo "deploy-edge: health check attempt ${attempt}/${verify_attempts} (${last_err}), retrying in ${verify_interval_sec}s..."
+      sleep "$verify_interval_sec"
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  die "live /api/health verification failed at ${health_url}: ${last_err} (last body: ${last_body:-<empty>})"
+}
+
+# Helper: verify Edge-aggregated GET /__internal/cloud-conv/auth-status fingerprints match across {edge, conv}.
+verify_cloud_conv_auth_status() {
+  local base_url="$1"
+  local status_url="${base_url%/}/__internal/cloud-conv/auth-status"
+  local primary_secret="${PIKA_CLOUD_CONV_SECRET:-}"
+  local next_secret="${PIKA_CLOUD_CONV_SECRET_NEXT:-}"
+
+  if [[ -z "$primary_secret" && -z "$next_secret" ]]; then
+    return 0
+  fi
+
+  local expected_primary_fp=""
+  if [[ -n "$primary_secret" ]]; then
+    expected_primary_fp="$(secret_fingerprint "$primary_secret")"
+  fi
+
+  echo "deploy-edge: verifying Edge-aggregated auth-status at $status_url"
+  local attempt=1
+  local last_err=""
+  while (( attempt <= verify_attempts )); do
+    local resp_body=""
+    local resp_code=""
+    local ts_ms
+    ts_ms="$(node -e 'process.stdout.write(String(Date.now()))')"
+
+    # Try signing with primary first, falling back to next only on HTTP 401.
+    local signed_ok=0
+    local candidate_key=""
+    local candidate_secret=""
+    for pair in "primary" "next"; do
+      if [[ "$pair" == "primary" ]]; then
+        candidate_key="primary"
+        candidate_secret="$primary_secret"
+      else
+        candidate_key="next"
+        candidate_secret="$next_secret"
+      fi
+      [[ -n "$candidate_secret" ]] || continue
+
+      local sig
+      sig="$(sign_auth_status_hmac "$candidate_secret" "$candidate_key" "$ts_ms" "c2e")"
+      local tmp_auth_body
+      tmp_auth_body="$(mktemp "${TMPDIR:-/tmp}/pika-auth-status.XXXXXX")"
+      local c_rc=0
+      resp_code="$(
+        cat <<EOF | curl -sS --max-time 15 -K - -o "$tmp_auth_body" -w '%{http_code}' "$status_url"
+header = "X-Pika-Cloud-Conv-Proto: 1"
+header = "X-Pika-Cloud-Conv-Key-Id: ${candidate_key}"
+header = "X-Pika-Cloud-Conv-Timestamp: ${ts_ms}"
+header = "X-Pika-Cloud-Conv-Token: ${sig}"
+header = "Accept: application/json"
+EOF
+      )" || c_rc=$?
+      resp_body="$(cat "$tmp_auth_body" 2>/dev/null || true)"
+      rm -f "$tmp_auth_body"
+
+      if (( c_rc != 0 )); then
+        last_err="network error (curl exit ${c_rc})"
+        break
+      fi
+      if [[ "$resp_code" == "200" ]]; then
+        signed_ok=1
+        break
+      elif [[ "$resp_code" == "401" ]]; then
+        last_err="HTTP 401 with key_id=${candidate_key}"
+        continue
+      else
+        last_err="HTTP ${resp_code} (${resp_body:0:160})"
+        break
+      fi
+    done
+
+    if (( signed_ok == 1 )); then
+      local verify_res=""
+      verify_res="$(
+        BODY="$resp_body" EXP_PRIMARY_FP="$expected_primary_fp" node --input-type=module -e '
+          let d;
+          try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:invalid JSON"); process.exit(0); }
+          const ep = d?.edge?.primaryFp ?? null;
+          const cp = d?.conv?.primaryFp ?? null;
+          const ek = d?.edge?.sendKey ?? null;
+          const ck = d?.conv?.sendKey ?? null;
+          if (!ep || !cp) {
+            process.stdout.write(`err:missing primaryFp (edge=${ep}, conv=${cp})`);
+            process.exit(0);
+          }
+          if (ep !== cp) {
+            process.stdout.write(`err:primaryFp mismatch (edge=${ep}, conv=${cp})`);
+            process.exit(0);
+          }
+          if (process.env.EXP_PRIMARY_FP && ep !== process.env.EXP_PRIMARY_FP) {
+            process.stdout.write(`err:live primaryFp=${ep} does not match expected fp=${process.env.EXP_PRIMARY_FP}`);
+            process.exit(0);
+          }
+          if (!ek || !ck || ek !== ck) {
+            process.stdout.write(`err:sendKey mismatch (edge=${ek}, conv=${ck})`);
+            process.exit(0);
+          }
+          process.stdout.write(`ok:primaryFp=${ep} sendKey=${ek}`);
+        '
+      )"
+      if [[ "$verify_res" == ok:* ]]; then
+        echo "deploy-edge: verified auth-status fingerprints match across {edge, conv} (${verify_res#ok:})"
+        return 0
+      fi
+      last_err="${verify_res#err:}"
+    fi
+
+    if (( attempt < verify_attempts )); then
+      echo "deploy-edge: auth-status attempt ${attempt}/${verify_attempts} (${last_err}), retrying in ${verify_interval_sec}s..."
+      sleep "$verify_interval_sec"
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  die "Edge-aggregated auth-status fingerprint verification failed at ${status_url}: ${last_err}"
+}
 
 print_auth_reminder() {
   cat <<'EOF'
@@ -270,11 +874,14 @@ print_auth_reminder() {
 deploy-edge: reminder — configure runtime Worker secrets via Wrangler
 (never store secrets in Terraform state or commit them to git):
   cd workers/pika-edge && wrangler secret put PIKA_AUTH_PASSWORD_HASH
-  # or pass --sync-auth-secret / --sync-turn-secret / --sync-tail-secret
-  # Optional TURN / Tail secrets:
+  # or pass --sync-auth-secret / --sync-turn-secret / --sync-tail-secret / --sync-cloud-conv-secret
+  # Optional TURN / Tail / Cloud Conv secrets:
   #   cd workers/pika-edge && wrangler secret put PIKA_TURN_API_TOKEN
   #   cd workers/pika-edge && wrangler secret put PIKA_TAIL_INGEST_SECRET
   #   cd workers/pika-tail && wrangler secret put PIKA_TAIL_INGEST_SECRET
+  #   cd workers/pika-edge && wrangler secret put PIKA_CLOUD_CONV_SECRET
+  #   cd workers/pika-conv && wrangler secret put PIKA_CLOUD_CONV_SECRET
+  #   (use scripts/rotate-cloud-conv-secret.sh for zero-downtime 3-phase secret rotation)
 EOF
 }
 
@@ -306,7 +913,7 @@ sync_worker_tail_secret() {
     cd "$worker_dir"
     printf '%s' "$PIKA_TAIL_INGEST_SECRET" | "$wrangler_bin" secret put PIKA_TAIL_INGEST_SECRET
   )
-  if (( tail_enabled == 1 )); then
+  if (( tail_enabled == 1 && edge_only == 0 )); then
     echo "deploy-edge: syncing PIKA_TAIL_INGEST_SECRET to workers/pika-tail via $wrangler_bin"
     (
       cd "$tail_worker_dir"
@@ -314,6 +921,25 @@ sync_worker_tail_secret() {
     )
   fi
   echo "deploy-edge: synced PIKA_TAIL_INGEST_SECRET"
+}
+
+sync_worker_cloud_conv_secret() {
+  local send_key="${PIKA_CLOUD_CONV_SEND_KEY:-primary}"
+  echo "deploy-edge: syncing PIKA_CLOUD_CONV_SECRET & PIKA_CLOUD_CONV_SEND_KEY=${send_key} to workers/pika-edge via $wrangler_bin"
+  (
+    cd "$worker_dir"
+    printf '%s' "$PIKA_CLOUD_CONV_SECRET" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SECRET
+    printf '%s' "$send_key" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SEND_KEY
+  )
+  if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
+    echo "deploy-edge: syncing PIKA_CLOUD_CONV_SECRET & PIKA_CLOUD_CONV_SEND_KEY=${send_key} to workers/pika-conv via $wrangler_bin"
+    (
+      cd "$conv_worker_dir"
+      printf '%s' "$PIKA_CLOUD_CONV_SECRET" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SECRET
+      printf '%s' "$send_key" | "$wrangler_bin" secret put PIKA_CLOUD_CONV_SEND_KEY
+    )
+  fi
+  echo "deploy-edge: synced PIKA_CLOUD_CONV_SECRET & PIKA_CLOUD_CONV_SEND_KEY"
 }
 
 sync_requested_secrets() {
@@ -325,6 +951,9 @@ sync_requested_secrets() {
   fi
   if (( sync_tail_secret == 1 )); then
     sync_worker_tail_secret
+  fi
+  if (( sync_cloud_conv_secret == 1 )); then
+    sync_worker_cloud_conv_secret
   fi
   if (( sync_auth_secret == 0 )); then
     print_auth_reminder
@@ -353,36 +982,132 @@ if [[ -n "$(tail -c 1 "$tmp_file")" ]]; then
   printf '\n' >> "$tmp_file"
 fi
 
+edge_worker_name="$("$tf_bin" -chdir="$tf_dir" output -raw worker_name 2>/dev/null || true)"
+if [[ -z "$edge_worker_name" ]]; then
+  edge_worker_name="$(read_toml_string_var "$tmp_file" "name")"
+fi
+tf_custom_domain="$("$tf_bin" -chdir="$tf_dir" output -raw custom_domain_hostname 2>/dev/null || true)"
+tf_workers_dev="$("$tf_bin" -chdir="$tf_dir" output -raw workers_dev 2>/dev/null || echo "false")"
+
 # Check whether the optional pika-tail consumer Worker is enabled in Terraform state.
 tail_enabled=0
 tf_tail_enabled="$("$tf_bin" -chdir="$tf_dir" output -raw enable_tail_worker 2>/dev/null || echo "false")"
 if is_truthy "$tf_tail_enabled"; then
   tail_enabled=1
-  [[ -d "$tail_worker_dir" ]] || die "Tail worker directory not found: $tail_worker_dir"
-  if (( dry_run == 1 )); then
-    tail_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-tail-wrangler-toml.XXXXXX")"
-  else
-    tail_tmp_file="$(mktemp "$tail_worker_dir/.wrangler.toml.tmp.XXXXXX")"
-    chmod 644 "$tail_tmp_file"
+  if (( edge_only == 0 )); then
+    [[ -d "$tail_worker_dir" ]] || die "Tail worker directory not found: $tail_worker_dir"
+    if (( dry_run == 1 )); then
+      tail_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-tail-wrangler-toml.XXXXXX")"
+    else
+      tail_tmp_file="$(mktemp "$tail_worker_dir/.wrangler.toml.tmp.XXXXXX")"
+      chmod 644 "$tail_tmp_file"
+    fi
+    echo "deploy-edge: reading tail_wrangler_toml output via $tf_bin ($tf_dir)"
+    if ! "$tf_bin" -chdir="$tf_dir" output -raw tail_wrangler_toml > "$tail_tmp_file"; then
+      die "failed to read Terraform output 'tail_wrangler_toml' from $tf_dir"
+    fi
+    if [[ ! -s "$tail_tmp_file" ]] || ! grep -q '^name = ' "$tail_tmp_file"; then
+      die "Terraform output 'tail_wrangler_toml' was empty or did not look like a valid wrangler.toml"
+    fi
+    if [[ -n "$(tail -c 1 "$tail_tmp_file")" ]]; then
+      printf '\n' >> "$tail_tmp_file"
+    fi
   fi
-  echo "deploy-edge: reading tail_wrangler_toml output via $tf_bin ($tf_dir)"
-  if ! "$tf_bin" -chdir="$tf_dir" output -raw tail_wrangler_toml > "$tail_tmp_file"; then
-    die "failed to read Terraform output 'tail_wrangler_toml' from $tf_dir"
+fi
+
+# Check whether Cloud Conversations (`workers/pika-conv` + `PIKA_CLOUD_JOBS`) is enabled in Terraform state.
+# Fail loudly if env expects enable_cloud_conv=true or if required Terraform outputs are missing (RFC-010 §4.2.6).
+cloud_conv_enabled=0
+conv_worker_name=""
+cloud_queue_name=""
+cloud_dlq_name=""
+
+tf_cloud_conv_rc=0
+tf_cloud_conv_enabled="$("$tf_bin" -chdir="$tf_dir" output -raw enable_cloud_conv 2>/dev/null)" || tf_cloud_conv_rc=$?
+
+if (( tf_cloud_conv_rc != 0 )); then
+  if is_truthy "${TF_VAR_enable_cloud_conv:-}" || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}"; then
+    die "Terraform output 'enable_cloud_conv' is missing from $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' BEFORE deploying (RFC-010 §4.2.6)"
   fi
-  if [[ ! -s "$tail_tmp_file" ]] || ! grep -q '^name = ' "$tail_tmp_file"; then
-    die "Terraform output 'tail_wrangler_toml' was empty or did not look like a valid wrangler.toml"
+  tf_cloud_conv_enabled="false"
+elif ! is_truthy "$tf_cloud_conv_enabled"; then
+  if is_truthy "${TF_VAR_enable_cloud_conv:-}" || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}"; then
+    die "Terraform output 'enable_cloud_conv' is '${tf_cloud_conv_enabled}' in $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' first (RFC-010 §4.2.6)"
   fi
-  if [[ -n "$(tail -c 1 "$tail_tmp_file")" ]]; then
-    printf '\n' >> "$tail_tmp_file"
+fi
+
+if is_truthy "$tf_cloud_conv_enabled"; then
+  cloud_conv_enabled=1
+
+  conv_worker_name="$("$tf_bin" -chdir="$tf_dir" output -raw conv_worker_name 2>/dev/null || true)"
+  cloud_queue_name="$("$tf_bin" -chdir="$tf_dir" output -raw cloud_queue_name 2>/dev/null || true)"
+  cloud_dlq_name="$("$tf_bin" -chdir="$tf_dir" output -raw cloud_dlq_name 2>/dev/null || true)"
+
+  if [[ -z "$edge_worker_name" ]]; then
+    die "missing required Terraform output 'worker_name' when enable_cloud_conv=true"
+  fi
+  if [[ -z "$conv_worker_name" || "$conv_worker_name" == "null" ]]; then
+    die "missing required Terraform output 'conv_worker_name' when enable_cloud_conv=true (run 'terraform apply' first)"
+  fi
+  if [[ -z "$cloud_queue_name" || "$cloud_queue_name" == "null" ]]; then
+    die "missing required Terraform output 'cloud_queue_name' when enable_cloud_conv=true (run 'terraform apply' first)"
+  fi
+  if [[ -z "$cloud_dlq_name" || "$cloud_dlq_name" == "null" ]]; then
+    die "missing required Terraform output 'cloud_dlq_name' when enable_cloud_conv=true (run 'terraform apply' first)"
+  fi
+
+  if (( edge_only == 0 )); then
+    [[ -d "$conv_worker_dir" ]] || die "Cloud Conversations worker directory not found: $conv_worker_dir"
+    if (( dry_run == 1 )); then
+      conv_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-conv-wrangler-toml.XXXXXX")"
+    else
+      conv_tmp_file="$(mktemp "$conv_worker_dir/.wrangler.toml.tmp.XXXXXX")"
+      chmod 644 "$conv_tmp_file"
+    fi
+    echo "deploy-edge: reading conv_wrangler_toml output via $tf_bin ($tf_dir)"
+    if ! "$tf_bin" -chdir="$tf_dir" output -raw conv_wrangler_toml > "$conv_tmp_file"; then
+      die "failed to read required Terraform output 'conv_wrangler_toml' from $tf_dir when enable_cloud_conv=true (run 'terraform apply' first)"
+    fi
+    if [[ ! -s "$conv_tmp_file" ]] || ! grep -q '^name = ' "$conv_tmp_file" || ! grep -q 'CONVERSATION_DO' "$conv_tmp_file" || ! grep -q 'PIKA_EDGE' "$conv_tmp_file"; then
+      die "Terraform output 'conv_wrangler_toml' was empty or missing required ConversationDO/PIKA_EDGE bindings"
+    fi
+    if [[ -n "$(tail -c 1 "$conv_tmp_file")" ]]; then
+      printf '\n' >> "$conv_tmp_file"
+    fi
+
+    # Forward-only @earendil-works/pi-durable downgrade guard (RFC-010 §4.2.1 & §5).
+    local_pi_durable_ver="$(read_local_pi_durable_version)"
+    recorded_ver_file="$cloud_conv_state_dir/deployed-pi-durable-version"
+    live_pi_durable_ver="${PIKA_CONV_LIVE_PI_DURABLE_VERSION:-}"
+    if [[ -z "$live_pi_durable_ver" && -f "$recorded_ver_file" ]]; then
+      live_pi_durable_ver="$(tr -d '[:space:]' < "$recorded_ver_file" 2>/dev/null || true)"
+    fi
+    if [[ -n "$local_pi_durable_ver" && -n "$live_pi_durable_ver" ]]; then
+      ver_cmp="$(compare_semver "$local_pi_durable_ver" "$live_pi_durable_ver")"
+      if [[ "$ver_cmp" == "-1" ]]; then
+        if (( allow_conv_downgrade == 0 )); then
+          die "refusing @earendil-works/pi-durable downgrade (${live_pi_durable_ver} -> ${local_pi_durable_ver}): pi-durable storage/document versions are forward-only (COMPATIBILITY.md & RFC-010 §4.2.1). Use '--edge-only' to roll back pika-edge, or pass '--allow-conv-downgrade' ONLY if zero ConversationDO instances opened under ${live_pi_durable_ver}."
+        fi
+        echo "deploy-edge: WARNING: --allow-conv-downgrade enabled for @earendil-works/pi-durable (${live_pi_durable_ver} -> ${local_pi_durable_ver}); permitted ONLY when zero ConversationDO instances opened under the newer version" >&2
+      fi
+    elif (( allow_conv_downgrade == 1 )); then
+      echo "deploy-edge: WARNING: --allow-conv-downgrade enabled; permitted ONLY when zero ConversationDO instances opened under a newer @earendil-works/pi-durable version" >&2
+    fi
   fi
 fi
 
 if (( dry_run == 1 )); then
   byte_count="$(wc -c < "$tmp_file" | tr -d '[:space:]')"
   echo "deploy-edge: [dry-run] verified wrangler_toml output ($byte_count bytes); would atomically write $wrangler_toml"
-  if (( tail_enabled == 1 )); then
+  if (( tail_enabled == 1 && edge_only == 0 )); then
     tail_byte_count="$(wc -c < "$tail_tmp_file" | tr -d '[:space:]')"
     echo "deploy-edge: [dry-run] verified tail_wrangler_toml output ($tail_byte_count bytes); would atomically write $tail_wrangler_toml"
+  fi
+  if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
+    conv_byte_count="$(wc -c < "$conv_tmp_file" | tr -d '[:space:]')"
+    echo "deploy-edge: [dry-run] verified conv_wrangler_toml output ($conv_byte_count bytes, worker=$conv_worker_name, queue=$cloud_queue_name, dlq=$cloud_dlq_name); would atomically write $conv_wrangler_toml"
+  elif (( edge_only == 1 )); then
+    echo "deploy-edge: [dry-run] --edge-only set; leaving workers/pika-conv untouched"
   fi
   if (( sync_only == 0 )); then
     if (( skip_web_build == 0 )); then
@@ -390,8 +1115,18 @@ if (( dry_run == 1 )); then
     else
       echo "deploy-edge: [dry-run] skipping web UI build (--skip-web-build)"
     fi
-    if (( tail_enabled == 1 )); then
-      echo "deploy-edge: [dry-run] would run in $tail_worker_dir: $wrangler_bin deploy"
+    if (( edge_only == 1 )); then
+      echo "deploy-edge: [dry-run] --edge-only rollback mode: would deploy ONLY $worker_dir"
+    else
+      if (( cloud_conv_enabled == 1 )); then
+        echo "deploy-edge: [dry-run] would probe Edge Worker '$edge_worker_name' existence via Cloudflare REST API (${cf_api_base}/accounts/<id>/workers/scripts/${edge_worker_name}) for conditional E0 bootstrap"
+      fi
+      if (( tail_enabled == 1 )); then
+        echo "deploy-edge: [dry-run] would run in $tail_worker_dir: $wrangler_bin deploy"
+      fi
+      if (( cloud_conv_enabled == 1 )); then
+        echo "deploy-edge: [dry-run] would run in $conv_worker_dir: $wrangler_bin deploy"
+      fi
     fi
     if (( ${#wrangler_args[@]} > 0 )); then
       echo "deploy-edge: [dry-run] would run in $worker_dir: $wrangler_bin deploy ${wrangler_args[*]}"
@@ -408,10 +1143,17 @@ if (( dry_run == 1 )); then
     echo "deploy-edge: [dry-run] would sync PIKA_TURN_API_TOKEN to workers/pika-edge via $wrangler_bin secret put (from stdin)"
   fi
   if (( sync_tail_secret == 1 )); then
-    if (( tail_enabled == 1 )); then
+    if (( tail_enabled == 1 && edge_only == 0 )); then
       echo "deploy-edge: [dry-run] would sync PIKA_TAIL_INGEST_SECRET to workers/pika-edge and workers/pika-tail via $wrangler_bin secret put (from stdin)"
     else
       echo "deploy-edge: [dry-run] would sync PIKA_TAIL_INGEST_SECRET to workers/pika-edge via $wrangler_bin secret put (from stdin)"
+    fi
+  fi
+  if (( sync_cloud_conv_secret == 1 )); then
+    if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
+      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge and workers/pika-conv via $wrangler_bin secret put (from stdin)"
+    else
+      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge via $wrangler_bin secret put (from stdin)"
     fi
   fi
   if (( sync_auth_secret == 0 )); then
@@ -424,10 +1166,16 @@ mv -f "$tmp_file" "$wrangler_toml"
 tmp_file=""
 echo "deploy-edge: synced $wrangler_toml"
 
-if (( tail_enabled == 1 )); then
+if (( tail_enabled == 1 && edge_only == 0 )); then
   mv -f "$tail_tmp_file" "$tail_wrangler_toml"
   tail_tmp_file=""
   echo "deploy-edge: synced $tail_wrangler_toml"
+fi
+
+if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
+  mv -f "$conv_tmp_file" "$conv_wrangler_toml"
+  conv_tmp_file=""
+  echo "deploy-edge: synced $conv_wrangler_toml"
 fi
 
 if (( sync_only == 1 )); then
@@ -446,40 +1194,99 @@ if [[ ! -d "$web_dist_dir" || ! -f "$web_dist_dir/index.html" ]]; then
   die "missing built web assets in $web_dist_dir (run 'pnpm run build:web' or omit --skip-web-build)"
 fi
 
-if (( tail_enabled == 1 )); then
-  echo "deploy-edge: deploying workers/pika-tail via $wrangler_bin"
-  tail_log_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tail-deploy.XXXXXX")"
-  if (
-    cd "$tail_worker_dir"
-    "$wrangler_bin" deploy
-  ) >"$tail_log_tmp" 2>&1; then
-    cat "$tail_log_tmp"
-  else
-    cat "$tail_log_tmp" >&2
-    # First-time bootstrap: `pika-tail` binds `PIKA_EDGE` while `pika-edge` binds `tail_consumers`.
-    # Break the cycle by deploying `pika-edge` once without `tail_consumers`, then `pika-tail`,
-    # then re-deploying `pika-edge` with the full config below.
-    if grep -qE 'code: 10143|was not found' "$tail_log_tmp"; then
-      echo "deploy-edge: target edge Worker does not exist yet; bootstrapping workers/pika-edge without tail_consumers first"
-      bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
-      grep -v '^tail_consumers = ' "$wrangler_toml" > "$bootstrap_toml"
-      (
-        cd "$worker_dir"
-        "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
-      )
-      rm -f "$bootstrap_toml"
-      bootstrap_toml=""
-      echo "deploy-edge: retrying workers/pika-tail deploy via $wrangler_bin"
-      (
-        cd "$tail_worker_dir"
-        "$wrangler_bin" deploy
-      )
-    else
-      exit 1
+if (( edge_only == 1 )); then
+  echo "deploy-edge: --edge-only mode: deploying ONLY workers/pika-edge via $wrangler_bin (leaving workers/pika-conv untouched)"
+  (
+    cd "$worker_dir"
+    "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+  )
+  sync_requested_secrets
+  if (( skip_verify == 0 )); then
+    live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
+    if [[ -n "$live_url" ]]; then
+      verify_live_health "$live_url" "false"
     fi
   fi
-  rm -f "$tail_log_tmp"
-  tail_log_tmp=""
+  exit 0
+fi
+
+# Exact RFC-010 §4.2.6 Deployment DAG when enable_cloud_conv=true:
+# 1. Probe Edge Worker existence strictly via Cloudflare Workers REST API (HTTP 404 + 10007/10090).
+# 2. If missing, deploy no-write E0 bootstrap (without PIKA_CONV / tail_consumers, all PIKA_CLOUD_CONV_*=false).
+# 3. Deploy pika-tail (if enabled).
+# 4. Deploy pika-conv.
+# 5. Deploy full pika-edge.
+did_e0_bootstrap=0
+if (( cloud_conv_enabled == 1 )); then
+  echo "deploy-edge: probing Edge Worker '${edge_worker_name}' via Cloudflare Workers REST API"
+  if probe_cloudflare_worker_exists "${CLOUDFLARE_ACCOUNT_ID:-}" "$edge_worker_name"; then
+    echo "deploy-edge: Edge Worker '${edge_worker_name}' already exists; skipping E0 bootstrap"
+  else
+    echo "deploy-edge: Edge Worker '${edge_worker_name}' not found (404 / 10007|10090); executing no-write E0 bootstrap"
+    bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
+    build_e0_bootstrap_toml "$wrangler_toml" "$bootstrap_toml"
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+    rm -f "$bootstrap_toml"
+    bootstrap_toml=""
+    did_e0_bootstrap=1
+  fi
+fi
+
+if (( tail_enabled == 1 )); then
+  echo "deploy-edge: deploying workers/pika-tail via $wrangler_bin"
+  if (( did_e0_bootstrap == 1 || cloud_conv_enabled == 1 )); then
+    (
+      cd "$tail_worker_dir"
+      "$wrangler_bin" deploy
+    )
+  else
+    tail_log_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tail-deploy.XXXXXX")"
+    if (
+      cd "$tail_worker_dir"
+      "$wrangler_bin" deploy
+    ) >"$tail_log_tmp" 2>&1; then
+      cat "$tail_log_tmp"
+    else
+      cat "$tail_log_tmp" >&2
+      # First-time bootstrap when cloud_conv is disabled: break pika-tail <-> pika-edge cycle.
+      if grep -qE 'code: 10143|was not found' "$tail_log_tmp"; then
+        echo "deploy-edge: target edge Worker does not exist yet; bootstrapping workers/pika-edge without tail_consumers first"
+        bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
+        grep -v '^tail_consumers = ' "$wrangler_toml" > "$bootstrap_toml"
+        (
+          cd "$worker_dir"
+          "$wrangler_bin" deploy -c "$bootstrap_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+        )
+        rm -f "$bootstrap_toml"
+        bootstrap_toml=""
+        echo "deploy-edge: retrying workers/pika-tail deploy via $wrangler_bin"
+        (
+          cd "$tail_worker_dir"
+          "$wrangler_bin" deploy
+        )
+      else
+        exit 1
+      fi
+    fi
+    rm -f "$tail_log_tmp"
+    tail_log_tmp=""
+  fi
+fi
+
+if (( cloud_conv_enabled == 1 )); then
+  echo "deploy-edge: deploying workers/pika-conv via $wrangler_bin"
+  (
+    cd "$conv_worker_dir"
+    "$wrangler_bin" deploy
+  )
+  deployed_pi_durable_ver="$(read_local_pi_durable_version)"
+  if [[ -n "$deployed_pi_durable_ver" ]]; then
+    mkdir -p "$cloud_conv_state_dir" 2>/dev/null || true
+    printf '%s\n' "$deployed_pi_durable_ver" > "$cloud_conv_state_dir/deployed-pi-durable-version" 2>/dev/null || true
+  fi
 fi
 
 echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
@@ -489,3 +1296,14 @@ echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
 )
 
 sync_requested_secrets
+
+if (( skip_verify == 0 )); then
+  live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
+  if [[ -n "$live_url" ]]; then
+    accept_new_rendered="$(read_toml_string_var "$wrangler_toml" "PIKA_CLOUD_CONV_ACCEPT_NEW")"
+    verify_live_health "$live_url" "${accept_new_rendered:-false}"
+    if (( cloud_conv_enabled == 1 )); then
+      verify_cloud_conv_auth_status "$live_url"
+    fi
+  fi
+fi

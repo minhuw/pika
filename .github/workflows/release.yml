@@ -95,6 +95,7 @@ jobs:
               "apps/desktop/package.json",
               "e2e/package.json",
               "workers/pika-tail/package.json",
+              "workers/pika-conv/package.json",
             ];
             for (const file of pkgFiles) {
               const actual = JSON.parse(fs.readFileSync(file, "utf8")).version ?? "<missing>";

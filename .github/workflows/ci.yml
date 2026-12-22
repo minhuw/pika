@@ -127,7 +127,7 @@ jobs:
         run: pnpm run typecheck
 
       - name: Check script syntax
-        run: bash -n scripts/e2e.sh scripts/perf.sh
+        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/rotate-cloud-conv-secret.sh
 
   agent-modules:
     name: Protocol, agent modules & headless gates
@@ -229,3 +229,110 @@ jobs:
 
       - name: Build desktop
         run: pnpm run build:desktop
+
+  pika-conv:
+    name: Cloud Conversations Worker (workers/pika-conv & infra)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TERRAFORM_VERSION: "1.11.4"
+      WRANGLER_VERSION: "4.176.2"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+
+      - name: Install workers/pika-conv dependencies
+        run: pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile
+
+      - name: Typecheck workers/pika-conv
+        run: pnpm --dir workers/pika-conv run typecheck
+
+      - name: Run workers/pika-conv tests
+        run: pnpm --dir workers/pika-conv test
+
+      - name: Install pinned Wrangler (4.176.2)
+        run: npm install --global "wrangler@${WRANGLER_VERSION}"
+
+      - name: Verify production bundle size (< 64 MiB) & zero photon/pi-images
+        working-directory: workers/pika-conv
+        run: |
+          outdir="$(mktemp -d)"
+          metafile="$(mktemp)"
+          trap 'rm -rf "$outdir" "$metafile"' EXIT
+          wrangler deploy --dry-run --outdir "$outdir" --metafile "$metafile"
+          OUTDIR="$outdir" METAFILE="$metafile" node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import zlib from "node:zlib";
+
+            const outdir = process.env.OUTDIR;
+            const metafile = process.env.METAFILE;
+            const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
+            const FORBIDDEN = ["@silvia-odwyer/photon", "@earendil-works/pi-images"];
+
+            let totalRaw = 0;
+            let totalGzip = 0;
+            const walk = (dir) => {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walk(full);
+                } else if (entry.isFile()) {
+                  const buf = fs.readFileSync(full);
+                  totalRaw += buf.byteLength;
+                  totalGzip += zlib.gzipSync(buf).byteLength;
+                  const text = buf.toString("utf8");
+                  for (const banned of FORBIDDEN) {
+                    if (text.includes(banned)) {
+                      throw new Error(`Forbidden reference "${banned}" found in bundle output: ${entry.name}`);
+                    }
+                  }
+                }
+              }
+            };
+            walk(outdir);
+            console.log(`pika-conv bundle: uncompressed=${totalRaw} B (${(totalRaw / (1024 * 1024)).toFixed(2)} MiB), gzip=${totalGzip} B (${(totalGzip / (1024 * 1024)).toFixed(2)} MiB)`);
+            if (totalRaw === 0) throw new Error("Empty wrangler dry-run output directory");
+            if (totalRaw >= MAX_UNCOMPRESSED) {
+              throw new Error(`Uncompressed bundle ${totalRaw} bytes exceeds 64 MiB limit (${MAX_UNCOMPRESSED})`);
+            }
+
+            const meta = JSON.parse(fs.readFileSync(metafile, "utf8"));
+            const inputs = Object.keys(meta.inputs ?? {});
+            const outputImports = Object.values(meta.outputs ?? {}).flatMap((o) =>
+              (o.imports ?? []).map((i) => i.path ?? ""),
+            );
+            for (const item of [...inputs, ...outputImports]) {
+              for (const banned of FORBIDDEN) {
+                if (item.includes(banned)) {
+                  throw new Error(`Forbidden module "${banned}" found in metafile: ${item}`);
+                }
+              }
+            }
+            console.log(`Verified ${inputs.length} metafile inputs contain zero photon/pi-images references.`);
+          '
+
+      - name: Check deploy & rotation script syntax
+        run: bash -n scripts/tf-edge.sh && bash -n scripts/deploy-edge.sh && bash -n scripts/rotate-cloud-conv-secret.sh
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Format & validate Terraform configuration
+        run: |
+          terraform fmt -check -recursive deploy/terraform
+          terraform -chdir=deploy/terraform init -backend=false -input=false
+          terraform -chdir=deploy/terraform validate
+
+      - name: Run cloud-conv infra & rotation offline tests
+        run: |
+          pnpm --filter . install --frozen-lockfile
+          pnpm exec vitest run tests/cloud-conv-infra.test.ts

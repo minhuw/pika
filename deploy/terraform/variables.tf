@@ -280,3 +280,105 @@ variable "tail_worker_name" {
     error_message = "tail_worker_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
   }
 }
+
+variable "enable_cloud_conv" {
+  description = "Provision dedicated PIKA_CLOUD_JOBS queue + DLQ, attach PIKA_CONV Service Binding and 15-minute Cron Trigger to pika-edge, and render workers/pika-conv/wrangler.toml (RFC-010 §4.2.1, §4.2.6)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "conv_worker_name" {
+  description = "Cloudflare Cloud Conversations Worker script name (workers/pika-conv) referenced in the PIKA_CONV Service Binding when enable_cloud_conv is true."
+  type        = string
+  default     = "pika-conv"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.conv_worker_name))
+    error_message = "conv_worker_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "conv_compatibility_date" {
+  description = "Cloudflare Workers runtime compatibility_date written to workers/pika-conv/wrangler.toml."
+  type        = string
+  default     = "2026-10-01"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", var.conv_compatibility_date))
+    error_message = "conv_compatibility_date must be formatted as YYYY-MM-DD."
+  }
+}
+
+variable "conv_max_db_bytes" {
+  description = "Hard ConversationDO SQLite storage admission cutoff in bytes (PIKA_CONV_MAX_DB_BYTES; default 768 MiB = 805306368)."
+  type        = number
+  default     = 805306368
+  nullable    = false
+
+  validation {
+    condition     = var.conv_max_db_bytes >= 1048576 && var.conv_max_db_bytes <= 10000000000 && floor(var.conv_max_db_bytes) == var.conv_max_db_bytes
+    error_message = "conv_max_db_bytes must be an integer between 1048576 (1 MiB) and 10000000000 (10 GB)."
+  }
+}
+
+variable "cloud_queue_name" {
+  description = "Dedicated Cloudflare Queue name bound as PIKA_CLOUD_JOBS for CloudMaintenance repairs and DO purges (separate from PIKA_JOBS)."
+  type        = string
+  default     = "pika-cloud-jobs"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.cloud_queue_name))
+    error_message = "cloud_queue_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "cloud_dlq_name" {
+  description = "Dead-letter Cloudflare Queue name for failed PIKA_CLOUD_JOBS messages."
+  type        = string
+  default     = "pika-cloud-jobs-dlq"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", var.cloud_dlq_name))
+    error_message = "cloud_dlq_name must be 1-63 lowercase letters, digits, or hyphens and cannot start or end with a hyphen."
+  }
+}
+
+variable "pika_cloud_conv_enabled" {
+  description = "PIKA_CLOUD_CONV_ENABLED Worker var (expose Cloud Conversations capability and read/settings/control routes)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "pika_cloud_conv_accept_new" {
+  description = "PIKA_CLOUD_CONV_ACCEPT_NEW Worker var (allow creating new Cloud Conversations and admitting new user messages)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "pika_cloud_conv_pause_exec" {
+  description = "PIKA_CLOUD_CONV_PAUSE_EXEC Worker var (reversibly pause ConversationDO execution via /config 503 cloud_conv_paused)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "pika_cloud_conv_drain_mode" {
+  description = "PIKA_CLOUD_CONV_DRAIN_MODE Worker var (enable read/export/seal/conditional-delete drain mode for decommissioning)."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "pika_cloud_conv_insecure" {
+  description = "PIKA_CLOUD_CONV_INSECURE Worker var (allow Cloud Conversations under AuthMode::None; keep false in production)."
+  type        = bool
+  default     = false
+  nullable    = false
+}

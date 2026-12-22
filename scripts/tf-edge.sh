@@ -40,6 +40,7 @@ Wraps Terraform/OpenTofu for `deploy/terraform`:
     PIKA_CUSTOM_DOMAIN      -> TF_VAR_custom_domain (setting it attaches the custom domain; pass TF_VAR_custom_domain="" to skip during bootstrap)
     PIKA_TURN_KEY_ID        -> TF_VAR_cloudflare_turn_key_id
     PIKA_TAIL_INGEST_SECRET -> TF_VAR_enable_tail_worker=true when non-empty (secret value is never passed to Terraform)
+    PIKA_CLOUD_CONV_ENABLED -> TF_VAR_enable_cloud_conv=true|false (consistent with CI; runtime PIKA_CLOUD_CONV_* vars still default false)
 - For `init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and
   neither `-backend=false` nor `-backend-config` was passed), automatically
   passes R2 `-backend-config` flags (`bucket`, `key`, `endpoints`).
@@ -62,6 +63,7 @@ Environment:
   PIKA_CUSTOM_DOMAIN         Optional custom domain hostname (mapped to TF_VAR_custom_domain; setting it enables custom domain attachment)
   PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (mapped to TF_VAR_cloudflare_turn_key_id)
   PIKA_TAIL_INGEST_SECRET    Optional pika-tail shared secret (sets TF_VAR_enable_tail_worker=true when non-empty; secret never enters Terraform state)
+  PIKA_CLOUD_CONV_ENABLED    Optional boolean enabling Cloud Conversations infra (mapped to TF_VAR_enable_cloud_conv=true|false)
   PIKA_NO_OP, CI             Bypass 1Password when set to 1/true
   PIKA_OP_ENV_FILE           Override default `.env.op` path
 EOF
@@ -206,6 +208,14 @@ fi
 # Enable pika-tail when PIKA_TAIL_INGEST_SECRET is set without passing the secret itself to Terraform.
 if [[ -z "${TF_VAR_enable_tail_worker+x}" && -n "${PIKA_TAIL_INGEST_SECRET-}" ]]; then
   export TF_VAR_enable_tail_worker=true
+fi
+# Wire PIKA_CLOUD_CONV_ENABLED -> TF_VAR_enable_cloud_conv consistently with CI (RFC-010 §4.2.6).
+if [[ -z "${TF_VAR_enable_cloud_conv+x}" && -n "${PIKA_CLOUD_CONV_ENABLED-}" ]]; then
+  if is_truthy "$PIKA_CLOUD_CONV_ENABLED"; then
+    export TF_VAR_enable_cloud_conv=true
+  else
+    export TF_VAR_enable_cloud_conv=false
+  fi
 fi
 
 # For `init`, auto-supply R2 S3 backend config flags when env vars are set

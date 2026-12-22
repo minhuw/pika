@@ -27,6 +27,10 @@ name: Deploy Cloudflare Edge
 #   - CLOUDFLARE_ZONE_ID         Cloudflare Zone ID for `PIKA_CUSTOM_DOMAIN` (Variable or Secret;
 #                                required when `PIKA_CUSTOM_DOMAIN` is set)
 #   - PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (RFC-005 §3.2)
+#   - PIKA_CLOUD_CONV_ENABLED    Optional boolean ('true') provisioning workers/pika-conv +
+#                                PIKA_CLOUD_JOBS queue + 15-min Cron Trigger (RFC-010 §4.2.6)
+#   - PIKA_EDGE_URL              Optional explicit Edge base URL for live /api/health &
+#                                auth-status verification (used when PIKA_CUSTOM_DOMAIN is unset)
 #
 # Optional Runtime Worker Secrets (synced via `deploy-edge.sh` when present; NEVER in Terraform state):
 #   - PIKA_TURN_API_TOKEN        Cloudflare Realtime TURN API token (RFC-005 §3.2)
@@ -42,9 +46,12 @@ on:
   pull_request:
     paths:
       - deploy/terraform/**
+      - scripts/tf-edge.sh
       - scripts/deploy-edge.sh
+      - scripts/rotate-cloud-conv-secret.sh
       - workers/pika-edge/wrangler.toml.example
       - workers/pika-tail/**
+      - workers/pika-conv/**
       - .github/workflows/deploy-cloudflare.yml
   workflow_call:
     inputs:
@@ -78,7 +85,7 @@ env:
   TF_DIR: deploy/terraform
   TF_IN_AUTOMATION: "1"
   WORKER_BUILD_VERSION: "0.9.0"
-  WRANGLER_VERSION: "4"
+  WRANGLER_VERSION: "4.176.2"
 
 jobs:
   pr-validate:
@@ -90,7 +97,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Check deploy script syntax
-        run: bash -n scripts/deploy-edge.sh
+        run: bash -n scripts/tf-edge.sh scripts/deploy-edge.sh scripts/rotate-cloud-conv-secret.sh
 
       - uses: hashicorp/setup-terraform@v4
         with:
@@ -134,6 +141,7 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -211,6 +219,7 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -230,6 +239,7 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -310,6 +320,9 @@ jobs:
       - name: Install web dependencies
         run: pnpm --filter @pika/web... install --frozen-lockfile
 
+      - name: Install pika-conv dependencies
+        run: pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile
+
       - name: Initialize Terraform remote R2 state
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -331,6 +344,10 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           PIKA_TURN_API_TOKEN: ${{ secrets.PIKA_TURN_API_TOKEN }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
+          PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED }}
+          PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
+          PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
+          PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
         run: |
           extra_flags=()
           if [[ -n "${PIKA_TURN_API_TOKEN:-}" ]]; then
@@ -342,12 +359,37 @@ jobs:
           ./scripts/deploy-edge.sh --tf-dir "$TF_DIR" "${extra_flags[@]}"
 
       - name: Verify live Worker /api/health version
-        if: vars.PIKA_CUSTOM_DOMAIN != ''
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
         run: |
           expected=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
-          url="https://${PIKA_CUSTOM_DOMAIN}/api/health"
+          base_url=""
+          if [[ -n "${PIKA_EDGE_URL:-}" ]]; then
+            base_url="${PIKA_EDGE_URL%/}"
+          elif [[ -n "${PIKA_CUSTOM_DOMAIN:-}" ]]; then
+            base_url="https://${PIKA_CUSTOM_DOMAIN}"
+          else
+            workers_dev=$(terraform -chdir="$TF_DIR" output -raw workers_dev 2>/dev/null || echo "false")
+            worker_name=$(terraform -chdir="$TF_DIR" output -raw worker_name 2>/dev/null || echo "")
+            if [[ "$workers_dev" == "true" && -n "$worker_name" ]]; then
+              subdomain=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+                "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/subdomain" \
+                | jq -r '.result.subdomain // empty')
+              if [[ -n "$subdomain" ]]; then
+                base_url="https://${worker_name}.${subdomain}.workers.dev"
+              fi
+            fi
+          fi
+          if [[ -z "$base_url" ]]; then
+            echo "::notice::No PIKA_EDGE_URL, PIKA_CUSTOM_DOMAIN, or workers.dev subdomain available; skipping live /api/health version poll."
+            exit 0
+          fi
+          url="${base_url}/api/health"
           echo "Verifying $url reports version $expected..."
           body=""
           for attempt in $(seq 1 15); do
