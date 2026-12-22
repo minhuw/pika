@@ -49,7 +49,7 @@ Layers, outside in:
 | Handshake must finish within | 10 s of `open` (node side) |
 | Max WebSocket text frame (routing JSON, incl. ciphertext) | 1 MiB (`NODE_MAX_FRAME_BYTES = 1,048,576`, advertised in `welcome.limits.maxFrameBytes`; closed with `4400` at server/edge adapters, `1008` in shared backend fallback) |
 | Max record plaintext (one inner message, UTF-8 JSON) | ≤ 1 MiB crypto record ceiling (`LIMITS.maxRecordBytes`); dynamic pre-seal ceiling `maxInnerJsonForFrame(maxFrameBytes)` (`778,122` B ≈ `760 KiB` for `1 MiB` frames; `LIMITS.maxChannelJsonBytes`) and `≤ 700 KiB` producer budget (`producerJsonBudgetForFrame` / `LIMITS.maxProducerJsonBytes`) so base64url + AES-GCM tag + outer routing JSON fit under `1 MiB` |
-| Server outgoing buffer per socket | 16 MiB, else closed with 1008 |
+| Server outgoing buffer per socket | 4 MiB (`DEFAULT_WS_QUEUE_MAX_BYTES = 4,194,304`) and 256 queued frames (`DEFAULT_WS_QUEUE_CAPACITY`) in native `pika-server` (`crates/pika-server/src/ws.rs:21–25`), else closed with `1008` |
 | Records per direction per channel | 2³² (then `rekey_required`: reopen the channel) |
 | Terminal output chunk | ≤ 64 KiB, flushed at least every 16 ms |
 | Terminal input frame | ≤ 64 KiB |
