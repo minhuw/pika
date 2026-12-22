@@ -9,8 +9,8 @@ import { dirname, join } from "node:path";
 export const VERSION = "0.4.1";
 export const BUILD_NUMBER = 5;
 
-/** Compile-time release-freeze gate for RFC-011 LSP support (flipped in Step 4). */
-export const LSP_ENABLED = false;
+/** Compile-time release-freeze gate for RFC-011 LSP support. */
+export const LSP_ENABLED: boolean = true;
 /** Phase 1 LSP watchdogs and process-group teardown are POSIX-only (macOS & Linux). */
 export const LSP_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
 

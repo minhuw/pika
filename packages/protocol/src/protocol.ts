@@ -128,10 +128,10 @@ export type ErrorCode = typeof ERROR_CODES[number];
 
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
- * (`bots`, `browser`, `desktop`, `rtc`) capability flags.
+ * (`bots`, `browser`, `desktop`, `rtc`, `lsp`) capability flags.
  */
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc",
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 

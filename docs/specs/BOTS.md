@@ -5,7 +5,7 @@ Single source of truth for **Pika Bots** across the control plane (`pika-core`, 
 All wire, storage, HTTP, and WebSocket changes are **strictly additive** under `PROTOCOL_VERSION = 1` ([`COMPATIBILITY.md`](../../COMPATIBILITY.md)).
 
 - **Server feature flag:** `/api/health` advertises `"bots"` in `features[]`.
-- **Node capability flag:** `welcome.capabilities` advertises `"bots"` (one of the 7 canonical flags in `CAPABILITIES`).
+- **Node capability flag:** `welcome.capabilities` advertises `"bots"` (one of the 8 canonical flags in `CAPABILITIES`).
 - **Wire types & validators:** [`packages/protocol/src/protocol.ts`](../../packages/protocol/src/protocol.ts).
 
 ---

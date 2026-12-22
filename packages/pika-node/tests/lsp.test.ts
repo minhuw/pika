@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { CAPABILITIES, type NodeMessage } from "@pika/protocol/protocol";
+import { generateIdentity } from "@pika/protocol/crypto";
+import { CAPABILITIES, type NodeMessage, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { Daemon, type Peer } from "../src/daemon.ts";
+import { joinNode } from "../src/join.ts";
 import {
 	assertAllowedLspRoot,
 	buildExemptToolchainRoots,
@@ -19,7 +22,7 @@ import {
 	sha256Hex,
 } from "../src/lsp-framing.ts";
 import { MemoryBudget } from "../src/memory.ts";
-import { LSP_ENABLED, paths, projectCapabilities } from "../src/paths.ts";
+import { LSP_ENABLED, LSP_PLATFORM_SUPPORTED, paths, projectCapabilities } from "../src/paths.ts";
 import { effectiveLspConfig, loadConfig, saveConfig } from "../src/store.ts";
 
 const KiB = 1024;
@@ -399,19 +402,34 @@ async function waitFor<T>(fn: () => T | undefined, timeoutMs = 4_000): Promise<T
 }
 
 describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
-	it("preserves zero boot side effects when LSP_ENABLED is false and projects capabilities cleanly", async () => {
-		expect(LSP_ENABLED).toBe(false);
-		expect(CAPABILITIES).not.toContain("lsp");
+	it("enables LSP by default on POSIX, preserves zero boot side effects when enableLsp is false, and projects welcome/joinNode capabilities cleanly", async () => {
+		expect(LSP_ENABLED).toBe(true);
+		expect(CAPABILITIES).toContain("lsp");
 		expect(projectCapabilities(CAPABILITIES, false)).not.toContain("lsp");
 		expect(projectCapabilities(CAPABILITIES, true)).toContain("lsp");
-		expect(projectCapabilities([...CAPABILITIES, "lsp"], false)).not.toContain("lsp");
 
+		// 1. Default daemon follows `LSP_ENABLED && LSP_PLATFORM_SUPPORTED`
+		const defaultHome = makeTempDir("pika-lsp-default-");
+		const defaultDaemon = new Daemon({ paths: paths(defaultHome) });
+		daemons.push(defaultDaemon);
+		const defaultPeer = makePeer("default-peer");
+		defaultDaemon.addPeer(defaultPeer);
+		const defaultWelcome = defaultPeer.messages[0];
+		expect(defaultWelcome?.type).toBe("welcome");
+		if (defaultWelcome?.type === "welcome") {
+			expect(defaultWelcome.capabilities).toEqual(projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED));
+		}
+		expect(Boolean(defaultDaemon.lsp)).toBe(LSP_ENABLED && LSP_PLATFORM_SUPPORTED);
+		expect(Boolean(defaultDaemon.lspInstaller)).toBe(LSP_ENABLED && LSP_PLATFORM_SUPPORTED);
+
+		// 2. Explicit `enableLsp: false` preserves zero boot side effects and rejects all lsp.* messages
 		const home = makeTempDir("pika-lsp-disabled-");
 		const p = paths(home);
-		const daemon = new Daemon({ paths: p });
+		const daemon = new Daemon({ paths: p, enableLsp: false });
 		daemons.push(daemon);
 
 		expect(daemon.lsp).toBeUndefined();
+		expect(daemon.lspInstaller).toBeUndefined();
 		expect(existsSync(p.toolsLspDir)).toBe(false);
 
 		const peer = makePeer("disabled-peer");
@@ -429,6 +447,37 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 		daemon.handle(peer, { type: "lsp.focus", bindingId: "b1", visible: true });
 		const errMsg = peer.messages.find((m) => m.type === "error");
 		expect(errMsg?.type === "error" && errMsg.code).toBe("unsupported");
+
+		// 3. `joinNode()` projects capabilities cleanly for both default and explicit `enableLsp: false`
+		const adminIdentity = await generateIdentity();
+		const adminPub = toBase64Url(adminIdentity.spki);
+		const adminHash = createHash("sha256").update(adminIdentity.spki).digest("hex");
+		const ticket = `pkt_${"a".repeat(32)}.${adminHash}`;
+		const runJoinProbe = async (enableLsp?: boolean): Promise<string[]> => {
+			let caps: string[] = [];
+			await joinNode({
+				paths: paths(makeTempDir("pika-lsp-join-")),
+				serverUrl: "https://pika.example.com",
+				ticket,
+				...(enableLsp !== undefined ? { enableLsp } : {}),
+				fetchFn: async (_input, init) => {
+					const body = JSON.parse(String(init?.body)) as { capabilities: string[] };
+					caps = body.capabilities;
+					return new Response(
+						JSON.stringify({
+							nodeId: "node-lsp",
+							name: "lsp-host",
+							credential: `pkn_${"b".repeat(43)}`,
+							adminClient: { publicKey: adminPub, label: "Admin" },
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				},
+			});
+			return caps;
+		};
+		expect(await runJoinProbe()).toEqual(projectCapabilities(CAPABILITIES, LSP_ENABLED && LSP_PLATFORM_SUPPORTED));
+		expect(await runJoinProbe(false)).toEqual(projectCapabilities(CAPABILITIES, false));
 	});
 
 	it("enforces LspFrameParser byte boundaries, O(1) stream-skip, idle survival, and dual deadlines", async () => {

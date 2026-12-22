@@ -445,7 +445,7 @@ describe("checkouts", () => {
 		const maxListEnvelopeBytes = Math.ceil((LIMITS.maxListBytes + 256 + 16) * 4 / 3) + 256;
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
-			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc",
+			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
