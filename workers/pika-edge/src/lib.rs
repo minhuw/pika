@@ -1,16 +1,17 @@
 pub use pika_backend::routing::{
-    MODEL_CATALOG_PATH, ResolvedRoute, RouteError, is_internal_route, is_model_catalog_route,
-    is_tail_ingest_route, resolve_worker_request,
+    MODEL_CATALOG_PATH, ResolvedRoute, RouteError, is_cloud_conv_internal_route, is_internal_route,
+    is_model_catalog_route, is_tail_ingest_route, resolve_worker_request,
 };
 pub use pika_backend::{
-    auth, bots, handlers, jobs, memory, model_catalog, read, routing, split_rpc, telemetry_api, ui,
-    ws_hub,
+    auth, bots, cloud_auth, handlers, jobs, memory, model_catalog, read, routing, split_rpc,
+    telemetry_api, ui, ws_hub,
 };
 
 #[cfg(target_arch = "wasm32")]
 #[global_allocator]
 static ALLOC: pika_core::mem_cap::CapAlloc = pika_core::mem_cap::CapAlloc::new();
 
+pub mod cloud_edge;
 pub mod do_meta;
 pub mod durable_object;
 pub mod platform;
@@ -95,6 +96,17 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     cfg.telemetry_net_usd_enabled = env_bool_default_false(env, "PIKA_TELEMETRY_NET_USD");
     cfg.allowed_uids = env_opt_str(env, "PIKA_ALLOWED_UIDS")
         .and_then(|raw| auth::parse_allowed_uids(&raw));
+    // RFC-010 §4.1.4: 5 orthogonal Cloud Conversation env flags (all defaulting `false`) + live HMAC secrets.
+    cfg.cloud_conv_enabled = env_bool_default_false(env, "PIKA_CLOUD_CONV_ENABLED");
+    cfg.cloud_conv_accept_new = env_bool_default_false(env, "PIKA_CLOUD_CONV_ACCEPT_NEW");
+    cfg.cloud_conv_pause_exec = env_bool_default_false(env, "PIKA_CLOUD_CONV_PAUSE_EXEC");
+    cfg.cloud_conv_drain_mode = env_bool_default_false(env, "PIKA_CLOUD_CONV_DRAIN_MODE");
+    cfg.cloud_conv_insecure = env_bool_default_false(env, "PIKA_CLOUD_CONV_INSECURE");
+    cfg.cloud_conv_secret = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET");
+    cfg.cloud_conv_secret_next = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET_NEXT");
+    cfg.cloud_conv_send_key = cloud_auth::HmacKeyId::from_env_opt(
+        env_opt_str(env, "PIKA_CLOUD_CONV_SEND_KEY").as_deref(),
+    );
     cfg
 }
 
@@ -153,12 +165,12 @@ async fn stream_immutable_asset_passthrough(
     fetcher: &worker::Fetcher,
     cleaned_path: &str,
     is_head: bool,
-    nodes_enabled: bool,
+    csp_enabled: bool,
 ) -> worker::Result<worker::Response> {
     let url = format!("https://assets.local/{cleaned_path}");
     let Some(mut http_resp) = fetch_asset_http_response(fetcher, &url).await else {
         let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        if nodes_enabled {
+        if csp_enabled {
             headers.push((
                 "content-security-policy".to_owned(),
                 ui::CONTENT_SECURITY_POLICY.to_owned(),
@@ -190,7 +202,7 @@ async fn stream_immutable_asset_passthrough(
         let _ = h.set("content-type", &ct);
         let _ = h.set("cache-control", "public, max-age=31536000, immutable");
         let _ = h.set("x-content-type-options", "nosniff");
-        if nodes_enabled {
+        if csp_enabled {
             let _ = h.set("content-security-policy", ui::CONTENT_SECURITY_POLICY);
         }
         return Ok(resp);
@@ -208,7 +220,7 @@ async fn stream_immutable_asset_passthrough(
         http::header::X_CONTENT_TYPE_OPTIONS,
         http::HeaderValue::from_static("nosniff"),
     );
-    if nodes_enabled && let Ok(v) = http::HeaderValue::from_str(ui::CONTENT_SECURITY_POLICY) {
+    if csp_enabled && let Ok(v) = http::HeaderValue::from_str(ui::CONTENT_SECURITY_POLICY) {
         hdrs.insert(http::header::CONTENT_SECURITY_POLICY, v);
     }
     worker::Response::try_from(http_resp)
@@ -260,7 +272,9 @@ mod entrypoints {
 
     use futures_util::StreamExt;
     use pika_backend::{ApiError, DoRpcError};
-    use pika_backend::auth::{AuthMode, check_api_v1_origin_csrf, parse_bearer_token};
+    use pika_backend::auth::{AuthMode, WorkerConfig, check_api_v1_origin_csrf, parse_bearer_token};
+    use pika_backend::cloud_auth::validate_cloud_uid;
+    use pika_backend::handlers::cloud::check_cloud_owner_feature_gate;
     use pika_backend::handlers::{
         HttpResponse, IngestBatchWire, StageLineValidator, ingest_core_err_api, pct_decode,
         resolve_staged_batch,
@@ -297,11 +311,12 @@ mod entrypoints {
         SearchResolveRpcResp, SessionReadPlanReq, SessionReadPlanResp, StreamDeletedReq,
         StreamDeletedResp, StreamingSha256, UpdatesSummaryDto, filter_preflight_headers,
         session_stream_key, worker_execute_compact_splits, worker_execute_flush_hot,
-        worker_execute_seal, worker_execute_search, worker_execute_sweep_gc, worker_prepare_ingest,
+        worker_execute_seal, worker_execute_search, worker_execute_sweep_gc,
+        worker_prepare_ingest_for_caller,
     };
     use pika_backend::telemetry_api::{ServerTimingMetrics, resolve_req_id};
     use pika_core::catalog::{ObjectIntentRow, SegmentRow};
-    use pika_core::ingest::{IngestHeadQuery, IngestPlan};
+    use pika_core::ingest::{CloudIngestCaller, IngestCaller, IngestHeadQuery, IngestPlan};
     use pika_core::mem_cap::{IsolateRole, MemOpClass, current_heap_bytes, wasm_memory_mb};
     use pika_core::object_writer::BufferedObjectWriter;
     use pika_core::read_pin::{
@@ -333,8 +348,8 @@ mod entrypoints {
     use crate::zstd_codec::StructuredZstdCodec;
     use crate::{
         HEADER_EXPLICIT_MOUNT, HEADER_INTERNAL_JOB, HEADER_PIKA_UID, HEADER_REQ_ID,
-        INTERNAL_JOB_HEADER_VALUE, WorkerAssetsBackend, is_internal_route,
-        is_tail_ingest_route, resolve_worker_request, worker_config_from_env,
+        INTERNAL_JOB_HEADER_VALUE, WorkerAssetsBackend, is_cloud_conv_internal_route,
+        is_internal_route, is_tail_ingest_route, resolve_worker_request, worker_config_from_env,
     };
 
     thread_local! {
@@ -1418,11 +1433,16 @@ mod entrypoints {
         Ok(merged)
     }
 
-    async fn handle_edge_ingest_batch(
+    enum EdgeIngestCaller {
+        Node(AuthNodeResp),
+        Cloud(CloudIngestCaller),
+    }
+
+    async fn handle_edge_ingest_batch_for_caller(
         mut req: Request,
         env: &Env,
         stub: &Stub,
-        node: AuthNodeResp,
+        caller: EdgeIngestCaller,
         uid: &str,
         req_id: &str,
     ) -> Result<Response> {
@@ -1470,14 +1490,14 @@ mod entrypoints {
                 raw_body.extend_from_slice(&part);
             }
         }
-        if let Some(dec) = gzip_dec {
-            if let Err(e) = dec.finish_drain(|d| {
+        if let Some(dec) = gzip_dec
+            && let Err(e) = dec.finish_drain(|d| {
                 raw_body.extend_from_slice(d);
                 Ok(())
-            }) {
-                let (st, code) = decode_gzip_err(e);
-                return json_err(st, req_id, code);
-            }
+            })
+        {
+            let (st, code) = decode_gzip_err(e);
+            return json_err(st, req_id, code);
         }
 
         let Ok(wire) = serde_json::from_slice::<IngestBatchWire>(&raw_body) else {
@@ -1513,17 +1533,22 @@ mod entrypoints {
                 Err(api) => return api_err_response(api, req_id),
             };
 
-        // Stage 2: run sans-I/O by-value execute_ingest against R2 outside PikaDO, registering
-        // intents via fail-closed async EdgeIntentSink BEFORE every R2 upload.
+        // Stage 2: run sans-I/O by-value execute_ingest against R2 outside PikaDO, passing
+        // `IngestCaller` symmetrically through BOTH prepare and commit (`RFC-010` §4.1.2).
         let intent_sink = EdgeIntentSink {
             stub,
             uid,
             req_id,
             max_resp_bytes: 16 * 1024,
         };
-        let prepared = match worker_prepare_ingest(
+        let core_caller = match &caller {
+            EdgeIngestCaller::Node(_) => IngestCaller::PhysicalNode,
+            EdgeIngestCaller::Cloud(c) => IngestCaller::CloudConv(c.clone()),
+        };
+        let prepared = match worker_prepare_ingest_for_caller(
             &engine_cfg,
             uid,
+            &core_caller,
             &plan,
             &objs,
             &codec,
@@ -1552,13 +1577,21 @@ mod entrypoints {
             Err(e) => return edge_ingest_core_err(&e, req_id),
         };
 
-        let commit_rpc = CommitBatchRpc::from_prepared(
-            uid.to_owned(),
-            node.node_id,
-            node.name,
-            Some(req_id.to_owned()),
-            prepared,
-        );
+        let commit_rpc = match caller {
+            EdgeIngestCaller::Node(node) => CommitBatchRpc::from_prepared(
+                uid.to_owned(),
+                node.node_id,
+                node.name,
+                Some(req_id.to_owned()),
+                prepared,
+            ),
+            EdgeIngestCaller::Cloud(cloud_caller) => CommitBatchRpc::from_cloud_prepared(
+                uid.to_owned(),
+                cloud_caller,
+                Some(req_id.to_owned()),
+                prepared,
+            ),
+        };
         match call_do_rpc::<_, CommitBatchRpcResp>(
             stub,
             uid,
@@ -1580,6 +1613,28 @@ mod entrypoints {
             ),
             Ok(CommitBatchRpcResp::Reprepare) => api_err_response(
                 ApiError::new(409, "reprepare").with_details(json!({ "retryable": true })),
+                req_id,
+            ),
+            Ok(CommitBatchRpcResp::ConversationDeleted {
+                conversation_id,
+                init_nonce,
+            }) => crate::cloud_edge::wasm::api_err_resp(
+                ApiError::new(410, "conversation_deleted").with_details(json!({
+                    "conversationId": conversation_id,
+                    "initNonce": init_nonce,
+                })),
+                req_id,
+            ),
+            Ok(CommitBatchRpcResp::StaleArchiveEpoch { message }) => api_err_response(
+                ApiError::new(409, "stale_archive_epoch").with_message(message),
+                req_id,
+            ),
+            Ok(CommitBatchRpcResp::ConversationSealed { message }) => api_err_response(
+                ApiError::new(409, "conversation_sealed").with_message(message),
+                req_id,
+            ),
+            Ok(CommitBatchRpcResp::Forbidden { message }) => api_err_response(
+                ApiError::new(403, "forbidden").with_message(message),
                 req_id,
             ),
             Err(err) => do_rpc_err_response(&err, req_id),
@@ -2498,6 +2553,74 @@ mod entrypoints {
         Ok((forward_headers, pairs))
     }
 
+    /// Unified Stage-2 Owner authentication + `AuthMode::None` Cloud gate + Origin/Referer/Sec-Fetch-Site
+    /// CSRF check shared across ALL EdgeWorker pre-dispatched Owner routes (`model-catalog`, bulk
+    /// Owner reads, and `/api/v1/cloud/*`; `RFC-010` §4.1.4 #1 & #2).
+    #[allow(clippy::too_many_arguments)]
+    async fn authenticate_edge_owner_and_csrf(
+        req: &Request,
+        env: &Env,
+        stub_opt: Option<&Stub>,
+        cfg: &WorkerConfig,
+        uid: &str,
+        method_str: &str,
+        host_hdr: Option<&str>,
+        is_https: bool,
+        req_id: &str,
+        require_cloud_auth_mode: bool,
+    ) -> Result<Option<Response>> {
+        let auth_hdr = req.headers().get("authorization")?;
+        let bearer_opt = parse_bearer_token(auth_hdr.as_deref());
+        if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
+            return Ok(Some(json_err(403, req_id, "forbidden")?));
+        }
+        let uses_bearer = bearer_opt.is_some();
+        if require_cloud_auth_mode
+            && cfg.auth_mode == AuthMode::None
+            && !uses_bearer
+            && !cfg.cloud_conv_insecure
+        {
+            return Ok(Some(api_err_response(
+                ApiError::new(403, "cloud_conv_auth_required")
+                    .with_message("Cloud conversations require authentication (or PIKA_CLOUD_CONV_INSECURE=true)"),
+                req_id,
+            )?));
+        }
+        if cfg.auth_mode == AuthMode::Password || uses_bearer {
+            let owned_stub;
+            let stub_ref = match stub_opt {
+                Some(s) => s,
+                None => {
+                    owned_stub = env.durable_object("PIKA_DO")?.get_by_name(uid)?;
+                    &owned_stub
+                }
+            };
+            if let Err(err) = auth_owner_rpc(
+                stub_ref,
+                uid,
+                req_id,
+                auth_hdr,
+                req.headers().get("cookie")?,
+            )
+            .await
+            {
+                return Ok(Some(do_rpc_err_response(&err, req_id)?));
+            }
+        }
+        if let Err(e) = check_api_v1_origin_csrf(
+            method_str,
+            req.headers().get("origin")?.as_deref(),
+            req.headers().get("referer")?.as_deref(),
+            req.headers().get("sec-fetch-site")?.as_deref(),
+            host_hdr,
+            is_https,
+            uses_bearer,
+        ) {
+            return Ok(Some(api_err_response(ApiError::from(e), req_id)?));
+        }
+        Ok(None)
+    }
+
     #[event(fetch)]
     pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         let cfg = worker_config_from_env(&env);
@@ -2512,8 +2635,52 @@ mod entrypoints {
             Err(e) => return api_err_response(ApiError::from(e), &req_id),
         };
 
-        if is_internal_route(&resolved.rel_path) && !is_tail_ingest_route(&resolved.rel_path) {
+        if is_internal_route(&resolved.rel_path)
+            && !is_tail_ingest_route(&resolved.rel_path)
+            && !is_cloud_conv_internal_route(&resolved.rel_path)
+        {
             return json_err(404, &req_id, "not_found");
+        }
+
+        // Handle the exact 6 `/__internal/cloud-conv/*` callbacks BEFORE tenant allowlist / PikaDO
+        // opening so dynamic HMAC `401` triggers ZERO PikaDO calls and `auth-status` works with `uid=""`.
+        if is_cloud_conv_internal_route(&resolved.rel_path) {
+            let matched = match match_route(&resolved.rel_path) {
+                RouteMatch::Matched(m) => m,
+                _ => return json_err(404, &req_id, "not_found"),
+            };
+            return match crate::cloud_edge::wasm::handle_edge_cloud_internal_route(
+                &mut req, &env, &cfg, &resolved, &matched, &query, &req_id,
+            )
+            .await?
+            {
+                crate::cloud_edge::wasm::CloudInternalDispatchOutcome::Responded(resp) => Ok(resp),
+                crate::cloud_edge::wasm::CloudInternalDispatchOutcome::DelegateStageLine { uid } => {
+                    let stub = env.durable_object("PIKA_DO")?.get_by_name(&uid)?;
+                    handle_edge_stage_line(req, &env, &stub, &uid, &req_id).await
+                }
+                crate::cloud_edge::wasm::CloudInternalDispatchOutcome::DelegateIngestBatch {
+                    uid,
+                    conversation_id,
+                    session_id,
+                    archive_epoch,
+                } => {
+                    let stub = env.durable_object("PIKA_DO")?.get_by_name(&uid)?;
+                    handle_edge_ingest_batch_for_caller(
+                        req,
+                        &env,
+                        &stub,
+                        EdgeIngestCaller::Cloud(CloudIngestCaller {
+                            conversation_id,
+                            session_id,
+                            archive_epoch,
+                        }),
+                        &uid,
+                        &req_id,
+                    )
+                    .await
+                }
+            };
         }
 
         // Tenant/DO exhaustion guard: reject arbitrary `/u/<uid>/*` BEFORE touching ASSETS or PikaDO.
@@ -2541,7 +2708,7 @@ mod entrypoints {
                             &fetcher,
                             trimmed,
                             req.method() == Method::Head,
-                            cfg.nodes_enabled,
+                            cfg.csp_enabled(),
                         )
                         .await;
                     }
@@ -2558,7 +2725,7 @@ mod entrypoints {
                         &method_str,
                         &resolved.rel_path,
                         &mount_base,
-                        cfg.nodes_enabled,
+                        cfg.csp_enabled(),
                         Some(&prefetched),
                     );
                     return streamed_response(ui_resp.status, ui_resp.headers, ui_resp.body);
@@ -2583,36 +2750,21 @@ mod entrypoints {
 
         // Pre-dispatched route: `/api/v1/model-catalog` (Stage 2 auth+CSRF -> Stage 3 -> Stage 4).
         if matched.id == RouteId::OwnerModelCatalog {
-            let auth_hdr = req.headers().get("authorization")?;
-            let bearer_opt = parse_bearer_token(auth_hdr.as_deref());
-            if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
-                return json_err(403, &req_id, "forbidden");
-            }
-            let uses_bearer = bearer_opt.is_some();
-            if cfg.auth_mode == AuthMode::Password || uses_bearer {
-                let stub = env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?;
-                if let Err(err) = auth_owner_rpc(
-                    &stub,
-                    &resolved.uid,
-                    &req_id,
-                    auth_hdr,
-                    req.headers().get("cookie")?,
-                )
-                .await
-                {
-                    return do_rpc_err_response(&err, &req_id);
-                }
-            }
-            if let Err(e) = check_api_v1_origin_csrf(
+            if let Some(resp) = authenticate_edge_owner_and_csrf(
+                &req,
+                &env,
+                None,
+                &cfg,
+                &resolved.uid,
                 &method_str,
-                req.headers().get("origin")?.as_deref(),
-                req.headers().get("referer")?.as_deref(),
-                req.headers().get("sec-fetch-site")?.as_deref(),
                 host_hdr.as_deref(),
                 is_https,
-                uses_bearer,
-            ) {
-                return api_err_response(ApiError::from(e), &req_id);
+                &req_id,
+                false,
+            )
+            .await?
+            {
+                return Ok(resp);
             }
             if let Err(resp) = matched.id.validate_stage3(
                 &method_str,
@@ -2627,6 +2779,70 @@ mod entrypoints {
         }
 
         let stub = Rc::new(env.durable_object("PIKA_DO")?.get_by_name(&resolved.uid)?);
+
+        // Pre-dispatched routes: Cloud Conversations (`/api/v1/cloud/*`) orchestrated by EdgeWorker.
+        // (`vault:magpie_cloud`, `cloud-providers`, `cloud-mcp` forward directly to PikaDO control HTTP.)
+        if matches!(
+            matched.id,
+            RouteId::OwnerCloudModels
+                | RouteId::OwnerCloudConversations
+                | RouteId::OwnerCloudConversation
+                | RouteId::OwnerCloudConversationSeal
+                | RouteId::OwnerCloudConversationExport
+                | RouteId::OwnerCloudConversationArchiveRepair
+                | RouteId::OwnerCloudConversationMessages
+                | RouteId::OwnerCloudConversationCommands
+                | RouteId::OwnerCloudConversationEvents
+        ) {
+            if let Err(api) = check_cloud_owner_feature_gate(matched.id, &method_str, &cfg) {
+                return api_err_response(api, &req_id);
+            }
+            if let Some(resp) = authenticate_edge_owner_and_csrf(
+                &req,
+                &env,
+                Some(&stub),
+                &cfg,
+                &resolved.uid,
+                &method_str,
+                host_hdr.as_deref(),
+                is_https,
+                &req_id,
+                true,
+            )
+            .await?
+            {
+                return Ok(resp);
+            }
+            let qp = match matched.id.validate_stage3(
+                &method_str,
+                &matched,
+                &query,
+                req.headers().get("content-type")?.as_deref(),
+                &cfg,
+            ) {
+                Ok(qp) => qp,
+                Err(resp) => return http_resp_to_worker(*resp, &req_id),
+            };
+            if !validate_cloud_uid(&resolved.uid) {
+                return api_err_response(
+                    ApiError::new(400, "unsupported_cloud_uid")
+                        .with_message("Cloud conversations do not support tenant UIDs containing '%'"),
+                    &req_id,
+                );
+            }
+            return crate::cloud_edge::wasm::handle_edge_cloud_owner_route(
+                req,
+                &env,
+                &stub,
+                &cfg,
+                &resolved.uid,
+                &matched,
+                &qp,
+                &query,
+                &req_id,
+            )
+            .await;
+        }
 
         // Pre-dispatched routes: Bulk R2 ingest (`stage-line` & `batch`) run in EdgeWorker.
         if matches!(
@@ -2659,7 +2875,15 @@ mod entrypoints {
                     handle_edge_stage_line(req, &env, &stub, &resolved.uid, &req_id).await
                 }
                 RouteId::NodeIngestBatch => {
-                    handle_edge_ingest_batch(req, &env, &stub, node, &resolved.uid, &req_id).await
+                    handle_edge_ingest_batch_for_caller(
+                        req,
+                        &env,
+                        &stub,
+                        EdgeIngestCaller::Node(node),
+                        &resolved.uid,
+                        &req_id,
+                    )
+                    .await
                 }
                 _ => unreachable!(),
             };
@@ -2690,35 +2914,21 @@ mod entrypoints {
                     }
                 }
                 ReadScope::Owner => {
-                    let auth_hdr = req.headers().get("authorization")?;
-                    let bearer_opt = parse_bearer_token(auth_hdr.as_deref());
-                    if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
-                        return json_err(403, &req_id, "forbidden");
-                    }
-                    let uses_bearer = bearer_opt.is_some();
-                    if cfg.auth_mode == AuthMode::Password || uses_bearer {
-                        if let Err(err) = auth_owner_rpc(
-                            &stub,
-                            &resolved.uid,
-                            &req_id,
-                            auth_hdr,
-                            req.headers().get("cookie")?,
-                        )
-                        .await
-                        {
-                            return do_rpc_err_response(&err, &req_id);
-                        }
-                    }
-                    if let Err(e) = check_api_v1_origin_csrf(
+                    if let Some(resp) = authenticate_edge_owner_and_csrf(
+                        &req,
+                        &env,
+                        Some(&stub),
+                        &cfg,
+                        &resolved.uid,
                         &method_str,
-                        req.headers().get("origin")?.as_deref(),
-                        req.headers().get("referer")?.as_deref(),
-                        req.headers().get("sec-fetch-site")?.as_deref(),
                         host_hdr.as_deref(),
                         is_https,
-                        uses_bearer,
-                    ) {
-                        return api_err_response(ApiError::from(e), &req_id);
+                        &req_id,
+                        false,
+                    )
+                    .await?
+                    {
+                        return Ok(resp);
                     }
                 }
             }
@@ -2838,9 +3048,8 @@ mod entrypoints {
     #[event(queue)]
     pub async fn queue(batch: MessageBatch<JobMessage>, env: Env, _ctx: Context) -> Result<()> {
         let namespace = env.durable_object("PIKA_DO")?;
-        let bucket = env.bucket("PIKA_OBJECTS")?;
         let caps = QUEUE_CAPS.with(Clone::clone);
-        let objs = R2Objects::new(bucket, caps.r2_fetch.clone());
+        let mut r2_objs: Option<R2Objects> = None;
         let engine_cfg = EngineConfig::default();
         let clock = WasmClock;
         let codec = StructuredZstdCodec;
@@ -2854,6 +3063,21 @@ mod entrypoints {
             };
             let req_id = resolve_req_id(job.req_id(), &id_gen);
 
+            // RFC-010 §4.1.3 #5: Branch on `JobMessage::CloudMaintenance` (`PIKA_CLOUD_JOBS`)
+            // strictly BEFORE resolving `env.bucket("PIKA_OBJECTS")` so Cloud repairs/purges have
+            // zero hard R2 dependency and never contend with `PIKA_JOBS`!
+            if matches!(job, JobMessage::CloudMaintenance { .. }) {
+                let stub = namespace.get_by_name(&uid)?;
+                if crate::cloud_edge::wasm::run_cloud_maintenance_job(&env, &stub, &uid, &req_id)
+                    .await
+                {
+                    msg.ack();
+                } else {
+                    msg.retry();
+                }
+                continue;
+            }
+
             // RFC-009 §6.1 4A.2: Acquire `MemPermit` BEFORE calling `/__internal/job-begin` so
             // `MemPoolBusy` retries via `msg.retry()` with 0 DO RPCs and 0 `attempt_count` burn.
             let op_class = match job {
@@ -2861,7 +3085,7 @@ mod entrypoints {
                 JobMessage::FlushHot { .. } => Some(MemOpClass::QueueFlushHot),
                 JobMessage::CompactSplits { .. } => Some(MemOpClass::QueueCompactSplits),
                 JobMessage::SweepGc { .. } => Some(MemOpClass::QueueSweepGc),
-                JobMessage::RepriceChunk { .. } => None,
+                JobMessage::RepriceChunk { .. } | JobMessage::CloudMaintenance { .. } => None,
             };
             let permit = match op_class {
                 Some(op) => match caps.try_acquire(op) {
@@ -2887,6 +3111,24 @@ mod entrypoints {
                 continue;
             };
 
+            if matches!(
+                begin,
+                JobBeginRpcResp::Quarantined { .. }
+                    | JobBeginRpcResp::CompletedInDo { .. }
+                    | JobBeginRpcResp::InFlight { .. }
+            ) {
+                msg.ack();
+                continue;
+            }
+
+            let objs = match r2_objs.as_ref() {
+                Some(o) => o,
+                None => {
+                    let bucket = env.bucket("PIKA_OBJECTS")?;
+                    r2_objs.insert(R2Objects::new(bucket, caps.r2_fetch.clone()))
+                }
+            };
+
             let intent_sink = EdgeIntentSink {
                 stub: &stub,
                 uid: &uid,
@@ -2899,22 +3141,22 @@ mod entrypoints {
             let job_out: CoreResult<Option<JobCommitRpcReq>> = match begin {
                 JobBeginRpcResp::Quarantined { .. }
                 | JobBeginRpcResp::CompletedInDo { .. }
-                | JobBeginRpcResp::InFlight { .. } => {
-                    msg.ack();
-                    continue;
-                }
+                | JobBeginRpcResp::InFlight { .. } => unreachable!(),
                 JobBeginRpcResp::SweepGc {
                     expired_intents,
                     due,
+                    has_more_sweeps,
                     ..
                 } => {
                     let p = permit.as_ref().expect("QueueSweepGc permit acquired");
-                    worker_execute_sweep_gc(&objs, p, expired_intents, due)
+                    worker_execute_sweep_gc(objs, p, expired_intents, due)
                         .await
-                        .map(|(_, ids)| {
+                        .map(|out| {
                             Some(JobCommitRpcReq::SweepGc {
                                 uid: uid.clone(),
-                                succeeded_retired_ids: ids,
+                                succeeded_retired_ids: out.succeeded_ids,
+                                failed_retired_ids: out.failed_ids,
+                                has_more_sweeps: has_more_sweeps || out.has_more,
                             })
                         })
                 }
@@ -2933,7 +3175,7 @@ mod entrypoints {
                         &engine_cfg,
                         &uid,
                         &plan,
-                        &objs,
+                        objs,
                         &codec,
                         &clock,
                         &id_gen,
@@ -2950,7 +3192,7 @@ mod entrypoints {
                         &engine_cfg,
                         &uid,
                         &plan,
-                        &objs,
+                        objs,
                         &codec,
                         &clock,
                         &id_gen,
@@ -3003,7 +3245,7 @@ mod entrypoints {
                             &engine_cfg,
                             &uid,
                             &plan,
-                            &objs,
+                            objs,
                             &codec,
                             &clock,
                             &id_gen,
@@ -3076,6 +3318,17 @@ mod entrypoints {
             }
         }
         Ok(())
+    }
+
+    /// 15-min Cron Trigger reconciling pending Cloud maintenance alarms across up to 64 active
+    /// tenants tracked under `cloud-active-tenants/` (`RFC-010` §4.1.3 item 7).
+    #[event(scheduled)]
+    pub async fn scheduled(
+        _event: worker::ScheduledEvent,
+        env: Env,
+        _ctx: worker::ScheduleContext,
+    ) {
+        let _ = crate::cloud_edge::wasm::run_cloud_reconcile_cron(&env).await;
     }
 }
 

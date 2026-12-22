@@ -191,6 +191,23 @@ pub fn map_read_core_error(err: &CoreError) -> ReadError {
             ..ReadError::with_message(503, "storage_inconsistency", msg.clone())
         },
         CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
+        CoreError::Forbidden(msg) => ReadError::with_message(403, "forbidden", msg.clone()),
+        CoreError::StaleArchiveEpoch(msg) => {
+            ReadError::with_message(409, "stale_archive_epoch", msg.clone())
+        }
+        CoreError::ConversationSealed(msg) => {
+            ReadError::with_message(409, "conversation_sealed", msg.clone())
+        }
+        CoreError::CloudSessionActive { conversation_id } => ReadError {
+            details: Some(Box::new(
+                serde_json::json!({ "conversationId": conversation_id }),
+            )),
+            ..ReadError::with_message(
+                409,
+                "cloud_session_active",
+                format!("session belongs to active cloud conversation {conversation_id}"),
+            )
+        },
         CoreError::BusySearch(msg) => ReadError {
             status: 503,
             error: "search_busy",
@@ -267,6 +284,23 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
             ..ReadError::with_message(503, "storage_inconsistency", msg.clone())
         },
         CoreError::BadRequest(msg) => ReadError::with_message(400, "bad_request", msg.clone()),
+        CoreError::Forbidden(msg) => ReadError::with_message(403, "forbidden", msg.clone()),
+        CoreError::StaleArchiveEpoch(msg) => {
+            ReadError::with_message(409, "stale_archive_epoch", msg.clone())
+        }
+        CoreError::ConversationSealed(msg) => {
+            ReadError::with_message(409, "conversation_sealed", msg.clone())
+        }
+        CoreError::CloudSessionActive { conversation_id } => ReadError {
+            details: Some(Box::new(
+                serde_json::json!({ "conversationId": conversation_id }),
+            )),
+            ..ReadError::with_message(
+                409,
+                "cloud_session_active",
+                format!("session belongs to active cloud conversation {conversation_id}"),
+            )
+        },
     }
 }
 
@@ -431,6 +465,7 @@ fn acquire_session_pin_with_priced_tx(
 
 pub(crate) fn load_device_names_tx(tx: &dyn MetaRead) -> anyhow::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
+    map.insert(pika_core::CLOUD_NODE_ID.to_owned(), "Cloud".to_owned());
     for r in tx.query("SELECT id, name FROM nodes LIMIT 500", &[])? {
         let id = r.get_str(0)?.to_owned();
         let name = r.get_str(1)?.to_owned();

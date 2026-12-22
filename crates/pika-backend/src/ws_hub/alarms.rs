@@ -70,7 +70,7 @@ pub fn on_alarm_ws_with_ttl<M: Meta>(
                     node_token_hashes.insert(h.clone());
                 }
             }
-            WsKind::NodeBrowser => {
+            WsKind::NodeBrowser | WsKind::CloudBrowser => {
                 if let Some(ref h) = att.owner_token_hash {
                     owner_token_hashes.insert(h.clone());
                 } else if let Some(ref sh) = att.owner_session_hash {
@@ -136,7 +136,7 @@ pub fn on_alarm_ws_with_ttl<M: Meta>(
                         .token_hash
                         .as_deref()
                         .is_some_and(|h| !valid_node_tokens.contains(h)),
-                    WsKind::NodeBrowser => {
+                    WsKind::NodeBrowser | WsKind::CloudBrowser => {
                         if let Some(h) = att.owner_token_hash.as_deref() {
                             !valid_owner_tokens.contains(h)
                         } else if let Some(sh) = att.owner_session_hash.as_deref() {

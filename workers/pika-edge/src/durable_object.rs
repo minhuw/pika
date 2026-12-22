@@ -2,7 +2,7 @@ pub use pika_backend::maintenance::*;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_do {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use pika_backend::ApiError;
     use pika_backend::auth::{
@@ -20,16 +20,28 @@ mod wasm_do {
     };
     use pika_backend::route_table::RouteId;
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq,
-        HerderRunPlanReq, IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects,
-        PreflightRpcReq, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq,
-        ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq,
-        SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin,
-        do_auth_node, do_auth_owner, do_commit_batch, do_compact_tombstones_page,
-        do_herder_run_doc, do_herder_run_page, do_herder_run_plan, do_ingest_heads_budgeted,
-        do_job_begin, do_job_commit, do_preflight, do_read_pin_page, do_read_sealed_fallback,
-        do_read_tail_chunk, do_register_intents, do_search_plan_budgeted, do_search_resolve,
-        do_session_read_plan, do_stream_deleted,
+        AuthNodeReq, AuthOwnerReq, CloudConvAccessRpcReq, CloudConvActivateRpcReq,
+        CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
+        CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq, CloudConvMetaRpcReq,
+        CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq, CloudConvRepairCompleteRpcReq,
+        CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq,
+        CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq,
+        CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq, HerderRunPlanReq,
+        IngestHeadsReq, IngestHeadsRpcOutcome, JobCommitRpcReq, NoObjects, PreflightRpcReq,
+        ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq, ReadTailChunkReq,
+        RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq, SearchResolveRpcReq,
+        SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin, do_auth_node, do_auth_owner,
+        do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete,
+        do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create,
+        do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
+        do_cloud_conv_repair_begin, do_cloud_conv_repair_complete, do_cloud_conv_seal,
+        do_cloud_conv_sync_purge_done, do_cloud_magpie_creds, do_cloud_maint_begin,
+        do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_commit_batch,
+        do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
+        do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_preflight, do_read_pin_page,
+        do_read_sealed_fallback, do_read_tail_chunk, do_reconcile_alarm_inspect,
+        do_register_intents, do_search_plan_budgeted, do_search_resolve, do_session_read_plan,
+        do_stream_deleted,
     };
     use pika_backend::telemetry_api::TelemetryState;
     use pika_backend::ws_hub::{
@@ -38,6 +50,7 @@ mod wasm_do {
     };
     use pika_core::catalog;
     use pika_core::mem_cap::IsolateRole;
+    use pika_core::model_catalog::{ModelCatalogResponse, default_model_catalog};
     use pika_core::pricing::PriceTable;
     use pika_core::traits::{Clock, CountedMeta, Meta, QueryTagCounters};
     use pika_core::{DEFAULT_UID, EngineConfig, validate_uid};
@@ -59,6 +72,14 @@ mod wasm_do {
     use crate::{
         HEADER_EXPLICIT_MOUNT, HEADER_INTERNAL_JOB, HEADER_PIKA_UID, INTERNAL_JOB_HEADER_VALUE,
     };
+
+    const PRE_TX_ALARM_LEAD_MS: i64 = 30_000;
+    const PRE_ENQUEUE_WATCHDOG_MS: i64 = 120_000;
+
+    fn cached_default_model_catalog() -> &'static ModelCatalogResponse {
+        static CATALOG: OnceLock<ModelCatalogResponse> = OnceLock::new();
+        CATALOG.get_or_init(default_model_catalog)
+    }
 
     struct DoTurnHttpClient;
 
@@ -312,7 +333,18 @@ mod wasm_do {
                 }
                 "/__internal/register-intents" => {
                     let parsed: RegisterIntentsReq = parse_rpc!(&body);
-                    core_rpc(do_register_intents(meta, parsed).map(|()| serde_json::json!({ "ok": true })))
+                    let now_ms = clock.now_ms();
+                    let min_expiry = parsed.intents.iter().map(|i| i.expires_at).min();
+                    // RFC-010 §4.1.3 #1: Pre-tx alarm arming BEFORE synchronous `meta.tx`.
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let res = do_register_intents(meta, parsed);
+                    if res.is_ok()
+                        && let Some(exp) = min_expiry
+                    {
+                        self.schedule_alarm_at(exp).await?;
+                    }
+                    core_rpc(res.map(|()| serde_json::json!({ "ok": true })))
                 }
                 "/__internal/ingest-heads" => {
                     let parsed: IngestHeadsReq = parse_rpc!(&body);
@@ -489,6 +521,183 @@ mod wasm_do {
                         }
                         Err(e) => api_err_response(ApiError::from_core_for_do_rpc(&e)),
                     }
+                }
+                // ============================================================
+                // Cloud Conversations HTTP-200 Typed Envelope RPCs (RFC-010)
+                // ============================================================
+                "/__internal/cloud-magpie-creds" => {
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_cloud_magpie_creds(meta, &worker_cfg, uid);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-create" => {
+                    let parsed: CloudConvCreateRpcReq = parse_rpc!(&body);
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let id_gen = WasmIdGen::default();
+                    let now_ms = clock.now_ms();
+                    // RFC-010 §4.1.3 #1: Pre-tx alarm arming BEFORE synchronous `meta.tx`.
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_create(
+                        meta,
+                        &worker_cfg,
+                        &clock,
+                        &id_gen,
+                        Some(cached_default_model_catalog()),
+                        &parsed,
+                    );
+                    if let Some(CloudConvCreateRpcResp::NeedsInit {
+                        init_deadline_ms, ..
+                    }) = &resp.data
+                    {
+                        self.schedule_alarm_at(*init_deadline_ms).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-activate" => {
+                    let parsed: CloudConvActivateRpcReq = parse_rpc!(&body);
+                    let now_ms = clock.now_ms();
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_activate(meta, &engine_cfg, &clock, &parsed);
+                    if let Some(CloudConvActivateRpcResp::RejectedAndPurgeQueued {
+                        followup_alarm_ms: Some(ts),
+                        ..
+                    }) = &resp.data
+                    {
+                        self.schedule_alarm_at(*ts).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-get" => {
+                    let parsed: CloudConvAccessRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_get(meta, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-list" => {
+                    let parsed: CloudConvListRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_list(meta, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-patch" => {
+                    let parsed: CloudConvPatchRpcReq = parse_rpc!(&body);
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_cloud_conv_patch(
+                        meta,
+                        &worker_cfg,
+                        &clock,
+                        Some(cached_default_model_catalog()),
+                        &parsed,
+                    );
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-seal" => {
+                    let parsed: CloudConvSealRpcReq = parse_rpc!(&body);
+                    let now_ms = clock.now_ms();
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_seal(meta, &clock, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-repair-begin" => {
+                    let parsed: CloudConvRepairBeginRpcReq = parse_rpc!(&body);
+                    let id_gen = WasmIdGen::default();
+                    let now_ms = clock.now_ms();
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_repair_begin(
+                        meta,
+                        &engine_cfg,
+                        &clock,
+                        &id_gen,
+                        &parsed,
+                    );
+                    if let Some(data) = &resp.data {
+                        self.schedule_alarm_at(data.repair_deadline_ms).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-repair-complete" => {
+                    let parsed: CloudConvRepairCompleteRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_repair_complete(meta, &clock, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-delete" => {
+                    let parsed: CloudConvDeleteRpcReq = parse_rpc!(&body);
+                    let now_ms = clock.now_ms();
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_delete(meta, &engine_cfg, &clock, &parsed);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.followup_alarm_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-sync-purge-done" => {
+                    let parsed: CloudConvSyncPurgeDoneRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_sync_purge_done(meta, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-config" => {
+                    let parsed: CloudConvConfigRpcReq = parse_rpc!(&body);
+                    let worker_cfg = crate::worker_config_from_env(&self.env);
+                    let resp = do_cloud_conv_config(
+                        meta,
+                        &worker_cfg,
+                        Some(cached_default_model_catalog()),
+                        &parsed,
+                    );
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-meta" => {
+                    let parsed: CloudConvMetaRpcReq = parse_rpc!(&body);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let resp = do_cloud_conv_meta(meta, &ws_transport, &clock, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-memory-read" => {
+                    let parsed: CloudMemoryReadRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_conv_memory_read(meta, &clock, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-memory-create" => {
+                    let parsed: CloudMemoryCreateRpcReq = parse_rpc!(&body);
+                    let id_gen = WasmIdGen::default();
+                    let resp = do_cloud_conv_memory_create(meta, &clock, &id_gen, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-maint-begin" => {
+                    let parsed: CloudMaintBeginRpcReq = parse_rpc!(&body);
+                    let id_gen = WasmIdGen::default();
+                    let resp =
+                        do_cloud_maint_begin(meta, &engine_cfg, &clock, &id_gen, &parsed);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.lease_alarm_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-maint-commit" => {
+                    let parsed: CloudMaintCommitRpcReq = parse_rpc!(&body);
+                    let resp = do_cloud_maint_commit(meta, &clock, &parsed);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.followup_alarm_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
+                    json_response(200, &resp)
+                }
+                "/__internal/reconcile-alarm" => {
+                    let resp = do_reconcile_alarm_inspect(meta, &clock);
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.next_alarm_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
+                    json_response(200, &resp)
                 }
                 _ => json_err(404, "not_found"),
             }
@@ -760,11 +969,50 @@ mod wasm_do {
                 None
             };
 
-            // RFC-007 §3.2: Pure-SQLite alarm planner (0 R2 calls in DO); enqueues jobs onto PIKA_JOBS.
+            // RFC-007 §3.2 & RFC-010 §4.1.3: Pure-SQLite alarm planner (0 R2 calls in DO);
+            // enqueues R2 jobs onto PIKA_JOBS and cloud maintenance onto PIKA_CLOUD_JOBS.
             let plan = plan_alarm_jobs(&cfg, &counted_meta, now_ms, &uid)
                 .map_err(|e| worker::Error::RustError(format!("alarm plan failed: {e}")))?;
             if plan.alert_over_22h {
                 console_warn!("pika tombstone GC SLA alert (>22h) for uid={uid}");
+            }
+
+            let worker_cfg = crate::worker_config_from_env(&self.env);
+            let cloud_queue = if worker_cfg.cloud_conv_any_active() {
+                self.env.queue("PIKA_CLOUD_JOBS").ok()
+            } else {
+                None
+            };
+
+            // RFC-010 §4.1.3 #2: When `PIKA_CLOUD_JOBS` is absent or Cloud purge is disabled,
+            // execute `SkippedDisabled` deferral (`+300 s`) directly in SQLite so alarm() never spins!
+            let mut defer_next_alarm_ms: Option<i64> = None;
+            let mut cloud_jobs_to_send: Vec<JobMessage> = Vec::new();
+            if !plan.cloud_jobs.is_empty() {
+                if cloud_queue.is_some() {
+                    cloud_jobs_to_send = plan.cloud_jobs.clone();
+                } else {
+                    let defer = do_cloud_maint_defer_disabled(&counted_meta, &clock);
+                    if let Some(d) = defer.data {
+                        defer_next_alarm_ms = Some(d.next_alarm_ms);
+                    }
+                }
+            }
+
+            // RFC-010 §4.1.3 #1: Arm pre-enqueue `120 s` watchdog BEFORE the first `queue.send`
+            // so a crash mid-enqueue recovers automatically.
+            if !plan.jobs.is_empty() || !cloud_jobs_to_send.is_empty() {
+                let watchdog = [
+                    plan.next_alarm_ms,
+                    next_ws_ms,
+                    defer_next_alarm_ms,
+                    Some(now_ms.saturating_add(PRE_ENQUEUE_WATCHDOG_MS)),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or_else(|| now_ms.saturating_add(PRE_ENQUEUE_WATCHDOG_MS));
+                self.schedule_alarm_at(watchdog).await?;
             }
 
             let mut queue_send_failed = false;
@@ -779,9 +1027,18 @@ mod wasm_do {
                     queue_send_failed = true;
                 }
             }
+            if !cloud_jobs_to_send.is_empty()
+                && let Some(ref cqueue) = cloud_queue
+            {
+                for job in &cloud_jobs_to_send {
+                    if cqueue.send(job).await.is_err() {
+                        queue_send_failed = true;
+                    }
+                }
+            }
 
             let retry_ms = queue_send_failed.then(|| now_ms.saturating_add(5_000));
-            let next_combined = [plan.next_alarm_ms, next_ws_ms, retry_ms]
+            let next_combined = [plan.next_alarm_ms, next_ws_ms, defer_next_alarm_ms, retry_ms]
                 .into_iter()
                 .flatten()
                 .min();
@@ -794,6 +1051,7 @@ mod wasm_do {
                 200,
                 &serde_json::json!({
                     "enqueuedJobs": plan.jobs.len(),
+                    "enqueuedCloudJobs": cloud_jobs_to_send.len(),
                     "nextAlarmMs": next_combined,
                     "alertOver22h": plan.alert_over_22h,
                 }),
@@ -816,7 +1074,7 @@ mod wasm_do {
             };
             let trigger = match att.kind {
                 WsKind::Node => "ws_node",
-                WsKind::NodeBrowser => "ws_client",
+                WsKind::NodeBrowser | WsKind::CloudBrowser => "ws_client",
             };
             let text = match message {
                 WebSocketIncomingMessage::String(s) => s,

@@ -58,6 +58,11 @@ pub enum JobMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         req_id: Option<String>,
     },
+    CloudMaintenance {
+        uid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
+    },
 }
 
 impl JobMessage {
@@ -67,7 +72,8 @@ impl JobMessage {
             | Self::FlushHot { uid, .. }
             | Self::CompactSplits { uid, .. }
             | Self::RepriceChunk { uid, .. }
-            | Self::SweepGc { uid, .. } => uid,
+            | Self::SweepGc { uid, .. }
+            | Self::CloudMaintenance { uid, .. } => uid,
         }
     }
 
@@ -77,7 +83,8 @@ impl JobMessage {
             | Self::FlushHot { req_id, .. }
             | Self::CompactSplits { req_id, .. }
             | Self::RepriceChunk { req_id, .. }
-            | Self::SweepGc { req_id, .. } => req_id.as_deref(),
+            | Self::SweepGc { req_id, .. }
+            | Self::CloudMaintenance { req_id, .. } => req_id.as_deref(),
         }
     }
 
@@ -88,6 +95,7 @@ impl JobMessage {
             Self::CompactSplits { .. } => "job:compact_splits",
             Self::RepriceChunk { .. } => "job:reprice_chunk",
             Self::SweepGc { .. } => "job:sweep_gc",
+            Self::CloudMaintenance { .. } => "job:cloud_maintenance",
         }
     }
 
@@ -97,7 +105,8 @@ impl JobMessage {
             | Self::FlushHot { req_id, .. }
             | Self::CompactSplits { req_id, .. }
             | Self::RepriceChunk { req_id, .. }
-            | Self::SweepGc { req_id, .. } => *req_id = next_req_id,
+            | Self::SweepGc { req_id, .. }
+            | Self::CloudMaintenance { req_id, .. } => *req_id = next_req_id,
         }
         self
     }
@@ -122,6 +131,7 @@ pub enum JobRunOutcome {
     CompactSplits(CompactOutcome),
     RepriceChunk(RepriceChunkResult),
     SweepGc(GcStats),
+    CloudMaintenance,
     Quarantined {
         job: String,
         target: String,
@@ -205,12 +215,12 @@ pub(crate) fn begin_job_attempt_tx(
             "compact_splits",
             req_id.as_deref(),
         ),
-        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => {
-            Ok(JobAttemptDecision::Run {
-                attempt: 1,
-                halved: false,
-            })
-        }
+        JobMessage::RepriceChunk { .. }
+        | JobMessage::SweepGc { .. }
+        | JobMessage::CloudMaintenance { .. } => Ok(JobAttemptDecision::Run {
+            attempt: 1,
+            halved: false,
+        }),
     }
 }
 
@@ -224,7 +234,9 @@ pub fn begin_job_attempt<M: Meta>(
 ) -> CoreResult<JobAttemptDecision> {
     if matches!(
         msg,
-        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. }
+        JobMessage::RepriceChunk { .. }
+            | JobMessage::SweepGc { .. }
+            | JobMessage::CloudMaintenance { .. }
     ) {
         return Ok(JobAttemptDecision::Run {
             attempt: 1,
@@ -295,7 +307,9 @@ pub(crate) fn complete_job_attempt_tx(tx: &mut dyn MetaTx, msg: &JobMessage) -> 
             catalog::set_u64_setting(tx, SETTING_COMPACT_QUARANTINED_AT, 0)?;
             Ok(())
         }
-        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => Ok(()),
+        JobMessage::RepriceChunk { .. }
+        | JobMessage::SweepGc { .. }
+        | JobMessage::CloudMaintenance { .. } => Ok(()),
     }
 }
 
@@ -335,7 +349,9 @@ pub(crate) fn decrement_job_attempt_tx(
             }
             Ok(())
         }
-        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. } => Ok(()),
+        JobMessage::RepriceChunk { .. }
+        | JobMessage::SweepGc { .. }
+        | JobMessage::CloudMaintenance { .. } => Ok(()),
     }
 }
 
@@ -343,7 +359,9 @@ pub(crate) fn decrement_job_attempt_tx(
 pub fn complete_job_attempt<M: Meta>(meta: &M, msg: &JobMessage) -> CoreResult<()> {
     if matches!(
         msg,
-        JobMessage::RepriceChunk { .. } | JobMessage::SweepGc { .. }
+        JobMessage::RepriceChunk { .. }
+            | JobMessage::SweepGc { .. }
+            | JobMessage::CloudMaintenance { .. }
     ) {
         return Ok(());
     }
@@ -584,6 +602,7 @@ pub async fn run_job<M: Meta, O: Objects>(
             let stats = sweep_gc(cfg, meta, objs, clock, DEFAULT_GC_BATCH_LIMIT).await?;
             JobRunOutcome::SweepGc(stats)
         }
+        JobMessage::CloudMaintenance { .. } => JobRunOutcome::CloudMaintenance,
     };
 
     complete_job_attempt(meta, msg)?;

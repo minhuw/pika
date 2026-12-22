@@ -2200,3 +2200,197 @@ pub fn handle_revert_batch<M: Meta>(
 
     Ok(json!({ "batch": batch }))
 }
+
+// =========================================================================
+// Cloud Conversation Scoped Memory Helpers (RFC-010 §4.3.3)
+// =========================================================================
+
+/// Maximum number of `user`-scope notes returned by `GET /__internal/cloud-conv/memory`.
+pub const CLOUD_MEMORY_MAX_NOTES: usize = 20;
+/// Maximum total serialized JSON byte size returned by `GET /__internal/cloud-conv/memory`.
+pub const CLOUD_MEMORY_MAX_BYTES: usize = 64 * 1024;
+
+const CLOUD_PROVENANCE: &str = "cloud";
+
+/// Reads `user`-scope memory notes inside an existing transaction (`RFC-010` §4.3.3).
+///
+/// Strictly locked to `scope_key = 'user'` and `deleted_at IS NULL` (never returns any
+/// `project:*` scope notes), bounded to `<= 20` notes AND `<= 64 KiB` total serialized JSON.
+pub fn read_cloud_user_memory_bounded_tx(
+    r: &dyn MetaRead,
+    query: Option<&str>,
+) -> Result<Value, MemoryError> {
+    let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+    let candidates: Vec<MemoryNote> = if let Some(q_str) = trimmed_query {
+        let search_q = MemorySearchQuery {
+            q: q_str,
+            scope_key: None,
+            project_name: None,
+            scope: Some(USER_SCOPE_KEY),
+            category: None,
+            tier: None,
+            limit: Some(CLOUD_MEMORY_MAX_NOTES),
+        };
+        let search_resp = search_memory(r, &search_q).map_err(map_core_err)?;
+        let mut out = Vec::with_capacity(search_resp.notes.len());
+        for note in search_resp.notes {
+            if note.scope.key == USER_SCOPE_KEY && note.deleted_at.is_none() {
+                out.push(note);
+            }
+        }
+        out
+    } else {
+        let mut notes = live_notes(r, USER_SCOPE_KEY).map_err(MemoryError::from_err)?;
+        // Prioritize pinned notes first, then most recently updated.
+        notes.sort_by(|a, b| {
+            let a_pinned = a.tier != PINNED;
+            let b_pinned = b.tier != PINNED;
+            (a_pinned, std::cmp::Reverse(a.updated_at), &a.id).cmp(&(
+                b_pinned,
+                std::cmp::Reverse(b.updated_at),
+                &b.id,
+            ))
+        });
+        notes
+    };
+
+    let mut selected: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    // Account for envelope overhead: `{"scope":"user","notes":[...],"truncated":true}`
+    let base_overhead = r#"{"scope":"user","notes":[],"truncated":true}"#.len();
+    let mut approx_bytes = base_overhead;
+
+    for note in candidates {
+        if selected.len() >= CLOUD_MEMORY_MAX_NOTES {
+            truncated = true;
+            break;
+        }
+        let item = json!({
+            "id": note.id,
+            "category": note.category,
+            "tier": note.tier,
+            "title": note.title,
+            "hook": note.hook,
+            "body": note.body,
+            "updatedAt": format_iso_ms(note.updated_at),
+        });
+        let item_bytes = serde_json::to_vec(&item)
+            .map_err(|e| MemoryError::from_err(e.into()))?
+            .len();
+        let extra = item_bytes + usize::from(!selected.is_empty());
+        if approx_bytes + extra > CLOUD_MEMORY_MAX_BYTES {
+            if selected.is_empty() {
+                // Single note exceeds 64 KiB: cut its body cleanly so at least one item fits.
+                let fixed_item = json!({
+                    "id": note.id,
+                    "category": note.category,
+                    "tier": note.tier,
+                    "title": note.title,
+                    "hook": note.hook,
+                    "body": "",
+                    "updatedAt": format_iso_ms(note.updated_at),
+                });
+                let fixed_len = serde_json::to_vec(&fixed_item)
+                    .map_err(|e| MemoryError::from_err(e.into()))?
+                    .len();
+                let budget = CLOUD_MEMORY_MAX_BYTES.saturating_sub(base_overhead + fixed_len + 64);
+                // Conservative UTF-8 + JSON escaping headroom (worst-case ~2x for typical text; verify below).
+                let mut body_limit = budget / 2;
+                loop {
+                    let cut_body = scrub_cut_text(util::cut_bytes(&note.body, body_limit));
+                    let candidate = json!({
+                        "id": note.id,
+                        "category": note.category,
+                        "tier": note.tier,
+                        "title": note.title,
+                        "hook": note.hook,
+                        "body": cut_body,
+                        "updatedAt": format_iso_ms(note.updated_at),
+                    });
+                    let env_val = json!({
+                        "scope": USER_SCOPE_KEY,
+                        "notes": [&candidate],
+                        "truncated": true,
+                    });
+                    let total_len = serde_json::to_vec(&env_val)
+                        .map_err(|e| MemoryError::from_err(e.into()))?
+                        .len();
+                    if total_len <= CLOUD_MEMORY_MAX_BYTES || body_limit == 0 {
+                        if total_len <= CLOUD_MEMORY_MAX_BYTES {
+                            selected.push(candidate);
+                        }
+                        break;
+                    }
+                    body_limit /= 2;
+                }
+            }
+            truncated = true;
+            break;
+        }
+        approx_bytes += extra;
+        selected.push(item);
+    }
+
+    Ok(json!({
+        "scope": USER_SCOPE_KEY,
+        "notes": selected,
+        "truncated": truncated,
+    }))
+}
+
+/// Creates a brand-new `user`-scope `archival` memory note from a Cloud Conversation inside an
+/// existing transaction (`RFC-010` §4.3.3).
+///
+/// Strictly create-only: `scope = "user"`, `tier = "archival"`, `provenance = "cloud"`,
+/// `node_id = CLOUD_NODE_ID`. Caller MUST enforce the `cloud_memory_saves` dedup, hourly rate
+/// limit, `MAX_CLOUD_ARCHIVAL_NOTES` cap, and `private_memory` latch in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn create_cloud_archival_note_tx(
+    tx: &mut dyn MetaTx,
+    id_gen: &dyn IdGen,
+    now_ms: i64,
+    session_id: &str,
+    category: Option<&str>,
+    title: &str,
+    hook: Option<&str>,
+    body: &str,
+) -> Result<MemoryNote, MemoryError> {
+    let eff_category = category
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(USER_SCOPE_KEY);
+    let fallback_hook: String;
+    let eff_hook = match hook.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => h,
+        None => {
+            let cleaned = one_line(&scrubbed(title, true));
+            fallback_hook = cleaned.chars().take(MAX_HOOK).collect();
+            &fallback_hook
+        }
+    };
+
+    let fields = validate_fields(eff_category, Some(ARCHIVAL), title, eff_hook, body)?;
+    let validated_session_id = validate_session_id(Some(session_id))?;
+
+    let target = stored_scope(tx, MemoryScope::user()).map_err(MemoryError::from_err)?;
+    let before_archival = archival_count(tx, USER_SCOPE_KEY).map_err(MemoryError::from_err)?;
+    if before_archival >= MAX_ARCHIVAL_NOTES_PER_SCOPE {
+        return Err(MemoryError::from_api(
+            ApiError::new(422, "archival_limit_reached").with_message(format!(
+                "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope)"
+            )),
+        ));
+    }
+
+    let author = Author {
+        device: Some(catalog::CLOUD_NODE_ID),
+        session_id: validated_session_id,
+        provenance: CLOUD_PROVENANCE,
+        sources: Vec::new(),
+        batch_id: None,
+        reason: Some("cloud_conversation".to_owned()),
+        now: now_ms,
+    };
+
+    put_note(tx, id_gen, target, None, 0, fields, &author).map_err(MemoryError::from_tx)
+}

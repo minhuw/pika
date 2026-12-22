@@ -1,0 +1,2347 @@
+//! Cloud Conversations `PikaDO` `200`-envelope RPC protocol & domain logic (`RFC-010` §4.1–§4.4).
+//!
+//! All new Cloud `PikaDO` RPCs return HTTP `200` with [`CloudDoRpcResult<T>`] so any HTTP `404`
+//! from `PikaDO` unambiguously indicates a missing RPC route during rolling deploy skew (which
+//! `EdgeWorker` translates to `503 cloud_conv_disabled`).
+
+use pika_core::catalog::{
+    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_INIT_DEADLINE_MS,
+    CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState,
+    CloudConversationRow, CloudConversationStatus, CloudDataAccessMode, CloudDisabledDeferOutcome,
+    CloudLifecycleState, CloudListCursor, CloudListOptions, CloudListOrder, CloudMaintenanceBegin,
+    CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback, CloudMetaUpdateOutcome,
+    CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState, CloudSealManifest,
+    CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
+    ExpectedSealedCondition, LatchDataAccessOutcome, MAX_CLOUD_ARCHIVAL_NOTES,
+    PatchCloudConversation, PatchCloudConversationOutcome, SealCloudConversationOutcome,
+};
+use pika_core::model_catalog::ModelCatalogResponse;
+use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly};
+use pika_core::traits::{Clock, IdGen, Meta, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt};
+use pika_core::util::sha256_hex;
+use pika_core::{EngineConfig, sql_params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::api_error::ApiError;
+use crate::auth::WorkerConfig;
+use crate::cloud_auth::{
+    generate_conversation_id, generate_init_nonce, validate_cloud_uid, validate_conversation_id,
+};
+use crate::memory::{create_cloud_archival_note_tx, read_cloud_user_memory_bounded_tx};
+use crate::vault::{
+    CloudDirectProviderPlain, VaultError, resolve_cloud_direct_providers,
+    resolve_cloud_mcp_servers, resolve_magpie_cloud_credentials,
+};
+use crate::ws_hub::{WsTransport, broadcast_cloud_conv_status};
+
+use super::common::json_serialized_len;
+
+/// Hard maximum serialized JSON envelope bytes for `GET /api/v1/cloud/conversations` (`256 KiB`).
+pub const CLOUD_LIST_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Maximum name length for Cloud conversations.
+pub const MAX_CLOUD_CONVERSATION_NAME_CHARS: usize = 120;
+
+/// Maximum language string length for Cloud conversations.
+pub const MAX_CLOUD_LANGUAGE_CHARS: usize = 64;
+
+/// Maximum `Idempotency-Key` / `taskId` length.
+pub const MAX_CLOUD_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+// ============================================================================
+// HTTP-200 Typed RPC Envelope
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDoRpcError {
+    pub status: u16,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Value>>,
+}
+
+impl CloudDoRpcError {
+    pub fn new(status: u16, code: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: None,
+            details: None,
+        }
+    }
+
+    pub fn with_message(mut self, msg: impl Into<String>) -> Self {
+        self.message = Some(msg.into());
+        self
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(Box::new(details));
+        self
+    }
+
+    pub fn from_api(err: ApiError) -> Self {
+        Self {
+            status: err.status,
+            code: err.code,
+            message: (!err.message.is_empty()).then_some(err.message),
+            details: err.details,
+        }
+    }
+
+    pub fn from_vault(err: VaultError) -> Self {
+        let mut out = Self::new(err.status, err.code);
+        if !err.message.is_empty() {
+            out = out.with_message(err.message);
+        }
+        out
+    }
+
+    pub fn into_api(self) -> ApiError {
+        let mut api = ApiError::new(self.status, self.code);
+        if let Some(msg) = self.message {
+            api = api.with_message(msg);
+        }
+        if let Some(details) = self.details {
+            api = api.with_details(*details);
+        }
+        api
+    }
+}
+
+fn option_none<T>() -> Option<T> {
+    None
+}
+
+/// Distinguishes omitted JSON keys (`None`) from explicit JSON `null` (`Some(None)`) on PATCH/meta payloads.
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Always returned with HTTP `200` from `PikaDO` Cloud RPC routes (`RFC-010` §4.1.2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDoRpcResult<T> {
+    pub ok: bool,
+    #[serde(default = "option_none", skip_serializing_if = "Option::is_none")]
+    pub data: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<CloudDoRpcError>,
+}
+
+impl<T> CloudDoRpcResult<T> {
+    pub fn ok(data: T) -> Self {
+        Self {
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub fn err(error: CloudDoRpcError) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(error),
+        }
+    }
+
+    pub fn into_result(self) -> Result<T, ApiError> {
+        if self.ok {
+            self.data.ok_or_else(|| {
+                ApiError::new(500, "internal_error").with_message("missing data in ok DO RPC")
+            })
+        } else {
+            Err(self
+                .error
+                .map(CloudDoRpcError::into_api)
+                .unwrap_or_else(|| ApiError::new(500, "internal_error")))
+        }
+    }
+}
+
+// ============================================================================
+// Shared Domain DTOs & Field Validators
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudToolsConfig {
+    #[serde(default = "default_true")]
+    pub memory: bool,
+    #[serde(default)]
+    pub web: bool,
+    #[serde(default)]
+    pub mcp: bool,
+    #[serde(default)]
+    pub browser: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CloudToolsConfig {
+    fn default() -> Self {
+        Self {
+            memory: true,
+            web: false,
+            mcp: false,
+            browser: false,
+        }
+    }
+}
+
+impl CloudToolsConfig {
+    pub fn parse_json(raw: &str) -> Self {
+        serde_json::from_str::<Self>(raw).unwrap_or_default()
+    }
+
+    pub fn to_json_string(self) -> String {
+        serde_json::to_string(&self).unwrap_or_else(|_| catalog::CLOUD_DEFAULT_TOOLS_JSON.to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudToolsPatch {
+    #[serde(default)]
+    pub memory: Option<bool>,
+    #[serde(default)]
+    pub web: Option<bool>,
+    #[serde(default)]
+    pub mcp: Option<bool>,
+    #[serde(default)]
+    pub browser: Option<bool>,
+}
+
+impl CloudToolsPatch {
+    pub fn apply(self, base: CloudToolsConfig) -> Result<CloudToolsConfig, CloudDoRpcError> {
+        if self.browser == Some(true) {
+            return Err(CloudDoRpcError::new(400, "unsupported_tool")
+                .with_message("browser tool is not supported in cloud conversations"));
+        }
+        Ok(CloudToolsConfig {
+            memory: self.memory.unwrap_or(base.memory),
+            web: self.web.unwrap_or(base.web),
+            mcp: self.mcp.unwrap_or(base.mcp),
+            browser: false,
+        })
+    }
+}
+
+pub fn validate_thinking_level(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if matches!(
+        s,
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    ) {
+        Ok(Some(s.to_owned()))
+    } else {
+        Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message("thinking must be one of off, minimal, low, medium, high, xhigh, max"))
+    }
+}
+
+pub fn validate_service_tier(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if matches!(s, "standard" | "fast" | "flex") {
+        Ok(Some(s.to_owned()))
+    } else {
+        Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message("serviceTier must be one of standard, fast, flex"))
+    }
+}
+
+pub fn normalize_agent_language(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.chars().count() > MAX_CLOUD_LANGUAGE_CHARS || s.chars().any(char::is_control) {
+        return Err(CloudDoRpcError::new(400, "bad_request").with_message(format!(
+            "language must be at most {MAX_CLOUD_LANGUAGE_CHARS} characters without control characters"
+        )));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+pub fn validate_conversation_name(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.chars().count() > MAX_CLOUD_CONVERSATION_NAME_CHARS || s.chars().any(char::is_control) {
+        return Err(CloudDoRpcError::new(400, "bad_request").with_message(format!(
+            "name must be at most {MAX_CLOUD_CONVERSATION_NAME_CHARS} characters without control characters"
+        )));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+pub fn validate_provider_or_model_id(
+    field: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 160 || s.chars().any(char::is_control) {
+        return Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message(format!("{field} is invalid")));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+pub fn validate_idempotency_key(raw: Option<&str>) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > MAX_CLOUD_IDEMPOTENCY_KEY_BYTES || s.bytes().any(|b| !(0x21..=0x7E).contains(&b)) {
+        return Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message("Idempotency-Key must be 1..=128 printable ASCII characters"));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+/// Public HTTP DTO matching `apps/web/src/lib/cloud.ts` `CloudConversationSummary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConversationSummary {
+    pub id: String,
+    pub lifecycle_state: CloudLifecycleState,
+    pub config_revision: i64,
+    pub archive_epoch: i64,
+    pub repair_state: CloudRepairState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_entry_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_entry_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_inbox_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_sha256: Option<String>,
+    pub data_access_mode: CloudDataAccessMode,
+    pub name: Option<String>,
+    pub name_source: CloudNameSource,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub service_tier: Option<String>,
+    pub language: Option<String>,
+    pub tools: CloudToolsConfig,
+    pub session_id: String,
+    pub pinned: bool,
+    pub archived: bool,
+    pub status: CloudConversationStatus,
+    pub last_error: Option<String>,
+    pub archive_state: CloudArchiveState,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub last_turn_at: Option<i64>,
+}
+
+impl CloudConversationSummary {
+    pub fn from_row(row: &CloudConversationRow) -> Self {
+        Self {
+            id: row.id.clone(),
+            lifecycle_state: row.lifecycle_state,
+            config_revision: row.config_revision,
+            archive_epoch: row.archive_epoch,
+            repair_state: row.repair_state,
+            sealed_entry_id: row.sealed_entry_id,
+            sealed_entry_count: row.sealed_entry_count,
+            sealed_inbox_count: row.sealed_inbox_count,
+            sealed_sha256: row.sealed_sha256.clone(),
+            data_access_mode: row.data_access_mode,
+            name: row.name.clone(),
+            name_source: row.name_source,
+            provider: row.provider.clone(),
+            model: row.model.clone(),
+            thinking: row.thinking.clone(),
+            service_tier: row.service_tier.clone(),
+            language: row.language.clone(),
+            tools: CloudToolsConfig::parse_json(&row.tools_json),
+            session_id: row.session_id.clone(),
+            pinned: row.pinned,
+            archived: row.archived,
+            status: row.status,
+            last_error: row.last_error.clone(),
+            archive_state: row.archive_state,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            last_turn_at: row.last_turn_at,
+        }
+    }
+}
+
+/// Resolves active model metadata (`CloudModelDescriptor` matching `workers/pika-conv/src/types.ts`)
+/// from the Model Catalog + configured direct providers or Magpie Cloud base URL.
+pub fn resolve_cloud_model_meta(
+    provider: Option<&str>,
+    model: Option<&str>,
+    magpie_base_url: Option<&str>,
+    direct_providers: &[CloudDirectProviderPlain],
+    catalog: Option<&ModelCatalogResponse>,
+) -> Option<Value> {
+    let model_id = model?.trim();
+    if model_id.is_empty() {
+        return None;
+    }
+    let provider_id = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("magpie");
+
+    let direct_match = direct_providers
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(provider_id));
+
+    let catalog_entry = catalog.and_then(|cat| {
+        let model_lower = model_id.to_ascii_lowercase();
+        let short_tail = model_lower
+            .rsplit_once('/')
+            .map_or(model_lower.as_str(), |(_, tail)| tail);
+        cat.models.iter().find(|m| {
+            m.family_id.eq_ignore_ascii_case(&model_lower)
+                || m.family_id.eq_ignore_ascii_case(short_tail)
+                || m.name.eq_ignore_ascii_case(&model_lower)
+                || m.short.eq_ignore_ascii_case(short_tail)
+        })
+    });
+
+    let context_window = catalog_entry
+        .map(|e| e.context_window)
+        .filter(|&w| w > 0)
+        .unwrap_or(200_000);
+    let max_tokens = (context_window / 4).clamp(4_096, 64_000);
+    let api = direct_match
+        .map(|p| p.api.as_str())
+        .unwrap_or("openai-completions");
+    let base_url = direct_match
+        .map(|p| p.base_url.as_str())
+        .or_else(|| magpie_base_url.map(|u| u.trim_end_matches('/')));
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), Value::String(model_id.to_owned()));
+    if let Some(entry) = catalog_entry {
+        obj.insert("name".to_owned(), Value::String(entry.name.clone()));
+        obj.insert(
+            "cost".to_owned(),
+            json!({
+                "input": entry.price.input,
+                "output": entry.price.output,
+                "cacheRead": entry.price.cache_read,
+                "cacheWrite": entry.price.cache_write.unwrap_or(0.0),
+            }),
+        );
+    }
+    obj.insert("api".to_owned(), Value::String(api.to_owned()));
+    obj.insert("provider".to_owned(), Value::String(provider_id.to_owned()));
+    if let Some(url) = base_url {
+        let eff_url = if direct_match.is_some() {
+            url.to_owned()
+        } else {
+            format!("{}/v1", url.trim_end_matches('/'))
+        };
+        obj.insert("baseUrl".to_owned(), Value::String(eff_url));
+    }
+    obj.insert("reasoning".to_owned(), Value::Bool(true));
+    obj.insert("input".to_owned(), json!(["text", "image"]));
+    obj.insert("contextWindow".to_owned(), Value::from(context_window));
+    obj.insert("maxTokens".to_owned(), Value::from(max_tokens));
+    Some(Value::Object(obj))
+}
+
+// ============================================================================
+// 1. Magpie Cloud Credentials RPC (for `GET /api/v1/cloud/models`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMagpieCredsResp {
+    pub base_url: String,
+    pub api_key: String,
+    pub revision: u64,
+}
+
+pub fn do_cloud_magpie_creds<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+) -> CloudDoRpcResult<CloudMagpieCredsResp> {
+    match resolve_magpie_cloud_credentials(meta, worker_cfg, uid) {
+        Ok(creds) => CloudDoRpcResult::ok(CloudMagpieCredsResp {
+            base_url: creds.base_url,
+            api_key: creds.api_key,
+            revision: creds.revision,
+        }),
+        Err(e) => CloudDoRpcResult::err(CloudDoRpcError::from_vault(e)),
+    }
+}
+
+// ============================================================================
+// 2. Create (`initializing`) & Activate CAS RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvCreateRpcReq {
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub tools: Option<CloudToolsPatch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum CloudConvCreateRpcResp {
+    NeedsInit {
+        conversation: CloudConversationSummary,
+        init_nonce: String,
+        init_deadline_ms: i64,
+        init_body: Value,
+    },
+    Existing {
+        conversation: CloudConversationSummary,
+    },
+}
+
+fn build_init_body(
+    uid: &str,
+    row: &CloudConversationRow,
+    model_meta: Option<Value>,
+) -> Value {
+    let tools = CloudToolsConfig::parse_json(&row.tools_json);
+    json!({
+        "uid": uid,
+        "conversationId": row.id,
+        "initNonce": row.init_nonce,
+        "sessionId": row.session_id,
+        "archiveEpoch": row.archive_epoch,
+        "configRevision": row.config_revision,
+        "dataAccessMode": row.data_access_mode.as_str(),
+        "provider": row.provider,
+        "model": row.model,
+        "thinking": row.thinking,
+        "serviceTier": row.service_tier,
+        "language": row.language,
+        "tools": tools,
+        "modelMeta": model_meta,
+    })
+}
+
+pub fn do_cloud_conv_create<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    catalog: Option<&ModelCatalogResponse>,
+    req: &CloudConvCreateRpcReq,
+) -> CloudDoRpcResult<CloudConvCreateRpcResp> {
+    if !validate_cloud_uid(&req.uid) {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "unsupported_cloud_uid")
+                .with_message("Cloud conversations do not support tenant UIDs containing '%'"),
+        );
+    }
+    let idem_key = match validate_idempotency_key(req.idempotency_key.as_deref()) {
+        Ok(k) => k,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let name = match validate_conversation_name(req.name.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let provider = match validate_provider_or_model_id("provider", req.provider.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let model = match validate_provider_or_model_id("model", req.model.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let thinking = match validate_thinking_level(req.thinking.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let service_tier = match validate_service_tier(req.service_tier.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let language = match normalize_agent_language(req.language.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let mut tools = match req.tools.unwrap_or_default().apply(CloudToolsConfig::default()) {
+        Ok(t) => t,
+        Err(e) => return CloudDoRpcResult::err(e),
+    };
+    let initial_data_access_mode = if tools.web || tools.mcp {
+        tools.memory = false;
+        CloudDataAccessMode::ExternalTools
+    } else {
+        CloudDataAccessMode::Unrestricted
+    };
+
+    // Verify Magpie Cloud OR matching enabled direct provider is configured (zero fallback to `vault:magpie`).
+    let magpie_creds = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid);
+    let direct_providers =
+        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, provider.as_deref())
+            .unwrap_or_default();
+    let has_matching_direct = provider.as_deref().is_some_and(|pid| {
+        direct_providers
+            .iter()
+            .any(|p| p.id.eq_ignore_ascii_case(pid))
+    });
+    let magpie_base_url = match magpie_creds {
+        Ok(creds) => Some(creds.base_url),
+        Err(err) if !has_matching_direct => {
+            return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err));
+        }
+        Err(_) => None,
+    };
+
+    let now_ms = clock.now_ms();
+    let name_source = if name.is_some() {
+        CloudNameSource::Owner
+    } else {
+        CloudNameSource::Auto
+    };
+    let tools_json = tools.to_json_string();
+    let req_hash = idem_key.as_ref().map(|_| {
+        let canonical = json!({
+            "name": name,
+            "provider": provider,
+            "model": model,
+            "thinking": thinking,
+            "serviceTier": service_tier,
+            "language": language,
+            "tools": tools,
+        });
+        sha256_hex(canonical.to_string().as_bytes())
+    });
+
+    let conv_id = generate_conversation_id(id_gen);
+    let init_nonce = generate_init_nonce(id_gen);
+    let session_id = format!("cloud_{conv_id}");
+    let init_deadline_ms = now_ms.saturating_add(CLOUD_INIT_DEADLINE_MS);
+
+    let params = CreateCloudConversationParams {
+        id: conv_id,
+        init_nonce,
+        session_id,
+        init_deadline_ms,
+        data_access_mode: initial_data_access_mode,
+        name,
+        name_source,
+        provider,
+        model,
+        thinking,
+        service_tier,
+        language,
+        tools_json,
+        idempotency_key: idem_key,
+        req_hash,
+    };
+
+    let outcome = match meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        catalog::create_cloud_conversation(&mut t, &params, now_ms)
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        CreateCloudConversationOutcome::Created(row)
+        | CreateCloudConversationOutcome::IdempotentInitializing(row) => {
+            let model_meta = resolve_cloud_model_meta(
+                row.provider.as_deref(),
+                row.model.as_deref(),
+                magpie_base_url.as_deref(),
+                &direct_providers,
+                catalog,
+            );
+            let init_body = build_init_body(&req.uid, &row, model_meta);
+            let init_nonce = row.init_nonce.clone();
+            let deadline = row.init_deadline_ms.unwrap_or(init_deadline_ms);
+            CloudDoRpcResult::ok(CloudConvCreateRpcResp::NeedsInit {
+                conversation: CloudConversationSummary::from_row(&row),
+                init_nonce,
+                init_deadline_ms: deadline,
+                init_body,
+            })
+        }
+        CreateCloudConversationOutcome::IdempotentActive(row)
+        | CreateCloudConversationOutcome::IdempotentSealed(row) => {
+            CloudDoRpcResult::ok(CloudConvCreateRpcResp::Existing {
+                conversation: CloudConversationSummary::from_row(&row),
+            })
+        }
+        CreateCloudConversationOutcome::Frozen { .. } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(503, "cloud_conv_frozen")
+                .with_message("cloud conversation creation is frozen for maintenance"),
+        ),
+        CreateCloudConversationOutcome::IdempotencyConflict => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "idempotency_conflict")
+                .with_message("Idempotency-Key was previously used with different parameters"),
+        ),
+        CreateCloudConversationOutcome::IdempotentExpired { .. } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "idempotency_expired")
+                .with_message("prior creation attempt expired; retry with a new Idempotency-Key"),
+        ),
+        CreateCloudConversationOutcome::IdempotentDeleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": conversation_id,
+                "initNonce": init_nonce,
+            })),
+        ),
+        CreateCloudConversationOutcome::QuotaExceeded => CloudDoRpcResult::err(
+            CloudDoRpcError::new(429, "cloud_conversation_limit_exceeded").with_message(format!(
+                "maximum of {} cloud conversations reached",
+                catalog::MAX_CLOUD_CONVERSATIONS
+            )),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvActivateRpcReq {
+    pub uid: String,
+    pub id: String,
+    pub init_nonce: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum CloudConvActivateRpcResp {
+    Activated {
+        conversation: CloudConversationSummary,
+    },
+    AlreadyActive {
+        conversation: CloudConversationSummary,
+    },
+    RejectedAndPurgeQueued {
+        conversation_id: String,
+        init_nonce: String,
+        frozen: bool,
+        followup_alarm_ms: Option<i64>,
+    },
+}
+
+pub fn do_cloud_conv_activate<M: Meta>(
+    meta: &M,
+    engine_cfg: &EngineConfig,
+    clock: &dyn Clock,
+    req: &CloudConvActivateRpcReq,
+) -> CloudDoRpcResult<CloudConvActivateRpcResp> {
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let outcome = catalog::activate_cloud_conversation_tx(
+            &mut t,
+            engine_cfg,
+            &req.uid,
+            &req.id,
+            &req.init_nonce,
+            now_ms,
+        )?;
+        let followup = if matches!(
+            outcome,
+            ActivateCloudConversationOutcome::RejectedAndPurgeQueued { .. }
+        ) {
+            catalog::compute_cloud_followup_alarm_ms(&t, now_ms)?
+        } else {
+            None
+        };
+        Ok((outcome, followup))
+    });
+    let (outcome, followup_alarm_ms) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+    match outcome {
+        ActivateCloudConversationOutcome::Activated(row) => {
+            CloudDoRpcResult::ok(CloudConvActivateRpcResp::Activated {
+                conversation: CloudConversationSummary::from_row(&row),
+            })
+        }
+        ActivateCloudConversationOutcome::AlreadyActive(row) => {
+            CloudDoRpcResult::ok(CloudConvActivateRpcResp::AlreadyActive {
+                conversation: CloudConversationSummary::from_row(&row),
+            })
+        }
+        ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
+            conversation_id,
+            init_nonce,
+            frozen,
+        } => CloudDoRpcResult::ok(CloudConvActivateRpcResp::RejectedAndPurgeQueued {
+            conversation_id,
+            init_nonce,
+            frozen,
+            followup_alarm_ms,
+        }),
+        ActivateCloudConversationOutcome::NotFoundOrNonceMismatch => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
+
+// ============================================================================
+// 3. Get / Access Check & Bounded List RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvAccessRpcReq {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvAccessRpcResp {
+    pub conversation: CloudConversationSummary,
+    pub init_nonce: String,
+}
+
+pub fn do_cloud_conv_get<M: Meta>(
+    meta: &M,
+    req: &CloudConvAccessRpcReq,
+) -> CloudDoRpcResult<CloudConvAccessRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let lookup = meta.read(|r| {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        let row = catalog::get_cloud_conversation(&rt, &req.id)?;
+        let del = if row.is_none() {
+            catalog::get_deleted_cloud_conversation(&rt, &req.id)?
+        } else {
+            None
+        };
+        Ok((row, del))
+    });
+    match lookup {
+        Ok((Some(row), _)) => {
+            if row.lifecycle_state == CloudLifecycleState::Deleting {
+                return CloudDoRpcResult::err(
+                    CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                        "conversationId": row.id,
+                        "initNonce": row.init_nonce,
+                    })),
+                );
+            }
+            CloudDoRpcResult::ok(CloudConvAccessRpcResp {
+                init_nonce: row.init_nonce.clone(),
+                conversation: CloudConversationSummary::from_row(&row),
+            })
+        }
+        Ok((None, Some(del))) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": del.conversation_id,
+                "initNonce": del.init_nonce,
+            })),
+        ),
+        Ok((None, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvListRpcReq {
+    #[serde(default)]
+    pub order: CloudListOrder,
+    #[serde(default = "default_list_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub include_sealed: bool,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+fn default_list_limit() -> usize {
+    50
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvListRpcResp {
+    pub items: Vec<CloudConversationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+pub fn encode_cloud_list_cursor(cursor: &CloudListCursor) -> String {
+    let json_bytes = serde_json::to_vec(cursor).unwrap_or_default();
+    hex::encode(json_bytes)
+}
+
+pub fn decode_cloud_list_cursor(
+    raw: &str,
+    expected_order: CloudListOrder,
+) -> Result<CloudListCursor, CloudDoRpcError> {
+    let bytes = hex::decode(raw.trim()).map_err(|_| {
+        CloudDoRpcError::new(400, "bad_request").with_message("invalid list cursor")
+    })?;
+    let cursor: CloudListCursor = serde_json::from_slice(&bytes).map_err(|_| {
+        CloudDoRpcError::new(400, "bad_request").with_message("invalid list cursor")
+    })?;
+    let matches_order = matches!(
+        (&cursor, expected_order),
+        (CloudListCursor::Updated { .. }, CloudListOrder::Updated)
+            | (CloudListCursor::Id { .. }, CloudListOrder::Id)
+    );
+    if !matches_order {
+        return Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message("cursor does not match requested order"));
+    }
+    Ok(cursor)
+}
+
+/// Executes `GET /api/v1/cloud/conversations` inside `PikaDO`, enforcing `<= 100` rows AND
+/// strictly `<= 256 KiB` total serialized JSON envelope (including `nextCursor`).
+pub fn do_cloud_conv_list<M: Meta>(
+    meta: &M,
+    req: &CloudConvListRpcReq,
+) -> CloudDoRpcResult<CloudConvListRpcResp> {
+    let cursor = match req.cursor.as_deref() {
+        Some(raw) => match decode_cloud_list_cursor(raw, req.order) {
+            Ok(c) => Some(c),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+        None => None,
+    };
+    let opts = CloudListOptions {
+        order: req.order,
+        archived: req.archived,
+        include_sealed: req.include_sealed,
+        limit: req.limit.clamp(1, catalog::MAX_CLOUD_LIST_LIMIT),
+        cursor,
+    };
+    let page = match meta.read(|r| {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        catalog::list_cloud_conversations(&rt, &opts)
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    let mut out_items: Vec<CloudConversationSummary> = Vec::with_capacity(page.items.len());
+    let mut byte_truncated = false;
+    // Track exact total JSON length including worst-case `nextCursor` overhead so the final
+    // HTTP response body is guaranteed `<= 256 KiB`.
+    let max_cursor_overhead = 512usize;
+    let mut running_bytes = r#"{"items":[]}"#.len();
+
+    for row in &page.items {
+        let summary = CloudConversationSummary::from_row(row);
+        let item_len = json_serialized_len(&summary);
+        let sep = usize::from(!out_items.is_empty());
+        if !out_items.is_empty()
+            && running_bytes + sep + item_len + max_cursor_overhead > CLOUD_LIST_MAX_RESPONSE_BYTES
+        {
+            byte_truncated = true;
+            break;
+        }
+        running_bytes += sep + item_len;
+        out_items.push(summary);
+    }
+
+    let next_cursor = if byte_truncated {
+        out_items.last().map(|last| {
+            let cur = match req.order {
+                CloudListOrder::Updated => CloudListCursor::Updated {
+                    pinned: last.pinned,
+                    updated_at: last.updated_at,
+                    id: last.id.clone(),
+                },
+                CloudListOrder::Id => CloudListCursor::Id {
+                    id: last.id.clone(),
+                },
+            };
+            encode_cloud_list_cursor(&cur)
+        })
+    } else {
+        page.next_cursor.as_ref().map(encode_cloud_list_cursor)
+    };
+
+    CloudDoRpcResult::ok(CloudConvListRpcResp {
+        items: out_items,
+        next_cursor,
+    })
+}
+
+// ============================================================================
+// 4. PATCH (`active` only) RPC
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvPatchRpcReq {
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub name: Option<Option<String>>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub thinking: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub service_tier: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub language: Option<Option<String>>,
+    #[serde(default)]
+    pub tools: Option<CloudToolsPatch>,
+    #[serde(default)]
+    pub data_access_mode: Option<CloudDataAccessMode>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    /// Optional live active context tokens reported by `ConversationDO /status` before switching models.
+    #[serde(default)]
+    pub active_context_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvPatchRpcResp {
+    pub conversation: CloudConversationSummary,
+    pub config_sync: Value,
+}
+
+pub fn do_cloud_conv_patch<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    catalog: Option<&ModelCatalogResponse>,
+    req: &CloudConvPatchRpcReq,
+) -> CloudDoRpcResult<CloudConvPatchRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+
+    let validated_name = match &req.name {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => match validate_conversation_name(Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+    let validated_provider = match &req.provider {
+        None => None,
+        Some(s) => match validate_provider_or_model_id("provider", Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+    let validated_model = match &req.model {
+        None => None,
+        Some(s) => match validate_provider_or_model_id("model", Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+    let validated_thinking = match &req.thinking {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => match validate_thinking_level(Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+    let validated_service_tier = match &req.service_tier {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => match validate_service_tier(Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+    let validated_language = match &req.language {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(s)) => match normalize_agent_language(Some(s)) {
+            Ok(v) => Some(v),
+            Err(e) => return CloudDoRpcResult::err(e),
+        },
+    };
+
+    if let Some(tp) = req.tools
+        && tp.browser == Some(true)
+    {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "unsupported_tool")
+                .with_message("browser tool is not supported in cloud conversations"),
+        );
+    }
+
+    let magpie_base_url = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid)
+        .ok()
+        .map(|c| c.base_url);
+    let direct_providers =
+        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, None).unwrap_or_default();
+
+    let now_ms = clock.now_ms();
+    let tx_res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let existing = catalog::get_cloud_conversation(&t, &req.id)?;
+        let Some(cur) = existing else {
+            if let Some(del) = catalog::get_deleted_cloud_conversation(&t, &req.id)? {
+                return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                    .with_details(json!({
+                        "conversationId": del.conversation_id,
+                        "initNonce": del.init_nonce,
+                    }))));
+            }
+            return Ok(Err(CloudDoRpcError::new(404, "not_found")));
+        };
+        if cur.lifecycle_state == CloudLifecycleState::Sealed {
+            return Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")));
+        }
+        if cur.lifecycle_state == CloudLifecycleState::Deleting {
+            return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                .with_details(json!({
+                    "conversationId": cur.id,
+                    "initNonce": cur.init_nonce,
+                }))));
+        }
+        if cur.lifecycle_state != CloudLifecycleState::Active {
+            return Ok(Err(CloudDoRpcError::new(
+                409,
+                "conversation_initializing",
+            )));
+        }
+
+        // Context-window downgrade check (`RFC-010` §4.1.4).
+        let eff_provider = validated_provider
+            .as_ref()
+            .map_or(cur.provider.as_deref(), |v| v.as_deref());
+        let eff_model = validated_model
+            .as_ref()
+            .map_or(cur.model.as_deref(), |v| v.as_deref());
+        let model_meta = resolve_cloud_model_meta(
+            eff_provider,
+            eff_model,
+            magpie_base_url.as_deref(),
+            &direct_providers,
+            catalog,
+        );
+        if (validated_provider.is_some() || validated_model.is_some())
+            && let Some(active_tokens) = req.active_context_tokens
+            && let Some(target_window) = model_meta
+                .as_ref()
+                .and_then(|m| m.get("contextWindow"))
+                .and_then(Value::as_u64)
+            && active_tokens > target_window
+        {
+            return Ok(Err(CloudDoRpcError::new(
+                409,
+                "context_exceeds_target_model_window",
+            )
+            .with_details(json!({
+                "activeContextTokens": active_tokens,
+                "targetContextWindow": target_window,
+            }))));
+        }
+
+        // Validate tools against latched `data_access_mode`.
+        let cur_tools = CloudToolsConfig::parse_json(&cur.tools_json);
+        let next_tools = match req.tools {
+            Some(tp) => match tp.apply(cur_tools) {
+                Ok(nt) => nt,
+                Err(e) => return Ok(Err(e)),
+            },
+            None => cur_tools,
+        };
+        if cur.data_access_mode == CloudDataAccessMode::PrivateMemory
+            && (next_tools.web || next_tools.mcp)
+        {
+            return Ok(Err(CloudDoRpcError::new(409, "memory_already_exposed")
+                .with_message("external tools cannot be enabled after private memory access")));
+        }
+        if cur.data_access_mode == CloudDataAccessMode::ExternalTools && next_tools.memory {
+            return Ok(Err(CloudDoRpcError::new(403, "memory_tainted")
+                .with_message("private memory cannot be enabled after external tool access")));
+        }
+
+        let name_source = validated_name.as_ref().map(|v| {
+            if v.is_some() {
+                CloudNameSource::Owner
+            } else {
+                CloudNameSource::Auto
+            }
+        });
+
+        let patch = PatchCloudConversation {
+            name: validated_name.clone(),
+            name_source,
+            provider: validated_provider.clone(),
+            model: validated_model.clone(),
+            thinking: validated_thinking.clone(),
+            service_tier: validated_service_tier.clone(),
+            language: validated_language.clone(),
+            tools_json: req.tools.map(|_| next_tools.to_json_string()),
+            data_access_mode: req.data_access_mode,
+            pinned: req.pinned,
+            archived: req.archived,
+        };
+
+        let outcome = catalog::patch_cloud_conversation(&mut t, &req.id, &patch, now_ms)?;
+        match outcome {
+            PatchCloudConversationOutcome::Updated(row) => {
+                let config_sync = json!({
+                    "configRevision": row.config_revision,
+                    "dataAccessMode": row.data_access_mode.as_str(),
+                    "provider": row.provider,
+                    "model": row.model,
+                    "thinking": row.thinking,
+                    "serviceTier": row.service_tier,
+                    "language": row.language,
+                    "tools": CloudToolsConfig::parse_json(&row.tools_json),
+                    "modelMeta": model_meta,
+                });
+                Ok(Ok(CloudConvPatchRpcResp {
+                    conversation: CloudConversationSummary::from_row(&row),
+                    config_sync,
+                }))
+            }
+            PatchCloudConversationOutcome::NotFound => {
+                Ok(Err(CloudDoRpcError::new(404, "not_found")))
+            }
+            PatchCloudConversationOutcome::Deleted {
+                conversation_id,
+                init_nonce,
+            } => Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                .with_details(json!({
+                    "conversationId": conversation_id,
+                    "initNonce": init_nonce,
+                })))),
+            PatchCloudConversationOutcome::Sealed => {
+                Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
+            }
+            PatchCloudConversationOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
+                409,
+                "conversation_initializing",
+            ))),
+            PatchCloudConversationOutcome::MemoryAlreadyExposed => {
+                Ok(Err(CloudDoRpcError::new(409, "memory_already_exposed")))
+            }
+            PatchCloudConversationOutcome::InvalidDataAccessModeTransition { from, to } => {
+                let code = if from == CloudDataAccessMode::ExternalTools
+                    && to == CloudDataAccessMode::PrivateMemory
+                {
+                    "memory_tainted"
+                } else {
+                    "invalid_data_access_mode_transition"
+                };
+                let status = if code == "memory_tainted" { 403 } else { 409 };
+                Ok(Err(CloudDoRpcError::new(status, code)))
+            }
+        }
+    });
+
+    match tx_res {
+        Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
+        Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// 5. Seal (`active -> sealed`) RPC
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSealRpcReq {
+    pub id: String,
+    pub manifest: CloudSealManifest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSealRpcResp {
+    pub id: String,
+    pub lifecycle_state: CloudLifecycleState,
+    pub sealed_entry_id: i64,
+    pub sealed_entry_count: i64,
+    pub sealed_inbox_count: i64,
+    pub sealed_sha256: String,
+}
+
+pub fn do_cloud_conv_seal<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudConvSealRpcReq,
+) -> CloudDoRpcResult<CloudConvSealRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let outcome = match meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        catalog::seal_cloud_conversation(&mut t, &req.id, &req.manifest, now_ms)
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(400, "bad_request").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        SealCloudConversationOutcome::Sealed(row)
+        | SealCloudConversationOutcome::AlreadySealed(row) => {
+            CloudDoRpcResult::ok(CloudConvSealRpcResp {
+                id: row.id,
+                lifecycle_state: CloudLifecycleState::Sealed,
+                sealed_entry_id: row.sealed_entry_id.unwrap_or(req.manifest.sealed_entry_id),
+                sealed_entry_count: row
+                    .sealed_entry_count
+                    .unwrap_or(req.manifest.sealed_entry_count),
+                sealed_inbox_count: row
+                    .sealed_inbox_count
+                    .unwrap_or(req.manifest.sealed_inbox_count),
+                sealed_sha256: row
+                    .sealed_sha256
+                    .unwrap_or_else(|| req.manifest.sealed_sha256.clone()),
+            })
+        }
+        SealCloudConversationOutcome::ManifestConflict(_) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "seal_manifest_conflict")
+                .with_message("conversation is already sealed with a different manifest"),
+        ),
+        SealCloudConversationOutcome::InvalidLifecycle(_) => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
+        }
+        SealCloudConversationOutcome::Deleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": conversation_id,
+                "initNonce": init_nonce,
+            })),
+        ),
+        SealCloudConversationOutcome::NotFound => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
+
+// ============================================================================
+// 6. Archive-Repair Begin & Complete RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairBeginRpcReq {
+    pub uid: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairBeginRpcResp {
+    pub id: String,
+    pub session_id: String,
+    pub archive_epoch: i64,
+    pub repair_state: CloudRepairState,
+    pub archive_state: CloudArchiveState,
+    pub repair_deadline_ms: i64,
+}
+
+pub fn do_cloud_conv_repair_begin<M: Meta>(
+    meta: &M,
+    engine_cfg: &EngineConfig,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    req: &CloudConvRepairBeginRpcReq,
+) -> CloudDoRpcResult<CloudConvRepairBeginRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let new_session_id = format!("cloud_{}_{}", req.id, id_gen.next_ulid(now_ms));
+    let outcome = match meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        Ok(catalog::begin_cloud_archive_repair_tx(
+            &mut t,
+            engine_cfg,
+            &req.uid,
+            &req.id,
+            &new_session_id,
+            now_ms,
+        )?)
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        BeginArchiveRepairOutcome::Started { row, .. } => {
+            CloudDoRpcResult::ok(CloudConvRepairBeginRpcResp {
+                id: row.id,
+                session_id: row.session_id,
+                archive_epoch: row.archive_epoch,
+                repair_state: row.repair_state,
+                archive_state: row.archive_state,
+                repair_deadline_ms: row
+                    .repair_deadline_ms
+                    .unwrap_or_else(|| now_ms.saturating_add(catalog::CLOUD_REPAIR_LEASE_MS)),
+            })
+        }
+        BeginArchiveRepairOutcome::Sealed => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"))
+        }
+        BeginArchiveRepairOutcome::InvalidLifecycle(_) => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
+        }
+        BeginArchiveRepairOutcome::Deleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": conversation_id,
+                "initNonce": init_nonce,
+            })),
+        ),
+        BeginArchiveRepairOutcome::NotFound => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairCompleteRpcReq {
+    pub id: String,
+    pub archive_epoch: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvRepairCompleteRpcResp {
+    pub completed: bool,
+    pub id: String,
+    pub session_id: String,
+    pub archive_epoch: i64,
+    pub repair_state: CloudRepairState,
+    pub archive_state: CloudArchiveState,
+}
+
+pub fn do_cloud_conv_repair_complete<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudConvRepairCompleteRpcReq,
+) -> CloudDoRpcResult<CloudConvRepairCompleteRpcResp> {
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let completed =
+            catalog::complete_cloud_archive_repair(&mut t, &req.id, req.archive_epoch, now_ms)?;
+        let row = catalog::get_cloud_conversation(&t, &req.id)?;
+        Ok((completed, row))
+    });
+    match res {
+        Ok((completed, Some(row))) => CloudDoRpcResult::ok(CloudConvRepairCompleteRpcResp {
+            completed,
+            id: row.id,
+            session_id: row.session_id,
+            archive_epoch: row.archive_epoch,
+            repair_state: row.repair_state,
+            archive_state: row.archive_state,
+        }),
+        Ok((_, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// 7. DELETE & Best-Effort Sync Purge Done RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvDeleteRpcReq {
+    pub uid: String,
+    pub id: String,
+    #[serde(default)]
+    pub drain_mode: bool,
+    #[serde(default)]
+    pub expected_sealed_entry_id: Option<i64>,
+    #[serde(default)]
+    pub expected_sealed_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvDeleteRpcResp {
+    pub conversation_id: String,
+    pub init_nonce: String,
+    pub already_deleted: bool,
+    pub followup_alarm_ms: Option<i64>,
+}
+
+pub fn do_cloud_conv_delete<M: Meta>(
+    meta: &M,
+    engine_cfg: &EngineConfig,
+    clock: &dyn Clock,
+    req: &CloudConvDeleteRpcReq,
+) -> CloudDoRpcResult<CloudConvDeleteRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let expected_sealed = match (
+        req.expected_sealed_entry_id,
+        req.expected_sealed_sha256.as_deref(),
+    ) {
+        (Some(entry_id), Some(sha256)) => Some(ExpectedSealedCondition { entry_id, sha256 }),
+        (None, None) => None,
+        _ => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(400, "bad_request").with_message(
+                "expectedSealedEntryId and expectedSealedSha256 must both be provided together",
+            ));
+        }
+    };
+
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::GcSweep);
+        let existing_is_sealed = catalog::get_cloud_conversation(&t, &req.id)?
+            .is_some_and(|r| r.lifecycle_state == CloudLifecycleState::Sealed);
+        let require_sealed_match = req.drain_mode || existing_is_sealed;
+        let outcome = catalog::delete_cloud_conversation_tx(
+            &mut t,
+            engine_cfg,
+            &req.uid,
+            &req.id,
+            expected_sealed.clone(),
+            require_sealed_match,
+            now_ms,
+        )?;
+        let followup = match outcome {
+            DeleteCloudConversationOutcome::Deleting { .. }
+            | DeleteCloudConversationOutcome::AlreadyDeleting { .. } => {
+                catalog::compute_cloud_followup_alarm_ms(&t, now_ms)?
+            }
+            _ => None,
+        };
+        Ok((outcome, followup))
+    });
+
+    let (outcome, followup_alarm_ms) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        DeleteCloudConversationOutcome::Deleting {
+            conversation_id,
+            init_nonce,
+            ..
+        }
+        | DeleteCloudConversationOutcome::AlreadyDeleting {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::ok(CloudConvDeleteRpcResp {
+            conversation_id,
+            init_nonce,
+            already_deleted: false,
+            followup_alarm_ms,
+        }),
+        DeleteCloudConversationOutcome::AlreadyDeleted(del) => {
+            CloudDoRpcResult::ok(CloudConvDeleteRpcResp {
+                conversation_id: del.conversation_id,
+                init_nonce: del.init_nonce,
+                already_deleted: true,
+                followup_alarm_ms: None,
+            })
+        }
+        DeleteCloudConversationOutcome::SealedConditionMismatch => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "sealed_condition_mismatch").with_message(
+                "sealed or drain-mode delete requires matching expectedSealedEntryId and expectedSealedSha256",
+            ),
+        ),
+        DeleteCloudConversationOutcome::NotFound => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSyncPurgeDoneRpcReq {
+    pub id: String,
+    pub init_nonce: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSyncPurgeDoneRpcResp {
+    pub purged: bool,
+    pub tenant_cloud_empty: bool,
+}
+
+/// Strictly deletes `pending_cloud_purges WHERE conversation_id = ?1 AND init_nonce = ?2 AND
+/// claim_token IS NULL` after a best-effort synchronous `/__internal/purge` succeeds (`RFC-010` §4.2.5).
+pub fn do_cloud_conv_sync_purge_done<M: Meta>(
+    meta: &M,
+    req: &CloudConvSyncPurgeDoneRpcReq,
+) -> CloudDoRpcResult<CloudConvSyncPurgeDoneRpcResp> {
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::GcSweep);
+        let removed = t.execute(
+            "DELETE FROM pending_cloud_purges \
+             WHERE conversation_id = ?1 AND init_nonce = ?2 AND claim_token IS NULL",
+            sql_params!(&req.id, &req.init_nonce),
+        )?;
+        if removed == 1 {
+            t.execute(
+                "DELETE FROM cloud_conversations \
+                 WHERE id = ?1 AND lifecycle_state = 'deleting'",
+                sql_params!(&req.id),
+            )?;
+        }
+        let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&t)?;
+        Ok(CloudConvSyncPurgeDoneRpcResp {
+            purged: removed == 1,
+            tenant_cloud_empty,
+        })
+    });
+    match res {
+        Ok(resp) => CloudDoRpcResult::ok(resp),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// 8. Internal Config Hydration (`GET /__internal/cloud-conv/config`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvConfigRpcReq {
+    pub uid: String,
+    pub conversation_id: String,
+}
+
+pub fn do_cloud_conv_config<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    catalog: Option<&ModelCatalogResponse>,
+    req: &CloudConvConfigRpcReq,
+) -> CloudDoRpcResult<Value> {
+    if worker_cfg.cloud_conv_pause_exec {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(503, "cloud_conv_paused")
+                .with_message("cloud conversation execution is temporarily paused"),
+        );
+    }
+    if !validate_conversation_id(&req.conversation_id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+
+    let lookup = meta.read(|r| {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        let del = catalog::get_deleted_cloud_conversation(&rt, &req.conversation_id)?;
+        let row = catalog::get_cloud_conversation(&rt, &req.conversation_id)?;
+        Ok((row, del))
+    });
+
+    let row = match lookup {
+        Ok((_, Some(del))) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                    "conversationId": del.conversation_id,
+                    "initNonce": del.init_nonce,
+                })),
+            );
+        }
+        Ok((Some(row), None)) => {
+            if row.lifecycle_state == CloudLifecycleState::Deleting {
+                return CloudDoRpcResult::err(
+                    CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                        "conversationId": row.id,
+                        "initNonce": row.init_nonce,
+                    })),
+                );
+            }
+            row
+        }
+        Ok((None, None)) => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"));
+        }
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    let magpie_cloud = resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid).ok();
+    // Scope direct provider credential release strictly to the conversation's persisted provider (`RFC-010` §5 #1).
+    let direct_providers =
+        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, row.provider.as_deref())
+            .unwrap_or_default();
+    let mut tools = CloudToolsConfig::parse_json(&row.tools_json);
+    tools.browser = false;
+    let remote_mcp_records = if tools.mcp && row.data_access_mode != CloudDataAccessMode::PrivateMemory {
+        resolve_cloud_mcp_servers(meta, worker_cfg, &req.uid).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let model_meta = resolve_cloud_model_meta(
+        row.provider.as_deref(),
+        row.model.as_deref(),
+        magpie_cloud.as_ref().map(|m| m.base_url.as_str()),
+        &direct_providers,
+        catalog,
+    );
+
+    CloudDoRpcResult::ok(json!({
+        "conversationId": row.id,
+        "lifecycleState": row.lifecycle_state.as_str(),
+        "initNonce": row.init_nonce,
+        "configRevision": row.config_revision,
+        "archiveEpoch": row.archive_epoch,
+        "sessionId": row.session_id,
+        "dataAccessMode": row.data_access_mode.as_str(),
+        "name": row.name,
+        "nameSource": row.name_source.as_str(),
+        "provider": row.provider,
+        "model": row.model,
+        "thinking": row.thinking,
+        "serviceTier": row.service_tier,
+        "language": row.language,
+        "tools": tools,
+        "modelMeta": model_meta,
+        "magpieCloud": magpie_cloud.map(|m| json!({
+            "baseUrl": m.base_url,
+            "apiKey": m.api_key,
+        })),
+        "directProviders": direct_providers,
+        "remoteMcpServers": remote_mcp_records,
+    }))
+}
+
+// ============================================================================
+// 9. Internal Meta Callback (`POST /__internal/cloud-conv/meta/:id`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvMetaRpcReq {
+    #[serde(default)]
+    pub id: String,
+    pub archive_epoch: i64,
+    pub meta_seq: i64,
+    #[serde(default)]
+    pub status: Option<CloudConversationStatus>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub last_error: Option<Option<String>>,
+    #[serde(default)]
+    pub archive_state: Option<CloudArchiveState>,
+    #[serde(default)]
+    pub auto_name: Option<String>,
+    #[serde(default)]
+    pub last_turn_at: Option<i64>,
+}
+
+pub fn do_cloud_conv_meta<M: Meta>(
+    meta: &M,
+    ws_transport: &dyn WsTransport,
+    clock: &dyn Clock,
+    req: &CloudConvMetaRpcReq,
+) -> CloudDoRpcResult<Value> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let auto_name = req
+        .auto_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_CLOUD_CONVERSATION_NAME_CHARS)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty());
+
+    let cb = CloudMetaCallback {
+        archive_epoch: req.archive_epoch,
+        meta_seq: req.meta_seq,
+        status: req.status,
+        last_error: req.last_error.clone(),
+        archive_state: req.archive_state,
+        auto_name,
+        last_turn_at: req.last_turn_at,
+    };
+
+    let outcome = match meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        catalog::update_cloud_conversation_meta(&mut t, &req.id, &cb, now_ms)
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        CloudMetaUpdateOutcome::Updated(row) => {
+            broadcast_cloud_conv_status(
+                ws_transport,
+                &row.id,
+                row.status.as_str(),
+                Some(row.archive_state.as_str()),
+                row.updated_at,
+            );
+            CloudDoRpcResult::ok(json!({
+                "ok": true,
+                "ignored": false,
+                "metaSeq": row.meta_seq,
+            }))
+        }
+        CloudMetaUpdateOutcome::StaleMetaSeq { current_meta_seq } => CloudDoRpcResult::ok(json!({
+            "ok": true,
+            "ignored": true,
+            "metaSeq": current_meta_seq,
+        })),
+        CloudMetaUpdateOutcome::StaleArchiveEpoch { expected_epoch } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "stale_archive_epoch").with_details(json!({
+                "expectedEpoch": expected_epoch,
+            })),
+        ),
+        CloudMetaUpdateOutcome::Deleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": conversation_id,
+                "initNonce": init_nonce,
+            })),
+        ),
+        CloudMetaUpdateOutcome::NotFound => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
+
+// ============================================================================
+// 10. Internal Scoped Cloud Memory (`GET`/`POST /__internal/cloud-conv/memory`)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMemoryReadRpcReq {
+    pub conversation_id: String,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+/// Atomically latches `data_access_mode = 'private_memory'` BEFORE returning `user`-scope memory
+/// notes (`<= 20` notes AND `<= 64 KiB` serialized JSON) inside a single `PikaDO` transaction.
+pub fn do_cloud_conv_memory_read<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudMemoryReadRpcReq,
+) -> CloudDoRpcResult<Value> {
+    if !validate_conversation_id(&req.conversation_id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::MemoryRw);
+        match catalog::latch_cloud_data_access_mode(
+            &mut t,
+            &req.conversation_id,
+            CloudDataAccessMode::PrivateMemory,
+            now_ms,
+        )? {
+            LatchDataAccessOutcome::Latched(row) => {
+                let tools = CloudToolsConfig::parse_json(&row.tools_json);
+                if !tools.memory {
+                    return Ok(Err(CloudDoRpcError::new(403, "cloud_memory_disabled")
+                        .with_message("memory tool is disabled for this conversation")));
+                }
+                match read_cloud_user_memory_bounded_tx(&t, req.query.as_deref()) {
+                    Ok(val) => Ok(Ok(val)),
+                    Err(e) => Ok(Err(CloudDoRpcError::from_api(e.error))),
+                }
+            }
+            LatchDataAccessOutcome::Tainted { .. } => Ok(Err(CloudDoRpcError::new(
+                403,
+                "memory_tainted",
+            )
+            .with_message("cannot read private memory after external tools were used"))),
+            LatchDataAccessOutcome::Deleted {
+                conversation_id,
+                init_nonce,
+            } => Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                .with_details(json!({
+                    "conversationId": conversation_id,
+                    "initNonce": init_nonce,
+                })))),
+            LatchDataAccessOutcome::Sealed => {
+                Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
+            }
+            LatchDataAccessOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
+                409,
+                "conversation_initializing",
+            ))),
+            LatchDataAccessOutcome::NotFound => {
+                Ok(Err(CloudDoRpcError::new(404, "not_found")))
+            }
+        }
+    });
+    match res {
+        Ok(Ok(val)) => CloudDoRpcResult::ok(val),
+        Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+/// Strictly create-only Cloud memory save DTO (`RFC-010` §4.3.3):
+/// rejects ANY forbidden fields (`id`, `scope`, `scopeKey`, `projectName`, `tier`, `action`)
+/// with `403 cloud_memory_create_only`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMemoryCreateRpcReq {
+    pub conversation_id: String,
+    pub task_id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub hook: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// Validates raw JSON body for `POST /__internal/cloud-conv/memory`, rejecting forbidden fields
+/// (`id`, `scope`, `scopeKey`, `projectName`, `tier`, `action`) with `403 cloud_memory_create_only`.
+pub fn parse_cloud_memory_create_body(
+    raw_body: &[u8],
+    header_idempotency_key: Option<&str>,
+) -> Result<CloudMemoryCreateRpcReq, ApiError> {
+    let val: Value = serde_json::from_slice(raw_body)
+        .map_err(|_| ApiError::bad_request("invalid JSON body"))?;
+    let Some(obj) = val.as_object() else {
+        return Err(ApiError::bad_request("request body must be a JSON object"));
+    };
+    for forbidden in ["id", "scope", "scopeKey", "projectName", "tier", "action"] {
+        if obj.get(forbidden).is_some_and(|v| !v.is_null()) {
+            return Err(
+                ApiError::new(403, "cloud_memory_create_only").with_message(format!(
+                    "field \"{forbidden}\" is forbidden; cloud memory_save only creates user-scope archival notes"
+                )),
+            );
+        }
+    }
+    let conversation_id = obj
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("conversationId is required"))?;
+    if !validate_conversation_id(conversation_id) {
+        return Err(ApiError::new(400, "invalid_conversation_id"));
+    }
+
+    let body_task_id = obj
+        .get("taskId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hdr_task_id = header_idempotency_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let task_id = match (hdr_task_id, body_task_id) {
+        (Some(h), Some(b)) if h != b => {
+            return Err(ApiError::bad_request(
+                "Idempotency-Key header does not match taskId",
+            ));
+        }
+        (Some(h), _) => h,
+        (None, Some(b)) => b,
+        (None, None) => {
+            return Err(ApiError::bad_request(
+                "Idempotency-Key header or taskId is required",
+            ));
+        }
+    };
+    if task_id.len() > MAX_CLOUD_IDEMPOTENCY_KEY_BYTES || task_id.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid taskId"));
+    }
+
+    let title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("title is required"))?;
+    let body = obj
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("body is required"))?;
+    let hook = obj
+        .get("hook")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let category = obj
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    Ok(CloudMemoryCreateRpcReq {
+        conversation_id: conversation_id.to_owned(),
+        task_id: task_id.to_owned(),
+        title: title.to_owned(),
+        body: body.to_owned(),
+        hook,
+        category,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMemoryCreateRpcResp {
+    pub note_id: String,
+    pub created: bool,
+}
+
+/// Atomically latches `data_access_mode = 'private_memory'`, checks permanent `cloud_memory_saves`
+/// dedup (`{ noteId, created: false }`), enforces `<= 10/hr` rate limit (`429`) and `<= 100` live
+/// cloud archival note cap (`422`), creates a new `user`-scope `archival` note (`provenance="cloud"`,
+/// `node_id="__cloud__"`), and records `cloud_memory_saves` inside ONE `PikaDO` transaction.
+pub fn do_cloud_conv_memory_create<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    req: &CloudMemoryCreateRpcReq,
+) -> CloudDoRpcResult<CloudMemoryCreateRpcResp> {
+    if !validate_conversation_id(&req.conversation_id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let row = match catalog::latch_cloud_data_access_mode(
+            &mut t,
+            &req.conversation_id,
+            CloudDataAccessMode::PrivateMemory,
+            now_ms,
+        )? {
+            LatchDataAccessOutcome::Latched(row) => row,
+            LatchDataAccessOutcome::Tainted { .. } => {
+                return Ok(Err(CloudDoRpcError::new(403, "memory_tainted")
+                    .with_message("cannot write private memory after external tools were used")));
+            }
+            LatchDataAccessOutcome::Deleted {
+                conversation_id,
+                init_nonce,
+            } => {
+                return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                    .with_details(json!({
+                        "conversationId": conversation_id,
+                        "initNonce": init_nonce,
+                    }))));
+            }
+            LatchDataAccessOutcome::Sealed => {
+                return Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")));
+            }
+            LatchDataAccessOutcome::NotActive(_) => {
+                return Ok(Err(CloudDoRpcError::new(
+                    409,
+                    "conversation_initializing",
+                )));
+            }
+            LatchDataAccessOutcome::NotFound => {
+                return Ok(Err(CloudDoRpcError::new(404, "not_found")));
+            }
+        };
+
+        let tools = CloudToolsConfig::parse_json(&row.tools_json);
+        if !tools.memory {
+            return Ok(Err(CloudDoRpcError::new(403, "cloud_memory_disabled")
+                .with_message("memory tool is disabled for this conversation")));
+        }
+
+        // Permanent dedup checked BEFORE rate limit and cap (`replay: "safe"`).
+        if let Some(existing) =
+            catalog::get_cloud_memory_save(&t, &row.id, &req.task_id)?
+        {
+            return Ok(Ok(CloudMemoryCreateRpcResp {
+                note_id: existing.note_id,
+                created: false,
+            }));
+        }
+
+        let recent_saves = catalog::count_cloud_memory_saves_since(
+            &t,
+            &row.id,
+            now_ms.saturating_sub(CLOUD_MEMORY_RATE_WINDOW_MS),
+        )?;
+        if recent_saves >= CLOUD_MEMORY_MAX_SAVES_PER_HOUR {
+            return Ok(Err(CloudDoRpcError::new(429, "rate_limited").with_message(
+                format!(
+                    "cloud memory_save limit reached ({CLOUD_MEMORY_MAX_SAVES_PER_HOUR} per hour)"
+                ),
+            )));
+        }
+
+        let live_cloud_notes = catalog::count_live_cloud_archival_notes(&t)?;
+        if live_cloud_notes >= MAX_CLOUD_ARCHIVAL_NOTES {
+            return Ok(Err(CloudDoRpcError::new(
+                422,
+                "cloud_memory_limit_reached",
+            )
+            .with_message(format!(
+                "maximum of {MAX_CLOUD_ARCHIVAL_NOTES} live cloud archival memory notes reached"
+            ))));
+        }
+
+        let note = match create_cloud_archival_note_tx(
+            &mut t,
+            id_gen,
+            now_ms,
+            &row.session_id,
+            req.category.as_deref(),
+            &req.title,
+            req.hook.as_deref(),
+            &req.body,
+        ) {
+            Ok(n) => n,
+            Err(e) => return Ok(Err(CloudDoRpcError::from_api(e.error))),
+        };
+
+        catalog::insert_cloud_memory_save(
+            &mut t,
+            &CloudMemorySaveRow {
+                conversation_id: row.id.clone(),
+                task_id: req.task_id.clone(),
+                note_id: note.id.clone(),
+                created_at: now_ms,
+            },
+        )?;
+        Ok(Ok(CloudMemoryCreateRpcResp {
+            note_id: note.id,
+            created: true,
+        }))
+    });
+
+    match res {
+        Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
+        Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// 11. CloudMaintenance Begin / Commit / Disabled Defer / Alarm Reconcile RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMaintBeginRpcReq {
+    pub uid: String,
+}
+
+pub fn do_cloud_maint_begin<M: Meta>(
+    meta: &M,
+    engine_cfg: &EngineConfig,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    req: &CloudMaintBeginRpcReq,
+) -> CloudDoRpcResult<CloudMaintenanceBegin> {
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::GcSweep);
+        Ok(catalog::cloud_maintenance_begin_tx(
+            &mut t,
+            engine_cfg,
+            &req.uid,
+            now_ms,
+            || format!("cpurge:{}", id_gen.next_ulid(now_ms)),
+        )?)
+    });
+    match res {
+        Ok(plan) => CloudDoRpcResult::ok(plan),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMaintCommitRpcReq {
+    #[serde(default)]
+    pub repairs: Vec<CloudRepairResult>,
+    #[serde(default)]
+    pub purges: Vec<CloudPurgeResult>,
+}
+
+pub fn do_cloud_maint_commit<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudMaintCommitRpcReq,
+) -> CloudDoRpcResult<CloudMaintenanceCommitOutcome> {
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::GcSweep);
+        let outcome =
+            catalog::cloud_maintenance_commit_tx(&mut t, &req.repairs, &req.purges, now_ms)?;
+        for conv_id in &outcome.alert_purge_conversation_ids {
+            let _ = insert_telemetry_anomaly(
+                &mut t,
+                now_ms,
+                AnomalyKind::GcError,
+                "job:cloud_maintenance",
+                &AnomalyDetail {
+                    code: Some(format!("cloud_purge_retry_alert:{conv_id}")),
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(outcome)
+    });
+    match res {
+        Ok(outcome) => CloudDoRpcResult::ok(outcome),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+/// Direct `SkippedDisabled` deferral committed in `PikaDO::alarm()` when `PIKA_CLOUD_JOBS` is
+/// absent or Cloud purge is disabled (`+300 s`, zero `5 s` spin).
+pub fn do_cloud_maint_defer_disabled<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+) -> CloudDoRpcResult<CloudDisabledDeferOutcome> {
+    let now_ms = clock.now_ms();
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::GcSweep);
+        catalog::defer_due_cloud_maintenance_disabled_tx(&mut t, now_ms)
+    });
+    match res {
+        Ok(outcome) => CloudDoRpcResult::ok(outcome),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileAlarmResp {
+    pub alarm_armed: bool,
+    pub next_alarm_ms: Option<i64>,
+    pub tenant_cloud_empty: bool,
+}
+
+/// Inspects pending cloud maintenance work for the 15-min Cron `/__internal/reconcile-alarm`
+/// sweep (`RFC-010` §4.1.3 item 7).
+pub fn do_reconcile_alarm_inspect<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+) -> CloudDoRpcResult<ReconcileAlarmResp> {
+    let now_ms = clock.now_ms();
+    let res = meta.read(|r| {
+        let rt = r.tagged(QueryTag::GcSweep);
+        let deadlines = catalog::inspect_cloud_maintenance_deadlines(&rt, now_ms)?;
+        let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&rt)?;
+        let next_alarm_ms = if deadlines.has_due {
+            Some(now_ms.saturating_add(1_000))
+        } else {
+            deadlines.next_future_ms
+        };
+        Ok(ReconcileAlarmResp {
+            alarm_armed: next_alarm_ms.is_some(),
+            next_alarm_ms,
+            tenant_cloud_empty,
+        })
+    });
+    match res {
+        Ok(resp) => CloudDoRpcResult::ok(resp),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}

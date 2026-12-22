@@ -643,14 +643,31 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
         .unwrap();
     let gc_job = JobMessage::SweepGc { uid: uid.into(), req_id: Some("req_gc_split1".into()) };
     match do_job_begin(&h.engine_cfg, &h.meta, &h.codec, &h.clock, &h.id_gen, &h.prices, &gc_job).unwrap() {
-        JobBeginRpcResp::SweepGc { expired_intents, due, .. } => {
+        JobBeginRpcResp::SweepGc {
+            expired_intents,
+            due,
+            has_more_sweeps,
+            ..
+        } => {
             let permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
-            let (stats, succeeded_retired_ids) = worker_execute_sweep_gc(&h.objs, &permit, expired_intents, due).await.unwrap();
-            assert_eq!(stats.objects_deleted, 1);
+            let out = worker_execute_sweep_gc(&h.objs, &permit, expired_intents, due)
+                .await
+                .unwrap();
+            assert_eq!(out.stats.objects_deleted, 1);
             assert!(
-                do_job_commit(&h.engine_cfg, &h.meta, &h.clock, JobCommitRpcReq::SweepGc { uid: uid.into(), succeeded_retired_ids })
-                    .unwrap()
-                    .committed
+                do_job_commit(
+                    &h.engine_cfg,
+                    &h.meta,
+                    &h.clock,
+                    JobCommitRpcReq::SweepGc {
+                        uid: uid.into(),
+                        succeeded_retired_ids: out.succeeded_ids,
+                        failed_retired_ids: out.failed_ids,
+                        has_more_sweeps: has_more_sweeps || out.has_more,
+                    },
+                )
+                .unwrap()
+                .committed
             );
         }
         other => panic!("expected SweepGc plan, got {other:?}"),

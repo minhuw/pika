@@ -167,6 +167,50 @@ pub struct WorkerConfig {
     pub vault_key: Option<String>,
     pub telemetry_net_usd_enabled: bool,
     pub allowed_uids: Option<BTreeSet<String>>,
+    pub cloud_conv_enabled: bool,
+    pub cloud_conv_accept_new: bool,
+    pub cloud_conv_pause_exec: bool,
+    pub cloud_conv_drain_mode: bool,
+    pub cloud_conv_insecure: bool,
+    pub cloud_conv_secret: Option<String>,
+    pub cloud_conv_secret_next: Option<String>,
+    pub cloud_conv_send_key: crate::cloud_auth::HmacKeyId,
+}
+
+impl WorkerConfig {
+    /// Returns `true` when Cloud Conversations are active in normal or drain mode.
+    pub const fn cloud_conv_any_active(&self) -> bool {
+        self.cloud_conv_enabled || self.cloud_conv_drain_mode
+    }
+
+    /// Returns `true` when `CONTENT_SECURITY_POLICY` must be attached to UI & `/assets/*`
+    /// responses (`RFC-010` §4.3.1).
+    pub const fn csp_enabled(&self) -> bool {
+        self.nodes_enabled || self.cloud_conv_enabled || self.cloud_conv_drain_mode
+    }
+
+    /// Returns live HMAC secret configuration for dynamic `c2e`/`e2c` signing and verification.
+    pub fn cloud_conv_secrets(&self) -> crate::cloud_auth::CloudConvSecrets {
+        crate::cloud_auth::CloudConvSecrets {
+            primary: self.cloud_conv_secret.clone(),
+            next: self.cloud_conv_secret_next.clone(),
+            send_key: self.cloud_conv_send_key,
+        }
+    }
+}
+
+/// Unified `AuthMode::None` protection across ALL public Cloud Conversation HTTP routes and
+/// `CloudBrowser` WebSockets (`RFC-010` §4.1.4 item 2): allowed in `AuthMode::Password` (cookie),
+/// `AuthMode::Proxy`, or `Bearer pko_`; rejected in `AuthMode::None` with
+/// `403 cloud_conv_auth_required` unless `PIKA_CLOUD_CONV_INSECURE=true`.
+pub fn enforce_cloud_auth_mode_gate(
+    cfg: &WorkerConfig,
+    principal: &OwnerPrincipal,
+) -> Result<(), AuthError> {
+    if matches!(principal, OwnerPrincipal::None) && !cfg.cloud_conv_insecure {
+        return Err(AuthError::new(403, "cloud_conv_auth_required"));
+    }
+    Ok(())
 }
 
 impl Default for WorkerConfig {
@@ -198,6 +242,14 @@ impl Default for WorkerConfig {
             vault_key: None,
             telemetry_net_usd_enabled: false,
             allowed_uids: None,
+            cloud_conv_enabled: false,
+            cloud_conv_accept_new: false,
+            cloud_conv_pause_exec: false,
+            cloud_conv_drain_mode: false,
+            cloud_conv_insecure: false,
+            cloud_conv_secret: None,
+            cloud_conv_secret_next: None,
+            cloud_conv_send_key: crate::cloud_auth::HmacKeyId::Primary,
         }
     }
 }

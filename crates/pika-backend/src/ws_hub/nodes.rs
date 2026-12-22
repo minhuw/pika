@@ -81,6 +81,50 @@ fn build_nodes_list_json<M: Meta>(
     }))
 }
 
+pub fn build_cloud_browser_initial_frames() -> Vec<String> {
+    let welcome = json!({
+        "type": "welcome",
+        "serverVersion": env!("CARGO_PKG_VERSION"),
+        "transportVersion": 2,
+        "limits": {
+            "heartbeatSeconds": 20,
+            "maxFrameBytes": NODE_MAX_FRAME_BYTES,
+            "maxChannels": NODE_MAX_CHANNELS,
+        }
+    })
+    .to_string();
+    let nodes = json!({ "type": "nodes", "items": [] }).to_string();
+    vec![welcome, nodes]
+}
+
+/// Broadcasts a non-fatal `cloud_conv_status` wakeup frame to BOTH `NodeBrowser`
+/// (`kind:node_browser`) and `CloudBrowser` (`kind:cloud_browser`) sockets (`RFC-010` §4.3.1).
+pub fn broadcast_cloud_conv_status(
+    transport: &dyn WsTransport,
+    conversation_id: &str,
+    status: &str,
+    archive_state: Option<&str>,
+    updated_at: i64,
+) {
+    let mut payload = json!({
+        "type": "cloud_conv_status",
+        "conversationId": conversation_id,
+        "status": status,
+        "updatedAt": updated_at,
+    });
+    if let Some(arch) = archive_state {
+        payload["archiveState"] = json!(arch);
+    }
+    let frame = payload.to_string();
+    for tag in [WsKind::NodeBrowser.kind_tag(), WsKind::CloudBrowser.kind_tag()] {
+        for (cid, att) in transport.list_conns_with_tag(tag) {
+            if matches!(att.kind, WsKind::NodeBrowser | WsKind::CloudBrowser) {
+                transport.send_text(&cid, &frame);
+            }
+        }
+    }
+}
+
 pub fn build_node_browser_initial_frames<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
@@ -277,6 +321,14 @@ pub(super) fn handle_node_frame_raw<M: Meta>(
     let Some(channel_id) = channel_id else {
         return Ok(());
     };
+    if att.kind == WsKind::CloudBrowser {
+        send_json(
+            transport,
+            &att.conn_id,
+            &json!({ "type": "close", "channel": channel_id, "code": "nodes_disabled" }),
+        );
+        return Ok(());
+    }
     let Some(body) = body else {
         transport.close_conn(&att.conn_id, WS_CLOSE_BAD_FRAME, "missing_body");
         return Ok(());
@@ -319,6 +371,15 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
 ) -> anyhow::Result<()> {
     match msg_type {
         "open" => {
+            if att.kind == WsKind::CloudBrowser {
+                let req_ref = val.get("ref").cloned().unwrap_or(Value::Null);
+                send_json(
+                    transport,
+                    &att.conn_id,
+                    &json!({ "type": "refused", "ref": req_ref, "code": "unknown_node" }),
+                );
+                return Ok(());
+            }
             if att.kind != WsKind::NodeBrowser {
                 transport.close_conn(&att.conn_id, WS_CLOSE_FORBIDDEN, "forbidden");
                 return Ok(());
@@ -430,6 +491,14 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
             let Some(channel_id) = val.get("channel").and_then(Value::as_str) else {
                 return Ok(());
             };
+            if att.kind == WsKind::CloudBrowser {
+                send_json(
+                    transport,
+                    &att.conn_id,
+                    &json!({ "type": "close", "channel": channel_id, "code": "nodes_disabled" }),
+                );
+                return Ok(());
+            }
             let Some(body) = val.get("body") else {
                 transport.close_conn(&att.conn_id, WS_CLOSE_BAD_FRAME, "missing_body");
                 return Ok(());
@@ -459,6 +528,9 @@ pub(super) fn handle_node_ws_frame<M: Meta>(
             }
         }
         "close" => {
+            if att.kind == WsKind::CloudBrowser {
+                return Ok(());
+            }
             let Some(channel_id) = val.get("channel").and_then(Value::as_str) else {
                 return Ok(());
             };

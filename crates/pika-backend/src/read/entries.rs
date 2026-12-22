@@ -15,6 +15,7 @@ use pika_core::redact::json::{
 use pika_core::redact::{
     ArrayElementAction, FieldAction, JsonScrubCursor, JsonStreamHook, NoopHook,
     OwnedPikaOmitMemoryHook, PIKA_RULES, PikaObjState, PikaOmitMemoryHook, PikaScope, REDACTED,
+    omit_memory_preview_bounded,
 };
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 use pika_core::util::{base64_decode, cut_bytes, cut_chars, format_iso_ms, parse_iso_ms, parse_json_lenient};
@@ -1159,43 +1160,22 @@ fn stream_rewrite_large_valid_json(
 /// cutting so learned secrets straddling the `64 KiB` boundary are NEVER leaked!
 fn write_bounded_preview_string(
     text: &str,
-    valid_json: bool,
+    do_omit_mem: bool,
     memory_calls: &BTreeSet<String>,
     scope: Option<&PikaScope<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<(), ReadError> {
-    if let Some(sc) = scope {
-        if valid_json {
-            let hook = PikaOmitMemoryHook::new(memory_calls);
-            let mut cursor = sc
-                .new_json_scrub_cursor(text, &hook, true)
+    if do_omit_mem {
+        let preview =
+            omit_memory_preview_bounded(text, memory_calls, scope, MAX_ENTRY_PREVIEW_BYTES)
                 .map_err(map_mem_pool_err)?;
-            let mut preview_bytes: Vec<u8> = Vec::with_capacity(MAX_ENTRY_PREVIEW_BYTES.min(text.len()));
-            while preview_bytes.len() < MAX_ENTRY_PREVIEW_BYTES {
-                let want = (MAX_ENTRY_PREVIEW_BYTES - preview_bytes.len()).max(4096);
-                let Some(chunk) = sc
-                    .next_json_scrub_chunk(&mut cursor, text, &hook, want)
-                    .map_err(map_mem_pool_err)?
-                else {
-                    break;
-                };
-                let take = chunk.len().min(MAX_ENTRY_PREVIEW_BYTES - preview_bytes.len());
-                preview_bytes.extend_from_slice(&chunk[..take]);
-            }
-            // Trim to valid UTF-8 boundary cleanly.
-            let preview_str = match std::str::from_utf8(&preview_bytes) {
-                Ok(s) => s,
-                Err(e) => std::str::from_utf8(&preview_bytes[..e.valid_up_to()]).unwrap_or(""),
-            };
-            write_json_quoted(preview_str, out)
-                .map_err(|_| ReadError::new(500, "internal_error"))?;
-        } else {
-            let scrubbed = sc
-                .scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false)
-                .map_err(map_mem_pool_err)?;
-            let cut = cut_bytes(&scrubbed, MAX_ENTRY_PREVIEW_BYTES);
-            write_json_quoted(cut, out).map_err(|_| ReadError::new(500, "internal_error"))?;
-        }
+        write_json_quoted(&preview, out).map_err(|_| ReadError::new(500, "internal_error"))?;
+    } else if let Some(sc) = scope {
+        let scrubbed = sc
+            .scrub_text_windowed_prefix(text, MAX_ENTRY_PREVIEW_BYTES, None, false)
+            .map_err(map_mem_pool_err)?;
+        let cut = cut_bytes(&scrubbed, MAX_ENTRY_PREVIEW_BYTES);
+        write_json_quoted(cut, out).map_err(|_| ReadError::new(500, "internal_error"))?;
     } else {
         let cut = cut_bytes(text, MAX_ENTRY_PREVIEW_BYTES);
         write_json_quoted(cut, out).map_err(|_| ReadError::new(500, "internal_error"))?;
@@ -1293,13 +1273,10 @@ fn serialize_single_entry(
         }
         None => {
             // Path (b): > 8,192 tokens or invalid JSON -> bounded <= 64 KiB preview with `truncated: true`.
-            // Check whether text starts as valid JSON (exceeded token cap) vs malformed JSON.
-            let looks_valid_json = {
-                let t = text.trim();
-                (t.starts_with('{') && t.ends_with('}'))
-                    || (t.starts_with('[') && t.ends_with(']'))
-            };
-            write_bounded_preview_string(text, looks_valid_json, memory_calls, redact_scope, out)?;
+            // Uniform `omit_memory=1` redaction (`RFC-010` §4.3.3 item 5): when `do_omit_mem` is true,
+            // runs `omit_memory_preview_bounded` so Owner `omit_memory=1` previews and malformed lines
+            // fail closed instead of leaking raw memory content.
+            write_bounded_preview_string(text, do_omit_mem, memory_calls, redact_scope, out)?;
             true
         }
     };

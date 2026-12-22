@@ -79,6 +79,9 @@ where
             features.push(flag);
         }
     }
+    if env.worker_cfg.cloud_conv_any_active() {
+        features.push("cloud_conversations");
+    }
     let mount_base = user_mount_base(&env.worker_cfg.base_path, env.uid, req.explicit_user_mount);
     let base_path = if mount_base.is_empty() {
         "/"
@@ -94,6 +97,11 @@ where
         "auth_mode": env.worker_cfg.auth_mode.as_str(),
         "features": features,
     });
+    if env.worker_cfg.cloud_conv_enabled {
+        body["cloudCapabilities"] = json!(["messages", "sse", "memory", "web", "images", "drain"]);
+    } else if env.worker_cfg.cloud_conv_drain_mode {
+        body["cloudCapabilities"] = json!(["drain"]);
+    }
     if let Some(rev) = env
         .worker_cfg
         .revision
@@ -186,7 +194,17 @@ fn preview_project_delete_resp<M: Meta>(meta: &M, project_key: &str) -> HttpResp
             }),
         ),
         Ok(None) => HttpResponse::err(404, "not_found"),
-        Err(_) => HttpResponse::err(500, "internal_error"),
+        Err(err) => {
+            if let Some(pika_core::CoreError::CloudSessionActive { conversation_id }) =
+                err.downcast_ref::<pika_core::CoreError>()
+            {
+                return ApiError::new(409, "cloud_session_active")
+                    .with_message(format!("cloud session active: {conversation_id}"))
+                    .with_details(json!({ "conversationId": conversation_id }))
+                    .into_http_response();
+            }
+            HttpResponse::err(500, "internal_error")
+        }
     }
 }
 
@@ -256,7 +274,17 @@ where
             effects,
         ),
         Ok(None) => HttpResponse::err(404, "not_found"),
-        Err(_) => HttpResponse::err(500, "internal_error"),
+        Err(err) => {
+            if let Some(pika_core::CoreError::CloudSessionActive { conversation_id }) =
+                err.downcast_ref::<pika_core::CoreError>()
+            {
+                return ApiError::new(409, "cloud_session_active")
+                    .with_message(format!("cloud session active: {conversation_id}"))
+                    .with_details(json!({ "conversationId": conversation_id }))
+                    .into_http_response();
+            }
+            HttpResponse::err(500, "internal_error")
+        }
     }
 }
 
@@ -366,7 +394,8 @@ where
                 if let Some(dev) = tx.query_scalar::<String>(
                     "SELECT node_id FROM sessions WHERE id = ?1",
                     sql_params!(ps),
-                )? && known_nodes.contains(&dev)
+                )? && dev != pika_core::CLOUD_NODE_ID
+                    && known_nodes.contains(&dev)
                 {
                     owning_nodes.insert(dev);
                 }
@@ -398,7 +427,17 @@ where
             )
         }
         Ok((None, _)) => HttpResponse::err(404, "not_found"),
-        Err(_) => HttpResponse::err(500, "internal_error"),
+        Err(err) => {
+            if let Some(pika_core::CoreError::CloudSessionActive { conversation_id }) =
+                err.downcast_ref::<pika_core::CoreError>()
+            {
+                return ApiError::new(409, "cloud_session_active")
+                    .with_message(format!("cloud session active: {conversation_id}"))
+                    .with_details(json!({ "conversationId": conversation_id }))
+                    .into_http_response();
+            }
+            HttpResponse::err(500, "internal_error")
+        }
     }
 }
 

@@ -207,6 +207,7 @@ pub(super) fn delete_conn_ephemeral_tx(
 
 pub(super) fn load_device_names(tx: &dyn MetaRead) -> anyhow::Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
+    map.insert(pika_core::CLOUD_NODE_ID.to_owned(), "Cloud".to_owned());
     let rows = tx.query("SELECT id, name FROM nodes LIMIT 500", &[])?;
     for r in rows {
         let id = r.get_str(0)?.to_owned();

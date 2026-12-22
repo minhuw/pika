@@ -1,0 +1,1181 @@
+//! Comprehensive RFC-010 Rust Backend, Native Parity, and Cloudflare Edge Worker verification suite.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::WorkerHarness;
+use pika_backend::auth::{AuthMode, WorkerConfig};
+use pika_backend::cloud_auth::{
+    CLOUD_CONV_PROTO_VERSION, CloudConvSecrets, HEADER_PROTO_WIRE, HmacDirection, HmacKeyId,
+    build_hmac_signing_input, secret_fingerprint, sign_cloud_conv_headers,
+    validate_cloud_https_origin, validate_cloud_uid, validate_conversation_id,
+    verify_cloud_conv_headers,
+};
+use pika_backend::maintenance::plan_alarm_jobs;
+use pika_backend::route_table::{
+    RouteId, RouteMatch, match_route, parse_empty_or_empty_json_object_body,
+};
+use pika_backend::split_rpc::{
+    CloudConvAccessRpcReq, CloudConvActivateRpcReq, CloudConvActivateRpcResp,
+    CloudConvConfigRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq,
+    CloudConvListRpcReq, CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
+    CloudConvRepairCompleteRpcReq, CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq,
+    CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch,
+    CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq,
+    do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete,
+    do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create, do_cloud_conv_memory_read,
+    do_cloud_conv_meta, do_cloud_conv_patch, do_cloud_conv_repair_begin,
+    do_cloud_conv_repair_complete, do_cloud_conv_seal, do_cloud_conv_sync_purge_done,
+    do_cloud_maint_begin, do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_commit_batch,
+    do_ingest_heads, do_job_begin, do_job_commit, do_reconcile_alarm_inspect,
+    parse_cloud_memory_create_body, worker_execute_sweep_gc, worker_prepare_ingest_for_caller,
+};
+use pika_backend::vault::{
+    PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
+    PutMagpieCloudSettingsRequest, PutMagpieSettingsRequest, put_cloud_mcp, put_cloud_providers,
+    put_magpie_cloud_settings, put_magpie_settings, resolve_magpie_cloud_credentials,
+};
+use pika_backend::ws_hub::{WsKind, on_ws_message};
+use pika_core::catalog::{
+    self, CLOUD_NODE_ID, CloudConversationStatus, CloudLifecycleState, CloudListOrder,
+    CloudPurgeResult, CloudSealManifest,
+};
+use pika_core::ingest::{Batch, CloudIngestCaller, IngestCaller, StreamBatch};
+use pika_core::mem_cap::MemOpClass;
+use pika_core::model_catalog::default_model_catalog;
+use pika_core::traits::{Clock, IntentSink, Meta};
+use pika_core::{CoreError, CoreResult, DEFAULT_UID};
+use serde_json::{Value, json};
+
+const TEST_VAULT_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn cloud_cfg() -> WorkerConfig {
+    WorkerConfig {
+        auth_mode: AuthMode::None,
+        nodes_enabled: false,
+        relay_enabled: true,
+        vault_key: Some(TEST_VAULT_KEY.to_owned()),
+        cloud_conv_enabled: true,
+        cloud_conv_accept_new: true,
+        cloud_conv_insecure: true,
+        cloud_conv_secret: Some("primary-secret-alpha-0123456789".to_owned()),
+        cloud_conv_secret_next: Some("next-secret-beta-9876543210".to_owned()),
+        ..Default::default()
+    }
+}
+
+struct TestIntentSink<'a>(&'a common::SqliteTestMeta);
+impl IntentSink for TestIntentSink<'_> {
+    async fn register_intents(&self, intents: &[catalog::ObjectIntentRow]) -> CoreResult<()> {
+        self.0
+            .tx(|tx| catalog::insert_object_intents(tx, intents))
+            .map_err(CoreError::Internal)
+    }
+}
+
+#[test]
+fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
+    let secrets = CloudConvSecrets {
+        primary: Some("primary-secret-01".to_owned()),
+        next: Some("next-secret-02".to_owned()),
+        send_key: HmacKeyId::Primary,
+    };
+    let uid = "用户-alpha";
+    let conv_id = "cc_testconv_1234";
+    let now_ms = 1_760_000_000_000i64;
+
+    // Verify UTF-8 byte length (not char count) in canonical signing string!
+    let input = build_hmac_signing_input(
+        HmacDirection::C2e,
+        HmacKeyId::Primary,
+        now_ms,
+        uid,
+        conv_id,
+        "post",
+        "/__internal/cloud-conv/ingest/batch/",
+        "7",
+    );
+    assert!(input.contains(&format!("{}:{uid}", uid.len())));
+    assert_eq!(uid.len(), 12); // 2 x 3-byte UTF-8 chars + 6 ASCII bytes
+    assert!(input.contains("\nPOST\n/__internal/cloud-conv/ingest/batch\n1:7"));
+
+    // Sign with primary & verify live dual-key acceptance
+    let hdrs = sign_cloud_conv_headers(
+        &secrets,
+        HmacDirection::C2e,
+        uid,
+        conv_id,
+        "POST",
+        "/__internal/cloud-conv/ingest/batch",
+        "7",
+        now_ms,
+    )
+    .unwrap();
+    let v = verify_cloud_conv_headers(
+        &hdrs,
+        "POST",
+        &secrets,
+        HmacDirection::C2e,
+        uid,
+        conv_id,
+        "/__internal/cloud-conv/ingest/batch",
+        true,
+        now_ms + 299_000,
+    )
+    .unwrap();
+    assert_eq!(v.key_id, HmacKeyId::Primary);
+    assert_eq!(v.scope_extra, "7");
+
+    // Direction separation (`e2c` fails `c2e` verification)
+    let err = verify_cloud_conv_headers(
+        &hdrs,
+        "POST",
+        &secrets,
+        HmacDirection::E2c,
+        uid,
+        conv_id,
+        "/__internal/cloud-conv/ingest/batch",
+        true,
+        now_ms,
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 401);
+
+    // Timestamp skew > 300s -> 401
+    let skew_err = verify_cloud_conv_headers(
+        &hdrs,
+        "POST",
+        &secrets,
+        HmacDirection::C2e,
+        uid,
+        conv_id,
+        "/__internal/cloud-conv/ingest/batch",
+        true,
+        now_ms + 300_001,
+    )
+    .unwrap_err();
+    assert_eq!(skew_err.status, 401);
+
+    // Wrong protocol header -> 400 unsupported_protocol_version BEFORE 401
+    let mut bad_proto = hdrs.clone();
+    for (k, val) in &mut bad_proto {
+        if k.eq_ignore_ascii_case(HEADER_PROTO_WIRE) {
+            *val = "99".to_owned();
+        }
+    }
+    let proto_err = verify_cloud_conv_headers(
+        &bad_proto,
+        "POST",
+        &secrets,
+        HmacDirection::C2e,
+        uid,
+        conv_id,
+        "/__internal/cloud-conv/ingest/batch",
+        true,
+        now_ms,
+    )
+    .unwrap_err();
+    assert_eq!(proto_err.status, 400);
+    assert_eq!(proto_err.code, "unsupported_protocol_version");
+
+    // Rotation: switch send_key to Next and verify fingerprints
+    let next_secrets = CloudConvSecrets {
+        send_key: HmacKeyId::Next,
+        ..secrets.clone()
+    };
+    let next_hdrs = sign_cloud_conv_headers(
+        &next_secrets,
+        HmacDirection::C2e,
+        "",
+        "",
+        "GET",
+        "/__internal/cloud-conv/auth-status",
+        "",
+        now_ms,
+    )
+    .unwrap();
+    let v_next = verify_cloud_conv_headers(
+        &next_hdrs,
+        "GET",
+        &secrets,
+        HmacDirection::C2e,
+        "",
+        "",
+        "/__internal/cloud-conv/auth-status",
+        false,
+        now_ms,
+    )
+    .unwrap();
+    assert_eq!(v_next.key_id, HmacKeyId::Next);
+    let st = next_secrets.build_auth_status("0.4.1");
+    assert_eq!(st.proto, CLOUD_CONV_PROTO_VERSION);
+    assert_eq!(st.primary_fp, secret_fingerprint(secrets.primary.as_deref()));
+    assert_eq!(st.primary_fp.as_deref().unwrap().len(), 12);
+
+    // Origin validator strict SSRF checks
+    assert!(validate_cloud_https_origin("https://magpie.example.com").is_ok());
+    assert!(validate_cloud_https_origin("http://magpie.example.com").is_err());
+    assert!(validate_cloud_https_origin("https://127.0.0.1").is_err());
+    assert!(validate_cloud_https_origin("https://10.0.0.1").is_err());
+    assert!(validate_cloud_https_origin("https://169.254.169.254").is_err());
+    assert!(validate_cloud_https_origin("https://[::ffff:127.0.0.1]").is_err());
+    assert!(validate_cloud_https_origin("https://svc.internal").is_err());
+    assert!(validate_cloud_https_origin("https://user:pass@magpie.example.com").is_err());
+    assert!(validate_cloud_https_origin("https://magpie.example.com/path").is_err());
+
+    assert!(validate_cloud_uid("alice_1"));
+    assert!(!validate_cloud_uid("bad%20uid"));
+    assert!(validate_conversation_id("cc_AbCd1234"));
+    assert!(!validate_conversation_id("bad_id"));
+}
+
+#[test]
+fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
+    let h = WorkerHarness::new(cloud_cfg());
+
+    // Configure legacy `vault:magpie` first — MUST NOT satisfy `vault:magpie_cloud`!
+    put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://legacy.example.com".to_owned()),
+            api_key: Some("legacy-key-123456".to_owned()),
+            clear_api_key: false,
+            node_overrides: None,
+        },
+    )
+    .unwrap();
+    let err = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "magpie_cloud_unconfigured");
+
+    // Creating `vault:magpie_cloud` with empty/missing apiKey -> 400 api_key_required_on_origin_change
+    let err = put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://cloud-a.example.com".to_owned()),
+            api_key: Some("   ".to_owned()),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "api_key_required_on_origin_change");
+
+    // Valid creation succeeds
+    let (_, view) = put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://cloud-a.example.com".to_owned()),
+            api_key: Some("sk-cloud-secret-1111".to_owned()),
+        },
+    )
+    .unwrap();
+    assert_eq!(view["configured"], true);
+    assert_eq!(view["baseUrl"], "https://cloud-a.example.com");
+
+    // Same origin with omitted key preserves existing key
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://cloud-a.example.com".to_owned()),
+            api_key: None,
+        },
+    )
+    .unwrap();
+    let creds = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap();
+    assert_eq!(creds.api_key, "sk-cloud-secret-1111");
+
+    // Changing origin without a new non-empty apiKey -> 400 api_key_required_on_origin_change!
+    let err = put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://cloud-b.example.com".to_owned()),
+            api_key: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "api_key_required_on_origin_change");
+
+    // Stage 4 direct providers & remote MCP
+    put_cloud_providers(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudProvidersRequest {
+            providers: vec![PutCloudProviderInput {
+                id: "openai-direct".to_owned(),
+                name: Some("OpenAI Direct".to_owned()),
+                api: Some("openai-completions".to_owned()),
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: Some("sk-openai-test-9999".to_owned()),
+                headers: BTreeMap::new(),
+                enabled: true,
+            }],
+        },
+    )
+    .unwrap();
+    put_cloud_mcp(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudMcpRequest {
+            servers: vec![PutCloudMcpServerInput {
+                id: "docs-mcp".to_owned(),
+                name: Some("Docs".to_owned()),
+                url: "https://mcp.example.com/v1".to_owned(),
+                api_key: Some("tok-mcp-secret".to_owned()),
+                clear_api_key: false,
+                headers: BTreeMap::new(),
+                allowed_tools: Some(vec!["search_docs".to_owned()]),
+                enabled: true,
+            }],
+        },
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn auth_mode_none_gate_cloud_browser_ws_csp_and_health() {
+    // 1. AuthMode::None with cloud_conv_insecure=false -> 403 cloud_conv_auth_required across HTTP & WS
+    let mut cfg = cloud_cfg();
+    cfg.cloud_conv_insecure = false;
+    let mut h = WorkerHarness::new(cfg);
+
+    let r = h
+        .call("/api/v1/settings/magpie-cloud", "GET", vec![], vec![])
+        .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&r.body).unwrap()["error"],
+        "cloud_conv_auth_required"
+    );
+
+    let ws_denied = h
+        .call(
+            "/api/v1/node/connect",
+            "GET",
+            vec![
+                ("upgrade", "websocket"),
+                ("origin", "https://localhost"),
+                ("host", "localhost"),
+            ],
+            vec![],
+        )
+        .await;
+    assert_eq!(ws_denied.status, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ws_denied.body).unwrap()["error"],
+        "cloud_conv_auth_required"
+    );
+
+    // 2. nodes_enabled=true, AuthMode::None, nodes_insecure=false, cloud_conv_insecure=true:
+    //    admits STRICTLY `WsKind::CloudBrowser` (NEVER physical nodes!).
+    let mut mixed_cfg = cloud_cfg();
+    mixed_cfg.nodes_enabled = true;
+    mixed_cfg.nodes_insecure = false;
+    mixed_cfg.cloud_conv_insecure = true;
+    let mut hm = WorkerHarness::new(mixed_cfg);
+
+    let ws_resp = hm
+        .call(
+            "/api/v1/node/connect",
+            "GET",
+            vec![
+                ("upgrade", "websocket"),
+                ("origin", "https://localhost"),
+                ("host", "localhost"),
+            ],
+            vec![],
+        )
+        .await;
+    let plan = ws_resp.ws_accept.expect("should accept CloudBrowser WS");
+    assert_eq!(plan.attachment.kind, WsKind::CloudBrowser);
+    assert!(plan.tags.iter().any(|t| t == "kind:cloud_browser"));
+    assert_eq!(plan.initial_frames.len(), 2);
+    let nodes_frame: Value = serde_json::from_str(&plan.initial_frames[1]).unwrap();
+    assert_eq!(nodes_frame["type"], "nodes");
+    assert_eq!(nodes_frame["items"].as_array().unwrap().len(), 0);
+
+    // Socket is already registered by `WorkerHarness::call`; drain initial frames and verify
+    // `open` -> refused `unknown_node` and `frame` -> close `nodes_disabled`.
+    let cid = plan.attachment.conn_id.clone();
+    let _ = hm.ws.take_inbox_json(&cid);
+    on_ws_message(
+        &hm.meta,
+        &hm.ws,
+        &hm.clock,
+        &hm.id_gen,
+        &cid,
+        r#"{"type":"open","ref":"r1","nodeId":"n1","service":"pty"}"#,
+    )
+    .unwrap();
+    on_ws_message(
+        &hm.meta,
+        &hm.ws,
+        &hm.clock,
+        &hm.id_gen,
+        &cid,
+        r#"{"type":"frame","channel":"ch-7","body":{"data":"abc"}}"#,
+    )
+    .unwrap();
+    let sent = hm.ws.take_inbox_json(&cid);
+    assert!(
+        sent.iter()
+            .any(|v| v["type"] == "refused" && v["ref"] == "r1" && v["code"] == "unknown_node")
+    );
+    assert!(
+        sent.iter()
+            .any(|v| v["type"] == "close" && v["channel"] == "ch-7" && v["code"] == "nodes_disabled")
+    );
+
+    // 3. CSP emitted by serve_ui when nodes_enabled=false && cloud_conv_enabled=true
+    let mut cloud_only = WorkerHarness::new(cloud_cfg());
+    let ui_resp = cloud_only.call("/", "GET", vec![], vec![]).await;
+    assert_eq!(ui_resp.status, 200);
+    assert!(
+        ui_resp
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+    );
+
+    // 4. `/api/health` emits `"cloud_conversations"` and `cloudCapabilities`
+    let health = cloud_only.call("/api/health", "GET", vec![], vec![]).await;
+    assert_eq!(health.status, 200);
+    let hv: Value = serde_json::from_slice(&health.body).unwrap();
+    let feats = hv["features"].as_array().unwrap();
+    assert!(feats.iter().any(|f| f == "cloud_conversations"));
+    let caps = hv["cloudCapabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "messages"));
+    assert!(caps.iter().any(|c| c == "drain"));
+
+    // Drain-only health emits `["drain"]`
+    let mut drain_cfg = WorkerConfig {
+        cloud_conv_drain_mode: true,
+        nodes_enabled: false,
+        ..Default::default()
+    };
+    drain_cfg.auth_mode = AuthMode::None;
+    let mut hd = WorkerHarness::new(drain_cfg);
+    let dh = hd.call("/api/health", "GET", vec![], vec![]).await;
+    let dhv: Value = serde_json::from_slice(&dh.body).unwrap();
+    assert_eq!(dhv["cloudCapabilities"], json!(["drain"]));
+
+    // Default single-user UID containing '%' rejected with 400 unsupported_cloud_uid
+    let mut pct_cfg = cloud_cfg();
+    pct_cfg.single_user = "bad%uid".to_owned();
+    let mut hp = WorkerHarness::new(pct_cfg);
+    let pr = hp
+        .call("/api/v1/settings/magpie-cloud", "GET", vec![], vec![])
+        .await;
+    assert_eq!(pr.status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&pr.body).unwrap()["error"],
+        "unsupported_cloud_uid"
+    );
+}
+
+#[test]
+fn route_table_stage3_empty_action_body_and_query_validation() {
+    let cfg = cloud_cfg();
+
+    // Empty body with no Content-Type passes on seal / archive-repair
+    assert!(parse_empty_or_empty_json_object_body(b"", None).is_ok());
+    assert!(parse_empty_or_empty_json_object_body(b"{}", Some("application/json")).is_ok());
+    assert_eq!(
+        parse_empty_or_empty_json_object_body(b"   ", Some("application/json"))
+            .unwrap_err()
+            .status,
+        400
+    );
+    assert_eq!(
+        parse_empty_or_empty_json_object_body(&[b' '; 65], Some("application/json"))
+            .unwrap_err()
+            .status,
+        413
+    );
+    assert_eq!(
+        parse_empty_or_empty_json_object_body(b"{}", Some("text/plain"))
+            .unwrap_err()
+            .status,
+        415
+    );
+
+    // Stage-3 route validation: beforeEntry + afterEntry rejected, afterRev rejected
+    let RouteMatch::Matched(m_msg) = match_route("/api/v1/cloud/conversations/cc_abc123/messages")
+    else {
+        panic!("expected OwnerCloudConversationMessages");
+    };
+    assert_eq!(m_msg.id, RouteId::OwnerCloudConversationMessages);
+    let err = m_msg
+        .id
+        .validate_stage3("GET", &m_msg, "beforeEntry=10&afterEntry=5", None, &cfg)
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+
+    let RouteMatch::Matched(m_ev) = match_route("/api/v1/cloud/conversations/cc_abc123/events")
+    else {
+        panic!("expected OwnerCloudConversationEvents");
+    };
+    let err = m_ev
+        .id
+        .validate_stage3("GET", &m_ev, "afterRev=3", None, &cfg)
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+
+    // Seal route allows missing Content-Type in Stage 3 (body checked in Stage 4)
+    let RouteMatch::Matched(m_seal) = match_route("/api/v1/cloud/conversations/cc_abc123/seal")
+    else {
+        panic!("expected OwnerCloudConversationSeal");
+    };
+    assert!(
+        m_seal
+            .id
+            .validate_stage3("POST", &m_seal, "", None, &cfg)
+            .is_ok()
+    );
+    assert_eq!(
+        m_seal
+            .id
+            .validate_stage3("POST", &m_seal, "", Some("text/plain"), &cfg)
+            .unwrap_err()
+            .status,
+        415
+    );
+}
+
+#[tokio::test]
+async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintenance() {
+    let mut h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-live-123456".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    // 1. Create (`initializing`) with Idempotency-Key + conflict check
+    let create_req = CloudConvCreateRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        idempotency_key: Some("idem-1".to_owned()),
+        name: Some("My Cloud Chat".to_owned()),
+        provider: Some("magpie".to_owned()),
+        model: Some("claude-sonnet-4-5".to_owned()),
+        thinking: Some("medium".to_owned()),
+        service_tier: Some("standard".to_owned()),
+        language: Some("English".to_owned()),
+        tools: Some(CloudToolsPatch {
+            memory: Some(true),
+            web: Some(false),
+            mcp: Some(false),
+            browser: None,
+        }),
+    };
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, Some(&cat), &create_req)
+        .into_result()
+        .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert_eq!(init_conv.lifecycle_state, CloudLifecycleState::Initializing);
+    let conv_id = init_conv.id.clone();
+    let session_id = init_conv.session_id.clone();
+
+    // Different params with same Idempotency-Key -> 409 idempotency_conflict
+    let mut conflict_req = create_req.clone();
+    conflict_req.name = Some("Different".to_owned());
+    let conflict_err =
+        do_cloud_conv_create(&h.meta, &h.worker_cfg, &h.clock, &h.id_gen, Some(&cat), &conflict_req)
+            .into_result()
+            .unwrap_err();
+    assert_eq!(conflict_err.status, 409);
+    assert_eq!(conflict_err.code, "idempotency_conflict");
+
+    // 2. Activate CAS (`initializing -> active`)
+    let act = do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            init_nonce: init_nonce.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(matches!(act, CloudConvActivateRpcResp::Activated { .. }));
+
+    // 3. Symmetric ingest ownership: physical node rejected (Conflict); cloud caller succeeds!
+    // Also build a > 8,192-JSON-token system message containing `sections.memory` + echoed secret
+    // so Owner `?omit_memory=1` exercises the `omit_memory_preview_bounded` streaming fallback!
+    let huge_tokens = (0..4_500)
+        .map(|i| format!(r#""k{i}":1"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let line1 = json!({
+        "type": "session",
+        "id": session_id,
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "cwd": "/cloud",
+        "version": 3
+    })
+    .to_string();
+    let line2 = format!(
+        r#"{{"type":"message","id":"m1","parentId":null,"timestamp":"2026-01-01T00:00:01.000Z","extra":{{{huge_tokens}}},"message":{{"role":"system","sections":{{"memory":"TOP_SECRET_USER_NOTE"}},"content":"prefix TOP_SECRET_USER_NOTE suffix","timestamp":1767225601000}}}}"#
+    );
+    let stream_key = format!("session:{session_id}");
+    let make_batch = || Batch {
+        client: None,
+        streams: vec![StreamBatch {
+            key: stream_key.clone(),
+            kind: "session".to_owned(),
+            offset: 0,
+            lines: vec![line1.clone(), line2.clone()],
+            staged_lines: vec![],
+            path: None,
+            meta: None,
+            goal_md: None,
+            plan_md: None,
+        }],
+    };
+    let plan = do_ingest_heads(&h.meta, &IngestHeadsReq::from_batch(&make_batch())).unwrap();
+    let intent_sink = TestIntentSink(&h.meta);
+
+    // Physical node targeting a Cloud-owned stream MUST return `Conflict` (409)!
+    let node_outcome = worker_prepare_ingest_for_caller(
+        &h.engine_cfg,
+        DEFAULT_UID,
+        &IngestCaller::PhysicalNode,
+        &plan,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        make_batch(),
+        &intent_sink,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        node_outcome,
+        pika_core::ingest::PrepareOutcome::Conflict { ref key, .. } if key == &stream_key
+    ));
+
+    // Cloud caller targeting a non-owned stream MUST fail closed with `Forbidden` (403)!
+    let cloud_caller = CloudIngestCaller {
+        conversation_id: conv_id.clone(),
+        session_id: session_id.clone(),
+        archive_epoch: 1,
+    };
+    let mut foreign_batch = make_batch();
+    foreign_batch.streams[0].key = "session:foreign-node-session".to_owned();
+    let foreign_plan =
+        do_ingest_heads(&h.meta, &IngestHeadsReq::from_batch(&foreign_batch)).unwrap();
+    let cloud_err = worker_prepare_ingest_for_caller(
+        &h.engine_cfg,
+        DEFAULT_UID,
+        &IngestCaller::CloudConv(cloud_caller.clone()),
+        &foreign_plan,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        foreign_batch,
+        &intent_sink,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cloud_err, CoreError::Forbidden(_)));
+
+    // Cloud caller prepare + commit on its own session succeeds
+    let prepared = match worker_prepare_ingest_for_caller(
+        &h.engine_cfg,
+        DEFAULT_UID,
+        &IngestCaller::CloudConv(cloud_caller.clone()),
+        &plan,
+        &h.objs,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        make_batch(),
+        &intent_sink,
+        None,
+    )
+    .await
+    .unwrap()
+    {
+        pika_core::ingest::PrepareOutcome::Prepared(p) => p,
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+    let rpc = CommitBatchRpc::from_cloud_prepared(
+        DEFAULT_UID.to_owned(),
+        cloud_caller,
+        None,
+        prepared,
+    );
+    let rpc_bytes = serde_json::to_vec(&rpc).unwrap();
+    let (commit_resp, _) = do_commit_batch(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.prices,
+        &h.sems,
+        &rpc_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(commit_resp, CommitBatchRpcResp::Committed { .. }));
+
+    // 4. Verify `"Cloud"` device label, `cloudConversationId`, `409 cloud_session_active`,
+    //    AND Owner `omit_memory=1` >8,192-token preview redaction!
+    let list_resp = h.call("/api/v1/sessions", "GET", vec![], vec![]).await;
+    assert_eq!(list_resp.status, 200);
+    let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+    let sess_item = &list_json["items"][0];
+    assert_eq!(sess_item["device"], CLOUD_NODE_ID);
+    assert_eq!(sess_item["deviceName"], "Cloud");
+    assert_eq!(sess_item["cloudConversationId"], conv_id);
+
+    // Owner preview with `omit_memory=1` on >8,192-token message MUST NOT leak memory secret!
+    let entries_resp = h
+        .call(
+            &format!("/api/v1/sessions/{session_id}/entries?omit_memory=1"),
+            "GET",
+            vec![],
+            vec![],
+        )
+        .await;
+    assert_eq!(entries_resp.status, 200);
+    let entries_text = String::from_utf8_lossy(&entries_resp.body);
+    assert!(
+        !entries_text.contains("TOP_SECRET_USER_NOTE"),
+        "omit_memory=1 leaked memory block in >8192-token Owner preview!"
+    );
+    // Unredacted Owner raw entry MUST remain completely unaffected!
+    let raw_resp = h
+        .call(
+            &format!("/api/v1/sessions/{session_id}/entries/1/raw"),
+            "GET",
+            vec![],
+            vec![],
+        )
+        .await;
+    assert_eq!(raw_resp.status, 200);
+    assert!(
+        String::from_utf8_lossy(&raw_resp.body).contains("TOP_SECRET_USER_NOTE"),
+        "unredacted Owner /raw must remain untouched"
+    );
+
+    // Regular DELETE /api/v1/sessions/:sid MUST return 409 cloud_session_active!
+    let del_sess = h
+        .call(
+            &format!("/api/v1/sessions/{session_id}"),
+            "DELETE",
+            vec![("origin", "https://localhost"), ("host", "localhost")],
+            vec![],
+        )
+        .await;
+    assert_eq!(del_sess.status, 409);
+    let del_body: Value = serde_json::from_slice(&del_sess.body).unwrap();
+    assert_eq!(del_body["error"], "cloud_session_active");
+    assert_eq!(del_body["details"]["conversationId"], conv_id);
+
+    // 5. Cloud Memory: create-only, scope-locked, atomic private_memory latch, permanent dedup, taint isolation
+    let bad_mem = parse_cloud_memory_create_body(
+        br#"{"conversationId":"cc_abc123","taskId":"t1","id":"existing","title":"T","body":"B"}"#,
+        Some("t1"),
+    )
+    .unwrap_err();
+    assert_eq!(bad_mem.status, 403);
+    assert_eq!(bad_mem.code, "cloud_memory_create_only");
+
+    let mem_create_req = parse_cloud_memory_create_body(
+        serde_json::to_vec(&json!({
+            "conversationId": conv_id,
+            "taskId": "task-42",
+            "title": "User prefers concise Rust",
+            "body": "Always write idiomatic Rust without unwrap() in production paths."
+        }))
+        .unwrap()
+        .as_slice(),
+        Some("task-42"),
+    )
+    .unwrap();
+    let saved1 =
+        do_cloud_conv_memory_create(&h.meta, &h.clock, &h.id_gen, &mem_create_req)
+            .into_result()
+            .unwrap();
+    assert!(saved1.created);
+    let saved2 =
+        do_cloud_conv_memory_create(&h.meta, &h.clock, &h.id_gen, &mem_create_req)
+            .into_result()
+            .unwrap();
+    assert!(!saved2.created);
+    assert_eq!(saved1.note_id, saved2.note_id);
+
+    // Verify conversation is now irreversibly latched to `private_memory` -> PATCH enabling web/mcp fails 409 memory_already_exposed!
+    let patch_web_err = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            tools: Some(CloudToolsPatch {
+                web: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(patch_web_err.status, 409);
+    assert_eq!(patch_web_err.code, "memory_already_exposed");
+
+    // Memory read returns bounded user-scope notes
+    let mem_read = do_cloud_conv_memory_read(
+        &h.meta,
+        &h.clock,
+        &CloudMemoryReadRpcReq {
+            conversation_id: conv_id.clone(),
+            query: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(mem_read["scope"], "user");
+    assert_eq!(mem_read["notes"].as_array().unwrap().len(), 1);
+
+    // 6. Config hydration, Meta callback (preserves owner title), List, Repair, Seal, Delete
+    let cfg_val = do_cloud_conv_config(
+        &h.meta,
+        &h.worker_cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: conv_id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(cfg_val["conversationId"], conv_id);
+    assert_eq!(cfg_val["magpieCloud"]["apiKey"], "sk-magpie-live-123456");
+
+    let meta_ok = do_cloud_conv_meta(
+        &h.meta,
+        &h.ws,
+        &h.clock,
+        &CloudConvMetaRpcReq {
+            id: conv_id.clone(),
+            archive_epoch: 1,
+            meta_seq: 1,
+            status: Some(CloudConversationStatus::Running),
+            last_error: None,
+            archive_state: None,
+            auto_name: Some("Auto Overwrite Attempt".to_owned()),
+            last_turn_at: Some(h.clock.now_ms()),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(meta_ok["ignored"], false);
+    let fetched = do_cloud_conv_get(
+        &h.meta,
+        &CloudConvAccessRpcReq {
+            id: conv_id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(fetched.conversation.name.as_deref(), Some("My Cloud Chat"));
+
+    // List `order=id`
+    let list_page = do_cloud_conv_list(
+        &h.meta,
+        &CloudConvListRpcReq {
+            order: CloudListOrder::Id,
+            limit: 10,
+            archived: None,
+            include_sealed: true,
+            cursor: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(list_page.items.len(), 1);
+
+    // Archive repair begin + complete
+    let rep_begin = do_cloud_conv_repair_begin(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &h.id_gen,
+        &CloudConvRepairBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(rep_begin.archive_epoch, 2);
+    let rep_done = do_cloud_conv_repair_complete(
+        &h.meta,
+        &h.clock,
+        &CloudConvRepairCompleteRpcReq {
+            id: conv_id.clone(),
+            archive_epoch: 2,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rep_done.completed);
+
+    // Seal (`active -> sealed`)
+    let sha = "a".repeat(64);
+    let sealed = do_cloud_conv_seal(
+        &h.meta,
+        &h.clock,
+        &CloudConvSealRpcReq {
+            id: conv_id.clone(),
+            manifest: CloudSealManifest {
+                sealed_entry_id: 5,
+                sealed_entry_count: 5,
+                sealed_inbox_count: 0,
+                sealed_sha256: sha.clone(),
+            },
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(sealed.sealed_entry_id, 5);
+
+    // Sealed delete WITHOUT expectedSealed params MUST fail 409 sealed_condition_mismatch!
+    let bad_del = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(bad_del.status, 409);
+    assert_eq!(bad_del.code, "sealed_condition_mismatch");
+
+    // Matching sealed delete transitions to `deleting` + queues `pending_cloud_purges`
+    let del_ok = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv_id.clone(),
+            drain_mode: true,
+            expected_sealed_entry_id: Some(5),
+            expected_sealed_sha256: Some(sha),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!del_ok.already_deleted);
+
+    // Split `plan_alarm_jobs` schedules `CloudMaintenance` separately in `cloud_jobs`!
+    let alarm_plan = plan_alarm_jobs(&h.engine_cfg, &h.meta, h.clock.now_ms(), DEFAULT_UID).unwrap();
+    assert_eq!(alarm_plan.cloud_jobs.len(), 1);
+
+    // `do_cloud_maint_defer_disabled` pushes pending purge forward by +300s (zero 5s spin!)
+    let deferred = do_cloud_maint_defer_disabled(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert_eq!(deferred.deferred_purges, 1);
+    assert_eq!(deferred.next_alarm_ms, h.clock.now_ms() + 300_000);
+
+    // Advance clock past deferral, run CloudMaintenance begin -> commit -> tenant_cloud_empty
+    h.clock.advance(301_000);
+    let maint_begin = do_cloud_maint_begin(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &h.id_gen,
+        &CloudMaintBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(maint_begin.purges.len(), 1);
+    let claim_token = maint_begin.purges[0].claim_token.clone();
+
+    // Sync purge done MUST NOT delete a claimed purge (`claim_token IS NULL` guard)!
+    let sync_noop = do_cloud_conv_sync_purge_done(
+        &h.meta,
+        &CloudConvSyncPurgeDoneRpcReq {
+            id: conv_id.clone(),
+            init_nonce: init_nonce.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!sync_noop.purged);
+
+    let maint_commit = do_cloud_maint_commit(
+        &h.meta,
+        &h.clock,
+        &CloudMaintCommitRpcReq {
+            repairs: vec![],
+            purges: vec![CloudPurgeResult::Completed {
+                conversation_id: conv_id.clone(),
+                claim_token,
+            }],
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(maint_commit.purges_completed, 1);
+    assert!(maint_commit.tenant_cloud_empty);
+
+    // Cron reconcile confirms tenant is empty and no alarm needed
+    let rec = do_reconcile_alarm_inspect(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert!(rec.tenant_cloud_empty);
+    assert!(!rec.alarm_armed);
+
+    // 7. SweepGc fairness: `failed_retired_ids` gets +300s backoff and followup alarm!
+    h.meta
+        .tx(|tx| {
+            catalog::insert_retired_object(tx, "u/default/fail.bin", None, false, h.clock.now_ms() - 10)
+        })
+        .unwrap();
+    let gc_msg = pika_backend::jobs::JobMessage::SweepGc {
+        uid: DEFAULT_UID.to_owned(),
+        req_id: None,
+    };
+    let JobBeginRpcResp::SweepGc {
+        expired_intents,
+        due,
+        has_more_sweeps,
+        ..
+    } = do_job_begin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        &h.prices,
+        &gc_msg,
+    )
+    .unwrap()
+    else {
+        panic!("expected SweepGc");
+    };
+    let failed_id = due[0].id;
+    let permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
+    let _out = worker_execute_sweep_gc(&h.objs, &permit, expired_intents, due)
+        .await
+        .unwrap();
+    let commit = do_job_commit(
+        &h.engine_cfg,
+        &h.meta,
+        &h.clock,
+        JobCommitRpcReq::SweepGc {
+            uid: DEFAULT_UID.to_owned(),
+            succeeded_retired_ids: vec![],
+            failed_retired_ids: vec![failed_id],
+            has_more_sweeps,
+        },
+    )
+    .unwrap();
+    assert!(commit.committed);
+    assert_eq!(commit.followup_alarm_ms, Some(h.clock.now_ms() + 300_000));
+
+    // 8. Double-option null clearing on PATCH & meta callbacks, plus initial web tool tainting
+    let meta_clear: CloudConvMetaRpcReq = serde_json::from_value(json!({
+        "archiveEpoch": 1,
+        "metaSeq": 2,
+        "lastError": null
+    }))
+    .unwrap();
+    assert_eq!(meta_clear.last_error, Some(None));
+    let meta_omit: CloudConvMetaRpcReq = serde_json::from_value(json!({
+        "archiveEpoch": 1,
+        "metaSeq": 2
+    }))
+    .unwrap();
+    assert_eq!(meta_omit.last_error, None);
+
+    let patch_clear: CloudConvPatchRpcReq = serde_json::from_value(json!({
+        "language": null
+    }))
+    .unwrap();
+    assert_eq!(patch_clear.language, Some(None));
+    let patch_omit: CloudConvPatchRpcReq = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(patch_omit.language, None);
+
+    let web_create = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        None,
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            tools: Some(CloudToolsPatch {
+                web: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    let CloudConvCreateRpcResp::NeedsInit { conversation: web_conv, .. } = web_create else {
+        panic!("expected NeedsInit for web-enabled conversation");
+    };
+    assert_eq!(
+        web_conv.data_access_mode,
+        pika_core::catalog::CloudDataAccessMode::ExternalTools
+    );
+    assert!(!web_conv.tools.memory);
+    assert!(web_conv.tools.web);
+}

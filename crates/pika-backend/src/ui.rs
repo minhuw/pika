@@ -332,11 +332,11 @@ pub fn serve_ui(
     method: &str,
     rel_path: &str,
     mount_base: &str,
-    nodes_enabled: bool,
+    csp_enabled: bool,
     assets: Option<&dyn UiAssetStore>,
 ) -> UiResponse {
     let mut resp = serve_ui_inner(method, rel_path, mount_base, assets);
-    if nodes_enabled {
+    if csp_enabled {
         resp.headers.push((
             "content-security-policy".to_owned(),
             CONTENT_SECURITY_POLICY.to_owned(),

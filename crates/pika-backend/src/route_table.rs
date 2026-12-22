@@ -7,22 +7,63 @@ use pika_core::read_pin::ReadScope;
 
 use crate::api_error::ApiError;
 use crate::auth::{WorkerConfig, check_json_content_type};
+use crate::cloud_auth::validate_conversation_id;
 use crate::handlers::{HttpResponse, pct_decode};
 use crate::query::{
     QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view, parse_bot_runs_limit,
-    parse_entries_query, parse_extension_usage_days, parse_herder_detail_query,
-    parse_herder_list_query, parse_raw_omit_memory, parse_relay_events_limit,
-    parse_relay_room_detail_query, parse_relay_rooms_include_archived, parse_search_query,
-    parse_session_list_query, parse_statistics_query, parse_telemetry_days,
+    parse_cloud_conversations_list_query, parse_cloud_delete_query, parse_cloud_events_query,
+    parse_cloud_internal_conv_id_query, parse_cloud_internal_memory_query,
+    parse_cloud_messages_query, parse_entries_query, parse_extension_usage_days,
+    parse_herder_detail_query, parse_herder_list_query, parse_raw_omit_memory,
+    parse_relay_events_limit, parse_relay_room_detail_query, parse_relay_rooms_include_archived,
+    parse_search_query, parse_session_list_query, parse_statistics_query, parse_telemetry_days,
     parse_turns_query_params, parse_updates_since, parse_usage_query,
 };
 use crate::routing::normalize_path;
+
+/// Maximum body bytes allowed on empty-body/`{}` POST action routes (`seal`, `archive-repair`).
+pub const MAX_EMPTY_ACTION_BODY_BYTES: usize = 64;
+
+/// Validates an empty-body (`0 B`) or empty-JSON-object (`{}` with `application/json`) request body
+/// bounded to `<= 64 B` (`RFC-010` §4.2.5 / §4.4.2).
+pub fn parse_empty_or_empty_json_object_body(
+    body: &[u8],
+    content_type: Option<&str>,
+) -> Result<(), ApiError> {
+    if body.len() > MAX_EMPTY_ACTION_BODY_BYTES {
+        return Err(ApiError::payload_too_large().with_message(format!(
+            "request body exceeds {MAX_EMPTY_ACTION_BODY_BYTES} bytes"
+        )));
+    }
+    if body.is_empty() {
+        if let Some(ct) = content_type {
+            let trimmed = ct.trim();
+            if !trimmed.is_empty() {
+                check_json_content_type(Some(trimmed)).map_err(ApiError::from)?;
+            }
+        }
+        return Ok(());
+    }
+    check_json_content_type(content_type).map_err(ApiError::from)?;
+    let parsed: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| ApiError::bad_request("request body must be empty or {}"))?;
+    match parsed {
+        serde_json::Value::Object(map) if map.is_empty() => Ok(()),
+        _ => Err(ApiError::bad_request("request body must be empty or {}")),
+    }
+}
 
 /// Every recognized HTTP / WebSocket route in Pika.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RouteId {
     // Internal & health
     InternalTailIngest,
+    InternalCloudConvAuthStatus,
+    InternalCloudConvConfig,
+    InternalCloudConvMeta,
+    InternalCloudConvIngestStageLine,
+    InternalCloudConvIngestBatch,
+    InternalCloudConvMemory,
     Health,
 
     // Namespace 1: /api/node/*
@@ -123,7 +164,19 @@ pub enum RouteId {
     OwnerExtensionUsage,
     OwnerVisitorOrigins,
     OwnerSettingsMagpie,
+    OwnerSettingsMagpieCloud,
+    OwnerSettingsCloudProviders,
+    OwnerSettingsCloudMcp,
     OwnerSettingsPublishing,
+    OwnerCloudModels,
+    OwnerCloudConversations,
+    OwnerCloudConversation,
+    OwnerCloudConversationSeal,
+    OwnerCloudConversationExport,
+    OwnerCloudConversationArchiveRepair,
+    OwnerCloudConversationMessages,
+    OwnerCloudConversationCommands,
+    OwnerCloudConversationEvents,
     OwnerProjects,
     OwnerProjectsDeletion,
     OwnerProjectsAdoptCandidates,
@@ -197,6 +250,30 @@ fn build_router() -> matchit::Router<RouteId> {
     let entries: &[(&str, RouteId)] = &[
         // Internal & health
         ("/__internal/tail-ingest", RouteId::InternalTailIngest),
+        (
+            "/__internal/cloud-conv/auth-status",
+            RouteId::InternalCloudConvAuthStatus,
+        ),
+        (
+            "/__internal/cloud-conv/config",
+            RouteId::InternalCloudConvConfig,
+        ),
+        (
+            "/__internal/cloud-conv/meta/:id",
+            RouteId::InternalCloudConvMeta,
+        ),
+        (
+            "/__internal/cloud-conv/ingest/stage-line",
+            RouteId::InternalCloudConvIngestStageLine,
+        ),
+        (
+            "/__internal/cloud-conv/ingest/batch",
+            RouteId::InternalCloudConvIngestBatch,
+        ),
+        (
+            "/__internal/cloud-conv/memory",
+            RouteId::InternalCloudConvMemory,
+        ),
         ("/api/health", RouteId::Health),
         // Namespace 1: /api/node/*
         ("/api/node/ws", RouteId::NodeWs),
@@ -375,8 +452,50 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/visitor-origins", RouteId::OwnerVisitorOrigins),
         ("/api/v1/settings/magpie", RouteId::OwnerSettingsMagpie),
         (
+            "/api/v1/settings/magpie-cloud",
+            RouteId::OwnerSettingsMagpieCloud,
+        ),
+        (
+            "/api/v1/settings/cloud-providers",
+            RouteId::OwnerSettingsCloudProviders,
+        ),
+        ("/api/v1/settings/cloud-mcp", RouteId::OwnerSettingsCloudMcp),
+        (
             "/api/v1/settings/publishing",
             RouteId::OwnerSettingsPublishing,
+        ),
+        ("/api/v1/cloud/models", RouteId::OwnerCloudModels),
+        (
+            "/api/v1/cloud/conversations",
+            RouteId::OwnerCloudConversations,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id",
+            RouteId::OwnerCloudConversation,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/seal",
+            RouteId::OwnerCloudConversationSeal,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/export",
+            RouteId::OwnerCloudConversationExport,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/archive-repair",
+            RouteId::OwnerCloudConversationArchiveRepair,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/messages",
+            RouteId::OwnerCloudConversationMessages,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/commands",
+            RouteId::OwnerCloudConversationCommands,
+        ),
+        (
+            "/api/v1/cloud/conversations/:id/events",
+            RouteId::OwnerCloudConversationEvents,
         ),
         ("/api/v1/projects", RouteId::OwnerProjects),
         ("/api/v1/projects/deletion", RouteId::OwnerProjectsDeletion),
@@ -507,6 +626,8 @@ impl RouteId {
     pub const fn allow_header(self) -> &'static str {
         match self {
             Self::InternalTailIngest
+            | Self::InternalCloudConvMeta
+            | Self::InternalCloudConvIngestBatch
             | Self::NodeJoin
             | Self::NodeIngestBatch
             | Self::NodeSyncMagpieAck
@@ -536,9 +657,14 @@ impl RouteId {
             | Self::OwnerBotWebhookRotate
             | Self::OwnerBotNeedResolve
             | Self::OwnerRelayMessages
-            | Self::OwnerDeckProjectKeys => "POST",
+            | Self::OwnerDeckProjectKeys
+            | Self::OwnerCloudConversationSeal
+            | Self::OwnerCloudConversationArchiveRepair
+            | Self::OwnerCloudConversationCommands => "POST",
 
-            Self::NodeIngestStageLine | Self::OwnerWorkspaceAssignAgent => "PUT",
+            Self::NodeIngestStageLine
+            | Self::InternalCloudConvIngestStageLine
+            | Self::OwnerWorkspaceAssignAgent => "PUT",
 
             Self::NodeSyncBotRun | Self::NodeSyncBotNeed => "PATCH",
 
@@ -549,6 +675,8 @@ impl RouteId {
             | Self::OwnerMemoryNote => "DELETE",
 
             Self::Health
+            | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvConfig
             | Self::NodeWs
             | Self::NodeSyncMagpie
             | Self::NodeSyncBots
@@ -616,11 +744,17 @@ impl RouteId {
             | Self::OwnerRelayEvents
             | Self::OwnerRelayRoomBoards
             | Self::OwnerRelayBoard
-            | Self::OwnerAgents => "GET",
+            | Self::OwnerAgents
+            | Self::OwnerCloudConversationExport
+            | Self::OwnerCloudConversationEvents => "GET",
 
-            Self::OwnerModelCatalog => "GET, HEAD",
+            Self::OwnerModelCatalog | Self::OwnerCloudModels => "GET, HEAD",
+            Self::OwnerCloudConversations | Self::OwnerCloudConversationMessages => {
+                "GET, HEAD, POST"
+            }
             Self::PublicStatistics | Self::PublicUsage => "GET, OPTIONS",
             Self::AuthClientAuthorize
+            | Self::InternalCloudConvMemory
             | Self::OwnerAuthClients
             | Self::OwnerNodes
             | Self::OwnerMemoryNotes
@@ -639,7 +773,11 @@ impl RouteId {
             | Self::OwnerWorkspace
             | Self::OwnerDeckProject => "PATCH, DELETE",
             Self::OwnerSession | Self::OwnerBot => "GET, PATCH, DELETE",
-            Self::OwnerSettingsMagpie => "GET, PUT, DELETE",
+            Self::OwnerCloudConversation => "GET, HEAD, PATCH, DELETE",
+            Self::OwnerSettingsMagpie
+            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsCloudProviders
+            | Self::OwnerSettingsCloudMcp => "GET, PUT, DELETE",
         }
     }
 
@@ -656,161 +794,354 @@ impl RouteId {
         )
     }
 
-    pub const fn is_api_v1(self) -> bool {
+    pub const fn is_cloud_owner_route(self) -> bool {
         matches!(
             self,
-            Self::OwnerNodeBrowserWs
-                | Self::OwnerMe
-                | Self::OwnerLogin
-                | Self::OwnerLogout
-                | Self::OwnerModelCatalog
-                | Self::OwnerAuthSessions
-                | Self::OwnerAuthSessionsRevokeAll
-                | Self::OwnerAuthSession
-                | Self::OwnerAuthClients
-                | Self::OwnerAuthClientsSelf
-                | Self::OwnerAuthClient
-                | Self::OwnerTelemetry
-                | Self::OwnerRtcIceServers
-                | Self::OwnerNodes
-                | Self::OwnerNodesJoinTickets
-                | Self::OwnerNode
-                | Self::OwnerSessions
-                | Self::OwnerSession
-                | Self::OwnerSessionDeletion
-                | Self::OwnerSessionTree
-                | Self::OwnerSessionEntries
-                | Self::OwnerSessionEntryRaw
-                | Self::OwnerSessionEntryImage
-                | Self::OwnerSessionUpdates
-                | Self::OwnerSessionTurns
-                | Self::OwnerSessionTrace
-                | Self::OwnerSessionExport
-                | Self::OwnerFacets
-                | Self::OwnerTree
-                | Self::OwnerStatistics
-                | Self::OwnerUsage
-                | Self::OwnerSearch
-                | Self::OwnerHerderRuns
-                | Self::OwnerHerderRun
-                | Self::OwnerExtensionUsage
-                | Self::OwnerVisitorOrigins
-                | Self::OwnerSettingsMagpie
-                | Self::OwnerSettingsPublishing
-                | Self::OwnerProjects
-                | Self::OwnerProjectsDeletion
-                | Self::OwnerProjectsAdoptCandidates
-                | Self::OwnerProjectsAdoptLocal
-                | Self::OwnerMemory
-                | Self::OwnerMemoryNotes
-                | Self::OwnerMemoryNote
-                | Self::OwnerMemoryNoteRevisions
-                | Self::OwnerMemoryBatches
-                | Self::OwnerMemoryBatchRevert
-                | Self::OwnerBots
-                | Self::OwnerBot
-                | Self::OwnerBotMove
-                | Self::OwnerBotMemoryUndo
-                | Self::OwnerBotAutomations
-                | Self::OwnerBotAutomation
-                | Self::OwnerBotWebhooks
-                | Self::OwnerBotWebhook
-                | Self::OwnerBotWebhookRotate
-                | Self::OwnerBotWebhookDeliveries
-                | Self::OwnerBotRuns
-                | Self::OwnerBotNeeds
-                | Self::OwnerBotNeedResolve
-                | Self::OwnerRelaySessions
-                | Self::OwnerRelayRemembered
-                | Self::OwnerRelayEvents
-                | Self::OwnerRelayMessages
-                | Self::OwnerRelayRooms
-                | Self::OwnerRelayRoom
-                | Self::OwnerRelayRoomMembers
-                | Self::OwnerRelayRoomBoards
-                | Self::OwnerRelayBoard
-                | Self::OwnerWorkspaces
-                | Self::OwnerWorkspace
-                | Self::OwnerWorkspaceAssignAgent
-                | Self::OwnerAgents
-                | Self::OwnerDeckProjectKeys
-                | Self::OwnerDeckProjects
-                | Self::OwnerDeckProject
+            Self::OwnerSettingsMagpieCloud
+                | Self::OwnerSettingsCloudProviders
+                | Self::OwnerSettingsCloudMcp
+                | Self::OwnerCloudModels
+                | Self::OwnerCloudConversations
+                | Self::OwnerCloudConversation
+                | Self::OwnerCloudConversationSeal
+                | Self::OwnerCloudConversationExport
+                | Self::OwnerCloudConversationArchiveRepair
+                | Self::OwnerCloudConversationMessages
+                | Self::OwnerCloudConversationCommands
+                | Self::OwnerCloudConversationEvents
         )
+    }
+
+    pub const fn is_cloud_internal_route(self) -> bool {
+        matches!(
+            self,
+            Self::InternalCloudConvAuthStatus
+                | Self::InternalCloudConvConfig
+                | Self::InternalCloudConvMeta
+                | Self::InternalCloudConvIngestStageLine
+                | Self::InternalCloudConvIngestBatch
+                | Self::InternalCloudConvMemory
+        )
+    }
+
+    /// Exhaustive classification of `/api/v1/*` routes (`RFC-010` §4.1.2: compile-time exhaustive match).
+    pub const fn is_api_v1(self) -> bool {
+        match self {
+            Self::OwnerNodeBrowserWs
+            | Self::OwnerMe
+            | Self::OwnerLogin
+            | Self::OwnerLogout
+            | Self::OwnerModelCatalog
+            | Self::OwnerAuthSessions
+            | Self::OwnerAuthSessionsRevokeAll
+            | Self::OwnerAuthSession
+            | Self::OwnerAuthClients
+            | Self::OwnerAuthClientsSelf
+            | Self::OwnerAuthClient
+            | Self::OwnerTelemetry
+            | Self::OwnerRtcIceServers
+            | Self::OwnerNodes
+            | Self::OwnerNodesJoinTickets
+            | Self::OwnerNode
+            | Self::OwnerSessions
+            | Self::OwnerSession
+            | Self::OwnerSessionDeletion
+            | Self::OwnerSessionTree
+            | Self::OwnerSessionEntries
+            | Self::OwnerSessionEntryRaw
+            | Self::OwnerSessionEntryImage
+            | Self::OwnerSessionUpdates
+            | Self::OwnerSessionTurns
+            | Self::OwnerSessionTrace
+            | Self::OwnerSessionExport
+            | Self::OwnerFacets
+            | Self::OwnerTree
+            | Self::OwnerStatistics
+            | Self::OwnerUsage
+            | Self::OwnerSearch
+            | Self::OwnerHerderRuns
+            | Self::OwnerHerderRun
+            | Self::OwnerExtensionUsage
+            | Self::OwnerVisitorOrigins
+            | Self::OwnerSettingsMagpie
+            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsCloudProviders
+            | Self::OwnerSettingsCloudMcp
+            | Self::OwnerSettingsPublishing
+            | Self::OwnerCloudModels
+            | Self::OwnerCloudConversations
+            | Self::OwnerCloudConversation
+            | Self::OwnerCloudConversationSeal
+            | Self::OwnerCloudConversationExport
+            | Self::OwnerCloudConversationArchiveRepair
+            | Self::OwnerCloudConversationMessages
+            | Self::OwnerCloudConversationCommands
+            | Self::OwnerCloudConversationEvents
+            | Self::OwnerProjects
+            | Self::OwnerProjectsDeletion
+            | Self::OwnerProjectsAdoptCandidates
+            | Self::OwnerProjectsAdoptLocal
+            | Self::OwnerMemory
+            | Self::OwnerMemoryNotes
+            | Self::OwnerMemoryNote
+            | Self::OwnerMemoryNoteRevisions
+            | Self::OwnerMemoryBatches
+            | Self::OwnerMemoryBatchRevert
+            | Self::OwnerBots
+            | Self::OwnerBot
+            | Self::OwnerBotMove
+            | Self::OwnerBotMemoryUndo
+            | Self::OwnerBotAutomations
+            | Self::OwnerBotAutomation
+            | Self::OwnerBotWebhooks
+            | Self::OwnerBotWebhook
+            | Self::OwnerBotWebhookRotate
+            | Self::OwnerBotWebhookDeliveries
+            | Self::OwnerBotRuns
+            | Self::OwnerBotNeeds
+            | Self::OwnerBotNeedResolve
+            | Self::OwnerRelaySessions
+            | Self::OwnerRelayRemembered
+            | Self::OwnerRelayEvents
+            | Self::OwnerRelayMessages
+            | Self::OwnerRelayRooms
+            | Self::OwnerRelayRoom
+            | Self::OwnerRelayRoomMembers
+            | Self::OwnerRelayRoomBoards
+            | Self::OwnerRelayBoard
+            | Self::OwnerWorkspaces
+            | Self::OwnerWorkspace
+            | Self::OwnerWorkspaceAssignAgent
+            | Self::OwnerAgents
+            | Self::OwnerDeckProjectKeys
+            | Self::OwnerDeckProjects
+            | Self::OwnerDeckProject => true,
+
+            Self::InternalTailIngest
+            | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvConfig
+            | Self::InternalCloudConvMeta
+            | Self::InternalCloudConvIngestStageLine
+            | Self::InternalCloudConvIngestBatch
+            | Self::InternalCloudConvMemory
+            | Self::Health
+            | Self::NodeWs
+            | Self::NodeJoin
+            | Self::NodeIngestStageLine
+            | Self::NodeIngestBatch
+            | Self::NodeSyncMagpie
+            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncBots
+            | Self::NodeSyncBotDeliveryAck
+            | Self::NodeSyncBotMemory
+            | Self::NodeSyncBotRuns
+            | Self::NodeSyncBotRun
+            | Self::NodeSyncBotNeeds
+            | Self::NodeSyncBotNeed
+            | Self::AgentSessions
+            | Self::AgentSession
+            | Self::AgentSessionEntries
+            | Self::AgentSessionTree
+            | Self::AgentSessionTurns
+            | Self::AgentSessionTrace
+            | Self::AgentFacets
+            | Self::AgentTree
+            | Self::AgentStatistics
+            | Self::AgentUsage
+            | Self::AgentSearch
+            | Self::AgentHerderRuns
+            | Self::AgentHerderRun
+            | Self::AgentMemory
+            | Self::AgentMemorySearch
+            | Self::AgentMemoryNotes
+            | Self::AgentMemoryNoteForget
+            | Self::AgentMemoryUsed
+            | Self::AgentMemoryDreamLease
+            | Self::AgentMemoryDreamRenew
+            | Self::AgentMemoryDreamCommit
+            | Self::AgentMemoryDreamRelease
+            | Self::PublicWebhook
+            | Self::PublicStatistics
+            | Self::PublicUsage
+            | Self::PublicVisitorView
+            | Self::PublicSessions
+            | Self::PublicSession
+            | Self::PublicSessionTree
+            | Self::PublicSessionEntries
+            | Self::PublicSessionEntryRaw
+            | Self::PublicSessionEntryImage
+            | Self::PublicSessionUpdates
+            | Self::PublicSessionTurns
+            | Self::PublicSessionTrace
+            | Self::PublicSessionExport
+            | Self::PublicFacets
+            | Self::PublicTree
+            | Self::PublicSearch
+            | Self::AuthClientAuthorize
+            | Self::AuthClientsToken => false,
+        }
     }
 
     pub const fn is_ws_route(self) -> bool {
         matches!(self, Self::NodeWs | Self::OwnerNodeBrowserWs)
     }
 
+    /// Exhaustive `Cache-Control: no-store` error-header classification (`RFC-010` §4.1.2).
     pub const fn is_no_store_error(self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::InternalTailIngest
-                | Self::NodeSyncMagpie
-                | Self::NodeSyncMagpieAck
-                | Self::NodeSyncBots
-                | Self::NodeSyncBotDeliveryAck
-                | Self::NodeSyncBotMemory
-                | Self::NodeSyncBotRuns
-                | Self::NodeSyncBotRun
-                | Self::NodeSyncBotNeeds
-                | Self::NodeSyncBotNeed
-                | Self::AgentSessions
-                | Self::AgentSession
-                | Self::AgentSessionEntries
-                | Self::AgentSessionTree
-                | Self::AgentSessionTurns
-                | Self::AgentSessionTrace
-                | Self::AgentFacets
-                | Self::AgentTree
-                | Self::AgentStatistics
-                | Self::AgentUsage
-                | Self::AgentSearch
-                | Self::AgentHerderRuns
-                | Self::AgentHerderRun
-                | Self::AgentMemory
-                | Self::AgentMemorySearch
-                | Self::AgentMemoryNotes
-                | Self::AgentMemoryNoteForget
-                | Self::AgentMemoryUsed
-                | Self::AgentMemoryDreamLease
-                | Self::AgentMemoryDreamRenew
-                | Self::AgentMemoryDreamCommit
-                | Self::AgentMemoryDreamRelease
-                | Self::PublicWebhook
-                | Self::PublicStatistics
-                | Self::PublicUsage
-                | Self::PublicVisitorView
-                | Self::PublicSessions
-                | Self::PublicSession
-                | Self::PublicSessionTree
-                | Self::PublicSessionEntries
-                | Self::PublicSessionEntryRaw
-                | Self::PublicSessionEntryImage
-                | Self::PublicSessionUpdates
-                | Self::PublicSessionTurns
-                | Self::PublicSessionTrace
-                | Self::PublicSessionExport
-                | Self::PublicFacets
-                | Self::PublicTree
-                | Self::PublicSearch
-                | Self::AuthClientAuthorize
-                | Self::AuthClientsToken
-                | Self::OwnerBots
-                | Self::OwnerBot
-                | Self::OwnerBotMove
-                | Self::OwnerBotMemoryUndo
-                | Self::OwnerBotAutomations
-                | Self::OwnerBotAutomation
-                | Self::OwnerBotWebhooks
-                | Self::OwnerBotWebhook
-                | Self::OwnerBotWebhookRotate
-                | Self::OwnerBotWebhookDeliveries
-                | Self::OwnerBotRuns
-                | Self::OwnerBotNeeds
-                | Self::OwnerBotNeedResolve
-        )
+            | Self::InternalCloudConvAuthStatus
+            | Self::InternalCloudConvConfig
+            | Self::InternalCloudConvMeta
+            | Self::InternalCloudConvIngestStageLine
+            | Self::InternalCloudConvIngestBatch
+            | Self::InternalCloudConvMemory
+            | Self::NodeSyncMagpie
+            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncBots
+            | Self::NodeSyncBotDeliveryAck
+            | Self::NodeSyncBotMemory
+            | Self::NodeSyncBotRuns
+            | Self::NodeSyncBotRun
+            | Self::NodeSyncBotNeeds
+            | Self::NodeSyncBotNeed
+            | Self::AgentSessions
+            | Self::AgentSession
+            | Self::AgentSessionEntries
+            | Self::AgentSessionTree
+            | Self::AgentSessionTurns
+            | Self::AgentSessionTrace
+            | Self::AgentFacets
+            | Self::AgentTree
+            | Self::AgentStatistics
+            | Self::AgentUsage
+            | Self::AgentSearch
+            | Self::AgentHerderRuns
+            | Self::AgentHerderRun
+            | Self::AgentMemory
+            | Self::AgentMemorySearch
+            | Self::AgentMemoryNotes
+            | Self::AgentMemoryNoteForget
+            | Self::AgentMemoryUsed
+            | Self::AgentMemoryDreamLease
+            | Self::AgentMemoryDreamRenew
+            | Self::AgentMemoryDreamCommit
+            | Self::AgentMemoryDreamRelease
+            | Self::PublicWebhook
+            | Self::PublicStatistics
+            | Self::PublicUsage
+            | Self::PublicVisitorView
+            | Self::PublicSessions
+            | Self::PublicSession
+            | Self::PublicSessionTree
+            | Self::PublicSessionEntries
+            | Self::PublicSessionEntryRaw
+            | Self::PublicSessionEntryImage
+            | Self::PublicSessionUpdates
+            | Self::PublicSessionTurns
+            | Self::PublicSessionTrace
+            | Self::PublicSessionExport
+            | Self::PublicFacets
+            | Self::PublicTree
+            | Self::PublicSearch
+            | Self::AuthClientAuthorize
+            | Self::AuthClientsToken
+            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsCloudProviders
+            | Self::OwnerSettingsCloudMcp
+            | Self::OwnerCloudModels
+            | Self::OwnerCloudConversations
+            | Self::OwnerCloudConversation
+            | Self::OwnerCloudConversationSeal
+            | Self::OwnerCloudConversationExport
+            | Self::OwnerCloudConversationArchiveRepair
+            | Self::OwnerCloudConversationMessages
+            | Self::OwnerCloudConversationCommands
+            | Self::OwnerCloudConversationEvents
+            | Self::OwnerBots
+            | Self::OwnerBot
+            | Self::OwnerBotMove
+            | Self::OwnerBotMemoryUndo
+            | Self::OwnerBotAutomations
+            | Self::OwnerBotAutomation
+            | Self::OwnerBotWebhooks
+            | Self::OwnerBotWebhook
+            | Self::OwnerBotWebhookRotate
+            | Self::OwnerBotWebhookDeliveries
+            | Self::OwnerBotRuns
+            | Self::OwnerBotNeeds
+            | Self::OwnerBotNeedResolve => true,
+
+            Self::Health
+            | Self::NodeWs
+            | Self::NodeJoin
+            | Self::NodeIngestStageLine
+            | Self::NodeIngestBatch
+            | Self::OwnerNodeBrowserWs
+            | Self::OwnerMe
+            | Self::OwnerLogin
+            | Self::OwnerLogout
+            | Self::OwnerModelCatalog
+            | Self::OwnerAuthSessions
+            | Self::OwnerAuthSessionsRevokeAll
+            | Self::OwnerAuthSession
+            | Self::OwnerAuthClients
+            | Self::OwnerAuthClientsSelf
+            | Self::OwnerAuthClient
+            | Self::OwnerTelemetry
+            | Self::OwnerRtcIceServers
+            | Self::OwnerNodes
+            | Self::OwnerNodesJoinTickets
+            | Self::OwnerNode
+            | Self::OwnerSessions
+            | Self::OwnerSession
+            | Self::OwnerSessionDeletion
+            | Self::OwnerSessionTree
+            | Self::OwnerSessionEntries
+            | Self::OwnerSessionEntryRaw
+            | Self::OwnerSessionEntryImage
+            | Self::OwnerSessionUpdates
+            | Self::OwnerSessionTurns
+            | Self::OwnerSessionTrace
+            | Self::OwnerSessionExport
+            | Self::OwnerFacets
+            | Self::OwnerTree
+            | Self::OwnerStatistics
+            | Self::OwnerUsage
+            | Self::OwnerSearch
+            | Self::OwnerHerderRuns
+            | Self::OwnerHerderRun
+            | Self::OwnerExtensionUsage
+            | Self::OwnerVisitorOrigins
+            | Self::OwnerSettingsMagpie
+            | Self::OwnerSettingsPublishing
+            | Self::OwnerProjects
+            | Self::OwnerProjectsDeletion
+            | Self::OwnerProjectsAdoptCandidates
+            | Self::OwnerProjectsAdoptLocal
+            | Self::OwnerMemory
+            | Self::OwnerMemoryNotes
+            | Self::OwnerMemoryNote
+            | Self::OwnerMemoryNoteRevisions
+            | Self::OwnerMemoryBatches
+            | Self::OwnerMemoryBatchRevert
+            | Self::OwnerRelaySessions
+            | Self::OwnerRelayRemembered
+            | Self::OwnerRelayEvents
+            | Self::OwnerRelayMessages
+            | Self::OwnerRelayRooms
+            | Self::OwnerRelayRoom
+            | Self::OwnerRelayRoomMembers
+            | Self::OwnerRelayRoomBoards
+            | Self::OwnerRelayBoard
+            | Self::OwnerWorkspaces
+            | Self::OwnerWorkspace
+            | Self::OwnerWorkspaceAssignAgent
+            | Self::OwnerAgents
+            | Self::OwnerDeckProjectKeys
+            | Self::OwnerDeckProjects
+            | Self::OwnerDeckProject => false,
+        }
     }
 
     pub const fn bulk_read_scope(self) -> Option<ReadScope> {
@@ -857,7 +1188,6 @@ impl RouteId {
                 | Self::NodeSyncBotRun
                 | Self::NodeSyncBotNeeds
                 | Self::NodeSyncBotNeed
-                | Self::OwnerNodeBrowserWs
                 | Self::OwnerNodes
                 | Self::OwnerNodesJoinTickets
                 | Self::OwnerNode
@@ -923,12 +1253,34 @@ impl RouteId {
         }
 
         // 3c. Strictly header-only `Content-Type` validation (`415 unsupported_media_type`)
-        // strictly AFTER `405 Allow` (`RFC-009` §6.2 #4):
-        // - Unconditional `application/json` on `POST`/`PATCH` `/api/v1/*` (incl. `POST /api/v1/login`)
-        //   and `POST /auth/clients/token`.
+        // strictly AFTER `405 Allow` (`RFC-009` §6.2 #4, `RFC-010` §4.2.5 / §4.4.2):
+        // - Empty-body/`{}` Cloud action routes (`seal`, `archive-repair`) allow omitted
+        //   `Content-Type` for empty bodies OR `application/json` (body validated `<= 64 B` by
+        //   `parse_empty_or_empty_json_object_body`), rejecting any other non-empty `Content-Type`
+        //   with `415`.
+        // - Unconditional `application/json` on other `POST`/`PATCH` `/api/v1/*` (incl.
+        //   `POST /api/v1/login`) and `POST /auth/clients/token`.
         // - On `POST /auth/client/authorize`: accept `application/json`,
         //   `application/x-www-form-urlencoded`, OR missing `Content-Type` ONLY when `!raw_query.is_empty()`.
-        if (self.is_api_v1() && matches!(method, "POST" | "PATCH"))
+        if matches!(
+            self,
+            Self::OwnerCloudConversationSeal | Self::OwnerCloudConversationArchiveRepair
+        ) && method == "POST"
+        {
+            if let Some(ct) = content_type {
+                let trimmed = ct.trim();
+                if !trimmed.is_empty() {
+                    check_json_content_type(Some(trimmed))
+                        .map_err(|e| wrap(ApiError::from(e).into_http_response()))?;
+                }
+            }
+        } else if (self.is_api_v1() && matches!(method, "POST" | "PATCH"))
+            || (matches!(
+                self,
+                Self::OwnerSettingsMagpieCloud
+                    | Self::OwnerSettingsCloudProviders
+                    | Self::OwnerSettingsCloudMcp
+            ) && method == "PUT")
             || (self == Self::AuthClientsToken && method == "POST")
         {
             check_json_content_type(content_type)
@@ -949,7 +1301,7 @@ impl RouteId {
             }
         }
 
-        // 3d. Numeric path param validation (BEFORE session/resource lookup!).
+        // 3d. Path param validation (BEFORE session/resource lookup!).
         match self {
             Self::OwnerSessionEntryRaw | Self::PublicSessionEntryRaw => {
                 let raw_seq = matched.param_raw("seq").unwrap_or("");
@@ -966,6 +1318,21 @@ impl RouteId {
                     return Err(wrap(
                         ApiError::bad_request("invalid entry seq or image index")
                             .into_http_response(),
+                    ));
+                }
+            }
+            Self::OwnerCloudConversation
+            | Self::OwnerCloudConversationSeal
+            | Self::OwnerCloudConversationExport
+            | Self::OwnerCloudConversationArchiveRepair
+            | Self::OwnerCloudConversationMessages
+            | Self::OwnerCloudConversationCommands
+            | Self::OwnerCloudConversationEvents
+            | Self::InternalCloudConvMeta => {
+                let raw_id = matched.param_raw("id").unwrap_or("");
+                if !validate_conversation_id(raw_id) {
+                    return Err(wrap(
+                        ApiError::new(400, "invalid_conversation_id").into_http_response(),
                     ));
                 }
             }
@@ -1022,6 +1389,22 @@ impl RouteId {
             (Self::OwnerRelayRooms, "GET") => parse_relay_rooms_include_archived(&qp).map(|_| ()),
             (Self::OwnerRelayRoom, "GET") => parse_relay_room_detail_query(&qp).map(|_| ()),
             (Self::OwnerRelayEvents, "GET") => parse_relay_events_limit(&qp).map(|_| ()),
+            (Self::OwnerCloudConversations, "GET" | "HEAD") => {
+                parse_cloud_conversations_list_query(&qp).map(|_| ())
+            }
+            (Self::OwnerCloudConversation, "DELETE") => parse_cloud_delete_query(&qp).map(|_| ()),
+            (Self::OwnerCloudConversationMessages, "GET" | "HEAD") => {
+                parse_cloud_messages_query(&qp).map(|_| ())
+            }
+            (Self::OwnerCloudConversationEvents, "GET") => {
+                parse_cloud_events_query(&qp).map(|_| ())
+            }
+            (Self::InternalCloudConvConfig, "GET") => {
+                parse_cloud_internal_conv_id_query(&qp).map(|_| ())
+            }
+            (Self::InternalCloudConvMemory, "GET") => {
+                parse_cloud_internal_memory_query(&qp).map(|_| ())
+            }
             _ => Ok(()),
         };
         q_res.map_err(|e| wrap(e.into_http_response()))?;

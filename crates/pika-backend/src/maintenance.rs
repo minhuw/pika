@@ -453,6 +453,10 @@ pub async fn reconcile_orphan_objects<M: Meta, O: Objects>(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlarmPlan {
     pub jobs: Vec<JobMessage>,
+    /// Cloud Conversation maintenance jobs dispatched strictly onto `PIKA_CLOUD_JOBS`
+    /// (isolated from R2 `PIKA_JOBS`, `RFC-010` §4.1.3).
+    #[serde(default)]
+    pub cloud_jobs: Vec<JobMessage>,
     pub ws_pruned: WsMaintenanceStats,
     pub alert_over_22h: bool,
     pub next_alarm_ms: Option<i64>,
@@ -472,6 +476,7 @@ pub fn plan_alarm_jobs<M: Meta>(
         .map_err(downcast_core_err)?;
 
     let mut jobs = Vec::new();
+    let mut cloud_jobs = Vec::new();
     let (alert_over_22h, next_alarm_ms) = meta
         .read(|r| {
             // 1. Unsealed, non-quarantined streams
@@ -533,45 +538,81 @@ pub fn plan_alarm_jobs<M: Meta>(
                 });
             }
 
-            // 5. Sweep GC (including 30-day archived empty `#proj-*` rooms)
-            let due_intent = min_opt_i64(r, "SELECT MIN(expires_at) FROM object_intents")?;
-            let due_retired = min_opt_i64(r, "SELECT MIN(delete_after) FROM retired_objects")?;
-            let due_archived_room = min_opt_i64(
-                r,
-                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL",
-            )?
-            .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
-            let due_times = [due_intent, due_retired, due_archived_room];
-            if due_times.into_iter().flatten().any(|t| t <= now_ms) {
+            // 5. Sweep GC (split due/future queries, `RFC-010` §4.1.3 item 2: never clamps due
+            // items to `+1 s`; includes `cloud_idempotency_keys.expires_at` alongside intents,
+            // retired objects, and 30-day archived empty `#proj-*` rooms).
+            let archived_cutoff = now_ms.saturating_sub(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS);
+            let idemp_deadlines = catalog::inspect_cloud_idempotency_deadlines(r, now_ms)?;
+            let has_due_gc = r.exists(
+                "SELECT 1 FROM object_intents WHERE expires_at <= ?1 LIMIT 1",
+                sql_params!(now_ms),
+            )? || r.exists(
+                "SELECT 1 FROM retired_objects WHERE delete_after <= ?1 LIMIT 1",
+                sql_params!(now_ms),
+            )? || r.exists(
+                "SELECT 1 FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at <= ?1 LIMIT 1",
+                sql_params!(archived_cutoff),
+            )? || idemp_deadlines.has_due;
+            if has_due_gc {
                 jobs.push(JobMessage::SweepGc {
                     uid: uid.to_owned(),
                     req_id: None,
                 });
             }
 
-            // Always include active lease expiry AND future tombstone 18 h rewrite deadlines in
-            // `next_alarm_ms`, strictly filtered via `.filter(|&t| t > now_ms)` (never clamping
-            // `<= now_ms` to `now_ms + 1_000`, avoiding 1s alarm storms on quarantined DOs!).
-            let due_lease = r
-                .query_opt(
-                    "SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1",
-                    sql_params!(now_ms),
-                )?
-                .map(|row| row.get_opt_i64(0))
-                .transpose()?
-                .flatten();
-            let due_dead_upto = min_opt_i64(r, "SELECT MIN(at) FROM index_dead_upto")?
-                .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
-            let due_dead_doc = min_opt_i64(r, "SELECT MIN(at) FROM index_dead_doc")?
-                .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
+            // 6. CloudMaintenance (split due/future queries for `PIKA_CLOUD_JOBS`, `RFC-010` §4.1.3).
+            let cloud_deadlines = catalog::inspect_cloud_maintenance_deadlines(r, now_ms)?;
+            if cloud_deadlines.has_due {
+                cloud_jobs.push(JobMessage::CloudMaintenance {
+                    uid: uid.to_owned(),
+                    req_id: None,
+                });
+            }
+
+            let min_future_after = |sql: &str, bound: i64| -> anyhow::Result<Option<i64>> {
+                r.query_opt(sql, sql_params!(bound))?
+                    .map(|row| row.get_opt_i64(0))
+                    .transpose()
+                    .map(Option::flatten)
+            };
+            let future_intent = min_future_after(
+                "SELECT MIN(expires_at) FROM object_intents WHERE expires_at > ?1",
+                now_ms,
+            )?;
+            let future_retired = min_future_after(
+                "SELECT MIN(delete_after) FROM retired_objects WHERE delete_after > ?1",
+                now_ms,
+            )?;
+            let future_archived_room = min_future_after(
+                "SELECT MIN(archived_at) FROM relay_rooms WHERE kind = 'project' AND archived_at IS NOT NULL AND archived_at > ?1",
+                archived_cutoff,
+            )?
+            .map(|ts| ts.saturating_add(pika_core::gc::ARCHIVED_PROJECT_ROOM_TTL_MS));
+            let future_lease = min_future_after(
+                "SELECT MIN(expires_at) FROM flush_leases WHERE expires_at > ?1",
+                now_ms,
+            )?;
+            let tombstone_cutoff = now_ms.saturating_sub(cfg.tombstone_rewrite_age_ms);
+            let future_dead_upto = min_future_after(
+                "SELECT MIN(at) FROM index_dead_upto WHERE at > ?1",
+                tombstone_cutoff,
+            )?
+            .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
+            let future_dead_doc = min_future_after(
+                "SELECT MIN(at) FROM index_dead_doc WHERE at > ?1",
+                tombstone_cutoff,
+            )?
+            .map(|ts| ts.saturating_add(cfg.tombstone_rewrite_age_ms));
 
             let next = [
-                due_intent,
-                due_retired,
-                due_archived_room,
-                due_lease,
-                due_dead_upto,
-                due_dead_doc,
+                future_intent,
+                future_retired,
+                future_archived_room,
+                idemp_deadlines.next_future_ms,
+                cloud_deadlines.next_future_ms,
+                future_lease,
+                future_dead_upto,
+                future_dead_doc,
             ]
             .into_iter()
             .flatten()
@@ -584,6 +625,7 @@ pub fn plan_alarm_jobs<M: Meta>(
 
     Ok(AlarmPlan {
         jobs,
+        cloud_jobs,
         ws_pruned,
         alert_over_22h,
         next_alarm_ms,

@@ -34,6 +34,7 @@ enum JobKey {
     CompactSplits(String),
     SweepGc(String),
     RepriceChunk(String, u64),
+    CloudMaintenance(String),
 }
 
 fn job_key(msg: &JobMessage) -> JobKey {
@@ -47,6 +48,7 @@ fn job_key(msg: &JobMessage) -> JobKey {
             target_price_gen,
             ..
         } => JobKey::RepriceChunk(uid.clone(), *target_price_gen),
+        JobMessage::CloudMaintenance { uid, .. } => JobKey::CloudMaintenance(uid.clone()),
     }
 }
 

@@ -1,6 +1,7 @@
 mod admin;
 mod auth_routes;
 mod bot_routes;
+pub mod cloud;
 mod http;
 mod ingest;
 mod memory_routes;
@@ -326,7 +327,9 @@ pub fn preflight_http_request<M: Meta>(
             PreflightAuth::None
         }
         RouteId::OwnerNodeBrowserWs => {
-            if !worker_cfg.nodes_enabled {
+            let cloud_ws_eligible =
+                worker_cfg.cloud_conv_enabled || worker_cfg.cloud_conv_drain_mode;
+            if !worker_cfg.nodes_enabled && !cloud_ws_eligible {
                 return PreflightOutcome::ShortCircuit(
                     ApiError::new(404, "nodes_disabled").into_http_response(),
                 );
@@ -342,7 +345,18 @@ pub fn preflight_http_request<M: Meta>(
                     Err(e) => return PreflightOutcome::ShortCircuit(map_auth_err(e)),
                 }
             } else {
-                if worker_cfg.auth_mode == AuthMode::None && !worker_cfg.nodes_insecure {
+                let allow_node_browser = worker_cfg.nodes_enabled
+                    && (worker_cfg.auth_mode != AuthMode::None || worker_cfg.nodes_insecure);
+                let allow_cloud_browser = cloud_ws_eligible
+                    && (worker_cfg.auth_mode != AuthMode::None || worker_cfg.cloud_conv_insecure);
+                if !allow_node_browser && !allow_cloud_browser {
+                    if cloud_ws_eligible && worker_cfg.auth_mode == AuthMode::None {
+                        return PreflightOutcome::ShortCircuit(
+                            ApiError::new(403, "cloud_conv_auth_required")
+                                .with_no_store()
+                                .into_http_response(),
+                        );
+                    }
                     return PreflightOutcome::ShortCircuit(
                         ApiError::new(404, "nodes_disabled").into_http_response(),
                     );
@@ -429,9 +443,25 @@ pub fn preflight_http_request<M: Meta>(
             }
             PreflightAuth::Owner(principal)
         }
+        RouteId::InternalCloudConvAuthStatus
+        | RouteId::InternalCloudConvConfig
+        | RouteId::InternalCloudConvMeta
+        | RouteId::InternalCloudConvIngestStageLine
+        | RouteId::InternalCloudConvIngestBatch
+        | RouteId::InternalCloudConvMemory => {
+            // Cloud internal callbacks are authenticated and handled directly by Cloudflare
+            // `EdgeWorker` before `PikaDO`; reject if reached directly via native HTTP dispatch.
+            return PreflightOutcome::ShortCircuit(
+                ApiError::new(404, "not_found")
+                    .with_no_store()
+                    .into_http_response(),
+            );
+        }
         _ => {
-            // Standard `/api/v1/*` routes: EXACT Stage-2 order per RFC-009 §6.2 #4:
-            // (1) feature flags (404) -> (2) auth (401/403) -> (3) Origin/Referer/Sec-Fetch-Site CSRF (403).
+            // Standard `/api/v1/*` routes: EXACT Stage-2 order per RFC-009 §6.2 #4 & RFC-010 §4.1.4:
+            // (1) feature flags (404/409/503; DELETE cloud conv always allowed if row exists)
+            // -> (2) auth (401/403, incl. unified AuthMode::None gate for Cloud routes)
+            // -> (3) Origin/Referer/Sec-Fetch-Site CSRF (403).
             if matched.id.is_nodes_gated() && !worker_cfg.nodes_enabled {
                 return PreflightOutcome::ShortCircuit(
                     ApiError::new(404, "nodes_disabled").into_http_response(),
@@ -441,6 +471,12 @@ pub fn preflight_http_request<M: Meta>(
                 return PreflightOutcome::ShortCircuit(
                     ApiError::new(404, "relay_disabled").into_http_response(),
                 );
+            }
+            if matched.id.is_cloud_owner_route()
+                && let Err(e) =
+                    cloud::check_cloud_owner_feature_gate(matched.id, req.method, worker_cfg)
+            {
+                return PreflightOutcome::ShortCircuit(e.with_no_store().into_http_response());
             }
             let bearer_opt = parse_bearer_token(auth_hdr);
             if bearer_opt.is_some_and(|b| b.starts_with("pkn_")) {
@@ -462,6 +498,11 @@ pub fn preflight_http_request<M: Meta>(
                 Ok(p) => p,
                 Err(e) => return PreflightOutcome::ShortCircuit(map_auth_err(e)),
             };
+            if matched.id.is_cloud_owner_route()
+                && let Err(e) = crate::auth::enforce_cloud_auth_mode_gate(worker_cfg, &principal)
+            {
+                return PreflightOutcome::ShortCircuit(map_auth_err(e).with_no_store());
+            }
             if let Err(e) = enforce_owner_token_boundary(&principal, path_norm, req.method) {
                 return PreflightOutcome::ShortCircuit(map_auth_err(e));
             }
@@ -478,7 +519,7 @@ pub fn preflight_http_request<M: Meta>(
         }
     };
 
-    // Stage 3: Method check (405 Allow) -> Content-Type (415) -> numeric params & raw query validation (400).
+    // Stage 3: Method check (405 Allow) -> Content-Type (415) -> path params & raw query validation (400).
     let query = match matched
         .id
         .validate_stage3(req.method, &matched, req.query, hdr("content-type"), worker_cfg)
@@ -486,6 +527,16 @@ pub fn preflight_http_request<M: Meta>(
         Ok(qp) => qp,
         Err(resp) => return PreflightOutcome::ShortCircuit(*resp),
     };
+
+    // Reject single-user default UIDs containing `%` on Cloud routes (`RFC-010` §4.1.4 #3).
+    if matched.id.is_cloud_owner_route() && !crate::cloud_auth::validate_cloud_uid(uid) {
+        return PreflightOutcome::ShortCircuit(
+            ApiError::new(400, "unsupported_cloud_uid")
+                .with_message("Cloud conversations do not support tenant UIDs containing '%'")
+                .with_no_store()
+                .into_http_response(),
+        );
+    }
 
     PreflightOutcome::Proceed(PreflightPassed {
         route: matched,
@@ -674,7 +725,13 @@ pub async fn handle_http_request_preflighted<M: Meta, O: Objects, Z: ZstdCodec, 
         PreflightOutcome::UiFallback => {
             let mount_base =
                 user_mount_base(&worker_cfg.base_path, uid, req.explicit_user_mount);
-            let ui_resp = serve_ui(&req.method, path_norm, &mount_base, worker_cfg.nodes_enabled, assets);
+            let ui_resp = serve_ui(
+                &req.method,
+                path_norm,
+                &mount_base,
+                worker_cfg.csp_enabled(),
+                assets,
+            );
             (
                 HttpResponse {
                     status: ui_resp.status,
@@ -848,6 +905,41 @@ where
         }
         RouteId::OwnerLogin => (auth_routes::handle_login_route(env, req), effects),
         RouteId::OwnerLogout => (auth_routes::handle_logout_route(env, req), effects),
+        RouteId::OwnerSettingsMagpieCloud => {
+            (cloud::handle_settings_magpie_cloud_route(env, req), effects)
+        }
+        RouteId::OwnerSettingsCloudProviders => (
+            cloud::handle_settings_cloud_providers_route(env, req),
+            effects,
+        ),
+        RouteId::OwnerSettingsCloudMcp => {
+            (cloud::handle_settings_cloud_mcp_route(env, req), effects)
+        }
+        RouteId::OwnerCloudConversations if matches!(req.method.as_str(), "GET" | "HEAD") => (
+            cloud::handle_cloud_conversations_list_route(env, req, qp),
+            effects,
+        ),
+        RouteId::OwnerCloudConversation if req.method == "DELETE" => {
+            let conv_id = passed.route.param_raw("id").unwrap_or("");
+            (
+                cloud::handle_cloud_conversation_delete_fallback(env, conv_id, qp, &mut effects),
+                effects,
+            )
+        }
+        RouteId::OwnerCloudModels
+        | RouteId::OwnerCloudConversations
+        | RouteId::OwnerCloudConversation
+        | RouteId::OwnerCloudConversationSeal
+        | RouteId::OwnerCloudConversationExport
+        | RouteId::OwnerCloudConversationArchiveRepair
+        | RouteId::OwnerCloudConversationMessages
+        | RouteId::OwnerCloudConversationCommands
+        | RouteId::OwnerCloudConversationEvents => (
+            ApiError::new(404, "cloud_conv_disabled")
+                .with_no_store()
+                .into_http_response(),
+            effects,
+        ),
         _ => {
             let PreflightAuth::Owner(ref principal) = passed.auth else {
                 return (HttpResponse::err(401, "unauthorized"), effects);

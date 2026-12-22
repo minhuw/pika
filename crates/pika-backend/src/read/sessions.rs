@@ -57,6 +57,8 @@ pub struct SessionSummary {
     pub hidden: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud_conversation_id: Option<String>,
     #[serde(skip)]
     pub last_at_ms: i64,
 }
@@ -82,6 +84,7 @@ fn strip_public_summary(s: &mut SessionSummary) {
     s.herder_run_id = None;
     s.hidden = None;
     s.hidden_by = None;
+    s.cloud_conversation_id = None;
 }
 
 fn scrub_summary_with_scope<'a>(sc: &mut PikaScope<'a>, summary: &'a mut SessionSummary) {
@@ -173,8 +176,29 @@ pub(super) fn summary_from_row_inner(
         repository,
         hidden: None,
         hidden_by: None,
+        cloud_conversation_id: None,
         last_at_ms: last_at,
     })
+}
+
+pub(super) fn populate_cloud_conversation_ids_tx<'a>(
+    tx: &dyn MetaRead,
+    summaries: impl IntoIterator<Item = &'a mut SessionSummary>,
+) -> anyhow::Result<()> {
+    let mut items: Vec<&mut SessionSummary> = summaries.into_iter().collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = items.iter().map(|s| s.id.clone()).collect();
+    let map = pika_core::catalog::lookup_cloud_conversation_ids_by_sessions(tx, &ids)?;
+    if !map.is_empty() {
+        for s in &mut items {
+            if let Some(cid) = map.get(&s.id) {
+                s.cloud_conversation_id = Some(cid.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn summary_from_row(r: &SqlRow, names: &HashMap<String, String>) -> anyhow::Result<SessionSummary> {
@@ -438,6 +462,7 @@ pub fn handle_list_sessions<M: Meta>(
             for s in &mut result.items {
                 mark_summary_hidden_tx(tx, &hidden_ids, &mut cache, s)?;
             }
+            populate_cloud_conversation_ids_tx(tx, result.items.iter_mut())?;
         } else {
             let hidden_ids = load_hidden_id_set_tx(tx)?;
             let parent_ids: Vec<String> = result
@@ -455,6 +480,9 @@ pub fn handle_list_sessions<M: Meta>(
             } else {
                 HashMap::new()
             };
+            if scope != ReadScope::Public {
+                populate_cloud_conversation_ids_tx(tx, result.items.iter_mut())?;
+            }
             for s in &mut result.items {
                 if let Some(ref pid) = s.parent_session_id
                     && !parent_vis.get(pid).copied().unwrap_or(false)
@@ -540,7 +568,18 @@ pub fn handle_get_session<M: Meta>(
             for ch in &mut children {
                 mark_summary_hidden_tx(tx, &hidden_ids, &mut cache, &mut ch.summary)?;
             }
+            populate_cloud_conversation_ids_tx(
+                tx,
+                std::iter::once(&mut summary).chain(children.iter_mut().map(|c| &mut c.summary)),
+            )?;
         } else {
+            if scope != ReadScope::Public {
+                populate_cloud_conversation_ids_tx(
+                    tx,
+                    std::iter::once(&mut summary)
+                        .chain(children.iter_mut().map(|c| &mut c.summary)),
+                )?;
+            }
             if let Some(ref pid) = summary.parent_session_id {
                 let pvis = batch_session_visibility_tx(
                     tx,
@@ -746,6 +785,7 @@ pub fn load_session_summary_for_updates<M: Meta>(
         } else {
             let mut hidden_cache = HashMap::new();
             mark_summary_hidden_tx(tx, &hidden_ids, &mut hidden_cache, &mut summary)?;
+            populate_cloud_conversation_ids_tx(tx, std::iter::once(&mut summary))?;
         }
         Ok(Ok((last_seq, last_at, summary)))
     })

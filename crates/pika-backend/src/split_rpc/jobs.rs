@@ -15,7 +15,9 @@ use pika_core::search_index::ops::{
     plan_flush_hot_tx_serialized, plan_size_tiered_merges, purge_eligible_tombstones,
     scan_compact_tombstones_page, tombstone_gc_status, union_segment_sids,
 };
-use pika_core::traits::{Clock, IdGen, Meta, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec};
+use pika_core::traits::{
+    Clock, IdGen, Meta, MetaReadExt, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt, ZstdCodec,
+};
 use pika_core::{CoreError, CoreResult, EngineConfig, sql_params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,6 +55,8 @@ pub enum JobBeginRpcResp {
         halved: bool,
         expired_intents: usize,
         due: Vec<RetiredObjectRow>,
+        #[serde(default)]
+        has_more_sweeps: bool,
     },
     /// `Seal` Stage-1 plan (`inline_bytes` stripped; QueueWorker lazily fetches inline chunks via
     /// `/__internal/read-tail-chunk` one chunk at a time while holding `QueueSealSlice`).
@@ -151,15 +155,26 @@ pub fn do_job_begin<M: Meta>(
         }
         JobMessage::SweepGc { .. } => {
             let batch_limit = DO_MAX_SQL_LIMIT;
-            let expired_intents = meta
+            let (expired_intents, has_more_sweeps) = meta
                 .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::GcSweep);
-                    let expired = catalog::expire_intents_to_retired(&mut t, now_ms, now_ms)?;
-                    let _ = catalog::sweep_expired_archived_project_rooms(
+                    let exp = catalog::expire_intents_to_retired_bounded(
+                        &mut t,
+                        now_ms,
+                        now_ms,
+                        catalog::DEFAULT_EXPIRE_INTENTS_LIMIT,
+                    )?;
+                    let rooms = catalog::sweep_expired_archived_project_rooms_bounded(
                         &mut t,
                         now_ms.saturating_sub(gc::ARCHIVED_PROJECT_ROOM_TTL_MS),
+                        catalog::DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT,
                     )?;
-                    Ok(expired)
+                    let idem = catalog::sweep_expired_cloud_idempotency_keys(
+                        &mut t,
+                        now_ms,
+                        catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
+                    )?;
+                    Ok((exp.count, exp.has_more || rooms.has_more || idem.has_more))
                 })
                 .map_err(CoreError::Internal)?;
             let due = meta
@@ -173,8 +188,13 @@ pub fn do_job_begin<M: Meta>(
                 halved: false,
                 expired_intents,
                 due,
+                has_more_sweeps,
             })
         }
+        JobMessage::CloudMaintenance { .. } => Ok(JobBeginRpcResp::CompletedInDo {
+            has_more: false,
+            summary: json!({ "delegated": "cloud_maintenance" }),
+        }),
         JobMessage::Seal { stream_id, .. } => {
             let sid = *stream_id;
             meta.tx(|tx| {
@@ -447,6 +467,10 @@ pub enum JobCommitRpcReq {
     SweepGc {
         uid: String,
         succeeded_retired_ids: Vec<i64>,
+        #[serde(default)]
+        failed_retired_ids: Vec<i64>,
+        #[serde(default)]
+        has_more_sweeps: bool,
     },
     Seal {
         uid: String,
@@ -526,15 +550,28 @@ pub fn do_job_commit<M: Meta>(
         JobCommitRpcReq::SweepGc {
             uid,
             succeeded_retired_ids,
+            failed_retired_ids,
+            has_more_sweeps,
         } => {
-            if !succeeded_retired_ids.is_empty() {
-                meta.tx(|tx| {
+            let (immediate_more, next_future_ms) = meta
+                .tx(|tx| {
                     let mut t = tx.tagged_tx(QueryTag::GcSweep);
-                    catalog::delete_retired_ids(&mut t, &succeeded_retired_ids)?;
-                    Ok(())
+                    if !succeeded_retired_ids.is_empty() {
+                        catalog::delete_retired_ids(&mut t, &succeeded_retired_ids)?;
+                    }
+                    if !failed_retired_ids.is_empty() {
+                        catalog::backoff_failed_retired_ids(&mut t, &failed_retired_ids, now_ms)?;
+                    }
+                    let due_retired = !catalog::list_due_retired(&t, now_ms, 1)?.is_empty();
+                    let next_retired_future: Option<i64> = t
+                        .query_scalar::<Option<i64>>(
+                            "SELECT MIN(delete_after) FROM retired_objects WHERE delete_after > ?1",
+                            sql_params!(now_ms),
+                        )?
+                        .flatten();
+                    Ok((has_more_sweeps || due_retired, next_retired_future))
                 })
                 .map_err(CoreError::Internal)?;
-            }
             let _ = complete_job_attempt(
                 meta,
                 &JobMessage::SweepGc {
@@ -542,13 +579,17 @@ pub fn do_job_commit<M: Meta>(
                     req_id: None,
                 },
             );
-            let remaining = meta
-                .read(|r| {
-                    let rt = r.tagged(QueryTag::GcSweep);
-                    Ok(!catalog::list_due_retired(&rt, now_ms, 1)?.is_empty())
+            if immediate_more {
+                Ok(JobCommitRpcResp::with_followup(true, true, now_ms))
+            } else if let Some(next_ms) = next_future_ms {
+                Ok(JobCommitRpcResp {
+                    committed: true,
+                    has_more: false,
+                    followup_alarm_ms: Some(next_ms),
                 })
-                .unwrap_or(false);
-            Ok(JobCommitRpcResp::with_followup(true, remaining, now_ms))
+            } else {
+                Ok(JobCommitRpcResp::done())
+            }
         }
         JobCommitRpcReq::Seal { uid, exec } => {
             let stream_id = exec.stream_id;

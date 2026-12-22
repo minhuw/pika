@@ -6,7 +6,9 @@
 //! retries with 0 DO RPCs and 0 `attempt_count` burn.
 
 use pika_core::catalog::RetiredObjectRow;
-use pika_core::gc::GcStats;
+use pika_core::gc::{
+    DEFAULT_PREFIX_DELETE_MAX_PAGES, GcStats, PrefixDeleteOutcome, delete_prefix_bounded,
+};
 use pika_core::mem_cap::MemPermit;
 use pika_core::seal::{SealInlineFetcher, SealPlan, execute_seal_with_inline_fetcher};
 use pika_core::search_index::ops::{
@@ -19,16 +21,28 @@ use pika_core::{CoreResult, EngineConfig};
 
 use super::jobs::JobCommitRpcReq;
 
+/// Result of QueueWorker `SweepGc` R2 cleanup (`RFC-010` §4.1.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepGcExecOutcome {
+    pub stats: GcStats,
+    pub succeeded_ids: Vec<i64>,
+    pub failed_ids: Vec<i64>,
+    pub has_more: bool,
+}
+
 /// Executes `SweepGc` R2 deletions inside `QueueWorker` (outside `PikaDO`) under a pre-acquired
-/// `QueueSweepGc` [`MemPermit`], returning `(GcStats, succeeded_retired_ids)`.
+/// `QueueSweepGc` [`MemPermit`], using bounded prefix scans (`DEFAULT_PREFIX_DELETE_MAX_PAGES`)
+/// and per-item failure isolation so failing rows are backed off cleanly without starving healthy rows.
 pub async fn worker_execute_sweep_gc<O: Objects>(
     objs: &O,
     _permit: &MemPermit,
     expired_intents: usize,
     due: Vec<RetiredObjectRow>,
-) -> CoreResult<(GcStats, Vec<i64>)> {
+) -> CoreResult<SweepGcExecOutcome> {
     let retired_scanned = due.len();
     let mut succeeded_ids = Vec::new();
+    let mut failed_ids = Vec::new();
+    let mut has_more = false;
     let mut single_items: Vec<(i64, String)> = Vec::new();
     let mut objects_deleted = 0usize;
     let mut multiparts_aborted = 0usize;
@@ -44,42 +58,31 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
                         single_items.push((row.id, row.key_or_prefix));
                     }
                 }
-                Err(_) => {}
+                Err(_) => {
+                    failed_ids.push(row.id);
+                }
             }
             continue;
         }
         if row.is_prefix {
-            let mut cursor: Option<String> = None;
-            let mut prefix_ok = true;
-            loop {
-                match objs
-                    .list_page(&row.key_or_prefix, cursor.as_deref(), MAX_DELETE_BATCH_KEYS)
-                    .await
-                {
-                    Ok(page) => {
-                        if !page.keys.is_empty() {
-                            let n = page.keys.len();
-                            if objs.delete_batch(&page.keys).await.is_ok() {
-                                objects_deleted += n;
-                            } else {
-                                prefix_ok = false;
-                                break;
-                            }
-                        }
-                        if page.next_cursor.is_none() {
-                            break;
-                        }
-                        cursor = page.next_cursor;
-                    }
-                    Err(ObjectsError::NotFound(_)) => break,
-                    Err(_) => {
-                        prefix_ok = false;
-                        break;
-                    }
+            match delete_prefix_bounded(objs, &row.key_or_prefix, DEFAULT_PREFIX_DELETE_MAX_PAGES)
+                .await
+            {
+                PrefixDeleteOutcome::Complete { objects_deleted: n } => {
+                    objects_deleted += n;
+                    succeeded_ids.push(row.id);
                 }
-            }
-            if prefix_ok {
-                succeeded_ids.push(row.id);
+                PrefixDeleteOutcome::Partial { objects_deleted: n } => {
+                    objects_deleted += n;
+                    // Leave row intact in `retired_objects` so the next tick resumes immediately.
+                    has_more = true;
+                }
+                PrefixDeleteOutcome::Failed {
+                    objects_deleted: n, ..
+                } => {
+                    objects_deleted += n;
+                    failed_ids.push(row.id);
+                }
             }
         } else {
             single_items.push((row.id, row.key_or_prefix));
@@ -91,6 +94,18 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         if objs.delete_batch(&keys).await.is_ok() {
             objects_deleted += keys.len();
             succeeded_ids.extend(chunk.iter().map(|(id, _)| *id));
+        } else if chunk.len() == 1 {
+            failed_ids.push(chunk[0].0);
+        } else {
+            // Isolate individual failures so a single poison key does not block healthy keys.
+            for (id, key) in chunk {
+                if objs.delete_batch(std::slice::from_ref(key)).await.is_ok() {
+                    objects_deleted += 1;
+                    succeeded_ids.push(*id);
+                } else {
+                    failed_ids.push(*id);
+                }
+            }
         }
     }
 
@@ -101,7 +116,12 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         objects_deleted,
         multiparts_aborted,
     };
-    Ok((stats, succeeded_ids))
+    Ok(SweepGcExecOutcome {
+        stats,
+        succeeded_ids,
+        failed_ids,
+        has_more,
+    })
 }
 
 /// Stage-2 `Seal` execution inside `QueueWorker` (zero `Meta`/SQLite) under a pre-acquired

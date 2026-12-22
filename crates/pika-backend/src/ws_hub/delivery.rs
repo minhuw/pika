@@ -661,8 +661,8 @@ pub(super) fn resolve_direct_target_tx(
         "SELECT p.node_id, COALESCE(d.name, p.node_id), p.name, p.title, NULLIF(p.project, '') \
          FROM relay_presence p \
          LEFT JOIN nodes d ON d.id = p.node_id \
-         WHERE p.session_id = ?1",
-        sql_params!(target),
+         WHERE p.session_id = ?1 AND p.node_id != ?2",
+        sql_params!(target, pika_core::CLOUD_NODE_ID),
     )?;
     let row = match row {
         Some(r) => Some(r),
@@ -670,8 +670,8 @@ pub(super) fn resolve_direct_target_tx(
             "SELECT s.node_id, COALESCE(d.name, s.node_id), s.name, s.title, NULLIF(s.project, '') \
              FROM sessions s \
              LEFT JOIN nodes d ON d.id = s.node_id \
-             WHERE s.id = ?1",
-            sql_params!(target),
+             WHERE s.id = ?1 AND s.node_id != ?2",
+            sql_params!(target, pika_core::CLOUD_NODE_ID),
         )?,
     };
     let Some(r) = row else {

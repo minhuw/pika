@@ -56,6 +56,7 @@ pub const LAST_SEEN_REFRESH_MS: i64 = 10_000;
 pub enum WsKind {
     Node,
     NodeBrowser,
+    CloudBrowser,
 }
 
 impl WsKind {
@@ -63,6 +64,7 @@ impl WsKind {
         match self {
             Self::Node => "kind:node",
             Self::NodeBrowser => "kind:node_browser",
+            Self::CloudBrowser => "kind:cloud_browser",
         }
     }
 }
@@ -146,7 +148,8 @@ pub use deck::{
 pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
-    authenticate_node, broadcast_magpie_sync_to_nodes, broadcast_nodes_to_browsers,
+    authenticate_node, broadcast_cloud_conv_status, broadcast_magpie_sync_to_nodes,
+    broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
     build_node_browser_initial_frames, http_node_create, http_node_delete_at, http_nodes_list,
     push_bot_sync_to_node, push_bot_webhook_to_node, push_pending_node_deletes,
 };

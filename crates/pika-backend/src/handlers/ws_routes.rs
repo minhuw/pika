@@ -3,8 +3,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{
-    CreateJoinTicketRequest, JoinNodeRequest, NodePrincipal, OwnerPrincipal, RTC_ICE_TTL_SECS,
-    TurnHttpClient, build_coturn_ice_servers, build_stun_only_ice_servers,
+    AuthMode, CreateJoinTicketRequest, JoinNodeRequest, NodePrincipal, OwnerPrincipal,
+    RTC_ICE_TTL_SECS, TurnHttpClient, build_coturn_ice_servers, build_stun_only_ice_servers,
     check_and_record_rtc_ice_rate_limit, create_join_ticket, patch_node, redeem_join_ticket,
 };
 use crate::query::{
@@ -15,7 +15,8 @@ use crate::ws_hub::{
     AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
     RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
     WorkspacePatchInput, WsAttachment, WsKind, broadcast_nodes_to_browsers,
-    build_node_browser_initial_frames, close_conns_by_tag, http_agents_list,
+    build_cloud_browser_initial_frames, build_node_browser_initial_frames, close_conns_by_tag,
+    http_agents_list,
     http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
     http_deck_project_patch, http_deck_projects_list, http_node_create, http_node_delete_at,
     http_nodes_list, http_relay_board_detail, http_relay_events, http_relay_post_message,
@@ -101,8 +102,20 @@ where
     if !has_ws_upgrade(req) {
         return HttpResponse::err(426, "upgrade_required");
     }
+    // Admit `NodeBrowser` only when physical nodes are enabled and allowed under the current
+    // `AuthMode`. In `AuthMode::None` with `nodes_enabled && !nodes_insecure && cloud_conv_insecure`,
+    // admit strictly `WsKind::CloudBrowser` (NEVER exposing physical nodes!).
+    let allow_node_browser = env.worker_cfg.nodes_enabled
+        && (env.worker_cfg.auth_mode != AuthMode::None
+            || env.worker_cfg.nodes_insecure
+            || principal.is_owner_token());
+    let kind = if allow_node_browser {
+        WsKind::NodeBrowser
+    } else {
+        WsKind::CloudBrowser
+    };
     let now = env.clock.now_ms();
-    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), WsKind::NodeBrowser, now, true);
+    let mut att = new_ws_attachment(env.id_gen.next_ulid(now), kind, now, true);
     match principal {
         OwnerPrincipal::OwnerToken { id, token_hash, .. } => {
             att.owner_token_hash = Some(token_hash.clone());
@@ -113,7 +126,11 @@ where
         }
         _ => {}
     }
-    let initial_frames = build_node_browser_initial_frames(env.meta, env.ws_transport);
+    let initial_frames = match kind {
+        WsKind::NodeBrowser => build_node_browser_initial_frames(env.meta, env.ws_transport),
+        WsKind::CloudBrowser => build_cloud_browser_initial_frames(),
+        WsKind::Node => Vec::new(),
+    };
     HttpResponse::ws_accept(att, initial_frames)
 }
 

@@ -9,9 +9,17 @@
 //!   secret or `0600` local server keyfile) and is never persisted into SQLite.
 //! - Each write derives a fresh 96-bit CSPRNG nonce via `getrandom::fill` and binds ciphertext to
 //!   `AAD = "pika-vault/v1|<uid>|<scope>"` to prevent cross-user or cross-scope substitution.
-//! - Owner endpoints (`GET/PUT/DELETE /api/v1/settings/magpie`) NEVER return plaintext API keys.
-//! - Only `Bearer pkn_`-authenticated nodes may fetch decrypted credentials via
+//! - Owner endpoints (`GET/PUT/DELETE /api/v1/settings/magpie`, `.../magpie-cloud`,
+//!   `.../cloud-providers`, `.../cloud-mcp`) NEVER return plaintext API keys.
+//! - Only `Bearer pkn_`-authenticated nodes may fetch decrypted node Magpie credentials via
 //!   `GET /api/node-sync/v1/magpie` (over TLS, `Cache-Control: no-store`).
+//! - Tightly scoped Cloud Conversation internal plaintext exit (`RFC-010` §4.1.4 & §5):
+//!   decrypted `vault:magpie_cloud`, `vault:cloud_providers`, and `vault:cloud_mcp` credentials
+//!   exit `PikaDO` strictly to `EdgeWorker` (for direct `GET /api/v1/cloud/models`) and to
+//!   `ConversationDO` over the `PIKA_EDGE` Service Binding (`GET /__internal/cloud-conv/config`,
+//!   authenticated via dynamic UTF-8-length-prefixed `c2e` HMAC, `Cache-Control: no-store`),
+//!   scoped to the active conversation's provider/tools and never persisted into DO SQLite.
+//!   Cloud routes NEVER fall back to `vault:magpie`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -24,14 +32,27 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::auth::WorkerConfig;
+use crate::cloud_auth::{
+    validate_cloud_https_origin, validate_cloud_mcp_url, validate_cloud_provider_base_url,
+};
 use crate::ws_hub::{WsKind, WsTransport};
 
 const MAGPIE_RECORD_KEY: &str = "vault:magpie";
 const MAGPIE_NODE_STATUS_KEY: &str = "vault:magpie:node_status";
+const MAGPIE_CLOUD_RECORD_KEY: &str = "vault:magpie_cloud";
+const CLOUD_PROVIDERS_RECORD_KEY: &str = "vault:cloud_providers";
+const CLOUD_MCP_RECORD_KEY: &str = "vault:cloud_mcp";
 const VAULT_KEY_DOMAIN: &[u8] = b"pika-vault/v1/key|";
 const MAGPIE_SCOPE: &str = "magpie";
+const MAGPIE_CLOUD_SCOPE: &str = "magpie_cloud";
+const CLOUD_PROVIDERS_SCOPE: &str = "cloud_providers";
+const CLOUD_MCP_SCOPE: &str = "cloud_mcp";
 const MAX_API_KEY_LEN: usize = 4096;
 const MAX_NODE_OVERRIDES: usize = 256;
+pub const MAX_CLOUD_PROVIDERS: usize = 16;
+pub const MAX_CLOUD_MCP_SERVERS: usize = 16;
+const MAX_CLOUD_CUSTOM_HEADERS: usize = 16;
+const MAX_CLOUD_ALLOWED_TOOLS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultError {
@@ -646,6 +667,879 @@ pub fn ack_node_magpie_sync<M: Meta, C: Clock + ?Sized>(
         },
     );
     write_setting_json(meta, MAGPIE_NODE_STATUS_KEY, &statuses)
+}
+
+// ============================================================================
+// Origin-Bound Cloud Magpie (`vault:magpie_cloud`, ZERO fallback to `vault:magpie`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieCloudVaultRecord {
+    pub version: u8,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_api_key: Option<EncryptedSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hint: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutMagpieCloudSettingsRequest {
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MagpieCloudCredentials {
+    pub base_url: String,
+    pub api_key: String,
+    pub revision: u64,
+}
+
+fn require_vault_master_key(worker_cfg: &WorkerConfig) -> Result<&str, VaultError> {
+    worker_cfg
+        .vault_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or_else(|| {
+            VaultError::new(
+                503,
+                "vault_not_configured",
+                "Set the PIKA_VAULT_KEY secret on the server to encrypt and store API keys.",
+            )
+        })
+}
+
+fn validate_non_empty_api_key(raw: &str) -> Result<&str, VaultError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::new(
+            400,
+            "invalid_api_key",
+            "API key must not be empty.",
+        ));
+    }
+    if trimmed.len() > MAX_API_KEY_LEN {
+        return Err(VaultError::new(
+            400,
+            "invalid_api_key",
+            "API key exceeds maximum allowed length.",
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(VaultError::new(
+            400,
+            "invalid_api_key",
+            "API key must not contain control characters.",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub fn load_magpie_cloud_record<M: Meta>(
+    meta: &M,
+) -> Result<Option<MagpieCloudVaultRecord>, VaultError> {
+    read_setting_json(meta, MAGPIE_CLOUD_RECORD_KEY)
+}
+
+pub fn get_magpie_cloud_settings_view<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+) -> Result<Value, VaultError> {
+    let record = load_magpie_cloud_record(meta)?.unwrap_or_default();
+    let vault_configured = worker_cfg
+        .vault_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    let configured = record.base_url.is_some() && record.encrypted_api_key.is_some();
+    Ok(json!({
+        "vaultConfigured": vault_configured,
+        "configured": configured,
+        "revision": record.revision,
+        "baseUrl": record.base_url,
+        "hasApiKey": record.encrypted_api_key.is_some(),
+        "keyHint": record.key_hint,
+        "updatedAt": (record.updated_at > 0).then_some(record.updated_at),
+    }))
+}
+
+/// Origin-bound write for `vault:magpie_cloud` (`RFC-010` §4.1.4 item 5):
+/// - Validates `baseUrl` with `validate_cloud_https_origin` on write.
+/// - Creating `vault:magpie_cloud` OR changing `baseUrl` strictly requires a non-empty, trimmed,
+///   valid `apiKey` in the same request (`400 api_key_required_on_origin_change`), never inheriting
+///   `vault:magpie`'s empty-string preservation!
+pub fn put_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutMagpieCloudSettingsRequest,
+) -> Result<(MagpieCloudVaultRecord, Value), VaultError> {
+    let prev = load_magpie_cloud_record(meta)?.unwrap_or_default();
+
+    let next_base_url = match req.base_url {
+        Some(raw) => validate_cloud_https_origin(&raw)
+            .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?,
+        None => prev.base_url.clone().ok_or_else(|| {
+            VaultError::new(400, "invalid_base_url", "Cloud Magpie baseUrl is required.")
+        })?,
+    };
+
+    let creating_or_changing_origin = prev.base_url.as_deref() != Some(next_base_url.as_str())
+        || prev.encrypted_api_key.is_none();
+
+    let (next_encrypted_key, next_key_hint) = match req.api_key.as_deref() {
+        Some(raw_key) => {
+            let trimmed = raw_key.trim();
+            if trimmed.is_empty() {
+                if creating_or_changing_origin {
+                    return Err(VaultError::new(
+                        400,
+                        "api_key_required_on_origin_change",
+                        "A non-empty API key is required when creating or changing Cloud Magpie baseUrl.",
+                    ));
+                }
+                return Err(VaultError::new(
+                    400,
+                    "invalid_api_key",
+                    "API key must not be empty.",
+                ));
+            }
+            let valid_key = validate_non_empty_api_key(trimmed)?;
+            let master = require_vault_master_key(worker_cfg)?;
+            let encrypted = encrypt_secret(master, uid, MAGPIE_CLOUD_SCOPE, valid_key.as_bytes())?;
+            (Some(encrypted), Some(mask_api_key(valid_key)))
+        }
+        None => {
+            if creating_or_changing_origin {
+                return Err(VaultError::new(
+                    400,
+                    "api_key_required_on_origin_change",
+                    "A non-empty API key is required when creating or changing Cloud Magpie baseUrl.",
+                ));
+            }
+            (prev.encrypted_api_key.clone(), prev.key_hint.clone())
+        }
+    };
+
+    let next = MagpieCloudVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        base_url: Some(next_base_url),
+        encrypted_api_key: next_encrypted_key,
+        key_hint: next_key_hint,
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, MAGPIE_CLOUD_RECORD_KEY, &next)?;
+    let view = get_magpie_cloud_settings_view(meta, worker_cfg)?;
+    Ok((next, view))
+}
+
+pub fn delete_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+) -> Result<(MagpieCloudVaultRecord, Value), VaultError> {
+    let prev = load_magpie_cloud_record(meta)?.unwrap_or_default();
+    let next = MagpieCloudVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        base_url: None,
+        encrypted_api_key: None,
+        key_hint: None,
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, MAGPIE_CLOUD_RECORD_KEY, &next)?;
+    let view = get_magpie_cloud_settings_view(meta, worker_cfg)?;
+    Ok((next, view))
+}
+
+/// Reads and decrypts `vault:magpie_cloud` for internal Cloud routes ONLY.
+/// ZERO fallback to `vault:magpie` (`400 magpie_cloud_unconfigured` if unset).
+/// Re-validates `baseUrl` via `validate_cloud_https_origin` on read!
+pub fn resolve_magpie_cloud_credentials<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+) -> Result<MagpieCloudCredentials, VaultError> {
+    let Some(record) = load_magpie_cloud_record(meta)? else {
+        return Err(VaultError::new(
+            400,
+            "magpie_cloud_unconfigured",
+            "Cloud Magpie gateway is not configured.",
+        ));
+    };
+    let (Some(raw_url), Some(blob)) = (record.base_url.as_deref(), record.encrypted_api_key.as_ref())
+    else {
+        return Err(VaultError::new(
+            400,
+            "magpie_cloud_unconfigured",
+            "Cloud Magpie gateway is not configured.",
+        ));
+    };
+    let base_url = validate_cloud_https_origin(raw_url)
+        .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
+    let master = require_vault_master_key(worker_cfg)?;
+    let bytes = decrypt_secret(master, uid, MAGPIE_CLOUD_SCOPE, blob)?;
+    let api_key = String::from_utf8(bytes)
+        .map_err(|_| VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key"))?;
+    let api_key = validate_non_empty_api_key(&api_key)?.to_owned();
+    Ok(MagpieCloudCredentials {
+        base_url,
+        api_key,
+        revision: record.revision,
+    })
+}
+
+// ============================================================================
+// Stage 4 Direct Cloud Providers (`vault:cloud_providers`)
+// ============================================================================
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProviderVaultEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub api: String,
+    pub base_url: String,
+    pub encrypted_api_key: EncryptedSecret,
+    pub key_hint: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProvidersVaultRecord {
+    pub version: u8,
+    pub revision: u64,
+    #[serde(default)]
+    pub providers: Vec<CloudProviderVaultEntry>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCloudProviderInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub api: Option<String>,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCloudProvidersRequest {
+    pub providers: Vec<PutCloudProviderInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudDirectProviderPlain {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub api: String,
+    pub base_url: String,
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+fn validate_cloud_id(raw: &str, label: &str) -> Result<String, VaultError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VaultError::new(
+            400,
+            "invalid_id",
+            format!("Invalid {label} id {raw:?}."),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn sanitize_custom_headers(
+    headers: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, VaultError> {
+    if headers.len() > MAX_CLOUD_CUSTOM_HEADERS {
+        return Err(VaultError::new(
+            400,
+            "too_many_headers",
+            "Too many custom headers.",
+        ));
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || key.len() > 128
+            || val.len() > 2048
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || val.chars().any(|c| c.is_control())
+        {
+            return Err(VaultError::new(
+                400,
+                "invalid_header",
+                format!("Invalid custom header {k:?}."),
+            ));
+        }
+        out.insert(key.to_owned(), val.to_owned());
+    }
+    Ok(out)
+}
+
+fn same_https_origin(a: &str, b: &str) -> bool {
+    let parse_orig = |s: &str| {
+        Url::parse(s)
+            .ok()
+            .and_then(|u| Some((u.scheme().to_owned(), u.host_str()?.to_ascii_lowercase(), u.port_or_known_default()?)))
+    };
+    matches!((parse_orig(a), parse_orig(b)), (Some(x), Some(y)) if x == y)
+}
+
+pub fn load_cloud_providers_record<M: Meta>(
+    meta: &M,
+) -> Result<Option<CloudProvidersVaultRecord>, VaultError> {
+    read_setting_json(meta, CLOUD_PROVIDERS_RECORD_KEY)
+}
+
+pub fn get_cloud_providers_view<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+) -> Result<Value, VaultError> {
+    let record = load_cloud_providers_record(meta)?.unwrap_or_default();
+    let vault_configured = worker_cfg
+        .vault_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    let providers: Vec<Value> = record
+        .providers
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "api": p.api,
+                "baseUrl": p.base_url,
+                "hasApiKey": true,
+                "keyHint": p.key_hint,
+                "enabled": p.enabled,
+                "headers": p.headers,
+                "updatedAt": (p.updated_at > 0).then_some(p.updated_at),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "vaultConfigured": vault_configured,
+        "revision": record.revision,
+        "updatedAt": (record.updated_at > 0).then_some(record.updated_at),
+        "providers": providers,
+    }))
+}
+
+pub fn put_cloud_providers<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutCloudProvidersRequest,
+) -> Result<Value, VaultError> {
+    if req.providers.len() > MAX_CLOUD_PROVIDERS {
+        return Err(VaultError::new(
+            400,
+            "too_many_providers",
+            format!("At most {MAX_CLOUD_PROVIDERS} direct providers are allowed."),
+        ));
+    }
+    let prev = load_cloud_providers_record(meta)?.unwrap_or_default();
+    let prev_by_id: BTreeMap<&str, &CloudProviderVaultEntry> = prev
+        .providers
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+
+    let mut seen = HashSet::new();
+    let mut next_entries = Vec::with_capacity(req.providers.len());
+    for item in req.providers {
+        let id = validate_cloud_id(&item.id, "provider")?;
+        if id == "magpie" {
+            return Err(VaultError::new(
+                400,
+                "reserved_provider_id",
+                "Provider id \"magpie\" is reserved for Cloud Magpie.",
+            ));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(VaultError::new(
+                400,
+                "duplicate_provider_id",
+                format!("Duplicate provider id {id:?}."),
+            ));
+        }
+        let api = item
+            .api
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openai-completions")
+            .to_owned();
+        if api.len() > 64 || !api.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(VaultError::new(400, "invalid_api", "Invalid provider api."));
+        }
+        let base_url = validate_cloud_provider_base_url(&item.base_url)
+            .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
+        let headers = sanitize_custom_headers(item.headers)?;
+        let name = item
+            .name
+            .map(|n| n.trim().chars().take(80).collect::<String>())
+            .filter(|n| !n.is_empty());
+
+        let prev_entry = prev_by_id.get(id.as_str()).copied();
+        let origin_changed = prev_entry.is_none_or(|e| !same_https_origin(&e.base_url, &base_url));
+
+        let (encrypted_api_key, key_hint) = match item.api_key.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    if origin_changed {
+                        return Err(VaultError::new(
+                            400,
+                            "api_key_required_on_origin_change",
+                            format!("API key required when creating or changing origin for provider {id}."),
+                        ));
+                    }
+                    return Err(VaultError::new(
+                        400,
+                        "invalid_api_key",
+                        "API key must not be empty.",
+                    ));
+                }
+                let valid = validate_non_empty_api_key(trimmed)?;
+                let master = require_vault_master_key(worker_cfg)?;
+                let enc = encrypt_secret(master, uid, CLOUD_PROVIDERS_SCOPE, valid.as_bytes())?;
+                (enc, mask_api_key(valid))
+            }
+            None => {
+                if origin_changed {
+                    return Err(VaultError::new(
+                        400,
+                        "api_key_required_on_origin_change",
+                        format!("API key required when creating or changing origin for provider {id}."),
+                    ));
+                }
+                let existing = prev_entry.expect("origin unchanged implies prev_entry");
+                (existing.encrypted_api_key.clone(), existing.key_hint.clone())
+            }
+        };
+
+        let now_ms = clock.now_ms();
+        next_entries.push(CloudProviderVaultEntry {
+            id,
+            name,
+            api,
+            base_url,
+            encrypted_api_key,
+            key_hint,
+            enabled: item.enabled,
+            headers,
+            updated_at: now_ms,
+        });
+    }
+
+    let next = CloudProvidersVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        providers: next_entries,
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, CLOUD_PROVIDERS_RECORD_KEY, &next)?;
+    get_cloud_providers_view(meta, worker_cfg)
+}
+
+pub fn delete_cloud_providers<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+) -> Result<Value, VaultError> {
+    let prev = load_cloud_providers_record(meta)?.unwrap_or_default();
+    let next = CloudProvidersVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        providers: Vec::new(),
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, CLOUD_PROVIDERS_RECORD_KEY, &next)?;
+    get_cloud_providers_view(meta, worker_cfg)
+}
+
+/// Decrypts Stage 4 direct providers for internal `GET /__internal/cloud-conv/config`, re-running
+/// `validate_cloud_provider_base_url` on read and optionally filtering to a single provider id.
+pub fn resolve_cloud_direct_providers<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    filter_provider_id: Option<&str>,
+) -> Result<Vec<CloudDirectProviderPlain>, VaultError> {
+    let Some(record) = load_cloud_providers_record(meta)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in record.providers.into_iter().take(MAX_CLOUD_PROVIDERS) {
+        if !entry.enabled {
+            continue;
+        }
+        if let Some(pid) = filter_provider_id
+            && entry.id != pid
+        {
+            continue;
+        }
+        let base_url = validate_cloud_provider_base_url(&entry.base_url)
+            .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
+        let master = require_vault_master_key(worker_cfg)?;
+        let bytes = decrypt_secret(master, uid, CLOUD_PROVIDERS_SCOPE, &entry.encrypted_api_key)?;
+        let api_key = String::from_utf8(bytes)
+            .map_err(|_| VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key"))?;
+        let api_key = validate_non_empty_api_key(&api_key)?.to_owned();
+        out.push(CloudDirectProviderPlain {
+            id: entry.id,
+            name: entry.name,
+            api: entry.api,
+            base_url,
+            api_key,
+            headers: entry.headers,
+        });
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Stage 4 Allowlisted Remote HTTP MCP Servers (`vault:cloud_mcp`, <= 16 servers)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMcpVaultEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_api_key: Option<EncryptedSecret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_hint: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudMcpVaultRecord {
+    pub version: u8,
+    pub revision: u64,
+    #[serde(default)]
+    pub servers: Vec<CloudMcpVaultEntry>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCloudMcpServerInput {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default, alias = "authToken")]
+    pub api_key: Option<String>,
+    #[serde(default, alias = "clearAuthToken")]
+    pub clear_api_key: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutCloudMcpRequest {
+    pub servers: Vec<PutCloudMcpServerInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRemoteMcpPlain {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+pub fn load_cloud_mcp_record<M: Meta>(meta: &M) -> Result<Option<CloudMcpVaultRecord>, VaultError> {
+    read_setting_json(meta, CLOUD_MCP_RECORD_KEY)
+}
+
+pub fn get_cloud_mcp_view<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+) -> Result<Value, VaultError> {
+    let record = load_cloud_mcp_record(meta)?.unwrap_or_default();
+    let vault_configured = worker_cfg
+        .vault_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    let servers: Vec<Value> = record
+        .servers
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name.as_deref().unwrap_or(s.id.as_str()),
+                "url": s.url,
+                "hasApiKey": s.encrypted_api_key.is_some(),
+                "hasAuthToken": s.encrypted_api_key.is_some(),
+                "keyHint": s.key_hint,
+                "tokenHint": s.key_hint,
+                "enabled": s.enabled,
+                "headers": s.headers,
+                "allowedTools": s.allowed_tools,
+                "updatedAt": (s.updated_at > 0).then_some(s.updated_at),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "vaultConfigured": vault_configured,
+        "revision": record.revision,
+        "updatedAt": (record.updated_at > 0).then_some(record.updated_at),
+        "servers": servers,
+    }))
+}
+
+pub fn put_cloud_mcp<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+    req: PutCloudMcpRequest,
+) -> Result<Value, VaultError> {
+    if req.servers.len() > MAX_CLOUD_MCP_SERVERS {
+        return Err(VaultError::new(
+            400,
+            "too_many_mcp_servers",
+            format!("At most {MAX_CLOUD_MCP_SERVERS} remote MCP servers are allowed."),
+        ));
+    }
+    let prev = load_cloud_mcp_record(meta)?.unwrap_or_default();
+    let prev_by_id: BTreeMap<&str, &CloudMcpVaultEntry> =
+        prev.servers.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let mut seen = HashSet::new();
+    let mut next_servers = Vec::with_capacity(req.servers.len());
+    for item in req.servers {
+        let id = validate_cloud_id(&item.id, "mcp server")?;
+        if !seen.insert(id.clone()) {
+            return Err(VaultError::new(
+                400,
+                "duplicate_mcp_server_id",
+                format!("Duplicate MCP server id {id:?}."),
+            ));
+        }
+        let url = validate_cloud_mcp_url(&item.url)
+            .map_err(|msg| VaultError::new(400, "invalid_mcp_url", msg))?;
+        let headers = sanitize_custom_headers(item.headers)?;
+        let name = item
+            .name
+            .map(|n| n.trim().chars().take(80).collect::<String>())
+            .filter(|n| !n.is_empty());
+        let allowed_tools = match item.allowed_tools {
+            Some(list) => {
+                if list.len() > MAX_CLOUD_ALLOWED_TOOLS {
+                    return Err(VaultError::new(
+                        400,
+                        "too_many_allowed_tools",
+                        "Too many allowedTools entries.",
+                    ));
+                }
+                let mut clean = Vec::with_capacity(list.len());
+                for t in list {
+                    let t = t.trim();
+                    if t.is_empty() || t.len() > 128 || t.chars().any(|c| c.is_control()) {
+                        return Err(VaultError::new(
+                            400,
+                            "invalid_tool_name",
+                            "Invalid MCP allowed tool name.",
+                        ));
+                    }
+                    clean.push(t.to_owned());
+                }
+                Some(clean)
+            }
+            None => None,
+        };
+
+        let prev_entry = prev_by_id.get(id.as_str()).copied();
+        let origin_changed = prev_entry.is_none_or(|e| !same_https_origin(&e.url, &url));
+
+        let (encrypted_api_key, key_hint) = if item.clear_api_key {
+            (None, None)
+        } else if let Some(raw) = item.api_key.as_deref() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if origin_changed && prev_entry.is_some_and(|e| e.encrypted_api_key.is_some()) {
+                    return Err(VaultError::new(
+                        400,
+                        "api_key_required_on_origin_change",
+                        format!("API key required when changing origin for MCP server {id}."),
+                    ));
+                }
+                return Err(VaultError::new(
+                    400,
+                    "invalid_api_key",
+                    "API key must not be empty.",
+                ));
+            }
+            let valid = validate_non_empty_api_key(trimmed)?;
+            let master = require_vault_master_key(worker_cfg)?;
+            let enc = encrypt_secret(master, uid, CLOUD_MCP_SCOPE, valid.as_bytes())?;
+            (Some(enc), Some(mask_api_key(valid)))
+        } else if let Some(existing) = prev_entry {
+            if origin_changed && existing.encrypted_api_key.is_some() {
+                return Err(VaultError::new(
+                    400,
+                    "api_key_required_on_origin_change",
+                    format!("API key required when changing origin for MCP server {id}."),
+                ));
+            }
+            (existing.encrypted_api_key.clone(), existing.key_hint.clone())
+        } else {
+            (None, None)
+        };
+
+        let now_ms = clock.now_ms();
+        next_servers.push(CloudMcpVaultEntry {
+            id,
+            name,
+            url,
+            encrypted_api_key,
+            key_hint,
+            enabled: item.enabled,
+            headers,
+            allowed_tools,
+            updated_at: now_ms,
+        });
+    }
+
+    let next = CloudMcpVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        servers: next_servers,
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, CLOUD_MCP_RECORD_KEY, &next)?;
+    get_cloud_mcp_view(meta, worker_cfg)
+}
+
+pub fn delete_cloud_mcp<M: Meta, C: Clock + ?Sized>(
+    meta: &M,
+    clock: &C,
+    worker_cfg: &WorkerConfig,
+) -> Result<Value, VaultError> {
+    let prev = load_cloud_mcp_record(meta)?.unwrap_or_default();
+    let next = CloudMcpVaultRecord {
+        version: 1,
+        revision: prev.revision.saturating_add(1),
+        servers: Vec::new(),
+        updated_at: clock.now_ms(),
+    };
+    write_setting_json(meta, CLOUD_MCP_RECORD_KEY, &next)?;
+    get_cloud_mcp_view(meta, worker_cfg)
+}
+
+pub fn resolve_cloud_mcp_servers<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    uid: &str,
+) -> Result<Vec<CloudRemoteMcpPlain>, VaultError> {
+    let Some(record) = load_cloud_mcp_record(meta)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for entry in record.servers.into_iter().take(MAX_CLOUD_MCP_SERVERS) {
+        if !entry.enabled {
+            continue;
+        }
+        let url = validate_cloud_mcp_url(&entry.url)
+            .map_err(|msg| VaultError::new(400, "invalid_mcp_url", msg))?;
+        let api_key = match entry.encrypted_api_key.as_ref() {
+            Some(blob) => {
+                let master = require_vault_master_key(worker_cfg)?;
+                let bytes = decrypt_secret(master, uid, CLOUD_MCP_SCOPE, blob)?;
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key")
+                })?;
+                Some(validate_non_empty_api_key(&text)?.to_owned())
+            }
+            None => None,
+        };
+        out.push(CloudRemoteMcpPlain {
+            id: entry.id,
+            name: entry.name,
+            url,
+            api_key,
+            headers: entry.headers,
+            allowed_tools: entry.allowed_tools,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

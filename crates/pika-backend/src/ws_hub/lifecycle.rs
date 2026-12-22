@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::helpers::{delete_conn_ephemeral_tx, extract_raw_host, send_json};
 use super::nodes::{
     broadcast_nodes_to_browsers, broadcast_nodes_to_browsers_excluding,
-    build_node_browser_initial_frames, handle_node_frame_raw, handle_node_ws_frame,
-    replace_node_sockets, update_node_hello_tx,
+    build_cloud_browser_initial_frames, build_node_browser_initial_frames, handle_node_frame_raw,
+    handle_node_ws_frame, replace_node_sockets, update_node_hello_tx,
 };
 use super::relay::handle_relay_ws_frame;
 use super::{
@@ -73,6 +73,7 @@ fn refresh_ws_last_seen_db<M: Meta>(
                     sql_params!(now, &att.conn_id),
                 )?;
             }
+            WsKind::CloudBrowser => {}
         }
         Ok(())
     })
@@ -237,7 +238,7 @@ pub fn on_ws_message<M: Meta>(
     };
 
     match att.kind {
-        WsKind::NodeBrowser => {
+        WsKind::NodeBrowser | WsKind::CloudBrowser => {
             handle_node_ws_frame(meta, transport, id_gen, &att, msg_type, &val, now)
         }
         WsKind::Node => match msg_type {
@@ -357,6 +358,14 @@ fn handle_ws_hello<M: Meta>(
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
             for frame in build_node_browser_initial_frames(meta, transport) {
+                transport.send_text(conn_id, &frame);
+            }
+        }
+        WsKind::CloudBrowser => {
+            att.hello_done = true;
+            att.last_seen_ms = now;
+            transport.update_attachment(conn_id, &att);
+            for frame in build_cloud_browser_initial_frames() {
                 transport.send_text(conn_id, &frame);
             }
         }

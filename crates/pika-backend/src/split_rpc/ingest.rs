@@ -4,10 +4,11 @@
 
 use std::io::Write;
 
-use pika_core::catalog;
+use pika_core::catalog::{self, CLOUD_NODE_ID};
 use pika_core::ingest::{
-    Batch, BatchResponse, CommitOutcome, IngestHeadQuery, IngestPlan, PrepareOutcome,
-    PreparedBatch, commit_batch_tx, execute_ingest, plan_ingest_queries,
+    Batch, BatchResponse, CloudIngestCaller, CommitOutcome, IngestCaller, IngestHeadQuery,
+    IngestPlan, PrepareOutcome, PreparedBatch, commit_batch_tx_for_caller,
+    execute_ingest_for_caller, plan_ingest_queries,
 };
 use pika_core::mem_cap::MemPermit;
 use pika_core::pricing::PriceTable;
@@ -200,8 +201,39 @@ pub fn do_ingest_heads<M: Meta>(meta: &M, req: &IngestHeadsReq) -> CoreResult<In
     }
 }
 
-/// Stage 2 inside `EdgeWorker` (ZERO `Meta`/SQLite): runs native [`execute_ingest`] by value
-/// against `Objects`, registering intents BEFORE every R2 upload via async `&self` [`IntentSink`].
+/// Stage 2 inside `EdgeWorker` (ZERO `Meta`/SQLite): runs native [`execute_ingest_for_caller`]
+/// by value against `Objects`, enforcing symmetric caller ownership before gap/kind/overlap checks.
+#[allow(clippy::too_many_arguments)]
+pub async fn worker_prepare_ingest_for_caller<O: Objects, I: IntentSink>(
+    cfg: &EngineConfig,
+    uid: &str,
+    caller: &IngestCaller,
+    plan: &IngestPlan,
+    objs: &O,
+    codec: &dyn ZstdCodec,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    batch: Batch,
+    on_intents: &I,
+    permit: Option<&mut MemPermit>,
+) -> CoreResult<PrepareOutcome> {
+    execute_ingest_for_caller(
+        cfg,
+        uid,
+        caller,
+        plan,
+        objs,
+        codec,
+        clock,
+        id_gen,
+        batch,
+        on_intents,
+        permit,
+    )
+    .await
+}
+
+/// Stage 2 inside `EdgeWorker` for physical nodes (`IngestCaller::PhysicalNode`).
 #[allow(clippy::too_many_arguments)]
 pub async fn worker_prepare_ingest<O: Objects, I: IntentSink>(
     cfg: &EngineConfig,
@@ -215,9 +247,10 @@ pub async fn worker_prepare_ingest<O: Objects, I: IntentSink>(
     on_intents: &I,
     permit: Option<&mut MemPermit>,
 ) -> CoreResult<PrepareOutcome> {
-    execute_ingest(
+    worker_prepare_ingest_for_caller(
         cfg,
         uid,
+        &IngestCaller::PhysicalNode,
         plan,
         objs,
         codec,
@@ -238,6 +271,8 @@ pub struct CommitBatchRpc {
     pub device_name: String,
     #[serde(default)]
     pub req_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_caller: Option<CloudIngestCaller>,
     pub prepared: PreparedBatch,
 }
 
@@ -254,6 +289,23 @@ impl CommitBatchRpc {
             device_id,
             device_name,
             req_id,
+            cloud_caller: None,
+            prepared,
+        }
+    }
+
+    pub fn from_cloud_prepared(
+        uid: String,
+        cloud_caller: CloudIngestCaller,
+        req_id: Option<String>,
+        prepared: PreparedBatch,
+    ) -> Self {
+        Self {
+            uid,
+            device_id: CLOUD_NODE_ID.to_owned(),
+            device_name: "Cloud".to_owned(),
+            req_id,
+            cloud_caller: Some(cloud_caller),
             prepared,
         }
     }
@@ -266,6 +318,24 @@ pub enum CommitBatchRpcResp {
     Reprepare,
     Conflict { key: String, length: u64 },
     Gap { key: String, length: u64 },
+    ConversationDeleted {
+        #[serde(rename = "conversationId")]
+        conversation_id: String,
+        #[serde(rename = "initNonce")]
+        init_nonce: String,
+    },
+    StaleArchiveEpoch {
+        #[serde(default)]
+        message: String,
+    },
+    ConversationSealed {
+        #[serde(default)]
+        message: String,
+    },
+    Forbidden {
+        #[serde(default)]
+        message: String,
+    },
 }
 
 /// Stage 3 inside `PikaDO` (`POST /__internal/commit-batch`, strictly `<= 4 MiB` wire cap,
@@ -292,16 +362,43 @@ pub async fn do_commit_batch<M: Meta>(
     let now_ms = clock.now_ms();
 
     let mut effects = DispatchEffects::default();
-    let outcome = commit_batch_tx(
+    if rpc.device_id == CLOUD_NODE_ID && rpc.cloud_caller.is_none() {
+        return Ok((
+            CommitBatchRpcResp::Forbidden {
+                message: "physical node caller cannot use reserved __cloud__ device_id".to_owned(),
+            },
+            effects,
+        ));
+    }
+
+    let caller = match &rpc.cloud_caller {
+        Some(cloud) => IngestCaller::CloudConv(cloud.clone()),
+        None => IngestCaller::PhysicalNode,
+    };
+
+    let outcome = match commit_batch_tx_for_caller(
         meta,
         engine_cfg,
         &rpc.uid,
         &rpc.device_id,
+        &caller,
         now_ms,
         prices,
         codec,
         &rpc.prepared,
-    )?;
+    ) {
+        Ok(o) => o,
+        Err(CoreError::StaleArchiveEpoch(message)) => {
+            return Ok((CommitBatchRpcResp::StaleArchiveEpoch { message }, effects));
+        }
+        Err(CoreError::ConversationSealed(message)) => {
+            return Ok((CommitBatchRpcResp::ConversationSealed { message }, effects));
+        }
+        Err(CoreError::Forbidden(message)) => {
+            return Ok((CommitBatchRpcResp::Forbidden { message }, effects));
+        }
+        Err(e) => return Err(e),
+    };
     if matches!(outcome, CommitOutcome::Committed(_)) {
         let _ = meta.tx(|tx| {
             let mut t = tx.tagged_tx(QueryTag::IngestCommit);
@@ -344,6 +441,16 @@ pub async fn do_commit_batch<M: Meta>(
             Ok((CommitBatchRpcResp::Conflict { key, length }, effects))
         }
         CommitOutcome::Gap { key, length } => Ok((CommitBatchRpcResp::Gap { key, length }, effects)),
+        CommitOutcome::ConversationDeleted {
+            conversation_id,
+            init_nonce,
+        } => Ok((
+            CommitBatchRpcResp::ConversationDeleted {
+                conversation_id,
+                init_nonce,
+            },
+            effects,
+        )),
     }
 }
 

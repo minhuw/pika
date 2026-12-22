@@ -15,6 +15,7 @@
 //!   halving fan-in/slice budgets on attempt `2` and quarantining on attempt `3`.
 
 mod auth;
+mod cloud;
 mod common;
 mod ingest;
 mod jobs;
@@ -40,11 +41,34 @@ pub use auth::{
     filter_preflight_headers, is_bulk_ingest_route, is_bulk_read_subpath, parse_bulk_read_route,
     parse_query_map, validate_bulk_auth_config,
 };
+pub use cloud::{
+    CLOUD_LIST_MAX_RESPONSE_BYTES, CloudConvAccessRpcReq, CloudConvAccessRpcResp,
+    CloudConvActivateRpcReq, CloudConvActivateRpcResp, CloudConvConfigRpcReq,
+    CloudConvCreateRpcReq, CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvDeleteRpcResp,
+    CloudConvListRpcReq, CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRpcReq,
+    CloudConvPatchRpcResp, CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp,
+    CloudConvRepairCompleteRpcReq, CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq,
+    CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp,
+    CloudConversationSummary, CloudDoRpcError, CloudDoRpcResult, CloudMagpieCredsResp,
+    CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq,
+    CloudMemoryCreateRpcResp, CloudMemoryReadRpcReq, CloudToolsConfig, CloudToolsPatch,
+    MAX_CLOUD_CONVERSATION_NAME_CHARS, MAX_CLOUD_IDEMPOTENCY_KEY_BYTES, MAX_CLOUD_LANGUAGE_CHARS,
+    ReconcileAlarmResp, decode_cloud_list_cursor, do_cloud_conv_activate, do_cloud_conv_config,
+    do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_list,
+    do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
+    do_cloud_conv_patch, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
+    do_cloud_conv_seal, do_cloud_conv_sync_purge_done, do_cloud_magpie_creds, do_cloud_maint_begin,
+    do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_reconcile_alarm_inspect,
+    encode_cloud_list_cursor, normalize_agent_language, parse_cloud_memory_create_body,
+    resolve_cloud_model_meta, validate_conversation_name, validate_idempotency_key,
+    validate_provider_or_model_id, validate_service_tier, validate_thinking_level,
+};
 pub(crate) use common::json_serialized_len;
 pub use common::NoObjects;
 pub use ingest::{
     CommitBatchRpc, CommitBatchRpcResp, IngestHeadsReq, IngestHeadsRpcOutcome, StreamingSha256,
     do_commit_batch, do_ingest_heads, do_ingest_heads_budgeted, worker_prepare_ingest,
+    worker_prepare_ingest_for_caller,
 };
 pub use jobs::{
     CompactTombstonesPageReq, CompactTombstonesPageResp, EDGE_FLUSH_HOT_HALVED_JSON_BUDGET_BYTES,
@@ -52,8 +76,8 @@ pub use jobs::{
     JobCommitRpcResp, do_compact_tombstones_page, do_job_begin, do_job_commit,
 };
 pub use queue_exec::{
-    worker_execute_compact_splits, worker_execute_flush_hot, worker_execute_seal,
-    worker_execute_sweep_gc,
+    SweepGcExecOutcome, worker_execute_compact_splits, worker_execute_flush_hot,
+    worker_execute_seal, worker_execute_sweep_gc,
 };
 pub use read::{
     AssembledHerderRunPlan, DO_MAX_HERDER_DOC_BYTES, EXPORT_OWNER_CHUNK_BYTES,

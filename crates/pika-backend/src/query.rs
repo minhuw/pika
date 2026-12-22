@@ -8,12 +8,14 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
+use pika_core::catalog::{CloudListOrder, MAX_CLOUD_LIST_LIMIT};
 use pika_core::read_pin::ReadScope;
 use pika_core::search_index::ReadScope as SearchScope;
 use pika_core::search_index::pipeline::{SearchRequestParams, parse_search_request};
 use url::form_urlencoded;
 
 use crate::api_error::ApiError;
+use crate::cloud_auth::validate_conversation_id;
 use crate::memory::ViewMode;
 use crate::read::{
     EntriesQuery, HerderDetailQuery, HerderListQuery, SearchQuery, SessionListQuery,
@@ -341,6 +343,190 @@ pub fn parse_relay_events_limit(qp: &QueryParams) -> Result<usize, ApiError> {
 
 pub fn parse_relay_rooms_include_archived(qp: &QueryParams) -> Result<bool, ApiError> {
     Ok(qp.opt_bool("includeArchived")?.unwrap_or(false))
+}
+
+// ============================================================================
+// Cloud Conversation Query Parsers (RFC-010 §4.2, §4.3.3, §4.4.2)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudConversationsListQuery {
+    pub order: CloudListOrder,
+    pub limit: usize,
+    pub archived: Option<bool>,
+    pub include_sealed: bool,
+    pub cursor: Option<String>,
+}
+
+pub fn parse_cloud_conversations_list_query(
+    qp: &QueryParams,
+) -> Result<CloudConversationsListQuery, ApiError> {
+    let order = match qp.get("order") {
+        None | Some("updated") => CloudListOrder::Updated,
+        Some("id") => CloudListOrder::Id,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "order must be \"updated\" or \"id\"",
+            ));
+        }
+    };
+    let limit = match qp.opt_int::<usize>("limit")? {
+        None => 50,
+        Some(n) if (1..=MAX_CLOUD_LIST_LIMIT).contains(&n) => n,
+        Some(_) => {
+            return Err(ApiError::bad_request(format!(
+                "limit must be an integer from 1 to {MAX_CLOUD_LIST_LIMIT}"
+            )));
+        }
+    };
+    let archived = qp.opt_bool("archived")?;
+    let include_sealed = qp.opt_bool("includeSealed")?.unwrap_or(false);
+    let cursor = qp
+        .get("cursor")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(CloudConversationsListQuery {
+        order,
+        limit,
+        archived,
+        include_sealed,
+        cursor,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudDeleteQuery {
+    pub expected_sealed_entry_id: Option<i64>,
+    pub expected_sealed_sha256: Option<String>,
+}
+
+pub fn parse_cloud_delete_query(qp: &QueryParams) -> Result<CloudDeleteQuery, ApiError> {
+    let entry_id = qp.get("expectedSealedEntryId");
+    let sha256 = qp.get("expectedSealedSha256");
+    match (entry_id, sha256) {
+        (None, None) => Ok(CloudDeleteQuery::default()),
+        (Some(eid), Some(hash)) => {
+            let eid = eid.trim();
+            let parsed_eid = eid
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| {
+                    ApiError::bad_request(
+                        "expectedSealedEntryId must be a non-negative integer",
+                    )
+                })?;
+            let hash = hash.trim().to_ascii_lowercase();
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ApiError::bad_request(
+                    "expectedSealedSha256 must be a 64-character hex SHA-256 digest",
+                ));
+            }
+            Ok(CloudDeleteQuery {
+                expected_sealed_entry_id: Some(parsed_eid),
+                expected_sealed_sha256: Some(hash),
+            })
+        }
+        _ => Err(ApiError::bad_request(
+            "expectedSealedEntryId and expectedSealedSha256 must both be provided together",
+        )),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudMessagesQuery {
+    pub before_entry: Option<String>,
+    pub after_entry: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub fn parse_cloud_messages_query(qp: &QueryParams) -> Result<CloudMessagesQuery, ApiError> {
+    let before_entry = qp.get("beforeEntry").map(str::trim);
+    let after_entry = qp.get("afterEntry").map(str::trim);
+    if before_entry.is_some() && after_entry.is_some() {
+        return Err(ApiError::bad_request(
+            "beforeEntry and afterEntry cannot be combined",
+        ));
+    }
+    if before_entry.is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request("beforeEntry must not be empty"));
+    }
+    if after_entry.is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request("afterEntry must not be empty"));
+    }
+    let limit = match qp.opt_int::<usize>("limit")? {
+        None => None,
+        Some(n) if (1..=200).contains(&n) => Some(n),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "limit must be an integer from 1 to 200",
+            ));
+        }
+    };
+    Ok(CloudMessagesQuery {
+        before_entry: before_entry.map(str::to_owned),
+        after_entry: after_entry.map(str::to_owned),
+        limit,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudEventsQuery {
+    pub after_entry: Option<String>,
+}
+
+pub fn parse_cloud_events_query(qp: &QueryParams) -> Result<CloudEventsQuery, ApiError> {
+    if qp.contains_key("afterRev") {
+        return Err(ApiError::bad_request(
+            "afterRev is not supported; use afterEntry",
+        ));
+    }
+    let after_entry = qp.get("afterEntry").map(str::trim);
+    if after_entry.is_some_and(str::is_empty) {
+        return Err(ApiError::bad_request("afterEntry must not be empty"));
+    }
+    Ok(CloudEventsQuery {
+        after_entry: after_entry.map(str::to_owned),
+    })
+}
+
+pub fn parse_cloud_internal_conv_id_query(qp: &QueryParams) -> Result<String, ApiError> {
+    let conv_id = qp
+        .get("conversationId")
+        .ok_or_else(|| ApiError::bad_request("conversationId query parameter is required"))?;
+    if !validate_conversation_id(conv_id) {
+        return Err(ApiError::new(400, "invalid_conversation_id"));
+    }
+    Ok(conv_id.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudInternalMemoryQuery {
+    pub conversation_id: String,
+    pub query: Option<String>,
+}
+
+pub fn parse_cloud_internal_memory_query(
+    qp: &QueryParams,
+) -> Result<CloudInternalMemoryQuery, ApiError> {
+    for forbidden in ["scopeKey", "projectName", "id", "tier", "scope"] {
+        if qp.contains_key(forbidden) {
+            return Err(ApiError::bad_request(format!(
+                "forbidden query parameter \"{forbidden}\": cloud memory is locked to user scope"
+            )));
+        }
+    }
+    let conversation_id = parse_cloud_internal_conv_id_query(qp)?;
+    let query = qp
+        .get("query")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(CloudInternalMemoryQuery {
+        conversation_id,
+        query,
+    })
 }
 
 #[cfg(test)]

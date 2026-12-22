@@ -10,7 +10,10 @@ use pika_core::util::cut_chars;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::sessions::{SUMMARY_AFTER_IDX, SUMMARY_COLUMNS, SessionSummary, summary_from_row_inner};
+use super::sessions::{
+    SUMMARY_AFTER_IDX, SUMMARY_COLUMNS, SessionSummary, populate_cloud_conversation_ids_tx,
+    summary_from_row_inner,
+};
 use super::{
     ReadError, is_row_visible_in_scope_fast, load_device_names_tx, load_hidden_session_ids_tx,
     load_published_projects_tx, map_mem_pool_err,
@@ -292,6 +295,9 @@ pub fn handle_tree<M: Meta>(
             let mut nodes = walker.nodes;
             let truncated = walker.truncated;
 
+            if scope != ReadScope::Public {
+                populate_cloud_conversation_ids_tx(tx, nodes.iter_mut().map(|n| &mut n.summary))?;
+            }
             if scope != ReadScope::Owner {
                 let visible_ids: HashSet<String> =
                     nodes.iter().map(|n| n.summary.id.clone()).collect();

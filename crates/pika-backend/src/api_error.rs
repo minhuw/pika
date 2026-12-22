@@ -152,7 +152,19 @@ impl ApiError {
                 Self::new(503, "service_unavailable").with_message(msg.clone())
             }
             CoreError::NotFound(msg) => Self::new(404, "not_found").with_message(msg.clone()),
+            CoreError::Forbidden(msg) => Self::new(403, "forbidden").with_message(msg.clone()),
             CoreError::Conflict(msg) => Self::new(409, "conflict").with_message(msg.clone()),
+            CoreError::StaleArchiveEpoch(msg) => {
+                Self::new(409, "stale_archive_epoch").with_message(msg.clone())
+            }
+            CoreError::ConversationSealed(msg) => {
+                Self::new(409, "conversation_sealed").with_message(msg.clone())
+            }
+            CoreError::CloudSessionActive { conversation_id } => {
+                Self::new(409, "cloud_session_active")
+                    .with_message(format!("cloud session active: {conversation_id}"))
+                    .with_details(json!({ "conversationId": conversation_id }))
+            }
             CoreError::PayloadTooLarge(msg) => {
                 Self::new(413, "payload_too_large").with_message(msg.clone())
             }
@@ -350,6 +362,13 @@ impl DoRpcError {
         matches!(self, Self::Api(api) if api.status == 409 && api.code == "pin_stale")
     }
 
+    /// Returns `true` when `PikaDO` responded with HTTP `404` for an internal RPC route.
+    /// Since all Stage 2+ Cloud DO RPCs return HTTP `200` with typed outcome envelopes,
+    /// HTTP `404` unambiguously identifies an `N-1` `PikaDO` lacking that RPC (`RFC-010` §4.1.4).
+    pub fn is_missing_rpc_route(&self) -> bool {
+        self.status() == 404
+    }
+
     pub fn to_api_error(&self) -> ApiError {
         match self {
             Self::Api(api) => api.clone(),
@@ -380,7 +399,22 @@ impl DoRpcError {
                     (_, "mem_pool_busy") => CoreError::MemPoolBusy(msg),
                     (_, "scope_limit_exceeded") => CoreError::ScopeLimitExceeded(msg),
                     (_, "storage_inconsistency") => CoreError::StorageInconsistency(msg),
+                    (_, "stale_archive_epoch") => CoreError::StaleArchiveEpoch(msg),
+                    (_, "conversation_sealed") => CoreError::ConversationSealed(msg),
+                    (_, "cloud_session_active") => {
+                        let cid = api
+                            .details
+                            .as_deref()
+                            .and_then(|d| d.get("conversationId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        CoreError::CloudSessionActive {
+                            conversation_id: cid,
+                        }
+                    }
                     (400, _) => CoreError::BadRequest(msg),
+                    (403, _) => CoreError::Forbidden(msg),
                     (404, _) => CoreError::NotFound(msg),
                     (409, _) => CoreError::Conflict(msg),
                     (413, _) => CoreError::PayloadTooLarge(msg),

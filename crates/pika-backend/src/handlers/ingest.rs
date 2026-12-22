@@ -183,6 +183,10 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
             (409, "staged_line_mismatch")
         }
         CoreError::Conflict(_) => (409, "reprepare"),
+        CoreError::StaleArchiveEpoch(_) => (409, "stale_archive_epoch"),
+        CoreError::ConversationSealed(_) => (409, "conversation_sealed"),
+        CoreError::CloudSessionActive { .. } => (409, "cloud_session_active"),
+        CoreError::Forbidden(_) => (403, "forbidden"),
         CoreError::StorageInconsistency(_) => (409, "storage_inconsistency"),
         CoreError::NotFound(m) if m.starts_with("staged_line_not_found") => {
             (404, "staged_line_not_found")
@@ -228,8 +232,14 @@ fn extract_err_max_plan_bytes(msg: &str) -> Option<usize> {
 /// Maps a [`CoreError`] from ingest preparation/commit into canonical [`ApiError`] with structured
 /// `details` per `RFC-009` §6.2 #3.
 pub fn ingest_core_err_api(err: &CoreError) -> ApiError {
-    if matches!(err, CoreError::MemPoolBusy(_)) {
-        return ApiError::mem_pool_busy(Some(&err.to_string()));
+    match err {
+        CoreError::MemPoolBusy(_) => return ApiError::mem_pool_busy(Some(&err.to_string())),
+        CoreError::CloudSessionActive { conversation_id } => {
+            return ApiError::new(409, "cloud_session_active")
+                .with_message(err.to_string())
+                .with_details(json!({ "conversationId": conversation_id }));
+        }
+        _ => {}
     }
     let (status, code) = map_ingest_core_error(err);
     let msg = err.to_string();
@@ -747,6 +757,18 @@ where
             CommitOutcome::Committed(resp) => {
                 enqueue_post_ingest_jobs(env, resp.streams.keys().cloned(), now, effects);
                 return HttpResponse::json(200, &json!(resp));
+            }
+            CommitOutcome::ConversationDeleted {
+                conversation_id,
+                init_nonce,
+            } => {
+                return ApiError::new(410, "conversation_deleted")
+                    .with_details(json!({
+                        "conversationId": conversation_id,
+                        "initNonce": init_nonce,
+                    }))
+                    .with_no_store()
+                    .into_http_response();
             }
         }
     }

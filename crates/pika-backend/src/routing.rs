@@ -23,6 +23,32 @@ pub fn is_tail_ingest_route(rel_path: &str) -> bool {
     normalize_path(rel_path).trim_start_matches('/') == "__internal/tail-ingest"
 }
 
+/// Returns `true` ONLY for the exact 6 dynamic-HMAC-authenticated Cloud Conversation internal
+/// routes exposed on `EdgeWorker` (`RFC-010` §4.1.4 item 1):
+/// - `GET /__internal/cloud-conv/auth-status`
+/// - `GET /__internal/cloud-conv/config`
+/// - `POST /__internal/cloud-conv/meta/:id`
+/// - `PUT /__internal/cloud-conv/ingest/stage-line`
+/// - `POST /__internal/cloud-conv/ingest/batch`
+/// - `GET|POST /__internal/cloud-conv/memory`
+pub fn is_cloud_conv_internal_route(rel_path: &str) -> bool {
+    let trimmed = normalize_path(rel_path).trim_start_matches('/');
+    if matches!(
+        trimmed,
+        "__internal/cloud-conv/auth-status"
+            | "__internal/cloud-conv/config"
+            | "__internal/cloud-conv/ingest/stage-line"
+            | "__internal/cloud-conv/ingest/batch"
+            | "__internal/cloud-conv/memory"
+    ) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("__internal/cloud-conv/meta/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    false
+}
+
 /// Canonical relative route path for the 3-tier cached Model Catalog API.
 pub const MODEL_CATALOG_PATH: &str = "/api/v1/model-catalog";
 

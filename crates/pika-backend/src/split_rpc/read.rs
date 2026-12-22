@@ -771,12 +771,15 @@ pub fn do_acquire_read_pin<M: Meta>(
         let snapshot_end_off = u64::try_from(sr.length).unwrap_or(0);
         let snapshot_end_seq = u32::try_from(sr.line_count.max(0)).unwrap_or(u32::MAX);
 
-        let device_name = rt
-            .query_scalar::<String>(
+        let device_name = if sr.device == pika_core::CLOUD_NODE_ID {
+            Some("Cloud".to_owned())
+        } else {
+            rt.query_scalar::<String>(
                 "SELECT name FROM nodes WHERE id = ?1 LIMIT 1",
                 sql_params!(&sr.device),
             )?
-            .or(Some(sr.device.clone()));
+            .or(Some(sr.device.clone()))
+        };
 
         let base_bytes = 768 + sr.key.len() + device_name.as_deref().map_or(0, str::len);
         let in_cursors = ReadPinCursors {
