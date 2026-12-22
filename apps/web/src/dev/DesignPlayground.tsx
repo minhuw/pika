@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CloudConversationCanvas } from "../cloud/CloudConversationCanvas";
 import { cx } from "../components/ui";
 import { PortalContainer } from "../components/ui-shadcn/portal";
 import type {
@@ -40,6 +41,7 @@ import type {
 import { AgentRail, type RailAgent, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentThreadView } from "../nodes/workspace/AgentThreadView";
 import { type BotDetailData, BotsCanvas, BotsSidebar, type BotWorkspaceTab } from "../nodes/workspace/BotsView";
+import { ConversationsSidebar } from "../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile } from "../nodes/workspace/FloatingHighlightsCard";
 import { MODEL_CATALOG_STORAGE_KEY, SEED_MODEL_CATALOG } from "../nodes/workspace/hud/modelCatalogClient";
 import type { AgentChatroomSummary, AgentTelemetrySnapshot } from "../nodes/workspace/hud/types";
@@ -50,6 +52,7 @@ import { placeKey, railNode } from "../nodes/workspace/places";
 import { AgentStatusBadge } from "../nodes/workspace/status";
 import { AskUserPreview } from "./AskUserPreview";
 import { buildDesignBotsFixture } from "./designBotsFixtures";
+import { createDesignCloudController, DESIGN_CLOUD_CONVERSATIONS } from "./designCloudFixtures";
 import { RunTimelinePreview } from "./RunTimelinePreview";
 import { StreamingPreview } from "./StreamingPreview";
 import { WorklogVariantsPreview } from "./WorklogVariantsPreview";
@@ -77,6 +80,7 @@ const STATES: readonly { id: StudioState; label: string }[] = [
 
 const STUDIO_DOMAINS: readonly { id: ShellDomain; label: string }[] = [
 	{ id: "agents", label: "Agents" },
+	{ id: "conversations", label: "Cloud" },
 	{ id: "bots", label: "Bots" },
 	{ id: "fleet", label: "Fleet" },
 ];
@@ -969,6 +973,26 @@ export function DesignPlayground() {
 		[botDetails],
 	);
 	const totalDemoBotNeeds = useMemo(() => botsList.reduce((sum, item) => sum + (item.openNeedsCount ?? 0), 0), [botsList]);
+	const [cloudItems, setCloudItems] = useState(() => [...DESIGN_CLOUD_CONVERSATIONS]);
+	const [selectedCloudId, setSelectedCloudId] = useState<string | undefined>(() => DESIGN_CLOUD_CONVERSATIONS[0]?.id);
+	const [cloudDraft, setCloudDraft] = useState(false);
+	const designCloudCtrl = useMemo(
+		() =>
+			createDesignCloudController(cloudItems, selectedCloudId, cloudDraft, {
+				onSelect: (id) => {
+					setCloudDraft(false);
+					setSelectedCloudId(id);
+				},
+				onNewDraft: () => {
+					setCloudDraft(true);
+					setSelectedCloudId(undefined);
+				},
+				onPatch: (id, patch) => {
+					setCloudItems((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+				},
+			}),
+		[cloudDraft, cloudItems, selectedCloudId],
+	);
 	const activeBotDetail: BotDetailData | null = selectedBotId ? (botDetails[selectedBotId] ?? null) : null;
 	const botProvidersByNode = useMemo(
 		() => new Map<string, readonly HarnessModelProvider[]>([[scenario.nodeId, FRONTIER_PROVIDERS]]),
@@ -1461,9 +1485,25 @@ export function DesignPlayground() {
 					{sidebarOpen && domain !== "fleet" && (
 						<aside
 							className="flex w-[264px] min-w-[200px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
-							aria-label={domain === "bots" ? "Bots" : "Agents"}
+							aria-label={domain === "bots" ? "Bots" : domain === "conversations" ? "Conversations" : "Agents"}
 						>
-							{domain === "bots" ? (
+							{domain === "conversations" ? (
+								<ConversationsSidebar
+									nodes={[]}
+									onSelect={noop}
+									onNewConversation={noop}
+									cloudEnabled
+									cloudConversations={designCloudCtrl.conversations}
+									{...(designCloudCtrl.selectedId ? { selectedCloudId: designCloudCtrl.selectedId } : {})}
+									isCloudDraft={designCloudCtrl.draftMode}
+									onSelectCloud={designCloudCtrl.selectConversation}
+									onNewCloudConversation={designCloudCtrl.startNewDraft}
+									onToggleCloudPin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
+									onRepairCloudArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
+									onExportCloud={(conv) => void designCloudCtrl.exportConversation(conv.id)}
+									onCollapse={() => setSidebarOpen(false)}
+								/>
+							) : domain === "bots" ? (
 								<BotsSidebar
 									bots={botsList}
 									nodes={nodeViews}
@@ -1505,7 +1545,13 @@ export function DesignPlayground() {
 								sidebarOpen && domain !== "fleet" && "max-md:border-l max-md:border-[var(--ws-line,var(--color-line))]",
 							)}
 						>
-						{domain === "bots" ? (
+						{domain === "conversations" ? (
+							<CloudConversationCanvas
+								ctrl={designCloudCtrl}
+								onOpenCloudSettings={() => setSettingsSection("models")}
+								onQuickOpen={noop}
+							/>
+						) : domain === "bots" ? (
 							<BotsCanvas
 								bots={botsList}
 								detail={activeBotDetail}

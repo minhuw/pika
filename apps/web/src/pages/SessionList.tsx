@@ -18,7 +18,7 @@ import { useScrollMargin } from "../lib/virtual";
 import { useFamily } from "../tree/data";
 import { continuesAt, defaultExpanded, visibleRows, type FamilyNode } from "../tree/model";
 import { CostDot } from "../components/CostDot";
-import { HiddenBadge } from "../session/manage";
+import { CloudRuntimeBadge, HiddenBadge } from "../session/manage";
 import { Caret, KindIcon, KindPill, lineTones, sessionLabel, TreeLines, TreeStub, type LineTone } from "../tree/parts";
 
 const PAGE_SIZE = 50;
@@ -170,6 +170,7 @@ function SessionCard({ session, depth = 0, lines, tones, parent, tree, toggle, s
 							<Pill tone="green">Live</Pill>
 						</span>
 					)}
+					<CloudRuntimeBadge session={session} />
 					<HiddenBadge session={session} />
 					{(tree || orphan) && <KindPill kind={kind}>{type}</KindPill>}
 					{orphan && (

@@ -1,6 +1,12 @@
 // Helpers for device names, filter labels, and browser descriptions.
 
 export const DEVICE_NAME_MAX = 64;
+/** RFC-010 reserved archive device ID for Cloud-Hosted Durable Conversations (never a physical node). */
+export const CLOUD_NODE_ID = "__cloud__";
+
+export function isCloudDevice(device: string | null | undefined): boolean {
+	return device === CLOUD_NODE_ID;
+}
 
 // Control characters (Cc, which includes U+0085), the line and paragraph separators, and lone surrogates, which are
 // not Unicode scalar values and so cannot be sent.
@@ -20,7 +26,9 @@ export function isValidDeviceName(name: string): boolean {
 
 /** What to call a device: its name, or its id when the server sent none (servers older than 0.4). */
 export function deviceLabel(item: { device: string; deviceName?: string | null }): string {
-	return item.deviceName || item.device;
+	if (item.deviceName) return item.deviceName;
+	if (item.device === CLOUD_NODE_ID) return "Cloud";
+	return item.device;
 }
 
 /**

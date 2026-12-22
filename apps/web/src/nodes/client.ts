@@ -108,6 +108,7 @@ import {
 	type Checkout,
 	type CheckoutSettings,
 	type ClientRole,
+	type CloudConvStatus,
 	type ConversationTools,
 	DEFAULT_CONVERSATION_TOOLS,
 	type Identity,
@@ -229,6 +230,7 @@ export class NodesClient {
 	#threadListeners = new Map<string, Set<() => void>>();
 	#lastNotifiedThread = new Map<string, AgentThreadState | undefined>();
 	#eventListeners = new Set<(node: string, event: NodeEvent) => void>();
+	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
 	#optPromptSeq = 0;
 	#priorityNode: string | undefined;
 	#startupTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; channel: NodeChannel }>();
@@ -313,6 +315,9 @@ export class NodesClient {
 		if (this.#disposed) return;
 		this.#socket = new NodeSocket(this.#options.socketUrl, this.#options.socket);
 		this.#socket.subscribe(() => this.#sync());
+		this.#socket.onCloudConvStatus((event) => {
+			for (const listener of this.#cloudStatusListeners) listener(event);
+		});
 		this.#sync();
 	}
 
@@ -333,6 +338,7 @@ export class NodesClient {
 		this.#threadListeners.clear();
 		this.#lastNotifiedThread.clear();
 		this.#loadedEntriesLru.clear();
+		this.#cloudStatusListeners.clear();
 		this.#socket?.dispose();
 	}
 
@@ -504,6 +510,12 @@ export class NodesClient {
 	onEvent(listener: (node: string, event: NodeEvent) => void): () => void {
 		this.#eventListeners.add(listener);
 		return () => this.#eventListeners.delete(listener);
+	}
+
+	/** Subscribes to RFC-010 `cloud_conv_status` WS notifications pushed over `/api/v1/node/connect`. */
+	onCloudConvStatus(listener: (event: CloudConvStatus) => void): () => void {
+		this.#cloudStatusListeners.add(listener);
+		return () => this.#cloudStatusListeners.delete(listener);
 	}
 
 	// --- Pairing & TOFU Pins ---------------------------------------------------------------------------------

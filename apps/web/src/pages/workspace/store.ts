@@ -14,7 +14,7 @@ import { type AgentTab, closeTab, tabOfAgent } from "../../nodes/workspace/model
 import type { RailWorktree } from "../../nodes/workspace/places";
 import { type NodeWorkspaces, OTHER } from "../../nodes/workspace/store";
 
-export type WorkspaceRouteView = "workspace" | "active" | "chatrooms";
+export type WorkspaceRouteView = "workspace" | "active" | "chatrooms" | "cloud";
 
 export interface KillingTarget {
 	node: string;
@@ -88,16 +88,18 @@ export class WorkspaceShellStore {
 	readonly store: StoreApi<WorkspaceShellSnapshot>;
 	readonly commands: MutableRefObject<PageCommands> = { current: {} };
 
-	constructor(initial: { routeView: WorkspaceRouteView; hasNodeTarget: boolean; layout?: NodesLayout }) {
+	constructor(initial: { routeView: WorkspaceRouteView; hasNodeTarget: boolean; defaultDomain?: ShellDomain; layout?: NodesLayout }) {
 		const layout = initial.layout ?? loadLayout();
 		const domain: ShellDomain =
 			initial.routeView === "chatrooms"
 				? "chatrooms"
 				: initial.routeView === "active"
 					? "fleet"
-					: initial.hasNodeTarget
-						? "agents"
-						: layout.domain;
+					: initial.routeView === "cloud"
+						? "conversations"
+						: initial.hasNodeTarget
+							? "agents"
+							: (initial.defaultDomain ?? layout.domain);
 		const pikaSection: PikaArchiveSection = "sessions";
 
 		this.store = createStore<WorkspaceShellSnapshot>()(() => ({
@@ -244,6 +246,9 @@ export const errorMessage = (error: unknown): string => (error instanceof Error 
 
 export const workspaceUrl = (node: string, target?: string): string =>
 	target ? `/workspace/${encodeURIComponent(node)}/${target}` : `/workspace/${encodeURIComponent(node)}`;
+
+export const cloudConversationWorkspaceUrl = (conversationId?: string): string =>
+	conversationId ? `/workspace/cloud/${encodeURIComponent(conversationId)}` : "/workspace/cloud";
 
 export const agentWorkspaceUrl = (node: string, agentId: string): string => workspaceUrl(node, `agent:${encodeURIComponent(agentId)}`);
 

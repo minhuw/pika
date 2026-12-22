@@ -1121,6 +1121,56 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 		expect(devHmr.runHeadersReceived("https://evil.example/api/v1/me", "GET").responseHeaders?.["Access-Control-Allow-Origin"]).toBeUndefined();
 	});
 
+	it("includes Idempotency-Key allow header and X-Pika-Export-* expose headers strictly on authorized origins", () => {
+		const fakeTokenStore = {
+			getToken: () => "pko_secret_token",
+			getServerConfig: () => ({ origin: "https://pika-dev.minhuw.dev", basePath: "/u/alice" }),
+		} as unknown as TokenStore;
+
+		const sess = createFakeSession();
+		setupNetworkAuth(sess.session, fakeTokenStore);
+
+		const exportResp = sess.runHeadersReceived("https://pika-dev.minhuw.dev/u/alice/api/v1/cloud/conversations/cc_1/export", "GET");
+		expect(exportResp.responseHeaders?.["Access-Control-Allow-Origin"]).toEqual(["app://pika"]);
+		expect(exportResp.responseHeaders?.["Access-Control-Allow-Headers"]).toEqual([
+			"Authorization, Content-Type, Accept, X-Pika-Req-Id, Idempotency-Key",
+		]);
+		expect(exportResp.responseHeaders?.["Access-Control-Expose-Headers"]).toEqual([
+			"X-Pika-Export-Sealed-Entry-Id, X-Pika-Export-Count, X-Pika-Export-Sha256, X-Pika-Export-Incomplete",
+		]);
+
+		const preflight = sess.runHeadersReceived("https://pika-dev.minhuw.dev/u/alice/api/v1/cloud/conversations", "OPTIONS");
+		expect(preflight.statusLine).toBe("HTTP/1.1 204 No Content");
+		expect(preflight.responseHeaders?.["Access-Control-Allow-Headers"]).toEqual([
+			"Authorization, Content-Type, Accept, X-Pika-Req-Id, Idempotency-Key",
+		]);
+		expect(preflight.responseHeaders?.["Access-Control-Expose-Headers"]).toEqual([
+			"X-Pika-Export-Sealed-Entry-Id, X-Pika-Export-Count, X-Pika-Export-Sha256, X-Pika-Export-Incomplete",
+		]);
+
+		// Must NOT inject CORS headers on unauthorized origins, mismatched schemes, or credentialed URLs.
+		for (const unauthorizedUrl of [
+			"https://evil.example/api/v1/cloud/conversations/cc_1/export",
+			"http://pika-dev.minhuw.dev/u/alice/api/v1/cloud/conversations",
+			"https://user:pass@pika-dev.minhuw.dev/u/alice/api/v1/cloud/conversations",
+		]) {
+			const res = sess.runHeadersReceived(unauthorizedUrl, "GET", { "X-Origin-Test": ["1"] });
+			expect(res.responseHeaders?.["Access-Control-Allow-Origin"]).toBeUndefined();
+			expect(res.responseHeaders?.["Access-Control-Allow-Headers"]).toBeUndefined();
+			expect(res.responseHeaders?.["Access-Control-Expose-Headers"]).toBeUndefined();
+		}
+
+		// Must NOT inject CORS headers when server origin is unset.
+		const unconfigured = createFakeSession();
+		setupNetworkAuth(unconfigured.session, {
+			getToken: () => null,
+			getServerConfig: () => ({ origin: "", basePath: "/" }),
+		} as unknown as TokenStore);
+		const unsetRes = unconfigured.runHeadersReceived("https://pika-dev.minhuw.dev/api/v1/cloud/conversations", "GET");
+		expect(unsetRes.responseHeaders?.["Access-Control-Allow-Headers"]).toBeUndefined();
+		expect(unsetRes.responseHeaders?.["Access-Control-Expose-Headers"]).toBeUndefined();
+	});
+
 	it("skips duplicate localJoinTicket enrollment when local pika-node is already registered for the same server", async () => {
 		const mintedToken = `pko_${"q".repeat(43)}`;
 		let seenTokenBody = "";

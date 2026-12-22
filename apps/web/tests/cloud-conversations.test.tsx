@@ -1,0 +1,919 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CloudConversationCanvas } from "../src/cloud/CloudConversationCanvas";
+import {
+	CLOUD_IDLE_WIRE_BUDGET_BYTES,
+	CLOUD_MAX_IMAGE_BASE64_BYTES,
+	CLOUD_QUEUED_WIRE_BUDGET_BYTES,
+	downscaleCloudImage,
+	estimateCloudMessageWireBytes,
+} from "../src/cloud/imageDownscaler";
+import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
+import {
+	CloudMagpieSettingsSection,
+	CloudMcpSettingsSection,
+	CloudProvidersSettingsSection,
+} from "../src/components/settings/CloudSettingsSections";
+import { PublishingDataSection } from "../src/components/settings/SettingsSections";
+import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
+import {
+	CLOUD_NODE_ID,
+	CloudApiClient,
+	type CloudConversationDetail,
+	type CloudConversationSummary,
+	type CloudMessageEntry,
+	createSseParser,
+	DEFAULT_CLOUD_TOOLS,
+	extractCloudSessionActiveError,
+	isValidCloudRequestId,
+	mapCloudStatusToAgentRunState,
+	toWellFormedString,
+	validateCloudHttpsOrigin,
+} from "../src/lib/cloud";
+import { deviceLabel, isCloudDevice } from "../src/lib/devices";
+import {
+	cloudCapabilitiesOf,
+	HEALTH_KEY,
+	hasCloudCapability,
+	hasCloudConversationsFeature,
+	hasWorkspaceFeature,
+	invalidateHealthOnDegradedStatus,
+} from "../src/lib/relay";
+import type { CloudCapability, Health, SessionSummary } from "../src/lib/types";
+import { buildNodesSnapshot, createNodeEntry } from "../src/nodes/client/trust";
+import { LearnedSlashCommandsStore } from "../src/nodes/slash-commands";
+import { NodeSocket } from "../src/nodes/socket";
+import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
+import { CloudRuntimeBadge, SessionManageActions } from "../src/session/manage";
+import { firstRender, renderApp } from "./support/render";
+import { createFakeServer } from "./support/server";
+
+function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+	return new Response(JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json", ...headers },
+	});
+}
+
+function makeConversation(overrides: Partial<CloudConversationDetail> = {}): CloudConversationDetail {
+	return {
+		id: "cc_01",
+		lifecycleState: "active",
+		dataAccessMode: "unrestricted",
+		name: "Architecture Review",
+		nameSource: "owner",
+		provider: "magpie",
+		model: "claude-sonnet-5-5",
+		thinking: "medium",
+		serviceTier: "standard",
+		language: null,
+		tools: { ...DEFAULT_CLOUD_TOOLS },
+		sessionId: "sess-cloud-01",
+		pinned: false,
+		archived: false,
+		status: "idle",
+		lastError: null,
+		archiveState: "ok",
+		createdAt: 1_798_000_000_000,
+		updatedAt: 1_798_000_100_000,
+		lastTurnAt: 1_798_000_100_000,
+		...overrides,
+	};
+}
+
+function makeController(overrides: Partial<CloudConversationsController> = {}): CloudConversationsController {
+	const detail = makeConversation();
+	return {
+		enabled: true,
+		capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web", "images", "drain"]),
+		drainMode: false,
+		conversations: [detail],
+		loadingList: false,
+		listError: null,
+		models: {
+			providers: [
+				{
+					providerId: "magpie",
+					name: "Cloud Magpie",
+					configured: true,
+					models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, contextWindow: 200_000 }],
+				},
+			],
+			models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "magpie", reasoning: true, contextWindow: 200_000 }],
+		},
+		loadingModels: false,
+		selectedId: detail.id,
+		draftMode: false,
+		activeSummary: detail,
+		activeDetail: detail,
+		messages: [],
+		hasMoreBefore: false,
+		loadingDetail: false,
+		loadingMore: false,
+		streaming: { text: "", thinking: "", activeTools: [] },
+		transportMode: "sse",
+		sending: false,
+		compacting: false,
+		repairing: false,
+		sealing: false,
+		exporting: false,
+		actionError: null,
+		actionErrorCode: undefined,
+		exportNotice: null,
+		selectConversation: vi.fn(),
+		startNewDraft: vi.fn(),
+		createAndSend: vi.fn(async () => detail),
+		sendMessage: vi.fn(async () => {}),
+		patchConversation: vi.fn(async () => detail),
+		sendCommand: vi.fn(async () => {}),
+		repairArchive: vi.fn(async () => {}),
+		sealConversation: vi.fn(async () => {}),
+		exportConversation: vi.fn(async () => ({
+			ndjson: '{"type":"session"}\n',
+			sealedEntryId: 4,
+			count: 4,
+			sha256: "abc123def456",
+			incomplete: false,
+		})),
+		deleteConversation: vi.fn(async () => {}),
+		loadEarlierMessages: vi.fn(async () => {}),
+		refreshList: vi.fn(async () => {}),
+		refreshModels: vi.fn(async () => {}),
+		clearError: vi.fn(),
+		clearExportNotice: vi.fn(),
+		...overrides,
+	};
+}
+
+function LocationEcho() {
+	const loc = useLocation();
+	return <output data-testid="loc">{`${loc.pathname}${loc.search}`}</output>;
+}
+
+afterEach(() => {
+	cleanup();
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1. Health negotiation, cache invalidation, & CloudApiClient contracts
+
+describe("RFC-010 health negotiation and CloudApiClient", () => {
+	it("parses cloud_conversations feature, granular cloudCapabilities, and invalidates /api/health on 404/503", async () => {
+		const health: Health = {
+			ok: true,
+			version: "0.4.1",
+			basePath: "/",
+			features: ["cloud_conversations"],
+			cloudCapabilities: ["messages", "sse", "memory", "web", "images"],
+		};
+		expect(hasCloudConversationsFeature(health)).toBe(true);
+		expect(hasWorkspaceFeature(health)).toBe(true);
+		expect(hasCloudCapability(health, "images")).toBe(true);
+		expect(hasCloudCapability(health, "drain")).toBe(false);
+		expect(cloudCapabilitiesOf(health).size).toBe(5);
+		expect(isCloudDevice(CLOUD_NODE_ID)).toBe(true);
+		expect(deviceLabel({ device: CLOUD_NODE_ID })).toBe("Cloud");
+		expect(mapCloudStatusToAgentRunState("error")).toBe("interrupted");
+		expect(mapCloudStatusToAgentRunState("paused")).toBe("interrupted");
+		expect(mapCloudStatusToAgentRunState("running")).toBe("running");
+
+		const qc = new QueryClient();
+		const spy = vi.spyOn(qc, "invalidateQueries");
+		expect(invalidateHealthOnDegradedStatus(qc, new ApiError(400, "bad_request"))).toBe(false);
+		expect(spy).not.toHaveBeenCalled();
+		expect(invalidateHealthOnDegradedStatus(qc, new ApiError(503, "cloud_conv_paused"))).toBe(true);
+		expect(spy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
+		expect(invalidateHealthOnDegradedStatus(qc, new ApiError(404, "not_found"))).toBe(true);
+	});
+
+	it("enforces strict HTTPS public origin validation and origin-bound API key requirement", async () => {
+		expect(validateCloudHttpsOrigin("http://magpie.example.com").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://localhost:8443").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://127.0.0.1").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://user:pass@magpie.example.com").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://service.local").ok).toBe(false);
+		expect(validateCloudHttpsOrigin("https://magpie.example.com/v1/")).toEqual({
+			ok: true,
+			normalized: "https://magpie.example.com",
+			origin: "https://magpie.example.com",
+		});
+
+		const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined, headers: new Headers(init?.headers) });
+			return jsonResponse(200, {
+				vaultConfigured: true,
+				configured: true,
+				revision: 2,
+				baseUrl: "https://magpie.example.com",
+				hasApiKey: true,
+				keyHint: "…9a2f",
+				updatedAt: 1_798_000_000_000,
+			});
+		};
+		const client = new CloudApiClient(new PikaApi("/", mockFetch));
+
+		// Missing API key on initial create must reject before hitting network.
+		await expect(
+			client.saveMagpieCloudSettings({ baseUrl: "https://magpie.example.com" }, { currentBaseUrl: null, hasExistingKey: false }),
+		).rejects.toThrow(/API key is required/i);
+		expect(calls).toHaveLength(0);
+
+		// Changing origin without a new API key must also reject.
+		await expect(
+			client.saveMagpieCloudSettings(
+				{ baseUrl: "https://other.example.com" },
+				{ currentBaseUrl: "https://magpie.example.com", hasExistingKey: true },
+			),
+		).rejects.toThrow(/API key is required/i);
+		expect(calls).toHaveLength(0);
+
+		// Keeping the same origin with existing key succeeds.
+		await client.saveMagpieCloudSettings(
+			{ baseUrl: "https://magpie.example.com/v1" },
+			{ currentBaseUrl: "https://magpie.example.com", hasExistingKey: true },
+		);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]!.method).toBe("PUT");
+		expect(calls[0]!.url).toContain("/api/v1/settings/magpie-cloud");
+	});
+
+	it("sends Idempotency-Key on create, parses X-Pika-Export-* headers, enforces message/requestId guards, and invalidates health on 503", async () => {
+		const degraded = vi.fn();
+		const seen: Array<{ url: string; method: string; headers: Headers; body?: string }> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			seen.push({ url, method, headers: new Headers(init?.headers), body: typeof init?.body === "string" ? init.body : undefined });
+			if (url.includes("/export")) {
+				return new Response('{"type":"session"}\n{"type":"message"}\n', {
+					status: 200,
+					headers: {
+						"Content-Type": "application/x-ndjson",
+						"X-Pika-Export-Sealed-Entry-Id": "12",
+						"X-Pika-Export-Count": "2",
+						"X-Pika-Export-Sha256": "deadbeef01",
+						"X-Pika-Export-Incomplete": "0",
+					},
+				});
+			}
+			if (url.includes("/archive-repair")) {
+				return jsonResponse(200, { id: "cc_1", sessionId: "sess-new", archiveEpoch: 2, repairState: "pending", archiveState: "pending" });
+			}
+			if (url.includes("/commands")) {
+				return jsonResponse(503, { error: "cloud_conv_paused", message: "Paused" });
+			}
+			if (method === "POST" && url.endsWith("/cloud/conversations")) {
+				return jsonResponse(201, makeConversation({ id: "cc_1" }));
+			}
+			return jsonResponse(200, { items: [makeConversation({ id: "cc_1" })], nextCursor: null });
+		};
+
+		const client = new CloudApiClient(new PikaApi("/", mockFetch), { onDegradedStatus: degraded });
+		await client.listConversations({ order: "id", limit: 25 });
+		expect(seen[0]!.url).toContain("order=id");
+
+		await client.createConversation({ name: "Hello", model: "claude-sonnet-5-5" }, { idempotencyKey: "idem_test_1" });
+		expect(seen[1]!.headers.get("Idempotency-Key")).toBe("idem_test_1");
+
+		const exp = await client.exportConversation("cc_1");
+		expect(exp).toEqual({
+			ndjson: '{"type":"session"}\n{"type":"message"}\n',
+			sealedEntryId: 12,
+			count: 2,
+			sha256: "deadbeef01",
+			incomplete: false,
+		});
+
+		const repair = await client.repairArchive("cc_1");
+		expect(repair.archiveEpoch).toBe(2);
+
+		await expect(client.listMessages("cc_1", { beforeEntry: 5, afterEntry: 1 })).rejects.toThrow(/mutually exclusive/i);
+		expect(isValidCloudRequestId("resume:1")).toBe(false);
+		expect(isValidCloudRequestId("compaction:1")).toBe(false);
+		expect(isValidCloudRequestId("req_abc-123")).toBe(true);
+		expect(toWellFormedString("hi\uD800world")).toBe("hi\uFFFDworld");
+
+		await expect(client.sendCommand("cc_1", { type: "continue" })).rejects.toThrow();
+		expect(degraded).toHaveBeenCalledTimes(1);
+	});
+
+	it("handles SSE snapshotTruncated, resync_required, idle_close + wake, and bounded polling fallback when sse is absent", async () => {
+		const frames: Array<{ event: string; data: unknown }> = [];
+		const parser = createSseParser((frame) => frames.push({ event: frame.event, data: frame.data }));
+		parser.push('event: snapshot\ndata: {"snapshotTruncated":true}\n\nevent: idle_close\ndata: {"reason":"idle"}\n\n');
+		expect(frames).toEqual([
+			{ event: "snapshot", data: { snapshotTruncated: true } },
+			{ event: "idle_close", data: { reason: "idle" } },
+		]);
+
+		// Bounded polling fallback when sseSupported = false
+		vi.useFakeTimers();
+		const onResync = vi.fn();
+		const modes: string[] = [];
+		const client = new CloudApiClient(new PikaApi("/", vi.fn()));
+		const sub = client.subscribeEvents("cc_poll", {
+			sseSupported: false,
+			getAfterEntry: () => 5,
+			isActiveRun: () => true,
+			onEvent: vi.fn(),
+			onResync,
+			onModeChange: (m) => modes.push(m),
+			activePollMs: 1_000,
+			idlePollMs: 5_000,
+		});
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(10);
+		});
+		expect(modes).toContain("polling");
+		expect(onResync).toHaveBeenCalledWith("poll");
+		sub.close();
+		expect(modes.at(-1)).toBe("closed");
+
+		// SSE stream idle_close -> dormant -> wake() rehydrates & reconnects
+		vi.useRealTimers();
+		let fetchCount = 0;
+		const sseFetch: typeof fetch = async (input) => {
+			fetchCount++;
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			expect(url).toContain("/api/v1/cloud/conversations/cc_sse/events");
+			expect(url).toContain("afterEntry=7");
+			const payload =
+				fetchCount === 1
+					? 'event: snapshot\ndata: {"snapshotTruncated":true}\n\nevent: idle_close\ndata: {}\n\n'
+					: 'event: resync_required\ndata: {"reason":"overflow"}\n\n';
+			return new Response(payload, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		};
+		const sseModes: string[] = [];
+		const resyncReasons: string[] = [];
+		const sseClient = new CloudApiClient(new PikaApi("/", sseFetch));
+		const sseSub = sseClient.subscribeEvents("cc_sse", {
+			sseSupported: true,
+			getAfterEntry: () => 7,
+			isActiveRun: () => false,
+			onEvent: vi.fn(),
+			onResync: (reason) => {
+				resyncReasons.push(reason);
+			},
+			onModeChange: (m) => sseModes.push(m),
+		});
+		await waitFor(() => expect(sseModes).toContain("dormant"));
+		expect(resyncReasons).toContain("snapshot_truncated");
+
+		sseSub.wake("cloud_conv_status");
+		await waitFor(() => expect(resyncReasons).toContain("resync_required"));
+		expect(resyncReasons).toContain("wake");
+		sseSub.close();
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2. NodesClient physical node isolation & CloudBrowser WS `cloud_conv_status`
+
+describe("RFC-010 physical node isolation and CloudBrowser WS wakeup", () => {
+	it("never exposes __cloud__ in buildNodesSnapshot and forwards cloud_conv_status over zero-node WS", () => {
+		const entries = new Map([
+			[
+				CLOUD_NODE_ID,
+				{
+					...createNodeEntry(),
+					pin: { node: CLOUD_NODE_ID, name: "Cloud", publicKey: "k", fingerprint: "fp-cloud", pinnedAt: 1 },
+				},
+			],
+			["mac-1", createNodeEntry()],
+		]);
+		const fakeSocket = {
+			status: "connecting" as const,
+			nodesReceived: false,
+			nodes: [
+				{ id: CLOUD_NODE_ID, name: "Cloud", online: true },
+				{ id: "mac-1", name: "MacBook", online: true },
+			],
+		} as unknown as NodeSocket;
+		const snap = buildNodesSnapshot({
+			socket: fakeSocket,
+			status: "connecting",
+			failure: undefined,
+			fatalClose: undefined,
+			identity: undefined,
+			entries,
+			getEntry: (id) => entries.get(id) ?? createNodeEntry(),
+			getCapabilities: () => new Set(),
+			learnedCommands: new LearnedSlashCommandsStore(),
+		});
+		expect(snap.nodes.map((n) => n.info.id)).toEqual(["mac-1"]);
+
+		class FakeWs {
+			static instances: FakeWs[] = [];
+			readyState = 1;
+			onopen: (() => void) | null = null;
+			onmessage: ((ev: { data: string }) => void) | null = null;
+			onclose: (() => void) | null = null;
+			onerror: (() => void) | null = null;
+			sent: string[] = [];
+			constructor(public url: string) {
+				FakeWs.instances.push(this);
+			}
+			send(data: string) {
+				this.sent.push(data);
+			}
+			close() {
+				this.readyState = 3;
+			}
+		}
+
+		const socket = new NodeSocket("wss://pika.test/api/v1/node/connect", {
+			create: (url) => new FakeWs(url),
+		});
+		const statuses: Array<{ conversationId: string; status: string }> = [];
+		socket.onCloudConvStatus((ev) => statuses.push({ conversationId: ev.conversationId, status: ev.status }));
+		const ws = FakeWs.instances[0]!;
+		ws.onopen?.();
+		ws.onmessage?.({ data: JSON.stringify({ type: "welcome", version: 2, maxFrameBytes: 1_048_576 }) });
+		ws.onmessage?.({ data: JSON.stringify({ type: "nodes", items: [{ id: CLOUD_NODE_ID, name: "Cloud", online: true }] }) });
+		expect(socket.nodes).toEqual([]);
+
+		ws.onmessage?.({
+			data: JSON.stringify({
+				type: "cloud_conv_status",
+				conversationId: "cc_42",
+				status: "running",
+				archiveState: "ok",
+				updatedAt: 1_798_000_000_000,
+			}),
+		});
+		expect(statuses).toEqual([{ conversationId: "cc_42", status: "running" }]);
+		socket.dispose();
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3. Stage 4 client-sized image downscaler
+
+describe("Stage 4 client-sized image downscaler", () => {
+	it("fast-paths compliant images, downscales oversized images under 512 KiB base64, and estimates idle vs queued wire budgets", async () => {
+		const smallBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+		const smallFile = new File([smallBytes], "tiny.png", { type: "image/png" });
+		const fast = await downscaleCloudImage(smallFile);
+		expect(fast.downscaled).toBe(false);
+		expect(fast.mimeType).toBe("image/png");
+		expect(fast.encodedBase64Bytes).toBeLessThanOrEqual(CLOUD_MAX_IMAGE_BASE64_BYTES);
+
+		// Oversized 600 KiB raw payload forces canvas downscale loop.
+		const bigBytes = new Uint8Array(600 * 1024);
+		const bigFile = new File([bigBytes], "huge.png", { type: "image/png" });
+		const resized = await downscaleCloudImage(bigFile, {
+			decode: async () => ({ width: 3200, height: 2400, source: {} as CanvasImageSource, cleanup: () => {} }),
+			render: (_src, w, _h, mime, q) => {
+				const len = w > 1280 || q > 0.7 ? CLOUD_MAX_IMAGE_BASE64_BYTES + 1024 : 2048;
+				return `data:${mime};base64,${"A".repeat(len)}`;
+			},
+		});
+		expect(resized.downscaled).toBe(true);
+		expect(resized.encodedBase64Bytes).toBeLessThanOrEqual(CLOUD_MAX_IMAGE_BASE64_BYTES);
+		expect(resized.width).toBeLessThanOrEqual(1280);
+
+		const textFile = new File(["hello"], "note.txt", { type: "text/plain" });
+		await expect(downscaleCloudImage(textFile)).rejects.toThrow(/Unsupported file type/i);
+
+		const idleEst = estimateCloudMessageWireBytes("hello", [resized], false);
+		expect(idleEst.limitBytes).toBe(CLOUD_IDLE_WIRE_BUDGET_BYTES);
+		expect(idleEst.exceeds).toBe(false);
+
+		const hugeQueued = estimateCloudMessageWireBytes("a".repeat(CLOUD_QUEUED_WIRE_BUDGET_BYTES), [], true);
+		expect(hugeQueued.limitBytes).toBe(CLOUD_QUEUED_WIRE_BUDGET_BYTES);
+		expect(hugeQueued.exceeds).toBe(true);
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. Zero-node Workspace gating, Sidebar, and CloudConversationCanvas UX
+
+describe("Zero-node Workspace & Cloud Conversations UI", () => {
+	it("shows Workspace nav link and opens Cloud Conversations directly when cloud_conversations is enabled without nodes", async () => {
+		const fake = createFakeServer({ features: ["cloud_conversations"] });
+		const wrappedFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/api/v1/health") || url.endsWith("/api/health")) {
+				return jsonResponse(200, {
+					ok: true,
+					version: "0.4.1",
+					features: ["cloud_conversations"],
+					cloudCapabilities: ["messages", "sse", "memory", "web", "images"],
+				});
+			}
+			if (url.includes("/api/v1/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_zero", name: "Zero-Node Thread" })], nextCursor: null });
+			}
+			if (url.includes("/api/v1/cloud/models")) {
+				return jsonResponse(200, {
+					providers: [
+						{
+							providerId: "magpie",
+							name: "Cloud Magpie",
+							configured: true,
+							models: [{ id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, contextWindow: 200_000 }],
+						},
+					],
+				});
+			}
+			return fake.fetch(input, init);
+		};
+		renderApp("/", wrappedFetch);
+		const link = await screen.findByRole("link", { name: "Workspace" }, firstRender);
+		expect(link.getAttribute("href")).toBe("/workspace");
+
+		cleanup();
+		renderApp("/workspace", wrappedFetch);
+		await waitFor(() => expect(document.querySelector("[data-cloud-conversation-canvas]")).not.toBeNull(), firstRender);
+		expect(screen.queryByText("Nodes are off on this server")).toBeNull();
+		await screen.findByText("Zero-Node Thread", {}, firstRender);
+	});
+
+	it("renders Cloud Conversations sidebar section with status dots, desynced badge, sealed badge, and actions", () => {
+		const onSelectCloud = vi.fn();
+		const onNewCloud = vi.fn();
+		const items: CloudConversationSummary[] = [
+			makeConversation({ id: "cc_run", name: "Live Research", status: "running", pinned: true }),
+			makeConversation({ id: "cc_desync", name: "Archive Drift", status: "idle", archiveState: "desynced" }),
+			makeConversation({ id: "cc_sealed", name: "Exported Archive", status: "idle", lifecycleState: "sealed" }),
+		];
+		render(
+			<ConversationsSidebar
+				nodes={[]}
+				onSelect={vi.fn()}
+				onNewConversation={vi.fn()}
+				cloudEnabled
+				cloudConversations={items}
+				selectedCloudId="cc_run"
+				onSelectCloud={onSelectCloud}
+				onNewCloudConversation={onNewCloud}
+				onToggleCloudPin={vi.fn()}
+				onArchiveCloud={vi.fn()}
+				onDeleteCloud={vi.fn()}
+				onRepairCloudArchive={vi.fn()}
+				onExportCloud={vi.fn()}
+			/>,
+		);
+
+		expect(document.querySelector("[data-conversations-section='cloud']")).not.toBeNull();
+		expect(document.querySelector("[data-conversation-no-nodes]")).toBeNull();
+		expect(document.querySelector("[data-cloud-row-desync='cc_desync']")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-row-sealed='cc_sealed']")).not.toBeNull();
+
+		fireEvent.click(document.querySelector("[data-cloud-conversation-row='cc_desync']")!);
+		expect(onSelectCloud).toHaveBeenCalledWith("cc_desync");
+
+		fireEvent.click(document.querySelector("[data-new-cloud-conversation]")!);
+		expect(onNewCloud).toHaveBeenCalled();
+	});
+
+	it("enforces irreversible private_memory vs external_tools lock, archive-repair, sealed read-only export, and Stage 4 images gating", () => {
+		const repairArchive = vi.fn(async () => {});
+		const exportConversation = vi.fn(async () => ({ ndjson: "", sealedEntryId: 2, count: 2, sha256: "abc", incomplete: false }));
+		const messages: CloudMessageEntry[] = [
+			{ id: 1, type: "message", message: { role: "user", content: "Summarize RFC-010" } },
+			{
+				id: 2,
+				type: "message",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "Checking section 4.3" },
+						{ type: "text", text: "Here is the **RFC-010** summary." },
+					],
+				},
+			},
+		];
+
+		// 1) private_memory latched + desynced archive
+		const privateCtrl = makeController({
+			activeDetail: makeConversation({
+				dataAccessMode: "private_memory",
+				archiveState: "desynced",
+				tools: { memory: true, web: false, mcp: false },
+			}),
+			messages,
+			repairArchive,
+			exportConversation,
+		});
+		const { rerender } = render(<CloudConversationCanvas ctrl={privateCtrl} />);
+		expect(document.querySelector("[data-cloud-access-lock='private_memory']")).not.toBeNull();
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.disabled).toBe(true);
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='mcp']")!.disabled).toBe(true);
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(false);
+		expect(document.querySelector("[data-cloud-attach-image]")).not.toBeNull();
+
+		fireEvent.click(document.querySelector("[data-cloud-archive-repair]")!);
+		expect(repairArchive).toHaveBeenCalledWith("cc_01");
+
+		// 2) external_tools latched without images capability
+		const externalCtrl = makeController({
+			capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web"]),
+			activeDetail: makeConversation({
+				dataAccessMode: "external_tools",
+				tools: { memory: false, web: true, mcp: true },
+			}),
+			messages,
+		});
+		rerender(<CloudConversationCanvas ctrl={externalCtrl} />);
+		expect(document.querySelector("[data-cloud-access-lock='external_tools']")).not.toBeNull();
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(true);
+		expect(document.querySelector("[data-cloud-attach-image]")).toBeNull();
+
+		// 3) Sealed read-only state with Export NDJSON action
+		const sealedCtrl = makeController({
+			activeDetail: makeConversation({
+				lifecycleState: "sealed",
+				sealedEntryId: 2,
+				sealedEntryCount: 2,
+				sealedInboxCount: 0,
+				sealedSha256: "abcdef1234567890",
+			}),
+			exportConversation,
+		});
+		rerender(<CloudConversationCanvas ctrl={sealedCtrl} />);
+		expect(document.querySelector("[data-cloud-readonly-composer]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-composer-input]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-export]")!);
+		expect(exportConversation).toHaveBeenCalledWith("cc_01");
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Session Manager & 409 cloud_session_active conflict handling
+
+describe("Session Manager Cloud badges, Resume routing, and 409 cloud_session_active", () => {
+	const baseSession: SessionSummary = {
+		id: "sess-cloud-1",
+		project: "Conversations",
+		cwd: "",
+		device: CLOUD_NODE_ID,
+		startedAt: "2026-12-22T00:00:00.000Z",
+		lastAt: "2026-12-22T00:05:00.000Z",
+		durationMs: 300_000,
+		entryCount: 4,
+		models: ["claude-sonnet-5-5"],
+		tokens: { input: 100, output: 200, cacheRead: 0, cacheWrite: 0 },
+		cost: 0.01,
+		title: "Cloud Planning",
+		childCount: 0,
+		kind: "conversation",
+		cloudConversationId: "cc_active_9",
+	};
+
+	it("renders CloudRuntimeBadge, routes Resume in Workspace to Cloud Conversation, and omits Resume when no cloudConversationId", async () => {
+		const { rerender } = render(<CloudRuntimeBadge session={baseSession} />);
+		expect(document.querySelector("[data-cloud-runtime-badge]")?.textContent).toBe("Cloud");
+		rerender(<CloudRuntimeBadge session={{ device: "mac-studio" }} />);
+		expect(document.querySelector("[data-cloud-runtime-badge]")).toBeNull();
+
+		const qc = new QueryClient();
+		const api = new PikaApi("/", async () => jsonResponse(200, {}));
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<MemoryRouter initialEntries={["/s/sess-cloud-1"]}>
+						<Routes>
+							<Route
+								path="*"
+								element={
+									<>
+										<SessionManageActions session={baseSession} />
+										<LocationEcho />
+									</>
+								}
+							/>
+						</Routes>
+					</MemoryRouter>
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		fireEvent.click(document.querySelector("[data-session-actions]")!);
+		const resumeItem = await screen.findByText("Resume in Workspace");
+		fireEvent.click(resumeItem);
+		await waitFor(() => expect(screen.getByTestId("loc").textContent).toBe("/workspace/cloud/cc_active_9"));
+
+		cleanup();
+		// Archived/unlinked cloud session (device === "__cloud__", no cloudConversationId) must omit Resume in Workspace.
+		const unlinked: SessionSummary = { ...baseSession };
+		delete unlinked.cloudConversationId;
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<MemoryRouter>
+						<SessionManageActions session={unlinked} />
+					</MemoryRouter>
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		fireEvent.click(document.querySelector("[data-session-actions]")!);
+		expect(screen.queryByText("Resume in Workspace")).toBeNull();
+	});
+
+	it("handles 409 cloud_session_active on session delete and project delete with a direct Cloud Conversation link", async () => {
+		const conflict = extractCloudSessionActiveError(
+			new ApiError(409, "conflict", { code: "cloud_session_active", details: { conversationId: "cc_77" } }),
+		);
+		expect(conflict?.conversationId).toBe("cc_77");
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/deletion")) return jsonResponse(200, { deletedSessions: 1, deletedHerderRuns: 0 });
+			if (init?.method === "DELETE") {
+				return jsonResponse(409, {
+					error: "cloud_session_active",
+					code: "cloud_session_active",
+					conversationId: "cc_77",
+					message: "Active cloud session",
+				});
+			}
+			if (url.includes("/settings/publishing")) {
+				return jsonResponse(200, {
+					projects: [
+						{
+							project: "Conversations",
+							projectKey: "conv:default",
+							published: false,
+							sessions: 1,
+							lastAt: "2026-12-22T00:00:00.000Z",
+						},
+					],
+					conflicts: [],
+				});
+			}
+			if (url.includes("/adopt-candidates")) return jsonResponse(200, { candidates: [] });
+			return jsonResponse(200, {});
+		};
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const api = new PikaApi("/", mockFetch);
+
+		// 1) DeleteSessionDialog
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<MemoryRouter>
+						<SessionManageActions session={baseSession} />
+					</MemoryRouter>
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		fireEvent.click(document.querySelector("[data-session-actions]")!);
+		fireEvent.click(await screen.findByText("Delete…"));
+		const confirmBtn = await screen.findByRole("button", { name: /Delete 1 session/i });
+		fireEvent.click(confirmBtn);
+
+		const link = await waitFor(() => {
+			const el = document.querySelector<HTMLAnchorElement>("[data-cloud-session-active-link]");
+			if (!el) throw new Error("missing link");
+			return el;
+		});
+		expect(link.getAttribute("href")).toBe("/workspace/cloud/cc_77");
+
+		cleanup();
+
+		// 2) DeleteProjectDialog in PublishingDataSection
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<MemoryRouter>
+						<PublishingDataSection />
+					</MemoryRouter>
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		const delProjBtn = await screen.findByRole("button", { name: /Delete project Conversations/i });
+		fireEvent.click(delProjBtn);
+		const confirmInput = await screen.findByLabelText(/Type Conversations to confirm/i);
+		fireEvent.change(confirmInput, { target: { value: "Conversations" } });
+		fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
+
+		const projLink = await waitFor(() => {
+			const el = document.querySelector<HTMLAnchorElement>("[data-cloud-session-active-link]");
+			if (!el) throw new Error("missing project conflict link");
+			return el;
+		});
+		expect(projLink.getAttribute("href")).toBe("/workspace/cloud/cc_77");
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. Cloud Settings UI (Origin-bound Cloud Magpie + Stage 4 Direct Providers + Remote MCP)
+
+describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud MCP)", () => {
+	it("enforces zero-fallback copy, origin-bound key requirement, and Stage 4 provider/MCP CRUD", async () => {
+		const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+			calls.push({ method, url, body });
+
+			if (url.includes("/settings/magpie-cloud")) {
+				if (method === "PUT") {
+					return jsonResponse(200, {
+						vaultConfigured: true,
+						configured: true,
+						revision: 2,
+						baseUrl: body.baseUrl,
+						hasApiKey: true,
+						keyHint: "…1234",
+						updatedAt: 1_798_000_000_000,
+					});
+				}
+				return jsonResponse(200, {
+					vaultConfigured: true,
+					configured: true,
+					revision: 1,
+					baseUrl: "https://magpie-a.example.com",
+					hasApiKey: true,
+					keyHint: "…9999",
+					updatedAt: 1_798_000_000_000,
+				});
+			}
+			if (url.includes("/settings/cloud-providers")) {
+				if (method === "PUT") {
+					return jsonResponse(200, {
+						vaultConfigured: true,
+						revision: 1,
+						updatedAt: 1_798_000_000_000,
+						providers: body.providers.map((p: Record<string, unknown>) => ({ ...p, hasApiKey: true, keyHint: "…abcd" })),
+					});
+				}
+				return jsonResponse(200, { vaultConfigured: true, revision: 0, updatedAt: null, providers: [] });
+			}
+			if (url.includes("/settings/cloud-mcp")) {
+				if (method === "PUT") {
+					return jsonResponse(200, {
+						vaultConfigured: true,
+						revision: 1,
+						updatedAt: 1_798_000_000_000,
+						servers: body.servers.map((s: Record<string, unknown>) => ({ ...s, hasAuthToken: Boolean(s.authToken), tokenHint: "…tok" })),
+					});
+				}
+				return jsonResponse(200, { vaultConfigured: true, revision: 0, updatedAt: null, servers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+		const api = new PikaApi("/", mockFetch);
+
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<CloudMagpieSettingsSection />
+					<CloudProvidersSettingsSection />
+					<CloudMcpSettingsSection />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// Cloud Magpie loads and displays zero-fallback notice
+		const urlInput = await screen.findByLabelText("Cloud Magpie Gateway URL");
+		expect(screen.getAllByText(/Zero fallback to node Magpie/i).length).toBeGreaterThan(0);
+
+		// Changing origin without a new API key shows inline validation error and skips PUT
+		fireEvent.change(urlInput, { target: { value: "https://magpie-b.example.com" } });
+		fireEvent.click(document.querySelector("[data-cloud-magpie-save]")!);
+		expect(await screen.findByText(/API key is required/i)).toBeTruthy();
+		expect(calls.filter((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toHaveLength(0);
+
+		// Providing new API key saves and invalidates /api/health
+		fireEvent.change(screen.getByLabelText("Cloud Magpie API Key"), { target: { value: "sk-cloud-1234" } });
+		fireEvent.click(document.querySelector("[data-cloud-magpie-save]")!);
+		await waitFor(() =>
+			expect(calls.some((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toBe(true),
+		);
+		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
+
+		// Stage 4 Direct Cloud Providers
+		fireEvent.click(document.querySelector("[data-cloud-providers-toggle]")!);
+		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-provider-add]")!));
+		fireEvent.change(document.querySelector("[data-cloud-provider-id='0']")!, { target: { value: "anthropic" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-url='0']")!, { target: { value: "https://api.anthropic.com" } });
+		fireEvent.change(document.querySelector("[data-cloud-provider-key='0']")!, { target: { value: "sk-ant-1" } });
+		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		await waitFor(() =>
+			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-providers"))).toBe(true),
+		);
+
+		// Stage 4 Remote Cloud MCP Servers
+		fireEvent.click(document.querySelector("[data-cloud-mcp-toggle]")!);
+		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-mcp-add]")!));
+		fireEvent.change(document.querySelector("[data-cloud-mcp-id='0']")!, { target: { value: "linear" } });
+		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, { target: { value: "https://mcp.linear.app/sse" } });
+		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
+		await waitFor(() =>
+			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-mcp"))).toBe(true),
+		);
+	});
+});

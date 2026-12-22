@@ -488,7 +488,13 @@ const clientWelcomeSchema = s.obj({ serverVersion: label(64), limits: limitsSche
 const nodesFrameSchema = s.obj({ items: s.arr(nodeInfoSchema, 1_000) });
 const clientOpenSchema = s.obj({ ref: requestId, node: id });
 const openedSchema = s.obj({ ref: requestId, channel: id, node: id });
-const refusedSchema = s.obj({ ref: requestId, code: s.lit("unknown_node", "node_offline", "too_many_channels") });
+const refusedSchema = s.obj({ ref: requestId, code: s.lit("unknown_node", "node_offline", "too_many_channels", "nodes_disabled") });
+const cloudConvStatusSchema = s.obj({
+	conversationId: safeId,
+	status: label(64),
+	archiveState: s.opt(label(64)),
+	updatedAt: s.opt(time),
+});
 
 export type RouteFrame = Tagged<"type", "frame", typeof routeFrameSchema>;
 export type RouteClose = Tagged<"type", "close", typeof routeCloseSchema>;
@@ -504,9 +510,19 @@ export type NodesFrame = Tagged<"type", "nodes", typeof nodesFrameSchema>;
 export type ClientOpen = Tagged<"type", "open", typeof clientOpenSchema>;
 export type Opened = Tagged<"type", "opened", typeof openedSchema>;
 export type Refused = Tagged<"type", "refused", typeof refusedSchema>;
+export type CloudConvStatus = Tagged<"type", "cloud_conv_status", typeof cloudConvStatusSchema>;
 
 const clientToServerSchemas = { open: clientOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: s.empty, pong: s.empty };
-const serverToClientSchemas = { welcome: clientWelcomeSchema, nodes: nodesFrameSchema, opened: openedSchema, refused: refusedSchema, frame: routeFrameSchema, close: routeCloseSchema, pong: s.empty };
+const serverToClientSchemas = {
+	welcome: clientWelcomeSchema,
+	nodes: nodesFrameSchema,
+	opened: openedSchema,
+	refused: refusedSchema,
+	frame: routeFrameSchema,
+	close: routeCloseSchema,
+	pong: s.empty,
+	cloud_conv_status: cloudConvStatusSchema,
+};
 
 export type ClientToServer = TaggedUnion<typeof clientToServerSchemas>;
 export type ServerToClient = TaggedUnion<typeof serverToClientSchemas>;

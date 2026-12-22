@@ -1,11 +1,14 @@
-import { AppWindow, Bookmark, Ellipsis, Globe, Pin, Plug, Search, SquarePen } from "lucide-react";
+import { AlertTriangle, AppWindow, Bookmark, Cloud, Download, Ellipsis, Globe, Pin, Plug, Plus, RefreshCw, Search, SquarePen } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
+import { CloudStatusDot } from "../../cloud/CloudStatusDot";
+import { cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiConversationHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { copyText } from "../../lib/clipboard";
+import type { CloudConversationSummary } from "../../lib/cloud";
 import { BAR_BUTTON } from "../chrome/Chrome";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
@@ -124,11 +127,26 @@ export interface ConversationsSidebarProps {
 	onDelete?: (nodeId: string, agent: AgentInfo) => void;
 	onCollapse?: () => void;
 	commands?: MutableRefObject<PageCommands>;
+	/** Additive RFC-010 Cloud Conversations sidebar props. */
+	cloudEnabled?: boolean;
+	cloudDrainMode?: boolean;
+	cloudConversations?: readonly CloudConversationSummary[];
+	selectedCloudId?: string;
+	isCloudDraft?: boolean;
+	onSelectCloud?: (id: string) => void;
+	onNewCloudConversation?: () => void;
+	onToggleCloudPin?: (conv: CloudConversationSummary) => void;
+	onArchiveCloud?: (conv: CloudConversationSummary) => void;
+	onDeleteCloud?: (conv: CloudConversationSummary) => void;
+	onRepairCloudArchive?: (conv: CloudConversationSummary) => void;
+	onExportCloud?: (conv: CloudConversationSummary) => void;
 }
 
 export function ConversationsSidebar({
 	nodes, selectedKey, isDraft = false, darwinDesktop = false, onSelect, onNewConversation,
 	onPrefetchAgent, onTogglePin, onArchive, onDelete, onCollapse, commands,
+	cloudEnabled = false, cloudDrainMode = false, cloudConversations = [], selectedCloudId, isCloudDraft = false,
+	onSelectCloud, onNewCloudConversation, onToggleCloudPin, onArchiveCloud, onDeleteCloud, onRepairCloudArchive, onExportCloud,
 }: ConversationsSidebarProps) {
 	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
 	const listRef = useRef<HTMLDivElement>(null);
@@ -138,6 +156,8 @@ export function ConversationsSidebar({
 	const conversations = useMemo(() => listConversations(nodes), [nodes]);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
 	const canSpawn = connectedNodes.length > 0;
+	const canCreateCloud = cloudEnabled && !cloudDrainMode && Boolean(onNewCloudConversation);
+	const canCreateAny = canSpawn || canCreateCloud;
 	const multiNode = nodes.length > 1;
 
 	const needle = query.trim().toLowerCase();
@@ -145,8 +165,31 @@ export function ConversationsSidebar({
 		() => (needle ? conversations.filter((item) => agentLabel(item.agent).toLowerCase().includes(needle) || item.node.info.name.toLowerCase().includes(needle)) : conversations),
 		[conversations, needle],
 	);
+	const filteredCloud = useMemo(
+		() =>
+			cloudEnabled
+				? needle
+					? cloudConversations.filter(
+							(conv) =>
+								cloudConversationTitle(conv).toLowerCase().includes(needle) ||
+								"cloud".includes(needle) ||
+								conv.id.toLowerCase().includes(needle),
+						)
+					: cloudConversations
+				: [],
+		[cloudConversations, cloudEnabled, needle],
+	);
 	const pinned = useMemo(() => filtered.filter((item) => item.agent.pinned), [filtered]);
 	const recents = useMemo(() => filtered.filter((item) => !item.agent.pinned), [filtered]);
+
+	const handlePrimaryNew = () => {
+		if ((!canSpawn || selectedCloudId || isCloudDraft) && canCreateCloud && onNewCloudConversation) {
+			onNewCloudConversation();
+			return;
+		}
+		if (canSpawn) onNewConversation();
+		else if (canCreateCloud && onNewCloudConversation) onNewCloudConversation();
+	};
 
 	const openConversationMenu = (item: ConversationEntry, anchor: MenuAnchor) => {
 		const items: MenuEntry[] = [
@@ -221,10 +264,104 @@ export function ConversationsSidebar({
 		);
 	};
 
+	const renderCloudRow = (conv: CloudConversationSummary) => {
+		const active = !isCloudDraft && conv.id === selectedCloudId;
+		const title = cloudConversationTitle(conv);
+		const isSealed = conv.lifecycleState === "sealed";
+		const isDesynced = conv.archiveState === "desynced" && !isSealed;
+		const ts = conv.updatedAt ?? conv.createdAt;
+		return (
+			<li key={conv.id} className="group relative" data-cloud-conversation-item={conv.id}>
+				<button
+					type="button"
+					aria-current={active ? "true" : undefined}
+					data-active={active ? "true" : undefined}
+					data-conversation-row={conv.id}
+					data-cloud-conversation-row={conv.id}
+					onClick={() => onSelectCloud?.(conv.id)}
+					className="flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 pr-8 text-left ws-nav-row"
+				>
+					<CloudStatusDot status={conv.status} lifecycleState={conv.lifecycleState} size={11} />
+					<span className={cx("min-w-0 flex-1 truncate text-[13px]", active ? "font-medium text-ink" : "text-muted group-hover:text-ink")}>
+						{title}
+					</span>
+					{isDesynced && (
+						<span
+							data-cloud-row-desync={conv.id}
+							{...tip("Archive mirror desynced — click menu to repair")}
+							className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-yellow-soft px-1 py-px text-[11px] font-medium text-yellow group-focus-within:hidden group-hover:hidden"
+						>
+							<AlertTriangle size={10} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+							<span>Desynced</span>
+						</span>
+					)}
+					{isSealed && (
+						<span
+							data-cloud-row-sealed={conv.id}
+							className="shrink-0 rounded-[4px] bg-[var(--ws-subtle,var(--color-soft))] px-1.5 py-px text-[11px] text-subtle group-focus-within:hidden group-hover:hidden"
+						>
+							Sealed
+						</span>
+					)}
+					{conv.pinned && !isDesynced && !isSealed && (
+						<Pin size={10} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth fill="currentColor" aria-hidden="true" className="shrink-0 text-subtle group-focus-within:hidden group-hover:hidden" />
+					)}
+					{ts !== undefined && (
+						<span className="shrink-0 text-[11px] text-subtle tnum group-focus-within:hidden group-hover:hidden">{shortAgo(ts, now)}</span>
+					)}
+				</button>
+				{(onToggleCloudPin || onRepairCloudArchive || onExportCloud || onArchiveCloud || onDeleteCloud) && (
+					<div className={cx("absolute inset-y-0 right-1.5", HOVER_ACTIONS_CLASS)}>
+						<DropdownMenu modal={false}>
+							<DropdownMenuTrigger
+								type="button"
+								aria-label={`Actions for ${title}`}
+								data-cloud-row-menu={conv.id}
+								className="flex size-[22px] items-center justify-center rounded-[4px] ws-ghost"
+							>
+								<Ellipsis size={14} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+							</DropdownMenuTrigger>
+							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[164px]">
+								{onToggleCloudPin && (
+									<DropdownMenuItem onClick={() => onToggleCloudPin(conv)}>{conv.pinned ? "Unpin" : "Pin"}</DropdownMenuItem>
+								)}
+								{isDesynced && onRepairCloudArchive && (
+									<DropdownMenuItem onClick={() => onRepairCloudArchive(conv)} data-cloud-row-repair={conv.id}>
+										<RefreshCw size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="mr-1.5 inline" />
+										Repair archive
+									</DropdownMenuItem>
+								)}
+								{onExportCloud && (
+									<DropdownMenuItem onClick={() => onExportCloud(conv)} data-cloud-row-export={conv.id}>
+										<Download size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" className="mr-1.5 inline" />
+										Export NDJSON
+									</DropdownMenuItem>
+								)}
+								{!isSealed && !cloudDrainMode && onArchiveCloud && (
+									<DropdownMenuItem onClick={() => onArchiveCloud(conv)}>Archive</DropdownMenuItem>
+								)}
+								{onDeleteCloud && (
+									<>
+										<DropdownMenuSeparator />
+										<DropdownMenuItem variant="destructive" onClick={() => onDeleteCloud(conv)}>
+											Delete
+										</DropdownMenuItem>
+									</>
+								)}
+							</DropdownMenuContent>
+						</DropdownMenu>
+					</div>
+				)}
+			</li>
+		);
+	};
+
 	const sections = [
 		{ id: "pinned", label: "Pinned", ariaLabel: "Pinned conversations", items: pinned, icon: <Pin size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth fill="currentColor" aria-hidden="true" /> },
 		{ id: "recents", label: "Recents", ariaLabel: "Recent conversations", items: recents, icon: null },
 	] as const;
+
+	const totalShown = filtered.length + filteredCloud.length;
 
 	return (
 		<div className="flex min-h-0 flex-1 flex-col" data-conversations-sidebar="">
@@ -250,8 +387,8 @@ export function ConversationsSidebar({
 			<div className="shrink-0 space-y-1.5 px-2 pb-2">
 				<button
 					type="button"
-					disabled={!canSpawn}
-					onClick={onNewConversation}
+					disabled={!canCreateAny}
+					onClick={handlePrimaryNew}
 					data-new-conversation=""
 					className="group flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[13px] font-medium text-ink transition-colors duration-[120ms] ws-nav-row disabled:cursor-not-allowed disabled:opacity-45"
 				>
@@ -259,7 +396,7 @@ export function ConversationsSidebar({
 					<span className="min-w-0 flex-1 truncate">New Conversation</span>
 				</button>
 
-				{connectedNodes.length === 0 && (
+				{!cloudEnabled && connectedNodes.length === 0 && (
 					<p role="status" data-conversation-no-nodes="" className="px-1.5 py-1 text-[12px] text-subtle">
 						Connect a node to start a conversation.
 					</p>
@@ -271,17 +408,47 @@ export function ConversationsSidebar({
 				className="min-h-0 flex-1 space-y-2 overflow-y-auto px-2 pb-3"
 				data-conversations-list=""
 				onContextMenu={(event) => {
-					if (!canSpawn) return;
+					if (!canCreateAny) return;
 					event.preventDefault();
 					rowMenu.open({
 						...menuAtPointer(event),
-						items: [{ id: "new-conversation", label: "New Conversation", icon: "sparkle", run: onNewConversation }],
+						items: [{ id: "new-conversation", label: "New Conversation", icon: "sparkle", run: handlePrimaryNew }],
 						label: "Conversations",
 						attrs: { "data-conversations-bg-menu": "" },
 					});
 				}}
 			>
-				{filtered.length === 0 && (
+				{cloudEnabled && (
+					<section aria-label="Cloud conversations" data-conversations-section="cloud" className="overflow-hidden border border-[var(--ws-line,var(--color-line))] ws-card">
+						<div className="flex h-7 items-center gap-1.5 px-2 text-[11px] font-medium text-subtle">
+							<Cloud size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+							<span className="flex-1">Cloud</span>
+							{cloudDrainMode && <span className="text-[11px] text-yellow">Drain</span>}
+							<span className="tnum">{filteredCloud.length}</span>
+							{canCreateCloud && onNewCloudConversation && (
+								<button
+									type="button"
+									onClick={onNewCloudConversation}
+									aria-label="New cloud conversation"
+									data-new-cloud-conversation=""
+									{...tip("New cloud conversation")}
+									className="inline-flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink"
+								>
+									<Plus size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							)}
+						</div>
+						{filteredCloud.length > 0 ? (
+							<ul className="space-y-0.5 p-1">{filteredCloud.map(renderCloudRow)}</ul>
+						) : (
+							<p className="px-2 pb-2 text-[12px] text-subtle" data-cloud-conversations-empty="">
+								{needle ? "No cloud matches" : cloudDrainMode ? "Drain mode — read-only" : "No cloud conversations yet"}
+							</p>
+						)}
+					</section>
+				)}
+
+				{totalShown === 0 && !cloudEnabled && (
 					<p className="px-2 py-2 text-[12px] text-subtle" data-conversations-empty="">
 						{needle ? `No conversations match “${query.trim()}”` : "No conversations yet"}
 					</p>
@@ -339,6 +506,8 @@ export interface ConversationCanvasProps {
 	onQuickOpen?: () => void;
 	streamSource?: AgentStreamSource | null;
 	storeOwnedOptimistic?: boolean;
+	canSwitchToCloudDraft?: boolean;
+	onSwitchToCloudDraft?: () => void;
 }
 
 interface DraftModelConfig {
@@ -352,7 +521,7 @@ export function ConversationCanvas({
 	nodes, active, thread, providers = [], providersByNode, clientRole, clientRoleOf, onConnectProvider, onSpawnConversation,
 	onChangeServiceTier, onToggleTool, onUpdateTools, availableCommands, resolveCommands, mutationMeta, onAttach, onDetach,
 	onLoadMore, onReadEntry, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
-	onQuickOpen, streamSource, storeOwnedOptimistic = false,
+	onQuickOpen, streamSource, storeOwnedOptimistic = false, canSwitchToCloudDraft = false, onSwitchToCloudDraft,
 }: ConversationCanvasProps) {
 	const nodeSelectId = useId();
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
@@ -555,6 +724,31 @@ export function ConversationCanvas({
 			</div>
 
 			<div className="flex shrink-0 items-center gap-1.5">
+				{!active && canSwitchToCloudDraft && onSwitchToCloudDraft && (
+					<div
+						role="group"
+						aria-label="Conversation runtime"
+						data-conversation-runtime-switch=""
+						className="inline-flex items-center rounded-[6px] border border-line bg-soft p-0.5 text-[12px]"
+					>
+						<button
+							type="button"
+							aria-pressed={false}
+							onClick={onSwitchToCloudDraft}
+							className="inline-flex h-[22px] items-center gap-1 rounded-[4px] px-2 text-muted transition-colors hover:text-ink"
+						>
+							<Cloud size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+							<span>Cloud</span>
+						</button>
+						<button
+							type="button"
+							aria-pressed={true}
+							className="inline-flex h-[22px] items-center gap-1 rounded-[4px] bg-raised px-2 font-medium text-ink"
+						>
+							<span>Node</span>
+						</button>
+					</div>
+				)}
 				{!active && connectedNodes.length > 1 && (
 					<div className="inline-flex items-center gap-1.5 text-[12px] text-subtle">
 						<label htmlFor={nodeSelectId}>Node</label>

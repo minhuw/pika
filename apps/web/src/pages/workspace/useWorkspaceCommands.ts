@@ -210,7 +210,7 @@ export function useWorkspaceCommands(params: {
 				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
 			} else if (next === "conversations") {
 				shell.setLayout({ domain: "conversations", railOpen: true });
-				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
+				if (routeView !== "workspace" && routeView !== "cloud") navigate(lastWorkspacePathRef.current);
 			} else if (next === "bots") {
 				shell.setLayout({ domain: "bots", railOpen: true });
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);

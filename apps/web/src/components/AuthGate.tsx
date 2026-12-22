@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import { matchPath, Navigate, Outlet, useLocation, useNavigate } from "react-router";
 import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
+import { invalidateHealthCache } from "../lib/relay";
 import { storageKey } from "../lib/storage";
 import type { Me } from "../lib/types";
 import { isWorkspacePath } from "../lib/workspaceMode";
@@ -138,6 +139,7 @@ export function AuthGate() {
 	useEffect(
 		() =>
 			api.onUnauthorized(() => {
+				void invalidateHealthCache(queryClient);
 				if (isDesktop) {
 					queryClient.setQueryData<Me>(ME_KEY, SIGNED_OUT);
 					void desktop.bridge?.signOut().catch(() => {});

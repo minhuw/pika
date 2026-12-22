@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { useCloudConversations } from "../cloud/useCloudConversations";
 import { useSignOut } from "../components/Layout";
 import { MarkdownFileOpenerContext, type MarkdownFileTarget } from "../components/Markdown";
 import { useApi } from "../lib/api";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
-import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
+import {
+	cloudCapabilitiesOf,
+	hasCloudConversationsFeature,
+	hasNodesFeature,
+	hasWorkspaceFeature,
+	RELAY_BADGE_POLL_MS,
+	useHealth,
+	useOnlineSessions,
+} from "../lib/relay";
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
 import { useMenu } from "../nodes/chrome/Menu";
@@ -21,7 +30,7 @@ import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/Floating
 import { placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
 import { SlotRegistry } from "../nodes/workspace/slots";
 import { OTHER } from "../nodes/workspace/store";
-import { enrolCommand, isAgentRunning, type WorkspaceRouteView, WorkspaceShellStore, workspaceUrl } from "./workspace/store";
+import { cloudConversationWorkspaceUrl, enrolCommand, isAgentRunning, type WorkspaceRouteView, WorkspaceShellStore, workspaceUrl } from "./workspace/store";
 import {
 	type LatestWorkspaceRefs,
 	useAgentUnreadTracking,
@@ -83,18 +92,27 @@ function WorkspacePageInner() {
 			? "active"
 			: pathname === "/workspace/chatrooms" || pathname.startsWith("/workspace/chatrooms/")
 				? "chatrooms"
-				: "workspace";
-	const isFallback = routeView === "workspace" && (health.isPending || !health.data?.features?.includes("nodes"));
+				: pathname === "/workspace/cloud" || pathname.startsWith("/workspace/cloud/")
+					? "cloud"
+					: "workspace";
+	const isFallback = (routeView === "workspace" || routeView === "cloud") && (health.isPending || !hasWorkspaceFeature(health.data));
 	if (isFallback) return <WorkspaceFallback />;
 	return <NodesWorkspace routeView={routeView} />;
 }
 
 function NodesWorkspace({ routeView }: { routeView: WorkspaceRouteView }) {
+	const health = useHealth();
 	const { node: nodeId, terminal: routeTerminal } = useParams();
 	const [searchParams] = useSearchParams();
 	const resumeSessionId = searchParams.get("resume");
+	const defaultDomain = !hasNodesFeature(health.data) && hasCloudConversationsFeature(health.data) ? "conversations" : undefined;
 	const [shellStore] = useState(
-		() => new WorkspaceShellStore({ routeView, hasNodeTarget: Boolean(nodeId || routeTerminal || resumeSessionId) }),
+		() =>
+			new WorkspaceShellStore({
+				routeView,
+				hasNodeTarget: Boolean(nodeId || routeTerminal || resumeSessionId),
+				...(defaultDomain ? { defaultDomain } : {}),
+			}),
 	);
 	return (
 		<WorkspaceShellProvider store={shellStore}>
@@ -116,14 +134,20 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const signOut = useSignOut();
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
+	const nodesEnabled = hasNodesFeature(health.data);
+	const cloudEnabled = hasCloudConversationsFeature(health.data);
+	const cloudCapabilities = useMemo(() => cloudCapabilitiesOf(health.data), [health.data]);
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
 	const { pathname, search } = useLocation();
 	const theme = useAppliedTheme();
-	const { node: nodeId, terminal: routeTerminal } = useParams();
+	const { node: nodeId, terminal: routeTerminal, conversationId: routeCloudId } = useParams();
 	const [searchParams, setSearchParams] = useSearchParams();
 	const resumeSessionId = searchParams.get("resume");
 	const selected = snapshot.nodes.find((item) => item.info.id === nodeId);
+	const [conversationRuntime, setConversationRuntime] = useState<"cloud" | "node">(() =>
+		routeView === "cloud" || (!nodesEnabled && cloudEnabled) ? "cloud" : "node",
+	);
 
 	const lastWorkspacePathRef = useRef<string>(routeView === "workspace" ? `${pathname}${search}` : "/workspace");
 	if (routeView === "workspace") lastWorkspacePathRef.current = `${pathname}${search}`;
@@ -134,7 +158,10 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		prevRouteViewRef.current = routeView;
 		if (routeView === "chatrooms") shell.setDomain("chatrooms");
 		else if (routeView === "active") shell.setDomain("fleet");
-		else if (prev !== "workspace") shell.setDomain("agents");
+		else if (routeView === "cloud") {
+			shell.setDomain("conversations");
+			setConversationRuntime("cloud");
+		} else if (prev !== "workspace") shell.setDomain("agents");
 	}, [routeView, shell]);
 	useEffect(() => {
 		if (resumeSessionId) shell.setDomain("agents");
@@ -151,6 +178,18 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
 	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain });
+	const cloudCtrl = useCloudConversations({
+		enabled: cloudEnabled,
+		capabilities: cloudCapabilities,
+		client,
+		socketStatus: snapshot.status,
+		routeConversationId: routeView === "cloud" ? routeCloudId : undefined,
+		onNavigateCloud: (id) => {
+			if (routeView === "cloud" || domain === "conversations") {
+				navigate(cloudConversationWorkspaceUrl(id), { replace: true });
+			}
+		},
+	});
 
 	const railNodes = useMemo(() => {
 		const out = new Map<string, RailNode>();
@@ -184,7 +223,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 
 	const refreshAllModels = useCallback(() => {
 		for (const view of snapshot.nodes) if (view.link.kind === "ready") void refreshModels(view.info.id);
-	}, [refreshModels, snapshot.nodes]);
+		if (cloudEnabled) void cloudCtrl.refreshModels();
+	}, [cloudCtrl, cloudEnabled, refreshModels, snapshot.nodes]);
 
 	const handleConnectProvider = useCallback(
 		(targetNodeId: string, providerId?: string) => shell.openClientSettings("models", providerId === "magpie" ? undefined : targetNodeId),
@@ -590,7 +630,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		/>
 	);
 
-	if ((domain === "agents" || domain === "conversations") && (snapshot.status === "insecure" || snapshot.status === "failed")) {
+	if ((domain === "agents" || (domain === "conversations" && !cloudEnabled)) && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
 			<WorkspaceConnectionError
 				domain={domain}
@@ -700,6 +740,9 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							terminalCtrl={terminalCtrl}
 							serverWorkspaces={serverWorkspaces}
 							botsCtrl={botsCtrl}
+							cloudCtrl={cloudCtrl}
+							conversationRuntime={conversationRuntime}
+							onConversationRuntimeChange={setConversationRuntime}
 							onSelectPikaSection={cmd.handleSelectPikaSection}
 							onRoot={(next) => setPicked({ key: rootKey, root: next })}
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
@@ -763,6 +806,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							resolvedBoundAgentId={resolvedBoundAgentId}
 							surfaces={surfaces}
 							agentCtrl={agentCtrl}
+							cloudCtrl={cloudCtrl}
+							conversationRuntime={conversationRuntime}
 							terminalCtrl={terminalCtrl}
 							openBrowserTab={openBrowserTab}
 							openDesktopTab={openDesktopTab}
@@ -870,6 +915,9 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					selectMajorMode={cmd.selectMajorMode}
 					agentCtrl={agentCtrl}
 					botsCtrl={botsCtrl}
+					cloudCtrl={cloudCtrl}
+					conversationRuntime={conversationRuntime}
+					onConversationRuntimeChange={setConversationRuntime}
 					sidebarShown={sidebarShown}
 					darwinDesktop={darwinDesktop}
 					surfaces={surfaces}

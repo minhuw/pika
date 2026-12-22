@@ -5,7 +5,7 @@ import { useApi } from "../lib/api";
 import { useDesktop } from "../lib/desktop";
 import { guestPath, setGuestView } from "../lib/guestView";
 import { useShortcuts } from "../lib/keyboard";
-import { RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
+import { hasWorkspaceFeature, RELAY_BADGE_POLL_MS, useHealth, useOnlineSessions } from "../lib/relay";
 import { useTheme, type Theme } from "../lib/theme";
 import { useWorkspaceMode } from "../lib/workspaceMode";
 import { useMe } from "./AuthGate";
@@ -258,10 +258,10 @@ function ActiveSessionsItem() {
 	);
 }
 
-/** Workspace in the band; hidden unless the server has nodes on. */
+/** Workspace in the band; shown when the server supports physical nodes or Cloud Conversations. */
 function WorkspaceItem() {
 	const { data } = useHealth();
-	if (!data?.features?.includes("nodes")) return null;
+	if (!hasWorkspaceFeature(data)) return null;
 	return (
 		<NavItem to="/workspace" icon="terminal">
 			Workspace

@@ -1,4 +1,6 @@
 import { type ReactNode, useMemo, useState } from "react";
+import { CloudConversationCanvas } from "../../cloud/CloudConversationCanvas";
+import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
 import type { IceServersResponse, WorkspaceSummary } from "../../lib/types";
@@ -180,6 +182,9 @@ export interface WorkspaceMainCanvasProps {
 	selectMajorMode: (mode: MajorMode) => void;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
+	cloudCtrl: CloudConversationsController;
+	conversationRuntime: "cloud" | "node";
+	onConversationRuntimeChange: (runtime: "cloud" | "node") => void;
 	sidebarShown: boolean;
 	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -242,6 +247,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		selectMajorMode,
 		agentCtrl,
 		botsCtrl,
+		cloudCtrl,
+		conversationRuntime,
+		onConversationRuntimeChange,
 		sidebarShown,
 		darwinDesktop,
 		surfaces,
@@ -366,6 +374,25 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 
 	if (domain === "conversations") {
 		const { activeConversation } = agentCtrl;
+		const hasReadyPhysicalNode = snapshot.nodes.some((n) => n.link.kind === "ready");
+		const showCloudCanvas =
+			cloudCtrl.enabled && (conversationRuntime === "cloud" || (!hasReadyPhysicalNode && !activeConversation));
+		if (showCloudCanvas) {
+			return (
+				<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
+					<CloudConversationCanvas
+						ctrl={cloudCtrl}
+						canSwitchToNodeDraft={hasReadyPhysicalNode}
+						onSwitchToNodeDraft={() => {
+							onConversationRuntimeChange("node");
+							agentCtrl.setConversationDraft(true);
+						}}
+						onOpenCloudSettings={() => shell.openClientSettings("models")}
+						onQuickOpen={() => shell.setQuickOpen(true)}
+					/>
+				</div>
+			);
+		}
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
 				<ConversationCanvas
@@ -411,6 +438,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					onDelete={agentCtrl.deleteConversation}
 					onQuickOpen={() => shell.setQuickOpen(true)}
 					storeOwnedOptimistic={Boolean(client)}
+					canSwitchToCloudDraft={cloudCtrl.enabled && !cloudCtrl.drainMode}
+					onSwitchToCloudDraft={() => {
+						onConversationRuntimeChange("cloud");
+						cloudCtrl.startNewDraft();
+					}}
 				/>
 			</div>
 		);

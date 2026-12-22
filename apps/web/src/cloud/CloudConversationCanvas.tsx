@@ -1,0 +1,1413 @@
+import type { AgentThinkingLevel, ServiceTier } from "@pika/protocol";
+import {
+	AlertTriangle,
+	ArrowUp,
+	Bookmark,
+	Check,
+	ChevronDown,
+	ChevronRight,
+	Cloud,
+	Download,
+	Ellipsis,
+	Globe,
+	ImagePlus,
+	Lock,
+	Play,
+	Plug,
+	RefreshCw,
+	Search,
+	Settings,
+	ShieldAlert,
+	Square,
+	Wrench,
+	X,
+} from "lucide-react";
+import {
+	type ChangeEvent,
+	type ClipboardEvent,
+	type DragEvent,
+	type KeyboardEvent as ReactKeyboardEvent,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
+import { UI_ICON_STROKE } from "../components/icons";
+import { KubaiConversationHero } from "../components/KubaiIcons";
+import { Markdown } from "../components/Markdown";
+import { StreamingMarkdown } from "../components/StreamingMarkdown";
+import { Callout, ConfirmDialog, cx, Pill } from "../components/ui";
+import { Button } from "../components/ui-shadcn/button";
+import {
+	DropdownMenu,
+	DropdownMenuContent,
+	DropdownMenuIcon,
+	DropdownMenuItem,
+	DropdownMenuSeparator,
+	DropdownMenuTrigger,
+} from "../components/ui-shadcn/dropdown-menu";
+import { Input } from "../components/ui-shadcn/input";
+import {
+	type CloudConversationDetail,
+	type CloudConversationTools,
+	type CloudDataAccessMode,
+	type CloudDeliveryMode,
+	type CloudMessageEntry,
+	DEFAULT_CLOUD_TOOLS,
+} from "../lib/cloud";
+import { classifyImageContent } from "../lib/safe-image";
+import type { CloudCapability } from "../lib/types";
+import { BAR_BUTTON } from "../nodes/chrome/Chrome";
+import { tip } from "../nodes/chrome/Tooltips";
+import { actionShortcut } from "../nodes/keys";
+import { ComposerAlertBanner } from "../nodes/workspace/ComposerDock";
+import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
+import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
+import { SERVICE_TIERS, TIER_META } from "../nodes/workspace/hud/types";
+import { cleanModelLabel, ModelPickerPopover } from "../nodes/workspace/ModelPickerPopover";
+import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadModelPreferences } from "../nodes/workspace/modelPreferences";
+import { WorkingRing } from "../nodes/workspace/status";
+import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
+import { useDraftLanguage } from "../nodes/workspace/threadCanvasHooks";
+import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
+import {
+	CLOUD_MAX_IMAGES,
+	type DownscaledCloudImage,
+	downscaleCloudImage,
+	estimateCloudMessageWireBytes,
+	formatCloudKiB,
+} from "./imageDownscaler";
+import {
+	type CloudConversationsController,
+	type CloudStreamingState,
+	cloudConversationTitle,
+	isActiveCloudStatus,
+} from "./useCloudConversations";
+
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
+const CLOUD_TOOL_ITEMS: readonly {
+	key: "memory" | "web" | "mcp";
+	label: string;
+	description: string;
+	capability?: CloudCapability;
+	Icon: typeof Bookmark;
+}[] = [
+	{
+		key: "memory",
+		label: "Memory",
+		description: "Recall and save durable facts (locks conversation to Private Memory on first use)",
+		capability: "memory",
+		Icon: Bookmark,
+	},
+	{
+		key: "web",
+		label: "Web",
+		description: "Search web pages via Magpie (locks conversation to External Tools on first use)",
+		capability: "web",
+		Icon: Globe,
+	},
+	{
+		key: "mcp",
+		label: "MCP",
+		description: "Use owner-allowlisted remote Cloud MCP servers (locks conversation to External Tools on first use)",
+		Icon: Plug,
+	},
+];
+
+interface NormalizedBlock {
+	kind: "text" | "thinking" | "image" | "tool_call" | "tool_result";
+	text?: string;
+	mimeType?: string;
+	data?: string;
+	src?: string;
+	name?: string;
+	isError?: boolean;
+}
+
+function extractMessageRole(entry: CloudMessageEntry): string {
+	if (entry.type === "compaction") return "compaction";
+	const nested = entry.message?.role;
+	if (typeof nested === "string") return nested;
+	if (typeof entry.role === "string") return entry.role;
+	return entry.type || "message";
+}
+
+function extractBlocks(entry: CloudMessageEntry): NormalizedBlock[] {
+	const rawContent = entry.message?.content ?? entry.content;
+	if (typeof rawContent === "string") {
+		return rawContent ? [{ kind: "text", text: rawContent }] : [];
+	}
+	if (!Array.isArray(rawContent)) return [];
+	const blocks: NormalizedBlock[] = [];
+	for (const part of rawContent) {
+		if (typeof part === "string") {
+			if (part) blocks.push({ kind: "text", text: part });
+			continue;
+		}
+		if (!part || typeof part !== "object") continue;
+		const rec = part as Record<string, unknown>;
+		const type = typeof rec.type === "string" ? rec.type : "";
+		if (type === "text" && typeof rec.text === "string") {
+			blocks.push({ kind: "text", text: rec.text });
+		} else if (type === "thinking" && typeof rec.thinking === "string") {
+			blocks.push({ kind: "thinking", text: rec.thinking });
+		} else if (type === "thinking" && typeof rec.text === "string") {
+			blocks.push({ kind: "thinking", text: rec.text });
+		} else if (type === "image") {
+			blocks.push({
+				kind: "image",
+				...(typeof rec.mimeType === "string" ? { mimeType: rec.mimeType } : {}),
+				...(typeof rec.data === "string" ? { data: rec.data } : {}),
+				...(typeof rec.src === "string" ? { src: rec.src } : {}),
+			});
+		} else if (type === "toolCall" || type === "tool_use") {
+			const name = typeof rec.name === "string" ? rec.name : "tool";
+			const args = rec.arguments ?? rec.input;
+			blocks.push({
+				kind: "tool_call",
+				name,
+				...(args !== undefined ? { text: typeof args === "string" ? args : JSON.stringify(args) } : {}),
+			});
+		} else if (type === "toolResult" || type === "tool_result") {
+			const name = typeof rec.toolName === "string" ? rec.toolName : typeof rec.name === "string" ? rec.name : "tool";
+			const text = typeof rec.text === "string" ? rec.text : typeof rec.content === "string" ? rec.content : "";
+			blocks.push({
+				kind: "tool_result",
+				name,
+				text,
+				isError: Boolean(rec.isError),
+			});
+		}
+	}
+	return blocks;
+}
+
+function ThinkingDisclosure({ text, live = false }: { text: string; live?: boolean }) {
+	const [open, setOpen] = useState(live);
+	if (!text.trim()) return null;
+	return (
+		<div className="mb-2 rounded-[6px] border border-line bg-soft/60 text-[12px]" data-cloud-thinking="">
+			<button
+				type="button"
+				onClick={() => setOpen((prev) => !prev)}
+				aria-expanded={open}
+				className="flex h-7 w-full items-center gap-1.5 px-2.5 text-left text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:text-ink"
+			>
+				{open ? <ChevronDown size={12} {...ICON} /> : <ChevronRight size={12} {...ICON} />}
+				<span>{live ? "Thinking…" : "Thought process"}</span>
+			</button>
+			{open && (
+				<div className="border-t border-line px-3 py-2 text-[12px] leading-[1.5] whitespace-pre-wrap text-muted">
+					{text}
+				</div>
+			)}
+		</div>
+	);
+}
+
+function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
+	const role = extractMessageRole(entry);
+	if (role === "compaction") {
+		return (
+			<div className="my-3 flex items-center gap-3 text-[12px] text-subtle" data-cloud-entry-compaction={entry.id}>
+				<span className="h-px flex-1 bg-line" />
+				<span className="shrink-0">Context compacted</span>
+				<span className="h-px flex-1 bg-line" />
+			</div>
+		);
+	}
+
+	const blocks = extractBlocks(entry);
+	const errorText = typeof entry.message?.errorMessage === "string" ? entry.message.errorMessage : undefined;
+
+	if (role === "user") {
+		const texts = blocks.filter((b) => b.kind === "text" && b.text).map((b) => b.text!);
+		const images = blocks.filter((b) => b.kind === "image");
+		return (
+			<div className="flex justify-end" data-cloud-message-role="user" data-cloud-entry-id={entry.id}>
+				<div className="max-w-[82%] rounded-[12px] border border-line bg-soft px-3.5 py-2.5 text-[15px] leading-[1.55] text-ink">
+					{images.length > 0 && (
+						<div className="mb-2 flex flex-wrap gap-2">
+							{images.map((img, idx) => {
+								const classified = classifyImageContent({
+									...(img.src ? { src: img.src } : {}),
+									...(img.data ? { data: img.data } : {}),
+									...(img.mimeType ? { mimeType: img.mimeType } : {}),
+								});
+								if (classified.kind !== "allowed") return null;
+								return (
+									<img
+										key={idx}
+										src={classified.src}
+										alt="User attachment"
+										className="max-h-[180px] max-w-[240px] rounded-[6px] border border-line object-contain"
+									/>
+								);
+							})}
+						</div>
+					)}
+					{texts.length > 0 && <div className="whitespace-pre-wrap break-words">{texts.join("\n")}</div>}
+				</div>
+			</div>
+		);
+	}
+
+	if (role === "toolResult") {
+		const toolName = typeof entry.message?.toolName === "string" ? entry.message.toolName : "Tool result";
+		const isError = Boolean(entry.message?.isError);
+		const summary = blocks.map((b) => b.text ?? "").filter(Boolean).join("\n");
+		return (
+			<div
+				className={cx(
+					"rounded-[6px] border px-3 py-2 text-[12px]",
+					isError ? "border-red/25 bg-red-soft text-red" : "border-line bg-soft/50 text-muted",
+				)}
+				data-cloud-message-role="toolResult"
+				data-cloud-entry-id={entry.id}
+			>
+				<div className="flex items-center gap-1.5 font-medium text-ink">
+					<Wrench size={12} {...ICON} className="text-subtle" />
+					<span>{toolName}</span>
+					{isError && <Pill tone="red">Error</Pill>}
+				</div>
+				{summary && (
+					<pre className="mt-1 max-h-[140px] overflow-auto font-mono text-[11px] leading-[1.45] whitespace-pre-wrap break-words text-muted">
+						{summary}
+					</pre>
+				)}
+			</div>
+		);
+	}
+
+	if (role === "assistant") {
+		const thinking = blocks
+			.filter((b) => b.kind === "thinking" && b.text)
+			.map((b) => b.text!)
+			.join("\n");
+		const text = blocks
+			.filter((b) => b.kind === "text" && b.text)
+			.map((b) => b.text!)
+			.join("\n\n");
+		const toolCalls = blocks.filter((b) => b.kind === "tool_call");
+		if (!thinking && !text && toolCalls.length === 0 && !errorText) return null;
+		return (
+			<div className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink" data-cloud-message-role="assistant" data-cloud-entry-id={entry.id}>
+				{thinking && <ThinkingDisclosure text={thinking} />}
+				{toolCalls.length > 0 && (
+					<div className="flex flex-wrap gap-1.5">
+						{toolCalls.map((call, idx) => (
+							<span
+								key={idx}
+								className="inline-flex items-center gap-1.5 rounded-[4px] border border-line bg-soft px-2 py-0.5 font-mono text-[11px] text-muted"
+							>
+								<Wrench size={11} {...ICON} />
+								<span>{call.name}</span>
+							</span>
+						))}
+					</div>
+				)}
+				{text && (
+					<div className="prose-reading min-w-0">
+						<Markdown text={text} />
+					</div>
+				)}
+				{errorText && (
+					<div role="alert" className="rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red">
+						{errorText}
+					</div>
+				)}
+			</div>
+		);
+	}
+
+	return null;
+}
+
+function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingState; running: boolean }) {
+	const hasContent = Boolean(streaming.text || streaming.thinking || streaming.activeTools.length > 0);
+	if (!running && !hasContent) return null;
+	return (
+		<div className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink" data-cloud-streaming="">
+			{streaming.thinking && <ThinkingDisclosure text={streaming.thinking} live />}
+			{streaming.activeTools.length > 0 && (
+				<div className="flex flex-wrap items-center gap-1.5">
+					{streaming.activeTools.map((tool) => (
+						<span
+							key={tool.id}
+							className={cx(
+								"inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]",
+								tool.status === "error"
+									? "border-red/25 bg-red-soft text-red"
+									: tool.status === "done"
+										? "border-line bg-soft text-muted"
+										: "border-line-strong bg-raised text-ink",
+							)}
+						>
+							{tool.status === "running" ? <WorkingRing size={10} /> : <Wrench size={11} {...ICON} />}
+							<span>{tool.name}</span>
+						</span>
+					))}
+				</div>
+			)}
+			{streaming.text ? (
+				<div className="prose-reading min-w-0">
+					<StreamingMarkdown text={streaming.text} streaming />
+				</div>
+			) : (
+				running && (
+					<div className="flex items-center gap-2 text-[12px] text-subtle" role="status">
+						<WorkingRing size={11} />
+						<span>Thinking…</span>
+					</div>
+				)
+			)}
+		</div>
+	);
+}
+
+function DataAccessLockNotice({ mode, tools }: { mode: CloudDataAccessMode; tools: CloudConversationTools }) {
+	if (mode === "private_memory") {
+		return (
+			<div
+				className="flex items-center gap-1.5 px-1 text-[11px] text-subtle"
+				data-cloud-access-lock="private_memory"
+			>
+				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
+				<span>
+					Locked to <strong className="font-medium text-ink">Private Memory</strong> — Web &amp; MCP are disabled for this conversation to prevent data exfiltration.
+				</span>
+			</div>
+		);
+	}
+	if (mode === "external_tools") {
+		return (
+			<div
+				className="flex items-center gap-1.5 px-1 text-[11px] text-subtle"
+				data-cloud-access-lock="external_tools"
+			>
+				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
+				<span>
+					Locked to <strong className="font-medium text-ink">External Tools</strong> — Memory is disabled for this conversation to protect private notes.
+				</span>
+			</div>
+		);
+	}
+	const bothSelected = tools.memory && (tools.web || tools.mcp);
+	return (
+		<div
+			className={cx("flex items-center gap-1.5 px-1 text-[11px]", bothSelected ? "text-yellow" : "text-subtle")}
+			data-cloud-access-lock="unrestricted"
+		>
+			<ShieldAlert size={11} {...ICON} className="shrink-0" />
+			<span>
+				Irreversible tool isolation: first Memory use permanently locks out Web/MCP; first Web or MCP use permanently locks out Memory in this conversation.
+			</span>
+		</div>
+	);
+}
+
+export interface CloudConversationCanvasProps {
+	ctrl: CloudConversationsController;
+	/** Whether physical nodes are also ready, enabling a Cloud ↔ Node draft switcher on new drafts. */
+	canSwitchToNodeDraft?: boolean;
+	onSwitchToNodeDraft?: () => void;
+	onOpenCloudSettings?: () => void;
+	onQuickOpen?: () => void;
+}
+
+export function CloudConversationCanvas({
+	ctrl,
+	canSwitchToNodeDraft = false,
+	onSwitchToNodeDraft,
+	onOpenCloudSettings,
+	onQuickOpen,
+}: CloudConversationCanvasProps) {
+	const detail: CloudConversationDetail | undefined = ctrl.draftMode ? undefined : ctrl.activeDetail;
+	const providers: readonly HarnessModelProvider[] = ctrl.models?.providers ?? [];
+	const capabilities = ctrl.capabilities;
+	const isSealed = detail?.lifecycleState === "sealed";
+	const isReadOnly = isSealed || ctrl.drainMode;
+	const running = isActiveCloudStatus(detail?.status);
+	const canContinue = Boolean(
+		detail &&
+			!isReadOnly &&
+			(detail.status === "paused" || detail.status === "interrupted" || detail.status === "error"),
+	);
+	const imagesEnabled = capabilities.has("images");
+
+	const [draft, setDraft] = useState("");
+	const [images, setImages] = useState<DownscaledCloudImage[]>([]);
+	const [imageError, setImageError] = useState<string | null>(null);
+	const [processingImages, setProcessingImages] = useState(false);
+	const [dragActive, setDragActive] = useState(false);
+	const [delivery, setDelivery] = useState<CloudDeliveryMode>("steer");
+	const [modelPickerOpen, setModelPickerOpen] = useState(false);
+	const [renaming, setRenaming] = useState(false);
+	const [renameDraft, setRenameDraft] = useState("");
+	const [confirmDelete, setConfirmDelete] = useState(false);
+	const [confirmSeal, setConfirmSeal] = useState(false);
+
+	const [draftLanguage, setDraftLanguage] = useDraftLanguage();
+	const [draftTools, setDraftTools] = useState<CloudConversationTools>(() => ({ ...DEFAULT_CLOUD_TOOLS }));
+	const [draftModel, setDraftModel] = useState<{
+		provider?: string;
+		modelId?: string;
+		thinking?: AgentThinkingLevel;
+		serviceTier?: ServiceTier;
+	}>(() => {
+		const prefs = loadModelPreferences();
+		return {
+			...(prefs.lastModel?.provider ? { provider: prefs.lastModel.provider } : {}),
+			...(prefs.lastModel?.modelId ? { modelId: prefs.lastModel.modelId } : {}),
+			thinking: isThinkingLevel(prefs.lastThinking) ? prefs.lastThinking : "medium",
+			serviceTier: prefs.lastServiceTier ?? "standard",
+		};
+	});
+
+	const fileInputRef = useRef<HTMLInputElement>(null);
+	const textareaRef = useRef<HTMLTextAreaElement>(null);
+	const scrollRef = useRef<HTMLDivElement>(null);
+
+	// Default draft model to first available Cloud model when none selected yet.
+	useEffect(() => {
+		if (draftModel.provider && draftModel.modelId) return;
+		const firstProvider = providers.find((p) => p.configured && p.models.length > 0);
+		const firstModel = firstProvider?.models[0];
+		if (!firstProvider || !firstModel) return;
+		setDraftModel((prev) => ({
+			...prev,
+			provider: prev.provider || firstProvider.providerId,
+			modelId: prev.modelId || firstModel.id,
+		}));
+	}, [draftModel.modelId, draftModel.provider, providers]);
+
+	// Reset composer local attachments when switching conversations.
+	const prevConvIdRef = useRef<string | undefined>(ctrl.selectedId);
+	useEffect(() => {
+		if (prevConvIdRef.current !== ctrl.selectedId) {
+			prevConvIdRef.current = ctrl.selectedId;
+			setImages([]);
+			setImageError(null);
+			setRenaming(false);
+		}
+	}, [ctrl.selectedId]);
+
+	// Keep transcript scrolled near bottom as new messages/stream arrive.
+	const transcriptScrollSignal = `${ctrl.messages.length}:${ctrl.streaming.text.length}:${ctrl.streaming.thinking.length}`;
+	useEffect(() => {
+		const el = scrollRef.current;
+		if (!el) return;
+		const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+		if (distanceFromBottom < 180) {
+			el.scrollTop = el.scrollHeight;
+		}
+	}, [transcriptScrollSignal]);
+
+	const activeProvider = detail?.provider ?? draftModel.provider;
+	const activeModelId = detail?.model ?? draftModel.modelId;
+	const activeThinking: AgentThinkingLevel = detail?.thinking ?? draftModel.thinking ?? "medium";
+	const activeServiceTier: ServiceTier = detail?.serviceTier ?? draftModel.serviceTier ?? "standard";
+	const activeLanguage = detail ? (detail.language ?? undefined) : draftLanguage;
+	const activeTools: CloudConversationTools = detail?.tools ?? draftTools;
+	const dataAccessMode: CloudDataAccessMode = detail?.dataAccessMode ?? "unrestricted";
+
+	const activeModelMeta = useMemo(
+		() => findModelMetadata(providers, activeProvider, activeModelId),
+		[activeModelId, activeProvider, providers],
+	);
+	const activeCleanModel = useMemo(
+		() => cleanModelLabel(activeModelMeta?.modelName, activeModelId, undefined, activeModelMeta?.contextWindow),
+		[activeModelId, activeModelMeta?.contextWindow, activeModelMeta?.modelName],
+	);
+	const activeMaker = inferMaker(activeProvider, activeModelId);
+
+	const wireBudget = useMemo(
+		() => estimateCloudMessageWireBytes(draft, images, running),
+		[draft, images, running],
+	);
+
+	const addImageFiles = async (files: FileList | File[]) => {
+		if (!imagesEnabled) return;
+		const list = [...files].filter((f) => f.type.startsWith("image/"));
+		if (list.length === 0) return;
+		const remaining = CLOUD_MAX_IMAGES - images.length;
+		if (remaining <= 0) {
+			setImageError(`At most ${CLOUD_MAX_IMAGES} images per Cloud message.`);
+			return;
+		}
+		setImageError(null);
+		setProcessingImages(true);
+		try {
+			const nextBatch: DownscaledCloudImage[] = [];
+			for (const file of list.slice(0, remaining)) {
+				const downscaled = await downscaleCloudImage(file);
+				nextBatch.push(downscaled);
+			}
+			if (list.length > remaining) {
+				setImageError(`Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.`);
+			}
+			setImages((prev) => [...prev, ...nextBatch].slice(0, CLOUD_MAX_IMAGES));
+		} catch (cause) {
+			setImageError(cause instanceof Error ? cause.message : String(cause));
+		} finally {
+			setProcessingImages(false);
+		}
+	};
+
+	const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+		const files = event.target.files;
+		if (files && files.length > 0) void addImageFiles(files);
+		event.target.value = "";
+	};
+
+	const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+		if (!imagesEnabled) return;
+		const files = [...event.clipboardData.items]
+			.filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+			.map((item) => item.getAsFile())
+			.filter((file): file is File => file !== null);
+		if (files.length > 0) {
+			event.preventDefault();
+			void addImageFiles(files);
+		}
+	};
+
+	const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+		event.preventDefault();
+		setDragActive(false);
+		if (!imagesEnabled || isReadOnly) return;
+		if (event.dataTransfer.files.length > 0) {
+			void addImageFiles(event.dataTransfer.files);
+		}
+	};
+
+	const handleSelectModel = (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => {
+		if (!detail) {
+			setDraftModel((prev) => ({
+				...prev,
+				provider,
+				modelId,
+				...(serviceTier ? { serviceTier } : {}),
+				...(thinking ? { thinking } : {}),
+			}));
+			return;
+		}
+		if (isReadOnly) return;
+		void ctrl.patchConversation(detail.id, {
+			provider,
+			model: modelId,
+			...(serviceTier ? { serviceTier } : {}),
+			...(thinking ? { thinking } : {}),
+		});
+	};
+
+	const handleThinkingChange = (level: AgentThinkingLevel) => {
+		if (!detail) {
+			setDraftModel((prev) => ({ ...prev, thinking: level }));
+			return;
+		}
+		if (isReadOnly) return;
+		void ctrl.patchConversation(detail.id, { thinking: level });
+	};
+
+	const handleServiceTierChange = (tier: ServiceTier) => {
+		if (!detail) {
+			setDraftModel((prev) => ({ ...prev, serviceTier: tier }));
+			return;
+		}
+		if (isReadOnly) return;
+		void ctrl.patchConversation(detail.id, { serviceTier: tier });
+	};
+
+	const handleLanguageChange = (language: string | undefined) => {
+		if (!detail) {
+			setDraftLanguage(language);
+			return;
+		}
+		if (isReadOnly) return;
+		void ctrl.patchConversation(detail.id, { language: language ?? null });
+	};
+
+	const handleToggleTool = (key: "memory" | "web" | "mcp") => {
+		const nextVal = !activeTools[key];
+		if (!detail) {
+			setDraftTools((prev) => ({ ...prev, [key]: nextVal }));
+			return;
+		}
+		if (isReadOnly) return;
+		void ctrl.patchConversation(detail.id, { tools: { ...activeTools, [key]: nextVal } });
+	};
+
+	const canSubmit = !isReadOnly && !ctrl.sending && !processingImages && !wireBudget.exceeds && (draft.trim().length > 0 || images.length > 0);
+
+	const handleSubmit = async () => {
+		if (!canSubmit) return;
+		const text = draft.trim();
+		const attached = images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+		setDraft("");
+		setImages([]);
+		setImageError(null);
+		try {
+			if (!detail) {
+				await ctrl.createAndSend({
+					message: text,
+					...(attached.length > 0 ? { images: attached } : {}),
+					...(draftModel.provider ? { provider: draftModel.provider } : {}),
+					...(draftModel.modelId ? { model: draftModel.modelId } : {}),
+					...(draftModel.thinking ? { thinking: draftModel.thinking } : {}),
+					...(draftModel.serviceTier ? { serviceTier: draftModel.serviceTier } : {}),
+					...(draftLanguage ? { language: draftLanguage } : {}),
+					tools: draftTools,
+				});
+			} else {
+				await ctrl.sendMessage({
+					message: text,
+					...(attached.length > 0 ? { images: attached } : {}),
+					delivery: running ? delivery : "prompt",
+				});
+			}
+		} catch {
+			// Restore draft on error so user never loses text or processed attachments.
+			setDraft((cur) => (cur ? cur : text));
+			if (attached.length > 0) {
+				setImages((cur) => (cur.length > 0 ? cur : images));
+			}
+		}
+	};
+
+	const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+		if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+			event.preventDefault();
+			void handleSubmit();
+		}
+	};
+
+	const commitRename = () => {
+		if (!detail) return;
+		const trimmed = renameDraft.trim();
+		setRenaming(false);
+		if (!trimmed || trimmed === (detail.name ?? "")) return;
+		void ctrl.patchConversation(detail.id, { name: trimmed });
+	};
+
+	const title = detail ? cloudConversationTitle(detail) : "New Cloud Conversation";
+	const showCloudMagpieCta =
+		ctrl.actionErrorCode === "magpie_cloud_unconfigured" ||
+		Boolean(ctrl.actionError && /magpie_cloud_unconfigured|cloud magpie/i.test(ctrl.actionError));
+
+	return (
+		<section
+			className="flex min-h-0 min-w-0 flex-1 flex-col bg-page text-ink"
+			aria-label="Cloud Conversation"
+			data-cloud-conversation-canvas=""
+			data-cloud-conversation-id={detail?.id ?? "draft"}
+		>
+			{/* Calm top header bar */}
+			<header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-5">
+				<div className="flex min-w-0 items-center gap-2">
+					{detail ? (
+						<CloudStatusDot status={detail.status} lifecycleState={detail.lifecycleState} size={11} />
+					) : (
+						<Cloud size={14} {...ICON} className="shrink-0 text-muted" />
+					)}
+
+					{detail && renaming ? (
+						<form
+							onSubmit={(event) => {
+								event.preventDefault();
+								commitRename();
+							}}
+							className="flex items-center gap-1.5"
+						>
+							<Input
+								value={renameDraft}
+								onChange={(e) => setRenameDraft(e.target.value)}
+								onBlur={commitRename}
+								onKeyDown={(e) => {
+									if (e.key === "Escape") setRenaming(false);
+								}}
+								autoFocus
+								maxLength={120}
+								aria-label="Rename conversation"
+								className="h-7 w-[220px] text-[13px]"
+								data-cloud-rename-input=""
+							/>
+						</form>
+					) : (
+						<h1
+							className="truncate text-[14px] font-semibold text-ink"
+							data-cloud-conversation-title=""
+						>
+							{title}
+						</h1>
+					)}
+
+					<span
+						className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] bg-soft px-1.5 text-[11px] font-medium text-muted"
+						data-cloud-runtime-badge=""
+					>
+						<Cloud size={11} {...ICON} />
+						<span>Cloud</span>
+					</span>
+
+					{detail && detail.status !== "idle" && !isSealed && (
+						<span className="shrink-0 text-[12px] text-muted" data-cloud-status-text={detail.status}>
+							{cloudStatusLabel(detail.status, detail.lifecycleState)}
+						</span>
+					)}
+				</div>
+
+				<div className="flex shrink-0 items-center gap-1.5">
+					{/* Runtime switcher on draft when physical nodes are also ready */}
+					{!detail && canSwitchToNodeDraft && onSwitchToNodeDraft && (
+						<div
+							role="group"
+							aria-label="Conversation runtime"
+							data-conversation-runtime-switch=""
+							className="inline-flex items-center rounded-[6px] border border-line bg-soft p-0.5 text-[12px]"
+						>
+							<button
+								type="button"
+								aria-pressed={true}
+								className="inline-flex h-[22px] items-center gap-1 rounded-[4px] bg-raised px-2 font-medium text-ink"
+							>
+								<Cloud size={12} {...ICON} />
+								<span>Cloud</span>
+							</button>
+							<button
+								type="button"
+								aria-pressed={false}
+								onClick={onSwitchToNodeDraft}
+								className="inline-flex h-[22px] items-center gap-1 rounded-[4px] px-2 text-muted transition-colors hover:text-ink"
+							>
+								<span>Node</span>
+							</button>
+						</div>
+					)}
+
+					{canContinue && detail && (
+						<Button
+							type="button"
+							size="sm"
+							variant="outline"
+							onClick={() => void ctrl.sendCommand(detail.id, { type: "continue" })}
+							data-cloud-continue=""
+						>
+							<Play size={12} {...ICON} />
+							<span>Continue</span>
+						</Button>
+					)}
+
+					{onQuickOpen && (
+						<button
+							type="button"
+							className={BAR_BUTTON}
+							aria-label="Quick search"
+							onClick={onQuickOpen}
+							{...tip(
+								actionShortcut("quickOpen")
+									? `Search conversations… (${actionShortcut("quickOpen")})`
+									: "Search conversations…",
+							)}
+						>
+							<Search size={14} {...ICON} />
+						</button>
+					)}
+
+					{detail && (
+						<DropdownMenu modal={false}>
+							<DropdownMenuTrigger
+								type="button"
+								aria-label="Cloud conversation actions"
+								data-cloud-overflow=""
+								className="inline-flex size-7 items-center justify-center rounded-[6px] ws-ghost"
+							>
+								<Ellipsis size={14} {...ICON} />
+							</DropdownMenuTrigger>
+							<DropdownMenuContent side="bottom" align="end" sideOffset={4} className="min-w-[184px]">
+								<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { pinned: !detail.pinned })}>
+									{detail.pinned ? "Unpin" : "Pin"}
+								</DropdownMenuItem>
+								{!isReadOnly && (
+									<DropdownMenuItem
+										onClick={() => {
+											setRenameDraft(detail.name ?? "");
+											setRenaming(true);
+										}}
+									>
+										Rename
+									</DropdownMenuItem>
+								)}
+								{!isReadOnly && (
+									<DropdownMenuItem
+										disabled={running || ctrl.compacting}
+										onClick={() => void ctrl.sendCommand(detail.id, { type: "compact" })}
+									>
+										{ctrl.compacting ? "Compacting…" : "Compact context"}
+									</DropdownMenuItem>
+								)}
+								{!isSealed && (
+									<DropdownMenuItem
+										disabled={ctrl.repairing}
+										onClick={() => void ctrl.repairArchive(detail.id)}
+									>
+										{ctrl.repairing ? "Repairing archive…" : "Repair archive"}
+									</DropdownMenuItem>
+								)}
+								<DropdownMenuItem
+									disabled={ctrl.exporting}
+									onClick={() => void ctrl.exportConversation(detail.id)}
+									data-cloud-menu-export=""
+								>
+									<DropdownMenuIcon>
+										<Download size={12} {...ICON} />
+									</DropdownMenuIcon>
+									Export NDJSON
+								</DropdownMenuItem>
+								{capabilities.has("drain") && !isSealed && (
+									<DropdownMenuItem
+										disabled={ctrl.sealing}
+										onClick={() => setConfirmSeal(true)}
+										data-cloud-menu-seal=""
+									>
+										<DropdownMenuIcon>
+											<Lock size={12} {...ICON} />
+										</DropdownMenuIcon>
+										Seal for export…
+									</DropdownMenuItem>
+								)}
+								<DropdownMenuSeparator />
+								{!isReadOnly && (
+									<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { archived: true })}>
+										Archive
+									</DropdownMenuItem>
+								)}
+								<DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)} data-cloud-menu-delete="">
+									Delete…
+								</DropdownMenuItem>
+							</DropdownMenuContent>
+						</DropdownMenu>
+					)}
+				</div>
+			</header>
+
+			{/* Optional read-only / desync / export status banners */}
+			{(isSealed || ctrl.drainMode || detail?.archiveState === "desynced" || ctrl.exportNotice) && (
+				<div className="shrink-0 px-5 pt-3">
+					<div className="mx-auto w-full max-w-[780px] space-y-2">
+					{isSealed && (
+						<div data-cloud-sealed-banner="">
+							<Callout tone="neutral" title="Conversation sealed (read-only)">
+								<p className="text-[12px] text-muted">
+									This Cloud Conversation is irreversibly sealed for export.
+									{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
+									{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
+									{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
+								</p>
+							</Callout>
+						</div>
+					)}
+					{!isSealed && ctrl.drainMode && (
+						<div data-cloud-drain-banner="">
+							<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
+								<p className="text-[12px] text-muted">
+									New messages are temporarily paused while this server drains Cloud Conversations. You can inspect transcripts and export NDJSON.
+								</p>
+							</Callout>
+						</div>
+					)}
+					{detail?.archiveState === "desynced" && !isSealed && (
+						<div data-cloud-desync-banner="">
+							<Callout tone="yellow" title="Archive mirror needs repair">
+								<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+									<span>
+										Your live conversation is intact, but its Archive session mirror drifted. Run Archive Repair to start a clean replay.
+									</span>
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={ctrl.repairing}
+										onClick={() => void ctrl.repairArchive(detail.id)}
+										data-cloud-archive-repair=""
+									>
+										<RefreshCw size={12} {...ICON} className={ctrl.repairing ? "animate-spin" : undefined} />
+										<span>{ctrl.repairing ? "Repairing…" : "Repair archive"}</span>
+									</Button>
+								</div>
+							</Callout>
+						</div>
+					)}
+					{ctrl.exportNotice && (
+						<div data-cloud-export-notice="">
+							<Callout
+								tone={ctrl.exportNotice.incomplete ? "yellow" : "neutral"}
+								title={ctrl.exportNotice.incomplete ? "Incomplete export (rescue mode)" : "Exported NDJSON"}
+							>
+								<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+									<span>
+										{ctrl.exportNotice.incomplete
+											? "Server flagged X-Pika-Export-Incomplete. Inspect the downloaded NDJSON before deleting this conversation."
+											: `Downloaded ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}.`}
+									</span>
+									<button
+										type="button"
+										onClick={ctrl.clearExportNotice}
+										aria-label="Dismiss export notice"
+										className="rounded-[4px] p-1 text-subtle hover:bg-hover hover:text-ink"
+									>
+										<X size={12} {...ICON} />
+									</button>
+								</div>
+							</Callout>
+						</div>
+					)}
+					</div>
+				</div>
+			)}
+
+			{/* Transcript / empty draft canvas */}
+			<div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-5" data-cloud-transcript="">
+				<div className="mx-auto flex w-full max-w-[780px] flex-col gap-4">
+					{!detail ? (
+						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
+							<KubaiConversationHero size={48} className="mb-3" />
+							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a cloud conversation</h2>
+							<p className="mt-1.5 max-w-[440px] text-[13px] leading-[1.55] text-muted">
+								Durable server-hosted chat — works without any local node connected. Pick a model and toggle Memory, Web, or MCP tools below.
+							</p>
+							{!ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
+								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
+									<Settings size={13} {...ICON} />
+									<span>Configure Cloud Magpie</span>
+								</Button>
+							)}
+						</div>
+					) : (
+						<>
+							{ctrl.hasMoreBefore && (
+								<div className="flex justify-center">
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={ctrl.loadingMore}
+										onClick={() => void ctrl.loadEarlierMessages()}
+										data-cloud-load-earlier=""
+									>
+										{ctrl.loadingMore ? "Loading earlier messages…" : "Load earlier messages"}
+									</Button>
+								</div>
+							)}
+
+							{ctrl.loadingDetail && ctrl.messages.length === 0 ? (
+								<div className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle" role="status">
+									<WorkingRing size={12} />
+									<span>Loading conversation…</span>
+								</div>
+							) : ctrl.messages.length === 0 && !running ? (
+								<p className="py-8 text-center text-[13px] text-subtle">No messages yet. Send a message below to begin.</p>
+							) : (
+								ctrl.messages.map((entry) => <CloudTranscriptEntry key={entry.id} entry={entry} />)
+							)}
+
+							<LiveCloudStream streaming={ctrl.streaming} running={running} />
+
+							{detail.lastError && (
+								<div role="alert" data-cloud-last-error="" className="rounded-[8px] border border-red/25 bg-red-soft px-3.5 py-2.5 text-[12px] text-red">
+									<div className="flex items-center justify-between gap-2">
+										<span className="flex items-center gap-1.5 font-medium">
+											<AlertTriangle size={13} {...ICON} />
+											<span>Last run error: {detail.lastError}</span>
+										</span>
+										{canContinue && (
+											<Button
+												type="button"
+												size="sm"
+												variant="outline"
+												onClick={() => void ctrl.sendCommand(detail.id, { type: "continue" })}
+											>
+												Continue
+											</Button>
+										)}
+									</div>
+								</div>
+							)}
+						</>
+					)}
+				</div>
+			</div>
+
+			{/* Bottom Composer dock (Graphite Flat Compact `.surface-composer`) */}
+			<div className="shrink-0 px-5 pt-2 pb-4">
+				<div className="mx-auto w-full max-w-[780px] space-y-2">
+					{(ctrl.actionError || imageError) && (
+						<div className="space-y-1.5">
+							<ComposerAlertBanner
+								message={imageError ?? ctrl.actionError ?? ""}
+								onDismiss={() => {
+									setImageError(null);
+									ctrl.clearError();
+								}}
+								dataAttr={{ "data-cloud-error-banner": "" }}
+							/>
+							{showCloudMagpieCta && onOpenCloudSettings && (
+								<div className="flex justify-end">
+									<Button type="button" size="sm" variant="outline" onClick={onOpenCloudSettings} data-cloud-error-settings="">
+										<Settings size={12} {...ICON} />
+										<span>Open Cloud Magpie Settings</span>
+									</Button>
+								</div>
+							)}
+						</div>
+					)}
+
+					{isReadOnly ? (
+						<div
+							className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-line bg-soft px-4 py-3 text-[13px] text-muted"
+							data-cloud-readonly-composer=""
+						>
+							<span className="flex items-center gap-2">
+								<Lock size={14} {...ICON} className="shrink-0 text-subtle" />
+								<span>
+									{isSealed
+										? "This conversation is sealed and read-only."
+										: "Cloud Conversations are in drain mode — sending new messages is disabled."}
+								</span>
+							</span>
+							{detail && (
+								<div className="flex items-center gap-2">
+									{!isSealed && capabilities.has("drain") && (
+										<Button type="button" size="sm" variant="outline" disabled={ctrl.sealing} onClick={() => setConfirmSeal(true)}>
+											<Lock size={12} {...ICON} />
+											<span>{ctrl.sealing ? "Sealing…" : "Seal"}</span>
+										</Button>
+									)}
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={ctrl.exporting}
+										onClick={() => void ctrl.exportConversation(detail.id)}
+										data-cloud-export=""
+									>
+										<Download size={12} {...ICON} />
+										<span>{ctrl.exporting ? "Exporting…" : "Export NDJSON"}</span>
+									</Button>
+								</div>
+							)}
+						</div>
+					) : (
+						<>
+							<div
+								onDragOver={(event) => {
+									if (!imagesEnabled) return;
+									event.preventDefault();
+									setDragActive(true);
+								}}
+								onDragLeave={() => setDragActive(false)}
+								onDrop={handleDrop}
+								className={cx(
+									"surface-composer rounded-[14px] border border-line-strong bg-raised transition-colors duration-[120ms]",
+									dragActive && "border-accent bg-accent-soft/20",
+								)}
+								data-cloud-composer=""
+							>
+								{/* Stage 4 image attachment strip + pre-send encoded size feedback */}
+								{images.length > 0 && (
+									<div className="flex flex-wrap items-center gap-2 border-b border-line px-3 pt-2.5 pb-2" data-cloud-image-strip="">
+										{images.map((img, idx) => (
+											<div
+												key={`${img.name}-${idx}`}
+												data-cloud-image-chip={idx}
+												className="inline-flex items-center gap-2 rounded-[6px] border border-line bg-soft py-1 pr-1.5 pl-1.5 text-[12px]"
+											>
+												<img
+													src={`data:${img.mimeType};base64,${img.data}`}
+													alt={img.name}
+													className="size-7 rounded-[4px] object-cover"
+												/>
+												<div className="min-w-0 max-w-[140px]">
+													<div className="truncate font-medium text-ink">{img.name}</div>
+													<div className="text-[11px] text-subtle tnum">
+														{formatCloudKiB(img.encodedBase64Bytes)}
+														{img.downscaled ? " · resized" : ""}
+													</div>
+												</div>
+												<button
+													type="button"
+													aria-label={`Remove ${img.name}`}
+													onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+													className="inline-flex size-5 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink"
+												>
+													<X size={12} {...ICON} />
+												</button>
+											</div>
+										))}
+										<span
+											data-cloud-wire-budget=""
+											className={cx(
+												"ml-auto font-mono text-[11px] tnum",
+												wireBudget.exceeds ? "font-medium text-red" : "text-subtle",
+											)}
+										>
+											{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
+											{wireBudget.queued ? " queued" : ""}
+										</span>
+									</div>
+								)}
+
+								{/* Textarea */}
+								<div className="px-3.5 pt-3 pb-1.5">
+									<textarea
+										ref={textareaRef}
+										rows={2}
+										value={draft}
+										onChange={(event) => setDraft(event.target.value)}
+										onKeyDown={handleKeyDown}
+										onPaste={handlePaste}
+										disabled={ctrl.sending}
+										placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
+										aria-label="Cloud conversation message"
+										data-cloud-composer-input=""
+										className="max-h-[192px] min-h-[44px] w-full resize-none bg-transparent text-[14px] leading-[1.5] text-ink outline-none placeholder:text-subtle"
+									/>
+								</div>
+
+								{/* Borderless interior controls row */}
+								<div className="flex flex-wrap items-center justify-between gap-1.5 px-2.5 pt-1 pb-2">
+									<div className="flex flex-wrap items-center gap-1">
+										{imagesEnabled && (
+											<>
+												<input
+													ref={fileInputRef}
+													type="file"
+													accept="image/png,image/jpeg,image/webp"
+													multiple
+													onChange={handleFileChange}
+													className="hidden"
+													data-cloud-image-input=""
+												/>
+												<button
+													type="button"
+													disabled={processingImages || images.length >= CLOUD_MAX_IMAGES}
+													onClick={() => fileInputRef.current?.click()}
+													aria-label="Attach image"
+													data-cloud-attach-image=""
+													{...tip(
+														images.length >= CLOUD_MAX_IMAGES
+															? `Max ${CLOUD_MAX_IMAGES} images per message`
+															: "Attach image (resized client-side to ≤512 KiB)",
+													)}
+													className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-45"
+												>
+													<ImagePlus size={14} {...ICON} />
+												</button>
+											</>
+										)}
+
+										{/* Model Picker */}
+										<div className="relative">
+											<button
+												type="button"
+												onClick={() => setModelPickerOpen((open) => !open)}
+												aria-expanded={modelPickerOpen}
+												aria-label="Select cloud model"
+												data-cloud-model-trigger=""
+												className="inline-flex h-[28px] max-w-[200px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-hover"
+											>
+												<MakerLogo maker={activeMaker} size={13} />
+												<span className="truncate">{activeCleanModel.title}</span>
+												<ChevronDown size={11} {...ICON} className="shrink-0 text-subtle" />
+											</button>
+											<ModelPickerPopover
+												providers={providers}
+												{...(activeProvider ? { provider: activeProvider } : {})}
+												{...(activeModelId ? { modelId: activeModelId } : {})}
+												thinking={activeThinking}
+												serviceTier={activeServiceTier}
+												onChangeServiceTier={handleServiceTierChange}
+												open={modelPickerOpen}
+												onOpenChange={setModelPickerOpen}
+												renderTrigger={false}
+												onSelect={handleSelectModel}
+												canManageProviders={Boolean(onOpenCloudSettings)}
+												{...(onOpenCloudSettings ? { onConnectProvider: () => onOpenCloudSettings() } : {})}
+											/>
+										</div>
+
+										{/* Thinking level (off | minimal | low | medium | high | xhigh | max) */}
+										<ThinkingEffortPicker
+											value={activeThinking}
+											onChange={handleThinkingChange}
+											includeMax
+										/>
+
+										{/* Service tier (standard | fast | flex) */}
+										<DropdownMenu modal={false}>
+											<DropdownMenuTrigger
+												type="button"
+												aria-label={`Service tier: ${TIER_META[activeServiceTier].name}`}
+												data-cloud-service-tier=""
+												className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+											>
+												<ServiceTierIcon tier={activeServiceTier} size={12} />
+												<span>{TIER_META[activeServiceTier].name}</span>
+												<ChevronDown size={11} {...ICON} className="opacity-65" />
+											</DropdownMenuTrigger>
+											<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
+												{SERVICE_TIERS.map((tier) => (
+													<DropdownMenuItem
+														key={tier}
+														onClick={() => handleServiceTierChange(tier)}
+														data-cloud-tier-option={tier}
+													>
+														<DropdownMenuIcon>
+															{tier === activeServiceTier ? <Check size={12} {...ICON} /> : <ServiceTierIcon tier={tier} size={12} />}
+														</DropdownMenuIcon>
+														<span>{TIER_META[tier].name}</span>
+													</DropdownMenuItem>
+												))}
+											</DropdownMenuContent>
+										</DropdownMenu>
+
+										{/* Response language */}
+										<ComposerLanguagePicker
+											{...(activeLanguage ? { language: activeLanguage } : {})}
+											onSelect={handleLanguageChange}
+											compact
+										/>
+									</div>
+
+									{/* Tools + Submit / Abort */}
+									<div className="flex flex-wrap items-center gap-1">
+										<div className="flex items-center gap-1" role="group" aria-label="Cloud tools" data-cloud-tools="">
+											{CLOUD_TOOL_ITEMS.map((item) => {
+												const capabilityMissing = Boolean(item.capability && !capabilities.has(item.capability));
+												const lockedOut =
+													(item.key === "memory" && dataAccessMode === "external_tools") ||
+													((item.key === "web" || item.key === "mcp") && dataAccessMode === "private_memory");
+												const enabled = !lockedOut && !capabilityMissing && Boolean(activeTools[item.key]);
+												const tooltip = lockedOut
+													? item.key === "memory"
+														? "Locked out: conversation uses External Tools (Web/MCP)"
+														: "Locked out: conversation uses Private Memory"
+													: capabilityMissing
+														? `${item.label} is not advertised by this server`
+														: item.description;
+												return (
+													<button
+														key={item.key}
+														type="button"
+														aria-pressed={enabled}
+														disabled={capabilityMissing || lockedOut}
+														onClick={() => handleToggleTool(item.key)}
+														data-cloud-tool={item.key}
+														data-active={enabled ? "true" : undefined}
+														data-locked={lockedOut ? "true" : undefined}
+														{...tip(tooltip)}
+														className={cx(
+															"inline-flex h-[26px] items-center gap-1 rounded-[6px] px-2 text-[12px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-45",
+															enabled
+																? "bg-soft font-medium text-ink ring-1 ring-inset ring-line-strong"
+																: "text-subtle hover:bg-hover hover:text-ink",
+														)}
+													>
+														{lockedOut ? (
+															<Lock size={11} {...ICON} />
+														) : (
+															<item.Icon size={12} {...ICON} />
+														)}
+														<span>{item.label}</span>
+													</button>
+												);
+											})}
+										</div>
+
+										{running && detail && (
+											<>
+												<DropdownMenu modal={false}>
+													<DropdownMenuTrigger
+														type="button"
+														aria-label={`Delivery mode: ${delivery === "steer" ? "Steer" : "Follow up"}`}
+														data-cloud-delivery-trigger=""
+														className="inline-flex h-[28px] items-center gap-1 rounded-[6px] px-2 text-[12px] text-muted hover:bg-hover hover:text-ink"
+													>
+														<span>{delivery === "steer" ? "Steer" : "Follow up"}</span>
+														<ChevronDown size={11} {...ICON} />
+													</DropdownMenuTrigger>
+													<DropdownMenuContent side="top" align="end" sideOffset={6} className="min-w-[152px]">
+														<DropdownMenuItem onClick={() => setDelivery("steer")}>Steer current turn</DropdownMenuItem>
+														<DropdownMenuItem onClick={() => setDelivery("follow_up")}>Queue follow-up</DropdownMenuItem>
+													</DropdownMenuContent>
+												</DropdownMenu>
+
+												<button
+													type="button"
+													onClick={() => void ctrl.sendCommand(detail.id, { type: "abort" })}
+													aria-label="Abort run"
+													data-cloud-abort=""
+													{...tip("Abort active turn")}
+													className="inline-flex size-7 items-center justify-center rounded-[6px] bg-red-soft text-red transition-colors hover:bg-red/20"
+												>
+													<Square size={12} fill="currentColor" {...ICON} />
+												</button>
+											</>
+										)}
+
+										<button
+											type="button"
+											disabled={!canSubmit}
+											onClick={() => void handleSubmit()}
+											aria-label="Send cloud message"
+											data-cloud-send=""
+											className="inline-flex size-7 items-center justify-center rounded-[6px] bg-ink text-page transition-opacity duration-[120ms] hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-30"
+										>
+											<ArrowUp size={14} {...ICON} />
+										</button>
+									</div>
+								</div>
+							</div>
+
+							<DataAccessLockNotice mode={dataAccessMode} tools={activeTools} />
+						</>
+					)}
+				</div>
+			</div>
+
+			{confirmDelete && detail && (
+				<ConfirmDialog
+					title={`Delete “${cloudConversationTitle(detail)}”?`}
+					confirmLabel="Delete conversation"
+					onConfirm={() => {
+						setConfirmDelete(false);
+						void ctrl.deleteConversation(detail);
+					}}
+					onCancel={() => setConfirmDelete(false)}
+				>
+					<p className="text-[13px] text-muted">
+						This permanently deletes this Cloud Conversation, withdraws its Archive mirror stream, and queues durable storage cleanup.
+						{isSealed && " Sealed export checksums will be verified before deletion."}
+					</p>
+				</ConfirmDialog>
+			)}
+
+			{confirmSeal && detail && (
+				<ConfirmDialog
+					title={`Seal “${cloudConversationTitle(detail)}”?`}
+					confirmLabel="Seal irreversibly"
+					onConfirm={() => {
+						setConfirmSeal(false);
+						void ctrl.sealConversation(detail.id);
+					}}
+					onCancel={() => setConfirmSeal(false)}
+				>
+					<p className="text-[13px] text-muted">
+						Sealing makes this conversation permanently read-only so you can export a checksummed NDJSON archive (including any queued messages). This cannot be undone.
+					</p>
+				</ConfirmDialog>
+			)}
+		</section>
+	);
+}

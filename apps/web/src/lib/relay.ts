@@ -1,11 +1,11 @@
 // Relay on the web: availability, the shared queries, and labels for sessions and messages (docs/RELAY.md).
-import { useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { type QueryClient, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useCallback, useEffect } from "react";
 import { ApiError, apiErrorCode, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { formatDuration } from "./format";
 import { useNow } from "./hooks";
-import type { Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
+import type { CloudCapability, Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
 
 /** How often the Active sessions page polls sessions and messages while visible. */
 export const RELAY_POLL_MS = 3_000;
@@ -55,6 +55,49 @@ export function useHealth(): UseQueryResult<Health> {
 		retry: HEALTH_RETRIES,
 		refetchInterval: (query) => (query.state.status === "error" ? HEALTH_RETRY_MS : false),
 	});
+}
+
+/** Whether `/api/health` advertises physical `nodes` support. */
+export function hasNodesFeature(health: Health | undefined): boolean {
+	return Boolean(health?.features?.includes("nodes"));
+}
+
+/** Whether `/api/health` advertises RFC-010 `cloud_conversations` support. */
+export function hasCloudConversationsFeature(health: Health | undefined): boolean {
+	return Boolean(health?.features?.includes("cloud_conversations"));
+}
+
+/** Whether `/api/health` allows entering Workspace (physical nodes OR Cloud Conversations). */
+export function hasWorkspaceFeature(health: Health | undefined): boolean {
+	return hasNodesFeature(health) || hasCloudConversationsFeature(health);
+}
+
+/** Parses additive RFC-010 `cloudCapabilities` from `/api/health`. */
+export function cloudCapabilitiesOf(health: Health | undefined): ReadonlySet<CloudCapability> {
+	return new Set(health?.cloudCapabilities ?? []);
+}
+
+export function hasCloudCapability(health: Health | undefined, capability: CloudCapability): boolean {
+	return Boolean(health?.cloudCapabilities?.includes(capability));
+}
+
+/** Explicitly invalidates the 5-minute `/api/health` cache (e.g. on auth/settings changes or 404/503 responses). */
+export function invalidateHealthCache(queryClient: QueryClient): Promise<void> {
+	return queryClient.invalidateQueries({ queryKey: HEALTH_KEY });
+}
+
+/** Invalidates the `/api/health` cache when a Cloud or feature route responds with `404` or `503`. */
+export function invalidateHealthOnDegradedStatus(queryClient: QueryClient, error: unknown): boolean {
+	if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
+		void invalidateHealthCache(queryClient);
+		return true;
+	}
+	return false;
+}
+
+export function useInvalidateHealth(): () => Promise<void> {
+	const queryClient = useQueryClient();
+	return useCallback(() => invalidateHealthCache(queryClient), [queryClient]);
 }
 
 /**

@@ -32,7 +32,8 @@ export function setupNetworkAuth(session: Session, tokenStore: TokenStore, devOr
 	const defaultCorsHeaders: ReadonlyArray<[string, string[]]> = [
 		["Access-Control-Allow-Origin", [allowedCorsOrigin]],
 		["Access-Control-Allow-Methods", ["GET, POST, PUT, PATCH, DELETE, OPTIONS"]],
-		["Access-Control-Allow-Headers", ["Authorization, Content-Type, Accept, X-Pika-Req-Id"]],
+		["Access-Control-Allow-Headers", ["Authorization, Content-Type, Accept, X-Pika-Req-Id, Idempotency-Key"]],
+		["Access-Control-Expose-Headers", ["X-Pika-Export-Sealed-Entry-Id, X-Pika-Export-Count, X-Pika-Export-Sha256, X-Pika-Export-Incomplete"]],
 		["Vary", ["Origin"]],
 	];
 

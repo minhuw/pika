@@ -1,3 +1,4 @@
+import { CLOUD_NODE_ID } from "../../lib/devices";
 import { type Identity, type NodeInfo, sanitize, toBase64Url } from "../contract";
 import type { KeyStore, PinnedNode } from "../identity";
 import { OptimisticLedger } from "../optimistic-ledger";
@@ -202,13 +203,14 @@ export function buildNodesSnapshot(params: {
 }): NodesSnapshot {
 	const { socket, status, failure, fatalClose, identity, identitySpki, entries, getEntry, getCapabilities, learnedCommands } = params;
 	const authoritative = socket?.status === "open" && socket.nodesReceived;
-	const online = new Map((socket?.nodes ?? []).map((info) => [info.id, info]));
+	// RFC-010 invariant: `"__cloud__"` is never a physical `NodeView`.
+	const online = new Map((socket?.nodes ?? []).filter((info) => info.id !== CLOUD_NODE_ID).map((info) => [info.id, info]));
 	// Before the server's authoritative node list arrives (connecting/offline), keep pinned nodes
 	// visible as offline placeholders; once the server sends its full enrolled list (which includes
 	// both online and offline nodes), never resurrect revoked nodes as ghost entries in the sidebar.
 	if (!authoritative) {
 		for (const [id, entry] of entries) {
-			if (!online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
+			if (id !== CLOUD_NODE_ID && !online.has(id) && entry.pin) online.set(id, { id, name: entry.pin.name, online: false });
 		}
 	}
 	const spki = identity ? (identitySpki ?? toBase64Url(identity.spki)) : undefined;

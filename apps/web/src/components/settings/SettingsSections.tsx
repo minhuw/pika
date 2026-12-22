@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
+import { extractCloudSessionActiveError } from "../../lib/cloud";
 import { formatCount, plural } from "../../lib/format";
 import { applyThemePreference, readThemePreference, subscribeThemePreference, type ThemePreference } from "../../lib/theme";
 import type { AdoptLocalCandidate } from "../../lib/types";
@@ -55,6 +56,7 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 	const [typed, setTyped] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [cloudConflict, setCloudConflict] = useState<{ conversationId?: string; message: string } | null>(null);
 	const inputRef = useRef<HTMLInputElement>(null);
 	const inputId = useId();
 	useEffect(() => inputRef.current?.focus(), []);
@@ -65,12 +67,18 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 		if (!matches || busy) return;
 		setBusy(true);
 		setError(null);
+		setCloudConflict(null);
 		try {
 			const deleted = await api.deleteProjectByKey(target.projectKey);
 			void queryClient.invalidateQueries();
 			onDone(`Deleted ${target.project}: ${plural(deleted.deletedSessions, "session")} and ${plural(deleted.deletedHerderRuns, "Herder run")}.`);
 		} catch (cause) {
-			setError(errorMessage(cause));
+			const activeCloud = extractCloudSessionActiveError(cause);
+			if (activeCloud) {
+				setCloudConflict(activeCloud);
+			} else {
+				setError(errorMessage(cause));
+			}
 			setBusy(false);
 		}
 	};
@@ -118,6 +126,19 @@ function DeleteProjectDialog({ target, onDone, onCancel }: { target: DeletingTar
 					Type <code className="font-mono text-ink">{target.project}</code> to confirm
 				</label>
 				<Input ref={inputRef} id={inputId} value={typed} onChange={(e) => setTyped(e.target.value)} spellCheck={false} autoComplete="off" className="mt-1 font-sans text-[13px]" />
+				{cloudConflict && (
+					<div role="alert" className="mt-2 rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red" data-delete-project-error="" data-cloud-session-active-error="">
+						<p>{cloudConflict.message}</p>
+						<Link
+							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
+							onClick={onCancel}
+							data-cloud-session-active-link=""
+							className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"
+						>
+							Open Cloud Conversation
+						</Link>
+					</div>
+				)}
 				{error && (
 					<div role="alert" className="mt-2 text-[12px] text-red" data-delete-project-error="">
 						Could not delete it: {error}

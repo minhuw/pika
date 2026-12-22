@@ -12,6 +12,8 @@ import {
 	DropdownMenuSeparator,
 } from "../components/ui-shadcn/dropdown-menu";
 import { useApi } from "../lib/api";
+import { extractCloudSessionActiveError } from "../lib/cloud";
+import { isCloudDevice } from "../lib/devices";
 import { formatCount, plural } from "../lib/format";
 import type { SessionSummary } from "../lib/types";
 import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
@@ -19,6 +21,16 @@ import { useOptionalWorkspaceRuntime } from "../nodes/runtime";
 /** Whether the session is hidden through a recorded ancestor rather than by its own flag. */
 function hiddenByAncestor(session: SessionSummary): boolean {
 	return Boolean(session.hidden && session.hiddenBy && session.hiddenBy !== session.id);
+}
+
+/** Badge marking sessions hosted by Pika Cloud (`session.device === "__cloud__"`). */
+export function CloudRuntimeBadge({ session }: { session: Pick<SessionSummary, "device"> }) {
+	if (!isCloudDevice(session.device)) return null;
+	return (
+		<span className="flex shrink-0" data-cloud-runtime-badge="" title="Hosted in Pika Cloud">
+			<Pill tone="neutral">Cloud</Pill>
+		</span>
+	);
 }
 
 /** The owner's "Hidden from public" badge; public responses never mark sessions, and public pages show nothing. */
@@ -63,6 +75,19 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 	};
 
 	const ancestorHidden = hiddenByAncestor(session);
+	const resumeTarget = session.cloudConversationId
+		? {
+				path: `/workspace/cloud/${encodeURIComponent(session.cloudConversationId)}`,
+				title: "Open this Cloud Conversation in Workspace",
+			}
+		: isCloudDevice(session.device)
+			? null
+			: session.device
+				? {
+						path: `/workspace/${encodeURIComponent(session.device)}?resume=${encodeURIComponent(session.id)}`,
+						title: `Resume this session on ${session.device} in Workspace`,
+					}
+				: null;
 
 	return (
 		<>
@@ -111,14 +136,14 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 							data-filter-menu=""
 							className="min-w-[200px]"
 						>
-							{session.device && (
+							{resumeTarget && (
 								<DropdownMenuItem
 									onClick={() => {
 										setMenuOpen(false);
-										navigate(`/workspace/${encodeURIComponent(session.device)}?resume=${encodeURIComponent(session.id)}`);
+										navigate(resumeTarget.path);
 									}}
 									data-action="resume-in-workspace"
-									title={`Resume this session on ${session.device} in Workspace`}
+									title={resumeTarget.title}
 								>
 									<DropdownMenuIcon>
 										<Icon name="sparkle" size={13} />
@@ -200,20 +225,27 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 	const count = useQuery({ queryKey: ["deletion", "session", session.id], queryFn: () => api.sessionDeletion(session.id), gcTime: 0 });
 	const [busy, setBusy] = useState(false);
 	const [error, setError] = useState<string | null>(null);
+	const [cloudConflict, setCloudConflict] = useState<{ conversationId?: string; message: string } | null>(null);
 	const sessions = count.data?.deletedSessions;
 
 	const confirm = async () => {
 		setBusy(true);
 		setError(null);
+		setCloudConflict(null);
 		try {
 			await api.deleteSession(session.id);
 		} catch (cause) {
-			setError(cause instanceof Error ? cause.message : String(cause));
+			const activeCloud = extractCloudSessionActiveError(cause, session.cloudConversationId);
+			if (activeCloud) {
+				setCloudConflict(activeCloud);
+			} else {
+				setError(cause instanceof Error ? cause.message : String(cause));
+			}
 			setBusy(false);
 			return;
 		}
 		// Owner-first recursive delete succeeded; best-effort clean up the live agent on the origin node if connected.
-		if (runtime?.client && session.device && runtime.client.channel(session.device)) {
+		if (runtime?.client && session.device && !isCloudDevice(session.device) && runtime.client.channel(session.device)) {
 			await runtime.client.deleteAgent(session.device, session.id).catch(() => {});
 		}
 		// Every page refetches when it next shows; nothing refetches now, so the deleted session is not fetched again.
@@ -256,6 +288,19 @@ function DeleteSessionDialog({ session, onCancel }: { session: SessionSummary; o
 					</>
 				)}{" "}
 				<strong className="font-medium text-ink">It cannot be undone.</strong> A pi that is still running this session keeps working, but pika discards what it uploads, and deletes the sessions it starts later as they arrive.
+				{cloudConflict && (
+					<div role="alert" className="mt-2 rounded-[6px] border border-red/25 bg-red-soft px-3 py-2 text-[12px] text-red" data-cloud-session-active-error="">
+						<p>{cloudConflict.message}</p>
+						<Link
+							to={cloudConflict.conversationId ? `/workspace/cloud/${encodeURIComponent(cloudConflict.conversationId)}` : "/workspace/cloud"}
+							onClick={onCancel}
+							data-cloud-session-active-link=""
+							className="mt-1 inline-block font-medium text-ink underline decoration-ink/40 underline-offset-[3px] hover:decoration-ink"
+						>
+							Open Cloud Conversation
+						</Link>
+					</div>
+				)}
 				{error && (
 					<div role="alert" className="mt-2 text-red">
 						Could not delete it: {error}

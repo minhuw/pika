@@ -8,13 +8,14 @@ import { MessageDialog } from "../components/MessageDialog";
 import { BUTTON, Callout, cx, ErrorState, Pill, Skeleton, SkeletonLines } from "../components/ui";
 import { ContextButton, ContextDrawerProvider } from "../context/ContextDrawer";
 import { ApiError, useApi } from "../lib/api";
+import { isCloudDevice } from "../lib/devices";
 import { readLocal, writeLocal } from "../lib/storage";
 import { useOnlineSessions } from "../lib/relay";
 import type { OnlineSession, SessionTrace } from "../lib/types";
 import { ViewStateProvider } from "../lib/viewState";
 import { SessionSlotsContext, SessionViewContext, type SessionSlots } from "../session/context";
 import { isLive, useLiveUpdates } from "../session/live";
-import { HiddenBadge, SessionManageActions } from "../session/manage";
+import { CloudRuntimeBadge, HiddenBadge, SessionManageActions } from "../session/manage";
 import { InlineAgentChild, sessionContextFor } from "../session/subagents";
 import { TurnList } from "../session/TurnList";
 import type { OverviewItem } from "../trace/axis";
@@ -230,8 +231,9 @@ function SessionPage({ id }: { id: string }) {
 						>
 							{session.data.title || "Untitled session"}
 						</h1>
-						{(live || online || session.data.hidden) && (
+						{(live || online || session.data.hidden || isCloudDevice(session.data.device)) && (
 							<span className="mt-[3px] inline-flex shrink-0 gap-1.5 text-[12px] leading-5" data-title-badges="">
+								<CloudRuntimeBadge session={session.data} />
 								{live && (
 									<span data-live="">
 										<Pill tone="green">

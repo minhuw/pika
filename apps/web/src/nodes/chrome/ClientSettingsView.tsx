@@ -10,6 +10,7 @@ import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext } from "../../components/Layout";
 import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
+import { CloudMagpieSettingsSection, CloudMcpSettingsSection, CloudProvidersSettingsSection } from "../../components/settings/CloudSettingsSections";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
@@ -20,7 +21,7 @@ import { Input } from "../../components/ui-shadcn/input";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
-import { useHealth } from "../../lib/relay";
+import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
 import { KeysHelpContent } from "../KeysHelp";
 import type { Renderer } from "../renderer";
 import { errorMessage, SettingRow, SettingsDisclosure } from "../workspace/settingsPrimitives";
@@ -72,6 +73,7 @@ interface SearchEntry {
 	keywords: string;
 	desktopOnly?: boolean;
 	sessionsOnly?: boolean;
+	cloudOnly?: boolean;
 	expandDirectProviders?: boolean;
 	expandMagpieOverrides?: boolean;
 }
@@ -84,6 +86,9 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
 	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Fleet-wide synced gateway URL, API key, and per-node overrides", keywords: "magpie gateway api key vault sync override url", expandMagpieOverrides: true },
+	{ id: "cloud-magpie", section: "models", cloudOnly: true, title: "Cloud Magpie Gateway", description: "Origin-bound vault:magpie_cloud gateway for Cloud Conversations (zero node fallback)", keywords: "cloud magpie gateway api key vault origin conversations" },
+	{ id: "cloud-providers", section: "models", cloudOnly: true, title: "Direct Cloud Providers", description: "Origin-bound direct HTTPS providers stored in vault:cloud_providers", keywords: "cloud providers direct anthropic openai google https" },
+	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
 	{ id: "direct-providers", section: "models", title: "Direct providers (per-node)", description: "Optional local OAuth or API-key logins stored per machine", keywords: "anthropic openai google oauth direct provider login", expandDirectProviders: true },
 	{ id: "nodes-fleet", section: "nodes", title: "Paired nodes", description: "Add, rename, revoke, read access, clients, diagnostics, clone", keywords: "devices machines fleet pair add node rename revoke read access diagnostics clone adopt" },
 	{ id: "shortcuts", section: "shortcuts", title: "Keyboard shortcuts", description: "Click-to-record workspace keybindings or edit JSON", keywords: "keys hotkeys keybindings shortcuts rebind json" },
@@ -676,6 +681,8 @@ export function ClientSettingsView({
 	const activeSection: ClientSettingsSection =
 		(section === "desktop" && !hasDesktopBridge) || (section === "sessions" && !showSessionsSection) ? "general" : section;
 
+	const health = useHealth();
+	const cloudEnabled = hasCloudConversationsFeature(health.data);
 	const searchResults = useMemo(() => {
 		const q = searchQuery.trim().toLowerCase();
 		if (!q) return [];
@@ -683,9 +690,10 @@ export function ClientSettingsView({
 			(e) =>
 				(!e.desktopOnly || hasDesktopBridge) &&
 				(!e.sessionsOnly || showSessionsSection) &&
+				(!e.cloudOnly || cloudEnabled) &&
 				`${e.title} ${e.description} ${e.keywords}`.toLowerCase().includes(q),
 		);
-	}, [hasDesktopBridge, searchQuery, showSessionsSection]);
+	}, [cloudEnabled, hasDesktopBridge, searchQuery, showSessionsSection]);
 
 	useEffect(() => {
 		rootRef.current?.focus({ preventScroll: true });
@@ -937,6 +945,13 @@ export function ClientSettingsView({
 									<div className="space-y-8" data-client-settings-panel="models">
 										<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
 										<MagpieSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} defaultOverridesOpen={magpieOverridesOpen} />
+										{cloudEnabled && (
+											<>
+												<CloudMagpieSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />
+												<CloudProvidersSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />
+												<CloudMcpSettingsSection onFeedback={showFeedback} />
+											</>
+										)}
 										<DirectProvidersSection workspace={workspace} defaultOpen={directProvidersOpen} initialNodeId={initialDirectProvidersNodeId} onFeedback={showFeedback} />
 									</div>
 								) : activeSection === "nodes" ? (

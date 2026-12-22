@@ -178,6 +178,8 @@ export interface SessionSummary {
 	hidden?: boolean;
 	/** Owner views only: the hidden session that hides this one; its own id when it is hidden itself. */
 	hiddenBy?: string;
+	/** RFC-010: active/sealed Cloud Conversation ID backing this archived cloud session (owner views only). */
+	cloudConversationId?: string;
 }
 
 export type ChildSession = SessionSummary & { parentToolCallId?: string };
@@ -575,12 +577,17 @@ export interface BrowserSession {
 	current: boolean;
 }
 
+/** RFC-010 granular sub-capabilities advertised by `/api/health` alongside `features: ["cloud_conversations"]`. */
+export type CloudCapability = "messages" | "sse" | "memory" | "web" | "images" | "drain" | (string & {});
+
 /** `GET {base}/api/health`. */
 export interface Health {
 	ok: boolean;
 	version: string;
 	basePath: string;
 	features: string[];
+	/** RFC-010 granular Cloud Conversations sub-capabilities (absent on N-1 servers). */
+	cloudCapabilities?: CloudCapability[];
 	/** The commit the server was built from, 7 hex digits; optional for local/dev builds without git metadata. */
 	revision?: string;
 }

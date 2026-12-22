@@ -119,10 +119,41 @@ describe("routing frames", () => {
 			{ type: "bot_webhook", delivery: { id: "d1" } },
 		]);
 		expectParsed(parseServerToClient, [
+			{ type: "nodes", items: [] },
 			{ type: "nodes", items: [{ id: "n1", name: "node01", online: true }] },
 			{ type: "refused", ref: "r1", code: "node_offline" },
+			{ type: "refused", ref: "r2", code: "unknown_node" },
+			{ type: "refused", ref: "r3", code: "nodes_disabled" },
 			{ type: "close", channel: "c1", code: "node_offline" },
-		], []);
+			{ type: "close", channel: "c2", code: "nodes_disabled" },
+			{ type: "cloud_conv_status", conversationId: "cc_0123456789abcdefABCDEF", status: "running" },
+			{ type: "cloud_conv_status", conversationId: "cc_0123456789abcdefABCDEF", status: "idle", archiveState: "ok", updatedAt: now },
+		], [
+			{ type: "refused", code: "unknown_node" },
+			{ type: "close", code: "nodes_disabled" },
+			{ type: "cloud_conv_status", status: "running" },
+			{ type: "cloud_conv_status", conversationId: "cc_1", status: "" },
+			{ type: "cloud_conv_status", conversationId: "../bad", status: "idle" },
+			{ type: "cloud_conv_status", conversationId: "cc_1", status: "idle", updatedAt: -1 },
+		]);
+		expect(parseServerToClient({
+			type: "cloud_conv_status",
+			conversationId: "cc_0123456789abcdefABCDEF",
+			status: "paused",
+			archiveState: "desynced",
+			updatedAt: now,
+			futureField: "ignored",
+		})).toEqual({
+			ok: true,
+			message: {
+				type: "cloud_conv_status",
+				conversationId: "cc_0123456789abcdefABCDEF",
+				status: "paused",
+				archiveState: "desynced",
+				updatedAt: now,
+			},
+		});
+		expect(parseServerToClient({ type: "nodes", items: [], extraMeta: 42 })).toEqual({ ok: true, message: { type: "nodes", items: [] } });
 		expect(parseServerToClient({ type: "close", channel: "c1", code: 1001 })).toMatchObject({ ok: false, reason: "invalid", type: "close" });
 		expect(parseClientToServer({ type: "open", ref: "r1", node: "n1" }).ok).toBe(true);
 	});

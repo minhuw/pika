@@ -368,10 +368,16 @@ export class PikaApi {
 	}
 
 	private async fetchJson<T>(url: string, path: string, init?: RequestInit): Promise<T> {
+		const response = await this.fetchChecked(url, path, init, "application/json");
+		const text = await response.text();
+		return (text ? JSON.parse(text) : undefined) as T;
+	}
+
+	private async fetchChecked(url: string, path: string, init?: RequestInit, defaultAccept = "application/json"): Promise<Response> {
 		const desktop = this.desktopMode || (typeof window !== "undefined" && Boolean(window.electronAPI));
 		const reqId = !this.publicView && path !== "health" ? generatePikaReqId() : undefined;
 		const headers: Record<string, string> = {
-			Accept: "application/json",
+			Accept: defaultAccept,
 			...(reqId ? { "X-Pika-Req-Id": reqId } : {}),
 		};
 		if (init?.headers) {
@@ -407,8 +413,15 @@ export class PikaApi {
 					: undefined;
 			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId);
 		}
-		const text = await response.text();
-		return (text ? JSON.parse(text) : undefined) as T;
+		return response;
+	}
+
+	/**
+	 * Raw owner API fetch (for streaming SSE, NDJSON exports with custom response headers, or requests carrying
+	 * custom headers like `Idempotency-Key`), preserving `PikaApi`'s auth, credentials, req-id, and `ApiError` handling.
+	 */
+	fetchRaw(path: string, params: Params = {}, init?: RequestInit, defaultAccept = "application/json"): Promise<Response> {
+		return this.fetchChecked(this.url(path, params), path, init, defaultAccept);
 	}
 
 	/** A state-changing call: DELETE, or POST, PUT, or PATCH with a JSON body (the server rejects form posts). */

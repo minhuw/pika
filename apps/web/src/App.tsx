@@ -10,7 +10,7 @@ import { Skeleton, SkeletonLines } from "./components/ui";
 import { PortalContainer } from "./components/ui-shadcn/portal";
 import { ApiContext, ApiError, PikaApi } from "./lib/api";
 import { DesktopContext, desktopConfigChanged, getDesktopBridge, parseApiBaseMeta, setApiBaseMeta, syncDesktopMeta, useDesktop as useDesktopState, type DesktopConfig, type DesktopState } from "./lib/desktop";
-import { useHealth } from "./lib/relay";
+import { hasWorkspaceFeature, useHealth } from "./lib/relay";
 import { isDashboardPath, isWorkspacePath, WorkspaceModeContext, type WorkspaceModeState } from "./lib/workspaceMode";
 import { LoginPage } from "./pages/Login";
 import { NotFoundPage } from "./pages/NotFound";
@@ -121,10 +121,10 @@ export function createQueryClient(): QueryClient {
 
 function WorkspaceModeHealth({ onNodes }: { onNodes: (enabled: boolean) => void }) {
 	const health = useHealth();
-	const nodes = Boolean(health.data?.features?.includes("nodes"));
+	const workspaceEnabled = hasWorkspaceFeature(health.data);
 	useEffect(() => {
-		onNodes(nodes);
-	}, [nodes, onNodes]);
+		onNodes(workspaceEnabled);
+	}, [workspaceEnabled, onNodes]);
 	return null;
 }
 
@@ -298,6 +298,7 @@ export function AppRoutes() {
 					<Route path="workspace/active" element={<WorkspaceRoute />} />
 					<Route path="workspace/chatrooms" element={<WorkspaceRoute />} />
 					<Route path="workspace/chatrooms/:room" element={<WorkspaceRoute />} />
+					<Route path="workspace/cloud/:conversationId?" element={<WorkspaceRoute />} />
 					<Route path="workspace/:node?/:terminal?" element={<WorkspaceRoute />} />
 					{/* Full-viewport unified Settings shell (shared with Workspace ClientSettingsView, no Dashboard masthead). */}
 					<Route path="settings" element={<Suspense fallback={<WorkspaceLoading />}><SettingsPage /></Suspense>} />

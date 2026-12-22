@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
 import { type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
+import { invalidateHealthCache } from "../lib/relay";
 import { Icon } from "./icons";
 import { Callout, cx, ErrorState, Pill, SkeletonLines } from "./ui";
 import { Button } from "./ui-shadcn/button";
@@ -192,6 +193,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 			} else {
 				setNotice(message);
 			}
+			void invalidateHealthCache(queryClient);
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -213,6 +215,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 			} else {
 				setNotice(message);
 			}
+			void invalidateHealthCache(queryClient);
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -662,3 +665,5 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 		</section>
 	);
 }
+
+export { CloudMagpieSettingsSection } from "./settings/CloudSettingsSections";

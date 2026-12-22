@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useState } from "react";
+import type { CloudConversationsController } from "../../cloud/useCloudConversations";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
@@ -56,6 +57,9 @@ export interface WorkspaceSidebarProps {
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
+	cloudCtrl: CloudConversationsController;
+	conversationRuntime: "cloud" | "node";
+	onConversationRuntimeChange: (runtime: "cloud" | "node") => void;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
 	onRoot: (next: string) => void;
 	onOpenChange: (change: Change) => void;
@@ -116,20 +120,46 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 				) : domain === "conversations" ? (
 					<ConversationsSidebar
 						nodes={props.snapshot.nodes}
-						{...(props.agentCtrl.activeConversation ? { selectedKey: props.agentCtrl.activeConversation.key } : {})}
-						isDraft={props.agentCtrl.conversationDraft}
+						{...(props.conversationRuntime === "node" && props.agentCtrl.activeConversation
+							? { selectedKey: props.agentCtrl.activeConversation.key }
+							: {})}
+						isDraft={props.conversationRuntime === "node" && props.agentCtrl.conversationDraft}
 						darwinDesktop={props.darwinDesktop}
 						onSelect={(key) => {
+							props.onConversationRuntimeChange("node");
 							props.agentCtrl.setConversationDraft(false);
 							props.agentCtrl.setSelectedConversationKey(key);
 						}}
-						onNewConversation={() => props.agentCtrl.setConversationDraft(true)}
+						onNewConversation={() => {
+							props.onConversationRuntimeChange("node");
+							props.agentCtrl.setConversationDraft(true);
+						}}
 						onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
 						onTogglePin={props.agentCtrl.toggleConversationPin}
 						onArchive={props.agentCtrl.archiveConversation}
 						onDelete={props.agentCtrl.deleteConversation}
 						onCollapse={collapseSidebar}
 						commands={shell.commands}
+						cloudEnabled={props.cloudCtrl.enabled}
+						cloudDrainMode={props.cloudCtrl.drainMode}
+						cloudConversations={props.cloudCtrl.conversations}
+						{...(props.conversationRuntime === "cloud" && props.cloudCtrl.selectedId
+							? { selectedCloudId: props.cloudCtrl.selectedId }
+							: {})}
+						isCloudDraft={props.conversationRuntime === "cloud" && props.cloudCtrl.draftMode}
+						onSelectCloud={(id) => {
+							props.onConversationRuntimeChange("cloud");
+							props.cloudCtrl.selectConversation(id);
+						}}
+						onNewCloudConversation={() => {
+							props.onConversationRuntimeChange("cloud");
+							props.cloudCtrl.startNewDraft();
+						}}
+						onToggleCloudPin={(conv) => void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
+						onArchiveCloud={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: true })}
+						onDeleteCloud={(conv) => void props.cloudCtrl.deleteConversation(conv)}
+						onRepairCloudArchive={(conv) => void props.cloudCtrl.repairArchive(conv.id)}
+						onExportCloud={(conv) => void props.cloudCtrl.exportConversation(conv.id)}
 					/>
 				) : domain === "bots" ? (
 					<BotsSidebar

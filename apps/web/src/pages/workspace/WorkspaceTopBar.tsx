@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { type CloudConversationsController, cloudConversationTitle } from "../../cloud/useCloudConversations";
 import { cx } from "../../components/ui";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../components/ui-shadcn/dropdown-menu";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
@@ -107,6 +108,8 @@ export interface WorkspaceTopBarProps {
 	resolvedBoundAgentId: string | undefined;
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
+	cloudCtrl: CloudConversationsController;
+	conversationRuntime: "cloud" | "node";
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	openBrowserTab: (node: string, agentId: string) => void;
 	openDesktopTab: (node: string) => void;
@@ -145,6 +148,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		resolvedBoundAgentId,
 		surfaces,
 		agentCtrl,
+		cloudCtrl,
+		conversationRuntime,
 		terminalCtrl,
 		openBrowserTab,
 		openDesktopTab,
@@ -164,9 +169,13 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 					: domain === "bots"
 						? "Bots"
 						: domain === "conversations"
-						? activeConversation
-							? agentLabel(activeConversation.agent)
-							: "Conversations"
+							? conversationRuntime === "cloud" && cloudCtrl.enabled
+								? cloudCtrl.activeDetail && !cloudCtrl.draftMode
+									? cloudConversationTitle(cloudCtrl.activeDetail)
+									: "Cloud Conversations"
+								: activeConversation
+									? agentLabel(activeConversation.agent)
+									: "Conversations"
 						: activeAgentInfo
 							? agentLabel(activeAgentInfo)
 							: activeWorkspaceTab?.kind === "draft"

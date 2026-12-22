@@ -1,4 +1,5 @@
-import { parseJson, parseServerToClient, timing, type Body, type ClientToServer, type NodeInfo, type TransportVersion } from "./contract";
+import { CLOUD_NODE_ID } from "../lib/devices";
+import { parseJson, parseServerToClient, timing, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
 
 /** The part of a browser `WebSocket` the node socket uses; tests pass an in-memory one. */
 export interface WebSocketLike {
@@ -69,6 +70,7 @@ export class NodeSocket {
 	#nodes: NodeInfo[] = [];
 	#nodesReceived = false;
 	#listeners = new Set<() => void>();
+	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
 	#opening = new Map<string, { resolve: (route: ChannelRoute) => void; reject: (error: Error) => void }>();
 	#routes = new Map<string, ChannelRoute>();
 	#refs = 0;
@@ -127,6 +129,12 @@ export class NodeSocket {
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Subscribes to RFC-010 `cloud_conv_status` WS wakeup notifications (works in both `NodeBrowser` and zero-node `CloudBrowser` mode). */
+	onCloudConvStatus(listener: (event: CloudConvStatus) => void): () => void {
+		this.#cloudStatusListeners.add(listener);
+		return () => this.#cloudStatusListeners.delete(listener);
 	}
 
 	/** Asks the server for a channel to `node`; rejects with `OpenRefused`. */
@@ -283,9 +291,13 @@ export class NodeSocket {
 				this.#startV2Ping(frame.limits.heartbeatSeconds);
 				return;
 			case "nodes":
-				this.#nodes = frame.items;
+				// RFC-010 invariant: keep reserved `"__cloud__"` strictly out of the physical node list.
+				this.#nodes = frame.items.filter((item) => item.id !== CLOUD_NODE_ID);
 				this.#nodesReceived = true;
 				this.#emit();
+				return;
+			case "cloud_conv_status":
+				for (const listener of this.#cloudStatusListeners) listener(frame);
 				return;
 			case "pong":
 				return;

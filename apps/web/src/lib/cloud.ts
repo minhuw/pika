@@ -1,0 +1,1133 @@
+import {
+	type AgentRunState,
+	type AgentThinkingLevel,
+	normalizeAgentLanguage,
+	type ServiceTier,
+} from "@pika/protocol";
+import type { HarnessModelOption, HarnessModelProvider } from "../nodes/workspace/modelPreferences";
+import { ApiError, apiErrorCode, type PikaApi } from "./api";
+import { CLOUD_NODE_ID } from "./devices";
+
+export { CLOUD_NODE_ID };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Domain types & enum parity (RFC-010 §4.1.1, §4.1.4, §4.3, §4.4)
+
+export type CloudLifecycleState = "initializing" | "active" | "sealed" | "deleting";
+export type CloudRepairState = "none" | "pending";
+export type CloudDataAccessMode = "unrestricted" | "private_memory" | "external_tools";
+export type CloudConversationStatus = "idle" | "running" | "queued" | "paused" | "interrupted" | "error";
+export type CloudArchiveState = "ok" | "pending" | "paused" | "desynced";
+
+export interface CloudConversationTools {
+	memory: boolean;
+	web: boolean;
+	mcp: boolean;
+	browser?: boolean;
+}
+
+export const DEFAULT_CLOUD_TOOLS: Readonly<CloudConversationTools> = {
+	memory: true,
+	web: false,
+	mcp: false,
+	browser: false,
+};
+
+export interface CloudConversationUsage {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	totalTokens?: number;
+	costUsd?: number;
+}
+
+export interface CloudConversationSummary {
+	id: string;
+	lifecycleState: CloudLifecycleState;
+	configRevision?: number;
+	archiveEpoch?: number;
+	repairState?: CloudRepairState;
+	sealedEntryId?: number | null;
+	sealedEntryCount?: number | null;
+	sealedInboxCount?: number | null;
+	sealedSha256?: string | null;
+	dataAccessMode: CloudDataAccessMode;
+	name?: string | null;
+	nameSource?: "auto" | "owner";
+	provider?: string | null;
+	model?: string | null;
+	thinking?: AgentThinkingLevel | null;
+	serviceTier?: ServiceTier | null;
+	language?: string | null;
+	tools: CloudConversationTools;
+	sessionId: string;
+	pinned: boolean;
+	archived: boolean;
+	status: CloudConversationStatus;
+	lastError?: string | null;
+	archiveState: CloudArchiveState;
+	createdAt: number;
+	updatedAt: number;
+	lastTurnAt?: number | null;
+}
+
+export interface CloudConversationDetail extends CloudConversationSummary {
+	usage?: CloudConversationUsage;
+	contextUsage?: {
+		tokens: number;
+		contextWindow: number;
+		percent: number;
+	};
+	pendingInboxCount?: number;
+}
+
+export interface CloudConversationsPage {
+	items: CloudConversationSummary[];
+	nextCursor?: string | null;
+}
+
+export interface CreateCloudConversationRequest {
+	name?: string;
+	provider?: string;
+	model?: string;
+	thinking?: AgentThinkingLevel;
+	serviceTier?: ServiceTier;
+	language?: string;
+	tools?: Partial<CloudConversationTools>;
+}
+
+export interface PatchCloudConversationRequest {
+	name?: string | null;
+	provider?: string;
+	model?: string;
+	thinking?: AgentThinkingLevel;
+	serviceTier?: ServiceTier;
+	language?: string | null;
+	tools?: Partial<CloudConversationTools>;
+	pinned?: boolean;
+	archived?: boolean;
+}
+
+export interface CloudImageAttachment {
+	type: "image";
+	data: string;
+	mimeType: "image/png" | "image/jpeg" | "image/webp";
+}
+
+export interface CloudMessageEntry {
+	id: number;
+	entryId?: string;
+	type: string;
+	timestamp?: string | number;
+	role?: "user" | "assistant" | "toolResult" | "system" | "custom" | (string & {});
+	message?: Record<string, unknown>;
+	summary?: string;
+	customType?: string;
+	content?: unknown;
+	raw?: Record<string, unknown>;
+}
+
+export interface CloudMessagesPage {
+	items: CloudMessageEntry[];
+	nextBeforeEntry?: number | null;
+	nextAfterEntry?: number | null;
+	hasMoreBefore?: boolean;
+	hasMoreAfter?: boolean;
+}
+
+export type CloudDeliveryMode = "prompt" | "steer" | "follow_up";
+
+export interface SendCloudMessageRequest {
+	requestId: string;
+	message: string;
+	delivery?: CloudDeliveryMode;
+	images?: CloudImageAttachment[];
+}
+
+export interface SendCloudMessageResult {
+	accepted: boolean;
+	submissionId?: string;
+	requestId: string;
+	status?: CloudConversationStatus;
+}
+
+export type CloudCommandRequest =
+	| { type: "abort" }
+	| { type: "compact"; customInstructions?: string }
+	| { type: "continue" };
+
+export interface CloudCommandResult {
+	ok: boolean;
+	status?: CloudConversationStatus;
+}
+
+export interface CloudSealResult {
+	id: string;
+	lifecycleState: "sealed";
+	sealedEntryId: number;
+	sealedEntryCount: number;
+	sealedInboxCount: number;
+	sealedSha256: string;
+}
+
+export interface CloudExportResult {
+	ndjson: string;
+	sealedEntryId: number | null;
+	count: number | null;
+	sha256: string | null;
+	incomplete: boolean;
+}
+
+export interface CloudArchiveRepairResult {
+	id: string;
+	sessionId: string;
+	archiveEpoch: number;
+	repairState: CloudRepairState;
+	archiveState?: CloudArchiveState;
+}
+
+// Settings DTOs (RFC-010 §4.1.4, §4.4.2)
+
+export interface CloudMagpieSettingsResponse {
+	vaultConfigured: boolean;
+	configured: boolean;
+	revision: number;
+	baseUrl: string | null;
+	hasApiKey: boolean;
+	keyHint: string | null;
+	updatedAt: number | null;
+}
+
+export interface PutCloudMagpieSettingsRequest {
+	baseUrl: string;
+	apiKey?: string;
+}
+
+export interface CloudProviderConfigView {
+	id: string;
+	name?: string;
+	api?: string;
+	baseUrl: string;
+	hasApiKey: boolean;
+	keyHint: string | null;
+	enabled: boolean;
+	updatedAt?: number | null;
+}
+
+export interface CloudProviderConfigInput {
+	id: string;
+	name?: string;
+	api?: string;
+	baseUrl: string;
+	apiKey?: string;
+	enabled?: boolean;
+}
+
+export interface CloudProvidersSettingsResponse {
+	vaultConfigured: boolean;
+	revision: number;
+	updatedAt: number | null;
+	providers: CloudProviderConfigView[];
+}
+
+export interface PutCloudProvidersSettingsRequest {
+	providers: CloudProviderConfigInput[];
+}
+
+export interface CloudMcpServerView {
+	id: string;
+	name: string;
+	url: string;
+	hasAuthToken: boolean;
+	tokenHint: string | null;
+	enabled: boolean;
+	allowedTools?: string[];
+	updatedAt?: number | null;
+}
+
+export interface CloudMcpServerInput {
+	id: string;
+	name: string;
+	url: string;
+	authToken?: string;
+	clearAuthToken?: boolean;
+	enabled?: boolean;
+	allowedTools?: string[];
+}
+
+export interface CloudMcpSettingsResponse {
+	vaultConfigured: boolean;
+	revision: number;
+	updatedAt: number | null;
+	servers: CloudMcpServerView[];
+}
+
+export interface PutCloudMcpSettingsRequest {
+	servers: CloudMcpServerInput[];
+}
+
+export interface CloudModelInfo extends HarnessModelOption {
+	provider: string;
+	api?: string;
+}
+
+export interface CloudModelsResponse {
+	providers: HarnessModelProvider[];
+	models: CloudModelInfo[];
+	updatedAt?: number | null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Validation, encoding, & status helpers
+
+const REQUEST_ID_RE = /^[\x21-\x7E]{1,128}$/;
+const RESERVED_REQUEST_ID_PREFIXES = ["resume:", "compaction:"] as const;
+const MAX_CLOUD_MCP_SERVERS = 16;
+
+export const CLOUD_MCP_MAX_SERVERS = MAX_CLOUD_MCP_SERVERS;
+
+/** Maps Cloud conversation status to existing Workbench `AgentRunState` (`error` and `paused` -> `interrupted` per RFC-010 §4.1.1). */
+export function mapCloudStatusToAgentRunState(status: CloudConversationStatus): AgentRunState {
+	switch (status) {
+		case "running":
+			return "running";
+		case "queued":
+			return "queued";
+		case "paused":
+		case "interrupted":
+		case "error":
+			return "interrupted";
+		default:
+			return "idle";
+	}
+}
+
+/** Ensures strings contain no lone UTF-16 surrogates prior to JSON serialization or hashing (RFC-010 §4.2.2). */
+export function toWellFormedString(value: string): string {
+	const candidate = value as string & { toWellFormed?: () => string };
+	if (typeof candidate.toWellFormed === "function") return candidate.toWellFormed();
+	return value.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
+export function isValidCloudRequestId(value: string): boolean {
+	if (!REQUEST_ID_RE.test(value)) return false;
+	return !RESERVED_REQUEST_ID_PREFIXES.some((prefix) => value.startsWith(prefix));
+}
+
+function randomBase64UrlToken(byteCount = 16): string {
+	const bytes = new Uint8Array(byteCount);
+	if (typeof globalThis.crypto?.getRandomValues === "function") {
+		globalThis.crypto.getRandomValues(bytes);
+	} else {
+		for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+	}
+	let binary = "";
+	for (const b of bytes) binary += String.fromCharCode(b);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function generateCloudRequestId(): string {
+	return `req_${randomBase64UrlToken(16)}`;
+}
+
+export function generateIdempotencyKey(): string {
+	return `idem_${randomBase64UrlToken(16)}`;
+}
+
+function isIpv4OrNumericHost(host: string): boolean {
+	if (/^\d+(?:\.\d+){0,3}$/.test(host)) return true;
+	if (/^0x[0-9a-f]+$/i.test(host)) return true;
+	const parts = host.split(".");
+	if (parts.length === 4 && parts.every((p) => /^(?:0x[0-9a-f]+|0[0-7]*|\d+)$/i.test(p))) return true;
+	return false;
+}
+
+/**
+ * Strict RFC-010 HTTPS public origin validator for `vault:magpie_cloud`, `vault:cloud_providers`, and `vault:cloud_mcp`.
+ * Rejects `http://`, embedded credentials, IP literals, loopback, `.local`/`.internal`, and single-label hosts.
+ */
+export function validateCloudHttpsOrigin(
+	raw: string,
+	options?: { allowPath?: boolean },
+): { ok: true; normalized: string; origin: string } | { ok: false; error: string } {
+	const trimmed = raw.trim();
+	if (!trimmed) return { ok: false, error: "URL is required." };
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return { ok: false, error: "Enter a valid https:// URL." };
+	}
+	if (parsed.protocol !== "https:") {
+		return { ok: false, error: "Cloud URLs must use https://." };
+	}
+	if (parsed.username || parsed.password) {
+		return { ok: false, error: "Cloud URLs must not embed credentials." };
+	}
+	if (parsed.search || parsed.hash) {
+		return { ok: false, error: "Cloud URLs must not contain query parameters or fragments." };
+	}
+	const host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+	if (!host) return { ok: false, error: "Cloud URL must include a hostname." };
+	if (host.startsWith("[") || host.includes(":")) {
+		return { ok: false, error: "IP literal hosts are not allowed for Cloud URLs." };
+	}
+	if (isIpv4OrNumericHost(host)) {
+		return { ok: false, error: "IP address literals are not allowed for Cloud URLs." };
+	}
+	if (
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host.endsWith(".local") ||
+		host.endsWith(".internal") ||
+		!host.includes(".")
+	) {
+		return { ok: false, error: "Cloud URL must use a public HTTPS domain (no localhost, .local, .internal, or single-label hosts)." };
+	}
+	const cleanPath = parsed.pathname.replace(/\/+$/, "");
+	if (!options?.allowPath) {
+		if (cleanPath && cleanPath !== "/v1") {
+			return { ok: false, error: "Gateway URL must be an origin (optionally ending in /v1)." };
+		}
+		return { ok: true, normalized: parsed.origin, origin: parsed.origin };
+	}
+	const normalized = `${parsed.origin}${cleanPath || ""}`;
+	return { ok: true, normalized, origin: parsed.origin };
+}
+
+/** Extracts RFC-010 `409 cloud_session_active` conflict details from an Archive session or project deletion error. */
+export function extractCloudSessionActiveError(
+	cause: unknown,
+	fallbackConversationId?: string,
+): { conversationId?: string; message: string } | null {
+	if (!(cause instanceof ApiError) || cause.status !== 409) return null;
+	const body = cause.body && typeof cause.body === "object" ? (cause.body as Record<string, unknown>) : undefined;
+	const code = apiErrorCode(cause) ?? (typeof body?.code === "string" ? body.code : undefined);
+	if (code !== "cloud_session_active") return null;
+	const details = body?.details && typeof body.details === "object" ? (body.details as Record<string, unknown>) : undefined;
+	const fromDetails = typeof details?.conversationId === "string" && details.conversationId.trim() ? details.conversationId.trim() : undefined;
+	const fromTop = typeof body?.conversationId === "string" && body.conversationId.trim() ? body.conversationId.trim() : undefined;
+	const conversationId = fromDetails ?? fromTop ?? fallbackConversationId;
+	return {
+		...(conversationId ? { conversationId } : {}),
+		message: "This session belongs to an active Cloud Conversation. Delete or seal the Cloud Conversation from Workspace instead.",
+	};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Response normalizers (tolerant reader across Stage 2 / 3 / 4 & additive fields)
+
+function normalizeTools(raw: unknown): CloudConversationTools {
+	const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+	return {
+		memory: typeof rec.memory === "boolean" ? rec.memory : true,
+		web: typeof rec.web === "boolean" ? rec.web : false,
+		mcp: typeof rec.mcp === "boolean" ? rec.mcp : false,
+		browser: false,
+	};
+}
+
+function normalizeConversationSummary(raw: unknown): CloudConversationSummary {
+	const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+	const toolsRaw = rec.tools ?? (typeof rec.toolsJson === "string" ? safeJsonParse(rec.toolsJson) : undefined);
+	return {
+		id: String(rec.id ?? ""),
+		lifecycleState: (typeof rec.lifecycleState === "string" ? rec.lifecycleState : "active") as CloudLifecycleState,
+		...(typeof rec.configRevision === "number" ? { configRevision: rec.configRevision } : {}),
+		...(typeof rec.archiveEpoch === "number" ? { archiveEpoch: rec.archiveEpoch } : {}),
+		...(typeof rec.repairState === "string" ? { repairState: rec.repairState as CloudRepairState } : {}),
+		...(rec.sealedEntryId !== undefined ? { sealedEntryId: rec.sealedEntryId as number | null } : {}),
+		...(rec.sealedEntryCount !== undefined ? { sealedEntryCount: rec.sealedEntryCount as number | null } : {}),
+		...(rec.sealedInboxCount !== undefined ? { sealedInboxCount: rec.sealedInboxCount as number | null } : {}),
+		...(rec.sealedSha256 !== undefined ? { sealedSha256: rec.sealedSha256 as string | null } : {}),
+		dataAccessMode: (typeof rec.dataAccessMode === "string" ? rec.dataAccessMode : "unrestricted") as CloudDataAccessMode,
+		name: typeof rec.name === "string" ? rec.name : null,
+		...(rec.nameSource === "auto" || rec.nameSource === "owner" ? { nameSource: rec.nameSource } : {}),
+		provider: typeof rec.provider === "string" ? rec.provider : null,
+		model: typeof rec.model === "string" ? rec.model : null,
+		thinking: (typeof rec.thinking === "string" ? rec.thinking : null) as AgentThinkingLevel | null,
+		serviceTier: (typeof rec.serviceTier === "string" ? rec.serviceTier : null) as ServiceTier | null,
+		language: typeof rec.language === "string" ? rec.language : null,
+		tools: normalizeTools(toolsRaw),
+		sessionId: String(rec.sessionId ?? ""),
+		pinned: Boolean(rec.pinned),
+		archived: Boolean(rec.archived),
+		status: (typeof rec.status === "string" ? rec.status : "idle") as CloudConversationStatus,
+		lastError: typeof rec.lastError === "string" ? rec.lastError : null,
+		archiveState: (typeof rec.archiveState === "string" ? rec.archiveState : "ok") as CloudArchiveState,
+		createdAt: typeof rec.createdAt === "number" ? rec.createdAt : Date.now(),
+		updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
+		lastTurnAt: typeof rec.lastTurnAt === "number" ? rec.lastTurnAt : null,
+	};
+}
+
+function normalizeConversationDetail(raw: unknown): CloudConversationDetail {
+	const wrapped = raw && typeof raw === "object" && "conversation" in (raw as Record<string, unknown>)
+		? ((raw as Record<string, unknown>).conversation as Record<string, unknown>)
+		: (raw as Record<string, unknown>);
+	const top = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+	const base = normalizeConversationSummary(wrapped);
+	const usage = (wrapped?.usage ?? top.usage) as CloudConversationUsage | undefined;
+	const contextUsage = (wrapped?.contextUsage ?? top.contextUsage) as CloudConversationDetail["contextUsage"];
+	const pendingInboxCount =
+		typeof wrapped?.pendingInboxCount === "number"
+			? wrapped.pendingInboxCount
+			: typeof top.pendingInboxCount === "number"
+				? top.pendingInboxCount
+				: undefined;
+	return {
+		...base,
+		...(usage ? { usage } : {}),
+		...(contextUsage ? { contextUsage } : {}),
+		...(pendingInboxCount !== undefined ? { pendingInboxCount } : {}),
+	};
+}
+
+function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
+	const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+	if (Array.isArray(rec.providers)) {
+		const providers: HarnessModelProvider[] = [];
+		const models: CloudModelInfo[] = [];
+		for (const item of rec.providers) {
+			if (!item || typeof item !== "object") continue;
+			const p = item as Record<string, unknown>;
+			const providerId = String(p.providerId ?? p.id ?? "magpie");
+			const name = String(p.name ?? providerId);
+			const rawModels = Array.isArray(p.models) ? p.models : [];
+			const mapped: HarnessModelOption[] = [];
+			for (const m of rawModels) {
+				if (!m || typeof m !== "object") continue;
+				const mr = m as Record<string, unknown>;
+				const id = String(mr.id ?? "");
+				if (!id) continue;
+				const opt: HarnessModelOption = {
+					id,
+					...(typeof mr.name === "string" ? { name: mr.name } : {}),
+					...(typeof mr.reasoning === "boolean" ? { reasoning: mr.reasoning } : {}),
+					...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
+					...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
+				};
+				mapped.push(opt);
+				models.push({ ...opt, provider: providerId, ...(typeof mr.api === "string" ? { api: mr.api } : {}) });
+			}
+			providers.push({
+				providerId,
+				name,
+				configured: typeof p.configured === "boolean" ? p.configured : mapped.length > 0,
+				models: mapped,
+			});
+		}
+		return { providers, models, ...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}) };
+	}
+
+	const rawList = Array.isArray(rec.models) ? rec.models : Array.isArray(rec.data) ? rec.data : [];
+	const byProvider = new Map<string, HarnessModelOption[]>();
+	const models: CloudModelInfo[] = [];
+	for (const m of rawList) {
+		if (!m || typeof m !== "object") continue;
+		const mr = m as Record<string, unknown>;
+		const id = String(mr.id ?? "");
+		if (!id) continue;
+		const provider = typeof mr.provider === "string" && mr.provider.trim() ? mr.provider.trim() : "magpie";
+		const opt: HarnessModelOption = {
+			id,
+			...(typeof mr.name === "string" ? { name: mr.name } : {}),
+			...(typeof mr.reasoning === "boolean" ? { reasoning: mr.reasoning } : {}),
+			...(typeof mr.contextWindow === "number" ? { contextWindow: mr.contextWindow } : {}),
+			...(mr.cost && typeof mr.cost === "object" ? { cost: mr.cost as HarnessModelOption["cost"] } : {}),
+		};
+		const list = byProvider.get(provider) ?? [];
+		list.push(opt);
+		byProvider.set(provider, list);
+		models.push({ ...opt, provider, ...(typeof mr.api === "string" ? { api: mr.api } : {}) });
+	}
+	const providers: HarnessModelProvider[] = [...byProvider.entries()].map(([providerId, list]) => ({
+		providerId,
+		name: providerId === "magpie" ? "Cloud Magpie" : providerId,
+		configured: true,
+		models: list,
+	}));
+	return { providers, models, ...(typeof rec.updatedAt === "number" ? { updatedAt: rec.updatedAt } : {}) };
+}
+
+function safeJsonParse(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+}
+
+function parseOptionalHeaderInt(header: string | null): number | null {
+	if (header === null || header.trim() === "") return null;
+	const n = Number(header.trim());
+	return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// SSE + Bounded Polling Subscription (RFC-010 §4.3.1–4.3.2)
+
+export interface CloudSseEvent {
+	event: string;
+	id?: string;
+	data: unknown;
+	rawData: string;
+}
+
+export type CloudTransportMode = "sse" | "polling" | "dormant" | "closed";
+
+export interface SubscribeCloudEventsOptions {
+	/** Whether `/api/health` advertises `"sse"`. When false, uses bounded polling fallback. */
+	sseSupported: boolean;
+	/** Initial last-known entry ID so `/events?afterEntry=<n>` or polling only fetches newer entries. */
+	getAfterEntry: () => number | undefined;
+	/** Whether the conversation is currently active/running (determines polling cadence). */
+	isActiveRun: () => boolean;
+	/** Called for every parsed SSE event (`snapshot`, `message_update`, `turn_end`, etc.). */
+	onEvent: (event: CloudSseEvent) => void;
+	/** Called when `event: resync_required`, `snapshotTruncated: true`, polling tick, or focus/reconnect catch-up needs HTTP rehydration. */
+	onResync: (reason: "resync_required" | "snapshot_truncated" | "poll" | "wake") => Promise<void> | void;
+	/** Called when the transport mode changes (`sse`, `polling`, `dormant`, `closed`). */
+	onModeChange?: (mode: CloudTransportMode) => void;
+	/** Called on non-fatal stream errors (e.g. `404`/`503` degraded status). */
+	onError?: (error: unknown) => void;
+	/** Active polling interval when `"sse"` is absent (ms, default 2000). */
+	activePollMs?: number;
+	/** Idle polling interval when `"sse"` is absent (ms, default 10000). */
+	idlePollMs?: number;
+}
+
+export interface CloudEventSubscription {
+	/** Wakes a dormant `idle_close` SSE stream or triggers an immediate poll tick (e.g. on `cloud_conv_status` WS event or local submit). */
+	wake: (reason?: string) => void;
+	/** Stops SSE / polling and releases all timers & listeners. */
+	close: () => void;
+}
+
+/** Parses incremental SSE frames (`event:`, `data:`, `id:`) out of UTF-8 text chunks. */
+export function createSseParser(onFrame: (frame: CloudSseEvent) => void): { push: (chunk: string) => void; flush: () => void } {
+	let buffer = "";
+	let eventName = "message";
+	let eventId: string | undefined;
+	let dataLines: string[] = [];
+
+	const dispatch = () => {
+		if (dataLines.length === 0 && eventName === "message" && eventId === undefined) return;
+		const rawData = dataLines.join("\n");
+		const parsed = rawData ? safeJsonParse(rawData) : undefined;
+		onFrame({
+			event: eventName || "message",
+			...(eventId !== undefined ? { id: eventId } : {}),
+			data: parsed !== undefined ? parsed : rawData,
+			rawData,
+		});
+		eventName = "message";
+		eventId = undefined;
+		dataLines = [];
+	};
+
+	const processLine = (line: string) => {
+		if (line === "") {
+			dispatch();
+			return;
+		}
+		if (line.startsWith(":")) return;
+		const colon = line.indexOf(":");
+		const field = colon < 0 ? line : line.slice(0, colon);
+		const rawVal = colon < 0 ? "" : line.slice(colon + 1);
+		const value = rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal;
+		if (field === "event") eventName = value;
+		else if (field === "data") dataLines.push(value);
+		else if (field === "id" && !value.includes("\0")) eventId = value;
+	};
+
+	return {
+		push(chunk: string) {
+			buffer += chunk;
+			let start = 0;
+			for (let i = 0; i < buffer.length; i++) {
+				const ch = buffer.charCodeAt(i);
+				if (ch === 10 || ch === 13) {
+					processLine(buffer.slice(start, i));
+					if (ch === 13 && i + 1 < buffer.length && buffer.charCodeAt(i + 1) === 10) i++;
+					start = i + 1;
+				}
+			}
+			buffer = buffer.slice(start);
+		},
+		flush() {
+			if (buffer.length > 0) {
+				processLine(buffer);
+				buffer = "";
+			}
+			dispatch();
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// CloudApiClient
+
+export interface CloudApiClientOptions {
+	onDegradedStatus?: (error: ApiError) => void;
+}
+
+export class CloudApiClient {
+	constructor(
+		private readonly api: PikaApi,
+		private readonly options: CloudApiClientOptions = {},
+	) {}
+
+	private handleError(error: unknown): never {
+		if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
+			this.options.onDegradedStatus?.(error);
+		}
+		throw error;
+	}
+
+	private async requestJson<T>(
+		path: string,
+		params: Record<string, string | number | boolean | null | undefined> = {},
+		init?: RequestInit,
+	): Promise<T> {
+		try {
+			const response = await this.api.fetchRaw(path, params, init, "application/json");
+			const text = await response.text();
+			return (text ? JSON.parse(text) : undefined) as T;
+		} catch (error) {
+			this.handleError(error);
+		}
+	}
+
+	private sendJson<T>(
+		path: string,
+		method: "POST" | "PUT" | "PATCH" | "DELETE",
+		body?: unknown,
+		params: Record<string, string | number | boolean | null | undefined> = {},
+		extraHeaders?: Record<string, string>,
+	): Promise<T> {
+		if (method === "DELETE") {
+			return this.requestJson<T>(path, params, { method, ...(extraHeaders ? { headers: extraHeaders } : {}) });
+		}
+		return this.requestJson<T>(path, params, {
+			method,
+			headers: { "Content-Type": "application/json", ...extraHeaders },
+			body: JSON.stringify(body ?? {}),
+		});
+	}
+
+	// --- Settings: Origin-bound Cloud Magpie (`vault:magpie_cloud`) -----------------------------------------
+
+	getMagpieCloudSettings(): Promise<CloudMagpieSettingsResponse> {
+		return this.requestJson("settings/magpie-cloud");
+	}
+
+	saveMagpieCloudSettings(
+		body: PutCloudMagpieSettingsRequest,
+		context?: { currentBaseUrl?: string | null; hasExistingKey?: boolean },
+	): Promise<CloudMagpieSettingsResponse> {
+		const validated = validateCloudHttpsOrigin(body.baseUrl);
+		if (!validated.ok) return Promise.reject(new Error(validated.error));
+		const currentNorm = context?.currentBaseUrl ? validateCloudHttpsOrigin(context.currentBaseUrl) : null;
+		const originChanged = !currentNorm || !currentNorm.ok || currentNorm.origin !== validated.origin;
+		const trimmedKey = body.apiKey?.trim() ?? "";
+		if ((originChanged || !context?.hasExistingKey) && !trimmedKey) {
+			return Promise.reject(new Error("API key is required when configuring Cloud Magpie or changing its Base URL."));
+		}
+		const payload: PutCloudMagpieSettingsRequest = {
+			baseUrl: validated.normalized,
+			...(trimmedKey ? { apiKey: trimmedKey } : {}),
+		};
+		return this.sendJson("settings/magpie-cloud", "PUT", payload);
+	}
+
+	deleteMagpieCloudSettings(): Promise<CloudMagpieSettingsResponse> {
+		return this.sendJson("settings/magpie-cloud", "DELETE");
+	}
+
+	// --- Settings: Stage 4 Direct Cloud Providers (`vault:cloud_providers`) ----------------------------------
+
+	getCloudProvidersSettings(): Promise<CloudProvidersSettingsResponse> {
+		return this.requestJson("settings/cloud-providers");
+	}
+
+	saveCloudProvidersSettings(body: PutCloudProvidersSettingsRequest): Promise<CloudProvidersSettingsResponse> {
+		for (const p of body.providers) {
+			const validated = validateCloudHttpsOrigin(p.baseUrl);
+			if (!validated.ok) return Promise.reject(new Error(`${p.name || p.id}: ${validated.error}`));
+		}
+		return this.sendJson("settings/cloud-providers", "PUT", body);
+	}
+
+	deleteCloudProvidersSettings(): Promise<CloudProvidersSettingsResponse> {
+		return this.sendJson("settings/cloud-providers", "DELETE");
+	}
+
+	// --- Settings: Stage 4 Remote Cloud MCP Servers (`vault:cloud_mcp`) --------------------------------------
+
+	getCloudMcpSettings(): Promise<CloudMcpSettingsResponse> {
+		return this.requestJson("settings/cloud-mcp");
+	}
+
+	saveCloudMcpSettings(body: PutCloudMcpSettingsRequest): Promise<CloudMcpSettingsResponse> {
+		if (body.servers.length > MAX_CLOUD_MCP_SERVERS) {
+			return Promise.reject(new Error(`At most ${MAX_CLOUD_MCP_SERVERS} remote Cloud MCP servers are allowed.`));
+		}
+		for (const server of body.servers) {
+			const validated = validateCloudHttpsOrigin(server.url, { allowPath: true });
+			if (!validated.ok) return Promise.reject(new Error(`${server.name || server.id}: ${validated.error}`));
+		}
+		return this.sendJson("settings/cloud-mcp", "PUT", body);
+	}
+
+	deleteCloudMcpSettings(): Promise<CloudMcpSettingsResponse> {
+		return this.sendJson("settings/cloud-mcp", "DELETE");
+	}
+
+	// --- Models (`GET /api/v1/cloud/models`) -----------------------------------------------------------------
+
+	async listModels(): Promise<CloudModelsResponse> {
+		const raw = await this.requestJson<unknown>("cloud/models");
+		return normalizeModelsResponse(raw);
+	}
+
+	// --- Conversations CRUD & Lifecycle ----------------------------------------------------------------------
+
+	async listConversations(params?: {
+		order?: "updated" | "id";
+		cursor?: string;
+		limit?: number;
+		includeArchived?: boolean;
+	}): Promise<CloudConversationsPage> {
+		const raw = await this.requestJson<{ items?: unknown[]; nextCursor?: string | null }>("cloud/conversations", {
+			order: params?.order,
+			cursor: params?.cursor,
+			limit: params?.limit,
+			...(params?.includeArchived ? { includeArchived: true } : {}),
+		});
+		return {
+			items: Array.isArray(raw?.items) ? raw.items.map(normalizeConversationSummary) : [],
+			nextCursor: raw?.nextCursor ?? null,
+		};
+	}
+
+	async createConversation(
+		body: CreateCloudConversationRequest,
+		options?: { idempotencyKey?: string },
+	): Promise<CloudConversationDetail> {
+		const key = options?.idempotencyKey?.trim() || generateIdempotencyKey();
+		const sanitizedLanguage = body.language !== undefined ? normalizeAgentLanguage(body.language) : undefined;
+		const payload: CreateCloudConversationRequest = {
+			...(body.name !== undefined ? { name: toWellFormedString(body.name) } : {}),
+			...(body.provider ? { provider: body.provider } : {}),
+			...(body.model ? { model: body.model } : {}),
+			...(body.thinking ? { thinking: body.thinking } : {}),
+			...(body.serviceTier ? { serviceTier: body.serviceTier } : {}),
+			...(sanitizedLanguage ? { language: sanitizedLanguage } : {}),
+			...(body.tools ? { tools: { memory: body.tools.memory ?? true, web: body.tools.web ?? false, mcp: body.tools.mcp ?? false } } : {}),
+		};
+		const raw = await this.sendJson<unknown>("cloud/conversations", "POST", payload, {}, { "Idempotency-Key": key });
+		return normalizeConversationDetail(raw);
+	}
+
+	async getConversation(id: string): Promise<CloudConversationDetail> {
+		const raw = await this.requestJson<unknown>(`cloud/conversations/${encodeURIComponent(id)}`);
+		return normalizeConversationDetail(raw);
+	}
+
+	async patchConversation(id: string, body: PatchCloudConversationRequest): Promise<CloudConversationDetail> {
+		const payload: PatchCloudConversationRequest = { ...body };
+		if (typeof payload.name === "string") payload.name = toWellFormedString(payload.name);
+		if (typeof payload.language === "string") {
+			const norm = normalizeAgentLanguage(payload.language);
+			if (!norm) return Promise.reject(new Error("Invalid response language."));
+			payload.language = norm;
+		}
+		if (payload.tools) {
+			payload.tools = {
+				...(payload.tools.memory !== undefined ? { memory: payload.tools.memory } : {}),
+				...(payload.tools.web !== undefined ? { web: payload.tools.web } : {}),
+				...(payload.tools.mcp !== undefined ? { mcp: payload.tools.mcp } : {}),
+			};
+		}
+		const raw = await this.sendJson<unknown>(`cloud/conversations/${encodeURIComponent(id)}`, "PATCH", payload);
+		return normalizeConversationDetail(raw);
+	}
+
+	async deleteConversation(
+		id: string,
+		options?: { expectedSealedEntryId?: number; expectedSealedSha256?: string },
+	): Promise<void> {
+		await this.sendJson<void>(`cloud/conversations/${encodeURIComponent(id)}`, "DELETE", undefined, {
+			...(options?.expectedSealedEntryId !== undefined ? { expectedSealedEntryId: options.expectedSealedEntryId } : {}),
+			...(options?.expectedSealedSha256 ? { expectedSealedSha256: options.expectedSealedSha256 } : {}),
+		});
+	}
+
+	sealConversation(id: string): Promise<CloudSealResult> {
+		return this.sendJson(`cloud/conversations/${encodeURIComponent(id)}/seal`, "POST", {});
+	}
+
+	async exportConversation(id: string): Promise<CloudExportResult> {
+		try {
+			const response = await this.api.fetchRaw(
+				`cloud/conversations/${encodeURIComponent(id)}/export`,
+				{},
+				{ method: "GET" },
+				"application/x-ndjson, application/json",
+			);
+			const ndjson = await response.text();
+			const sealedEntryId = parseOptionalHeaderInt(response.headers.get("X-Pika-Export-Sealed-Entry-Id"));
+			const count = parseOptionalHeaderInt(response.headers.get("X-Pika-Export-Count"));
+			const sha256 = response.headers.get("X-Pika-Export-Sha256")?.trim() || null;
+			const incompleteHeader = response.headers.get("X-Pika-Export-Incomplete")?.trim();
+			const incomplete = incompleteHeader === "1" || incompleteHeader === "true";
+			return { ndjson, sealedEntryId, count, sha256, incomplete };
+		} catch (error) {
+			this.handleError(error);
+		}
+	}
+
+	repairArchive(id: string): Promise<CloudArchiveRepairResult> {
+		return this.sendJson(`cloud/conversations/${encodeURIComponent(id)}/archive-repair`, "POST", {});
+	}
+
+	// --- Messages & Commands ---------------------------------------------------------------------------------
+
+	async listMessages(
+		id: string,
+		params?: { beforeEntry?: number; afterEntry?: number; limit?: number },
+	): Promise<CloudMessagesPage> {
+		if (params?.beforeEntry !== undefined && params?.afterEntry !== undefined) {
+			throw new Error("beforeEntry and afterEntry are mutually exclusive.");
+		}
+		const raw = await this.requestJson<CloudMessagesPage>(`cloud/conversations/${encodeURIComponent(id)}/messages`, {
+			...(params?.beforeEntry !== undefined ? { beforeEntry: params.beforeEntry } : {}),
+			...(params?.afterEntry !== undefined ? { afterEntry: params.afterEntry } : {}),
+			...(params?.limit !== undefined ? { limit: params.limit } : {}),
+		});
+		return {
+			items: Array.isArray(raw?.items) ? raw.items : [],
+			nextBeforeEntry: raw?.nextBeforeEntry ?? null,
+			nextAfterEntry: raw?.nextAfterEntry ?? null,
+			hasMoreBefore: Boolean(raw?.hasMoreBefore ?? raw?.nextBeforeEntry != null),
+			hasMoreAfter: Boolean(raw?.hasMoreAfter ?? raw?.nextAfterEntry != null),
+		};
+	}
+
+	sendMessage(id: string, body: SendCloudMessageRequest): Promise<SendCloudMessageResult> {
+		if (!isValidCloudRequestId(body.requestId)) {
+			return Promise.reject(new Error("Invalid requestId: must be 1–128 printable ASCII chars without reserved prefixes."));
+		}
+		const payload: SendCloudMessageRequest = {
+			requestId: body.requestId,
+			message: toWellFormedString(body.message),
+			...(body.delivery ? { delivery: body.delivery } : {}),
+			...(body.images && body.images.length > 0 ? { images: body.images } : {}),
+		};
+		return this.sendJson(`cloud/conversations/${encodeURIComponent(id)}/messages`, "POST", payload);
+	}
+
+	sendCommand(id: string, command: CloudCommandRequest): Promise<CloudCommandResult> {
+		return this.sendJson(`cloud/conversations/${encodeURIComponent(id)}/commands`, "POST", command);
+	}
+
+	// --- SSE Event Stream + Bounded Polling Fallback ---------------------------------------------------------
+
+	subscribeEvents(id: string, options: SubscribeCloudEventsOptions): CloudEventSubscription {
+		const activePollMs = options.activePollMs ?? 2_000;
+		const idlePollMs = options.idlePollMs ?? 10_000;
+		const sseBackoffMs = [1_000, 2_000, 5_000, 10_000, 30_000];
+
+		let closed = false;
+		let useSse = options.sseSupported;
+		let dormant = false;
+		let attempt = 0;
+		let abortCtrl: AbortController | null = null;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+
+		const setMode = (mode: CloudTransportMode) => {
+			options.onModeChange?.(mode);
+		};
+
+		const clearTimer = () => {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+		};
+
+		const schedulePoll = (immediate = false) => {
+			if (closed) return;
+			clearTimer();
+			setMode("polling");
+			const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+			const delay = immediate ? 0 : hidden ? idlePollMs * 2 : options.isActiveRun() ? activePollMs : idlePollMs;
+			timer = setTimeout(() => {
+				timer = undefined;
+				if (closed) return;
+				void Promise.resolve(options.onResync("poll"))
+					.catch((err) => options.onError?.(err))
+					.finally(() => {
+						if (!closed && !useSse) schedulePoll(false);
+					});
+			}, delay);
+		};
+
+		const connectSse = async () => {
+			if (closed || !useSse || dormant) return;
+			clearTimer();
+			abortCtrl?.abort();
+			const ctrl = new AbortController();
+			abortCtrl = ctrl;
+			setMode("sse");
+
+			let receivedIdleClose = false;
+			let receivedResyncRequired = false;
+
+			try {
+				const afterEntry = options.getAfterEntry();
+				const response = await this.api.fetchRaw(
+					`cloud/conversations/${encodeURIComponent(id)}/events`,
+					afterEntry !== undefined ? { afterEntry } : {},
+					{ method: "GET", signal: ctrl.signal },
+					"text/event-stream",
+				);
+				if (closed || ctrl.signal.aborted) return;
+				attempt = 0;
+
+				const parser = createSseParser((frame) => {
+					if (closed) return;
+					if (frame.event === "idle_close") {
+						receivedIdleClose = true;
+						dormant = true;
+						setMode("dormant");
+						options.onEvent(frame);
+						ctrl.abort();
+						return;
+					}
+					if (frame.event === "resync_required") {
+						receivedResyncRequired = true;
+						options.onEvent(frame);
+						ctrl.abort();
+						return;
+					}
+					options.onEvent(frame);
+					if (
+						frame.event === "snapshot" &&
+						frame.data &&
+						typeof frame.data === "object" &&
+						(frame.data as { snapshotTruncated?: unknown }).snapshotTruncated === true
+					) {
+						void Promise.resolve(options.onResync("snapshot_truncated")).catch((err) => options.onError?.(err));
+					}
+				});
+
+				if (response.body && typeof response.body.getReader === "function") {
+					const reader = response.body.getReader();
+					const decoder = new TextDecoder();
+					try {
+						while (!closed && !ctrl.signal.aborted) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							if (value) parser.push(decoder.decode(value, { stream: true }));
+						}
+						parser.push(decoder.decode());
+						parser.flush();
+					} finally {
+						reader.releaseLock();
+					}
+				} else {
+					const fullText = await response.text();
+					parser.push(fullText);
+					parser.flush();
+				}
+			} catch (error) {
+				if (closed) return;
+				if ((error as { name?: string })?.name === "AbortError" && (receivedIdleClose || receivedResyncRequired)) {
+					// Expected graceful abort after idle_close or resync_required.
+				} else if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
+					this.options.onDegradedStatus?.(error);
+					options.onError?.(error);
+					// Degrade gracefully to bounded polling if SSE endpoint is unavailable (e.g. Stage 2 server).
+					if (error.status === 404) {
+						useSse = false;
+						schedulePoll(false);
+						return;
+					}
+				} else if ((error as { name?: string })?.name !== "AbortError") {
+					options.onError?.(error);
+				}
+			}
+
+			if (closed) return;
+
+			if (receivedIdleClose) {
+				// Stay dormant until woken by WS `cloud_conv_status`, window focus/reconnect, or local submit.
+				return;
+			}
+
+			if (receivedResyncRequired) {
+				try {
+					await options.onResync("resync_required");
+				} catch (err) {
+					options.onError?.(err);
+				}
+				if (!closed && useSse && !dormant) {
+					timer = setTimeout(() => void connectSse(), 150);
+				}
+				return;
+			}
+
+			// Unexpected EOF / network error: reconnect with bounded backoff.
+			if (useSse && !dormant) {
+				const delay = sseBackoffMs[Math.min(attempt++, sseBackoffMs.length - 1)]!;
+				timer = setTimeout(() => void connectSse(), delay);
+			}
+		};
+
+		if (useSse) void connectSse();
+		else schedulePoll(true);
+
+		return {
+			wake() {
+				if (closed) return;
+				if (!useSse) {
+					schedulePoll(true);
+					return;
+				}
+				if (dormant) {
+					dormant = false;
+					attempt = 0;
+					void Promise.resolve(options.onResync("wake"))
+						.catch((err) => options.onError?.(err))
+						.finally(() => {
+							if (!closed && useSse && !dormant) void connectSse();
+						});
+				}
+			},
+			close() {
+				closed = true;
+				clearTimer();
+				abortCtrl?.abort();
+				abortCtrl = null;
+				setMode("closed");
+			},
+		};
+	}
+}
+
+/** Triggers a browser file download of a Cloud Conversation NDJSON export. */
+export function triggerCloudExportDownload(conversationId: string, exportResult: CloudExportResult): void {
+	if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
+	const blob = new Blob([exportResult.ndjson], { type: "application/x-ndjson;charset=utf-8" });
+	const url = URL.createObjectURL(blob);
+	const anchor = document.createElement("a");
+	anchor.href = url;
+	anchor.download = `${conversationId}.ndjson`;
+	document.body.appendChild(anchor);
+	anchor.click();
+	anchor.remove();
+	setTimeout(() => URL.revokeObjectURL(url), 1_000);
+}
