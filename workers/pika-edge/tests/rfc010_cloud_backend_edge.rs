@@ -4012,3 +4012,353 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
     );
     assert!(out.has_more);
 }
+
+#[test]
+fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_check() {
+    use pika_core::catalog::StoredCloudModelMetaHints;
+
+    let h = WorkerHarness::new(cloud_cfg());
+    let cat = default_model_catalog();
+    let cfg = h.worker_cfg.clone();
+
+    // Configure Magpie Cloud + an OpenAI-compatible Direct Provider without provider-level limits
+    // so per-conversation discovered hints are the sole source of a 32K cap on an unknown model.
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-hint-test".to_owned()),
+        },
+    )
+    .unwrap();
+    put_cloud_providers(
+        &h.meta,
+        &h.clock,
+        &cfg,
+        DEFAULT_UID,
+        PutCloudProvidersRequest {
+            providers: vec![PutCloudProviderInput {
+                id: "local-vllm".to_owned(),
+                name: Some("Local vLLM".to_owned()),
+                api: Some("openai-completions".to_owned()),
+                base_url: "https://vllm.example.com/v1".to_owned(),
+                api_key: Some("sk-vllm-secret".to_owned()),
+                headers: BTreeMap::new(),
+                enabled: true,
+                context_window: None,
+                max_tokens: None,
+            }],
+        },
+    )
+    .unwrap();
+
+    // 1. Create with discovered 32K model hints -> persisted under `cloud:model_meta:<convId>`,
+    //    surfaced in `init_body.modelMeta`, and preserved on subsequent `do_cloud_conv_config`!
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        init_body,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            provider: Some("local-vllm".to_owned()),
+            model: Some("qwen3-custom-32k".to_owned()),
+            context_window: Some(32_768),
+            max_tokens: Some(4_096),
+            ..Default::default()
+        },
+    )
+    .data
+    .expect("create with 32K hints must succeed")
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert_eq!(init_body["modelMeta"]["contextWindow"], 32_768);
+    assert_eq!(init_body["modelMeta"]["maxTokens"], 4_096);
+    assert_eq!(
+        h.meta
+            .read(|r| catalog::get_cloud_model_meta_hints(r, &init_conv.id))
+            .unwrap(),
+        Some(StoredCloudModelMetaHints {
+            context_window: Some(32_768),
+            max_tokens: Some(4_096),
+            api: None,
+        })
+    );
+
+    let act = do_cloud_conv_activate(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvActivateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            init_nonce: init_nonce.clone(),
+        },
+    );
+    assert!(act.ok);
+
+    // Subsequent `GET /__internal/cloud-conv/config` MUST preserve 32_768 / 4_096 (NOT 200_000!).
+    let cfg_resp = do_cloud_conv_config(
+        &h.meta,
+        &cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: init_conv.id.clone(),
+        },
+    )
+    .data
+    .expect("config must succeed");
+    assert_eq!(cfg_resp["modelMeta"]["contextWindow"], 32_768);
+    assert_eq!(cfg_resp["modelMeta"]["maxTokens"], 4_096);
+
+    // 2. Non-model PATCH (`language`) preserves `cloud:model_meta:<convId>` in BOTH `config_sync`
+    //    and subsequent `do_cloud_conv_config`!
+    let lang_patch = do_cloud_conv_patch(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            language: Some(Some("ja".to_owned())),
+            ..Default::default()
+        },
+    )
+    .data
+    .expect("language patch must succeed");
+    assert_eq!(lang_patch.conversation.config_revision, 2);
+    assert_eq!(lang_patch.config_sync["modelMeta"]["contextWindow"], 32_768);
+    assert_eq!(lang_patch.config_sync["modelMeta"]["maxTokens"], 4_096);
+
+    // 3. P2 #4: Hints-only PATCH (`contextWindow`/`maxTokens`) requires context-window check,
+    //    rejects overflow with 409, and bumps `config_revision` when it fits!
+    let shrink_req_overflow = CloudConvPatchRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        id: init_conv.id.clone(),
+        context_window: Some(16_384),
+        max_tokens: Some(2_048),
+        active_context_tokens: Some(12_000), // > available_input_context_window(16384, 2048) = 10240
+        ..Default::default()
+    };
+    assert!(shrink_req_overflow.has_runtime_config_changes());
+    assert!(shrink_req_overflow.has_model_meta_hints());
+    assert!(shrink_req_overflow.requires_context_window_check());
+    let overflow_res =
+        do_cloud_conv_patch(&h.meta, &cfg, &h.clock, Some(&cat), &shrink_req_overflow);
+    assert!(!overflow_res.ok);
+    let err = overflow_res.error.unwrap();
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, "context_exceeds_target_model_window");
+    // Unchanged in SQLite after 409 rejection:
+    assert_eq!(
+        h.meta
+            .read(|r| catalog::get_cloud_model_meta_hints(r, &init_conv.id))
+            .unwrap()
+            .unwrap()
+            .context_window,
+        Some(32_768)
+    );
+
+    let shrink_ok = do_cloud_conv_patch(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            context_window: Some(16_384),
+            max_tokens: Some(2_048),
+            active_context_tokens: Some(5_000),
+            ..Default::default()
+        },
+    )
+    .data
+    .expect("hints-only PATCH within window must succeed");
+    assert!(shrink_ok.needs_config_sync);
+    assert_eq!(
+        shrink_ok.conversation.config_revision, 3,
+        "hints-only PATCH must increment config_revision"
+    );
+    assert_eq!(shrink_ok.config_sync["configRevision"], 3);
+    assert_eq!(shrink_ok.config_sync["modelMeta"]["contextWindow"], 16_384);
+    assert_eq!(shrink_ok.config_sync["modelMeta"]["maxTokens"], 2_048);
+
+    let cfg_after_shrink = do_cloud_conv_config(
+        &h.meta,
+        &cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: init_conv.id.clone(),
+        },
+    )
+    .data
+    .unwrap();
+    assert_eq!(cfg_after_shrink["modelMeta"]["contextWindow"], 16_384);
+    assert_eq!(cfg_after_shrink["modelMeta"]["maxTokens"], 2_048);
+
+    // 4. Compensating rollback restores previous `cloud:model_meta:<convId>` (`32_768 / 4_096`)!
+    let rb = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            snapshot: shrink_ok.previous_config.expect("snapshot"),
+        },
+    )
+    .data
+    .unwrap();
+    assert!(rb.rolled_back);
+    assert_eq!(rb.config_sync.unwrap()["modelMeta"]["contextWindow"], 32_768);
+    let cfg_after_rb = do_cloud_conv_config(
+        &h.meta,
+        &cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: init_conv.id.clone(),
+        },
+    )
+    .data
+    .unwrap();
+    assert_eq!(cfg_after_rb["modelMeta"]["contextWindow"], 32_768);
+    assert_eq!(cfg_after_rb["modelMeta"]["maxTokens"], 4_096);
+
+    // 5. Switching model without hints CLEARS old `cloud:model_meta:<convId>` so the new model
+    //    does NOT inherit the old model's 32K cap!
+    let switched = do_cloud_conv_patch(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            model: Some("qwen3-custom-large".to_owned()),
+            active_context_tokens: Some(5_000),
+            ..Default::default()
+        },
+    )
+    .data
+    .unwrap();
+    assert_eq!(switched.config_sync["modelMeta"]["contextWindow"], 200_000);
+    assert_eq!(
+        h.meta
+            .read(|r| catalog::get_cloud_model_meta_hints(r, &init_conv.id))
+            .unwrap(),
+        None,
+        "switching model without hints must clear stale cloud:model_meta:<id>"
+    );
+
+    // 6. `api`-only PATCH on a Magpie conversation bumps `config_revision`, persists `api`,
+    //    and does NOT require `/status` context-window check!
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: magpie_conv,
+        init_nonce: magpie_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            model: Some("unknown-magpie-model".to_owned()),
+            ..Default::default()
+        },
+    )
+    .data
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert!(
+        do_cloud_conv_activate(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvActivateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: magpie_conv.id.clone(),
+                init_nonce: magpie_nonce.clone(),
+            },
+        )
+        .ok
+    );
+    let api_only_req = CloudConvPatchRpcReq {
+        uid: DEFAULT_UID.to_owned(),
+        id: magpie_conv.id.clone(),
+        api: Some("openai-responses".to_owned()),
+        ..Default::default()
+    };
+    assert!(api_only_req.has_model_meta_hints());
+    assert!(api_only_req.has_runtime_config_changes());
+    assert!(!api_only_req.requires_context_window_check());
+    let api_patched = do_cloud_conv_patch(&h.meta, &cfg, &h.clock, Some(&cat), &api_only_req)
+        .data
+        .unwrap();
+    assert_eq!(api_patched.conversation.config_revision, 2);
+    assert_eq!(api_patched.config_sync["modelMeta"]["api"], "openai-responses");
+    let magpie_cfg_resp = do_cloud_conv_config(
+        &h.meta,
+        &cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: magpie_conv.id.clone(),
+        },
+    )
+    .data
+    .unwrap();
+    assert_eq!(magpie_cfg_resp["modelMeta"]["api"], "openai-responses");
+
+    // 7. Delete + sync purge removes `cloud:model_meta:<convId>` completely.
+    assert!(
+        do_cloud_conv_delete(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvDeleteRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: magpie_conv.id.clone(),
+                expected_sealed_entry_id: None,
+                expected_sealed_sha256: None,
+                drain_mode: false,
+            },
+        )
+        .ok
+    );
+    assert_eq!(
+        h.meta
+            .read(|r| catalog::get_cloud_model_meta_hints(r, &magpie_conv.id))
+            .unwrap(),
+        None
+    );
+    assert!(
+        do_cloud_conv_sync_purge_done(
+            &h.meta,
+            &CloudConvSyncPurgeDoneRpcReq {
+                id: magpie_conv.id.clone(),
+                init_nonce: magpie_nonce,
+            },
+        )
+        .ok
+    );
+}

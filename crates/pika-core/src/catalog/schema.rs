@@ -63,6 +63,11 @@ pub fn set_blob_setting(tx: &mut dyn MetaTx, key: &str, val: &[u8]) -> Result<()
     Ok(())
 }
 
+pub fn delete_setting(tx: &mut dyn MetaTx, key: &str) -> Result<()> {
+    tx.execute("DELETE FROM settings WHERE key = ?1", sql_params!(key))?;
+    Ok(())
+}
+
 pub fn get_u64_setting(r: &dyn MetaRead, key: &str) -> Result<Option<u64>> {
     let Some(bytes) = get_blob_setting(r, key)? else {
         return Ok(None);

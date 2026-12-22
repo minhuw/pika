@@ -14,7 +14,7 @@ use pika_core::catalog::{
     CloudSealManifest, CreateCloudConversationOutcome, CreateCloudConversationParams,
     DeleteCloudConversationOutcome, ExpectedSealedCondition, LatchDataAccessOutcome,
     MAX_CLOUD_ARCHIVAL_NOTES, NormalizeToolsModeError, PatchCloudConversation,
-    PatchCloudConversationOutcome, SealCloudConversationOutcome,
+    PatchCloudConversationOutcome, SealCloudConversationOutcome, StoredCloudModelMetaHints,
 };
 pub use pika_core::catalog::CloudToolsConfig;
 use pika_core::model_catalog::ModelCatalogResponse;
@@ -1401,9 +1401,18 @@ pub fn do_cloud_conv_create<M: Meta>(
             "serviceTier": service_tier,
             "language": language,
             "tools": tools,
+            "contextWindow": req.context_window,
+            "maxTokens": req.max_tokens,
+            "api": validated_api,
         });
         sha256_hex(canonical.to_string().as_bytes())
     });
+
+    let create_hints = StoredCloudModelMetaHints {
+        context_window: req.context_window,
+        max_tokens: req.max_tokens,
+        api: validated_api.clone(),
+    };
 
     let conv_id = generate_conversation_id(id_gen);
     let init_nonce = generate_init_nonce(id_gen);
@@ -1428,9 +1437,22 @@ pub fn do_cloud_conv_create<M: Meta>(
         req_hash,
     };
 
-    let outcome = match meta.tx(|tx| {
+    let (outcome, stored_hints) = match meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::create_cloud_conversation(&mut t, &params, now_ms)
+        let outcome = catalog::create_cloud_conversation(&mut t, &params, now_ms)?;
+        if let CreateCloudConversationOutcome::Created(ref row) = outcome
+            && !create_hints.is_empty()
+        {
+            catalog::set_cloud_model_meta_hints(&mut t, &row.id, Some(&create_hints))?;
+        }
+        let stored_hints = match &outcome {
+            CreateCloudConversationOutcome::Created(row)
+            | CreateCloudConversationOutcome::IdempotentInitializing(row) => {
+                catalog::get_cloud_model_meta_hints(&t, &row.id)?
+            }
+            _ => None,
+        };
+        Ok((outcome, stored_hints))
     }) {
         Ok(o) => o,
         Err(e) => {
@@ -1449,11 +1471,13 @@ pub fn do_cloud_conv_create<M: Meta>(
                 magpie_base_url.as_deref(),
                 &direct_providers,
                 catalog,
-                CloudModelMetaHints {
-                    context_window: req.context_window,
-                    max_tokens: req.max_tokens,
-                    api: validated_api.as_deref(),
-                },
+                stored_hints
+                    .as_ref()
+                    .map_or_else(CloudModelMetaHints::default, |h| CloudModelMetaHints {
+                        context_window: h.context_window,
+                        max_tokens: h.max_tokens,
+                        api: h.api.as_deref(),
+                    }),
             );
             let init_body = build_init_body(&req.uid, &row, model_meta);
             let init_nonce = row.init_nonce.clone();
@@ -1853,9 +1877,23 @@ impl CloudConvPatchRpcReq {
             || self.language.is_some()
             || self.tools.is_some()
             || self.data_access_mode.is_some()
+            || self.has_model_meta_hints()
+    }
+
+    /// Returns `true` when this PATCH specifies any per-conversation model metadata hint
+    /// (`contextWindow`, `maxTokens`, `api`).
+    pub const fn has_model_meta_hints(&self) -> bool {
+        self.context_window.is_some() || self.max_tokens.is_some() || self.api.is_some()
+    }
+
+    /// Returns `true` when this PATCH can alter the effective available input context window
+    /// (`provider`, `model`, `contextWindow`, or `maxTokens`), requiring a fail-closed
+    /// `ConversationDO GET /status` active-context-tokens check before committing.
+    pub const fn requires_context_window_check(&self) -> bool {
+        self.provider.is_some()
+            || self.model.is_some()
             || self.context_window.is_some()
             || self.max_tokens.is_some()
-            || self.api.is_some()
     }
 }
 
@@ -1895,6 +1933,8 @@ pub struct CloudConvRollbackSnapshot {
     pub language: Option<String>,
     pub tools_json: String,
     pub data_access_mode: CloudDataAccessMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_meta_hints: Option<StoredCloudModelMetaHints>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2078,6 +2118,48 @@ pub fn do_cloud_conv_patch<M: Meta>(
             None
         };
 
+        // Per-conversation persisted model metadata hints (`settings` key
+        // `cloud:model_meta:<convId>`, `Astra P1-10`):
+        // - If provider or model actually changed, replace hints with PATCH hints (or clear if
+        //   omitted so old model limits never bleed onto the new model).
+        // - If provider and model did NOT change and PATCH supplies hints, merge and validate
+        //   against existing hints.
+        // - Otherwise preserve existing stored hints so non-model PATCHes keep discovered limits.
+        let cur_hints = catalog::get_cloud_model_meta_hints(&t, &req.id)?;
+        let actual_model_or_provider_changed = validated_provider
+            .as_deref()
+            .is_some_and(|p| {
+                !normalize_cloud_provider_id(cur.provider.as_deref()).eq_ignore_ascii_case(p)
+            })
+            || validated_model
+                .as_ref()
+                .is_some_and(|m| m.as_deref() != cur.model.as_deref());
+        let next_hints = if actual_model_or_provider_changed {
+            let h = StoredCloudModelMetaHints {
+                context_window: req.context_window,
+                max_tokens: req.max_tokens,
+                api: validated_api.clone(),
+            };
+            (!h.is_empty()).then_some(h)
+        } else if req.has_model_meta_hints() {
+            let mut h = cur_hints.clone().unwrap_or_default();
+            if req.context_window.is_some() {
+                h.context_window = req.context_window;
+            }
+            if req.max_tokens.is_some() {
+                h.max_tokens = req.max_tokens;
+            }
+            if validated_api.is_some() {
+                h.api = validated_api.clone();
+            }
+            if let Err(err) = validate_cloud_model_limits(h.context_window, h.max_tokens) {
+                return Ok(Err(err));
+            }
+            (!h.is_empty()).then_some(h)
+        } else {
+            cur_hints.clone()
+        };
+
         // Context-window downgrade check (`RFC-010` §4.1.4, P1-02): uses unified
         // `available_input_context_window(contextWindow, maxTokens)` matching `workers/pika-conv`.
         let eff_model = validated_model
@@ -2089,13 +2171,15 @@ pub fn do_cloud_conv_patch<M: Meta>(
             magpie_base_url.as_deref(),
             &direct_providers,
             catalog,
-            CloudModelMetaHints {
-                context_window: req.context_window,
-                max_tokens: req.max_tokens,
-                api: validated_api.as_deref(),
-            },
+            next_hints
+                .as_ref()
+                .map_or_else(CloudModelMetaHints::default, |h| CloudModelMetaHints {
+                    context_window: h.context_window,
+                    max_tokens: h.max_tokens,
+                    api: h.api.as_deref(),
+                }),
         );
-        if provider_or_model_changed
+        if req.requires_context_window_check()
             && let Some(active_tokens) = req.active_context_tokens
             && let Some(target_window) = model_meta
                 .as_ref()
@@ -2157,11 +2241,15 @@ pub fn do_cloud_conv_patch<M: Meta>(
             data_access_mode: req.data_access_mode,
             pinned: req.pinned,
             archived: req.archived,
+            bump_config_revision: req.has_model_meta_hints(),
         };
 
         let outcome = catalog::patch_cloud_conversation(&mut t, &req.id, &patch, now_ms)?;
         match outcome {
             PatchCloudConversationOutcome::Updated(row) => {
+                if next_hints != cur_hints {
+                    catalog::set_cloud_model_meta_hints(&mut t, &req.id, next_hints.as_ref())?;
+                }
                 let sync_provider = normalize_cloud_provider_id(row.provider.as_deref());
                 let config_sync = json!({
                     "configRevision": row.config_revision,
@@ -2188,6 +2276,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
                     language: cur.language,
                     tools_json: cur.tools_json,
                     data_access_mode: cur.data_access_mode,
+                    model_meta_hints: cur_hints,
                 });
                 Ok(Ok(CloudConvPatchRpcResp {
                     conversation: CloudConversationSummary::from_row(&row),
@@ -2342,18 +2431,26 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
         if changed != 1 {
             return Ok(None);
         }
+        catalog::set_cloud_model_meta_hints(&mut t, &req.id, snap.model_meta_hints.as_ref())?;
         let updated = catalog::get_cloud_conversation(&t, &req.id)?;
         Ok(updated)
     });
 
     match tx_res {
         Ok(Some(row)) => {
-            let model_meta = resolve_cloud_model_meta(
+            let model_meta = resolve_cloud_model_meta_with_hints(
                 row.provider.as_deref(),
                 row.model.as_deref(),
                 magpie_base_url.as_deref(),
                 &direct_providers,
                 catalog,
+                snap.model_meta_hints
+                    .as_ref()
+                    .map_or_else(CloudModelMetaHints::default, |h| CloudModelMetaHints {
+                        context_window: h.context_window,
+                        max_tokens: h.max_tokens,
+                        api: h.api.as_deref(),
+                    }),
             );
             let sync_provider = normalize_cloud_provider_id(row.provider.as_deref());
             let config_sync = json!({
@@ -2750,6 +2847,7 @@ pub fn do_cloud_conv_sync_purge_done<M: Meta>(
                  WHERE id = ?1 AND lifecycle_state = 'deleting'",
                 sql_params!(&req.id),
             )?;
+            catalog::delete_cloud_model_meta_hints(&mut t, &req.id)?;
         }
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&t)?;
         Ok(CloudConvSyncPurgeDoneRpcResp {
@@ -2796,11 +2894,12 @@ pub fn do_cloud_conv_config<M: Meta>(
         let rt = r.tagged(QueryTag::TraceMeta);
         let del = catalog::get_deleted_cloud_conversation(&rt, &req.conversation_id)?;
         let row = catalog::get_cloud_conversation(&rt, &req.conversation_id)?;
-        Ok((row, del))
+        let stored_hints = catalog::get_cloud_model_meta_hints(&rt, &req.conversation_id)?;
+        Ok((row, del, stored_hints))
     });
 
-    let row = match lookup {
-        Ok((_, Some(del))) => {
+    let (row, stored_hints) = match lookup {
+        Ok((_, Some(del), _)) => {
             return CloudDoRpcResult::err(
                 CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
                     "conversationId": del.conversation_id,
@@ -2808,7 +2907,7 @@ pub fn do_cloud_conv_config<M: Meta>(
                 })),
             );
         }
-        Ok((Some(row), None)) => {
+        Ok((Some(row), None, hints)) => {
             if row.lifecycle_state == CloudLifecycleState::Deleting {
                 return CloudDoRpcResult::err(
                     CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
@@ -2817,9 +2916,9 @@ pub fn do_cloud_conv_config<M: Meta>(
                     })),
                 );
             }
-            row
+            (row, hints)
         }
-        Ok((None, None)) => {
+        Ok((None, None, _)) => {
             return CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"));
         }
         Err(e) => {
@@ -2858,12 +2957,19 @@ pub fn do_cloud_conv_config<M: Meta>(
         Vec::new()
     };
 
-    let model_meta = resolve_cloud_model_meta(
+    let model_meta = resolve_cloud_model_meta_with_hints(
         Some(effective_provider.as_str()),
         row.model.as_deref(),
         magpie_cloud.as_ref().map(|m| m.base_url.as_str()),
         &direct_providers,
         catalog,
+        stored_hints
+            .as_ref()
+            .map_or_else(CloudModelMetaHints::default, |h| CloudModelMetaHints {
+                context_window: h.context_window,
+                max_tokens: h.max_tokens,
+                api: h.api.as_deref(),
+            }),
     );
 
     CloudDoRpcResult::ok(json!({

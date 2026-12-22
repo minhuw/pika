@@ -2716,4 +2716,141 @@ fn opus_p2_1_metadata_only_patch_preserves_config_revision() {
         panic!("expected Updated");
     };
     assert_eq!(after_model.config_revision, 2);
+
+    // Out-of-row runtime config PATCH (`bump_config_revision: true`, e.g. persisted model hints)
+    // MUST also increment `config_revision`!
+    let PatchCloudConversationOutcome::Updated(after_hint) = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_meta",
+                &PatchCloudConversation {
+                    bump_config_revision: true,
+                    ..Default::default()
+                },
+                4_000,
+            )
+        })
+        .unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert_eq!(after_hint.config_revision, 3);
+}
+
+#[test]
+fn verifier3_persisted_model_meta_hints_cleanup_on_delete_and_expiry() {
+    use pika_core::catalog::StoredCloudModelMetaHints;
+
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+
+    // 1. Active conversation deleted via `delete_cloud_conversation_tx` deletes `cloud:model_meta:<id>`.
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_del_h", "s_del_h", 30_000), 1_000)?;
+        catalog::set_cloud_model_meta_hints(
+            tx,
+            "cc_del_h",
+            Some(&StoredCloudModelMetaHints {
+                context_window: Some(32_768),
+                max_tokens: Some(4_096),
+                api: Some("openai-completions".to_owned()),
+            }),
+        )?;
+        catalog::activate_cloud_conversation_tx(tx, &cfg, "u1", "cc_del_h", "nonce_cc_del_h", 1_100)?;
+        Ok(())
+    })
+    .unwrap();
+    let got = meta
+        .read(|r| catalog::get_cloud_model_meta_hints(r, "cc_del_h"))
+        .unwrap();
+    assert_eq!(
+        got,
+        Some(StoredCloudModelMetaHints {
+            context_window: Some(32_768),
+            max_tokens: Some(4_096),
+            api: Some("openai-completions".to_owned()),
+        })
+    );
+    meta.tx(|tx| {
+        catalog::delete_cloud_conversation_tx(tx, &cfg, "u1", "cc_del_h", None, false, 2_000)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_model_meta_hints(r, "cc_del_h")).unwrap(),
+        None,
+        "delete_cloud_conversation_tx must delete cloud:model_meta:<id> setting"
+    );
+
+    // 2. Expired `initializing` conversation folded via `cloud_maintenance_begin_tx` deletes hints.
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_exp_h", "s_exp_h", 5_000), 1_000)?;
+        catalog::set_cloud_model_meta_hints(
+            tx,
+            "cc_exp_h",
+            Some(&StoredCloudModelMetaHints {
+                context_window: Some(16_384),
+                max_tokens: None,
+                api: None,
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    meta.tx(|tx| {
+        let mut seq = 0u64;
+        let begin = catalog::cloud_maintenance_begin_tx(tx, &cfg, "u1", 6_000, || {
+            seq += 1;
+            format!("tok_{seq}")
+        })?;
+        assert_eq!(begin.expired_init_folded, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_model_meta_hints(r, "cc_exp_h")).unwrap(),
+        None,
+        "expired initializing fold must delete cloud:model_meta:<id> setting"
+    );
+
+    // 3. Purge completion via `cloud_maintenance_commit_tx` also cleans up any stray key.
+    meta.tx(|tx| {
+        catalog::set_cloud_model_meta_hints(
+            tx,
+            "cc_exp_h",
+            Some(&StoredCloudModelMetaHints {
+                context_window: Some(16_384),
+                max_tokens: None,
+                api: None,
+            }),
+        )?;
+        let mut seq = 10u64;
+        let begin = catalog::cloud_maintenance_begin_tx(tx, &cfg, "u1", 130_000, || {
+            seq += 1;
+            format!("tok_{seq}")
+        })?;
+        let purge = begin
+            .purges
+            .iter()
+            .find(|p| p.conversation_id == "cc_exp_h")
+            .expect("expected purge claim");
+        let commit = catalog::cloud_maintenance_commit_tx(
+            tx,
+            &[],
+            &[pika_core::catalog::CloudPurgeResult::Completed {
+                conversation_id: purge.conversation_id.clone(),
+                claim_token: purge.claim_token.clone(),
+            }],
+            130_100,
+        )?;
+        assert_eq!(commit.purges_completed, 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        meta.read(|r| catalog::get_cloud_model_meta_hints(r, "cc_exp_h")).unwrap(),
+        None,
+        "purge completion must delete cloud:model_meta:<id> setting"
+    );
 }

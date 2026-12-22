@@ -1071,12 +1071,13 @@ pub(crate) mod wasm {
                         return api_err_resp(ApiError::bad_request("invalid JSON body"), req_id);
                     }
                 };
-                // P1-02 Bug 1a: When changing model/provider, first verify lifecycle in PikaDO
-                // (so 400/404/410/409 sealed/initializing never wake a phantom ConversationDO or
-                // masquerade as 503), then fetch live context tokens from ConversationDO `/status`
-                // and FAIL CLOSED (`503 cloud_conv_status_unavailable`) if `/status` errors or
-                // omits `contextUsage.tokens` — NEVER bypass the PikaDO available-window check!
-                let active_context_tokens = if patch_req.provider.is_some() || patch_req.model.is_some() {
+                // P1-02 Bug 1a / P2 #4: When changing model, provider, contextWindow, or
+                // maxTokens, first verify lifecycle in PikaDO (so 400/404/410/409
+                // sealed/initializing never wake a phantom ConversationDO or masquerade as 503),
+                // then fetch live context tokens from ConversationDO `/status` and FAIL CLOSED
+                // (`503 cloud_conv_status_unavailable`) if `/status` errors or omits
+                // `contextUsage.tokens` — NEVER bypass the PikaDO available-window check!
+                let active_context_tokens = if patch_req.requires_context_window_check() {
                     let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
                         stub,
                         uid,

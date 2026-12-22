@@ -14,8 +14,8 @@ use crate::util::cut_bytes;
 use crate::{CoreResult, EngineConfig, sql_params};
 
 use super::{
-    BoundedSweepResult, bump_u64_setting, chunk_params, dedup_strs, get_u64_setting, placeholders,
-    set_u64_setting,
+    BoundedSweepResult, bump_u64_setting, chunk_params, dedup_strs, delete_setting,
+    get_blob_setting, get_u64_setting, placeholders, set_blob_setting, set_u64_setting,
 };
 
 /// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
@@ -34,6 +34,68 @@ pub const MAX_CLOUD_LIST_LIMIT: usize = 100;
 
 /// `settings` key for the monotonic tenant decommissioning freeze generation.
 pub const SETTING_CLOUD_FREEZE_GEN: &str = "cloud:freeze_gen";
+
+/// `settings` key prefix for optional per-conversation validated model metadata hints
+/// (`cloud:model_meta:<convId>`, zero schema change / zero `ALTER TABLE`; `Astra P1-10`).
+pub const CLOUD_MODEL_META_SETTING_PREFIX: &str = "cloud:model_meta:";
+
+/// Persisted optional per-conversation model metadata hints stored in `settings` under
+/// `cloud:model_meta:<convId>` so subsequent `GET /__internal/cloud-conv/config` convergences and
+/// non-model PATCHes preserve discovered model limits (e.g. `32K` windows) instead of regressing
+/// to `200K`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredCloudModelMetaHints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+}
+
+impl StoredCloudModelMetaHints {
+    pub fn is_empty(&self) -> bool {
+        self.context_window.is_none() && self.max_tokens.is_none() && self.api.is_none()
+    }
+}
+
+pub fn cloud_model_meta_setting_key(conv_id: &str) -> String {
+    format!("{CLOUD_MODEL_META_SETTING_PREFIX}{conv_id}")
+}
+
+pub fn get_cloud_model_meta_hints(
+    r: &dyn MetaRead,
+    conv_id: &str,
+) -> Result<Option<StoredCloudModelMetaHints>> {
+    let key = cloud_model_meta_setting_key(conv_id);
+    let Some(bytes) = get_blob_setting(r, &key)? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<StoredCloudModelMetaHints>(&bytes)
+        .ok()
+        .filter(|h| !h.is_empty()))
+}
+
+pub fn set_cloud_model_meta_hints(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    hints: Option<&StoredCloudModelMetaHints>,
+) -> Result<()> {
+    match hints.filter(|h| !h.is_empty()) {
+        Some(h) => {
+            let key = cloud_model_meta_setting_key(conv_id);
+            let bytes = serde_json::to_vec(h)?;
+            set_blob_setting(tx, &key, &bytes)
+        }
+        None => delete_cloud_model_meta_hints(tx, conv_id),
+    }
+}
+
+pub fn delete_cloud_model_meta_hints(tx: &mut dyn MetaTx, conv_id: &str) -> Result<()> {
+    let key = cloud_model_meta_setting_key(conv_id);
+    delete_setting(tx, &key)
+}
 
 /// Default `initializing` reservation timeout (`30 s`).
 pub const CLOUD_INIT_DEADLINE_MS: i64 = 30_000;
@@ -1060,6 +1122,7 @@ fn transition_row_to_deleting_tx(
     )?;
     withdraw_cloud_archive_stream_tx(tx, cfg, uid, &row.session_id, now_ms)?;
     upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+    delete_cloud_model_meta_hints(tx, &row.id)?;
     Ok(())
 }
 
@@ -1333,6 +1396,9 @@ pub struct PatchCloudConversation {
     pub data_access_mode: Option<CloudDataAccessMode>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
+    /// Forces `config_revision += 1` when an out-of-row runtime config property changes (e.g.
+    /// per-conversation `cloud:model_meta:<convId>` hints).
+    pub bump_config_revision: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1458,7 +1524,8 @@ pub fn patch_cloud_conversation(
         || patch.service_tier.is_some()
         || patch.language.is_some()
         || patch.tools_json.is_some()
-        || patch.data_access_mode.is_some();
+        || patch.data_access_mode.is_some()
+        || patch.bump_config_revision;
     if runtime_config_changed {
         row.config_revision = row.config_revision.saturating_add(1);
     }
@@ -2244,6 +2311,7 @@ pub fn cloud_maintenance_commit_tx(
                          WHERE id = ?1 AND lifecycle_state = 'deleting'",
                         sql_params!(conversation_id),
                     )?;
+                    delete_cloud_model_meta_hints(tx, conversation_id)?;
                     purges_completed += 1;
                 }
             }
