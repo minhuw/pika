@@ -226,7 +226,7 @@ function parseExpectedLspLockfilesFromCatalog(catalogSource) {
  * inside a release tarball against the SHA-256 digests pinned in `lsp-catalog.ts`.
  */
 function verifyTarballBundledLspLockfiles(tarballPath) {
-	const listOut = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8" });
+	const listOut = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 	const entries = listOut
 		.split("\n")
 		.map((s) => s.trim())
@@ -236,7 +236,10 @@ function verifyTarballBundledLspLockfiles(tarballPath) {
 		fail(`tarball ${tarballPath} is missing packages/pika-node/src/lsp-catalog.ts`);
 	}
 	const rootPrefix = catalogMember.slice(0, catalogMember.length - "/packages/pika-node/src/lsp-catalog.ts".length);
-	const catalogSource = execFileSync("tar", ["-xOzf", tarballPath, catalogMember], { encoding: "utf8" });
+	const catalogSource = execFileSync("tar", ["-xOzf", tarballPath, catalogMember], {
+		encoding: "utf8",
+		maxBuffer: 16 * 1024 * 1024,
+	});
 	const expected = parseExpectedLspLockfilesFromCatalog(catalogSource);
 	if (expected.length === 0) {
 		fail(`tarball ${tarballPath} has no lockfileDigests declared in ${catalogMember}`);
@@ -247,8 +250,8 @@ function verifyTarballBundledLspLockfiles(tarballPath) {
 		if (!entries.includes(pkgMember) || !entries.includes(lockMember)) {
 			fail(`tarball ${tarballPath} is missing bundled LSP lockfile(s) for ${spec.dirName}`);
 		}
-		const pkgBuf = execFileSync("tar", ["-xOzf", tarballPath, pkgMember]);
-		const lockBuf = execFileSync("tar", ["-xOzf", tarballPath, lockMember]);
+		const pkgBuf = execFileSync("tar", ["-xOzf", tarballPath, pkgMember], { maxBuffer: 16 * 1024 * 1024 });
+		const lockBuf = execFileSync("tar", ["-xOzf", tarballPath, lockMember], { maxBuffer: 16 * 1024 * 1024 });
 		const pkgSha = crypto.createHash("sha256").update(pkgBuf).digest("hex");
 		const lockSha = crypto.createHash("sha256").update(lockBuf).digest("hex");
 		if (pkgSha !== spec.packageJsonSha256) {
