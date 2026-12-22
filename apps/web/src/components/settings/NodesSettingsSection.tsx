@@ -17,13 +17,14 @@ import {
 	makeNativeDirectoryPicker,
 	makeNodeListFolders,
 } from "../../nodes/chrome/folderPickerWiring";
-import type { NodeView } from "../../nodes/client";
+import { type NodeView, nodeHasCapability } from "../../nodes/client";
 import { clientIdentity, IndexedDbKeyStore } from "../../nodes/identity";
 import { ModelsPanel } from "../../nodes/ModelsPanel";
 import { NodeClientsPanel } from "../../nodes/NodeClientsPanel";
 import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
 import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
+import { NodeLspSettingsPanel } from "./NodeLspSettingsPanel";
 import type { SettingsWorkspaceContext } from "./SettingsSections";
 import { Icon } from "../icons";
 import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
@@ -115,6 +116,7 @@ export function NodesSettingsSection({
 	const [savingAccess, setSavingAccess] = useState<Readonly<Record<string, boolean>>>({});
 	const [clientsOpen, setClientsOpen] = useState(false);
 	const [providersOpen, setProvidersOpen] = useState(false);
+	const [lspOpen, setLspOpen] = useState(false);
 	const [confirmRevoke, setConfirmRevoke] = useState(false);
 	const [revoking, setRevoking] = useState(false);
 	const [notice, setNotice] = useState<{ tone: "green" | "red"; text: string } | null>(null);
@@ -180,6 +182,7 @@ export function NodesSettingsSection({
 		setConfirmRevoke(false);
 		setClientsOpen(false);
 		setProvidersOpen(false);
+		setLspOpen(false);
 	}, [selectedNodeId]);
 
 	const liveById = useMemo(() => new Map(liveViews.map((v) => [v.info.id, v])), [liveViews]);
@@ -503,6 +506,44 @@ export function NodesSettingsSection({
 									) : (
 										<p className="py-1 text-[12px] text-muted">
 											Connect this node over an active E2E channel to manage direct per-node provider logins.
+										</p>
+									)}
+								</SettingsDisclosure>
+							</div>
+
+							<div className="border-b border-line py-2.5">
+								<SettingsDisclosure
+									open={lspOpen}
+									onToggle={() => setLspOpen((o) => !o)}
+									title="Language servers (LSP)"
+									badge={
+										<span className="text-[12px] text-muted">
+											{activeConnected && activeLive && !nodeHasCapability(activeLive, "lsp")
+												? "Upgrade required"
+												: "Code intelligence"}
+										</span>
+									}
+									buttonAttrs={{ "data-toggle-node-lsp": "" }}
+									panelAttrs={{ "data-node-lsp-container": "" }}
+								>
+									{activeConnected && client && activeLive ? (
+										nodeHasCapability(activeLive, "lsp") ? (
+											<NodeLspSettingsPanel
+												key={activeNode.id}
+												nodeId={activeNode.id}
+												nodeName={activeNode.name}
+												client={client}
+												{...(client.clientRole(activeNode.id) ? { clientRole: client.clientRole(activeNode.id) } : {})}
+												{...(onFeedback ? { onFeedback } : {})}
+											/>
+										) : (
+											<p className="py-1 text-[12px] text-muted" data-node-lsp-upgrade-hint="">
+												Upgrade pika-node to enable LSP language intelligence.
+											</p>
+										)
+									) : (
+										<p className="py-1 text-[12px] text-muted">
+											Connect this node over an active E2E channel to manage language servers.
 										</p>
 									)}
 								</SettingsDisclosure>

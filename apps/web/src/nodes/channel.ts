@@ -159,18 +159,20 @@ export class NodeChannel {
 	}
 
 	/**
-	 * One request returning `{ requestId, promise }` immediately. When `signal` aborts, `promise` rejects once with an
+	 * One request returning `{ requestId, promise, sendPromise }` immediately. When `signal` aborts, `promise` rejects once with an
 	 * `AbortError` and any late reply for `requestId` is ignored cleanly without disturbing the channel.
+	 * `sendPromise` reflects `#seal` + `route.send` settlement so send-bound outbound byte schedulers release credits strictly on send completion.
 	 */
 	requestCancelable<K extends RequestType>(
 		type: K,
 		params: Requests[K],
 		signal?: AbortSignal,
-	): { requestId: string; promise: Promise<Results[K]> } {
+	): { requestId: string; promise: Promise<Results[K]>; sendPromise: Promise<void> } {
 		const id = `r${++requestIds}`;
 		if (signal?.aborted) {
-			return { requestId: id, promise: Promise.reject(makeAbortError(signal.reason)) };
+			return { requestId: id, promise: Promise.reject(makeAbortError(signal.reason)), sendPromise: Promise.resolve() };
 		}
+		let sendPromise!: Promise<void>;
 		const promise = new Promise<Results[K]>((resolve, reject) => {
 			let settled = false;
 			const cleanup = () => {
@@ -197,12 +199,13 @@ export class NodeChannel {
 				resolve: settleResolve,
 				reject: settleReject,
 			});
-			this.#seal({ type, id, ...params }).catch((error: unknown) => {
+			sendPromise = this.#seal({ type, id, ...params });
+			sendPromise.catch((error: unknown) => {
 				this.#requests.delete(id);
 				settleReject(error instanceof Error ? error : new Error(String(error)));
 			});
 		});
-		return { requestId: id, promise };
+		return { requestId: id, promise, sendPromise };
 	}
 
 	/** A message without a reply (`term.input`, `term.resize`). */

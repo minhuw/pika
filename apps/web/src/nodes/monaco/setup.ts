@@ -6,14 +6,19 @@
  * - **Workers:** the one editor worker (diffs, word suggestions, links) is a Vite `?worker` chunk served from 'self';
  *   `getWorker` hands Monaco that worker, so it never builds a worker from a blob or another origin.
  * - **Languages:** syntax highlighting for every Monarch language Monaco ships, each tokenizer loaded on first use.
- *   The TypeScript, CSS, HTML, and JSON language services are left out: they see one remote file without its project,
- *   so their diagnostics would flag every import, and the TypeScript worker alone is several megabytes.
- * - **Editor features:** the contributions `editor.main` loads (find, folding, multi-cursor, the diff editor, ...).
+ *   Built-in TypeScript/CSS/HTML/JSON workers stay disabled; live language intelligence runs over E2E `lsp.*` via `LspBridge`.
+ * - **ITextModelService:** initialized strictly BEFORE `defineTheme` (RFC-011 §4.3.1 #3) so disjoint
+ *   `pika-node://`, `pika-preview://`, and `pika-readonly://` hover references route cleanly through `LspBridge`.
  */
 import "monaco-editor/internal/common/workers";
 import "monaco-editor/features/find/register";
 import "monaco-editor/languages/definitions/register.all";
 import * as monaco from "monaco-editor/editor/editor.api";
+import {
+	type ITextModelReference,
+	type ITextModelServiceOverride,
+	StandaloneServices,
+} from "monaco-editor/editor/standalone/browser/standaloneServices";
 import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import type { Theme } from "../../lib/theme";
 import { blend, WORKSPACE_TOKENS } from "../chrome/tokens";
@@ -25,6 +30,56 @@ declare global {
 }
 
 window.MonacoEnvironment = { getWorker: () => new EditorWorker() };
+
+export type TextModelReferenceHandler = (resource: monaco.Uri) => Promise<ITextModelReference>;
+
+let customTextModelRefHandler: TextModelReferenceHandler | undefined;
+
+/** Installs or clears the custom `ITextModelService.createModelReference` delegate used by `LspBridge`. */
+export function setTextModelReferenceHandler(handler: TextModelReferenceHandler | undefined): void {
+	customTextModelRefHandler = handler;
+}
+
+const pikaTextModelService: ITextModelServiceOverride = {
+	canHandleResource(resource: monaco.Uri): boolean {
+		if (resource.scheme === "pika-node" || resource.scheme === "pika-preview" || resource.scheme === "pika-readonly") {
+			return true;
+		}
+		return monaco.editor.getModel(resource) !== null;
+	},
+	async createModelReference(resource: monaco.Uri): Promise<ITextModelReference> {
+		if (
+			customTextModelRefHandler &&
+			(resource.scheme === "pika-node" || resource.scheme === "pika-preview" || resource.scheme === "pika-readonly")
+		) {
+			return await customTextModelRefHandler(resource);
+		}
+		const existing = monaco.editor.getModel(resource);
+		return {
+			object: { textEditorModel: existing ?? null },
+			dispose() {},
+		};
+	},
+	async createSyntheticDocument(value: string): Promise<ITextModelReference> {
+		const model = monaco.editor.createModel(value);
+		return {
+			object: { textEditorModel: model },
+			dispose() {
+				if (!model.isDisposed()) model.dispose();
+			},
+		};
+	},
+	registerTextModelContentProvider() {
+		return { dispose() {} };
+	},
+};
+
+// Initialize StandaloneServices with our custom `textModelService` strictly BEFORE `defineTheme`!
+try {
+	StandaloneServices.initialize({ textModelService: pikaTextModelService });
+} catch {
+	// Already initialized in a test environment.
+}
 
 // Workspace's ground, ink, and accent (`chrome/tokens.ts`), as the terminal uses them.
 for (const theme of ["light", "dark"] as const) {

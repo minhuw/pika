@@ -1,5 +1,6 @@
 import { type DiffMode, type DiffSource, diffSpec } from "./changes";
 import { NodeRequestError } from "./channel";
+import type { NodeLspClient } from "./client/lsp";
 import type { Expected, Stat } from "./contract";
 import { baseName, decodeText, type NodeFiles, normalizePosixPath } from "./files";
 
@@ -107,7 +108,29 @@ export interface DiffTab {
 	tabIncarnation: number;
 }
 
-export type EditorTab = FileTab | DiffTab;
+/** Read-only stdlib / dependency target loaded via ranged `lsp.read_target` (`RFC-011` §4.3.2 #2). */
+export interface LspTargetTab {
+	kind: "lsp-target";
+	key: string;
+	path: string;
+	name: string;
+	startLine: number;
+	endLine: number;
+	targetLine: number;
+	column: number;
+	totalLines?: number;
+	generationId?: string;
+	truncated: boolean;
+	lineTruncated?: boolean;
+	status: "loading" | "ready" | "too_large" | "failed";
+	text: string;
+	error?: string;
+	reveal?: Reveal;
+	/** Store-monotonic identity assigned when this read-only target tab was opened. */
+	tabIncarnation: number;
+}
+
+export type EditorTab = FileTab | DiffTab | LspTargetTab;
 
 export interface EditorSnapshot {
 	tabs: readonly EditorTab[];
@@ -127,12 +150,14 @@ export interface DidSaveEvent {
 
 const fileKey = (path: string): string => `file:${normalizePosixPath(path)}`;
 const diffKey = (path: string, mode: DiffMode): string => `diff:${mode}:${normalizePosixPath(path)}`;
+export const lspTargetKey = (path: string): string => `lsp-target:${normalizePosixPath(path)}`;
 
 /** One side of a diff as read from the node. */
 type Side = { kind: "text"; text: string } | { kind: "absent" } | { kind: "binary" } | { kind: "too_large" };
 
-/** Diff tabs that show the file on disk, and so follow its watch. */
-const watchesDisk = (tab: EditorTab, path: string): boolean => tab.path === path && (tab.kind === "file" || tab.mode !== "staged");
+/** Diff tabs that show the file on disk, and so follow its watch (`lsp-target` tabs are never watched). */
+const watchesDisk = (tab: EditorTab, path: string): boolean =>
+	tab.path === path && (tab.kind === "file" || (tab.kind === "diff" && tab.mode !== "staged"));
 
 export const isDirty = (tab: EditorTab): boolean =>
 	tab.kind === "file" &&
@@ -286,6 +311,7 @@ export class EditorStore {
 		}
 		const tasks: Promise<unknown>[] = [];
 		for (const tab of [...this.#tabs]) {
+			if (tab.kind === "lsp-target") continue;
 			if (tab.kind === "diff") {
 				tasks.push(this.refreshDiff(tab.key));
 				continue;
@@ -335,6 +361,128 @@ export class EditorStore {
 		this.#evictOverflow(key);
 		this.#emit();
 		await this.#load(path);
+	}
+
+	/** Clears a consumed reveal request on a file or read-only target tab so re-activating it won't re-jump. */
+	clearReveal(key: string): void {
+		const tab = this.tab(key);
+		if (!tab || (tab.kind !== "file" && tab.kind !== "lsp-target") || !tab.reveal) return;
+		this.#replace(key, { reveal: undefined });
+	}
+
+	/**
+	 * Opens a read-only external/stdlib target tab via ranged `lsp.read_target` (`startLine = max(1, targetLine - 500)`,
+	 * `maxLines = 2_000`, narrowing on byte truncation when `targetLine` falls outside the returned slice).
+	 */
+	async openLspTarget(
+		lsp: NodeLspClient | undefined,
+		rawPath: string,
+		options: { targetLine: number; column?: number; startLine?: number; generationId?: string },
+	): Promise<void> {
+		const path = normalizePosixPath(rawPath);
+		const key = lspTargetKey(path);
+		const targetLine = Math.max(1, Math.trunc(options.targetLine));
+		const column = Math.max(1, Math.trunc(options.column ?? 1));
+		const initialStart = Math.max(1, Math.trunc(options.startLine ?? Math.max(1, targetLine - 500)));
+		const existing = this.tab(key);
+
+		if (
+			existing?.kind === "lsp-target" &&
+			existing.status === "ready" &&
+			targetLine >= existing.startLine &&
+			targetLine <= existing.endLine &&
+			(!options.generationId || existing.generationId === options.generationId)
+		) {
+			this.#touch(key);
+			const localLine = Math.max(1, targetLine - existing.startLine + 1);
+			const revealCol = existing.lineTruncated ? 1 : column;
+			this.#replace(key, {
+				targetLine,
+				column,
+				reveal: { line: localLine, column: revealCol, serial: ++this.#serial },
+			});
+			return;
+		}
+
+		const tabIncarnation = existing?.kind === "lsp-target" ? existing.tabIncarnation : ++this.#nextTabIncarnation;
+		const loadingTab: LspTargetTab = {
+			kind: "lsp-target",
+			key,
+			path,
+			name: baseName(path),
+			startLine: initialStart,
+			endLine: initialStart,
+			targetLine,
+			column,
+			...(options.generationId ? { generationId: options.generationId } : {}),
+			truncated: false,
+			status: "loading",
+			text: "",
+			tabIncarnation,
+		};
+		if (!existing) {
+			this.#tabs = [...this.#tabs, loadingTab];
+			this.#touch(key);
+			this.#evictOverflow(key);
+			this.#emit();
+		} else {
+			this.#touch(key);
+			this.#replace(key, loadingTab);
+		}
+
+		if (!lsp || !lsp.supported) {
+			this.#replace(key, { status: "failed", error: "LSP is not available on this node." });
+			return;
+		}
+
+		const run = ++this.#nextDiffRun;
+		this.#diffRuns.set(key, run);
+
+		try {
+			let res = await lsp.readTarget({
+				path,
+				startLine: initialStart,
+				maxLines: 2_000,
+			});
+			// If byte truncation stopped before `targetLine`, narrow window tightly around `targetLine`!
+			if (res.truncated && targetLine > res.endLine) {
+				const narrowStart = Math.max(1, targetLine - 100);
+				res = await lsp.readTarget({
+					path,
+					startLine: narrowStart,
+					maxLines: 400,
+				});
+			}
+			const current = this.tab(key);
+			if (this.#diffRuns.get(key) !== run || current?.kind !== "lsp-target" || current.tabIncarnation !== tabIncarnation) {
+				return;
+			}
+			const localLine = Math.max(1, Math.min(Math.max(1, res.endLine - res.startLine + 1), targetLine - res.startLine + 1));
+			const revealCol = res.lineTruncated ? 1 : column;
+			this.#replace(key, {
+				status: "ready",
+				error: undefined,
+				startLine: res.startLine,
+				endLine: res.endLine,
+				...(res.totalLines !== undefined ? { totalLines: res.totalLines } : {}),
+				truncated: res.truncated,
+				...(res.lineTruncated !== undefined ? { lineTruncated: res.lineTruncated } : {}),
+				text: res.text,
+				targetLine,
+				column,
+				reveal: { line: localLine, column: revealCol, serial: ++this.#serial },
+			});
+		} catch (error) {
+			const current = this.tab(key);
+			if (this.#diffRuns.get(key) !== run || current?.kind !== "lsp-target" || current.tabIncarnation !== tabIncarnation) {
+				return;
+			}
+			if (error instanceof NodeRequestError && error.code === "too_large") {
+				this.#replace(key, { status: "too_large", error: error.message });
+				return;
+			}
+			this.#replace(key, { status: "failed", error: messageOf(error) });
+		}
 	}
 
 	/**
@@ -588,8 +736,8 @@ export class EditorStore {
 		this.#lru.delete(tab.key);
 		this.#diffRuns.delete(tab.key);
 		if (tab.kind === "file") this.#reverifyAfterLoad.delete(tab.path);
-		// A file tab and a diff of it share the path's watch.
-		if (!this.#tabs.some((other) => watchesDisk(other, tab.path))) this.#unwatch(tab.path);
+		// A file tab and a diff of it share the path's watch; read-only `lsp-target` tabs never watch disk.
+		if (tab.kind !== "lsp-target" && !this.#tabs.some((other) => watchesDisk(other, tab.path))) this.#unwatch(tab.path);
 	}
 
 	#evictOverflow(protectKey?: string): void {
@@ -983,7 +1131,7 @@ export class EditorStore {
 		this.#replace(key, { disk });
 	}
 
-	#replace(key: string, change: Partial<FileTab> | Partial<DiffTab>): void {
+	#replace(key: string, change: Partial<FileTab> | Partial<DiffTab> | Partial<LspTargetTab>): void {
 		let found = false;
 		this.#tabs = this.#tabs.map((tab) => {
 			if (tab.key !== key) return tab;

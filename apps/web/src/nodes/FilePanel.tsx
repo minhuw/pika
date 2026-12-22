@@ -28,7 +28,7 @@ import { CHANGE_GROUPS, changeMode, type Change, type ChangeGroup, type ChangesS
 import { homePath } from "./client";
 import type { CodeEditorSelection, DiffControl } from "./CodeEditor";
 import { sanitize, type DirEntry } from "./contract";
-import { type DiffTab, type EditorStore, type EditorTab, type FileTab } from "./editor";
+import { type DiffTab, type EditorStore, type EditorTab, type FileTab, type LspTargetTab } from "./editor";
 import { baseName, dirName, joinPath, READ_LIMIT_LABEL, type NodeFiles } from "./files";
 import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type MenuEntry } from "./chrome/Menu";
 import { tip } from "./chrome/Tooltips";
@@ -39,6 +39,7 @@ import {
 	InlineReviewNoteComposer,
 	ReviewNoteTrigger,
 } from "./workspace/DiffReviewControls";
+import { LspTargetHeader } from "./workspace/LspTargetView";
 import { computeDiffHunks, type DiffHunk, type ReviewComment } from "./workspace/reviewComments";
 
 /**
@@ -361,6 +362,8 @@ export interface EditorTabBodyProps {
 	/** Every editor key open on the node; Monaco drops the models of others. */
 	keys: readonly string[];
 	theme: Theme;
+	/** Optional tab-group ID for split-aware LSP navigation. */
+	sourceGroupId?: string;
 	diffInline: boolean;
 	onDiffInline: (inline: boolean) => void;
 	/** The buffer changed: an edited preview is kept. */
@@ -404,10 +407,10 @@ export function EditorTabBody(props: EditorTabBodyProps) {
 			className="flex min-h-0 min-w-0 flex-1 flex-col"
 			data-editor-body={tab.key}
 			onKeyDown={(event) => {
-				// Cmd/Ctrl-S anywhere in the tab saves it, and never opens the browser's own save.
+				// Cmd/Ctrl-S anywhere in the tab saves it (no-op for read-only lsp-target/diff tabs), never opening browser save.
 				if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "s") {
 					event.preventDefault();
-					void store.save(tab.key);
+					if (tab.kind === "file") void store.save(tab.key);
 				}
 			}}
 		>
@@ -734,11 +737,13 @@ function TabBody(
 				tab={tab}
 				open={props.keys}
 				theme={props.theme}
+				{...(props.sourceGroupId ? { sourceGroupId: props.sourceGroupId } : {})}
 				onChange={(key, text) => {
 					store.edit(key, text);
 					props.onEdit?.(key);
 				}}
 				onSave={(key) => void store.save(key)}
+				onClearReveal={(key) => store.clearReveal(key)}
 				{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
 				diffInline={props.diffInline}
 				onDiff={props.onDiff}
@@ -747,6 +752,7 @@ function TabBody(
 	);
 
 	if (tab.kind === "diff") return <DiffBody {...props} tab={tab} editor={editor} />;
+	if (tab.kind === "lsp-target") return <LspTargetBody tab={tab} home={props.home} editor={editor} />;
 
 	const body = tab.body;
 	if (body.kind === "loading") return <Centered>Reading {sanitize(tab.name)}…</Centered>;
@@ -773,6 +779,32 @@ function TabBody(
 			<FileStatus tab={tab} store={store} nodeName={nodeName} />
 			{editor}
 		</>
+	);
+}
+
+/** A read-only external/stdlib target tab opened via LSP Go-to-Definition (`RFC-011` §4.3.2 #2). */
+function LspTargetBody({ tab, home, editor }: { tab: LspTargetTab; home: string; editor: ReactNode }) {
+	return (
+		<div className="flex min-h-0 flex-1 flex-col" data-lsp-target-view={tab.key}>
+			<LspTargetHeader tab={tab} home={home} />
+			{tab.status === "loading" ? (
+				<Centered>Reading {sanitize(tab.name)}…</Centered>
+			) : tab.status === "too_large" ? (
+				<Centered>
+					<span data-lsp-target-too-large="">
+						{sanitize(tab.name)} exceeds the 16 MiB read-only target inspection limit. Open it directly on the node instead.
+					</span>
+				</Centered>
+			) : tab.status === "failed" ? (
+				<div className="p-3">
+					<Callout tone="red" title={`Could not read ${sanitize(tab.name)}`}>
+						{sanitize(tab.error ?? "Failed to read external target.")}
+					</Callout>
+				</div>
+			) : (
+				editor
+			)}
+		</div>
 	);
 }
 

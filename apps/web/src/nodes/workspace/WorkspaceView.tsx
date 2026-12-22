@@ -13,7 +13,7 @@ import { ApiContext } from "../../lib/api";
 import { copyText } from "../../lib/clipboard";
 import type { Theme } from "../../lib/theme";
 import type { NodeChannel } from "../channel";
-import { agentLabel, isSpawningPhase, paneLabel, type AgentThreadState } from "../client";
+import { agentLabel, isSpawningPhase, type NodesClient, type NodeView, paneLabel, type AgentThreadState } from "../client";
 import { InlineRename } from "../chrome/InlineRename";
 import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "../chrome/Menu";
 import { tip } from "../chrome/Tooltips";
@@ -43,6 +43,7 @@ import { ThreadTabShell } from "./ThreadTabShell";
 import { FloatingHighlightsCard, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { HudTelemetryContext } from "./hud/HudTelemetryContext";
 import { isServiceTier, type AgentChatroomSummary, type ServiceTier } from "./hud/types";
+import { LspStatusPill } from "./LspStatusPill";
 import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
@@ -96,6 +97,8 @@ export interface AgentThreadActions {
 export interface WorkspaceViewProps {
 	node: string;
 	nodeName: string;
+	nodeView?: NodeView;
+	client?: NodesClient | null;
 	home: string;
 	ws: Workspace;
 	channel?: NodeChannel;
@@ -176,6 +179,7 @@ function tabTitle(tab: WorkspaceTab, terminals: ReadonlyMap<string, TerminalInfo
 	}
 	if (tab.kind === "desktop") return { name: "Desktop", detail: "RTC", title: `Remote Desktop (${tab.nodeId})` };
 	const name = sanitize(baseName(tab.path));
+	if (tab.kind === "lsp-target") return { name, detail: "read-only", title: sanitize(tab.path) };
 	return tab.kind === "diff" ? { name, detail: diffKind(tab), title: sanitize(tab.path) } : { name, title: sanitize(tab.path) };
 }
 
@@ -510,7 +514,7 @@ function GroupPanel({
 						action={view.onQuickOpen && <button type="button" className={cx(BUTTON.secondary, "h-7")} onClick={view.onQuickOpen}>Open file</button>}
 					/>
 				) : active ? (
-					<TabBody tab={active} view={view} />
+					<TabBody tab={active} groupId={group.id} view={view} />
 				) : (
 					<EmptyCanvas
 						attr="data-group-empty" hero={<KubaiWorkspaceEmptyHero size={48} />} maxWidth="max-w-[340px]"
@@ -628,7 +632,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 	);
 }
 
-function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps }) {
+function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; view: WorkspaceViewProps }) {
 	const api = useContext(ApiContext);
 	const { actions, terminals } = view;
 	if (tab.kind === "agent" || tab.kind === "draft") return <ThreadTabShellBody key={tab.mountKey ?? tab.id} tab={tab} view={view} />;
@@ -663,7 +667,10 @@ function TabBody({ tab, view }: { tab: WorkspaceTab; view: WorkspaceViewProps })
 	const { node, nodeName, home, editors: store, editorKeys: keys, theme, diffInline, onDiffInline } = view;
 	return wrap(
 		<EditorTabBody
-			{...{ node, nodeName, home, store, keys, theme, diffInline, onDiffInline }} tab={editorTab} onEdit={() => actions.promote(tab.id)}
+			{...{ node, nodeName, home, store, keys, theme, diffInline, onDiffInline }}
+			sourceGroupId={groupId}
+			tab={editorTab}
+			onEdit={() => actions.promote(tab.id)}
 			{...opt({ onSelectionChange: view.onEditorSelectionChange, onAddReviewComment: view.onAddReviewComment, onRefreshChanges: view.onRefreshChanges })}
 		/>,
 		true,
@@ -708,6 +715,17 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 					return tab ? <TabItem key={id} tab={tab} active={group.activeTabId === id} view={view} onKeyDown={keyDown} onMenu={onMenu} rename={rename} /> : null;
 				})}
 			</div>
+			{active?.kind === "file" && view.nodeView && (
+				<div className="flex shrink-0 items-center px-1.5">
+					<LspStatusPill
+						nodeId={view.node}
+						nodeView={view.nodeView}
+						filePath={active.path}
+						client={view.client}
+						{...(view.clientRole ? { clientRole: view.clientRole } : {})}
+					/>
+				</div>
+			)}
 			{active?.kind === "terminal" && <TerminalActions tab={active} view={view} />}
 			{active?.kind === "agent" && !isSpawningPhase(view.agentThreads?.get(active.agentId)?.spawnPhase) && (view.majorMode === undefined || multi) && <AgentActions tab={active} view={view} />}
 			{group.tabOrder.length > 0 && (
@@ -878,7 +896,7 @@ function TabItem({
 					{tab.pinned && <PinGlyph />}
 					{mark ? (
 						<StatusGlyph mark={mark} />
-					) : tab.kind === "file" ? (
+					) : tab.kind === "file" || tab.kind === "lsp-target" ? (
 						<FileTypeIcon path={tab.path} size={13} />
 					) : (
 						<Icon name={TAB_KIND_ICON[tab.kind] ?? "file"} size={12} className="shrink-0" />
@@ -988,7 +1006,9 @@ export function tabMenuItems(ws: Workspace, tabId: string, actions: WorkspaceAct
 					"separator" as const,
 				]),
 		{ id: "pin", label: tab.pinned ? "Unpin" : "Pin", icon: "pin", run: () => actions.setPinned(tab.id, !tab.pinned) },
-		...(tab.kind === "file" || tab.kind === "diff" ? [{ id: "copy-path", label: "Copy Path", icon: "copy" as const, run: () => void copyText(tab.path) }] : []),
+		...(tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target"
+			? [{ id: "copy-path", label: "Copy Path", icon: "copy" as const, run: () => void copyText(tab.path) }]
+			: []),
 		"separator",
 		{ id: "close", label: "Close", icon: "close", run: () => actions.close(tab.id), ...withShortcut("tab.close") },
 		...(others ? [{ id: "close-others", label: "Close Others", run: () => actions.closeOthers(tab.id) }] : []),

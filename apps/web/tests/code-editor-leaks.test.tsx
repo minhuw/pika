@@ -18,7 +18,11 @@ import { renderWithApi } from "./support/render";
 import { DEFAULT_HOME, jsonResponse, makeTerminal, reply } from "./support/workspace";
 
 const monacoMock = await vi.hoisted(async () => (await import("./support/monaco")).createMonacoMock());
-vi.mock("../src/nodes/monaco/setup", () => ({ monaco: monacoMock.monaco, themeName: (t: Theme) => `pika-${t}` }));
+vi.mock("../src/nodes/monaco/setup", () => ({
+	monaco: monacoMock.monaco,
+	themeName: (t: Theme) => `pika-${t}`,
+	setTextModelReferenceHandler: vi.fn(),
+}));
 
 import CodeEditor, { pruneModels } from "../src/nodes/CodeEditor";
 import { EditorTabBody, pruneCodeEditorModels } from "../src/nodes/FilePanel";

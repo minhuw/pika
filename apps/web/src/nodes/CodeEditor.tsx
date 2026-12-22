@@ -1,9 +1,11 @@
 import { useEffect, useRef } from "react";
 import type { Theme } from "../lib/theme";
-import type { DiffTab, EditorTab, FileTab } from "./editor";
+import { type DiffTab, type EditorTab, type FileTab, isDirty, type LspTargetTab } from "./editor";
 import { normalizePosixPath } from "./files";
 import { MONO_FONT_FAMILY } from "./fonts";
 import { languageFor } from "./language";
+import { getLspBridge, setLspBridge } from "./lsp-bridge-handle";
+import { LspBridge } from "./monaco/lspBridge";
 import { monaco, themeName } from "./monaco/setup";
 
 /**
@@ -132,7 +134,30 @@ const OPTIONS: monaco.editor.IEditorOptions = {
 	minimap: { enabled: false },
 	scrollBeyondLastLine: false,
 	renderLineHighlight: "line",
+	gotoLocation: {
+		multipleDefinitions: "goto",
+		multipleTypeDefinitions: "goto",
+		multipleReferences: "goto",
+		alternativeDefinitionCommand: "",
+		alternativeTypeDefinitionCommand: "",
+	},
 };
+
+let sharedLspBridge: LspBridge | null = null;
+
+/** Lazily constructs and registers the singleton Monaco `LspBridge` inside the lazy CodeEditor chunk. */
+export function ensureWorkspaceLspBridge(): LspBridge {
+	if (!sharedLspBridge) {
+		sharedLspBridge = new LspBridge({
+			openFileTab: () => {},
+			openReadOnlyTargetTab: () => {},
+		});
+		if (!getLspBridge()) {
+			setLspBridge(sharedLspBridge);
+		}
+	}
+	return sharedLspBridge;
+}
 
 function clearMarkersAndDispose(model: monaco.editor.ITextModel): void {
 	if (typeof monaco.editor.getModelMarkers === "function" && typeof monaco.editor.setModelMarkers === "function" && model.uri) {
@@ -322,14 +347,18 @@ function readEditorSelection(
 }
 
 export interface CodeEditorProps {
-	/** The node, so two nodes' tabs for the same path keep their own models. */
+	/** The node, which scopes Monaco's models. */
 	scope: string;
 	tab: EditorTab;
 	/** Every open tab's key; models of the others are dropped. */
 	open: readonly string[];
 	theme: Theme;
+	/** Optional tab-group ID for split-aware Go-to-Definition and `F8` navigation. */
+	sourceGroupId?: string;
 	onChange: (key: string, text: string) => void;
 	onSave: (key: string) => void;
+	/** Clears a consumed reveal request so switching tabs back does not re-jump. */
+	onClearReveal?: (key: string) => void;
 	/** Emits non-empty selections from Monaco (or `null` when cleared) for Composer Context Chips. */
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	/** Diffs one column above the other. */
@@ -353,6 +382,14 @@ export default function CodeEditor(props: CodeEditorProps) {
 				theme={theme}
 				inline={props.diffInline === true}
 				onDiff={props.onDiff}
+				onSelectionChange={props.onSelectionChange}
+			/>
+		) : tab.kind === "lsp-target" ? (
+			<LspTargetEditorView
+				key={`lsp-target:${scope}\0${tab.key}`}
+				tab={tab}
+				theme={theme}
+				onClearReveal={props.onClearReveal}
 				onSelectionChange={props.onSelectionChange}
 			/>
 		) : tab.body.kind !== "text" ? null : tab.compare && tab.disk && tab.disk.kind !== "deleted" && tab.disk.text !== undefined ? (
@@ -440,7 +477,12 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			selection?.dispose();
 			changes.dispose();
 			editor.setModel(null);
-			if (active) modelRegistry.detach(active);
+			if (active) {
+				modelRegistry.detach(active);
+				if (active.attached === 0) {
+					sharedLspBridge?.setFileVisibility(active.scope, active.path, false);
+				}
+			}
 			current.current = undefined;
 			editor.dispose();
 			editorRef.current = null;
@@ -448,16 +490,42 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 	}, [handlers]);
 
 	useEffect(() => {
+		const editor = editorRef.current;
+		if (!editor) return;
+		const bridge = ensureWorkspaceLspBridge();
+		return bridge.attachEditor(editor, scope, {
+			...(props.sourceGroupId ? { sourceGroupId: props.sourceGroupId } : {}),
+		});
+	}, [scope, props.sourceGroupId]);
+
+	useEffect(() => {
 		const editor = editorRef.current!;
 		const entry = modelRegistry.modelFor(scope, tab, text);
-		if (editor.getModel() === entry.model) return;
-		const previous = current.current;
-		if (previous) previous.view = editor.saveViewState();
-		current.current = entry;
-		modelRegistry.attach(entry);
-		editor.setModel(entry.model);
-		if (previous) modelRegistry.detach(previous);
-		if (entry.view) editor.restoreViewState(entry.view);
+		const bridge = ensureWorkspaceLspBridge();
+		if (editor.getModel() !== entry.model) {
+			const previous = current.current;
+			if (previous) {
+				previous.view = editor.saveViewState();
+			}
+			current.current = entry;
+			modelRegistry.attach(entry);
+			editor.setModel(entry.model);
+			if (previous) {
+				modelRegistry.detach(previous);
+				if (previous.attached === 0) {
+					bridge.setFileVisibility(previous.scope, previous.path, false);
+				}
+			}
+			if (entry.view) editor.restoreViewState(entry.view);
+		}
+		const diskHash = tab.body.kind === "text" ? tab.body.stat.hash : undefined;
+		void bridge.syncFileModel(scope, tab.path, entry.model, {
+			modelIncarnation: entry.modelIncarnation,
+			visible: true,
+			localRevision: tab.localRevision,
+			...(diskHash ? { expectedDiskHash: diskHash } : {}),
+			isDirty: isDirty(tab),
+		});
 	}, [scope, tab, text]);
 
 	const reveal = tab.reveal;
@@ -467,7 +535,8 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 		const position = { lineNumber: reveal.line, column: reveal.column };
 		editor.setPosition(position);
 		editor.revealPositionInCenter(position);
-	}, [reveal]);
+		handlers.current.onClearReveal?.(handlers.current.tab.key);
+	}, [handlers, reveal]);
 
 	return <div ref={host} className="min-h-0 flex-1" data-code-editor={tab.path} />;
 }
@@ -610,4 +679,93 @@ function DiffView({
 	}, [tab.original, tab.modified, tab.path]);
 
 	return <div ref={host} className="min-h-0 flex-1" data-diff-editor={tab.path} />;
+}
+
+/**
+ * Read-only Monaco editor for `LspTargetTab` (`kind: "lsp-target"`, `RFC-011` §4.3.2 #2).
+ * Uses a temporary `inmemory://` model (never `pika-node://`) and translates gutter line numbers via
+ * `lineNumbers: (n) => String(startLine + n - 1)`.
+ */
+function LspTargetEditorView({
+	tab,
+	theme,
+	onClearReveal,
+	onSelectionChange,
+}: {
+	tab: LspTargetTab;
+	theme: Theme;
+	onClearReveal?: (key: string) => void;
+	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+}) {
+	const host = useRef<HTMLDivElement>(null);
+	const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
+	const modelRef = useRef<monaco.editor.ITextModel | null>(null);
+	const initialTheme = useRef(theme);
+	const startLineRef = useRef(tab.startLine);
+	startLineRef.current = tab.startLine;
+	const clearRevealRef = useRef(onClearReveal);
+	clearRevealRef.current = onClearReveal;
+	const reportSelection = useRef(onSelectionChange);
+	reportSelection.current = onSelectionChange;
+
+	useEffect(() => {
+		const model = monaco.editor.createModel("", language(tab.path));
+		modelRef.current = model;
+		const editor = monaco.editor.create(host.current!, {
+			...OPTIONS,
+			model,
+			readOnly: true,
+			theme: themeName(initialTheme.current),
+			lineNumbers: (n) => String(startLineRef.current + n - 1),
+		});
+		editorRef.current = editor;
+		const selection =
+			typeof editor.onDidChangeCursorSelection === "function"
+				? editor.onDidChangeCursorSelection(() => {
+						const raw = readEditorSelection(editor, model, tab.path);
+						if (!raw) {
+							reportSelection.current?.(null);
+							return;
+						}
+						const offset = startLineRef.current - 1;
+						reportSelection.current?.({
+							...raw,
+							startLine: raw.startLine + offset,
+							endLine: raw.endLine + offset,
+						});
+					})
+				: undefined;
+		return () => {
+			selection?.dispose();
+			editor.setModel(null);
+			editor.dispose();
+			model.dispose();
+			editorRef.current = null;
+			modelRef.current = null;
+		};
+	}, [tab.path]);
+
+	useEffect(() => {
+		const model = modelRef.current;
+		const editor = editorRef.current;
+		if (!model || !editor) return;
+		if (model.getValue() !== tab.text) {
+			model.setValue(tab.text);
+		}
+		editor.updateOptions({
+			lineNumbers: (n) => String(tab.startLine + n - 1),
+		});
+	}, [tab.text, tab.startLine]);
+
+	const reveal = tab.reveal;
+	useEffect(() => {
+		const editor = editorRef.current;
+		if (!editor || !reveal) return;
+		const position = { lineNumber: reveal.line, column: reveal.column };
+		editor.setPosition(position);
+		editor.revealPositionInCenter(position);
+		clearRevealRef.current?.(tab.key);
+	}, [reveal, tab.key]);
+
+	return <div ref={host} className="min-h-0 flex-1" data-lsp-target-editor={tab.path} />;
 }

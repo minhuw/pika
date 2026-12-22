@@ -22,6 +22,7 @@ import type {
 	TerminalInfo,
 } from "../contract";
 import type { NodeFiles } from "../files";
+import type { NodeLspClient } from "./lsp";
 import type { KeyStore, PinnedNode } from "../identity";
 import type { AgentMutationMeta, OptimisticLedger, ResolvedApprovalRecord } from "../optimistic-ledger";
 import type { SlashStorageLike } from "../slash-commands";
@@ -299,6 +300,7 @@ export interface NodeEntry {
 	channel?: NodeChannel;
 	/** The ready channel's file layer, made on first use. */
 	files?: NodeFiles;
+	lsp?: NodeLspClient;
 	/** Authoritative server-confirmed terminals. */
 	rawTerminals: TerminalInfo[];
 	/** Projected terminals (`rawTerminals` + `OptimisticLedger`). */

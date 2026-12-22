@@ -18,15 +18,16 @@ import {
 import { useAppliedTheme, useTheme } from "../lib/theme";
 import { buildQuickRoots, makeNativeDirectoryPicker, makeNodeListFolders } from "../nodes/chrome/folderPickerWiring";
 import { useMenu } from "../nodes/chrome/Menu";
-import { paneSession } from "../nodes/client";
+import { nodeHasCapability, paneSession } from "../nodes/client";
 import { type AgentModelProviderCatalog, sanitize, type TerminalInfo } from "../nodes/contract";
+import { getLspBridge, subscribeLspBridge } from "../nodes/lsp-bridge-handle";
 import { EnsureWorkspaceRuntime, NodesClientFactory, useWorkspaceRuntime } from "../nodes/runtime";
 import { railAgents, useInbox } from "../nodes/workspace/AgentRail";
 import { AgentStreamProvider } from "../nodes/workspace/AgentStreamContext";
 import { DEFAULT_COMPANION_WIDTH } from "../nodes/workspace/CompanionAgentPane";
 import { agentInboxKey, inboxBadge, inboxKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
-import { type AgentTab, activeTab, addTab, closeTab, diffTab, fileTab, terminalTab, type WorkspaceTab } from "../nodes/workspace/model";
+import { type AgentTab, activeTab, addTab, closeTab, diffTab, fileTab, lspTargetTab, terminalTab, type WorkspaceTab } from "../nodes/workspace/model";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
 import { placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
 import { SlotRegistry } from "../nodes/workspace/slots";
@@ -610,6 +611,81 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 			if (layout.majorMode !== "code") openCodeSidebar("files");
 		},
 		[layout.majorMode, openCodeSidebar, ready, terminalCtrl],
+	);
+
+	// Connect lazily loaded Monaco `LspBridge` to Workspace host hooks & LSP-capable connected nodes (`RFC-011` §4.3).
+	const lspBridge = useSyncExternalStore(subscribeLspBridge, getLspBridge);
+	const registeredLspNodesRef = useRef(new Map<string, () => void>());
+	useEffect(() => {
+		if (!lspBridge) return;
+		lspBridge.setHost({
+			openFileTab: (targetNodeId, filePath, opts) => {
+				terminalCtrl.openEditor(targetNodeId, fileTab(filePath), {
+					focus: opts?.focus ?? true,
+					...(opts?.sourceGroupId ? { sourceGroupId: opts.sourceGroupId } : {}),
+					...(opts?.line !== undefined ? { at: { line: opts.line, ...(opts.column !== undefined ? { column: opts.column } : {}) } } : {}),
+				});
+				if (layout.majorMode !== "code") openCodeSidebar("files");
+			},
+			openReadOnlyTargetTab: (targetNodeId, filePath, opts) => {
+				terminalCtrl.openEditor(
+					targetNodeId,
+					lspTargetTab(filePath, opts.targetLine, {
+						...(opts.column !== undefined ? { column: opts.column } : {}),
+						...(opts.startLine !== undefined ? { startLine: opts.startLine } : {}),
+						...(opts.generationId ? { generationId: opts.generationId } : {}),
+					}),
+					{ focus: opts.focus ?? true },
+				);
+				if (layout.majorMode !== "code") openCodeSidebar("files");
+			},
+			onFixWithAgent: surfaces.pinSurfaceChip,
+		});
+	}, [layout.majorMode, lspBridge, openCodeSidebar, surfaces.pinSurfaceChip, terminalCtrl]);
+
+	useEffect(() => {
+		const registered = registeredLspNodesRef.current;
+		if (!lspBridge || !client) {
+			for (const unsub of registered.values()) unsub();
+			registered.clear();
+			return;
+		}
+		const activeCapable = new Set<string>();
+		for (const view of snapshot.nodes) {
+			if (!nodeHasCapability(view, "lsp")) continue;
+			const targetNodeId = view.info.id;
+			activeCapable.add(targetNodeId);
+			const files = client.files(targetNodeId);
+			const store = editorFor(targetNodeId);
+			if (!registered.has(targetNodeId)) {
+				const lsp = client.lsp(targetNodeId);
+				if (!lsp) continue;
+				const unsub = lspBridge.registerNode(targetNodeId, lsp, {
+					...(files ? { files } : {}),
+					editorStore: store,
+				});
+				registered.set(targetNodeId, unsub);
+			} else {
+				lspBridge.updateNodeServices(targetNodeId, {
+					...(files ? { files } : {}),
+					editorStore: store,
+				});
+			}
+		}
+		for (const [targetNodeId, unsub] of [...registered]) {
+			if (!activeCapable.has(targetNodeId)) {
+				unsub();
+				registered.delete(targetNodeId);
+			}
+		}
+	}, [client, editorFor, lspBridge, snapshot.nodes]);
+
+	useEffect(
+		() => () => {
+			for (const unsub of registeredLspNodesRef.current.values()) unsub();
+			registeredLspNodesRef.current.clear();
+		},
+		[],
 	);
 
 	const mintIceServers = useCallback(

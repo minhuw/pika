@@ -19,6 +19,7 @@ import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
+import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
@@ -523,10 +524,13 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								controllerRef={surfaces.desktopControllerRef}
 							/>
 						) : ready && workspace && editors && slots && terminalCtrl.actions ? (
-							<WorkspaceView
-								node={ready.info.id}
-								nodeName={ready.info.name}
-								home={home}
+							<>
+								<WorkspaceView
+									node={ready.info.id}
+									nodeName={ready.info.name}
+									nodeView={ready}
+									client={client}
+									home={home}
 								ws={workspace}
 								majorMode={layout.majorMode}
 								highlightsOpen={layout.highlightsOpen}
@@ -583,6 +587,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								actions={terminalCtrl.actions}
 								onLayout={onLayout}
 							/>
+							<LspReferenceDrawer home={home} />
+							</>
 						) : client && selected ? (
 							<NodeGate client={client} view={selected} fingerprint={snapshot.fingerprint} />
 						) : (

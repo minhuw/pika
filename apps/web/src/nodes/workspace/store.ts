@@ -2,7 +2,7 @@ import { storageKey } from "../../lib/storage";
 import {
 	activate, activeTab, addTab, agentTab, agentTabId, allAgents, allTerminals, closeTab, createWorkspace, draftTab,
 	focusPane, groupOf, pruneAgents, pruneTerminals, removeTerminal, replaceTab, restoreWorkspace, splitTab,
-	storeWorkspace, tabOfAgent, tabOfTerminal, terminalTab, type DiffTab, type DraftTab, type FileTab, type Workspace,
+	storeWorkspace, tabOfAgent, tabOfTerminal, terminalTab, type DiffTab, type DraftTab, type FileTab, type LspTargetTabSpec, type Workspace,
 	type WorkspaceTab,
 } from "./model";
 import { placeOpen } from "./placement";
@@ -364,7 +364,7 @@ export class NodeWorkspaces {
 		this.#commit();
 	}
 
-	openEditor(place: string, tab: FileTab | DiffTab, options: OpenOptions = {}): string {
+	openEditor(place: string, tab: FileTab | DiffTab | LspTargetTabSpec, options: OpenOptions = {}): string {
 		let groupId = "";
 		this.update(place, (ws) => {
 			const placement = placeOpen(ws, options.sourceGroupId ?? ws.activeGroupId, tab.id);

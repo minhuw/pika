@@ -127,6 +127,7 @@ import {
 	toBase64Url,
 } from "./contract";
 import { NodeFiles } from "./files";
+import { NodeLspClient } from "./client/lsp";
 import { clientIdentity, webCryptoAvailable } from "./identity";
 import {
 	type AgentMutationMeta,
@@ -330,6 +331,8 @@ export class NodesClient {
 			clearAllGraceTimers(entry);
 			clearPendingSpawns(entry, closedErr);
 			entry.ledger.dispose();
+			entry.lsp?.dispose();
+			entry.lsp = undefined;
 			entry.channel?.close("closed");
 		}
 		for (const pending of this.#startupTimers.values()) clearTimeout(pending.timer);
@@ -505,6 +508,19 @@ export class NodesClient {
 			entry.files = new NodeFiles(channel);
 		}
 		return entry.files;
+	}
+
+	/** Returns the per-node RFC-011 LSP client (always dormant when the node lacks `"lsp"` capability). */
+	lsp(node: string): NodeLspClient | undefined {
+		const entry = this.#entries.get(node);
+		if (!entry) return undefined;
+		const channel = this.channel(node);
+		if (!entry.lsp) {
+			entry.lsp = new NodeLspClient(node, channel);
+		} else if (entry.lsp.channel !== channel) {
+			entry.lsp.setChannel(channel);
+		}
+		return entry.lsp;
 	}
 
 	onEvent(listener: (node: string, event: NodeEvent) => void): () => void {
@@ -1626,11 +1642,15 @@ export class NodesClient {
 		entry.channel = undefined;
 		entry.files?.dispose();
 		entry.files = undefined;
+		entry.lsp?.setChannel(undefined);
 		markThreadsDetached(entry);
 		if (code !== undefined) channel?.close(code);
 	}
 
 	#runNodeStartupFetches(node: string, entry: NodeEntry): void {
+		if (entry.lsp) {
+			entry.lsp.setChannel(this.channel(node));
+		}
 		void this.refreshTerminals(node).catch(() => {});
 		void this.refreshCheckouts(node).catch((error: unknown) => this.#fail(node, error));
 		if (this.capabilities(node).has("agent")) {
@@ -1671,6 +1691,7 @@ export class NodesClient {
 		entry.link = state;
 		if (state.kind === "ready") {
 			entry.handshakeRetries = 0;
+			entry.lsp?.setChannel(channel);
 			this.#scheduleNodeStartupFetches(node, channel, entry);
 		}
 		if (state.kind === "closed") {

@@ -11,7 +11,11 @@ import { connectFakeClient, jsonResponse, makeAgent as baseAgent, makeTerminal a
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 const monacoMock = await vi.hoisted(async () => (await import("./support/monaco")).createMonacoMock());
-vi.mock("../src/nodes/monaco/setup", () => ({ monaco: monacoMock.monaco, themeName: (t: string) => `pika-${t}` }));
+vi.mock("../src/nodes/monaco/setup", () => ({
+	monaco: monacoMock.monaco,
+	themeName: (t: string) => `pika-${t}`,
+	setTextModelReferenceHandler: vi.fn(),
+}));
 
 beforeAll(() => {
 	vi.stubGlobal("crypto", nodeCrypto);

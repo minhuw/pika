@@ -1,6 +1,6 @@
 /** Fused 40px top-strip studio controls and collapsible bottom terminal drawer (`docs/specs/DESIGN.workspace.v2.md` §2.3, §3–§4). */
 
-import { Clipboard, Crop, Crosshair, GitBranch, Monitor, Pencil, Plus, RotateCw, Terminal, X } from "lucide-react";
+import { Clipboard, Crop, Crosshair, GitBranch, Lock, Monitor, Pencil, Plus, RotateCw, Terminal, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { FileTypeIcon } from "../../components/FileTypeIcon";
 import { UI_ICON_STROKE } from "../../components/icons";
@@ -54,7 +54,7 @@ export interface CodeTopTabsProps {
 }
 
 export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onClose, fallback }: CodeTopTabsProps) {
-	const codeTabs = tabs.filter((tab) => tab.kind === "file" || tab.kind === "diff");
+	const codeTabs = tabs.filter((tab) => tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target");
 	if (codeTabs.length === 0) return <div className="flex min-w-0 flex-1 items-center gap-1.5">{fallback}</div>;
 
 	return (
@@ -72,10 +72,10 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 				className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
 			>
 				{codeTabs.map((tab) => {
-					if (tab.kind !== "file" && tab.kind !== "diff") return null;
+					if (tab.kind !== "file" && tab.kind !== "diff" && tab.kind !== "lsp-target") return null;
 					const active = tab.id === activeTabId;
 					const name = sanitize(baseName(tab.path));
-					const detail = tab.kind === "diff" ? diffKind(tab) : undefined;
+					const detail = tab.kind === "diff" ? diffKind(tab) : tab.kind === "lsp-target" ? "read-only" : undefined;
 					const editorTab = tab.kind === "file" ? editorSnapshot.tabs.find((item) => item.key === tab.id) : undefined;
 					const dirty = editorTab ? isDirty(editorTab) : false;
 
@@ -97,7 +97,13 @@ export function CodeTopTabs({ tabs, activeTabId, editorSnapshot, onActivate, onC
 								{...tip(sanitize(tab.path))}
 								className="flex h-full min-w-0 shrink items-center gap-1.5 pr-1 text-left"
 							>
-								{tab.kind === "diff" ? <GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" /> : <FileTypeIcon path={tab.path} size={13} />}
+								{tab.kind === "diff" ? (
+									<GitBranch size={12.5} {...ICON_PROPS} className="shrink-0 text-subtle" />
+								) : tab.kind === "lsp-target" ? (
+									<Lock size={12} {...ICON_PROPS} className="shrink-0 text-subtle" />
+								) : (
+									<FileTypeIcon path={tab.path} size={13} />
+								)}
 								<span className={cx("min-w-0 truncate", tab.kind === "file" && tab.preview && "italic")}>{name}</span>
 								{detail && <span className="shrink-0 text-[11px] font-normal text-subtle">{detail}</span>}
 								{dirty && <span className="size-1.5 shrink-0 rounded-full bg-ink/70" aria-label="Unsaved changes" />}

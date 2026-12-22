@@ -546,6 +546,7 @@ export function useSurfaceModes(params: {
 		activeDesktopNodeName,
 		activeDesktopDisplay,
 		activeSurfaceChips,
+		pinSurfaceChip,
 		dismissSurfaceChip,
 		modeActivity,
 	};

@@ -115,7 +115,9 @@ export function useWorkspaceCommands(params: {
 					const current = ws.layout(place);
 					const currentTab = activeTab(current);
 					if (!currentTab || currentTab.kind === "agent" || currentTab.kind === "draft") {
-						const codeTab = Object.values(current.tabs).find((tab) => tab.kind === "file" || tab.kind === "diff");
+						const codeTab = Object.values(current.tabs).find(
+							(tab) => tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target",
+						);
 						if (codeTab) ws.update(place, (state) => activate(state, codeTab.id), { tabId: codeTab.id });
 					}
 				}
@@ -338,7 +340,7 @@ export function useWorkspaceCommands(params: {
 			(ready.agents ?? []).filter((item) => item.runState !== "hibernated" && !item.archived && !item.exited).map((item) => item.agentId),
 		);
 		const usable = (tab: WorkspaceTab) =>
-			tab.kind === "draft"
+			tab.kind === "draft" || tab.kind === "lsp-target"
 				? false
 				: tab.kind === "agent"
 					? liveAgents.has(tab.agentId) && !ws.placeOfAgent(tab.agentId)

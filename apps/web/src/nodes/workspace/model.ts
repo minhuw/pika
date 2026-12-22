@@ -25,6 +25,14 @@ export interface DiffTab extends BaseTab {
 	mode: DiffMode;
 	from?: string;
 }
+export interface LspTargetTabSpec extends BaseTab {
+	kind: "lsp-target";
+	path: string;
+	targetLine: number;
+	column?: number;
+	startLine?: number;
+	generationId?: string;
+}
 export interface AgentTab extends BaseTab {
 	kind: "agent";
 	agentId: string;
@@ -45,7 +53,7 @@ export interface DraftTab extends BaseTab {
 	initialWorkspaceId?: string;
 	mountKey?: string;
 }
-export type WorkspaceTab = TerminalTab | FileTab | DiffTab | AgentTab | BrowserTabSpec | DesktopTabSpec | DraftTab;
+export type WorkspaceTab = TerminalTab | FileTab | DiffTab | LspTargetTabSpec | AgentTab | BrowserTabSpec | DesktopTabSpec | DraftTab;
 
 export interface Group {
 	id: string;
@@ -83,6 +91,7 @@ let counter = 0;
 export const newId = (prefix: string): string => `${prefix}${Date.now().toString(36)}${(counter++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 export const fileTabId = (path: string): string => `file:${normalizePosixPath(path)}`;
 export const diffTabId = (path: string, mode: DiffMode): string => `diff:${mode}:${normalizePosixPath(path)}`;
+export const lspTargetTabId = (path: string): string => `lsp-target:${normalizePosixPath(path)}`;
 export const agentTabId = (agentId: string): string => `agent:${agentId}`;
 export const browserTabId = (agentId: string): string => `browser:${agentId}`;
 export const desktopTabId = (nodeId: string, displayId?: string): string => (displayId ? `desktop:${nodeId}:${displayId}` : `desktop:${nodeId}`);
@@ -115,6 +124,23 @@ export const diffTab = (path: string, mode: DiffMode, from?: string): DiffTab =>
 		path: normalized,
 		mode,
 		...(normalizedFrom ? { from: normalizedFrom } : {}),
+		pinned: false,
+	};
+};
+export const lspTargetTab = (
+	path: string,
+	targetLine: number,
+	options: { column?: number; startLine?: number; generationId?: string } = {},
+): LspTargetTabSpec => {
+	const normalized = normalizePosixPath(path);
+	return {
+		kind: "lsp-target",
+		id: lspTargetTabId(normalized),
+		path: normalized,
+		targetLine: Math.max(1, Math.trunc(targetLine)),
+		...(options.column !== undefined ? { column: Math.max(1, Math.trunc(options.column)) } : {}),
+		...(options.startLine !== undefined ? { startLine: Math.max(1, Math.trunc(options.startLine)) } : {}),
+		...(options.generationId ? { generationId: options.generationId } : {}),
 		pinned: false,
 	};
 };
@@ -183,6 +209,9 @@ export function addTab(ws: Workspace, tab: WorkspaceTab, options: AddOptions = {
 		if (existing.kind === "file" && existing.preview && tab.kind === "file" && !tab.preview) next = promote(next, tab.id);
 		if (existing.kind === "diff" && tab.kind === "diff" && existing.from !== tab.from) {
 			next = withTab(next, { ...existing, ...(tab.from ? { from: tab.from } : {}) });
+		}
+		if (existing.kind === "lsp-target" && tab.kind === "lsp-target") {
+			next = withTab(next, { ...tab, pinned: existing.pinned });
 		}
 		if (((existing.kind === "agent" && tab.kind === "agent") || (existing.kind === "draft" && tab.kind === "draft")) && tab.mountKey && existing.mountKey !== tab.mountKey) {
 			next = withTab(next, { ...existing, mountKey: tab.mountKey });
@@ -254,7 +283,11 @@ export function closeTab(ws: Workspace, tabId: string, { forget = false }: { for
 	if (!group || !tab) return ws;
 	const tabs = { ...ws.tabs };
 	delete tabs[tabId];
-	const closed = forget ? ws.closed : [...ws.closed, { tab, groupId: group.id, index: group.tabOrder.indexOf(tabId) }].slice(-CLOSED_LIMIT);
+	// Ephemeral read-only `lsp-target` tabs are always auto-forgotten across both `closeTab` and `closeOthers` (`RFC-011` §4.3.2 #2).
+	const shouldForget = forget || tab.kind === "lsp-target";
+	const closed = shouldForget
+		? ws.closed
+		: [...ws.closed, { tab, groupId: group.id, index: group.tabOrder.indexOf(tabId) }].slice(-CLOSED_LIMIT);
 	return collapse({ ...withGroup(ws, withoutTab(group, tabId)), tabs, closed }, group.id);
 }
 
@@ -376,7 +409,7 @@ export function replaceTab(ws: Workspace, tabId: string, replacement: WorkspaceT
 }
 
 export function storeWorkspace(ws: Workspace): StoredWorkspace {
-	const kept = dropTabs(ws, (t) => t.kind === "diff" || t.kind === "desktop" || t.kind === "draft");
+	const kept = dropTabs(ws, (t) => t.kind === "diff" || t.kind === "lsp-target" || t.kind === "desktop" || t.kind === "draft");
 	return { root: kept.root, groups: groupOrder(kept), tabs: Object.values(kept.tabs), activeGroupId: kept.activeGroupId };
 }
 

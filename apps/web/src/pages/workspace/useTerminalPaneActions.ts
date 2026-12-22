@@ -34,6 +34,7 @@ import {
 	focusGroup,
 	focusPane,
 	groupOf,
+	type LspTargetTabSpec,
 	moveTab,
 	promote,
 	setPanes,
@@ -217,18 +218,18 @@ export function useTerminalPaneActions(params: {
 			const files = client.files(node);
 			if (!files) continue;
 			const nodeWs = hub.get(node);
-			const allOpen = new Map<string, FileTabSpec | DiffTabSpec>();
+			const allOpen = new Map<string, FileTabSpec | DiffTabSpec | LspTargetTabSpec>();
 			for (const layoutOf of nodeWs.getSnapshot().layouts.values()) {
 				for (const tab of Object.values(layoutOf.tabs)) {
-					if (tab.kind === "file" || tab.kind === "diff") allOpen.set(tab.id, tab);
+					if (tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target") allOpen.set(tab.id, tab);
 				}
 			}
-			const visibleHere = new Map<string, FileTabSpec | DiffTabSpec>();
+			const visibleHere = new Map<string, FileTabSpec | DiffTabSpec | LspTargetTabSpec>();
 			if (node === activeNodeId && place !== undefined) {
 				const activeLayout = nodeWs.layout(place);
 				for (const group of Object.values(activeLayout.groups)) {
 					const active = activeTab(activeLayout, group.id);
-					if (active && (active.kind === "file" || active.kind === "diff")) {
+					if (active && (active.kind === "file" || active.kind === "diff" || active.kind === "lsp-target")) {
 						visibleHere.set(active.id, active);
 					}
 				}
@@ -246,6 +247,15 @@ export function useTerminalPaneActions(params: {
 				}
 				if (tab.kind === "diff") {
 					void store.openDiff(tab.path, tab.mode, tab.from);
+					continue;
+				}
+				if (tab.kind === "lsp-target") {
+					void store.openLspTarget(client.lsp(node), tab.path, {
+						targetLine: tab.targetLine,
+						...(tab.column !== undefined ? { column: tab.column } : {}),
+						...(tab.startLine !== undefined ? { startLine: tab.startLine } : {}),
+						...(tab.generationId ? { generationId: tab.generationId } : {}),
+					});
 					continue;
 				}
 				void store.open(tab.path).then(() => {
@@ -289,19 +299,27 @@ export function useTerminalPaneActions(params: {
 	const openEditor = useCallback(
 		(
 			node: string,
-			tab: FileTabSpec | DiffTabSpec,
-			options: { source?: string; focus?: boolean; at?: { line: number; column?: number } } = {},
+			tab: FileTabSpec | DiffTabSpec | LspTargetTabSpec,
+			options: { source?: string; sourceGroupId?: string; focus?: boolean; at?: { line: number; column?: number } } = {},
 		): string => {
 			const nodeWs = hub.get(node);
 			const targetPlace = (options.source && nodeWs.placeOf(options.source)) || placeShown(node);
 			const layoutOf = nodeWs.layout(targetPlace);
 			const sourceTab = options.source ? tabOfTerminal(layoutOf, options.source) : undefined;
-			const sourceGroupId = sourceTab ? groupOf(layoutOf, sourceTab.id)?.id : undefined;
+			const sourceGroupId = options.sourceGroupId ?? (sourceTab ? groupOf(layoutOf, sourceTab.id)?.id : undefined);
 			nodeWs.openEditor(targetPlace, tab, { ...(sourceGroupId ? { sourceGroupId } : {}), ...(options.focus ? { focus: true } : {}) });
 			const store = editorFor(node);
 			store.setFiles(client?.files(node));
 			if (tab.kind === "file") void store.open(tab.path, options.at);
-			else void store.openDiff(tab.path, tab.mode, tab.from);
+			else if (tab.kind === "diff") void store.openDiff(tab.path, tab.mode, tab.from);
+			else {
+				void store.openLspTarget(client?.lsp(node), tab.path, {
+					targetLine: tab.targetLine,
+					...(tab.column !== undefined ? { column: tab.column } : {}),
+					...(tab.startLine !== undefined ? { startLine: tab.startLine } : {}),
+					...(tab.generationId ? { generationId: tab.generationId } : {}),
+				});
+			}
 			return targetPlace;
 		},
 		[client, editorFor, hub, placeShown],
@@ -453,7 +471,7 @@ export function useTerminalPaneActions(params: {
 			shell.setClosing({ node, place: targetPlace, tabId, name: editor.name });
 			return;
 		}
-		nodeWs.update(targetPlace, (current) => closeTab(current, tabId, { forget: tab.kind === "draft" }));
+		nodeWs.update(targetPlace, (current) => closeTab(current, tabId, { forget: tab.kind === "draft" || tab.kind === "lsp-target" }));
 	};
 
 	const actions: WorkspaceActions | undefined =
