@@ -248,6 +248,7 @@ export interface HostMetaRow {
 	tools_json: string;
 	config_revision: number;
 	applied_config_revision: number;
+	rejected_config_revision: number | null;
 	config_sync_pending: number;
 	repair_pending: number;
 	last_compaction_attempted_head: number | null;

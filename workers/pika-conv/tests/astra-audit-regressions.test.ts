@@ -1703,4 +1703,338 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 		expect(errEnd).toBeDefined();
 		expect(errEnd!.data.isError).toBe(true);
 	});
+
+	// -------------------------------------------------------------------------
+	// P1-02 Bug 1b: Non-retryable 409 config rejection must not wedge exec_paused or spin alarms at 1 Hz
+	it("does not wedge exec_paused recovery or spin alarms at 1 Hz on non-retryable 409 config rejection, and converges on a newer valid revision (P1-02 Bug 1b)", async () => {
+		const uid = "alice";
+		const convId = "cc_p102_bug1b_01";
+		const nonce = "nonce-p102-1b";
+		await initConv(uid, convId, { nonce });
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+
+		let mockNow = 1_700_000_000_000;
+		await runInDurableObject(stub, async (instance: ConversationDO) => {
+			instance._configureForTest({ now: () => mockNow });
+		});
+
+		const observedModels: string[] = [];
+		setTestProviderStreamFactory((model) => {
+			observedModels.push(model.id);
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const msg = makeAssistant(model, [{ type: "text", text: `reply-from-${model.id}` }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		// Turn 1: seed ~24 KB (~6,000 est. tokens) of active context so a tiny target model rejects with 409
+		const largePrompt = "x".repeat(24_000);
+		expect(
+			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "b1b-m1", text: largePrompt } }))
+				.status,
+		).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(observedModels).toEqual(["gpt-astra"]);
+
+		// Simulate control-plane outage -> message 2 enters exec_paused = 1
+		await configureMockEdge({
+			configResponse: { status: 503, body: { error: "control_plane_down" } },
+		});
+		expect(
+			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "b1b-m2", text: "resume me" } }))
+				.status,
+		).toBe(202);
+		await waitForStatus(uid, convId, "paused");
+
+		// Guard check: even if next_control_retry_at is NULL while exec_paused = 1, #reconcileAlarm MUST use backoff (>= 5s), NEVER 1 Hz (+1s)!
+		const guardedAlarmAt = await runInDurableObject(stub, async (instance: ConversationDO, state) => {
+			state.storage.sql.exec(
+				`UPDATE host_meta SET next_control_retry_at = NULL, control_retry_attempts = 0 WHERE singleton = 1`,
+			);
+			instance._configureForTest({
+				onBeforeConfigureForTest: () => {
+					throw new Error("trigger_reconcile_alarm");
+				},
+			});
+			return state.storage.getAlarm();
+		});
+		expect(guardedAlarmAt).not.toBeNull();
+		const syncFailResp = await signedFetch(uid, convId, "POST", "/__internal/config-sync", {
+			body: { configRevision: 2, thinking: "low" },
+		});
+		expect(syncFailResp.status).toBe(500);
+		const alarmAfterReconcile = await runInDurableObject(stub, async (instance: ConversationDO, state) => {
+			instance._configureForTest({ onBeforeConfigureForTest: null });
+			// Reset config_sync_pending back to 0 so alarm() specifically tests exec_paused + 409 rejection
+			state.storage.sql.exec(`UPDATE host_meta SET config_sync_pending = 0 WHERE singleton = 1`);
+			return state.storage.getAlarm();
+		});
+		expect(alarmAfterReconcile).not.toBeNull();
+		expect(alarmAfterReconcile!).toBeGreaterThanOrEqual(mockNow + 5_000);
+
+		// Control plane recovers, but holds a 409-rejected configRevision = 2 (tiny context window: 10,000 - 4,000 - 4,096 = 1,904 < ~6,000 tokens!)
+		const tinyModel: CloudModelDescriptor = {
+			...DEFAULT_MODEL_META,
+			id: "tiny-rejected-model",
+			contextWindow: 10_000,
+			maxTokens: 4_000,
+		};
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: nonce,
+					configRevision: 2,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "unrestricted",
+					provider: tinyModel.provider,
+					model: tinyModel.id,
+					thinking: "off",
+					serviceTier: "standard",
+					tools: { memory: true, web: false, mcp: false, browser: false },
+					modelMeta: tinyModel,
+					magpieCloud: {
+						baseUrl: "https://magpie.example.com",
+						apiKey: "mp-secret-key",
+					},
+				},
+			},
+		});
+
+		// Fire alarm: must record rejected_config_revision = 2, NOT wipe pause recovery, and resume Turn 2 on valid gpt-astra!
+		mockNow += 10_000;
+		await runDurableObjectAlarm(stub);
+		await waitForStatus(uid, convId, "idle");
+		expect(observedModels).toEqual(["gpt-astra", "gpt-astra"]);
+
+		const metaAfterRecover = await runInDurableObject(stub, async (_i, state) => {
+			return state.storage.sql
+				.exec(
+					`SELECT exec_paused, applied_config_revision, rejected_config_revision, config_sync_pending FROM host_meta WHERE singleton = 1`,
+				)
+				.one() as Record<string, unknown>;
+		});
+		expect(metaAfterRecover.exec_paused).toBe(0);
+		expect(metaAfterRecover.applied_config_revision).toBe(1);
+		expect(metaAfterRecover.rejected_config_revision).toBe(2);
+		expect(metaAfterRecover.config_sync_pending).toBe(0);
+
+		// Verify the 409 config rejection was surfaced via POST /meta to Edge
+		const edgeReqsAfterRecover = await getMockEdgeRequests();
+		const metaPosts = edgeReqsAfterRecover
+			.filter((r) => r.method === "POST" && r.url.includes("/__internal/cloud-conv/meta/"))
+			.map((r) => JSON.parse(r.body) as Record<string, unknown>);
+		expect(
+			metaPosts.some((m) => typeof m.lastError === "string" && m.lastError.includes("context_exceeds_target_model_window")),
+		).toBe(true);
+
+		// Drain any pending projection/outbox/meta sync alarm, then verify ZERO 1 Hz spin alarm remains
+		mockNow += 5_000;
+		await runDurableObjectAlarm(stub);
+		const idleAlarm = await runInDurableObject(stub, async (_i, state) => state.storage.getAlarm());
+		expect(idleAlarm).toBeNull();
+
+		// When a newer valid configRevision = 3 arrives (e.g. compensating rollback or new valid PATCH), DO converges and clears rejected_config_revision!
+		const validModelV3: CloudModelDescriptor = {
+			...DEFAULT_MODEL_META,
+			id: "gpt-astra-v3",
+			contextWindow: 256_000,
+			maxTokens: 64_000,
+		};
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: nonce,
+					configRevision: 3,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "unrestricted",
+					provider: validModelV3.provider,
+					model: validModelV3.id,
+					thinking: "medium",
+					serviceTier: "standard",
+					tools: { memory: true, web: false, mcp: false, browser: false },
+					modelMeta: validModelV3,
+					magpieCloud: {
+						baseUrl: "https://magpie.example.com",
+						apiKey: "mp-secret-key",
+					},
+				},
+			},
+		});
+		const syncV3 = await signedFetch(uid, convId, "POST", "/__internal/config-sync", {
+			body: {
+				configRevision: 3,
+				provider: validModelV3.provider,
+				model: validModelV3.id,
+				thinking: "medium",
+				modelMeta: validModelV3,
+			},
+		});
+		expect(syncV3.status).toBe(200);
+
+		const metaAfterV3 = await runInDurableObject(stub, async (_i, state) => {
+			return state.storage.sql
+				.exec(
+					`SELECT applied_config_revision, rejected_config_revision, model, thinking FROM host_meta WHERE singleton = 1`,
+				)
+				.one() as Record<string, unknown>;
+		});
+		expect(metaAfterV3.applied_config_revision).toBe(3);
+		expect(metaAfterV3.rejected_config_revision).toBeNull();
+		expect(metaAfterV3.model).toBe("gpt-astra-v3");
+		expect(metaAfterV3.thinking).toBe("medium");
+	});
+
+	// -------------------------------------------------------------------------
+	// P1-02 Bug 1c: Converge dropped transient POST /__internal/config-sync during #resolveProviderCredential
+	it("converges previously dropped transient POST /__internal/config-sync during #resolveProviderCredential without blocking on rejected revisions (P1-02 Bug 1c)", async () => {
+		const uid = "alice";
+		const convId = "cc_p102_bug1c_01";
+		const nonce = "nonce-p102-1c";
+		await initConv(uid, convId, { nonce });
+		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+
+		const observedTurns: Array<{
+			modelId: string;
+			reasoning: unknown;
+			serviceTier: unknown;
+		}> = [];
+		setTestProviderStreamFactory((model, _ctx, options) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(async () => {
+				let serviceTier: unknown = undefined;
+				if (options?.onPayload) {
+					const out = (await options.onPayload({ model: model.id }, model)) as Record<string, unknown> | undefined;
+					serviceTier = out?.service_tier;
+				}
+				observedTurns.push({
+					modelId: model.id,
+					reasoning: (options as { reasoning?: unknown } | undefined)?.reasoning,
+					serviceTier,
+				});
+				const msg = makeAssistant(model, [{ type: "text", text: `ok-${model.id}` }]);
+				s.push({ type: "done", reason: "stop", message: msg });
+				s.end(msg);
+			});
+			return s;
+		});
+
+		// Simulate a dropped transient POST /__internal/config-sync: Edge advances to configRevision = 2,
+		// while ConversationDO is NEVER notified directly (applied_config_revision = 1, config_sync_pending = 0).
+		const updatedModel: CloudModelDescriptor = {
+			...DEFAULT_MODEL_META,
+			id: "gpt-astra-v2",
+			reasoning: true,
+			contextWindow: 256_000,
+			maxTokens: 64_000,
+		};
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: nonce,
+					configRevision: 2,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "external_tools",
+					provider: updatedModel.provider,
+					model: updatedModel.id,
+					thinking: "high",
+					serviceTier: "fast",
+					tools: { memory: false, web: true, mcp: false, browser: false },
+					modelMeta: updatedModel,
+					magpieCloud: {
+						baseUrl: "https://magpie.example.com",
+						apiKey: "mp-secret-key",
+					},
+				},
+			},
+		});
+
+		// Turn 1 triggers #resolveProviderCredential -> detects cfg.configRevision (2) > applied_config_revision (1) -> converges!
+		expect(
+			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "b1c-m1", text: "first turn" } }))
+				.status,
+		).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+
+		const statusAfterT1 = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as Record<string, unknown>;
+		expect(statusAfterT1.configRevision).toBe(2);
+		expect(statusAfterT1.model).toBe("gpt-astra-v2");
+		expect(statusAfterT1.thinking).toBe("high");
+		expect(statusAfterT1.serviceTier).toBe("fast");
+		expect(statusAfterT1.dataAccessMode).toBe("external_tools");
+		expect(statusAfterT1.tools).toEqual({ memory: false, web: true, mcp: false, browser: false });
+
+		// Turn 2 runs on the converged model, thinking level, and fast->priority service tier!
+		expect(
+			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "b1c-m2", text: "second turn" } }))
+				.status,
+		).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(observedTurns).toHaveLength(2);
+		expect(observedTurns[0]!.serviceTier).toBe("priority");
+		expect(observedTurns[1]!.modelId).toBe("gpt-astra-v2");
+		expect(observedTurns[1]!.reasoning).toBe("high");
+		expect(observedTurns[1]!.serviceTier).toBe("priority");
+
+		// If Edge later exposes a 409-rejected revision (non-monotonic dataAccessMode regression at rev 3),
+		// #resolveProviderCredential records rejected_config_revision = 3 and STILL lets turns complete cleanly on rev 2!
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: nonce,
+					configRevision: 3,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "unrestricted",
+					provider: updatedModel.provider,
+					model: updatedModel.id,
+					thinking: "high",
+					serviceTier: "fast",
+					tools: { memory: true, web: false, mcp: false, browser: false },
+					modelMeta: updatedModel,
+					magpieCloud: {
+						baseUrl: "https://magpie.example.com",
+						apiKey: "mp-secret-key",
+					},
+				},
+			},
+		});
+
+		expect(
+			(await signedFetch(uid, convId, "POST", "/messages", { body: { requestId: "b1c-m3", text: "third turn" } }))
+				.status,
+		).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+		expect(observedTurns).toHaveLength(3);
+		expect(observedTurns[2]!.modelId).toBe("gpt-astra-v2");
+
+		const metaAfterRejected = await runInDurableObject(stub, async (_i, state) => {
+			return state.storage.sql
+				.exec(
+					`SELECT applied_config_revision, rejected_config_revision, config_sync_pending, data_access_mode FROM host_meta WHERE singleton = 1`,
+				)
+				.one() as Record<string, unknown>;
+		});
+		expect(metaAfterRejected.applied_config_revision).toBe(2);
+		expect(metaAfterRejected.rejected_config_revision).toBe(3);
+		expect(metaAfterRejected.config_sync_pending).toBe(0);
+		expect(metaAfterRejected.data_access_mode).toBe("external_tools");
+	});
 });

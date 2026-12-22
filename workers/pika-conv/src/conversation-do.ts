@@ -135,6 +135,7 @@ const HOST_SCHEMA_STATEMENTS = [
 		tools_json TEXT NOT NULL DEFAULT '{"memory":true,"web":false,"mcp":false,"browser":false}',
 		config_revision INTEGER NOT NULL DEFAULT 1,
 		applied_config_revision INTEGER NOT NULL DEFAULT 1,
+		rejected_config_revision INTEGER,
 		config_sync_pending INTEGER NOT NULL DEFAULT 0 CHECK (config_sync_pending IN (0, 1)),
 		repair_pending INTEGER NOT NULL DEFAULT 0 CHECK (repair_pending IN (0, 1)),
 		last_compaction_attempted_head INTEGER,
@@ -438,6 +439,7 @@ export class ConversationDO extends DurableObject<Env> {
 		this.#metaCache = {
 			...row,
 			applied_config_revision: row.applied_config_revision ?? row.config_revision,
+			rejected_config_revision: row.rejected_config_revision ?? null,
 			meta_dirty_gen: row.meta_dirty_gen ?? 0,
 			meta_retry_attempts: row.meta_retry_attempts ?? 0,
 			archive_retry_attempts: row.archive_retry_attempts ?? 0,
@@ -483,6 +485,10 @@ export class ConversationDO extends DurableObject<Env> {
 			{
 				name: "control_retry_attempts",
 				ddl: `ALTER TABLE host_meta ADD COLUMN control_retry_attempts INTEGER NOT NULL DEFAULT 0`,
+			},
+			{
+				name: "rejected_config_revision",
+				ddl: `ALTER TABLE host_meta ADD COLUMN rejected_config_revision INTEGER`,
 			},
 		];
 		const pending = additions.filter((a) => !names.has(a.name));
@@ -621,8 +627,18 @@ export class ConversationDO extends DurableObject<Env> {
 				meta.sealed === 0 &&
 				(meta.exec_paused === 1 || meta.config_sync_pending === 1 || meta.repair_pending === 1)
 			) {
-				const ctrlAt = meta.next_control_retry_at ?? now + 1_000;
-				terms.push(Math.max(now + 1_000, ctrlAt));
+				if (meta.exec_paused === 1) {
+					// Never spin at 1 Hz while paused: always require future exponential backoff (>= 5s)
+					const minBackoffAt = now + computeBackoffMs(meta.control_retry_attempts);
+					const ctrlAt =
+						meta.next_control_retry_at !== null && meta.next_control_retry_at > now
+							? meta.next_control_retry_at
+							: minBackoffAt;
+					terms.push(Math.max(now + 1_000, ctrlAt));
+				} else {
+					const ctrlAt = meta.next_control_retry_at ?? now + 1_000;
+					terms.push(Math.max(now + 1_000, ctrlAt));
+				}
 			}
 
 			// 7. t_meta (cancelled once sealed since PikaDO commits the authoritative seal manifest directly)
@@ -959,12 +975,50 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		const cfg = res.body as unknown as EdgeConfigResponse;
+		if (Array.isArray(cfg.directProviders)) {
+			this.#directProviders = cfg.directProviders;
+		}
+		if (Array.isArray(cfg.remoteMcpServers)) {
+			this.#remoteMcpServers = cfg.remoteMcpServers;
+		}
 
 		if (cfg.lifecycleState === "sealed") {
 			await this.#ensureDb().transaction(async (tx) => {
-				await tx.run(`UPDATE host_meta SET sealed = 1 WHERE singleton = 1`);
+				await tx.run(
+					`UPDATE host_meta
+					 SET sealed = 1,
+					     meta_dirty = 0,
+					     meta_retry_attempts = 0,
+					     control_retry_attempts = 0,
+					     config_sync_pending = 0,
+					     rejected_config_revision = NULL,
+					     next_meta_retry_at = NULL,
+					     next_archive_retry_at = NULL,
+					     next_control_retry_at = NULL
+					 WHERE singleton = 1`,
+				);
 			});
+			await this.#readHostMeta();
+			await this.#reconcileAlarm().catch(() => {});
 			throw new Error("conversation_sealed");
+		}
+
+		// Converge any previously dropped transient POST /__internal/config-sync (or archive epoch drift)
+		const needsConverge =
+			(cfg.configRevision > meta.applied_config_revision &&
+				cfg.configRevision !== meta.rejected_config_revision) ||
+			(meta.config_sync_pending === 1 && cfg.configRevision !== meta.rejected_config_revision) ||
+			cfg.archiveEpoch > meta.archive_epoch;
+		if (needsConverge) {
+			try {
+				const converged = await this.#convergeFromConfig(cfg);
+				if (!converged.ok) {
+					await this.#reconcileAlarm().catch(() => {});
+				}
+			} catch (err) {
+				this.#noteStorageError(err);
+				await this.#reconcileAlarm().catch(() => {});
+			}
 		}
 
 		if (providerId === "magpie") {
@@ -1542,6 +1596,7 @@ export class ConversationDO extends DurableObject<Env> {
 					     meta_retry_attempts = 0,
 					     control_retry_attempts = 0,
 					     config_sync_pending = 0,
+					     rejected_config_revision = NULL,
 					     next_meta_retry_at = NULL,
 					     next_archive_retry_at = NULL,
 					     next_control_retry_at = NULL
@@ -1561,6 +1616,27 @@ export class ConversationDO extends DurableObject<Env> {
 
 		const refreshed = await this.#readHostMeta();
 		if (!refreshed) return { ok: true };
+
+		// Skip retrying a config revision that was already deterministically rejected (4xx)
+		if (
+			refreshed.rejected_config_revision !== null &&
+			cfg.configRevision === refreshed.rejected_config_revision
+		) {
+			if (refreshed.config_sync_pending === 1) {
+				await this.#ensureDb().transaction(async (tx) => {
+					await tx.run(
+						`UPDATE host_meta
+						 SET config_sync_pending = 0,
+						     next_control_retry_at = CASE WHEN exec_paused = 1 THEN next_control_retry_at ELSE NULL END,
+						     control_retry_attempts = CASE WHEN exec_paused = 1 THEN control_retry_attempts ELSE 0 END
+						 WHERE singleton = 1`,
+					);
+				});
+				await this.#readHostMeta();
+			}
+			return { ok: true };
+		}
+
 		if (cfg.configRevision > refreshed.applied_config_revision || refreshed.config_sync_pending === 1) {
 			const syncRes = await this.#applyConfigSyncLocal({
 				configRevision: cfg.configRevision,
@@ -1578,20 +1654,40 @@ export class ConversationDO extends DurableObject<Env> {
 					const cur = await tx.get<HostMetaRow>(`SELECT control_retry_attempts FROM host_meta WHERE singleton = 1`);
 					const attempts = cur?.control_retry_attempts ?? 0;
 					const retryable = syncRes.status >= 500;
-					await tx.run(
-						`UPDATE host_meta
-						 SET config_sync_pending = ?,
-						     next_control_retry_at = ?,
-						     control_retry_attempts = ?,
-						     meta_dirty = 1,
-						     meta_dirty_gen = meta_dirty_gen + 1,
-						     last_error = ?
-						 WHERE singleton = 1`,
-						retryable ? 1 : 0,
-						retryable ? this.#now() + computeBackoffMs(attempts) : null,
-						retryable ? attempts + 1 : 0,
-						`${syncRes.code}:${syncRes.message}`.slice(0, 256),
-					);
+					if (retryable) {
+						await tx.run(
+							`UPDATE host_meta
+							 SET config_sync_pending = 1,
+							     next_control_retry_at = ?,
+							     control_retry_attempts = ?,
+							     meta_dirty = 1,
+							     meta_dirty_gen = meta_dirty_gen + 1,
+							     last_error = ?
+							 WHERE singleton = 1`,
+							this.#now() + computeBackoffMs(attempts),
+							attempts + 1,
+							`${syncRes.code}:${syncRes.message}`.slice(0, 256),
+						);
+					} else {
+						// Non-retryable 4xx config rejection: clear config_sync_pending and record
+						// rejected_config_revision so the same revision is not retried in a loop,
+						// while NEVER wiping next_control_retry_at / control_retry_attempts if exec_paused = 1.
+						const rejectedRev =
+							syncRes.status !== 404 && syncRes.code !== "conversation_sealed" ? cfg.configRevision : null;
+						await tx.run(
+							`UPDATE host_meta
+							 SET config_sync_pending = 0,
+							     rejected_config_revision = COALESCE(?, rejected_config_revision),
+							     next_control_retry_at = CASE WHEN exec_paused = 1 THEN next_control_retry_at ELSE NULL END,
+							     control_retry_attempts = CASE WHEN exec_paused = 1 THEN control_retry_attempts ELSE 0 END,
+							     meta_dirty = 1,
+							     meta_dirty_gen = meta_dirty_gen + 1,
+							     last_error = ?
+							 WHERE singleton = 1`,
+							rejectedRev,
+							`${syncRes.code}:${syncRes.message}`.slice(0, 256),
+						);
+					}
 				});
 				await this.#readHostMeta();
 				return syncRes;
@@ -1685,7 +1781,15 @@ export class ConversationDO extends DurableObject<Env> {
 					} else if (cfgRes.status === 200 && cfgRes.body) {
 						const capturedPauseEpoch = refreshed.pause_epoch;
 						const converged = await this.#convergeFromConfig(cfgRes.body as unknown as EdgeConfigResponse);
-						if (converged.ok) {
+						const postConverge = await this.#readHostMeta();
+						const nonRetryableConfigRejection =
+							!converged.ok &&
+							converged.status >= 400 &&
+							converged.status < 500 &&
+							converged.code !== "conversation_sealed";
+						// Non-retryable 4xx config rejections record rejected_config_revision and must NOT
+						// wedge exec_paused recovery; resume on the currently applied valid model instead.
+						if (postConverge && postConverge.sealed === 0 && (converged.ok || nonRetryableConfigRejection)) {
 							const { harness, conversation } = await this.#ensureOpen();
 							await this.#withPreAdmitAlarm(60_000, async () => {
 								const res = await admitPauseRecoveryContinue(
@@ -2183,9 +2287,10 @@ export class ConversationDO extends DurableObject<Env> {
 				     init_check_at = NULL,
 				     config_revision = ?,
 				     applied_config_revision = ?,
+				     rejected_config_revision = NULL,
 				     config_sync_pending = 0,
-				     control_retry_attempts = 0,
-				     next_control_retry_at = NULL,
+				     control_retry_attempts = CASE WHEN exec_paused = 1 THEN control_retry_attempts ELSE 0 END,
+				     next_control_retry_at = CASE WHEN exec_paused = 1 THEN next_control_retry_at ELSE NULL END,
 				     data_access_mode = ?,
 				     provider = ?,
 				     model = ?,
@@ -2386,6 +2491,7 @@ export class ConversationDO extends DurableObject<Env> {
 						     exec_paused = 0,
 						     paused_task_id = NULL,
 						     config_sync_pending = 0,
+						     rejected_config_revision = NULL,
 						     repair_pending = 0,
 						     projection_blocked_until_ack = 0,
 						     archive_retry_attempts = 0,
