@@ -18,7 +18,8 @@
 			"!**/pnpm-lock.yaml",
 			"!**/apps/web/public",
 			"!**/packages/agent-modules/herder/templates",
-			"!**/packages/agent-modules/subagents/examples"
+			"!**/packages/agent-modules/subagents/examples",
+			"!**/packages/pika-node/src/lsp-lockfiles"
 		]
 	},
 	"formatter": {

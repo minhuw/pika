@@ -42,6 +42,7 @@ import { asNodeError, NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
 import { Files } from "./files.ts";
 import { LspManager, type LspManagerOptions } from "./lsp.ts";
+import { LspInstaller, type LspInstallerOptions } from "./lsp-installer.ts";
 import { MemoryBudget } from "./memory.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
 import { BUILD_NUMBER, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, type Paths } from "./paths.ts";
@@ -135,6 +136,7 @@ export interface DaemonOptions {
 	/** Test/E2E override for the compile-time `LSP_ENABLED` release-freeze gate (always `false` on win32). */
 	enableLsp?: boolean;
 	lspOptions?: Partial<LspManagerOptions>;
+	lspInstallerOptions?: Partial<LspInstallerOptions>;
 	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
 	onUpgradeStaged?: (ctx: {
 		releaseDir: string;
@@ -201,6 +203,7 @@ export class Daemon {
 	readonly browser: BrowserManager;
 	readonly rtc: RtcManager;
 	readonly lsp: LspManager | undefined;
+	readonly lspInstaller: LspInstaller | undefined;
 	#lspEnabled: boolean;
 	#terminals = new Map<string, Pty>();
 	#peers = new Set<Peer>();
@@ -349,6 +352,22 @@ export class Daemon {
 				log: this.#log,
 				...options.lspOptions,
 			});
+			if (!options.lspOptions?.installer) {
+				this.lspInstaller = new LspInstaller({
+					paths: this.paths,
+					memoryBudget: this.memoryBudget,
+					rawWorkspaceRoots: () => this.checkouts.rawWorkspaceRoots(),
+					getWatchdogInfo: () => this.lsp!.watchdogInfo,
+					stopServersForId: (serverId) => this.lsp!.stopServersForId(serverId),
+					clearStickyCrashForServerId: (serverId) => this.lsp!.clearStickyCrashForServerId(serverId),
+					broadcastState: (event) => this.lsp!.broadcastState(event),
+					isPeerRegistered: (peer) => this.#peers.has(peer),
+					userHome: this.account.home,
+					log: this.#log,
+					...options.lspInstallerOptions,
+				});
+				this.lsp.setInstaller(this.lspInstaller);
+			}
 		}
 
 		this.checkouts.poke();

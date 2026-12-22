@@ -685,7 +685,7 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 	it("wires pack:local (unsigned), pack:mac:signed, and dist:mac scripts in apps/desktop/package.json", () => {
 		const pkg = JSON.parse(readFileSync(resolve(desktopRoot, "package.json"), "utf8")) as { scripts: Record<string, string> };
 		expect(pkg.scripts).toMatchObject({
-			"pack:local": "pnpm run build && electron-builder --dir -c electron-builder.yml",
+			"pack:local": "pnpm run build && PIKA_SKIP_STAGE_PIKA_NODE=1 electron-builder --dir -c electron-builder.yml",
 			"pack:mac:signed": "pnpm run build && node scripts/build-mac.mjs --mode dir",
 			"dist:mac": "pnpm run build && node scripts/build-mac.mjs --mode dist",
 			"install:mac": "node scripts/install-mac.mjs",

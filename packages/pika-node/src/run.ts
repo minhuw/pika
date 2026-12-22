@@ -45,6 +45,10 @@ export async function runDaemon(
 		rttMs: () => link?.rttMs,
 		onClientsChanged: (removedFp) => link?.syncAllowlistNow(removedFp),
 		...options.daemonOptions,
+		lspInstallerOptions: {
+			autoRecover: false,
+			...options.daemonOptions?.lspInstallerOptions,
+		},
 	});
 	const server = createServer((socket) => accept(daemon, socket, log));
 	if (!(await bind(server, p.socket))) {
@@ -52,6 +56,8 @@ export async function runDaemon(
 		await daemon.shutdown();
 		return undefined;
 	}
+	// Run post-bind LSP lease & `.promote.json` recovery strictly AFTER socket bind succeeds (RFC-011 §4.2.2 #5).
+	void daemon.lspInstaller?.recoverAndSweep();
 	writeAtomic(p.pid, `${process.pid}\n`);
 	const startedAt = Date.now();
 	const getServer = () => {

@@ -1,0 +1,7 @@
+{
+  "name": "pika-lsp-vtsls",
+  "private": true,
+  "dependencies": {
+    "@vtsls/language-server": "0.3.0"
+  }
+}

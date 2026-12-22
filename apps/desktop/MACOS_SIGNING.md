@@ -6,7 +6,7 @@ This guide covers signing and notarizing the Pika Electron desktop app for macOS
 
 | Script | Config | Output (`apps/desktop/dist/`) | Signing | Notarization |
 | --- | --- | --- | --- | --- |
-| `pack:local` | `electron-builder.yml` | `mac*/pika.app` | Strictly unsigned (`identity: null`, `hardenedRuntime: false`) | Disabled |
+| `pack:local` | `electron-builder.yml` | `mac*/pika.app` | Strictly unsigned (`identity: null`, `hardenedRuntime: false`, `PIKA_SKIP_STAGE_PIKA_NODE=1` unbundled local build) | Disabled |
 | `pack:mac:signed` | `electron-builder.mac.yml` | `mac*/pika.app` | Signed (`Developer ID Application`, Hardened Runtime) | Skipped by default (fast local dogfooding) |
 | `dist:mac` | `electron-builder.mac.yml` | `*.dmg`, `*.zip`, `mac*/pika.app` | Signed (`Developer ID Application`, Hardened Runtime) | Auto-enabled when credentials are set |
 | `install:mac` | `scripts/install-mac.mjs` | `/Applications/pika.app` | Verifies existing signed bundle (`--no-verify` to skip) | N/A (installs already-built `.app`) |

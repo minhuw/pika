@@ -825,11 +825,16 @@ export class LspManager {
 	#withDocLane<T>(docKey: string, fn: () => Promise<T>): Promise<T> {
 		const prev = this.#docLanes.get(docKey) ?? Promise.resolve();
 		const run = prev.then(fn, fn);
-		const tracked = run.finally(() => {
-			if (this.#docLanes.get(docKey) === tracked) {
-				this.#docLanes.delete(docKey);
-			}
-		});
+		const tracked = run
+			.then(
+				() => {},
+				() => {},
+			)
+			.finally(() => {
+				if (this.#docLanes.get(docKey) === tracked) {
+					this.#docLanes.delete(docKey);
+				}
+			});
 		this.#docLanes.set(docKey, tracked);
 		return run;
 	}

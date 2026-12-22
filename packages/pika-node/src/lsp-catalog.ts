@@ -49,8 +49,15 @@ export const LSP_CATALOG: readonly LspServerSpec[] = [
 		hostBinaries: ["vtsls"],
 		hostArgs: ["--stdio"],
 		managedEntryRelPath: "node_modules/@vtsls/language-server/bin/vtsls.js",
-		managedStdlibRelPaths: ["node_modules/@vtsls/language-service/node_modules/typescript/lib"],
+		managedStdlibRelPaths: [
+			"node_modules/typescript/lib",
+			"node_modules/@vtsls/language-service/node_modules/typescript/lib",
+		],
 		lockfileDirName: "vtsls",
+		lockfileDigests: {
+			packageJsonSha256: "26d227f20a3485afb72de1eceefcef0d5e1e0e0d6836fc1eabf6ff9da096036e",
+			packageLockJsonSha256: "c2b20d09e79b3f46a8dd5d2595463de9911e7f016926793ff8c575b9030bd952",
+		},
 		unversionedDiagnosticsFallback: true,
 		allowNoopTsCodeActionCommand: true,
 		workspaceConfiguration: {

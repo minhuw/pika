@@ -206,6 +206,60 @@ function loadSigningKey(opts) {
 	}
 }
 
+function parseExpectedLspLockfilesFromCatalog(catalogSource) {
+	const entries = [];
+	const re =
+		/lockfileDirName:\s*"([^"]+)"[\s\S]*?lockfileDigests:\s*\{\s*packageJsonSha256:\s*"([0-9a-f]{64})"\s*,\s*packageLockJsonSha256:\s*"([0-9a-f]{64})"/g;
+	let match;
+	while ((match = re.exec(catalogSource)) !== null) {
+		entries.push({
+			dirName: match[1],
+			packageJsonSha256: match[2],
+			packageLockJsonSha256: match[3],
+		});
+	}
+	return entries;
+}
+
+/**
+ * Unconditionally verifies every bundled LSP lockfile (`package.json` + `package-lock.json`)
+ * inside a release tarball against the SHA-256 digests pinned in `lsp-catalog.ts`.
+ */
+function verifyTarballBundledLspLockfiles(tarballPath) {
+	const listOut = execFileSync("tar", ["-tzf", tarballPath], { encoding: "utf8" });
+	const entries = listOut
+		.split("\n")
+		.map((s) => s.trim())
+		.filter(Boolean);
+	const catalogMember = entries.find((e) => e.endsWith("/packages/pika-node/src/lsp-catalog.ts"));
+	if (!catalogMember) {
+		fail(`tarball ${tarballPath} is missing packages/pika-node/src/lsp-catalog.ts`);
+	}
+	const rootPrefix = catalogMember.slice(0, catalogMember.length - "/packages/pika-node/src/lsp-catalog.ts".length);
+	const catalogSource = execFileSync("tar", ["-xOzf", tarballPath, catalogMember], { encoding: "utf8" });
+	const expected = parseExpectedLspLockfilesFromCatalog(catalogSource);
+	if (expected.length === 0) {
+		fail(`tarball ${tarballPath} has no lockfileDigests declared in ${catalogMember}`);
+	}
+	for (const spec of expected) {
+		const pkgMember = `${rootPrefix}/packages/pika-node/src/lsp-lockfiles/${spec.dirName}/package.json`;
+		const lockMember = `${rootPrefix}/packages/pika-node/src/lsp-lockfiles/${spec.dirName}/package-lock.json`;
+		if (!entries.includes(pkgMember) || !entries.includes(lockMember)) {
+			fail(`tarball ${tarballPath} is missing bundled LSP lockfile(s) for ${spec.dirName}`);
+		}
+		const pkgBuf = execFileSync("tar", ["-xOzf", tarballPath, pkgMember]);
+		const lockBuf = execFileSync("tar", ["-xOzf", tarballPath, lockMember]);
+		const pkgSha = crypto.createHash("sha256").update(pkgBuf).digest("hex");
+		const lockSha = crypto.createHash("sha256").update(lockBuf).digest("hex");
+		if (pkgSha !== spec.packageJsonSha256) {
+			fail(`tarball ${tarballPath}: ${pkgMember} sha256 mismatch (${pkgSha} !== ${spec.packageJsonSha256})`);
+		}
+		if (lockSha !== spec.packageLockJsonSha256) {
+			fail(`tarball ${tarballPath}: ${lockMember} sha256 mismatch (${lockSha} !== ${spec.packageLockJsonSha256})`);
+		}
+	}
+}
+
 function sha256File(filePath) {
 	const hash = crypto.createHash("sha256");
 	hash.update(fs.readFileSync(filePath));
@@ -814,6 +868,15 @@ async function mergeManifests(dir, opts) {
 	const envelopePath = path.join(dir, "pika-node-manifest.json");
 	fs.writeFileSync(manifestPath, `${JSON.stringify(unified, null, 2)}\n`, "utf8");
 
+	// Unconditionally verify every platform tarball's bundled LSP lockfiles strictly BEFORE signing!
+	for (const p of platforms) {
+		const tarballPath = path.join(dir, artifacts[p].artifact);
+		if (!fs.existsSync(tarballPath)) {
+			fail(`mergeManifests: missing platform tarball ${tarballPath}`);
+		}
+		verifyTarballBundledLspLockfiles(tarballPath);
+	}
+
 	const keyPair = loadSigningKey(opts);
 	if (!keyPair && !opts.allowUnsigned) {
 		fail("missing Ed25519 signing key (set PIKA_NODE_SIGNING_KEY_PEM or pass --signing-key-file / --allow-unsigned)");
@@ -936,6 +999,9 @@ async function buildPlatformRelease(opts) {
 			env: { ...process.env, COPYFILE_DISABLE: "1" },
 			stdio: "inherit",
 		});
+
+		// Unconditionally verify bundled LSP lockfile digests inside the generated tarball before signing/boot-verify.
+		verifyTarballBundledLspLockfiles(tarballPath);
 
 		const sha256 = sha256File(tarballPath);
 		const size = fs.statSync(tarballPath).size;
