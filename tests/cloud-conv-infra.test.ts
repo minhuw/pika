@@ -80,10 +80,25 @@ function sha256Fp(secret: string): string {
 	return crypto.createHash("sha256").update(secret, "utf8").digest("hex").slice(0, 12);
 }
 
-function computeAuthStatusHmac(secret: string, keyId: string, timestampMs: string, dir = "c2e"): string {
-	const msg = ["pika-cloud-conv/v1", dir, keyId, timestampMs, "0:", "0:", "GET", "/__internal/cloud-conv/auth-status", "0:"].join("\n");
+function computeCloudConvInternalHmac(
+	secret: string,
+	keyId: string,
+	timestampMs: string,
+	relPath: string,
+	dir = "c2e",
+	method = "GET",
+): string {
+	const normPath = relPath.replace(/\/+$/, "") || "/";
+	const msg = ["pika-cloud-conv/v1", dir, keyId, timestampMs, "0:", "0:", method.toUpperCase(), normPath, "0:"].join("\n");
 	return crypto.createHmac("sha256", Buffer.from(secret, "utf8")).update(msg, "utf8").digest("hex");
 }
+
+function computeAuthStatusHmac(secret: string, keyId: string, timestampMs: string, dir = "c2e"): string {
+	return computeCloudConvInternalHmac(secret, keyId, timestampMs, "/__internal/cloud-conv/auth-status", dir, "GET");
+}
+
+const currentGitShortSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+const expectedDefaultConvVersion = `0.4.1-${currentGitShortSha}`;
 
 /**
  * Deterministic renderer for the Terraform templatefile() subset used in deploy/terraform/templates/*.tftpl:
@@ -171,6 +186,7 @@ function defaultConvTemplateVars(overrides: Record<string, string | number | boo
 		conv_compatibility_date: "2026-10-01",
 		pika_base_path: "/",
 		conv_max_db_bytes: 805306368,
+		conv_version: "",
 		enable_tail_worker: false,
 		tail_worker_name: "pika-tail",
 		...overrides,
@@ -202,7 +218,10 @@ interface WranglerCallRecord {
 	configContent?: string;
 }
 
-function createDeployFixture(tfOutputs: Record<string, string | null>, opts: { piDurableVersion?: string } = {}): DeployFixture {
+function createDeployFixture(
+	tfOutputs: Record<string, string | null>,
+	opts: { piDurableVersion?: string; failDeployWorker?: string } = {},
+): DeployFixture {
 	const root = makeTempDir("pika-deploy-fixture-");
 	const fixtureTfDir = path.join(root, "terraform");
 	const edgeDir = path.join(root, "workers", "pika-edge");
@@ -261,6 +280,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const args = process.argv.slice(2);
 const cwd = process.cwd();
+const worker = path.basename(cwd);
 let stdinData = "";
 if (!process.stdin.isTTY) {
   try { stdinData = fs.readFileSync(0, "utf8"); } catch {}
@@ -282,7 +302,7 @@ if (cIdx !== -1 && args[cIdx + 1] && fs.existsSync(args[cIdx + 1])) {
   configContent = fs.readFileSync(path.join(cwd, "wrangler.toml"), "utf8");
 }
 const entry = {
-  worker: path.basename(cwd),
+  worker,
   cwd,
   args,
   hasStdin: stdinData.length > 0,
@@ -290,6 +310,10 @@ const entry = {
   configContent,
 };
 fs.appendFileSync(${JSON.stringify(wranglerLog)}, JSON.stringify(entry) + "\\n");
+if (${JSON.stringify(opts.failDeployWorker ?? null)} && args[0] === "deploy" && worker === ${JSON.stringify(opts.failDeployWorker ?? null)}) {
+  process.stderr.write(\`Simulated crash during wrangler deploy for \${worker}\\n\`);
+  process.exit(1);
+}
 process.exit(0);
 `,
 		"utf8",
@@ -327,6 +351,49 @@ function readWranglerCalls(logFile: string): WranglerCallRecord[] {
 		.map((line) => JSON.parse(line) as WranglerCallRecord);
 }
 
+interface MockR2RequestRecord {
+	method: string;
+	key: string;
+	ifNoneMatch?: string;
+	ifMatch?: string;
+}
+
+const r2EtagVersions = new WeakMap<Map<string, string>, Map<string, string>>();
+let r2EtagCounter = 0;
+
+function computeMockR2Etag(body: string): string {
+	r2EtagCounter += 1;
+	const hash = crypto.createHash("sha256").update(body, "utf8").digest("hex").slice(0, 12);
+	return `"etag-${r2EtagCounter}-${hash}"`;
+}
+
+function getOrInitR2EtagMap(store: Map<string, string>): Map<string, string> {
+	let map = r2EtagVersions.get(store);
+	if (!map) {
+		map = new Map<string, string>();
+		r2EtagVersions.set(store, map);
+	}
+	for (const [k, v] of store.entries()) {
+		if (!map.has(k)) {
+			map.set(k, computeMockR2Etag(v));
+		}
+	}
+	for (const k of [...map.keys()]) {
+		if (!store.has(k)) {
+			map.delete(k);
+		}
+	}
+	return map;
+}
+
+function setMockR2Object(store: Map<string, string>, key: string, body: string): string {
+	store.set(key, body);
+	const etagMap = getOrInitR2EtagMap(store);
+	const etag = computeMockR2Etag(body);
+	etagMap.set(key, etag);
+	return etag;
+}
+
 function handleMockR2Request(
 	req: http.IncomingMessage,
 	res: http.ServerResponse,
@@ -335,8 +402,8 @@ function handleMockR2Request(
 	opts: {
 		accountId?: string;
 		bucket?: string;
-		failMode?: (method: string, key: string) => { status: number; body: unknown } | null;
-		requests?: Array<{ method: string; key: string }>;
+		failMode?: (method: string, key: string, headers: http.IncomingHttpHeaders) => { status: number; body: unknown } | null;
+		requests?: MockR2RequestRecord[];
 	} = {},
 ): boolean {
 	const accountId = opts.accountId ?? "0123456789abcdef0123456789abcdef";
@@ -347,14 +414,18 @@ function handleMockR2Request(
 
 	const key = url.slice(prefix.length);
 	const method = (req.method ?? "GET").toUpperCase();
-	opts.requests?.push({ method, key });
+	const ifNoneMatch = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"].trim() : undefined;
+	const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : undefined;
+	opts.requests?.push({ method, key, ifNoneMatch, ifMatch });
 
-	const injected = opts.failMode?.(method, key) ?? null;
+	const injected = opts.failMode?.(method, key, req.headers) ?? null;
 	if (injected) {
 		res.writeHead(injected.status, { "content-type": "application/json" });
 		res.end(typeof injected.body === "string" ? injected.body : JSON.stringify(injected.body));
 		return true;
 	}
+
+	const etagMap = getOrInitR2EtagMap(store);
 
 	if (method === "GET") {
 		if (!store.has(key)) {
@@ -362,25 +433,64 @@ function handleMockR2Request(
 			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
 			return true;
 		}
-		res.writeHead(200, { "content-type": "application/json" });
+		const etag = etagMap.get(key) ?? computeMockR2Etag(store.get(key)!);
+		etagMap.set(key, etag);
+		res.writeHead(200, { "content-type": "application/json", etag });
 		res.end(store.get(key));
 		return true;
 	}
 
 	if (method === "PUT") {
-		store.set(key, body);
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(JSON.stringify({ success: true, result: { key, size: Buffer.byteLength(body, "utf8") } }));
+		if (ifNoneMatch === "*" && store.has(key)) {
+			res.writeHead(412, { "content-type": "application/json" });
+			res.end(JSON.stringify({ success: false, errors: [{ code: 10040, message: "Precondition Failed (If-None-Match)" }] }));
+			return true;
+		}
+		if (ifMatch !== undefined) {
+			const currentEtag = etagMap.get(key);
+			if (!store.has(key) || !currentEtag || currentEtag !== ifMatch) {
+				res.writeHead(412, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						success: false,
+						errors: [{ code: 10040, message: `Precondition Failed (If-Match expected=${ifMatch} actual=${currentEtag ?? "<missing>"})` }],
+					}),
+				);
+				return true;
+			}
+		}
+		const newEtag = setMockR2Object(store, key, body);
+		res.writeHead(200, { "content-type": "application/json", etag: newEtag });
+		res.end(JSON.stringify({ success: true, result: { key, etag: newEtag, size: Buffer.byteLength(body, "utf8") } }));
 		return true;
 	}
 
 	if (method === "DELETE") {
 		if (!store.has(key)) {
+			if (ifMatch !== undefined) {
+				res.writeHead(412, { "content-type": "application/json" });
+				res.end(JSON.stringify({ success: false, errors: [{ code: 10040, message: "Precondition Failed (key missing)" }] }));
+				return true;
+			}
 			res.writeHead(404, { "content-type": "application/json" });
 			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
 			return true;
 		}
+		if (ifMatch !== undefined) {
+			const currentEtag = etagMap.get(key);
+			if (!currentEtag || currentEtag !== ifMatch) {
+				res.writeHead(412, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						success: false,
+						errors: [{ code: 10040, message: `Precondition Failed (DELETE If-Match expected=${ifMatch} actual=${currentEtag ?? "<missing>"})` }],
+					}),
+				);
+				return true;
+			}
+		}
 		store.delete(key);
+		etagMap.delete(key);
 		res.writeHead(200, { "content-type": "application/json" });
 		res.end(JSON.stringify({ success: true }));
 		return true;
@@ -401,6 +511,7 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 			'variable "conv_worker_name"',
 			'variable "conv_compatibility_date"',
 			'variable "conv_max_db_bytes"',
+			'variable "conv_version"',
 			'variable "cloud_queue_name"',
 			'variable "cloud_dlq_name"',
 			'variable "pika_cloud_conv_enabled"',
@@ -411,6 +522,12 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 		]) {
 			expect(variablesTf).toContain(expectedVar);
 		}
+
+		// Astra P2-05: cross-variable validations & preconditions rejecting invalid Cloud Conversations flag combinations.
+		expect(variablesTf).toContain("!var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && var.pika_cloud_conv_enabled");
+		expect(variablesTf).toContain("!var.pika_cloud_conv_pause_exec || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))");
+		expect(mainTf).toContain("var.enable_cloud_conv || !(var.pika_cloud_conv_enabled || var.pika_cloud_conv_accept_new");
+		expect(mainTf).toContain("!var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)");
 
 		expect(variablesTf).toMatch(/variable "enable_cloud_conv"[\s\S]*?default\s*=\s*false/);
 		expect(variablesTf).toMatch(/variable "conv_worker_name"[\s\S]*?default\s*=\s*"pika-conv"/);
@@ -459,11 +576,91 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 			expect(depth).toBe(0);
 		}
 
-		// If terraform is installed on the host, enforce terraform fmt -check cleanly.
-		const tfCheck = spawnSync("terraform", ["fmt", "-check", "-recursive", tfDir], { encoding: "utf8" });
+		// If terraform or tofu is installed on the host, enforce fmt -check cleanly.
+		const tfFmtBin = spawnSync("terraform", ["version"], { encoding: "utf8" }).error == null ? "terraform" : "tofu";
+		const tfCheck = spawnSync(tfFmtBin, ["fmt", "-check", "-recursive", tfDir], { encoding: "utf8" });
 		if (tfCheck.error == null) {
 			expect(tfCheck.status, tfCheck.stdout + tfCheck.stderr).toBe(0);
 		}
+	});
+
+	it("Astra P2-05: Terraform validation rejects invalid Cloud Conversations flag combinations and accepts valid operational modes", () => {
+		const variablesTf = readFileSync(path.join(tfDir, "variables.tf"), "utf8");
+		// Verify real tofu/terraform variable validation against an isolated provider-free copy of variables.tf.
+		const cliBin =
+			spawnSync("terraform", ["version"], { encoding: "utf8" }).error == null
+				? "terraform"
+				: spawnSync("tofu", ["version"], { encoding: "utf8" }).error == null
+					? "tofu"
+					: null;
+		if (!cliBin) return;
+
+		const workDir = makeTempDir("pika-tf-flag-validation-");
+		writeFileSync(path.join(workDir, "variables.tf"), variablesTf, "utf8");
+		writeFileSync(
+			path.join(workDir, "main.tf"),
+			`resource "terraform_data" "flag_guard" {
+  lifecycle {
+    precondition {
+      condition     = var.enable_cloud_conv || !(var.pika_cloud_conv_enabled || var.pika_cloud_conv_accept_new || var.pika_cloud_conv_pause_exec || var.pika_cloud_conv_drain_mode || var.pika_cloud_conv_insecure)
+      error_message = "Any pika_cloud_conv_* runtime flag requires enable_cloud_conv = true."
+    }
+    precondition {
+      condition     = !var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
+      error_message = "pika_cloud_conv_accept_new requires enabled=true, drain=false, pause=false."
+    }
+  }
+}
+`,
+			"utf8",
+		);
+		const initRes = spawnSync(cliBin, [`-chdir=${workDir}`, "init", "-backend=false", "-input=false"], { encoding: "utf8" });
+		expect(initRes.status, initRes.stdout + initRes.stderr).toBe(0);
+
+		const runPlan = (vars: Record<string, string>) => {
+			const args = [`-chdir=${workDir}`, "plan", "-input=false", "-var=account_id=0123456789abcdef0123456789abcdef"];
+			for (const [k, v] of Object.entries(vars)) {
+				args.push(`-var=${k}=${v}`);
+			}
+			return spawnSync(cliBin, args, { encoding: "utf8" });
+		};
+
+		// Valid combinations:
+		expect(runPlan({ enable_cloud_conv: "false" }).status).toBe(0);
+		expect(runPlan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "true", pika_cloud_conv_accept_new: "true" }).status).toBe(0);
+		expect(runPlan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "true", pika_cloud_conv_pause_exec: "true" }).status).toBe(0);
+		expect(runPlan({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true", pika_cloud_conv_pause_exec: "true" }).status).toBe(0);
+
+		// Invalid combinations MUST be rejected:
+		const acceptWithoutEnabled = runPlan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "false", pika_cloud_conv_accept_new: "true" });
+		expect(acceptWithoutEnabled.status).not.toBe(0);
+		expect(acceptWithoutEnabled.stderr).toContain("pika_cloud_conv_accept_new = true requires");
+
+		const acceptWithDrain = runPlan({
+			enable_cloud_conv: "true",
+			pika_cloud_conv_enabled: "true",
+			pika_cloud_conv_accept_new: "true",
+			pika_cloud_conv_drain_mode: "true",
+		});
+		expect(acceptWithDrain.status).not.toBe(0);
+		expect(acceptWithDrain.stderr).toContain("pika_cloud_conv_drain_mode = false");
+
+		const acceptWithPause = runPlan({
+			enable_cloud_conv: "true",
+			pika_cloud_conv_enabled: "true",
+			pika_cloud_conv_accept_new: "true",
+			pika_cloud_conv_pause_exec: "true",
+		});
+		expect(acceptWithPause.status).not.toBe(0);
+		expect(acceptWithPause.stderr).toContain("pika_cloud_conv_pause_exec = false");
+
+		const pauseOnly = runPlan({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" });
+		expect(pauseOnly.status).not.toBe(0);
+		expect(pauseOnly.stderr).toContain("pika_cloud_conv_pause_exec = true requires");
+
+		const enabledWithoutInfra = runPlan({ enable_cloud_conv: "false", pika_cloud_conv_enabled: "true" });
+		expect(enabledWithoutInfra.status).not.toBe(0);
+		expect(enabledWithoutInfra.stderr).toContain("enable_cloud_conv = true");
 	});
 
 	it("renders conv-wrangler.toml.tftpl matching RFC-010 §4.2.1 verbatim", () => {
@@ -488,6 +685,10 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 		expect(rendered).toContain("[limits]\ncpu_ms = 300000");
 		expect(rendered).toContain('PIKA_BASE_PATH = "/"');
 		expect(rendered).toContain("PIKA_CONV_MAX_DB_BYTES = 805306368");
+		expect(rendered).not.toContain("PIKA_CONV_VERSION");
+
+		const withVersion = renderTerraformTemplate(tpl, defaultConvTemplateVars({ conv_version: "0.4.1-abc1234" }));
+		expect(withVersion).toContain('PIKA_CONV_VERSION = "0.4.1-abc1234"');
 
 		const withTail = renderTerraformTemplate(tpl, defaultConvTemplateVars({ enable_tail_worker: true }));
 		expect(withTail).toContain('tail_consumers = [{ service = "pika-tail" }]');
@@ -540,13 +741,19 @@ describe("Shell script syntax and tf-edge.sh env mapping", () => {
 		}
 	});
 
-	it("wires PIKA_CLOUD_CONV_ENABLED -> TF_VAR_enable_cloud_conv in scripts/tf-edge.sh without clobbering explicit overrides", () => {
+	it("wires PIKA_CLOUD_CONV_* flags -> TF_VAR_* in scripts/tf-edge.sh without clobbering explicit overrides", () => {
 		const dir = makeTempDir("pika-tf-edge-");
 		const mockTf = path.join(dir, "mock-tf");
 		writeFileSync(
 			mockTf,
 			`#!/usr/bin/env bash
-printf 'TF_VAR_enable_cloud_conv=%s\\n' "\${TF_VAR_enable_cloud_conv-<unset>}"
+printf 'enable=%s enabled=%s accept=%s pause=%s drain=%s insecure=%s\\n' \\
+  "\${TF_VAR_enable_cloud_conv-<unset>}" \\
+  "\${TF_VAR_pika_cloud_conv_enabled-<unset>}" \\
+  "\${TF_VAR_pika_cloud_conv_accept_new-<unset>}" \\
+  "\${TF_VAR_pika_cloud_conv_pause_exec-<unset>}" \\
+  "\${TF_VAR_pika_cloud_conv_drain_mode-<unset>}" \\
+  "\${TF_VAR_pika_cloud_conv_insecure-<unset>}"
 `,
 			"utf8",
 		);
@@ -558,9 +765,25 @@ printf 'TF_VAR_enable_cloud_conv=%s\\n' "\${TF_VAR_enable_cloud_conv-<unset>}"
 				encoding: "utf8",
 			}).trim();
 
-		expect(run({ PIKA_CLOUD_CONV_ENABLED: "true" })).toBe("TF_VAR_enable_cloud_conv=true");
-		expect(run({ PIKA_CLOUD_CONV_ENABLED: "false" })).toBe("TF_VAR_enable_cloud_conv=false");
-		expect(run({ PIKA_CLOUD_CONV_ENABLED: "true", TF_VAR_enable_cloud_conv: "false" })).toBe("TF_VAR_enable_cloud_conv=false");
+		expect(run({ PIKA_CLOUD_CONV_ENABLED: "true" })).toBe(
+			"enable=true enabled=true accept=<unset> pause=<unset> drain=<unset> insecure=<unset>",
+		);
+		expect(run({ PIKA_CLOUD_CONV_ENABLED: "false" })).toBe(
+			"enable=false enabled=false accept=<unset> pause=<unset> drain=<unset> insecure=<unset>",
+		);
+		expect(run({ PIKA_CLOUD_CONV_ENABLED: "true", TF_VAR_enable_cloud_conv: "false" })).toBe(
+			"enable=false enabled=true accept=<unset> pause=<unset> drain=<unset> insecure=<unset>",
+		);
+		expect(run({ PIKA_CLOUD_CONV_INFRA_ENABLED: "true" })).toBe(
+			"enable=true enabled=<unset> accept=<unset> pause=<unset> drain=<unset> insecure=<unset>",
+		);
+		expect(
+			run({
+				PIKA_CLOUD_CONV_DRAIN_MODE: "true",
+				PIKA_CLOUD_CONV_PAUSE_EXEC: "true",
+				PIKA_CLOUD_CONV_ACCEPT_NEW: "false",
+			}),
+		).toBe("enable=true enabled=<unset> accept=false pause=true drain=true insecure=<unset>");
 	});
 });
 
@@ -641,7 +864,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 	}
 
 	it.each([10007, 10090])(
-		"triggers no-write E0 bootstrap -> pika-tail -> pika-conv -> Step A no-write edge -> verify -> Step C ACCEPT_NEW=true edge on Cloudflare REST API 404 code %i",
+		"triggers no-write E0 bootstrap -> pika-tail -> pika-conv (--var PIKA_CONV_VERSION) -> Stage 1 no-write edge and STOPS before ACCEPT_NEW=true on Cloudflare REST API 404 code %i",
 		async (cfErrorCode) => {
 			const primarySecret = "super-secret-primary-key-0123456789";
 			const fp = sha256Fp(primarySecret);
@@ -657,7 +880,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				}
 				if (url === "/api/health") {
 					res.writeHead(200, { "content-type": "application/json" });
-					res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes", "cloud_conversations"] }));
+					res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes"] }));
 					return;
 				}
 				if (url === "/__internal/cloud-conv/auth-status") {
@@ -674,8 +897,8 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 					res.writeHead(200, { "content-type": "application/json" });
 					res.end(
 						JSON.stringify({
-							edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1, stage1Capable: true, pikaDoSchemaVersion: 1 },
-							conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1 },
+							edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+							conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: expectedDefaultConvVersion },
 						}),
 					);
 					return;
@@ -696,7 +919,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				PIKA_CLOUD_CONV_SECRET: primarySecret,
 			});
 
-			expect(res.status, res.stdout + res.stderr).toBe(0);
+			// Astra P0-01 + Opus P1-6: Fresh E0 bootstrap MUST deploy Stage 1 no-write baseline ONLY and STOP (exit non-zero)!
+			expect(res.status).not.toBe(0);
+			expect(res.stderr).toContain("Refusing to self-satisfy Stage 1");
 			expect(probeRequests).toEqual(["/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika"]);
 
 			const calls = readWranglerCalls(fixture.wranglerLog);
@@ -705,8 +930,11 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				"pika-tail:deploy:full",
 				"pika-conv:deploy:full",
 				"pika-edge:deploy:nowrite",
-				"pika-edge:deploy:full",
 			]);
+			// Final ACCEPT_NEW=true edge deploy MUST NEVER execute in the same run!
+			expect(calls.filter((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full")).toEqual([]);
+			const convCall = calls.find((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
+			expect(convCall?.args).toEqual(["deploy", "--var", `PIKA_CONV_VERSION:${expectedDefaultConvVersion}`]);
 
 			// Verify E0 bootstrap TOML stripped tail_consumers and PIKA_CONV, and forced all 5 PIKA_CLOUD_CONV_* to "false".
 			const bootstrapToml = readFileSync(fixture.bootstrapCopyPath, "utf8");
@@ -718,7 +946,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			expect(bootstrapToml).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
 			expect(bootstrapToml).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 
-			// Verify Step A no-write TOML kept PIKA_CONV & tail_consumers while forcing PIKA_CLOUD_CONV_ACCEPT_NEW = "false".
+			// Verify Stage 1 no-write TOML kept PIKA_CONV & tail_consumers while forcing PIKA_CLOUD_CONV_ACCEPT_NEW = "false".
 			const nowriteToml = readFileSync(fixture.nowriteCopyPath, "utf8");
 			expect(nowriteToml).toContain('binding = "PIKA_CONV"');
 			expect(nowriteToml).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
@@ -727,7 +955,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		},
 	);
 
-	it("skips E0 bootstrap when Cloudflare REST API returns HTTP 200 and deploys conv -> edge", async () => {
+	it("skips E0 bootstrap when Cloudflare REST API returns HTTP 200 and deploys conv (--var PIKA_CONV_VERSION) -> edge", async () => {
 		const { baseUrl } = await startMockServer((req, res) => {
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 				res.writeHead(200, { "content-type": "application/javascript" });
@@ -747,7 +975,10 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(res.status, res.stdout + res.stderr).toBe(0);
 
 		const calls = readWranglerCalls(fixture.wranglerLog);
-		expect(calls.map((c) => `${c.worker}:${c.args.join(" ")}`)).toEqual(["pika-conv:deploy", "pika-edge:deploy"]);
+		expect(calls.map((c) => `${c.worker}:${c.args.join(" ")}`)).toEqual([
+			`pika-conv:deploy --var PIKA_CONV_VERSION:${expectedDefaultConvVersion}`,
+			"pika-edge:deploy",
+		]);
 	});
 
 	it.each([
@@ -976,7 +1207,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			const calls = readWranglerCalls(fixture.wranglerLog);
 			// Step A deployed conv + no-write edge; Step C final ACCEPT_NEW=true deploy MUST NEVER execute!
 			expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-conv:deploy:full", "pika-edge:deploy:nowrite"]);
-			expect(calls.filter((c) => c.worker === "pika-edge" && c.configKind === "full")).toEqual([]);
+			expect(calls.filter((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full")).toEqual([]);
 			const nowriteToml = readFileSync(fixture.nowriteCopyPath, "utf8");
 			expect(nowriteToml).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
 		},
@@ -1026,10 +1257,10 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 
 		const calls = readWranglerCalls(fixture.wranglerLog);
 		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-conv:deploy:full", "pika-edge:deploy:nowrite"]);
-		expect(calls.filter((c) => c.worker === "pika-edge" && c.configKind === "full")).toEqual([]);
+		expect(calls.filter((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full")).toEqual([]);
 	});
 
-	it("P0-05: executes full two-phase no-write -> sync secrets -> verify -> ACCEPT_NEW=true when upgrading over v0.4.1", async () => {
+	it("Astra P0-01 + Opus P1-6: upgrading from v0.4.1 with ACCEPT_NEW=true deploys ONLY no-write Stage 1 baseline, verifies, and STOPS (never flips ACCEPT_NEW=true in same run)", async () => {
 		const primarySecret = "p005-twophase-upgrade-secret-999";
 		const fp = sha256Fp(primarySecret);
 		const fixture = createDeployFixture(
@@ -1046,10 +1277,136 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			const convSecretSynced = calls.some(
 				(c) => c.worker === "pika-conv" && c.args[0] === "secret" && c.args[2] === "PIKA_CLOUD_CONV_SECRET",
 			);
-			const fullEdgeDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full");
 
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 				res.writeHead(200).end("// existing v0.4.1 worker\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: "0.4.1",
+						features: ["nodes"],
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				// Before Stage 1 baseline deploy, live v0.4.1 lacks /__internal/cloud-conv/auth-status -> 404.
+				if (!nowriteDeployed) {
+					res.writeHead(404, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "not_found" }));
+					return;
+				}
+				// Secrets must be synced BEFORE Stage 1 auth-status verification succeeds.
+				if (!convSecretSynced) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "unauthorized" }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: expectedDefaultConvVersion },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const res = await runDeploy(fixture, ["--verify-url", baseUrl, "--sync-cloud-conv-secret"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+			PIKA_CLOUD_CONV_SECRET: primarySecret,
+		});
+
+		// MUST exit non-zero and NEVER enable ACCEPT_NEW=true in the same run!
+		expect(res.status).not.toBe(0);
+		expect(res.stdout).toContain("[Stage 1 Baseline]");
+		expect(res.stderr).toContain("Refusing to self-satisfy Stage 1");
+		expect(res.stderr).toContain("re-run deploy-edge.sh");
+
+		const calls = readWranglerCalls(fixture.wranglerLog);
+		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.args[0] === "secret" ? c.args[2] : c.configKind}`)).toEqual([
+			"pika-conv:deploy:full",
+			"pika-edge:deploy:nowrite",
+			"pika-edge:secret:PIKA_CLOUD_CONV_SECRET",
+			"pika-edge:secret:PIKA_CLOUD_CONV_SEND_KEY",
+			"pika-conv:secret:PIKA_CLOUD_CONV_SECRET",
+			"pika-conv:secret:PIKA_CLOUD_CONV_SEND_KEY",
+		]);
+		expect(calls.filter((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full")).toEqual([]);
+		const nowriteCall = calls.find((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
+		expect(nowriteCall?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+	});
+
+	it("Astra P0-01: when Stage 1 WAS already live, NEVER reuses pre-deploy probe across new pika-conv deploy — rejects stale conv.workerVersion and enables ACCEPT_NEW=true ONLY after candidate re-verification passes", async () => {
+		const primarySecret = "p005-already-stage1-secret-8888";
+		const fp = sha256Fp(primarySecret);
+
+		// 1. Stale/reused old Conv probe (reports old workerVersion "0.4.1-old0000" after candidate deploy) -> MUST FAIL CLOSED!
+		const staleFixture = createDeployFixture(
+			renderedOutputs({
+				enable_cloud_conv: true,
+				pika_cloud_conv_enabled: true,
+				pika_cloud_conv_accept_new: true,
+			}),
+		);
+		const staleServer = await startMockServer((req, res) => {
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// existing stage1-capable worker\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes", "cloud_conversations"] }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: "0.4.1-old0000" },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const staleRes = await runDeploy(staleFixture, ["--verify-url", staleServer.baseUrl], {
+			CLOUDFLARE_API_BASE_URL: staleServer.baseUrl,
+			PIKA_CLOUD_CONV_SECRET: primarySecret,
+		});
+		expect(staleRes.status).not.toBe(0);
+		expect(staleRes.stderr).toContain("conv.workerVersion mismatch");
+		expect(staleRes.stderr).toContain("0.4.1-old0000");
+		const staleCalls = readWranglerCalls(staleFixture.wranglerLog);
+		// Candidate conv + temporary no-write edge deployed; final ACCEPT_NEW=true edge MUST NEVER run!
+		expect(staleCalls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual([
+			"pika-conv:deploy:full",
+			"pika-edge:deploy:nowrite",
+		]);
+		expect(staleCalls.filter((c) => c.worker === "pika-edge" && c.configKind === "full")).toEqual([]);
+
+		// 2. When candidate Conv updates to expectedDefaultConvVersion, deploys conv -> no-write edge -> re-verifies -> ACCEPT_NEW=true edge!
+		const okFixture = createDeployFixture(
+			renderedOutputs({
+				enable_cloud_conv: true,
+				pika_cloud_conv_enabled: true,
+				pika_cloud_conv_accept_new: true,
+			}),
+		);
+		const okServer = await startMockServer((req, res) => {
+			const calls = readWranglerCalls(okFixture.wranglerLog);
+			const convDeployed = calls.some((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
+			const fullEdgeDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full");
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// existing stage1-capable worker\n");
 				return;
 			}
 			if (req.url === "/api/health") {
@@ -1064,23 +1421,18 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				return;
 			}
 			if (req.url === "/__internal/cloud-conv/auth-status") {
-				// Before Step A no-write deploy, v0.4.1 lacks /__internal/cloud-conv/auth-status -> 404.
-				if (!nowriteDeployed) {
-					res.writeHead(404, { "content-type": "application/json" });
-					res.end(JSON.stringify({ error: "not_found" }));
-					return;
-				}
-				// Secrets must be synced BEFORE Step B auth-status succeeds!
-				if (!convSecretSynced) {
-					res.writeHead(401, { "content-type": "application/json" });
-					res.end(JSON.stringify({ error: "unauthorized" }));
-					return;
-				}
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
-						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1, stage1Capable: true, pikaDoSchemaVersion: 1 },
-						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1 },
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+						conv: {
+							primaryFp: fp,
+							nextFp: null,
+							sendKey: "primary",
+							proto: "1",
+							// Pre-deploy returns old version; post-deploy returns newly injected candidate version!
+							workerVersion: convDeployed ? expectedDefaultConvVersion : "0.4.1-old0000",
+						},
 					}),
 				);
 				return;
@@ -1088,82 +1440,30 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			res.writeHead(404).end();
 		});
 
-		const res = await runDeploy(fixture, ["--verify-url", baseUrl, "--sync-cloud-conv-secret"], {
-			CLOUDFLARE_API_BASE_URL: baseUrl,
+		const okRes = await runDeploy(okFixture, ["--verify-url", okServer.baseUrl], {
+			CLOUDFLARE_API_BASE_URL: okServer.baseUrl,
 			PIKA_CLOUD_CONV_SECRET: primarySecret,
 		});
-
-		expect(res.status, res.stdout + res.stderr).toBe(0);
-		expect(res.stdout).toContain("[P0-05 Step A]");
-		expect(res.stdout).toContain("[P0-05 Step B]");
-		expect(res.stdout).toContain("[P0-05 Step C]");
-
-		const calls = readWranglerCalls(fixture.wranglerLog);
-		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.args[0] === "secret" ? c.args[2] : c.configKind}`)).toEqual([
+		expect(okRes.status, okRes.stdout + okRes.stderr).toBe(0);
+		expect(okRes.stdout).toContain("[Candidate Step A]");
+		expect(okRes.stdout).toContain("[Candidate Step B]");
+		expect(okRes.stdout).toContain("[Candidate Step C]");
+		const okCalls = readWranglerCalls(okFixture.wranglerLog);
+		expect(okCalls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual([
 			"pika-conv:deploy:full",
 			"pika-edge:deploy:nowrite",
-			"pika-edge:secret:PIKA_CLOUD_CONV_SECRET",
-			"pika-edge:secret:PIKA_CLOUD_CONV_SEND_KEY",
-			"pika-conv:secret:PIKA_CLOUD_CONV_SECRET",
-			"pika-conv:secret:PIKA_CLOUD_CONV_SEND_KEY",
 			"pika-edge:deploy:full",
 		]);
-
-		const nowriteCall = calls.find((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
-		const finalEdgeCall = calls.find((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full");
-		expect(nowriteCall?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(finalEdgeCall?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
+		expect(okCalls[0]?.args).toEqual(["deploy", "--var", `PIKA_CONV_VERSION:${expectedDefaultConvVersion}`]);
 	});
 
-	it("P0-05: uses single-phase deploy when live pre-deploy probe already verifies edge.stage1Capable === true and matching fingerprints", async () => {
-		const primarySecret = "p005-already-stage1-secret-8888";
-		const fp = sha256Fp(primarySecret);
-
-		const { baseUrl } = await startMockServer((req, res) => {
-			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
-				res.writeHead(200).end("// existing stage1-capable worker\n");
-				return;
-			}
-			if (req.url === "/api/health") {
-				res.writeHead(200, { "content-type": "application/json" });
-				res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes", "cloud_conversations"] }));
-				return;
-			}
-			if (req.url === "/__internal/cloud-conv/auth-status") {
-				res.writeHead(200, { "content-type": "application/json" });
-				res.end(
-					JSON.stringify({
-						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1, stage1Capable: true, pikaDoSchemaVersion: 1 },
-						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1 },
-					}),
-				);
-				return;
-			}
-			res.writeHead(404).end();
-		});
-
-		const fixture = createDeployFixture(
-			renderedOutputs({
-				enable_cloud_conv: true,
-				pika_cloud_conv_enabled: true,
-				pika_cloud_conv_accept_new: true,
-			}),
-		);
-		const res = await runDeploy(fixture, ["--verify-url", baseUrl], {
-			CLOUDFLARE_API_BASE_URL: baseUrl,
-			PIKA_CLOUD_CONV_SECRET: primarySecret,
-		});
-
-		expect(res.status, res.stdout + res.stderr).toBe(0);
-		expect(res.stdout).toContain("live pre-write Stage 1 & auth-status probe passed");
-		const calls = readWranglerCalls(fixture.wranglerLog);
-		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-conv:deploy:full", "pika-edge:deploy:full"]);
-	});
-
-	it("P1-13: fresh CI runner with zero local files reads remote R2 pi-durable high-water mark, blocks downgrade, and advances monotonically", async () => {
+	it("P1-13 + Astra P0-02: two-phase intent-first R2 high-water mark, atomic deploy lock (If-None-Match / If-Match 412), and crash-mid-deploy pendingVersion downgrade block", async () => {
 		const r2Store = new Map<string, string>();
+		const r2Requests: MockR2RequestRecord[] = [];
 		const highwaterKey = "_pika-ops/cloud-conv/pi-durable-highwater.json";
-		r2Store.set(
+		const deployLockKey = "_pika-ops/cloud-conv/deploy-lock.json";
+		setMockR2Object(
+			r2Store,
 			highwaterKey,
 			JSON.stringify({
 				version: 1,
@@ -1174,8 +1474,21 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			}),
 		);
 
+		let injectHighwater412 = false;
 		const { baseUrl } = await startMockServer((req, res, body) => {
-			if (handleMockR2Request(req, res, body, r2Store)) return;
+			if (
+				handleMockR2Request(req, res, body, r2Store, {
+					requests: r2Requests,
+					failMode: (method, key) => {
+						if (injectHighwater412 && method === "PUT" && key === highwaterKey) {
+							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (injected)" }] } };
+						}
+						return null;
+					},
+				})
+			) {
+				return;
+			}
 			if (req.url?.includes("/workers/scripts/")) {
 				res.writeHead(200).end("// ok\n");
 				return;
@@ -1196,21 +1509,69 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(blocked.stderr).toContain("remote-r2:pika-objects/_pika-ops/cloud-conv/pi-durable-highwater.json");
 		expect(readWranglerCalls(blockedFixture.wranglerLog)).toEqual([]);
 
-		// 2. Explicit --allow-conv-downgrade succeeds WITHOUT lowering the monotonic remote high-water mark!
+		// 2. Concurrent deploy lock contention: existing deploy-lock.json causes If-None-Match: * -> HTTP 412 fail closed!
+		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, leaseId: "other-runner-lease", host: "runner-a" }));
+		const contendedFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
+		const contended = await runDeploy(contendedFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(contended.status).not.toBe(0);
+		expect(contended.stderr).toContain("412 Precondition Failed");
+		expect(readWranglerCalls(contendedFixture.wranglerLog)).toEqual([]);
+		r2Store.delete(deployLockKey);
+
+		// 3. Concurrent high-water CAS contention (If-Match -> 412) fails closed BEFORE calling wrangler deploy!
+		injectHighwater412 = true;
+		const casFailFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
+		const casFail = await runDeploy(casFailFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(casFail.status).not.toBe(0);
+		expect(casFail.stderr).toContain("412 Precondition Failed");
+		expect(readWranglerCalls(casFailFixture.wranglerLog)).toEqual([]);
+		expect(r2Store.has(deployLockKey)).toBe(false);
+		injectHighwater412 = false;
+
+		// 4. Explicit --allow-conv-downgrade succeeds WITHOUT lowering the monotonic remote high-water mark!
 		const overrideFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.10.0" });
 		const overridden = await runDeploy(overrideFixture, ["--allow-conv-downgrade", "--skip-verify"], {
 			CLOUDFLARE_API_BASE_URL: baseUrl,
 		});
 		expect(overridden.status, overridden.stdout + overridden.stderr).toBe(0);
-		expect(JSON.parse(r2Store.get(highwaterKey)!).piDurableVersion).toBe("1.11.0");
+		const afterOverride = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
+		expect(afterOverride.piDurableVersion).toBe("1.11.0");
+		expect(afterOverride.pendingVersion).toBeNull();
+		expect(r2Store.has(deployLockKey)).toBe(false);
 
-		// 3. Deploying 1.12.0 advances the remote R2 high-water mark monotonically to 1.12.0!
-		const upgradeFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
-		const upgraded = await runDeploy(upgradeFixture, ["--skip-verify"], {
-			CLOUDFLARE_API_BASE_URL: baseUrl,
-		});
-		expect(upgraded.status, upgraded.stdout + upgraded.stderr).toBe(0);
-		expect(JSON.parse(r2Store.get(highwaterKey)!).piDurableVersion).toBe("1.12.0");
+		// 5. Astra P0-02 crash-mid-deploy: deploying 1.12.0 crashes inside wrangler deploy AFTER recording pendingVersion=1.12.0!
+		const crashFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0", failDeployWorker: "pika-conv" });
+		const crashed = await runDeploy(crashFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(crashed.status).not.toBe(0);
+		const afterCrash = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
+		expect(afterCrash.piDurableVersion).toBe("1.11.0");
+		expect(afterCrash.pendingVersion).toBe("1.12.0");
+
+		// 6. Fresh runner attempting to deploy 1.11.0 after mid-deploy crash is BLOCKED because max(1.11.0, pending 1.12.0) == 1.12.0!
+		const postCrashDowngradeFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.11.0" });
+		const postCrashBlocked = await runDeploy(postCrashDowngradeFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(postCrashBlocked.status).not.toBe(0);
+		expect(postCrashBlocked.stderr).toContain("refusing @earendil-works/pi-durable downgrade (1.12.0");
+		expect(postCrashBlocked.stderr).toContain("pendingVersion");
+		expect(readWranglerCalls(postCrashDowngradeFixture.wranglerLog)).toEqual([]);
+
+		// 7. Subsequent 1.12.0 deploy reconciles leftover pendingVersion=1.12.0, confirms piDurableVersion=1.12.0 + clears pendingVersion, and uses conditional R2 headers!
+		r2Requests.length = 0;
+		const reconcileFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
+		const reconciled = await runDeploy(reconcileFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(reconciled.status, reconciled.stdout + reconciled.stderr).toBe(0);
+		expect(reconciled.stdout).toContain("reconciling leftover remote pendingVersion=1.12.0");
+		const finalHw = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
+		expect(finalHw.piDurableVersion).toBe("1.12.0");
+		expect(finalHw.pendingVersion).toBeNull();
+		expect(r2Store.has(deployLockKey)).toBe(false);
+
+		// Verify conditional R2 headers: lock acquire used If-None-Match: *, highwater updates & lock delete used If-Match!
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === deployLockKey && r.ifNoneMatch === "*")).toBe(true);
+		expect(r2Requests.some((r) => r.method === "DELETE" && r.key === deployLockKey && Boolean(r.ifMatch))).toBe(true);
+		const hwPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === highwaterKey);
+		expect(hwPuts.length).toBe(2);
+		expect(hwPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
 	});
 
 	it("P1-13: fresh CI runner sees remote R2 rotation lock and refuses deploy with zero wrangler calls", async () => {
@@ -1384,6 +1745,136 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(passed.status, passed.stdout + passed.stderr).toBe(0);
 		expect(passed.stdout).toContain("decommissioning audit PASSED");
 	});
+
+	it("Astra P0-03: --check-decommission --global fetches ALL historical & active tenants via signed GET /__internal/cloud-conv/tenants (paginated) and fails closed on any unreachable or non-empty tenant", async () => {
+		const convSecret = "global-decomm-hmac-secret-123456";
+		const tenantState: Record<
+			string,
+			{ reachable: boolean; freezeGen: number; conversations: Array<{ id: string }>; pendingPurges: number }
+		> = {
+			alice: { reachable: true, freezeGen: 1, conversations: [], pendingPurges: 0 },
+			bob: { reachable: false, freezeGen: 1, conversations: [], pendingPurges: 0 },
+			carol: { reachable: true, freezeGen: 1, conversations: [{ id: "cc_carol_sealed" }], pendingPurges: 0 },
+		};
+		const tenantsRequests: string[] = [];
+
+		const { baseUrl } = await startMockServer((req, res) => {
+			const urlObj = new URL(req.url ?? "/", "http://127.0.0.1");
+			if (urlObj.pathname === "/__internal/cloud-conv/tenants" && req.method === "GET") {
+				const proto = req.headers["x-pika-cloud-conv-proto"];
+				const keyId = String(req.headers["x-pika-cloud-conv-key-id"] ?? "");
+				const ts = String(req.headers["x-pika-cloud-conv-timestamp"] ?? "");
+				const token = String(req.headers["x-pika-cloud-conv-token"] ?? "");
+				const expected = computeCloudConvInternalHmac(convSecret, keyId, ts, "/__internal/cloud-conv/tenants", "c2e", "GET");
+				if (proto !== "1" || keyId !== "primary" || token !== expected) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "unauthorized" }));
+					return;
+				}
+				const cursor = urlObj.searchParams.get("cursor");
+				tenantsRequests.push(cursor ?? "<page1>");
+				res.writeHead(200, { "content-type": "application/json" });
+				if (!cursor) {
+					res.end(
+						JSON.stringify({
+							historicalTenants: [
+								{ uid: "alice", key: "cloud-historical-tenants/alice.json" },
+								{ uid: "bob", key: "cloud-historical-tenants/bob.json" },
+							],
+							activeTenants: [{ uid: "alice", key: "cloud-active-tenants/alice.json" }],
+							nextCursor: "tenants_page_2",
+						}),
+					);
+				} else if (cursor === "tenants_page_2") {
+					res.end(
+						JSON.stringify({
+							historicalTenants: [{ uid: "carol", key: "cloud-historical-tenants/carol.json" }],
+							activeTenants: [],
+							nextCursor: null,
+						}),
+					);
+				} else {
+					res.end(JSON.stringify({ historicalTenants: [], activeTenants: [], nextCursor: null }));
+				}
+				return;
+			}
+
+			const m = /^\/u\/([^/]+)(\/api\/v1\/cloud\/(?:freeze|conversations))$/.exec(urlObj.pathname);
+			if (m) {
+				const uid = decodeURIComponent(m[1]!);
+				const subPath = m[2]!;
+				const st = tenantState[uid];
+				if (!st || !st.reachable) {
+					res.writeHead(404, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "tenant_not_found" }));
+					return;
+				}
+				if (req.headers.authorization !== "Bearer pko_global_owner") {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "unauthorized" }));
+					return;
+				}
+				if (subPath === "/api/v1/cloud/freeze") {
+					if (req.method === "POST") st.freezeGen += 1;
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							freezeGen: st.freezeGen,
+							totalConversations: st.conversations.length,
+							initializingCount: 0,
+							activeCount: 0,
+							sealedCount: st.conversations.length,
+							deletingCount: 0,
+							pendingPurgesCount: st.pendingPurges,
+						}),
+					);
+					return;
+				}
+				if (subPath === "/api/v1/cloud/conversations") {
+					expect(urlObj.searchParams.get("order")).toBe("id");
+					expect(urlObj.searchParams.get("includeSealed")).toBe("true");
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify({ items: st.conversations, nextCursor: null }));
+					return;
+				}
+			}
+			res.writeHead(404).end();
+		});
+
+		const runGlobal = (extraArgs: string[] = []) =>
+			spawnAsync(deployEdgeScript, ["--no-op", "--check-decommission", "--global", "--verify-url", baseUrl, ...extraArgs], {
+				env: {
+					...process.env,
+					CI: "1",
+					PIKA_OWNER_TOKEN: "pko_global_owner",
+					PIKA_CLOUD_CONV_SECRET: convSecret,
+				},
+			});
+
+		// 1. Historical tenant bob is unreachable (404) AND carol still has a sealed conversation -> MUST FAIL CLOSED!
+		const failBoth = await runGlobal();
+		expect(failBoth.status).not.toBe(0);
+		expect(failBoth.stderr).toContain("GLOBAL decommissioning audit FAILED for 2/3 tenant(s)");
+		expect(failBoth.stderr).toContain("bob");
+		expect(failBoth.stderr).toContain("HTTP 404");
+		expect(failBoth.stderr).toContain("carol");
+		expect(failBoth.stderr).toContain("totalConversations=1");
+		expect(failBoth.stdout).toContain("cc_carol_sealed");
+		expect(tenantsRequests).toEqual(["<page1>", "tenants_page_2"]);
+
+		// 2. Make bob reachable, but leave carol non-empty -> STILL FAILS CLOSED!
+		tenantState.bob!.reachable = true;
+		const failCarol = await runGlobal();
+		expect(failCarol.status).not.toBe(0);
+		expect(failCarol.stderr).toContain("GLOBAL decommissioning audit FAILED for 1/3 tenant(s)");
+		expect(failCarol.stderr).toContain("carol");
+
+		// 3. Drain carol to 0 conversations & 0 pending purges -> ALL 3 tenants PASS!
+		tenantState.carol!.conversations = [];
+		const passAll = await runGlobal();
+		expect(passAll.status, passAll.stdout + passAll.stderr).toBe(0);
+		expect(passAll.stdout).toContain("GLOBAL decommissioning audit PASSED across 3 tenant(s) (alice bob carol");
+	});
 });
 
 describe("scripts/rotate-cloud-conv-secret.sh 3-phase rotation & Phase 3a crash recovery", { timeout: 30_000 }, () => {
@@ -1430,6 +1921,27 @@ const worker = path.basename(process.cwd()) === "pika-conv" ? "conv" : "edge";
 if (args[0] !== "secret") process.exit(2);
 const action = args[1];
 const secretName = args[2];
+
+// Opus P1-4: strictly emulate wrangler@4.176.2 yargs strict() mode rejecting --force or any unknown flag on secret delete!
+if (action === "delete") {
+  const extraFlags = args.slice(3);
+  if (extraFlags.length > 0 || !secretName || secretName.startsWith("-")) {
+    process.stderr.write(\`Unknown argument(s) for wrangler secret delete: \${extraFlags.join(" ")}\\n\`);
+    process.exit(2);
+  }
+  if (process.stdin.isTTY) {
+    process.stderr.write("wrangler secret delete requires non-interactive stdin (</dev/null)\\n");
+    process.exit(2);
+  }
+} else if (action === "put") {
+  if (args.length !== 3 || !secretName || secretName.startsWith("-")) {
+    process.stderr.write(\`Unknown argument(s) for wrangler secret put: \${args.slice(3).join(" ")}\\n\`);
+    process.exit(2);
+  }
+} else {
+  process.exit(2);
+}
+
 const cluster = JSON.parse(fs.readFileSync(clusterPath, "utf8"));
 
 if (cluster.failOn && cluster.failOn.worker === worker && cluster.failOn.action === action && cluster.failOn.secretName === secretName) {
@@ -1458,9 +1970,17 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		return { root, edgeDir, convDir, stateDir, mockWrangler, readCluster, writeCluster };
 	}
 
-	async function startAuthStatusMockServer(readCluster: () => MockClusterState) {
+	async function startAuthStatusMockServer(
+		readCluster: () => MockClusterState,
+		opts: { telemetryOverride?: () => Record<string, unknown> | null } = {},
+	) {
 		const seenKeyIds: string[] = [];
 		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
 			if (req.url !== "/__internal/cloud-conv/auth-status") {
 				res.writeHead(404).end();
 				return;
@@ -1489,6 +2009,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			}
 
 			seenKeyIds.push(keyId);
+			const extra = opts.telemetryOverride?.() ?? {};
 			res.writeHead(200, { "content-type": "application/json" });
 			res.end(
 				JSON.stringify({
@@ -1496,14 +2017,15 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						primaryFp: sha256Fp(cluster.edge.primary),
 						nextFp: cluster.edge.next ? sha256Fp(cluster.edge.next) : null,
 						sendKey: cluster.edge.sendKey,
-						proto: 1,
+						proto: "1",
 					},
 					conv: {
 						primaryFp: sha256Fp(cluster.conv.primary),
 						nextFp: cluster.conv.next ? sha256Fp(cluster.conv.next) : null,
 						sendKey: cluster.conv.sendKey,
-						proto: 1,
+						proto: "1",
 					},
+					...extra,
 				}),
 			);
 		});
@@ -1560,9 +2082,18 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		);
 
 		expect(res.status, res.stdout + res.stderr).toBe(0);
+		expect(res.stdout).toContain("update GitHub Actions secret PIKA_CLOUD_CONV_SECRET");
 		const finalState = harness.readCluster();
 		expect(finalState.edge).toEqual({ primary: newSecret, next: null, sendKey: "primary" });
 		expect(finalState.conv).toEqual({ primary: newSecret, next: null, sendKey: "primary" });
+
+		// Verify strict mock wrangler itself rejects --force on `secret delete` (Opus P1-4).
+		const rejectForce = spawnSync(harness.mockWrangler, ["secret", "delete", "PIKA_CLOUD_CONV_SECRET_NEXT", "--force"], {
+			cwd: harness.edgeDir,
+			encoding: "utf8",
+		});
+		expect(rejectForce.status).not.toBe(0);
+		expect(rejectForce.stderr).toContain("--force");
 
 		// Verify exact 10 wrangler mutations in exact phase order.
 		expect(finalState.calls).toEqual([
@@ -1697,6 +2228,11 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		// Single mock HTTP server serving auth-status, Cloudflare Worker probe, AND R2 REST API!
 		const { baseUrl } = await startMockServer((req, res, body) => {
 			if (handleMockR2Request(req, res, body, r2Store)) return;
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 				res.writeHead(200).end("// ok\n");
 				return;
@@ -1934,6 +2470,287 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		expect(ciUnblockedRes.status, ciUnblockedRes.stdout + ciUnblockedRes.stderr).toBe(0);
 		expect(readWranglerCalls(ciFixtureUnblocked.wranglerLog).map((c) => c.worker)).toEqual(["pika-conv", "pika-edge"]);
 	}, 30_000);
+
+	it("Opus P2-13 + Astra P1-12: defaults STATE_BUCKET from Terraform r2_bucket_name, enforces conditional R2 If-None-Match/If-Match 412 & leaseId fencing, and enforces Phase 2 telemetry gate", async () => {
+		const oldSecret = "p213-old-primary-secret-111111";
+		const newSecret = "p213-new-target-secret-222222";
+		const harness = createRotationHarness(oldSecret);
+		const r2Store = new Map<string, string>();
+		const r2Requests: MockR2RequestRecord[] = [];
+		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
+
+		// Mock Terraform returning r2_bucket_name="pika-objects" so rotate script defaults STATE_BUCKET automatically!
+		const mockTfDir = makeTempDir("pika-rotate-tf-");
+		const mockTfBin = path.join(mockTfDir, "mock-tf");
+		writeFileSync(
+			mockTfBin,
+			`#!/usr/bin/env bash
+if [[ "$*" == *"output -raw r2_bucket_name"* ]]; then
+  printf 'pika-objects'
+  exit 0
+fi
+exit 1
+`,
+			"utf8",
+		);
+		chmodSync(mockTfBin, 0o755);
+
+		let injectLockAcquire412 = false;
+		let primaryKeyTelemetryCount = 0;
+
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (
+				handleMockR2Request(req, res, body, r2Store, {
+					requests: r2Requests,
+					failMode: (method, key) => {
+						if (injectLockAcquire412 && method === "PUT" && key === lockKey) {
+							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed" }] } };
+						}
+						return null;
+					},
+				})
+			) {
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cluster = harness.readCluster();
+				const keyId = String(req.headers["x-pika-cloud-conv-key-id"] ?? "");
+				const ts = String(req.headers["x-pika-cloud-conv-timestamp"] ?? "");
+				const token = String(req.headers["x-pika-cloud-conv-token"] ?? "");
+				const edgeKey = keyId === "primary" ? cluster.edge.primary : keyId === "next" ? cluster.edge.next : null;
+				if (!edgeKey || computeAuthStatusHmac(edgeKey, keyId, ts) !== token) {
+					res.writeHead(401).end();
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cluster.edge.primary),
+							nextFp: cluster.edge.next ? sha256Fp(cluster.edge.next) : null,
+							sendKey: cluster.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cluster.conv.primary),
+							nextFp: cluster.conv.next ? sha256Fp(cluster.conv.next) : null,
+							sendKey: cluster.conv.sendKey,
+							proto: "1",
+						},
+						telemetry: { primaryKeyRequests: primaryKeyTelemetryCount },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runDefaultBucketRotate = (extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					baseUrl,
+					"--tf-bin",
+					mockTfBin,
+					"--tf-dir",
+					mockTfDir,
+					"--edge-dir",
+					harness.edgeDir,
+					"--conv-dir",
+					harness.convDir,
+					"--wrangler-bin",
+					harness.mockWrangler,
+					"--state-dir",
+					harness.stateDir,
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: baseUrl,
+						PIKA_CLOUD_DEPLOY_STATE_BUCKET: "",
+						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
+						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
+						PIKA_ROTATE_POLL_ATTEMPTS: "2",
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		// 1. Concurrent lock acquire contention (If-None-Match: * -> HTTP 412) fails closed with ZERO secret mutations!
+		injectLockAcquire412 = true;
+		const contended = await runDefaultBucketRotate();
+		expect(contended.status).not.toBe(0);
+		expect(contended.stdout).toContain("defaulted shared R2 state bucket from Terraform output r2_bucket_name='pika-objects'");
+		expect(contended.stderr).toContain("412 Precondition Failed");
+		expect(harness.readCluster().calls).toEqual([]);
+		injectLockAcquire412 = false;
+
+		// 2. Phase 2 telemetry gate: non-zero primaryKeyRequests blocks advancing to Phase 3a!
+		primaryKeyTelemetryCount = 3;
+		const blockedTelemetry = await runDefaultBucketRotate();
+		expect(blockedTelemetry.status).not.toBe(0);
+		expect(blockedTelemetry.stderr).toContain("non-zero primaryKeyRequests");
+		// Phase 3a PRIMARY put MUST NOT have executed!
+		expect(harness.readCluster().calls.some((c) => c.secretName === "PIKA_CLOUD_CONV_SECRET")).toBe(false);
+
+		// 3. Clear telemetry primary count, but fail explicit --telemetry-check-cmd -> still blocks Phase 3a!
+		primaryKeyTelemetryCount = 0;
+		const blockedCmd = await runDefaultBucketRotate(["--resume", "--telemetry-check-cmd", "exit 1"]);
+		expect(blockedCmd.status).not.toBe(0);
+		expect(blockedCmd.stderr).toContain("telemetry gate command failed");
+		expect(harness.readCluster().calls.some((c) => c.secretName === "PIKA_CLOUD_CONV_SECRET")).toBe(false);
+
+		// 4. Resume with passing --telemetry-check-cmd -> completes full rotation cleanly using If-Match CAS!
+		r2Requests.length = 0;
+		const finished = await runDefaultBucketRotate(["--resume", "--telemetry-check-cmd", "exit 0"]);
+		expect(finished.status, finished.stdout + finished.stderr).toBe(0);
+		expect(finished.stdout).toContain("telemetry gate command passed");
+		expect(finished.stdout).toContain("update GitHub Actions secret PIKA_CLOUD_CONV_SECRET");
+		expect(r2Store.has(lockKey)).toBe(false);
+		expect(r2Store.has(ckptKey)).toBe(false);
+
+		// Verify ALL lock/checkpoint updates & deletes sent conditional If-Match headers!
+		const lockPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === lockKey);
+		const ckptPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === ckptKey);
+		const lockDeletes = r2Requests.filter((r) => r.method === "DELETE" && r.key === lockKey);
+		expect(lockPuts.length).toBeGreaterThan(0);
+		expect(lockPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
+		expect(ckptPuts.length).toBeGreaterThan(0);
+		expect(ckptPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
+		expect(lockDeletes.length).toBe(1);
+		expect(Boolean(lockDeletes[0]?.ifMatch)).toBe(true);
+	}, 60_000);
+
+	it("Astra P1-12: blocks rotation while R2 deploy-lock.json is active and fails closed on mid-rotation leaseId hijack", async () => {
+		const oldSecret = "hijack-old-primary-secret-11111";
+		const newSecret = "hijack-new-target-secret-22222";
+		const harness = createRotationHarness(oldSecret);
+		const r2Store = new Map<string, string>();
+		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const deployLockKey = "_pika-ops/cloud-conv/deploy-lock.json";
+		let hijackAfterFirstPut = false;
+		let hijacked = false;
+
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) {
+				// Simulate another machine hijacking rotation-lock.json right after the initial checkpoint is created!
+				if (
+					hijackAfterFirstPut &&
+					!hijacked &&
+					req.method === "PUT" &&
+					req.url?.endsWith("/_pika-ops/cloud-conv/rotation-checkpoint.json")
+				) {
+					hijacked = true;
+					setMockR2Object(
+						r2Store,
+						lockKey,
+						JSON.stringify({
+							version: 1,
+							host: "rogue-host",
+							pid: 12345,
+							leaseId: "hijacked-lease-9999",
+							phase: "phase1",
+							newFp: sha256Fp(newSecret),
+							updatedAt: new Date().toISOString(),
+						}),
+					);
+				}
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cluster = harness.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cluster.edge.primary),
+							nextFp: cluster.edge.next ? sha256Fp(cluster.edge.next) : null,
+							sendKey: cluster.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cluster.conv.primary),
+							nextFp: cluster.conv.next ? sha256Fp(cluster.conv.next) : null,
+							sendKey: cluster.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runRotate = () =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					baseUrl,
+					"--edge-dir",
+					harness.edgeDir,
+					"--conv-dir",
+					harness.convDir,
+					"--wrangler-bin",
+					harness.mockWrangler,
+					"--state-dir",
+					harness.stateDir,
+					"--state-bucket",
+					"pika-objects",
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: baseUrl,
+						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
+						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
+						PIKA_ROTATE_POLL_ATTEMPTS: "2",
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		// 1. Active deploy-lock.json in R2 MUST block starting secret rotation!
+		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, leaseId: "active-deploy-lease" }));
+		const blockedByDeploy = await runRotate();
+		expect(blockedByDeploy.status).not.toBe(0);
+		expect(blockedByDeploy.stderr).toContain("active remote deploy lock");
+		expect(harness.readCluster().calls).toEqual([]);
+		r2Store.delete(deployLockKey);
+
+		// 2. External leaseId hijack after lock acquisition MUST fail closed on owner-fenced mark_step_done!
+		hijackAfterFirstPut = true;
+		const hijackedRes = await runRotate();
+		expect(hijackedRes.status).not.toBe(0);
+		expect(hijackedRes.stderr).toContain("leaseId mismatch");
+	}, 30_000);
 });
 
 describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
@@ -1955,21 +2772,39 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(ciYml).toContain("scripts/rotate-cloud-conv-secret.sh");
 		expect(ciYml).toContain("terraform -chdir=deploy/terraform validate");
 
-		// deploy-cloudflare.yml checks (incl. P1-13 shared R2 state bucket wiring)
+		// deploy-cloudflare.yml checks (Opus P1-5: 5 switches + safe disable guard + sync_cloud_conv_secret + shared R2 state)
 		expect(deployYml).toContain('WRANGLER_VERSION: "4.176.2"');
-		expect(deployYml).toContain("TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}");
+		expect(deployYml).toContain("TF_VAR_enable_cloud_conv:");
+		expect(deployYml).toContain("TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}");
+		expect(deployYml).toContain("TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}");
+		expect(deployYml).toContain("TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}");
+		expect(deployYml).toContain("TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}");
+		expect(deployYml).toContain("TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}");
+		expect(deployYml).toContain("confirm_disable_cloud_conv:");
+		expect(deployYml).toContain("Refusing to disable already-enabled live Cloud Conversations flag(s)");
+		expect(deployYml).toContain("sync_cloud_conv_secret:");
+		expect(deployYml).toContain("--sync-cloud-conv-secret");
 		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_STATE_BUCKET");
 		expect(deployYml).toContain("output -raw r2_bucket_name");
 		expect(deployYml).toContain("pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile");
 		expect(deployYml).toContain("- workers/pika-conv/**");
 		expect(deployYml).toContain("- scripts/rotate-cloud-conv-secret.sh");
 
-		// deploy/terraform/README.md checks (P0-05, P1-10, P1-13 runbooks)
+		// Ensure all 3 Terraform steps wire all 5 TF_VAR_pika_cloud_conv_* variables.
+		expect(deployYml.match(/TF_VAR_pika_cloud_conv_enabled:/g)?.length).toBe(3);
+		expect(deployYml.match(/TF_VAR_pika_cloud_conv_accept_new:/g)?.length).toBe(3);
+		expect(deployYml.match(/TF_VAR_pika_cloud_conv_pause_exec:/g)?.length).toBe(3);
+		expect(deployYml.match(/TF_VAR_pika_cloud_conv_drain_mode:/g)?.length).toBe(3);
+		expect(deployYml.match(/TF_VAR_pika_cloud_conv_insecure:/g)?.length).toBe(3);
+
+		// deploy/terraform/README.md checks (P0-01, P0-02, P0-03, P1-10, P1-13 runbooks)
 		expect(tfReadme).toContain("edge.stage1Capable === true");
 		expect(tfReadme).toContain("PIKA_CLOUD_DEPLOY_STATE_BUCKET");
 		expect(tfReadme).toContain("POST /api/v1/cloud/freeze");
 		expect(tfReadme).toContain("order=id&includeSealed=true");
 		expect(tfReadme).toContain("--check-decommission");
+		expect(tfReadme).toContain("/__internal/cloud-conv/tenants");
+		expect(tfReadme).toContain("deploy-lock.json");
 
 		// release.yml checks
 		expect(releaseYml).toContain('"workers/pika-conv/package.json"');

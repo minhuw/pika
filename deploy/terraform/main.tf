@@ -14,6 +14,21 @@ resource "cloudflare_r2_bucket" "objects" {
 
   lifecycle {
     ignore_changes = [location]
+
+    precondition {
+      condition     = var.enable_cloud_conv || !(var.pika_cloud_conv_enabled || var.pika_cloud_conv_accept_new || var.pika_cloud_conv_pause_exec || var.pika_cloud_conv_drain_mode || var.pika_cloud_conv_insecure)
+      error_message = "Any pika_cloud_conv_* runtime flag set to true requires enable_cloud_conv = true."
+    }
+
+    precondition {
+      condition     = !var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
+      error_message = "pika_cloud_conv_accept_new = true requires pika_cloud_conv_enabled = true, pika_cloud_conv_drain_mode = false, and pika_cloud_conv_pause_exec = false."
+    }
+
+    precondition {
+      condition     = !(var.pika_cloud_conv_pause_exec || var.pika_cloud_conv_insecure) || (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode)
+      error_message = "pika_cloud_conv_pause_exec and pika_cloud_conv_insecure require pika_cloud_conv_enabled = true or pika_cloud_conv_drain_mode = true."
+    }
   }
 }
 

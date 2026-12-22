@@ -27,12 +27,23 @@ name: Deploy Cloudflare Edge
 #   - CLOUDFLARE_ZONE_ID         Cloudflare Zone ID for `PIKA_CUSTOM_DOMAIN` (Variable or Secret;
 #                                required when `PIKA_CUSTOM_DOMAIN` is set)
 #   - PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (RFC-005 §3.2)
-#   - PIKA_CLOUD_CONV_ENABLED          Optional boolean ('true') provisioning workers/pika-conv +
-#                                      PIKA_CLOUD_JOBS queue + 15-min Cron Trigger (RFC-010 §4.2.6)
+#   - PIKA_CLOUD_CONV_INFRA_ENABLED    Optional boolean ('true') provisioning workers/pika-conv +
+#                                      PIKA_CLOUD_JOBS queue + 15-min Cron Trigger while keeping
+#                                      runtime flags false (Stage 1 / bootstrap)
+#   - PIKA_CLOUD_CONV_ENABLED          Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_enabled
+#                                      (also enables TF_VAR_enable_cloud_conv)
+#   - PIKA_CLOUD_CONV_ACCEPT_NEW       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_accept_new
+#   - PIKA_CLOUD_CONV_PAUSE_EXEC       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_pause_exec
+#                                      (also keeps TF_VAR_enable_cloud_conv=true)
+#   - PIKA_CLOUD_CONV_DRAIN_MODE       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_drain_mode
+#                                      (also keeps TF_VAR_enable_cloud_conv=true)
+#   - PIKA_CLOUD_CONV_INSECURE         Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_insecure
+#   - PIKA_CLOUD_CONV_SEND_KEY         Optional active send key selector ('primary' | 'next') when
+#                                      sync_cloud_conv_secret=true (default: primary)
 #   - PIKA_CLOUD_DEPLOY_STATE_BUCKET   Optional shared R2 bucket for `_pika-ops/cloud-conv/*`
-#                                      (`pi-durable-highwater.json`, `rotation-lock.json`,
-#                                      `rotation-checkpoint.json`); defaults to Terraform output
-#                                      `r2_bucket_name` whenever Cloud Conversations is enabled
+#                                      (`pi-durable-highwater.json`, `deploy-lock.json`,
+#                                      `rotation-lock.json`, `rotation-checkpoint.json`); defaults to
+#                                      Terraform output `r2_bucket_name` whenever Cloud Conversations is enabled
 #   - PIKA_EDGE_URL                    Optional explicit Edge base URL for live /api/health &
 #                                      auth-status verification (used when PIKA_CUSTOM_DOMAIN is unset)
 #
@@ -44,7 +55,8 @@ name: Deploy Cloudflare Edge
 #                                the secret to both Workers (secret value never enters Terraform state)
 #   - PIKA_CLOUD_CONV_SECRET     PRIMARY shared HMAC secret for `workers/pika-edge` <-> `workers/pika-conv`
 #                                (required for signed GET /__internal/cloud-conv/auth-status verification
-#                                before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true)
+#                                before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true; pass workflow input
+#                                `sync_cloud_conv_secret=true` during initial enablement to push it to both Workers)
 #   - PIKA_CLOUD_CONV_SECRET_NEXT Optional fallback NEXT HMAC secret during active 3-phase rotation
 #
 # Runtime Worker auth secrets (`PIKA_AUTH_PASSWORD_HASH` or `PIKA_AUTH_PASSWORD`) are NEVER
@@ -68,6 +80,16 @@ on:
         type: string
         required: false
         default: deploy
+      confirm_disable_cloud_conv:
+        description: Explicitly confirm disabling enable_cloud_conv or any currently enabled live pika_cloud_conv_* flag
+        type: boolean
+        required: false
+        default: false
+      sync_cloud_conv_secret:
+        description: Pass --sync-cloud-conv-secret to push PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY during initial enablement
+        type: boolean
+        required: false
+        default: false
   workflow_dispatch:
     inputs:
       action:
@@ -80,6 +102,16 @@ on:
           - apply
           - deploy
           - apply-and-deploy
+      confirm_disable_cloud_conv:
+        description: Confirm disabling enable_cloud_conv or any currently enabled live pika_cloud_conv_* flag
+        type: boolean
+        required: false
+        default: false
+      sync_cloud_conv_secret:
+        description: Push PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to Edge and Conv Workers (initial enablement)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -149,7 +181,12 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
+          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -227,7 +264,12 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
+          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -236,6 +278,55 @@ jobs:
             export TF_VAR_enable_tail_worker=false
           fi
           terraform -chdir="$TF_DIR" plan -input=false
+
+      - name: Guard against accidental Cloud Conversations disablement
+        if: inputs.action == 'apply' || inputs.action == 'apply-and-deploy'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CONFIRM_DISABLE_CLOUD_CONV: ${{ inputs.confirm_disable_cloud_conv }}
+          TARGET_ENABLE_CLOUD_CONV: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TARGET_PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TARGET_PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
+          TARGET_PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TARGET_PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TARGET_PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
+        run: |
+          if [[ "${CONFIRM_DISABLE_CLOUD_CONV:-false}" == "true" ]]; then
+            echo "confirm_disable_cloud_conv=true supplied; allowing live Cloud Conversations flag transitions to false."
+            exit 0
+          fi
+
+          live_enable="$(terraform -chdir="$TF_DIR" output -raw enable_cloud_conv 2>/dev/null || echo "")"
+          live_toml="$(terraform -chdir="$TF_DIR" output -raw wrangler_toml 2>/dev/null || echo "")"
+
+          read_toml_flag() {
+            local key="$1"
+            printf '%s\n' "$live_toml" | sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" | head -1
+          }
+
+          disabling=()
+          if [[ "$live_enable" == "true" && "${TARGET_ENABLE_CLOUD_CONV:-false}" != "true" ]]; then
+            disabling+=("enable_cloud_conv")
+          fi
+          for pair in \
+            "PIKA_CLOUD_CONV_ENABLED:TARGET_PIKA_CLOUD_CONV_ENABLED" \
+            "PIKA_CLOUD_CONV_ACCEPT_NEW:TARGET_PIKA_CLOUD_CONV_ACCEPT_NEW" \
+            "PIKA_CLOUD_CONV_PAUSE_EXEC:TARGET_PIKA_CLOUD_CONV_PAUSE_EXEC" \
+            "PIKA_CLOUD_CONV_DRAIN_MODE:TARGET_PIKA_CLOUD_CONV_DRAIN_MODE" \
+            "PIKA_CLOUD_CONV_INSECURE:TARGET_PIKA_CLOUD_CONV_INSECURE"; do
+            toml_key="${pair%%:*}"
+            target_var="${pair#*:}"
+            live_val="$(read_toml_flag "$toml_key")"
+            if [[ "$live_val" == "true" && "${!target_var:-false}" != "true" ]]; then
+              disabling+=("$toml_key")
+            fi
+          done
+
+          if (( ${#disabling[@]} > 0 )); then
+            echo "::error::Refusing to disable already-enabled live Cloud Conversations flag(s) in Terraform state: ${disabling[*]}. Set the matching GitHub repository variable(s) to 'true' or explicitly re-run with confirm_disable_cloud_conv=true."
+            exit 1
+          fi
 
       - name: Terraform plan and apply
         if: inputs.action == 'apply' || inputs.action == 'apply-and-deploy'
@@ -247,7 +338,12 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
+          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
         run: |
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
@@ -352,16 +448,23 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           PIKA_TURN_API_TOKEN: ${{ secrets.PIKA_TURN_API_TOKEN }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
+          PIKA_CLOUD_CONV_INFRA_ENABLED: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED }}
           PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED }}
+          PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW }}
+          PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC }}
+          PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE }}
+          PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE }}
+          PIKA_CLOUD_CONV_SEND_KEY: ${{ vars.PIKA_CLOUD_CONV_SEND_KEY }}
           PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
           PIKA_CLOUD_CONV_SECRET_NEXT: ${{ secrets.PIKA_CLOUD_CONV_SECRET_NEXT }}
           PIKA_CLOUD_DEPLOY_STATE_BUCKET: ${{ vars.PIKA_CLOUD_DEPLOY_STATE_BUCKET }}
           PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
+          SYNC_CLOUD_CONV_SECRET: ${{ inputs.sync_cloud_conv_secret }}
         run: |
           if [[ -z "${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}" ]]; then
             tf_cloud_conv="$(terraform -chdir="$TF_DIR" output -raw enable_cloud_conv 2>/dev/null || echo "false")"
-            if [[ "$tf_cloud_conv" == "true" || "${PIKA_CLOUD_CONV_ENABLED:-}" == "true" ]]; then
+            if [[ "$tf_cloud_conv" == "true" || "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" == "true" || "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}" == "true" ]]; then
               tf_r2_bucket="$(terraform -chdir="$TF_DIR" output -raw r2_bucket_name 2>/dev/null || true)"
               if [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
                 export PIKA_CLOUD_DEPLOY_STATE_BUCKET="$tf_r2_bucket"
@@ -374,6 +477,13 @@ jobs:
           fi
           if [[ -n "${PIKA_TAIL_INGEST_SECRET:-}" ]]; then
             extra_flags+=(--sync-tail-secret)
+          fi
+          if [[ "${SYNC_CLOUD_CONV_SECRET:-false}" == "true" ]]; then
+            if [[ -z "${PIKA_CLOUD_CONV_SECRET:-}" ]]; then
+              echo "::error::sync_cloud_conv_secret=true requires GitHub Secret PIKA_CLOUD_CONV_SECRET to be configured."
+              exit 1
+            fi
+            extra_flags+=(--sync-cloud-conv-secret)
           fi
           ./scripts/deploy-edge.sh --tf-dir "$TF_DIR" "${extra_flags[@]}"
 

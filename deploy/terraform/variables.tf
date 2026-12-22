@@ -324,6 +324,18 @@ variable "conv_max_db_bytes" {
   }
 }
 
+variable "conv_version" {
+  description = "Optional explicit PIKA_CONV_VERSION build identifier rendered into workers/pika-conv/wrangler.toml (e.g. 0.4.1-abc1234). When empty, scripts/deploy-edge.sh derives <package.json version>-<short git SHA> and injects it via --var PIKA_CONV_VERSION:...."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = trimspace(var.conv_version) == "" ? true : can(regex("^[A-Za-z0-9._+-]{1,64}$", trimspace(var.conv_version)))
+    error_message = "conv_version must be empty or 1-64 characters matching [A-Za-z0-9._+-]."
+  }
+}
+
 variable "cloud_queue_name" {
   description = "Dedicated Cloudflare Queue name bound as PIKA_CLOUD_JOBS for CloudMaintenance repairs and DO purges (separate from PIKA_JOBS)."
   type        = string
@@ -353,6 +365,11 @@ variable "pika_cloud_conv_enabled" {
   type        = bool
   default     = false
   nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_enabled || var.enable_cloud_conv
+    error_message = "pika_cloud_conv_enabled = true requires enable_cloud_conv = true so PIKA_CONV and PIKA_CLOUD_JOBS are provisioned."
+  }
 }
 
 variable "pika_cloud_conv_accept_new" {
@@ -360,6 +377,11 @@ variable "pika_cloud_conv_accept_new" {
   type        = bool
   default     = false
   nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
+    error_message = "pika_cloud_conv_accept_new = true requires enable_cloud_conv = true, pika_cloud_conv_enabled = true, pika_cloud_conv_drain_mode = false, and pika_cloud_conv_pause_exec = false."
+  }
 }
 
 variable "pika_cloud_conv_pause_exec" {
@@ -367,6 +389,11 @@ variable "pika_cloud_conv_pause_exec" {
   type        = bool
   default     = false
   nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_pause_exec || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))
+    error_message = "pika_cloud_conv_pause_exec = true requires enable_cloud_conv = true and either pika_cloud_conv_enabled = true or pika_cloud_conv_drain_mode = true."
+  }
 }
 
 variable "pika_cloud_conv_drain_mode" {
@@ -374,6 +401,11 @@ variable "pika_cloud_conv_drain_mode" {
   type        = bool
   default     = false
   nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_drain_mode || var.enable_cloud_conv
+    error_message = "pika_cloud_conv_drain_mode = true requires enable_cloud_conv = true."
+  }
 }
 
 variable "pika_cloud_conv_insecure" {
@@ -381,4 +413,9 @@ variable "pika_cloud_conv_insecure" {
   type        = bool
   default     = false
   nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_insecure || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))
+    error_message = "pika_cloud_conv_insecure = true requires enable_cloud_conv = true and either pika_cloud_conv_enabled = true or pika_cloud_conv_drain_mode = true."
+  }
 }

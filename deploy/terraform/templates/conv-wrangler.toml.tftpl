@@ -39,7 +39,8 @@ cpu_ms = 300000
 
 [vars]
 PIKA_BASE_PATH = ${jsonencode(pika_base_path)}
-PIKA_CONV_MAX_DB_BYTES = ${jsonencode(conv_max_db_bytes)}
+PIKA_CONV_MAX_DB_BYTES = ${jsonencode(conv_max_db_bytes)}%{ if conv_version != "" }
+PIKA_CONV_VERSION = ${jsonencode(conv_version)}%{ endif }
 # Runtime secrets synced via `wrangler secret put` (never in Terraform state or git):
 # - PIKA_CLOUD_CONV_SECRET      (PRIMARY, required non-empty)
 # - PIKA_CLOUD_CONV_SECRET_NEXT (optional dual-secret rotation key)

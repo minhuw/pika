@@ -56,6 +56,7 @@ output "conv_wrangler_toml" {
     conv_compatibility_date = var.conv_compatibility_date
     pika_base_path          = var.pika_base_path
     conv_max_db_bytes       = var.conv_max_db_bytes
+    conv_version            = trimspace(var.conv_version)
     enable_tail_worker      = var.enable_tail_worker
     tail_worker_name        = var.tail_worker_name
   }) : ""

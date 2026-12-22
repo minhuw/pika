@@ -81,7 +81,7 @@ wrangler r2 bucket create pika-tfstate
   - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain` *(setting it automatically attaches the custom domain; pass `TF_VAR_custom_domain=""` on initial bootstrap if it's already in `.env.op`)*
   - `PIKA_TURN_KEY_ID` → `TF_VAR_cloudflare_turn_key_id`
   - `PIKA_TAIL_INGEST_SECRET` → sets `TF_VAR_enable_tail_worker=true` when non-empty *(the secret value itself is never passed to Terraform or stored in state)*
-  - `PIKA_CLOUD_CONV_ENABLED` → sets `TF_VAR_enable_cloud_conv=true|false` consistently with CI *(all 5 runtime `PIKA_CLOUD_CONV_*` vars still default to `"false"` until explicitly toggled)*
+  - `PIKA_CLOUD_CONV_INFRA_ENABLED` / `PIKA_CLOUD_CONV_{ENABLED,ACCEPT_NEW,PAUSE_EXEC,DRAIN_MODE,INSECURE}` → mapped to `TF_VAR_enable_cloud_conv` and `TF_VAR_pika_cloud_conv_*` consistently with CI (validated against invalid flag combinations in Terraform)
 
   On `./scripts/tf-edge.sh init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and you do not pass `-backend=false` or `-backend-config`), it automatically passes `-backend-config` for `bucket`, `key` (`${TF_STATE_KEY:-pika/edge/terraform.tfstate}`), and the R2 S3 endpoint.
 
@@ -134,9 +134,10 @@ Useful flags:
 - `--skip-web-build` — reuse an existing `apps/web/dist` build
 - `--edge-only` — rollback mode: deploy only `workers/pika-edge`, leaving `workers/pika-conv` untouched (and unaffected by remote R2 conv-state outages)
 - `--allow-conv-downgrade` — override the `@earendil-works/pi-durable` forward-only guard (permitted ONLY when zero `ConversationDO` instances opened under the newer version)
-- `--state-bucket <bucket>` — shared R2 bucket storing `_pika-ops/cloud-conv/{pi-durable-highwater,rotation-lock,rotation-checkpoint}.json` (default: `$PIKA_CLOUD_DEPLOY_STATE_BUCKET`, else Terraform `r2_bucket_name` when `enable_cloud_conv = true`)
+- `--state-bucket <bucket>` — shared R2 bucket storing `_pika-ops/cloud-conv/{pi-durable-highwater,deploy-lock,rotation-lock,rotation-checkpoint}.json` (default: `$PIKA_CLOUD_DEPLOY_STATE_BUCKET`, else Terraform `r2_bucket_name` when `enable_cloud_conv = true`)
+- `--conv-version <ver>` — override `PIKA_CONV_VERSION` injected via `--var PIKA_CONV_VERSION:...` (default: `<workers/pika-conv/package.json version>-<short git SHA>`)
 - `--verify-url <url>` — explicit live Edge base URL for `/api/health`, signed `auth-status`, and `--check-decommission`
-- `--check-decommission` / `--freeze-cloud` — audit live tenant freeze (`POST`/`GET /api/v1/cloud/freeze`) and two consecutive full-pagination passes of `GET /api/v1/cloud/conversations?order=id&includeSealed=true` before decommissioning `workers/pika-conv`
+- `--check-decommission` / `--freeze-cloud` / `--global` — audit live tenant freeze (`POST`/`GET /api/v1/cloud/freeze`) and two consecutive full-pagination passes of `GET /api/v1/cloud/conversations?order=id&includeSealed=true`; pass `--global` to enumerate and audit EVERY historical & active tenant via signed `GET /__internal/cloud-conv/tenants` before decommissioning `workers/pika-conv`
 - `--sync-auth-secret` — pipe `PIKA_AUTH_PASSWORD_HASH` (preferred) or `PIKA_AUTH_PASSWORD` from env / `.env.op` into `wrangler secret put` via stdin without echoing the secret
 - `--sync-cloud-conv-secret` — push `PIKA_CLOUD_CONV_SECRET` and `PIKA_CLOUD_CONV_SEND_KEY` (default `primary`) to both `workers/pika-edge` and `workers/pika-conv`
 - `--no-op` — bypass local 1Password secret loading even if `.env.op` exists
@@ -212,27 +213,25 @@ wrangler r2 bucket lifecycle add pika-objects abort-incomplete-multipart \
 
 ## Cloud Conversations Rollout Gate, Shared R2 State, & Lossless Decommissioning
 
-### Pre-Write Stage 1 Capability Gate (`PIKA_CLOUD_CONV_ACCEPT_NEW = "true"`)
+### Pre-Write Stage 1 Capability Gate & Candidate `workerVersion` Re-Verification (`PIKA_CLOUD_CONV_ACCEPT_NEW = "true"`)
 
-Whenever `enable_cloud_conv = true` and the rendered Edge config sets `PIKA_CLOUD_CONV_ACCEPT_NEW = "true"`, `scripts/deploy-edge.sh` enforces a strict online pre-write gate:
+Whenever `enable_cloud_conv = true` and the rendered Edge config sets `PIKA_CLOUD_CONV_ACCEPT_NEW = "true"`, `scripts/deploy-edge.sh` enforces a strict independent Stage 1 release gate and candidate re-verification:
 
 1. **Mandatory live URL & secret:** Refuses to deploy (and refuses `--skip-verify`) unless a live verification URL (`--verify-url`, `PIKA_EDGE_URL`, `PIKA_CUSTOM_DOMAIN` / `custom_domain`, or `workers_dev` subdomain) and `PIKA_CLOUD_CONV_SECRET` (or `PIKA_CLOUD_CONV_SECRET_NEXT`) are available.
-2. **Pre-deploy live probe:** Probes `GET /api/health` and signed `GET /__internal/cloud-conv/auth-status`, requiring `edge.stage1Capable === true` (proving live `PikaDO` Stage 1 capability) and matching `{ edge, conv }` secret fingerprints.
-3. **Mandatory two-phase no-write rollout:** Whenever the pre-deploy probe has not yet passed (e.g. fresh bootstrap or first Stage 2 rollout over `v0.4.1`), `scripts/deploy-edge.sh` automatically executes:
-   - **Step A:** Deploy `workers/pika-conv` and a temporary no-write `workers/pika-edge` (`PIKA_CLOUD_CONV_ACCEPT_NEW = "false"`).
-   - **Step B:** Sync requested secrets and verify live `/api/health` + signed `GET /__internal/cloud-conv/auth-status` (`edge.stage1Capable === true` and matching `{ edge, conv }` fingerprints). If Step B fails, deployment aborts with `PIKA_CLOUD_CONV_ACCEPT_NEW = "false"` safely live on Edge.
-   - **Step C:** Deploy the final `PIKA_CLOUD_CONV_ACCEPT_NEW = "true"` Edge config **only after** Step B passes 100%, then re-verify live health and auth-status.
+2. **Independent pre-deploy Stage 1 gate (never self-satisfied in one run):** Probes live `GET /api/health` and signed `GET /__internal/cloud-conv/auth-status` BEFORE deploying anything. If live Edge does NOT yet report `edge.stage1Capable === true` (e.g. `v0.4.1` or fresh `E₀` bootstrap), `scripts/deploy-edge.sh` deploys ONLY the no-write Stage 1 baseline (`PIKA_CLOUD_CONV_ACCEPT_NEW = "false"`), syncs secrets, verifies live `/api/health` + signed `auth-status` (including candidate `conv.workerVersion`), and **exits non-zero** — requiring Stage 1 to be verified/released before enabling `ACCEPT_NEW = "true"` in a subsequent run.
+3. **Mandatory candidate re-verification under no-write Edge:** Even when Stage 1 WAS already live beforehand, `scripts/deploy-edge.sh` NEVER reuses the pre-deploy probe across a new `workers/pika-conv` deploy. After deploying `workers/pika-conv` with `--var PIKA_CONV_VERSION:<pkg-ver>-<short-sha>`, it deploys temporary no-write `workers/pika-edge` (`PIKA_CLOUD_CONV_ACCEPT_NEW = "false"`), re-verifies signed `auth-status` asserting `conv.workerVersion == expectedConvVersion`, `proto == 1`, `edge.stage1Capable === true`, and matching `{ edge, conv }` fingerprints, and deploys final `PIKA_CLOUD_CONV_ACCEPT_NEW = "true"` **only after** candidate verification passes 100%.
 
-### Shared Remote R2 Deploy & Secret-Rotation State
+### Shared Remote R2 Atomic Locking, Two-Phase High-Water Mark, & Secret-Rotation State
 
-To keep local operator workstations and ephemeral GitHub Actions runners strictly consistent, `scripts/deploy-edge.sh` and `scripts/rotate-cloud-conv-secret.sh` store shared non-secret operational state in Cloudflare R2 (`PIKA_CLOUD_DEPLOY_STATE_BUCKET` / `--state-bucket`, defaulting to Terraform output `r2_bucket_name` when `enable_cloud_conv = true`):
+To keep local operator workstations and ephemeral GitHub Actions runners strictly consistent, `scripts/deploy-edge.sh` and `scripts/rotate-cloud-conv-secret.sh` store shared non-secret operational state in Cloudflare R2 (`PIKA_CLOUD_DEPLOY_STATE_BUCKET` / `--state-bucket`, defaulting automatically to Terraform output `r2_bucket_name` in BOTH scripts) using conditional R2 REST headers (`If-None-Match: *` for atomic lock acquisition, `If-Match: "<etag>"` for owner-fenced CAS updates and lock release — failing closed on HTTP `412 Precondition Failed` or `leaseId` mismatch):
 
-- `_pika-ops/cloud-conv/pi-durable-highwater.json` — Monotonic `@earendil-works/pi-durable` version high-water mark (never decreases even if `--allow-conv-downgrade` is used). `scripts/deploy-edge.sh` **fails closed** and refuses to overwrite `workers/pika-conv` if the configured state bucket is unreadable; `--edge-only` emergency rollback leaves `workers/pika-conv` untouched and stays resilient to R2 outages.
-- `_pika-ops/cloud-conv/rotation-lock.json` — Cross-machine mutual exclusion lock blocking concurrent deploys across workstations and CI runners during active 3-phase secret rotation.
-- `_pika-ops/cloud-conv/rotation-checkpoint.json` — Non-secret phase/step checkpoint allowing another machine or fresh CI runner to resume a crashed rotation deterministically via:
+- `_pika-ops/cloud-conv/deploy-lock.json` — Atomic cross-machine deploy mutex acquired with `If-None-Match: *` before deploying `workers/pika-conv` and released via owner-fenced `leaseId` + `If-Match`.
+- `_pika-ops/cloud-conv/pi-durable-highwater.json` — Two-phase intent-first monotonic `@earendil-works/pi-durable` high-water mark: records `pendingVersion` via conditional `If-None-Match`/`If-Match` BEFORE `wrangler deploy`, confirms `piDurableVersion = max(piDurableVersion, pendingVersion)` + clears `pendingVersion` after deploy succeeds, and blocks any downgrade below `max(piDurableVersion, pendingVersion)` even if a deploy crashes mid-flight. `scripts/deploy-edge.sh` **fails closed** if the state bucket is unreadable; `--edge-only` emergency rollback leaves `workers/pika-conv` untouched and stays resilient to R2 outages.
+- `_pika-ops/cloud-conv/rotation-lock.json` — Atomic cross-machine mutual exclusion lock (`If-None-Match: *` acquire, `leaseId` + `If-Match` renewal/takeover/release) blocking concurrent deploys across workstations and CI runners during active 3-phase secret rotation.
+- `_pika-ops/cloud-conv/rotation-checkpoint.json` — Non-secret phase/step checkpoint updated via `If-Match` allowing another machine or fresh CI runner to resume a crashed rotation deterministically via:
 
 ```bash
-./scripts/rotate-cloud-conv-secret.sh --resume --state-bucket pika-objects --edge-url https://pika.example.com
+./scripts/rotate-cloud-conv-secret.sh --resume --edge-url https://pika.example.com
 ```
 
 ### Lossless Sealed Decommissioning Runbook (`workers/pika-conv`)
@@ -240,23 +239,24 @@ To keep local operator workstations and ephemeral GitHub Actions runners strictl
 Never destroy `workers/pika-conv`, `PIKA_CLOUD_JOBS`, or the `ConversationDO` namespace until every active and historical tenant has been frozen, audited, exported, verified, and conditionally deleted:
 
 1. **Enter drain + pause mode:** Set `pika_cloud_conv_accept_new = false`, `pika_cloud_conv_drain_mode = true`, and `pika_cloud_conv_pause_exec = true` in Terraform and deploy via `./scripts/deploy-edge.sh`.
-2. **Freeze every tenant & audit counts:** Bump `cloud:freeze_gen` via `POST /api/v1/cloud/freeze` and inspect `GET /api/v1/cloud/freeze` (`freezeGen`, `totalConversations`, `initializingCount`, `activeCount`, `sealedCount`, `deletingCount`, `pendingPurgesCount`) for every tenant in `cloud-active-tenants/`. **Forbid namespace teardown if any historical tenant cannot be audited.**
+2. **Freeze every tenant & audit counts:** Bump `cloud:freeze_gen` via `POST /api/v1/cloud/freeze` and inspect `GET /api/v1/cloud/freeze` (`freezeGen`, `totalConversations`, `initializingCount`, `activeCount`, `sealedCount`, `deletingCount`, `pendingPurgesCount`) for every historical and active tenant returned by signed `GET /__internal/cloud-conv/tenants`. **Forbid namespace teardown if any historical tenant cannot be audited.**
 3. **Wait & enumerate all conversations (including sealed):** Wait until `initializingCount == 0`, dwell `>= 360s` (`max(300, max_delay) + 60s`), and enumerate across **all** cursor pages using `GET /api/v1/cloud/conversations?order=id&includeSealed=true&limit=100` (following `nextCursor` until exhausted across two consecutive stable passes).
 4. **Seal, verify export, and conditionally delete each conversation:**
    - `POST /api/v1/cloud/conversations/:id/seal`
    - `GET /api/v1/cloud/conversations/:id/export` — verify `X-Pika-Export-Incomplete` is absent and the downloaded NDJSON SHA-256 matches `X-Pika-Export-Sha256` and `X-Pika-Export-Sealed-Entry-Id`
    - `DELETE /api/v1/cloud/conversations/:id?expectedSealedEntryId=<id>&expectedSealedSha256=<hex>`
-5. **Run the automated decommissioning audit helper** (blocks teardown if unfrozen or any active/sealed/pending-purge row remains):
+5. **Run the automated global multi-tenant decommissioning audit helper** (fetches ALL historical & active tenants via signed `GET /__internal/cloud-conv/tenants` and blocks teardown if ANY tenant is unreachable, unfrozen, or has remaining conversations/pending purges):
 
 ```bash
-PIKA_OWNER_TOKEN="pko_..." ./scripts/deploy-edge.sh \
+PIKA_OWNER_TOKEN="pko_..." PIKA_CLOUD_CONV_SECRET="..." ./scripts/deploy-edge.sh \
   --check-decommission \
+  --global \
   --freeze-cloud \
   --verify-url https://pika.example.com
 ```
 
-6. Only after **every** audited tenant passes with `freezeGen >= 1`, `totalConversations == 0`, `pendingPurgesCount == 0`, and two consecutive empty `?order=id&includeSealed=true` full-pagination passes: set `enable_cloud_conv = false`, apply Terraform, deploy `pika-edge`, and destroy `workers/pika-conv` + its DO namespace.
+6. Only after **every** historical & active tenant passes with `freezeGen >= 1`, `totalConversations == 0`, `pendingPurgesCount == 0`, and two consecutive empty `?order=id&includeSealed=true` full-pagination passes: set `enable_cloud_conv = false`, apply Terraform (with `confirm_disable_cloud_conv=true` in CI), deploy `pika-edge`, and destroy `workers/pika-conv` + its DO namespace.
 
 ## CI / GitHub Actions
 
-See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_EDGE_URL`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_CLOUD_CONV_ENABLED`, `PIKA_CLOUD_CONV_SECRET`, `PIKA_CLOUD_CONV_SECRET_NEXT`, `PIKA_CLOUD_DEPLOY_STATE_BUCKET`); setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state, and CI automatically wires `PIKA_CLOUD_DEPLOY_STATE_BUCKET` from Terraform's `r2_bucket_name` output when Cloud Conversations is enabled. 1Password is never invoked in CI.
+See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`, with `confirm_disable_cloud_conv` and `sync_cloud_conv_secret` inputs). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_EDGE_URL`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_CLOUD_CONV_INFRA_ENABLED`, `PIKA_CLOUD_CONV_ENABLED`, `PIKA_CLOUD_CONV_ACCEPT_NEW`, `PIKA_CLOUD_CONV_PAUSE_EXEC`, `PIKA_CLOUD_CONV_DRAIN_MODE`, `PIKA_CLOUD_CONV_INSECURE`, `PIKA_CLOUD_CONV_SECRET`, `PIKA_CLOUD_CONV_SECRET_NEXT`, `PIKA_CLOUD_DEPLOY_STATE_BUCKET`). Setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state, CI guards against accidental disablement of any live Cloud Conversations flag unless `confirm_disable_cloud_conv=true` is passed, and CI passes `--sync-cloud-conv-secret` when `sync_cloud_conv_secret=true`. 1Password is never invoked in CI.

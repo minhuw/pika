@@ -48,6 +48,7 @@ account_id = "<32-char-cloudflare-account-id>"
 # conv_worker_name           = "pika-conv"
 # conv_compatibility_date    = "2026-10-01"
 # conv_max_db_bytes          = 805306368 # 768 MiB
+# conv_version               = "" # Optional PIKA_CONV_VERSION override (else deploy-edge.sh derives <pkg-version>-<git-sha>)
 # cloud_queue_name           = "pika-cloud-jobs"
 # cloud_dlq_name             = "pika-cloud-jobs-dlq"
 # pika_cloud_conv_enabled    = false
