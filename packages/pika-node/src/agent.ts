@@ -13,11 +13,10 @@
  * - `agent.archive`, header-verified `agent.resume` (`origin_unavailable`), and recursive `agent.delete` +
  *   offline `pending_deletes` draining
  */
-import { execFile, fork, type ChildProcess } from "node:child_process";
+import { fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs";
-import { readFile as readFileAsync, stat as statAsync } from "node:fs/promises";
-import { freemem, totalmem } from "node:os";
+import { stat as statAsync } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -84,6 +83,7 @@ import {
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
+import { MemoryBudget, triggerAsyncAvailMemRefresh } from "./memory.ts";
 import type { CachedModelMetadata } from "./models.ts";
 import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { ensureDirs, type Paths } from "./paths.ts";
@@ -109,7 +109,6 @@ import { assertAllowedNodePath, DEFAULT_HOST_WORKER_MAX_OLD_SPACE_MB, type Confi
 
 export { readSessionEntriesFromFile, readSessionNameFromFile } from "./session-jsonl.ts";
 
-const GiB = 1024 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES = LIMITS.maxDiagnosticsLogBytes;
 const MAX_AGENT_EVENT_WIRE_BYTES = producerJsonBudgetForFrame();
 const MAX_LIST_WIRE_BYTES = producerJsonBudgetForFrame();
@@ -272,6 +271,9 @@ export interface AgentManagerOptions {
 	skipAgentModules?: boolean;
 	injectFauxProvider?: boolean;
 	memoryProvider?: () => { free: number; total: number };
+	memoryBudget?: MemoryBudget;
+	/** Optional agent-priority memory preemption hook invoked before evicting warm idle agent workers. */
+	onMemoryPressure?: () => Promise<boolean>;
 }
 
 export interface SessionIndexEntry {
@@ -489,78 +491,6 @@ function normalizeSessionIds(rootSessionId: string, sessionId: string, existing?
 	return out;
 }
 
-let cachedAvailMem: { at: number; free: number; total: number } | undefined;
-let availMemRefreshInFlight = false;
-
-function parseDarwinVmStatBytes(out: string): number | undefined {
-	const pageMatch = /page size of (\d+) bytes/i.exec(out);
-	const pageSize = pageMatch?.[1] ? Number(pageMatch[1]) : 4096;
-	const metric = (label: string): number => {
-		const m = new RegExp(`${label}:\\s+(\\d+)`, "i").exec(out);
-		return m?.[1] ? Number(m[1]) : 0;
-	};
-	const pages = metric("Pages free") + metric("Pages inactive") + metric("Pages speculative") + metric("Pages purgeable");
-	return pages > 0 ? pages * pageSize : undefined;
-}
-
-function parseLinuxMeminfoAvailableBytes(text: string): number | undefined {
-	const m = /^MemAvailable:\s+(\d+)\s+kB/m.exec(text);
-	return m?.[1] ? Number(m[1]) * 1024 : undefined;
-}
-
-function triggerAsyncAvailMemRefresh(): void {
-	if (availMemRefreshInFlight) return;
-	if (process.platform === "darwin") {
-		availMemRefreshInFlight = true;
-		const child = execFile("/usr/bin/vm_stat", [], { encoding: "utf8", timeout: 1_000 }, (error, stdout) => {
-			availMemRefreshInFlight = false;
-			const total = totalmem();
-			const baseFree = freemem();
-			const parsed = !error && typeof stdout === "string" ? parseDarwinVmStatBytes(stdout) : undefined;
-			const free = parsed !== undefined && parsed > baseFree ? parsed : baseFree;
-			cachedAvailMem = { at: Date.now(), free, total };
-		});
-		child.unref?.();
-	} else if (process.platform === "linux") {
-		availMemRefreshInFlight = true;
-		void readFileAsync("/proc/meminfo", "utf8")
-			.then(
-				(text) => {
-					const total = totalmem();
-					const baseFree = freemem();
-					const parsed = parseLinuxMeminfoAvailableBytes(text);
-					const free = parsed !== undefined && parsed > baseFree ? parsed : baseFree;
-					cachedAvailMem = { at: Date.now(), free, total };
-				},
-				() => {
-					cachedAvailMem = { at: Date.now(), free: freemem(), total: totalmem() };
-				},
-			)
-			.finally(() => {
-				availMemRefreshInFlight = false;
-			});
-	}
-}
-
-function defaultMemoryProvider(): { free: number; total: number } {
-	const total = totalmem();
-	const free = freemem();
-	const floor = Math.max(3 * GiB, Math.floor(0.2 * total));
-	if (free < floor && (process.platform === "darwin" || process.platform === "linux")) {
-		const now = Date.now();
-		if (!cachedAvailMem || now - cachedAvailMem.at >= 2_000) {
-			triggerAsyncAvailMemRefresh();
-		}
-		if (cachedAvailMem) {
-			return { free: Math.max(free, cachedAvailMem.free), total };
-		}
-		// Before the initial async vm_stat / /proc/meminfo probe resolves on startup, do not falsely
-		// treat raw os.freemem() (which excludes macOS inactive/purgeable & Linux page cache) as OOM pressure.
-		return { free: Math.max(free, floor), total };
-	}
-	return { free, total };
-}
-
 function walkFiles(dir: string, visit: (fullPath: string, name: string) => void): void {
 	let entries;
 	try {
@@ -582,6 +512,7 @@ function isWorkerActive(worker: LiveWorker | undefined, allowEvicting = false): 
 }
 
 export class AgentManager {
+	readonly memoryBudget: MemoryBudget;
 	#options: AgentManagerOptions;
 	#fffHost: FffHost;
 	#ownsFffHost: boolean;
@@ -636,9 +567,10 @@ export class AgentManager {
 
 	constructor(options: AgentManagerOptions) {
 		this.#options = options;
+		this.memoryBudget = options.memoryBudget ?? new MemoryBudget({ memoryProvider: options.memoryProvider });
 		this.#ownsFffHost = !options.fffHost;
 		this.#fffHost = options.fffHost ?? new FffHost({ log: options.log });
-		if (!options.memoryProvider && (process.platform === "darwin" || process.platform === "linux")) {
+		if (this.memoryBudget.usesDefaultProvider && (process.platform === "darwin" || process.platform === "linux")) {
 			triggerAsyncAvailMemRefresh();
 		}
 		this.#loadCatalog();
@@ -1574,15 +1506,13 @@ export class AgentManager {
 	// Worker hydration, memory envelope, eviction & FIFO queue
 
 	#hasEnoughMemory(): boolean {
-		const { free, total } = (this.#options.memoryProvider ?? defaultMemoryProvider)();
-		const floor = Math.max(2 * GiB, Math.floor(0.1 * total));
-		return free >= floor;
+		return this.memoryBudget.hasEnoughMemoryForAgent();
 	}
 
 	/**
 	 * Strict 3-condition pre-warm headroom guard (Locked Decision #1):
 	 * 1. Slot headroom: `activeSlots < max(1, maxHostWorkers - min(4, floor(maxHostWorkers / 4)))`
-	 * 2. Memory headroom: `free >= max(3 GiB, floor(0.20 * total))`
+	 * 2. Memory headroom: `free - reservedLspSpawnBytes >= max(3 GiB, floor(0.20 * total))`
 	 * 3. Concurrent cold-fork cap: `hydratingCount < 2`
 	 */
 	#hasPrewarmHeadroom(): boolean {
@@ -1593,9 +1523,7 @@ export class AgentManager {
 			if (s.worker || s.hydrating) activeSlots++;
 		}
 		if (activeSlots >= slotCap) return false;
-		const { free, total } = (this.#options.memoryProvider ?? defaultMemoryProvider)();
-		const minFree = Math.max(3 * GiB, Math.floor(0.2 * total));
-		if (free < minFree) return false;
+		if (!this.memoryBudget.hasPrewarmMemoryHeadroom()) return false;
 		if (this.hydratingCount >= 2) return false;
 		return true;
 	}
@@ -1689,6 +1617,19 @@ export class AgentManager {
 			if (session.evictPromise) {
 				await session.evictPromise;
 			}
+			if (!this.#hasEnoughMemory() && this.#options.onMemoryPressure) {
+				try {
+					const reclaimed = await this.#options.onMemoryPressure();
+					if (reclaimed && !this.#hasEnoughMemory() && this.memoryBudget.usesDefaultProvider) {
+						await this.memoryBudget.ensureFreshSample(0);
+					}
+				} catch (err) {
+					this.#options.log(`onMemoryPressure hook failed: ${errMsg(err)}`);
+				}
+				if (this.#disposed || session.cancelled || !this.#sessions.has(session.record.agentId)) {
+					return;
+				}
+			}
 			const declined = new Set<string>();
 			while (!this.#hasWorkerSlot()) {
 				const victim = this.#findOldestWarmIdleUnpinnedWorker(session.record.agentId, declined);
@@ -1749,6 +1690,20 @@ export class AgentManager {
 			next.resolve();
 		}
 		this.#checkDrainWaiters();
+	}
+
+	/**
+	 * Notifies the agent manager that an optional subsystem (e.g. an LSP server) reclaimed memory
+	 * so queued hydrations can drain promptly.
+	 */
+	notifyMemoryReclaimed(): void {
+		if (this.#disposed) return;
+		this.#drainHydrationQueue();
+		if (this.#hydrationQueue.length > 0 && !this.#hasEnoughMemory() && this.memoryBudget.usesDefaultProvider) {
+			void this.memoryBudget.ensureFreshSample(0).then(() => {
+				if (!this.#disposed) this.#drainHydrationQueue();
+			});
+		}
 	}
 
 	async #spawnWorkerFor(session: ManagedSession, options: HydrateOptions = {}): Promise<void> {
