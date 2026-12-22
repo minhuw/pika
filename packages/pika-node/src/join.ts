@@ -7,7 +7,7 @@ import { hostname } from "node:os";
 import type { Identity } from "@pika/protocol/crypto";
 import { CAPABILITIES, type ClientKey, fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
-import { ensureDirs, type Paths, VERSION } from "./paths.ts";
+import { ensureDirs, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, type Paths, projectCapabilities, VERSION } from "./paths.ts";
 import { CREDENTIAL, loadConfig, loadIdentity, saveConfig, upsertClient } from "./store.ts";
 
 export const LOCAL_JOIN_TICKET_RE = /^pkt_[A-Za-z0-9_-]{16,128}$/;
@@ -120,6 +120,8 @@ export interface JoinOptions {
 	fetchFn?: typeof fetch;
 	retryDelayMs?: number;
 	maxRetries?: number;
+	/** Optional test override for LSP capability projection (still gated by POSIX platform support). */
+	enableLsp?: boolean;
 }
 
 export interface JoinResult {
@@ -186,7 +188,7 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 		signature,
 		host: hostname(),
 		...(options.nodeName ? { name: options.nodeName } : {}),
-		capabilities: [...CAPABILITIES],
+		capabilities: projectCapabilities(CAPABILITIES, (options.enableLsp ?? LSP_ENABLED) && LSP_PLATFORM_SUPPORTED),
 		os: process.platform,
 		arch: process.arch,
 		version: VERSION,

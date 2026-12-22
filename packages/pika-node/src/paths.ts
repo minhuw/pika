@@ -9,6 +9,28 @@ import { dirname, join } from "node:path";
 export const VERSION = "0.4.1";
 export const BUILD_NUMBER = 5;
 
+/** Compile-time release-freeze gate for RFC-011 LSP support (flipped in Step 4). */
+export const LSP_ENABLED = false;
+/** Phase 1 LSP watchdogs and process-group teardown are POSIX-only (macOS & Linux). */
+export const LSP_PLATFORM_SUPPORTED = process.platform === "darwin" || process.platform === "linux";
+
+/**
+ * Projects a capability list with or without `"lsp"` over widened `readonly string[]` so strict
+ * TypeScript never triggers TS2367 before or after Step 4.
+ */
+export function projectCapabilities(base: readonly string[], enableLsp: boolean): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const cap of base) {
+		if (!enableLsp && cap === "lsp") continue;
+		if (seen.has(cap)) continue;
+		seen.add(cap);
+		out.push(cap);
+	}
+	if (enableLsp && !seen.has("lsp")) out.push("lsp");
+	return out;
+}
+
 export interface Paths {
 	home: string;
 	run: string;
@@ -33,6 +55,8 @@ export interface Paths {
 	supervisorScript: string;
 	runtimeLink: string;
 	previousRuntimeLink: string;
+	/** Managed LSP tool root (`$PIKA_NODE_HOME/tools/lsp`); created lazily only when LSP is enabled. */
+	toolsLspDir: string;
 }
 
 export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(), ".pika-node")): Paths {
@@ -62,6 +86,7 @@ export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(
 		supervisorScript: join(home, "runtime", "supervisor.mjs"),
 		runtimeLink: join(home, "runtime", "current"),
 		previousRuntimeLink: join(home, "runtime", "previous"),
+		toolsLspDir: join(home, "tools", "lsp"),
 	};
 }
 

@@ -7,11 +7,11 @@ import {
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, LIMITS, LineDecoder, LineTooLong, matchFingerprint,
+	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
-	parseClientToServer, parseNodeMessage, parseNodeToServer, parseSocketHello,
+	parseClientToServer, parseLspMethodResult, parseLspReply, parseNodeMessage, parseNodeToServer, parseSocketHello,
 	parseServerToClient, parseServerToNode, SERVICE_TIERS, SETUP_ROLE, startHandshake, STOP_TASK_KINDS, toBase64Url, utf8Length,
 	verifySdpSingleFingerprint,
 	type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind,
@@ -1769,5 +1769,191 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 		const recBudgeted6x = await clientSession.seal(budgeted6x);
 		expect(await nodeSession.open(recBudgeted6x)).toBe(budgeted6x);
 		expect(outerFrameBytes(worstCaseChannel, recBudgeted6x, true)).toBeLessThan(SERVER_MAX_FRAME_BYTES);
+	});
+
+	it("validates RFC-011 additive lsp.* requests, notices, events, exact 640 KiB envelope boundaries, and runtime reply validators", async () => {
+		const H1 = "a".repeat(64);
+		const H2 = "b".repeat(64);
+		const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } };
+
+		// 1. Exact 655,359 / 655,360 / 655,361 B serialized envelope boundary on `lsp.open` (including 6x `\x01` escaping!)
+		const makeOpenEnvelope = (text: string) => ({
+			type: "lsp.open" as const,
+			id: "r1",
+			filePath: "/repo/a.ts",
+			languageId: "typescript",
+			bindingId: "b1",
+			docVersion: 1,
+			bufHash: H1,
+			text,
+		});
+		const emptyOpenBytes = utf8Length(JSON.stringify(makeOpenEnvelope("")));
+		// Build exact 655,359 / 655,360 / 655,361 B serialized JSON using 6x-escaped `\x01` + ASCII padding (raw UTF-8 << 512 KiB)!
+		const ctrlCount = Math.floor((LSP_LIMITS.maxOpenChangeJsonBytes - emptyOpenBytes - 1) / 6);
+		const padTo = (targetBytes: number) => {
+			const rem = targetBytes - emptyOpenBytes - ctrlCount * 6;
+			return `${"\x01".repeat(ctrlCount)}${"a".repeat(rem)}`;
+		};
+		const exact655359 = makeOpenEnvelope(padTo(655_359));
+		const exact655360 = makeOpenEnvelope(padTo(655_360));
+		const exact655361 = makeOpenEnvelope(padTo(655_361));
+		expect(utf8Length(exact655361.text)).toBeLessThan(512 * 1024);
+		expect(utf8Length(JSON.stringify(exact655359))).toBe(655_359);
+		expect(utf8Length(JSON.stringify(exact655360))).toBe(655_360);
+		expect(utf8Length(JSON.stringify(exact655361))).toBe(655_361);
+		expect(parseClientMessage(exact655359).ok).toBe(true);
+		expect(parseClientMessage(exact655360).ok).toBe(true);
+		expect(parseClientMessage(exact655361)).toEqual({ ok: false, reason: "invalid", type: "lsp.open", id: "r1" });
+
+		// 6x JSON escaping (`\x01` -> `\\u0001`): raw UTF-8 <= 512 KiB, serialized JSON tested at 655,360 vs 655,361 B!
+		const maxCtrlCount = Math.floor((LSP_LIMITS.maxOpenChangeJsonBytes - emptyOpenBytes) / 6);
+		const ctrlFit = makeOpenEnvelope("\x01".repeat(maxCtrlCount));
+		const ctrlOverflow = makeOpenEnvelope("\x01".repeat(maxCtrlCount + 1));
+		expect(utf8Length(ctrlOverflow.text)).toBeLessThan(512 * 1024);
+		expect(utf8Length(JSON.stringify(ctrlFit))).toBeLessThanOrEqual(655_360);
+		expect(utf8Length(JSON.stringify(ctrlOverflow))).toBeGreaterThan(655_360);
+		expect(parseClientMessage(ctrlFit).ok).toBe(true);
+		expect(parseClientMessage(ctrlOverflow)).toEqual({ ok: false, reason: "invalid", type: "lsp.open", id: "r1" });
+
+		// Real Session.seal outer frame for max 640 KiB `lsp.open` stays well below 1 MiB server cap!
+		const worstCaseChannel = "c".repeat(64);
+		const { clientSession, nodeSession } = await createSessionPair(worstCaseChannel);
+		const sealedOpen = await clientSession.seal(JSON.stringify(exact655360));
+		expect(await nodeSession.open(sealedOpen)).toBe(JSON.stringify(exact655360));
+		expect(outerFrameBytes(worstCaseChannel, sealedOpen, true)).toBeLessThan(SERVER_MAX_FRAME_BYTES);
+
+		// 2. All 13 lsp.* requests & 2 notices (valid vs invalid)
+		expectParsed(parseClientMessage, [
+			{ type: "lsp.status", id: "l1" },
+			{ type: "lsp.status", id: "l2", rootPath: "/repo" },
+			{ type: "lsp.open", id: "l3", filePath: "/repo/a.ts", languageId: "typescript", bindingId: "b1", docVersion: 1, bufHash: H1, expectedDiskHash: H2, visible: true },
+			{ type: "lsp.change", id: "l4", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 2, text: "hello", resultHash: H2 },
+			{ type: "lsp.change", id: "l5", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 3, baseHash: H1, changes: [{ range, text: "x" }], resultHash: H2, claimOwnership: true },
+			{ type: "lsp.change", id: "l6", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 4, baseHash: H1, recheck: true, resultHash: H1 },
+			{ type: "lsp.save", id: "l7", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", savedDocVersion: 4, savedBufHash: H1, skipDidSave: true },
+			{ type: "lsp.close", id: "l8", bindingId: "b1" },
+			{ type: "lsp.focus", bindingId: "b1", projectRoot: "/repo", filePath: "/repo/a.ts", visible: true },
+			{ type: "lsp.cancel", requestId: "req_1.2-3:4" },
+			{ type: "lsp.request", id: "l9", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 4, method: "completion", position: { line: 0, character: 2 }, context: { triggerKind: 2, triggerCharacter: "." } },
+			{ type: "lsp.request", id: "l10", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 4, method: "codeAction", range, context: { only: ["quickfix"], diagnostics: [{ range, severity: 1, message: "m".repeat(4_096) }] } },
+			{ type: "lsp.read_target", id: "l11", path: "/usr/lib/lib.dom.d.ts", startLine: 1, maxLines: 200 },
+			{ type: "lsp.restart", id: "l12", projectRoot: "/repo", serverId: "vtsls" },
+			{ type: "lsp.trust_root", id: "l13", projectRoot: "/repo", serverId: "rust-analyzer", trusted: true },
+			{ type: "lsp.config_set", id: "l14", installPolicy: "auto", idleMinutes: 15, maxServers: 6, disabledServers: ["rust-analyzer"] },
+			{ type: "lsp.install", id: "l15", serverId: "vtsls" },
+			{ type: "lsp.install_cancel", id: "l16", serverId: "vtsls" },
+			{ type: "lsp.uninstall", id: "l17", serverId: "vtsls", forceClearQuarantine: true },
+		], [
+			// lsp.open requires exactly one of expectedDiskHash or text
+			{ type: "lsp.open", id: "e1", filePath: "/repo/a.ts", languageId: "typescript", bindingId: "b1", docVersion: 1, bufHash: H1 },
+			{ type: "lsp.open", id: "e2", filePath: "/repo/a.ts", languageId: "typescript", bindingId: "b1", docVersion: 1, bufHash: H1, expectedDiskHash: H2, text: "both" },
+			// lsp.change invalid combinations
+			{ type: "lsp.change", id: "e3", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 2, baseHash: H1, recheck: true, resultHash: H2 },
+			{ type: "lsp.change", id: "e4", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 2, baseHash: H1, recheck: true, claimOwnership: true, resultHash: H1 },
+			{ type: "lsp.change", id: "e5", projectRoot: "/repo", filePath: "/repo/a.ts", bindingId: "b1", docVersion: 2, baseHash: H1, changes: [], resultHash: H2 },
+			// lsp.request exceeding 64 KiB serialized budget
+			{
+				type: "lsp.request",
+				id: "e6",
+				projectRoot: "/repo",
+				filePath: "/repo/a.ts",
+				bindingId: "b1",
+				docVersion: 1,
+				method: "codeAction",
+				range,
+				context: { diagnostics: Array.from({ length: 16 }, () => ({ range, severity: 1, message: "x".repeat(4_096) })) },
+			},
+			// lsp.config_set invalid policy
+			{ type: "lsp.config_set", id: "e7", installPolicy: "future_policy" },
+			// lsp.cancel with control char in requestId
+			{ type: "lsp.cancel", requestId: "bad\nid" },
+		]);
+
+		// 3. Frozen nodeEventSchemas (`lsp.state`, `lsp.diagnostics`, `lsp.doc_state`) + unknown future label(64) tolerance
+		expectParsed(parseNodeMessage, [
+			{
+				type: "lsp.state",
+				serverId: "vtsls",
+				projectRoot: "/repo",
+				state: "future_custom_state",
+				source: "managed",
+				version: "0.3.0",
+				sdkVersion: "5.9.3",
+				retryAfterMs: 1_500,
+				completionTriggerCharacters: [".", "/"],
+				signatureTriggerCharacters: ["(", ","],
+				progress: { phase: "downloading", bytesDone: 100, bytesTotal: 200 },
+				openDocs: 2,
+				pid: 1234,
+			},
+			{
+				type: "lsp.diagnostics",
+				projectRoot: "/repo",
+				filePath: "/repo/a.ts",
+				serverId: "vtsls",
+				docInstanceId: 1,
+				serverDocVersion: 2,
+				diagPubSeq: 1,
+				docHash: H1,
+				unversioned: true,
+				diagnostics: [{ range, severity: 1, message: "m".repeat(4_096), tags: [1, 2] }],
+				totalCount: 1,
+				truncated: false,
+			},
+			{
+				type: "lsp.doc_state",
+				projectRoot: "/repo",
+				filePath: "/repo/a.ts",
+				bindingId: "b1",
+				docInstanceId: 1,
+				serverDocVersion: 2,
+				isOwner: true,
+				inSync: true,
+				currentBufHash: H1,
+				reason: "diagnostics_evicted",
+			},
+		], [
+			// Diagnostic.message > 4,096 B rejected
+			{
+				type: "lsp.diagnostics",
+				projectRoot: "/repo",
+				filePath: "/repo/a.ts",
+				serverId: "vtsls",
+				docInstanceId: 1,
+				serverDocVersion: 1,
+				diagPubSeq: 1,
+				docHash: H1,
+				diagnostics: [{ range, severity: 1, message: "m".repeat(4_097) }],
+				totalCount: 1,
+				truncated: false,
+			},
+			// lsp.state version with newline rejected by label(64)
+			{ type: "lsp.state", serverId: "vtsls", state: "ready", version: "1.2.3\n" },
+		]);
+
+		// 4. Runtime reply & method result validators (`parseLspReply`, `parseLspMethodResult`)
+		expect(parseLspReply("lsp.status", {
+			provisioningSupported: false,
+			supportedMethods: ["hover", "completion"],
+			policy: "future_policy_name",
+			servers: [],
+			catalog: [],
+		}).ok).toBe(true);
+		expect(parseLspReply("lsp.change", { synced: false, isOwner: true, inSync: false, tooLarge: true }).ok).toBe(true);
+		expect(parseLspReply("lsp.open", { status: "opened", serverId: "vtsls", state: "ready" }).ok).toBe(true);
+		expect(parseLspReply("lsp.open", { status: "opened", serverId: 123, state: "ready" }).ok).toBe(false);
+		expect(parseLspReply("lsp.uninstall", { removed: true, deferredCleanup: true, reason: "leased" }).ok).toBe(true);
+		expect(parseLspMethodResult("signatureHelp", {
+			signatures: [{ label: "fn(a, b)", parameters: [{ label: [3, 4] }, { label: "b" }] }],
+			activeSignature: 0,
+			activeParameter: 1,
+		}).ok).toBe(true);
+		// Parameter tuple length must be exactly 2 (`s.arr(int(0), 2, 2)`)
+		expect(parseLspMethodResult("signatureHelp", {
+			signatures: [{ label: "fn(a)", parameters: [{ label: [3] }] }],
+		}).ok).toBe(false);
+		expect(parseLspMethodResult("codeAction", {
+			actions: [{ title: "Fix spelling", kind: "quickfix", isPreferred: true, edits: [{ range, newText: "toString" }] }],
+		}).ok).toBe(true);
 	});
 });

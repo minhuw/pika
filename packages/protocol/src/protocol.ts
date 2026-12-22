@@ -1471,6 +1471,393 @@ const rtcOfferAnswer = s.obj({ rtcId: id, sdp: nonEmptyBounded(256 * KiB), dtlsS
 const rtcIce = s.obj({ rtcId: id, candidate: str(4 * KiB), sdpMid: s.opt(s.nullable(label(64))), sdpMLineIndex: s.opt(s.nullable(int(0, 1_024))) });
 
 // ---------------------------------------------------------------------------------------------------------------
+// 4a-lsp. RFC-011 Language Server Protocol (LSP) wire schemas, types, and runtime reply validators
+
+export const LSP_LIMITS = {
+	maxOpenChangeJsonBytes: 640 * KiB,
+	maxReplyJsonBytes: 256 * KiB,
+	maxDiagnosticsJsonBytes: 128 * KiB,
+	maxRequestJsonBytes: 64 * KiB,
+	maxRawTextBytes: 512 * KiB,
+	maxDiagnosticsPerEvent: 200,
+	maxCompletionItems: 200,
+	maxLocations: 200,
+	maxCodeActions: 32,
+	maxCodeActionEdits: 64,
+	maxTriggerCharacters: 32,
+	maxReadTargetLines: 5_000,
+} as const;
+
+const lspInstallPolicySchema = s.lit("prompt", "auto", "manual");
+export type LspInstallPolicy = Infer<typeof lspInstallPolicySchema>;
+
+const lspRootTrustEntrySchema = s.obj({ serverId: safeId, trustRequired: s.bool, trusted: s.bool });
+const lspRootTrustStatusSchema = s.obj({ projectRoot: absPath, entries: s.arr(lspRootTrustEntrySchema, 16) });
+export type LspRootTrustStatus = Infer<typeof lspRootTrustStatusSchema>;
+
+const lspPositionSchema = s.obj({ line: int(0), character: int(0) });
+export type LspPosition = Infer<typeof lspPositionSchema>;
+
+const lspRangeSchema = s.obj({ start: lspPositionSchema, end: lspPositionSchema });
+export type LspRange = Infer<typeof lspRangeSchema>;
+
+const lspContentChangeSchema = s.obj({ range: lspRangeSchema, text: str(512 * KiB) });
+export type LspContentChange = Infer<typeof lspContentChangeSchema>;
+
+const lspRelatedInformationSchema = s.obj({
+	filePath: absPath,
+	range: lspRangeSchema,
+	message: str(512),
+	readOnlyTarget: s.opt(s.bool),
+});
+export type LspDiagnosticRelatedInformation = Infer<typeof lspRelatedInformationSchema>;
+
+const lspDiagnosticSchema = s.obj({
+	range: lspRangeSchema,
+	severity: int(1, 4),
+	code: s.opt(str(64)),
+	source: s.opt(str(64)),
+	message: str(4_096),
+	tags: s.opt(s.arr(int(1, 2), 4)),
+	relatedInformation: s.opt(s.arr(lspRelatedInformationSchema, 8)),
+});
+export type LspDiagnostic = Infer<typeof lspDiagnosticSchema>;
+
+const lspTextEditSchema = s.obj({ range: lspRangeSchema, newText: str(64 * KiB) });
+export type LspTextEdit = Infer<typeof lspTextEditSchema>;
+
+const lspInsertReplaceEditSchema = s.obj({ insert: lspRangeSchema, replace: lspRangeSchema, newText: str(16 * KiB) });
+export type LspInsertReplaceEdit = Infer<typeof lspInsertReplaceEditSchema>;
+
+const lspCompletionItemSchema = s.obj({
+	label: str(256),
+	kind: s.opt(int(1, 25)),
+	detail: s.opt(str(1_024)),
+	documentation: s.opt(str(8 * KiB)),
+	sortText: s.opt(str(256)),
+	filterText: s.opt(str(256)),
+	insertText: s.opt(str(16 * KiB)),
+	insertTextFormat: s.opt(s.lit("plain", "snippet")),
+	textEdit: s.opt(lspTextEditSchema),
+	insertReplaceEdit: s.opt(lspInsertReplaceEditSchema),
+	resolveToken: s.opt(safeId),
+});
+export type LspCompletionItem = Infer<typeof lspCompletionItemSchema>;
+
+const lspSignatureParameterSchema = s.obj({
+	label: s.union(str(256), s.arr(int(0), 2, 2)),
+	documentation: s.opt(str(4 * KiB)),
+});
+export type LspSignatureParameter = Infer<typeof lspSignatureParameterSchema>;
+
+const lspSignatureInfoSchema = s.obj({
+	label: str(1_024),
+	documentation: s.opt(str(8 * KiB)),
+	parameters: s.opt(s.arr(lspSignatureParameterSchema, 32)),
+	activeParameter: s.opt(int(0)),
+});
+export type LspSignatureInfo = Infer<typeof lspSignatureInfoSchema>;
+
+const lspCodeActionSchema = s.obj({
+	title: str(256),
+	kind: s.opt(label(64)),
+	isPreferred: s.opt(s.bool),
+	edits: s.arr(lspTextEditSchema, 64),
+});
+export type LspCodeAction = Infer<typeof lspCodeActionSchema>;
+
+const lspLocationSchema = s.obj({
+	filePath: absPath,
+	targetRange: lspRangeSchema,
+	targetSelectionRange: lspRangeSchema,
+	originSelectionRange: s.opt(lspRangeSchema),
+	readOnlyTarget: s.opt(s.bool),
+});
+export type LspLocation = Infer<typeof lspLocationSchema>;
+
+const lspServerStatusSchema = s.obj({
+	serverId: safeId,
+	projectRoot: s.opt(absPath),
+	state: label(64),
+	source: s.opt(label(64)),
+	version: s.opt(label(64)),
+	sdkVersion: s.opt(label(64)),
+	updateAvailable: s.opt(s.bool),
+	openDocs: int(0),
+	pid: s.opt(int(1)),
+	error: s.opt(str(1_024)),
+	completionTriggerCharacters: s.opt(s.arr(str(4), 32)),
+	signatureTriggerCharacters: s.opt(s.arr(str(4), 32)),
+});
+export type LspServerStatus = Infer<typeof lspServerStatusSchema>;
+
+const lspCatalogEntrySchema = s.obj({
+	serverId: safeId,
+	displayName: label(64),
+	languageIds: s.arr(label(64), 16),
+	pinnedVersion: label(64),
+	trustRequired: s.bool,
+	installSupported: s.bool,
+	installedVersion: s.opt(label(64)),
+	hostDetected: s.bool,
+});
+export type LspCatalogEntry = Infer<typeof lspCatalogEntrySchema>;
+
+const lspCompletionContextSchema = s.obj({ triggerKind: int(1, 3), triggerCharacter: s.opt(str(4)) });
+const lspCompletionResolveContextSchema = s.obj({ resolveToken: safeId });
+const lspSignatureHelpContextSchema = s.obj({
+	triggerKind: int(1, 3),
+	triggerCharacter: s.opt(str(4)),
+	isRetrigger: s.opt(s.bool),
+});
+const lspReferencesContextSchema = s.obj({ includeDeclaration: s.opt(s.bool) });
+const lspCodeActionContextSchema = s.obj({
+	only: s.opt(s.arr(label(64), 8)),
+	diagnostics: s.opt(s.arr(lspDiagnosticSchema, 16)),
+});
+const lspRequestContextSchema = s.union(
+	lspCompletionContextSchema,
+	lspCompletionResolveContextSchema,
+	lspSignatureHelpContextSchema,
+	lspReferencesContextSchema,
+	lspCodeActionContextSchema,
+	s.rec(),
+);
+export type LspCompletionContext = Infer<typeof lspCompletionContextSchema>;
+export type LspCompletionResolveContext = Infer<typeof lspCompletionResolveContextSchema>;
+export type LspSignatureHelpContext = Infer<typeof lspSignatureHelpContextSchema>;
+export type LspReferencesContext = Infer<typeof lspReferencesContextSchema>;
+export type LspCodeActionContext = Infer<typeof lspCodeActionContextSchema>;
+export type LspRequestContext =
+	| LspCompletionContext
+	| LspCompletionResolveContext
+	| LspSignatureHelpContext
+	| LspReferencesContext
+	| LspCodeActionContext
+	| Record<string, unknown>;
+
+function validateLspRequestContext(method: string, context: unknown): boolean {
+	switch (method) {
+		case "completion":
+			return lspCompletionContextSchema.check(context);
+		case "completionResolve":
+			return lspCompletionResolveContextSchema.check(context);
+		case "signatureHelp":
+			return lspSignatureHelpContextSchema.check(context);
+		case "references":
+			return lspReferencesContextSchema.check(context);
+		case "codeAction":
+			return lspCodeActionContextSchema.check(context);
+		default:
+			return isRecord(context);
+	}
+}
+
+export const lspHoverResultSchema = s.nullable(s.obj({ contents: str(32 * KiB), range: s.opt(lspRangeSchema) }));
+export const lspLocationsResultSchema = s.obj({ locations: s.arr(lspLocationSchema, 200) });
+export const lspCompletionResultSchema = s.obj({ isIncomplete: s.bool, items: s.arr(lspCompletionItemSchema, 200) });
+export const lspCompletionResolveResultSchema = s.obj({ detail: s.opt(str(1_024)), documentation: s.opt(str(8 * KiB)) });
+export const lspSignatureHelpResultSchema = s.nullable(
+	s.obj({
+		signatures: s.arr(lspSignatureInfoSchema, 32),
+		activeSignature: s.opt(int(0)),
+		activeParameter: s.opt(int(0)),
+	}),
+);
+export const lspCodeActionResultSchema = s.obj({ actions: s.arr(lspCodeActionSchema, 32) });
+
+export type LspHoverResult = Infer<typeof lspHoverResultSchema>;
+export type LspLocationsResult = Infer<typeof lspLocationsResultSchema>;
+export type LspCompletionResult = Infer<typeof lspCompletionResultSchema>;
+export type LspCompletionResolveResult = Infer<typeof lspCompletionResolveResultSchema>;
+export type LspSignatureHelpResult = Infer<typeof lspSignatureHelpResultSchema>;
+export type LspCodeActionResult = Infer<typeof lspCodeActionResultSchema>;
+
+export interface LspMethodResults {
+	hover: LspHoverResult;
+	definition: LspLocationsResult;
+	typeDefinition: LspLocationsResult;
+	references: LspLocationsResult;
+	completion: LspCompletionResult;
+	completionResolve: LspCompletionResolveResult;
+	signatureHelp: LspSignatureHelpResult;
+	codeAction: LspCodeActionResult;
+}
+export type LspRequestMethod = keyof LspMethodResults;
+export type LspTypedResult = LspMethodResults[LspRequestMethod];
+
+const lspMethodResultSchemas: { [M in LspRequestMethod]: Schema<LspMethodResults[M]> } = {
+	hover: lspHoverResultSchema,
+	definition: lspLocationsResultSchema,
+	typeDefinition: lspLocationsResultSchema,
+	references: lspLocationsResultSchema,
+	completion: lspCompletionResultSchema,
+	completionResolve: lspCompletionResolveResultSchema,
+	signatureHelp: lspSignatureHelpResultSchema,
+	codeAction: lspCodeActionResultSchema,
+};
+
+/** Runtime-validates the typed `result` payload of an `lsp.request` `{ ok: true, result }` reply. */
+export function parseLspMethodResult<M extends LspRequestMethod>(
+	method: M,
+	value: unknown,
+): { ok: true; value: LspMethodResults[M] } | { ok: false } {
+	const schema = lspMethodResultSchemas[method];
+	if (!schema || !schema.check(value)) return { ok: false };
+	return { ok: true, value: value as LspMethodResults[M] };
+}
+
+const lspStatusResultSchema = s.obj({
+	provisioningSupported: s.bool,
+	supportedMethods: s.arr(label(64), 32),
+	policy: label(64),
+	servers: s.arr(lspServerStatusSchema, 128),
+	serversTruncated: s.opt(s.bool),
+	catalog: s.arr(lspCatalogEntrySchema, 32),
+	rootTrust: s.opt(lspRootTrustStatusSchema),
+});
+export type LspStatusResult = Infer<typeof lspStatusResultSchema>;
+
+const lspOpenResultSchema = s.obj({
+	status: label(64),
+	serverId: s.nullable(safeId),
+	projectRoot: s.opt(absPath),
+	canonicalFilePath: s.opt(absPath),
+	docInstanceId: s.opt(int(1)),
+	serverDocVersion: s.opt(int(1)),
+	isOwner: s.opt(s.bool),
+	inSync: s.opt(s.bool),
+	currentDiskHash: s.opt(hex64),
+	currentBufHash: s.opt(hex64),
+	retryAfterMs: s.opt(int(0)),
+	state: label(64),
+	source: s.opt(label(64)),
+	version: s.opt(label(64)),
+	sdkVersion: s.opt(label(64)),
+	completionTriggerCharacters: s.opt(s.arr(str(4), 32)),
+	signatureTriggerCharacters: s.opt(s.arr(str(4), 32)),
+	installAvailable: s.opt(s.bool),
+	catalogEntry: s.opt(lspCatalogEntrySchema),
+});
+export type LspOpenResult = Infer<typeof lspOpenResultSchema>;
+
+const lspChangeResultSchema = s.obj({
+	synced: s.bool,
+	isOwner: s.bool,
+	inSync: s.bool,
+	serverDocVersion: s.opt(int(1)),
+	divergent: s.opt(s.bool),
+	stale: s.opt(s.bool),
+	resyncRequired: s.opt(s.bool),
+	tooLarge: s.opt(s.bool),
+});
+export type LspChangeResult = Infer<typeof lspChangeResultSchema>;
+
+const lspSaveResultSchema = s.obj({ notified: s.bool, reason: s.opt(label(64)) });
+export type LspSaveResult = Infer<typeof lspSaveResultSchema>;
+
+const lspRequestReplySchema = s.union(
+	s.obj({
+		ok: s.lit(true),
+		result: s.union(
+			lspHoverResultSchema,
+			lspLocationsResultSchema,
+			lspCompletionResultSchema,
+			lspCompletionResolveResultSchema,
+			lspSignatureHelpResultSchema,
+			lspCodeActionResultSchema,
+		),
+		truncated: s.opt(s.bool),
+	}),
+	s.obj({ ok: s.lit(false), reason: label(64) }),
+);
+export type LspRequestReply =
+	| { ok: true; result: LspTypedResult; truncated?: boolean }
+	| { ok: false; reason: string };
+
+const lspReadTargetResultSchema = s.obj({
+	path: absPath,
+	startLine: int(1),
+	endLine: int(0),
+	totalLines: s.opt(int(0)),
+	text: str(512 * KiB),
+	truncated: s.bool,
+	lineTruncated: s.opt(s.bool),
+	generationId: s.opt(safeId),
+	readOnly: s.lit(true),
+});
+export type LspReadTargetResult = Infer<typeof lspReadTargetResultSchema>;
+
+const lspRestartResultSchema = s.obj({ server: lspServerStatusSchema });
+export type LspRestartResult = Infer<typeof lspRestartResultSchema>;
+
+const lspTrustRootResultSchema = s.obj({ projectRoot: absPath, serverId: safeId, trusted: s.bool });
+export type LspTrustRootResult = Infer<typeof lspTrustRootResultSchema>;
+
+const lspConfigSetResultSchema = s.obj({
+	updated: s.lit(true),
+	policy: label(64),
+	idleMinutes: int(1, 120),
+	maxServers: int(1, 16),
+	disabledServers: s.arr(safeId, 64),
+});
+export type LspConfigSetResult = Infer<typeof lspConfigSetResultSchema>;
+
+const lspInstallResultSchema = s.obj({ serverId: safeId, state: label(64), version: s.opt(label(64)) });
+export type LspInstallResult = Infer<typeof lspInstallResultSchema>;
+
+const lspInstallCancelResultSchema = s.obj({ cancelled: s.bool });
+export type LspInstallCancelResult = Infer<typeof lspInstallCancelResultSchema>;
+
+const lspUninstallResultSchema = s.obj({
+	removed: s.bool,
+	deferredCleanup: s.opt(s.bool),
+	reason: s.opt(label(64)),
+});
+export type LspUninstallResult = Infer<typeof lspUninstallResultSchema>;
+
+export type LspRequestType =
+	| "lsp.status"
+	| "lsp.open"
+	| "lsp.change"
+	| "lsp.save"
+	| "lsp.close"
+	| "lsp.request"
+	| "lsp.read_target"
+	| "lsp.restart"
+	| "lsp.trust_root"
+	| "lsp.config_set"
+	| "lsp.install"
+	| "lsp.install_cancel"
+	| "lsp.uninstall";
+
+const lspReplySchemas: { [K in LspRequestType]: Schema<unknown> } = {
+	"lsp.status": lspStatusResultSchema,
+	"lsp.open": lspOpenResultSchema,
+	"lsp.change": lspChangeResultSchema,
+	"lsp.save": lspSaveResultSchema,
+	"lsp.close": s.empty,
+	"lsp.request": lspRequestReplySchema,
+	"lsp.read_target": lspReadTargetResultSchema,
+	"lsp.restart": lspRestartResultSchema,
+	"lsp.trust_root": lspTrustRootResultSchema,
+	"lsp.config_set": lspConfigSetResultSchema,
+	"lsp.install": lspInstallResultSchema,
+	"lsp.install_cancel": lspInstallCancelResultSchema,
+	"lsp.uninstall": lspUninstallResultSchema,
+};
+
+/** Runtime-validates any `lsp.*` RPC reply result received over `NodeChannel`. */
+export function parseLspReply<K extends LspRequestType>(
+	type: K,
+	value: unknown,
+): { ok: true; value: Results[K] } | { ok: false } {
+	const schema = lspReplySchemas[type];
+	if (!schema || !schema.check(value)) return { ok: false };
+	return { ok: true, value: value as Results[K] };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // 4b. Client Requests, Notices, Results, Replies, and Node Events
 
 const agentSpawnProfileSchema = s.disc("kind", {
@@ -1595,6 +1982,97 @@ const requestSchemas = {
 	"fs.uploadChunk": s.obj({ upload: id, offset: int(0, LIMITS.maxUploadBytes), data: b64url(1, LIMITS.maxUploadChunkBytes) }),
 	"fs.uploadFinish": s.obj({ upload: id, hash: hex64 }),
 	"fs.uploadCancel": s.obj({ upload: id }),
+	"lsp.status": s.obj({ rootPath: s.opt(absPath) }),
+	"lsp.open": s.obj(
+		{
+			rootPath: s.opt(absPath),
+			filePath: absPath,
+			languageId: label(64),
+			bindingId: safeId,
+			docVersion: int(1),
+			bufHash: hex64,
+			expectedDiskHash: s.opt(hex64),
+			text: s.opt(str(512 * KiB)),
+			visible: s.opt(s.bool),
+		},
+		{
+			refine: m =>
+				(m.expectedDiskHash !== undefined) !== (m.text !== undefined) &&
+				utf8Length(JSON.stringify(m)) <= LSP_LIMITS.maxOpenChangeJsonBytes,
+		},
+	),
+	"lsp.change": s.obj(
+		{
+			projectRoot: absPath,
+			filePath: absPath,
+			bindingId: safeId,
+			docVersion: int(1),
+			claimOwnership: s.opt(s.bool),
+			baseHash: s.opt(hex64),
+			changes: s.opt(s.arr(lspContentChangeSchema, 256, 1)),
+			text: s.opt(str(512 * KiB)),
+			recheck: s.opt(s.bool),
+			resultHash: hex64,
+		},
+		{
+			refine: m => {
+				const isText = m.text !== undefined && m.changes === undefined && m.recheck !== true;
+				const isIncremental =
+					m.text === undefined &&
+					m.baseHash !== undefined &&
+					m.changes !== undefined &&
+					m.changes.length > 0 &&
+					m.recheck !== true;
+				const isRecheck =
+					m.recheck === true &&
+					m.text === undefined &&
+					m.changes === undefined &&
+					m.claimOwnership === undefined &&
+					m.baseHash !== undefined &&
+					m.baseHash === m.resultHash;
+				return (isText || isIncremental || isRecheck) && utf8Length(JSON.stringify(m)) <= LSP_LIMITS.maxOpenChangeJsonBytes;
+			},
+		},
+	),
+	"lsp.save": s.obj({
+		projectRoot: absPath,
+		filePath: absPath,
+		bindingId: safeId,
+		savedDocVersion: int(1),
+		savedBufHash: hex64,
+		skipDidSave: s.opt(s.bool),
+	}),
+	"lsp.close": s.obj({ bindingId: safeId, projectRoot: s.opt(absPath), filePath: s.opt(absPath) }),
+	"lsp.request": s.obj(
+		{
+			projectRoot: absPath,
+			filePath: absPath,
+			bindingId: safeId,
+			docVersion: int(1),
+			method: label(64),
+			position: s.opt(lspPositionSchema),
+			range: s.opt(lspRangeSchema),
+			context: s.opt(lspRequestContextSchema),
+		},
+		{
+			refine: m => {
+				if (m.context !== undefined && !validateLspRequestContext(m.method, m.context)) return false;
+				return utf8Length(JSON.stringify(m)) <= LSP_LIMITS.maxRequestJsonBytes;
+			},
+		},
+	),
+	"lsp.read_target": s.obj({ path: absPath, startLine: s.opt(int(1)), maxLines: s.opt(int(1, 5_000)) }),
+	"lsp.restart": s.obj({ projectRoot: absPath, serverId: safeId }),
+	"lsp.trust_root": s.obj({ projectRoot: absPath, serverId: safeId, trusted: s.bool }),
+	"lsp.config_set": s.obj({
+		installPolicy: s.opt(lspInstallPolicySchema),
+		idleMinutes: s.opt(int(1, 120)),
+		maxServers: s.opt(int(1, 16)),
+		disabledServers: s.opt(s.arr(safeId, 64)),
+	}),
+	"lsp.install": s.obj({ serverId: safeId }),
+	"lsp.install_cancel": s.obj({ serverId: safeId }),
+	"lsp.uninstall": s.obj({ serverId: safeId, forceClearQuarantine: s.opt(s.bool) }),
 };
 
 /** Client requests that carry an `id` and get exactly one `reply`. */
@@ -1613,6 +2091,8 @@ const noticeSchemas = {
 	"rtc.offer": rtcOfferAnswer,
 	"rtc.answer": rtcOfferAnswer,
 	"rtc.ice": rtcIce,
+	"lsp.focus": s.obj({ bindingId: safeId, projectRoot: s.opt(absPath), filePath: s.opt(absPath), visible: s.bool }),
+	"lsp.cancel": s.obj({ requestId: requestId }),
 };
 /** Client messages without a reply. */
 export type Notice = TaggedUnion<typeof noticeSchemas>;
@@ -1708,6 +2188,19 @@ export interface Results {
 	"fs.uploadChunk": { received: number };
 	"fs.uploadFinish": { path: string; stat: Stat };
 	"fs.uploadCancel": Empty;
+	"lsp.status": LspStatusResult;
+	"lsp.open": LspOpenResult;
+	"lsp.change": LspChangeResult;
+	"lsp.save": LspSaveResult;
+	"lsp.close": Empty;
+	"lsp.request": LspRequestReply;
+	"lsp.read_target": LspReadTargetResult;
+	"lsp.restart": LspRestartResult;
+	"lsp.trust_root": LspTrustRootResult;
+	"lsp.config_set": LspConfigSetResult;
+	"lsp.install": LspInstallResult;
+	"lsp.install_cancel": LspInstallCancelResult;
+	"lsp.uninstall": LspUninstallResult;
 }
 
 const replyErrorSchema = s.obj({ code: s.as<ErrorCode | string>(label(64)), message: str(4 * KiB), current: s.opt(statSchema) });
@@ -1770,6 +2263,45 @@ const nodeEventSchemas = {
 	"bot.updated": s.obj({ bot: botRecordSchema }),
 	"bot.run.updated": s.obj({ run: botRunRecordSchema }),
 	"bot.need.updated": s.obj({ need: botNeedRecordSchema }),
+	"lsp.state": s.obj({
+		serverId: safeId,
+		projectRoot: s.opt(absPath),
+		state: label(64),
+		source: s.opt(label(64)),
+		version: s.opt(label(64)),
+		sdkVersion: s.opt(label(64)),
+		retryAfterMs: s.opt(int(0)),
+		completionTriggerCharacters: s.opt(s.arr(str(4), 32)),
+		signatureTriggerCharacters: s.opt(s.arr(str(4), 32)),
+		progress: s.opt(s.obj({ phase: label(64), bytesDone: s.opt(int(0)), bytesTotal: s.opt(int(0)) })),
+		openDocs: s.opt(int(0)),
+		pid: s.opt(int(1)),
+		error: s.opt(str(1_024)),
+	}),
+	"lsp.diagnostics": s.obj({
+		projectRoot: absPath,
+		filePath: absPath,
+		serverId: safeId,
+		docInstanceId: int(1),
+		serverDocVersion: int(1),
+		diagPubSeq: int(1),
+		docHash: hex64,
+		unversioned: s.opt(s.bool),
+		diagnostics: s.arr(lspDiagnosticSchema, 200),
+		totalCount: int(0),
+		truncated: s.bool,
+	}),
+	"lsp.doc_state": s.obj({
+		projectRoot: absPath,
+		filePath: absPath,
+		bindingId: safeId,
+		docInstanceId: s.opt(int(1)),
+		serverDocVersion: s.opt(int(1)),
+		isOwner: s.bool,
+		inSync: s.bool,
+		currentBufHash: s.opt(hex64),
+		reason: label(64),
+	}),
 };
 
 export type Welcome = Tagged<"type", "welcome", typeof nodeEventSchemas.welcome>;
