@@ -8,6 +8,7 @@ import type {
 	LiveState,
 } from "@earendil-works/pi-durable";
 import { utf8ByteLength } from "./auth.ts";
+import { normalizeEntryForWire } from "./rescue.ts";
 import {
 	SSE_IDLE_CLOSE_MS,
 	SSE_MAX_DO_BUFFER_BYTES,
@@ -29,12 +30,47 @@ interface SseSubscriber {
 
 interface PreviousLiveSnapshot {
 	running: boolean;
+	compacting: boolean;
 	textLenByIndex: Map<number, number>;
 	thinkingLenByIndex: Map<number, number>;
 	toolCallSeen: Set<number>;
 	toolStatusByCallId: Map<string, string>;
 	lastEntryId: number;
 	messageId: string;
+}
+
+function clampUtf8Prefix(text: string, maxBytes: number): string {
+	if (utf8ByteLength(text) <= maxBytes) return text;
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		if (utf8ByteLength(text.slice(0, mid)) <= maxBytes) lo = mid;
+		else hi = mid - 1;
+	}
+	let cut = text.slice(0, lo);
+	if (cut.length > 0) {
+		const code = cut.charCodeAt(cut.length - 1);
+		if (code >= 0xd800 && code <= 0xdbff) cut = cut.slice(0, -1);
+	}
+	return cut;
+}
+
+function extractStreamingFromLive(live: LiveState): { streamingText: string; streamingThinking: string } {
+	const msg = live.generation?.message as AssistantMessage | undefined;
+	if (!msg || !Array.isArray(msg.content)) {
+		return { streamingText: "", streamingThinking: "" };
+	}
+	let streamingText = "";
+	let streamingThinking = "";
+	for (const block of msg.content) {
+		if (block.type === "text" && typeof block.text === "string") {
+			streamingText += block.text;
+		} else if (block.type === "thinking" && typeof block.thinking === "string") {
+			streamingThinking += block.thinking;
+		}
+	}
+	return { streamingText, streamingThinking };
 }
 
 function formatSseFrame(event: string, data: unknown): Uint8Array {
@@ -145,7 +181,9 @@ export class CloudSseHub {
 				this.#enqueueFrame(sub, "snapshot", snapshotPayload);
 
 				const status = computeStatusFromView(initialView, this.#sealedGetter());
-				if (status === "idle") {
+				const live = extractLiveState(initialView);
+				const isCompacting = Array.isArray(live.compactions) && live.compactions.length > 0;
+				if (status === "idle" && !isCompacting) {
 					this.#armIdleCloseTimer();
 				} else {
 					this.#clearIdleCloseTimer();
@@ -225,19 +263,26 @@ export class CloudSseHub {
 	#buildBoundedSnapshot(view: ConversationView, afterEntry?: number): Record<string, unknown> {
 		const status = computeStatusFromView(view, this.#sealedGetter());
 		const live = extractLiveState(view);
-		const filteredEntries =
+		const filteredEntries = (
 			afterEntry !== undefined
 				? view.entries.filter((e) => Number(e.id) > afterEntry)
-				: view.entries;
+				: view.entries
+		).map((e) => normalizeEntryForWire(e));
 		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
+		const { streamingText, streamingThinking } = extractStreamingFromLive(live);
+		const compacting = Array.isArray(live.compactions) && live.compactions.length > 0;
 
 		const full = {
 			conversationId: this.#conversationId,
 			status,
 			sealed: this.#sealedGetter(),
+			compacting,
 			lastEntryId,
 			before: view.before ?? null,
 			entries: filteredEntries,
+			items: filteredEntries,
+			streamingText,
+			streamingThinking,
 			live,
 			usage: view.docs["pi.usage"] ?? null,
 			snapshotTruncated: false,
@@ -247,14 +292,19 @@ export class CloudSseHub {
 			return full;
 		}
 
-		// Exceeds 192 KiB -> emit compact metadata snapshot with `snapshotTruncated: true`!
+		// Exceeds 192 KiB -> emit compact metadata snapshot with `snapshotTruncated: true`
+		// while preserving bounded in-flight `streamingText` / `streamingThinking` for mid-stream reconnects!
 		return {
 			conversationId: this.#conversationId,
 			status,
 			sealed: this.#sealedGetter(),
+			compacting,
 			lastEntryId,
 			before: view.before ?? null,
 			entries: [],
+			items: [],
+			streamingText: clampUtf8Prefix(streamingText, 32 * 1024),
+			streamingThinking: clampUtf8Prefix(streamingThinking, 32 * 1024),
 			live: {
 				run: live.run,
 				runFailure: live.runFailure,
@@ -289,6 +339,7 @@ export class CloudSseHub {
 		const messageId = live.run ? `run_${live.run.taskId}_a${live.generation?.attempt ?? 1}` : "msg";
 		return {
 			running: live.run !== undefined,
+			compacting: Array.isArray(live.compactions) && live.compactions.length > 0,
 			textLenByIndex,
 			thinkingLenByIndex,
 			toolCallSeen,
@@ -309,6 +360,7 @@ export class CloudSseHub {
 		const prev = this.#prev ?? this.#captureLiveSnapshot(view);
 		const live = extractLiveState(view);
 		const isRunning = live.run !== undefined;
+		const isCompacting = Array.isArray(live.compactions) && live.compactions.length > 0;
 		const agentId = this.#conversationId;
 
 		// 1. Run start transition
@@ -316,7 +368,26 @@ export class CloudSseHub {
 			this.#broadcast("agent_start", { type: "agent_start", agentId });
 		}
 
-		// 2. Streaming partial deltas (matching `packages/pika-node/src/agent-host.ts` event names)
+		// 1b. Compaction lifecycle transitions
+		if (!prev.compacting && isCompacting) {
+			const active = live.compactions![0];
+			this.#broadcast("compaction_start", {
+				type: "compaction_start",
+				agentId,
+				conversationId: this.#conversationId,
+				...(active ? { taskId: Number(active.taskId), trigger: active.trigger } : {}),
+			});
+		} else if (prev.compacting && !isCompacting) {
+			this.#broadcast("compaction_end", {
+				type: "compaction_end",
+				agentId,
+				conversationId: this.#conversationId,
+				aborted: false,
+				...(live.compactionFailure ? { error: live.compactionFailure.error } : {}),
+			});
+		}
+
+		// 2. Streaming partial deltas (matching `packages/pika-node/src/agent-host.ts` and `apps/web` event shapes)
 		const partial = live.generation?.message as AssistantMessage | undefined;
 		const messageId = live.run ? `run_${live.run.taskId}_a${live.generation?.attempt ?? 1}` : prev.messageId;
 		if (partial && Array.isArray(partial.content)) {
@@ -338,6 +409,11 @@ export class CloudSseHub {
 							contentIndex,
 							kind: "text_delta",
 							delta,
+							assistantMessageEvent: {
+								type: "text_delta",
+								contentIndex,
+								delta,
+							},
 						});
 					}
 				} else if (block.type === "thinking") {
@@ -351,9 +427,15 @@ export class CloudSseHub {
 							contentIndex,
 							kind: "thinking_delta",
 							delta,
+							assistantMessageEvent: {
+								type: "thinking_delta",
+								contentIndex,
+								delta,
+							},
 						});
 					}
 				} else if (block.type === "toolCall" && !prev.toolCallSeen.has(contentIndex)) {
+					const toolName = block.name.slice(0, 128);
 					this.#broadcast("message_update", {
 						type: "message_update",
 						agentId,
@@ -361,7 +443,13 @@ export class CloudSseHub {
 						contentIndex,
 						kind: "toolcall_start",
 						delta: "",
-						toolName: block.name.slice(0, 128),
+						toolName,
+						assistantMessageEvent: {
+							type: "toolcall_start",
+							contentIndex,
+							delta: "",
+							toolName,
+						},
 					});
 				}
 			});
@@ -400,9 +488,18 @@ export class CloudSseHub {
 
 		// 4. Newly appended committed entries
 		const newEntries: EntryRecord[] = view.entries.filter((e) => Number(e.id) > prev.lastEntryId);
-		for (const entry of newEntries) {
-			if (entry.kind === "pi.assistant") {
-				this.#broadcast("message_end", { type: "message_end", agentId, message: { role: "assistant" } });
+		for (const rawEntry of newEntries) {
+			const entry = normalizeEntryForWire(rawEntry);
+			if (rawEntry.kind === "pi.assistant") {
+				this.#broadcast("message_end", {
+					type: "message_end",
+					agentId,
+					id: entry.id,
+					entryId: entry.entryId,
+					role: "assistant",
+					message: entry.message ?? { role: "assistant" },
+					entry,
+				});
 			}
 			this.#broadcast("entry_appended", { type: "entry_appended", agentId, entry });
 		}
@@ -425,7 +522,7 @@ export class CloudSseHub {
 		this.#prev = this.#captureLiveSnapshot(view);
 
 		// 6. Idle close timer management
-		if (status === "idle") {
+		if (status === "idle" && !isCompacting) {
 			this.#armIdleCloseTimer();
 		} else {
 			this.#clearIdleCloseTimer();

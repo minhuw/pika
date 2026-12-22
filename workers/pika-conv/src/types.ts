@@ -173,14 +173,17 @@ export interface PostMessageImageInput {
 
 export interface PostMessageBody {
 	requestId: string;
+	message?: string | Array<{ type: "text"; text: string } | PostMessageImageInput>;
 	text?: string;
 	content?: string | Array<{ type: "text"; text: string } | PostMessageImageInput>;
 	images?: PostMessageImageInput[];
+	delivery?: "prompt" | "steer" | "followUp" | "follow_up";
 	mode?: "prompt" | "steer" | "followUp" | "follow_up";
 }
 
 export interface CommandBody {
 	type: "abort" | "compact" | "continue";
+	customInstructions?: string;
 	instructions?: string;
 }
 
@@ -265,6 +268,8 @@ export interface HostMetaRow {
 	data_access_mode: CloudDataAccessMode;
 	archive_state: CloudArchiveState;
 	last_error: string | null;
+	auto_name: string | null;
+	last_turn_at: number | null;
 }
 
 export interface WatermarkRow {

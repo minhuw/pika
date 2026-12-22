@@ -45,7 +45,7 @@ export interface CloudToolHost {
 	getBaseFetch?: () => typeof fetch;
 }
 
-const MEMORY_FORBIDDEN_FIELDS = ["scopeKey", "projectName", "id", "tier", "scope"] as const;
+const MEMORY_FORBIDDEN_FIELDS = ["scopeKey", "projectName", "id", "tier", "scope", "action"] as const;
 
 function clampToolText(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES): string {
 	if (utf8ByteLength(text) <= maxBytes) return text;

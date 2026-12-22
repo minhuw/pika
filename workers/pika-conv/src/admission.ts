@@ -186,7 +186,7 @@ export async function normalizePostMessageBody(rawBody: PostMessageBody): Promis
 	}
 	const requestId = reqIdCheck.value;
 
-	const modeRaw = rawBody.mode ?? "followUp";
+	const modeRaw = rawBody.delivery ?? rawBody.mode ?? "followUp";
 	let whenBusy: "steer" | "followUp";
 	if (modeRaw === "steer") {
 		whenBusy = "steer";
@@ -199,12 +199,13 @@ export async function normalizePostMessageBody(rawBody: PostMessageBody): Promis
 	const blocks: Array<TextContent | ImageContent> = [];
 	let imageCount = 0;
 
-	if (rawBody.content !== undefined) {
-		if (typeof rawBody.content === "string") {
-			const clean = sanitizeWellFormed(rawBody.content);
+	const primaryContent = rawBody.message !== undefined ? rawBody.message : rawBody.content;
+	if (primaryContent !== undefined) {
+		if (typeof primaryContent === "string") {
+			const clean = sanitizeWellFormed(primaryContent);
 			if (clean.length > 0) blocks.push({ type: "text", text: clean });
-		} else if (Array.isArray(rawBody.content)) {
-			for (const item of rawBody.content) {
+		} else if (Array.isArray(primaryContent)) {
+			for (const item of primaryContent) {
 				if (!item || typeof item !== "object") {
 					throw new AdmissionError(400, "bad_request", "Invalid content block");
 				}
@@ -226,7 +227,7 @@ export async function normalizePostMessageBody(rawBody: PostMessageBody): Promis
 				}
 			}
 		} else {
-			throw new AdmissionError(400, "bad_request", "content must be a string or block array");
+			throw new AdmissionError(400, "bad_request", "message/content must be a string or block array");
 		}
 	}
 

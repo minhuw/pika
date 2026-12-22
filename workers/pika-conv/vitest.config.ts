@@ -16,7 +16,7 @@ export default defineConfig({
 				},
 				workers: [
 					{
-						name: "pika-edge",
+						name: "pika",
 						modules: true,
 						compatibilityDate: "2026-10-01",
 						scriptPath: "./tests/mock-edge-worker.mjs",

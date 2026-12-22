@@ -265,7 +265,16 @@ describe("ConversationDO Admission, contextWindow, Images, Recovery, and Alarm S
 			},
 		});
 		expect(okImg.status).toBe(202);
-		const okImgJson = (await okImg.json()) as { submissionId: number };
+		const okImgJson = (await okImg.json()) as {
+			ok: boolean;
+			accepted: boolean;
+			submissionId: string;
+			status: string;
+		};
+		expect(okImgJson.ok).toBe(true);
+		expect(okImgJson.accepted).toBe(true);
+		expect(typeof okImgJson.submissionId).toBe("string");
+		expect(okImgJson.status).toBe("running");
 
 		// Idempotent replay with identical body returns same submissionId
 		const replay = await signedConvFetch(uid, convId, "POST", "/messages", {
@@ -276,7 +285,7 @@ describe("ConversationDO Admission, contextWindow, Images, Recovery, and Alarm S
 			},
 		});
 		expect(replay.status).toBe(202);
-		expect(((await replay.json()) as { submissionId: number; deduplicated: boolean })).toMatchObject({
+		expect(((await replay.json()) as { submissionId: string; deduplicated: boolean })).toMatchObject({
 			submissionId: okImgJson.submissionId,
 			deduplicated: true,
 		});

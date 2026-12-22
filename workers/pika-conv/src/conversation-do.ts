@@ -146,7 +146,9 @@ const HOST_SCHEMA_STATEMENTS = [
 		next_control_retry_at INTEGER,
 		data_access_mode TEXT NOT NULL DEFAULT 'unrestricted' CHECK (data_access_mode IN ('unrestricted', 'private_memory', 'external_tools')),
 		archive_state TEXT NOT NULL DEFAULT 'ok' CHECK (archive_state IN ('ok', 'pending', 'paused', 'desynced')),
-		last_error TEXT
+		last_error TEXT,
+		auto_name TEXT,
+		last_turn_at INTEGER
 	) STRICT`,
 	`CREATE TABLE IF NOT EXISTS host_entry_times (
 		entry_id INTEGER PRIMARY KEY,
@@ -220,6 +222,41 @@ function parseModelMeta(raw: string | null | undefined): CloudModelDescriptor | 
 function isSqliteFullError(err: unknown): boolean {
 	const msg = err instanceof Error ? err.message : String(err);
 	return /SQLITE_FULL|database or disk is full|storage quota/i.test(msg);
+}
+
+function extractApiErrorCode(body: Record<string, unknown> | null): string {
+	if (!body) return "";
+	if (typeof body.error === "string") return body.error;
+	if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
+		const nested = (body.error as { code?: unknown }).code;
+		if (typeof nested === "string") return nested;
+	}
+	if (typeof body.code === "string") return body.code;
+	return "";
+}
+
+function deriveAutoNameFromUserContent(content: unknown): string | null {
+	let raw = "";
+	if (typeof content === "string") {
+		raw = content;
+	} else if (Array.isArray(content)) {
+		raw = content
+			.filter(
+				(b): b is { type: "text"; text: string } =>
+					Boolean(b) &&
+					typeof b === "object" &&
+					(b as { type?: unknown }).type === "text" &&
+					typeof (b as { text?: unknown }).text === "string",
+			)
+			.map((b) => b.text)
+			.join(" ");
+	}
+	const cleaned = sanitizeWellFormed(raw)
+		.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return null;
+	return Array.from(cleaned).slice(0, 120).join("").trim() || null;
 }
 
 /**
@@ -541,7 +578,7 @@ export class ConversationDO extends DurableObject<Env> {
 						if (!cfg?.magpieCloud?.baseUrl || !cfg?.magpieCloud?.apiKey) return null;
 						const originCheck = validateCloudHttpsOrigin(cfg.magpieCloud.baseUrl);
 						if (!originCheck.ok) return null;
-						return { baseUrl: cfg.magpieCloud.baseUrl, apiKey: cfg.magpieCloud.apiKey };
+						return { baseUrl: originCheck.origin, apiKey: cfg.magpieCloud.apiKey };
 					},
 					resolveRemoteMcpServers: async () => {
 						const cfg = await this.#fetchFreshConfigForRuntime();
@@ -790,8 +827,10 @@ export class ConversationDO extends DurableObject<Env> {
 			if (!cfg.magpieCloud?.baseUrl || !cfg.magpieCloud?.apiKey) {
 				throw new Error("magpie_cloud_unconfigured");
 			}
+			const trimmed = cfg.magpieCloud.baseUrl.replace(/\/+$/, "");
+			const llmBaseUrl = trimmed.endsWith("/v1") ? trimmed : `${trimmed}/v1`;
 			return {
-				baseUrl: cfg.magpieCloud.baseUrl,
+				baseUrl: llmBaseUrl,
 				apiKey: cfg.magpieCloud.apiKey,
 			};
 		}
@@ -869,44 +908,99 @@ export class ConversationDO extends DurableObject<Env> {
 			nowMs: now,
 		});
 
+		const payload: Record<string, unknown> = {
+			archiveEpoch: meta.archive_epoch,
+			metaSeq: nextMetaSeq,
+			status: liveStatus,
+			archiveState: meta.archive_state,
+			lastError: meta.last_error,
+		};
+		if (meta.auto_name) {
+			payload.autoName = meta.auto_name;
+		}
+		if (meta.last_turn_at !== null) {
+			payload.lastTurnAt = meta.last_turn_at;
+		}
+
 		try {
 			const resp = await this.env.PIKA_EDGE.fetch(url, {
 				method: "POST",
 				headers: { ...headers, "content-type": "application/json; charset=utf-8" },
-				body: JSON.stringify({
-					archiveEpoch: meta.archive_epoch,
-					metaSeq: nextMetaSeq,
-					status: liveStatus,
-					archiveState: meta.archive_state,
-					lastError: meta.last_error,
-					updatedAt: now,
-				}),
+				body: JSON.stringify(payload),
 			});
-			if (resp.status === 410) {
-				const text = await resp.text().catch(() => "");
+			const respText = await resp.text().catch(() => "");
+			let respBody: Record<string, unknown> | null = null;
+			if (respText) {
 				try {
-					const b = JSON.parse(text) as { conversationId?: string; initNonce?: string };
-					if (b.conversationId === meta.conversation_id && b.initNonce === meta.init_nonce) {
-						await this.#executePurge();
-						return;
+					const parsed = JSON.parse(respText) as unknown;
+					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+						respBody = parsed as Record<string, unknown>;
 					}
 				} catch {
-					// ignore
+					// non-JSON response
 				}
 			}
+
+			if (resp.status === 410 && respBody) {
+				if (respBody.conversationId === meta.conversation_id && respBody.initNonce === meta.init_nonce) {
+					await this.#executePurge();
+					return;
+				}
+			}
+
 			if (resp.ok) {
+				const serverMetaSeq =
+					respBody && typeof respBody.metaSeq === "number" && Number.isSafeInteger(respBody.metaSeq)
+						? respBody.metaSeq
+						: nextMetaSeq;
+				const ignored = respBody?.ignored === true;
+				const targetMetaSeq = Math.max(nextMetaSeq, serverMetaSeq);
 				await this.#ensureDb().transaction(async (tx) => {
 					await tx.run(
 						`UPDATE host_meta
 						 SET meta_seq = CASE WHEN archive_epoch = ? THEN MAX(meta_seq, ?) ELSE meta_seq END,
-						     meta_dirty = 0,
+						     meta_dirty = ?,
 						     next_meta_retry_at = NULL
 						 WHERE singleton = 1`,
 						meta.archive_epoch,
-						nextMetaSeq,
+						targetMetaSeq,
+						ignored ? 1 : 0,
 					);
 				});
+				await this.#readHostMeta();
 				return;
+			}
+
+			if (resp.status === 409) {
+				const errCode = extractApiErrorCode(respBody);
+				if (errCode === "stale_archive_epoch") {
+					const cfgRes = await this.#callEdgeConfig(meta, budget);
+					if (cfgRes.status === 410 && cfgRes.body) {
+						if (
+							cfgRes.body.conversationId === meta.conversation_id &&
+							cfgRes.body.initNonce === meta.init_nonce
+						) {
+							await this.#executePurge();
+							return;
+						}
+					} else if (cfgRes.status === 200 && cfgRes.body) {
+						await this.#convergeFromConfig(cfgRes.body as unknown as EdgeConfigResponse);
+						return;
+					}
+				} else if (errCode === "conversation_sealed") {
+					await this.#ensureDb().transaction(async (tx) => {
+						await tx.run(
+							`UPDATE host_meta
+							 SET sealed = 1,
+							     meta_dirty = 0,
+							     next_meta_retry_at = NULL,
+							     next_archive_retry_at = NULL
+							 WHERE singleton = 1`,
+						);
+					});
+					await this.#readHostMeta();
+					return;
+				}
 			}
 		} catch {
 			// fall through to backoff
@@ -1117,6 +1211,8 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 
 		let highestProjectedId = capturedCursor;
+		let latestTurnAt: number | null = null;
+		let derivedAutoName: string | null = null;
 		for (const entry of entries) {
 			const eid = Number(entry.id);
 			const tRow = timeMap.get(eid);
@@ -1127,6 +1223,14 @@ export class ConversationDO extends DurableObject<Env> {
 					: headerTsMs);
 			if (!tRow) {
 				observedToUpsert.push({ entryId: eid, observedAtMs: fallbackObserved });
+			}
+			if (entry.kind === "pi.user" || entry.kind === "pi.assistant") {
+				latestTurnAt = latestTurnAt === null ? fallbackObserved : Math.max(latestTurnAt, fallbackObserved);
+			}
+			if (entry.kind === "pi.user" && !meta.auto_name && !derivedAutoName) {
+				derivedAutoName = deriveAutoNameFromUserContent(
+					(entry.model?.[0] as { content?: unknown } | undefined)?.content,
+				);
 			}
 			const projected = await projectEntryRecord(entry, state, {
 				observedAtMs: fallbackObserved,
@@ -1195,6 +1299,9 @@ export class ConversationDO extends DurableObject<Env> {
 					     last_snapshot_hash = ?,
 					     folded_system_json = ?,
 					     reset_system_after_compaction = ?,
+					     auto_name = COALESCE(auto_name, ?),
+					     last_turn_at = CASE WHEN ? IS NOT NULL THEN MAX(COALESCE(last_turn_at, 0), ?) ELSE last_turn_at END,
+					     meta_dirty = CASE WHEN ? IS NOT NULL THEN 1 ELSE meta_dirty END,
 					     archive_state = CASE WHEN archive_state = 'ok' AND ? > 0 THEN 'pending' ELSE archive_state END
 					 WHERE singleton = 1`,
 					highestProjectedId,
@@ -1202,6 +1309,10 @@ export class ConversationDO extends DurableObject<Env> {
 					state.lastSnapshotHash,
 					JSON.stringify(state.foldedSystem),
 					state.resetAfterCompaction ? 1 : 0,
+					derivedAutoName,
+					latestTurnAt,
+					latestTurnAt,
+					latestTurnAt,
 					newOutboxBytes,
 				);
 			});
@@ -1223,7 +1334,9 @@ export class ConversationDO extends DurableObject<Env> {
 
 		if (cfg.lifecycleState === "sealed") {
 			await this.#ensureDb().transaction(async (tx) => {
-				await tx.run(`UPDATE host_meta SET sealed = 1, next_archive_retry_at = NULL WHERE singleton = 1`);
+				await tx.run(
+					`UPDATE host_meta SET sealed = 1, meta_dirty = 0, next_meta_retry_at = NULL, next_archive_retry_at = NULL WHERE singleton = 1`,
+				);
 			});
 			await this.#readHostMeta();
 			return;
@@ -2000,12 +2113,13 @@ export class ConversationDO extends DurableObject<Env> {
 
 		let usage = null;
 		let inboxCount = 0;
+		let contextUsage: { tokens: number; contextWindow: number; percent: number } | null = null;
 		let status: CloudStatus = meta.exec_paused === 1 ? "paused" : "idle";
 		let lastError = meta.last_error;
 
 		if (this.#openError === undefined) {
 			try {
-				const { harness } = await this.#ensureOpen();
+				const { harness, conversation } = await this.#ensureOpen();
 				usage = (await harness.snapshot(UsageDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) ?? null;
 				const inbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				inboxCount = inbox?.items.length ?? 0;
@@ -2018,6 +2132,21 @@ export class ConversationDO extends DurableObject<Env> {
 					status = live.runFailure.reason === "aborted" ? "interrupted" : "error";
 					lastError = live.runFailure.detail ?? lastError;
 				}
+				const modelMeta = parseModelMeta(meta.model_meta_json);
+				const ctxView = await conversation.context(BACKGROUND_CONTEXT);
+				const tokens =
+					ctxView.messages.length === 0
+						? 0
+						: estimatePromptTokens(estimateActiveContextBytes(ctxView.messages));
+				const contextWindow =
+					modelMeta && Number.isFinite(modelMeta.contextWindow) && modelMeta.contextWindow > 0
+						? modelMeta.contextWindow
+						: 0;
+				const percent =
+					contextWindow > 0
+						? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10)
+						: 0;
+				contextUsage = { tokens, contextWindow, percent };
 			} catch {
 				// Return host_meta status even if Pi open degraded
 			}
@@ -2044,7 +2173,9 @@ export class ConversationDO extends DurableObject<Env> {
 			language: meta.language,
 			tools: parseToolsJson(meta.tools_json),
 			inboxCount,
+			pendingInboxCount: inboxCount,
 			usage,
+			contextUsage,
 			lastError,
 			...(meta.sealed === 1
 				? {
@@ -2109,11 +2240,24 @@ export class ConversationDO extends DurableObject<Env> {
 				return new Response(null, { status: 200, headers: { "cache-control": "no-store" } });
 			}
 
-			const nextCursor =
-				page.hasMore && page.entries.length > 0 ? Number(page.entries.at(-1)!.id) : null;
+			const items = order === "descending" ? [...page.entries].reverse() : page.entries;
+			const nextBeforeEntry =
+				order === "descending" && page.hasMore && page.entries.length > 0
+					? Number(page.entries.at(-1)!.id)
+					: null;
+			const nextAfterEntry =
+				order === "ascending" && page.hasMore && page.entries.length > 0
+					? Number(page.entries.at(-1)!.id)
+					: null;
+			const nextCursor = order === "descending" ? nextBeforeEntry : nextAfterEntry;
 
 			return jsonResponse({
 				conversationId: meta.conversation_id,
+				items,
+				nextBeforeEntry,
+				nextAfterEntry,
+				hasMoreBefore: order === "descending" ? page.hasMore : false,
+				hasMoreAfter: order === "ascending" ? page.hasMore : false,
 				entries: page.entries,
 				hasMore: page.hasMore,
 				nextCursor,
@@ -2208,18 +2352,33 @@ export class ConversationDO extends DurableObject<Env> {
 			return result;
 		});
 
+		const derivedAutoName = !meta.auto_name ? deriveAutoNameFromUserContent(normalized.content) : null;
+		const turnAt = this.#now();
 		await this.#ensureDb().transaction(async (tx) => {
-			await tx.run(`UPDATE host_meta SET meta_dirty = 1 WHERE singleton = 1`);
+			await tx.run(
+				`UPDATE host_meta
+				 SET meta_dirty = 1,
+				     auto_name = COALESCE(auto_name, ?),
+				     last_turn_at = CASE WHEN ? = 0 THEN MAX(COALESCE(last_turn_at, 0), ?) ELSE last_turn_at END
+				 WHERE singleton = 1`,
+				derivedAutoName,
+				admitted.deduplicated ? 1 : 0,
+				turnAt,
+			);
 		});
+		await this.#readHostMeta();
 		await this.#reconcileAlarm().catch(() => {});
 
+		const nextStatus: CloudStatus = admitted.queued ? "queued" : "running";
 		return jsonResponse(
 			{
 				ok: true,
-				submissionId: admitted.submissionId,
+				accepted: true,
+				submissionId: String(admitted.submissionId),
 				requestId: normalized.requestId,
 				deduplicated: admitted.deduplicated,
 				queued: admitted.queued,
+				status: nextStatus,
 			},
 			202,
 		);
@@ -2282,9 +2441,15 @@ export class ConversationDO extends DurableObject<Env> {
 				return errorResponse(409, "compaction_already_pending", "A compaction summary is already pending in inbox");
 			}
 
+			const rawInstructions =
+				typeof body.customInstructions === "string"
+					? body.customInstructions
+					: typeof body.instructions === "string"
+						? body.instructions
+						: undefined;
 			const instructions =
-				typeof body.instructions === "string" && body.instructions.trim()
-					? sanitizeWellFormed(body.instructions.trim().slice(0, 4096))
+				rawInstructions && rawInstructions.trim()
+					? sanitizeWellFormed(rawInstructions.trim().slice(0, 4096))
 					: undefined;
 
 			const taskId = await this.#withPreAdmitAlarm(60_000, async () => {
@@ -2365,6 +2530,14 @@ export class ConversationDO extends DurableObject<Env> {
 				return errorResponse(400, "invalid_query", "Invalid afterEntry parameter");
 			}
 			afterEntry = Number(afterRaw);
+		} else {
+			const lastEventId = request.headers.get("last-event-id")?.trim();
+			if (lastEventId) {
+				const m = /^(?:e_)?(\d+)$/.exec(lastEventId);
+				if (m) {
+					afterEntry = Number(m[1]);
+				}
+			}
 		}
 		if (url.searchParams.has("afterRev")) {
 			return errorResponse(400, "invalid_query", "afterRev is not supported; use afterEntry");

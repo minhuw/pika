@@ -28,7 +28,7 @@ new_sqlite_classes = ["ConversationDO"]
 
 [[services]]
 binding = "PIKA_EDGE"
-service = "pika-edge"
+service = "pika"
 
 [limits]
 cpu_ms = 300000

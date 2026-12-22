@@ -8,6 +8,7 @@ let state = {
 	configResponse: null,
 	configResponses: [],
 	metaResponse: null,
+	metaResponses: [],
 	ingestBatchResponses: [],
 	ingestBatchDefault: null,
 	stageLineResponses: [],
@@ -22,6 +23,7 @@ function resetState() {
 		configResponse: null,
 		configResponses: [],
 		metaResponse: null,
+		metaResponses: [],
 		ingestBatchResponses: [],
 		ingestBatchDefault: null,
 		stageLineResponses: [],
@@ -82,7 +84,8 @@ export default {
 			return makeResponse(next, 200, { ok: true });
 		}
 		if (url.pathname.includes("/__internal/cloud-conv/meta/")) {
-			return makeResponse(state.metaResponse, 200, { ok: true });
+			const next = state.metaResponses.length > 0 ? state.metaResponses.shift() : state.metaResponse;
+			return makeResponse(next, 200, { ok: true, ignored: false });
 		}
 		if (url.pathname.endsWith("/__internal/cloud-conv/ingest/stage-line")) {
 			const next = state.stageLineResponses.length > 0 ? state.stageLineResponses.shift() : state.stageLineDefault;

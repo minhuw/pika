@@ -77,6 +77,10 @@ function parseJsonSafe(text: string): Record<string, unknown> | null {
 function extractErrorCode(body: Record<string, unknown> | null): string {
 	if (!body) return "";
 	if (typeof body.error === "string") return body.error;
+	if (body.error && typeof body.error === "object" && !Array.isArray(body.error)) {
+		const nested = (body.error as { code?: unknown }).code;
+		if (typeof nested === "string") return nested;
+	}
 	if (typeof body.code === "string") return body.code;
 	return "";
 }

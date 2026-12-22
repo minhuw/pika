@@ -178,10 +178,17 @@ export default {
 		const forwardUrl = new URL(`https://conversation-do.internal${doPath}${url.search}`);
 
 		const forwardHeaders = new Headers();
-		const ct = request.headers.get("content-type");
-		if (ct) forwardHeaders.set("content-type", ct);
-		const accept = request.headers.get("accept");
-		if (accept) forwardHeaders.set("accept", accept);
+		for (const name of [
+			"content-type",
+			"accept",
+			"last-event-id",
+			"if-none-match",
+			"idempotency-key",
+			"x-pika-req-id",
+		]) {
+			const val = request.headers.get(name);
+			if (val) forwardHeaders.set(name, val);
+		}
 		forwardHeaders.set("X-Pika-Uid", route.uid);
 		forwardHeaders.set(HEADER_CONV_ID, route.convId);
 		if (verified.scopeExtra) {

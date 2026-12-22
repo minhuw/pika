@@ -3,6 +3,119 @@ import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { type EntryRecord, type InboxItem, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { sha256Hex } from "./auth.ts";
+import { stripCompactionSummaryWrapper } from "./projector.ts";
+
+export interface NormalizedWireEntry extends Omit<EntryRecord, "id"> {
+	id: number;
+	entryId: string;
+	type: "message" | "compaction" | "system" | "custom";
+	role?: string;
+	timestamp?: number;
+	message?: Record<string, unknown>;
+	summary?: string;
+	customType?: string;
+	content?: unknown;
+}
+
+function extractTextFromWireUserContent(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter(
+			(b): b is { type: "text"; text: string } =>
+				Boolean(b) &&
+				typeof b === "object" &&
+				(b as { type?: unknown }).type === "text" &&
+				typeof (b as { text?: unknown }).text === "string",
+		)
+		.map((b) => b.text)
+		.join("\n");
+}
+
+/**
+ * Normalizes a `pi-durable` `EntryRecord` into the canonical wire shape consumed by `apps/web`
+ * while preserving all raw `EntryRecord` fields (`kind`, `model`, `data`, `head`, `edits`, etc.).
+ */
+export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
+	const id = Number(entry.id);
+	const entryId = `e_${id}`;
+	const firstMsg = entry.model?.[0] as
+		| (Record<string, unknown> & { role?: unknown; content?: unknown; timestamp?: unknown })
+		| undefined;
+	const timestamp =
+		typeof firstMsg?.timestamp === "number" && Number.isFinite(firstMsg.timestamp)
+			? firstMsg.timestamp
+			: undefined;
+
+	if (entry.kind === "pi.user" || entry.kind === "pi.assistant" || entry.kind === "pi.tool-result") {
+		const fallbackRole =
+			entry.kind === "pi.user" ? "user" : entry.kind === "pi.assistant" ? "assistant" : "toolResult";
+		const role = typeof firstMsg?.role === "string" ? firstMsg.role : fallbackRole;
+		const message = firstMsg ? { ...firstMsg, role } : { role };
+		return {
+			...entry,
+			id,
+			entryId,
+			type: "message",
+			role,
+			...(timestamp !== undefined ? { timestamp } : {}),
+			message,
+			...(firstMsg?.content !== undefined ? { content: firstMsg.content } : {}),
+		};
+	}
+
+	if (entry.kind === "pi.compaction") {
+		const rawText =
+			firstMsg && firstMsg.role === "user" ? extractTextFromWireUserContent(firstMsg.content) : "";
+		const summary = stripCompactionSummaryWrapper(rawText);
+		return {
+			...entry,
+			id,
+			entryId,
+			type: "compaction",
+			...(timestamp !== undefined ? { timestamp } : {}),
+			summary,
+			content: summary,
+		};
+	}
+
+	if (entry.kind === "pi.system") {
+		const message = firstMsg ? { ...firstMsg, role: "system" } : { role: "system" };
+		return {
+			...entry,
+			id,
+			entryId,
+			type: "system",
+			role: "system",
+			...(timestamp !== undefined ? { timestamp } : {}),
+			message,
+			...(firstMsg?.content !== undefined ? { content: firstMsg.content } : {}),
+		};
+	}
+
+	const customType = entry.kind === "pika.language" ? "language" : entry.kind;
+	const dataObj =
+		entry.data && typeof entry.data === "object" && !Array.isArray(entry.data)
+			? (entry.data as Record<string, unknown>)
+			: undefined;
+	const content =
+		dataObj && dataObj.content !== undefined
+			? dataObj.content
+			: firstMsg?.content !== undefined
+				? firstMsg.content
+				: entry.data;
+
+	return {
+		...entry,
+		id,
+		entryId,
+		type: "custom",
+		role: "custom",
+		customType,
+		...(timestamp !== undefined ? { timestamp } : {}),
+		...(content !== undefined ? { content } : {}),
+	};
+}
 
 export class SchemaSkewError extends Error {
 	readonly storedVersion: number;
@@ -163,7 +276,7 @@ export async function rescueReadEntriesPage(
 		limit: number;
 		maxBytes: number;
 	},
-): Promise<{ entries: EntryRecord[]; hasMore: boolean }> {
+): Promise<{ entries: NormalizedWireEntry[]; hasMore: boolean }> {
 	const schemaVersion = await checkPiSchemaVersionReadOnly(db);
 	if (schemaVersion === 0) return { entries: [], hasMore: false };
 
@@ -210,7 +323,7 @@ export async function rescueReadEntriesPage(
 		`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ${dir}`,
 		...selectedIds,
 	);
-	const entries = rows.map((r) => JSON.parse(r.record) as EntryRecord);
+	const entries = rows.map((r) => normalizeEntryForWire(JSON.parse(r.record) as EntryRecord));
 	return { entries, hasMore };
 }
 
