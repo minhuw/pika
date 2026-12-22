@@ -32,6 +32,7 @@ const SERVICE_TIER_MAP: Record<CloudServiceTier, "default" | "priority" | "flex"
 };
 
 const OPENAI_SERVICE_TIER_APIS = new Set([
+	"openai-completions",
 	"openai-responses",
 	"openai-codex-responses",
 	"azure-openai-responses",

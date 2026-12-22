@@ -7,6 +7,7 @@ import {
 } from "./auth.ts";
 import type { ServiceBindingBudget } from "./limits.ts";
 import { makeOversizedLineStub } from "./projector.ts";
+import { chunkArray } from "./rescue.ts";
 import {
 	DEFAULT_MAX_BATCH_LINES,
 	type Env,
@@ -14,6 +15,7 @@ import {
 	MAX_INLINE_BATCH_JSON_BYTES,
 	MAX_INLINE_BATCH_WIRE_BYTES,
 	MAX_OUTBOX_RECOMPUTE_BYTES,
+	MAX_SQLITE_BIND_PARAMS,
 	type OutboxMetaRow,
 	type OutboxRow,
 	type StagedRefRow,
@@ -92,11 +94,55 @@ const TRANSPORT_400_CODES = new Set([
 	"batch_too_many_streams",
 ]);
 
+/**
+ * Strictly explicit line-attributed pre-commit 400 error codes (RFC-010 P1-03).
+ * Generic `"bad_request"` is explicitly EXCLUDED so request-level or ambiguous 400s
+ * can NEVER bisect and overwrite original archive lines with stubs!
+ */
 const LINE_ATTRIBUTED_400_CODES = new Set([
 	"invalid_staged_line",
 	"invalid_staged_utf8",
-	"bad_request",
+	"invalid_jsonl_line",
 ]);
+
+/**
+ * Checks whether a line-attributed `400` response carries any indication that the server's
+ * stream length disagrees with `expectedOffset` or that the offset may already be committed.
+ */
+function hasAuthoritativeUncommittedProof(
+	body: Record<string, unknown> | null,
+	expectedOffset: number,
+	hadPriorUncertain: boolean,
+): { ok: true } | { ok: false; reason: string } {
+	if (hadPriorUncertain) {
+		return { ok: false, reason: "prior_uncertain_inflight_request" };
+	}
+	if (!body) {
+		return { ok: false, reason: "missing_structured_error_body" };
+	}
+	const details =
+		body.details && typeof body.details === "object" && !Array.isArray(body.details)
+			? (body.details as Record<string, unknown>)
+			: body;
+	if (body.committed === true || details.committed === true) {
+		return { ok: false, reason: "server_reported_committed" };
+	}
+	const reportedOffset =
+		details.committedLength ??
+		details.serverLength ??
+		details.length ??
+		details.offset ??
+		body.committedLength ??
+		body.serverLength ??
+		body.length ??
+		body.offset;
+	if (reportedOffset !== undefined && reportedOffset !== null) {
+		if (typeof reportedOffset !== "number" || !Number.isSafeInteger(reportedOffset) || reportedOffset !== expectedOffset) {
+			return { ok: false, reason: `server_offset_mismatch:${String(reportedOffset)}!=${expectedOffset}` };
+		}
+	}
+	return { ok: true };
+}
 
 /**
  * Verifies exact `(session_id, archive_epoch, acked_offset, flush_gen)` 4-tuple inside a tx
@@ -154,7 +200,12 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		if (metaRows[0]!.byte_offset !== wm.acked_offset) {
 			await cb.db.transaction(async (tx) => {
 				await tx.run(
-					`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET archive_state = 'desynced',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = ?
+					 WHERE singleton = 1`,
 					`outbox_offset_mismatch:${metaRows[0]!.byte_offset}!=${wm.acked_offset}`,
 				);
 			});
@@ -173,11 +224,15 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		}
 
 		const chosenSeqs = chosenMeta.map((r) => r.outbox_seq);
-		const placeholders = chosenSeqs.map(() => "?").join(", ");
-		const loadedRows = await cb.db.all<OutboxRow>(
-			`SELECT outbox_seq, byte_offset, wire_bytes, line_utf8 FROM host_archive_outbox WHERE outbox_seq IN (${placeholders}) ORDER BY outbox_seq ASC`,
-			...chosenSeqs,
-		);
+		const loadedRows: OutboxRow[] = [];
+		for (const seqChunk of chunkArray(chosenSeqs, MAX_SQLITE_BIND_PARAMS)) {
+			const placeholders = seqChunk.map(() => "?").join(", ");
+			const part = await cb.db.all<OutboxRow>(
+				`SELECT outbox_seq, byte_offset, wire_bytes, line_utf8 FROM host_archive_outbox WHERE outbox_seq IN (${placeholders}) ORDER BY outbox_seq ASC`,
+				...seqChunk,
+			);
+			loadedRows.push(...part);
+		}
 		if (loadedRows.length === 0) return { progressed };
 
 		const streamKey = `session:${meta.session_id}`;
@@ -187,6 +242,10 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			ackedOffset: wm.acked_offset,
 			flushGen: meta.flush_gen,
 		};
+		const hadPriorUncertain =
+			meta.uncertain_ingest_offset !== null &&
+			meta.uncertain_ingest_offset !== undefined &&
+			meta.uncertain_ingest_offset === captured.ackedOffset;
 
 		// Decide inline batch vs single-line staging respecting actual JSON <= 2 MiB
 		let batchRows: OutboxRow[] = [];
@@ -259,7 +318,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 						body: canonicalBytes,
 					});
 				} catch {
-					await scheduleArchivePause(cb, captured, 1, null, "stage_line_network_error");
+					await scheduleArchivePause(cb, captured, null, "stage_line_network_error");
 					return { progressed };
 				}
 
@@ -279,6 +338,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 						stageBody,
 						stageResp.headers.get("retry-after"),
 						true,
+						hadPriorUncertain,
 					);
 					if (outcome.retryImmediately) continue;
 					return { progressed, purged: outcome.purged, sealed: outcome.sealed };
@@ -288,7 +348,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				const rawBytes = Number(stageBody?.rawBytes ?? stageBody?.wireBytes ?? canonicalBytes.byteLength);
 				const sha256 = typeof stageBody?.sha256 === "string" ? stageBody.sha256 : expectedSha;
 				if (!stagedKey || sha256 !== expectedSha || rawBytes !== canonicalBytes.byteLength) {
-					await scheduleArchivePause(cb, captured, 1, null, "stage_line_malformed_response");
+					await scheduleArchivePause(cb, captured, null, "stage_line_malformed_response");
 					return { progressed };
 				}
 				staged = { outbox_seq: solo.outbox_seq, sha256, staged_key: stagedKey, raw_bytes: rawBytes };
@@ -329,6 +389,19 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			return { progressed, exhaustedBudget: true };
 		}
 
+		// Record in-flight offset BEFORE sending POST /ingest/batch so even a crash mid-fetch
+		// leaves `uncertain_ingest_offset` set and prevents unsafe single-line stubbing (P1-03).
+		const marked = await cb.db.transaction(async (tx): Promise<boolean> => {
+			const checked = await verifyFourTuple(tx, captured);
+			if (!checked) return false;
+			await tx.run(
+				`UPDATE host_meta SET uncertain_ingest_offset = ? WHERE singleton = 1`,
+				captured.ackedOffset,
+			);
+			return true;
+		});
+		if (!marked) return { progressed };
+
 		const batchRelPath = "/__internal/cloud-conv/ingest/batch";
 		const batchUrl = buildEdgeInternalUrl(cb.env.PIKA_BASE_PATH, meta.uid, batchRelPath);
 		const batchHeaders = await signCloudConvHeaders(cb.env, {
@@ -352,7 +425,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				body: payloadStr,
 			});
 		} catch {
-			await scheduleArchivePause(cb, captured, 1, null, "ingest_batch_network_error");
+			await scheduleArchivePause(cb, captured, null, "ingest_batch_network_error");
 			return { progressed };
 		}
 
@@ -384,7 +457,12 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 					const checked = await verifyFourTuple(tx, captured);
 					if (!checked) return;
 					await tx.run(
-						`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = 'stream_deleted_on_server' WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = 'stream_deleted_on_server'
+						 WHERE singleton = 1`,
 					);
 				});
 				return { progressed };
@@ -404,13 +482,23 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 
 				if (typeof serverLen !== "number" || !Number.isSafeInteger(serverLen) || serverLen < 0) {
 					await tx.run(
-						`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = 'malformed_server_length' WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = 'malformed_server_length'
+						 WHERE singleton = 1`,
 					);
 					return "desynced";
 				}
 				if (serverLen < curWm.acked_offset || serverLen > curWm.next_byte_offset) {
 					await tx.run(
-						`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
 						`server_len_out_of_range:${serverLen}`,
 					);
 					return "desynced";
@@ -418,9 +506,16 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				if (serverLen === curWm.acked_offset) {
 					const nextZero = curMeta.zero_progress_count + 1;
 					const nextState = nextZero >= 8 ? "desynced" : "paused";
-					const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextZero);
+					const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextZero - 1);
 					await tx.run(
-						`UPDATE host_meta SET zero_progress_count = ?, archive_state = ?, meta_dirty = 1, next_archive_retry_at = ?, last_error = 'zero_progress' WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET zero_progress_count = ?,
+						     archive_state = ?,
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     next_archive_retry_at = ?,
+						     last_error = 'zero_progress'
+						 WHERE singleton = 1`,
 						nextZero,
 						nextState,
 						retryAt,
@@ -438,7 +533,12 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 
 				if (!matchesRowEnd) {
 					await tx.run(
-						`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
 						`mid_line_server_len:${serverLen}`,
 					);
 					return "desynced";
@@ -476,11 +576,15 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 					     transport_400_count = 0,
 					     same_500_count = 0,
 					     last_500_offset = NULL,
+					     archive_retry_attempts = 0,
+					     uncertain_ingest_offset = NULL,
+					     projection_blocked_until_ack = 0,
 					     ok_batches_since_halve = ?,
 					     current_max_batch_lines = ?,
 					     next_archive_retry_at = NULL,
 					     archive_state = ?,
 					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
 					     last_error = NULL
 					 WHERE singleton = 1`,
 					nextOkBatches,
@@ -507,6 +611,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			respBody,
 			resp.headers.get("retry-after"),
 			useStaged,
+			hadPriorUncertain,
 		);
 		if (outcome.progressed) progressed = true;
 		if (outcome.retryImmediately) continue;
@@ -530,7 +635,9 @@ async function handle410(
 			`UPDATE host_meta
 			 SET archive_state = 'paused',
 			     meta_dirty = 1,
+			     meta_dirty_gen = meta_dirty_gen + 1,
 			     next_archive_retry_at = ?,
+			     archive_retry_attempts = archive_retry_attempts + 1,
 			     last_error = '410_identity_mismatch'
 			 WHERE singleton = 1`,
 			cb.now() + BACKOFF_MAX_MS,
@@ -542,21 +649,24 @@ async function handle410(
 async function scheduleArchivePause(
 	cb: OutboxFlushCallbacks,
 	captured: { sessionId: string; epoch: number; ackedOffset: number; flushGen: number },
-	attempt: number,
 	retryAfter: string | null,
 	reason: string,
 ): Promise<void> {
-	const delay = computeBackoffMs(attempt, retryAfter);
 	await cb.db.transaction(async (tx) => {
 		const checked = await verifyFourTuple(tx, captured);
 		if (!checked) return;
+		const curAttempts = checked.meta.archive_retry_attempts ?? 0;
+		const delay = computeBackoffMs(curAttempts, retryAfter);
 		await tx.run(
 			`UPDATE host_meta
 			 SET archive_state = 'paused',
 			     meta_dirty = 1,
+			     meta_dirty_gen = meta_dirty_gen + 1,
+			     archive_retry_attempts = ?,
 			     next_archive_retry_at = ?,
 			     last_error = ?
 			 WHERE singleton = 1`,
+			curAttempts + 1,
 			cb.now() + delay,
 			reason.slice(0, 256),
 		);
@@ -572,17 +682,23 @@ async function handleFlushFailure(
 	body: Record<string, unknown> | null,
 	retryAfter: string | null,
 	wasStaged: boolean,
+	hadPriorUncertain: boolean,
 ): Promise<{ retryImmediately: boolean; progressed?: boolean; purged?: boolean; sealed?: boolean }> {
 	const code = extractErrorCode(body);
 
-	// 400 handling (selective stubbing vs never stubbing transport/envelope 400s!)
+	// 400 handling (strict line-attributed proof vs never stubbing transport/generic/ambiguous 400s; P1-03)
 	if (status === 400) {
 		if (code === "unsupported_protocol_version") {
 			await cb.db.transaction(async (tx) => {
 				const checked = await verifyFourTuple(tx, captured);
 				if (!checked) return;
 				await tx.run(
-					`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = 'unsupported_protocol_version' WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET archive_state = 'desynced',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = 'unsupported_protocol_version'
+					 WHERE singleton = 1`,
 				);
 			});
 			return { retryImmediately: false };
@@ -594,9 +710,17 @@ async function handleFlushFailure(
 				if (!checked) return;
 				const nextCount = checked.meta.transport_400_count + 1;
 				const nextState = nextCount >= 8 ? "desynced" : "paused";
-				const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextCount);
+				const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextCount - 1);
 				await tx.run(
-					`UPDATE host_meta SET transport_400_count = ?, archive_state = ?, meta_dirty = 1, next_archive_retry_at = ?, last_error = ? WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET transport_400_count = ?,
+					     archive_retry_attempts = archive_retry_attempts + 1,
+					     archive_state = ?,
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     next_archive_retry_at = ?,
+					     last_error = ?
+					 WHERE singleton = 1`,
 					nextCount,
 					nextState,
 					retryAt,
@@ -607,13 +731,35 @@ async function handleFlushFailure(
 		}
 
 		if (LINE_ATTRIBUTED_400_CODES.has(code)) {
+			const proof = hasAuthoritativeUncommittedProof(body, captured.ackedOffset, hadPriorUncertain);
+			if (!proof.ok) {
+				await cb.db.transaction(async (tx) => {
+					const checked = await verifyFourTuple(tx, captured);
+					if (!checked) return;
+					await tx.run(
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
+						`line_400_unproven:${code}:${proof.reason}`.slice(0, 256),
+					);
+				});
+				return { retryImmediately: false };
+			}
+
 			if (batchRows.length > 1) {
 				const half = Math.max(1, Math.floor(batchRows.length / 2));
 				await cb.db.transaction(async (tx) => {
 					const checked = await verifyFourTuple(tx, captured);
 					if (!checked) return;
 					await tx.run(
-						`UPDATE host_meta SET current_max_batch_lines = ?, ok_batches_since_halve = 0 WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET current_max_batch_lines = ?,
+						     ok_batches_since_halve = 0,
+						     uncertain_ingest_offset = NULL
+						 WHERE singleton = 1`,
 						half,
 					);
 				});
@@ -627,7 +773,12 @@ async function handleFlushFailure(
 				if (!checked) return "discarded";
 				if (checked.wm.outbox_bytes > MAX_OUTBOX_RECOMPUTE_BYTES) {
 					await tx.run(
-						`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
 						`line_400_outbox_too_large:${code}`,
 					);
 					return "desynced";
@@ -669,12 +820,38 @@ async function handleFlushFailure(
 					newOutboxBytes,
 				);
 				await tx.run(
-					`UPDATE host_meta SET flush_gen = flush_gen + 1, next_archive_retry_at = NULL WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET flush_gen = flush_gen + 1,
+					     uncertain_ingest_offset = NULL,
+					     archive_retry_attempts = 0,
+					     projection_blocked_until_ack = CASE WHEN ? < ? THEN 0 ELSE projection_blocked_until_ack END,
+					     next_archive_retry_at = NULL
+					 WHERE singleton = 1`,
+					newOutboxBytes,
+					checked.wm.outbox_bytes,
 				);
 				return "stubbed";
 			});
 			return { retryImmediately: stubResult === "stubbed", progressed: stubResult === "stubbed" };
 		}
+
+		// Unknown / generic 400 (including `"bad_request"`): NEVER stub! Preserve original line intact and
+		// escalate to `desynced` + `meta_dirty = 1` (or backoff if transient) without overwriting outbox!
+		await cb.db.transaction(async (tx) => {
+			const checked = await verifyFourTuple(tx, captured);
+			if (!checked) return;
+			await tx.run(
+				`UPDATE host_meta
+				 SET archive_state = 'desynced',
+				     meta_dirty = 1,
+				     meta_dirty_gen = meta_dirty_gen + 1,
+				     next_archive_retry_at = NULL,
+				     last_error = ?
+				 WHERE singleton = 1`,
+				`unknown_400:${code || "bad_request"}`,
+			);
+		});
+		return { retryImmediately: false };
 	}
 
 	// `404 staged_line_not_found`
@@ -687,13 +864,24 @@ async function handleFlushFailure(
 			}
 			const nextRetries = checked.meta.stage_retry_count + 1;
 			if (nextRetries <= 3) {
-				await tx.run(`UPDATE host_meta SET stage_retry_count = ? WHERE singleton = 1`, nextRetries);
+				await tx.run(
+					`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
+					nextRetries,
+				);
 				return true;
 			}
 			await tx.run(
-				`UPDATE host_meta SET stage_retry_count = ?, archive_state = 'paused', meta_dirty = 1, next_archive_retry_at = ?, last_error = 'staged_line_not_found' WHERE singleton = 1`,
+				`UPDATE host_meta
+				 SET stage_retry_count = ?,
+				     archive_retry_attempts = archive_retry_attempts + 1,
+				     archive_state = 'paused',
+				     meta_dirty = 1,
+				     meta_dirty_gen = meta_dirty_gen + 1,
+				     next_archive_retry_at = ?,
+				     last_error = 'staged_line_not_found'
+				 WHERE singleton = 1`,
 				nextRetries,
-				cb.now() + computeBackoffMs(nextRetries),
+				cb.now() + computeBackoffMs(checked.meta.archive_retry_attempts ?? 0),
 			);
 			return false;
 		});
@@ -708,13 +896,24 @@ async function handleFlushFailure(
 				if (!checked) return false;
 				const next = checked.meta.reprepare_attempts + 1;
 				if (next <= 8) {
-					await tx.run(`UPDATE host_meta SET reprepare_attempts = ? WHERE singleton = 1`, next);
+					await tx.run(
+						`UPDATE host_meta SET reprepare_attempts = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
+						next,
+					);
 					return true;
 				}
 				await tx.run(
-					`UPDATE host_meta SET reprepare_attempts = ?, archive_state = 'paused', meta_dirty = 1, next_archive_retry_at = ?, last_error = 'reprepare_exhausted' WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET reprepare_attempts = ?,
+					     archive_retry_attempts = archive_retry_attempts + 1,
+					     archive_state = 'paused',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     next_archive_retry_at = ?,
+					     last_error = 'reprepare_exhausted'
+					 WHERE singleton = 1`,
 					next,
-					cb.now() + computeBackoffMs(next),
+					cb.now() + computeBackoffMs(checked.meta.archive_retry_attempts ?? 0),
 				);
 				return false;
 			});
@@ -730,11 +929,20 @@ async function handleFlushFailure(
 				}
 				const next = checked.meta.stage_retry_count + 1;
 				if (next <= 3) {
-					await tx.run(`UPDATE host_meta SET stage_retry_count = ? WHERE singleton = 1`, next);
+					await tx.run(
+						`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
+						next,
+					);
 					return true;
 				}
 				await tx.run(
-					`UPDATE host_meta SET stage_retry_count = ?, archive_state = 'desynced', meta_dirty = 1, last_error = 'staged_line_mismatch' WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET stage_retry_count = ?,
+					     archive_state = 'desynced',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = 'staged_line_mismatch'
+					 WHERE singleton = 1`,
 					next,
 				);
 				return false;
@@ -754,7 +962,7 @@ async function handleFlushFailure(
 					return { retryImmediately: false, progressed: true };
 				}
 			}
-			await scheduleArchivePause(cb, captured, 1, retryAfter, "stale_archive_epoch");
+			await scheduleArchivePause(cb, captured, retryAfter, "stale_archive_epoch");
 			return { retryImmediately: false };
 		}
 
@@ -792,9 +1000,13 @@ async function handleFlushFailure(
 						     zero_progress_count = 0,
 						     reprepare_attempts = 0,
 						     stage_retry_count = 0,
+						     archive_retry_attempts = 0,
+						     uncertain_ingest_offset = NULL,
+						     projection_blocked_until_ack = 0,
 						     next_archive_retry_at = NULL,
 						     archive_state = 'pending',
 						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
 						     last_error = NULL
 						 WHERE singleton = 1`,
 					);
@@ -805,7 +1017,12 @@ async function handleFlushFailure(
 				const checked = await verifyFourTuple(tx, captured);
 				if (!checked) return;
 				await tx.run(
-					`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET archive_state = 'desynced',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = ?
+					 WHERE singleton = 1`,
 					`gap:${gapKey}:${String(gapLen)}`,
 				);
 			});
@@ -817,7 +1034,12 @@ async function handleFlushFailure(
 				const checked = await verifyFourTuple(tx, captured);
 				if (!checked) return;
 				await tx.run(
-					`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET archive_state = 'desynced',
+					     meta_dirty = 1,
+					     meta_dirty_gen = meta_dirty_gen + 1,
+					     last_error = ?
+					 WHERE singleton = 1`,
 					code,
 				);
 			});
@@ -833,7 +1055,11 @@ async function handleFlushFailure(
 				const checked = await verifyFourTuple(tx, captured);
 				if (!checked) return;
 				await tx.run(
-					`UPDATE host_meta SET current_max_batch_lines = ?, ok_batches_since_halve = 0 WHERE singleton = 1`,
+					`UPDATE host_meta
+					 SET current_max_batch_lines = ?,
+					     ok_batches_since_halve = 0,
+					     uncertain_ingest_offset = NULL
+					 WHERE singleton = 1`,
 					half,
 				);
 			});
@@ -843,7 +1069,12 @@ async function handleFlushFailure(
 			const checked = await verifyFourTuple(tx, captured);
 			if (!checked) return;
 			await tx.run(
-				`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = 'solo_line_413' WHERE singleton = 1`,
+				`UPDATE host_meta
+				 SET archive_state = 'desynced',
+				     meta_dirty = 1,
+				     meta_dirty_gen = meta_dirty_gen + 1,
+				     last_error = 'solo_line_413'
+				 WHERE singleton = 1`,
 			);
 		});
 		return { retryImmediately: false };
@@ -851,7 +1082,7 @@ async function handleFlushFailure(
 
 	// Transient `401`/`404 not_found`/`429`/`502`/`503`/`504`
 	if (status === 401 || status === 404 || status === 429 || status === 502 || status === 503 || status === 504) {
-		await scheduleArchivePause(cb, captured, 1, retryAfter, `http_${status}:${code || "transient"}`);
+		await scheduleArchivePause(cb, captured, retryAfter, `http_${status}:${code || "transient"}`);
 		return { retryImmediately: false };
 	}
 
@@ -861,7 +1092,12 @@ async function handleFlushFailure(
 			const checked = await verifyFourTuple(tx, captured);
 			if (!checked) return;
 			await tx.run(
-				`UPDATE host_meta SET archive_state = 'desynced', meta_dirty = 1, last_error = ? WHERE singleton = 1`,
+				`UPDATE host_meta
+				 SET archive_state = 'desynced',
+				     meta_dirty = 1,
+				     meta_dirty_gen = meta_dirty_gen + 1,
+				     last_error = ?
+				 WHERE singleton = 1`,
 				`http_403:${code || "forbidden"}`,
 			);
 		});
@@ -876,13 +1112,15 @@ async function handleFlushFailure(
 			const sameOff = checked.meta.last_500_offset === captured.ackedOffset;
 			const nextCount = sameOff ? checked.meta.same_500_count + 1 : 1;
 			const nextState = nextCount >= 8 ? "desynced" : "paused";
-			const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextCount, retryAfter);
+			const retryAt = nextState === "desynced" ? null : cb.now() + computeBackoffMs(nextCount - 1, retryAfter);
 			await tx.run(
 				`UPDATE host_meta
 				 SET same_500_count = ?,
 				     last_500_offset = ?,
+				     archive_retry_attempts = archive_retry_attempts + 1,
 				     archive_state = ?,
 				     meta_dirty = 1,
+				     meta_dirty_gen = meta_dirty_gen + 1,
 				     next_archive_retry_at = ?,
 				     last_error = ?
 				 WHERE singleton = 1`,
@@ -897,6 +1135,6 @@ async function handleFlushFailure(
 	}
 
 	// Default fallback for any other status
-	await scheduleArchivePause(cb, captured, 1, retryAfter, `http_${status}:${code || "unexpected"}`);
+	await scheduleArchivePause(cb, captured, retryAfter, `http_${status}:${code || "unexpected"}`);
 	return { retryImmediately: false };
 }

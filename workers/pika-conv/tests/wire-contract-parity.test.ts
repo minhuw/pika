@@ -207,9 +207,11 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			role: "user",
 			timestamp: 1_700_000_001_000,
 			message: { role: "user", content: "hello", timestamp: 1_700_000_001_000 },
-			content: "hello",
 			kind: "pi.user",
 		});
+		// P1-06: no duplicate raw `model` or duplicate top-level `content` on normalized message entries
+		expect((userNorm as unknown as Record<string, unknown>).model).toBeUndefined();
+		expect(userNorm.content).toBeUndefined();
 
 		const compNorm = normalizeEntryForWire({
 			id: 4 as EntryId,
@@ -229,9 +231,9 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			entryId: "e_4",
 			type: "compaction",
 			summary: "Summary text",
-			content: "Summary text",
 			kind: "pi.compaction",
 		});
+		expect((compNorm as unknown as Record<string, unknown>).model).toBeUndefined();
 
 		const langNorm = normalizeEntryForWire({
 			id: 5 as EntryId,
@@ -248,10 +250,11 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 			customType: "language",
 			content: "Respond in French",
 			kind: "pika.language",
-			data: { content: "Respond in French", display: false },
+			data: { display: false },
 		});
-		// Must NOT leak role:"user" via `message` on hidden custom language entry!
+		// Must NOT leak role:"user" via `message` or duplicate `content` inside `data` on hidden custom language entry!
 		expect(langNorm.message).toBeUndefined();
+		expect((langNorm.data as Record<string, unknown> | undefined)?.content).toBeUndefined();
 	});
 
 	it("accepts Web POST /messages { message, delivery, images }, returns { accepted, submissionId: string, status }, and exposes pendingInboxCount & contextUsage in GET /status (P0 #1, P0 #6)", async () => {
@@ -371,12 +374,12 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		expect(finalStatus.contextUsage.contextWindow).toBe(200_000);
 		expect(finalStatus.contextUsage.percent).toBeGreaterThanOrEqual(0);
 
-		// Verify GET /messages returns BOTH Web pagination envelope AND legacy fields + normalized entries (P0 #2)
+		// Verify GET /messages returns canonical Web pagination envelope WITHOUT duplicating `entries` (P0 #2 & P1-06)
 		const page1Resp = await signedFetch(uid, convId, "GET", "/messages", { query: "limit=2" });
 		expect(page1Resp.status).toBe(200);
 		const page1 = (await page1Resp.json()) as {
 			items: Array<{ id: number; entryId: string; type: string; role?: string; message?: Record<string, unknown>; kind: string }>;
-			entries: Array<{ id: number; entryId: string; type: string; kind: string }>;
+			entries?: unknown;
 			nextBeforeEntry: number | null;
 			nextAfterEntry: number | null;
 			hasMoreBefore: boolean;
@@ -387,10 +390,9 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		};
 		expect(page1.order).toBe("descending");
 		expect(page1.items).toHaveLength(2);
-		expect(page1.entries).toHaveLength(2);
-		// items is chronological ascending, entries matches order (descending)
+		expect(page1.entries).toBeUndefined();
+		// items is chronological ascending
 		expect(page1.items[0]!.id).toBeLessThan(page1.items[1]!.id);
-		expect(page1.entries[0]!.id).toBeGreaterThan(page1.entries[1]!.id);
 		expect(page1.hasMoreBefore).toBe(true);
 		expect(page1.hasMoreAfter).toBe(false);
 		expect(page1.nextBeforeEntry).toBe(page1.items[0]!.id);
@@ -526,8 +528,14 @@ describe("RFC-010 Cross-Layer Wire Contract Parity (Web <-> Edge <-> Conv)", () 
 		);
 		expect(midSseResp.status).toBe(200);
 		const midReader = midSseResp.body!.getReader();
-		const firstChunk = await midReader.read();
-		const midSnapshotText = new TextDecoder().decode(firstChunk.value ?? new Uint8Array());
+		const midDec = new TextDecoder();
+		let midSnapshotText = "";
+		while (!midSnapshotText.includes("\n\n")) {
+			const chunk = await midReader.read();
+			if (chunk.done) break;
+			if (chunk.value) midSnapshotText += midDec.decode(chunk.value, { stream: true });
+		}
+		midSnapshotText += midDec.decode();
 		midAbort.abort();
 		await midReader.cancel().catch(() => {});
 		const midFrames = parseSseFrames(midSnapshotText);

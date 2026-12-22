@@ -564,10 +564,14 @@ describe("ConversationDO Admission, contextWindow, Images, Recovery, and Alarm S
 		});
 		expect(bothCursors.status).toBe(400);
 
-		// Paginated ascending read via afterEntry=0
+		// Paginated ascending read via afterEntry=0 (P1-06: canonical `items`, no duplicate `entries`)
 		const page = await signedConvFetch(uid, convId, "GET", "/messages", { query: "afterEntry=0&limit=50" });
 		expect(page.status).toBe(200);
-		const pageJson = (await page.json()) as { entries: Array<{ kind: string; data?: { display?: boolean } }> };
-		expect(pageJson.entries.some((e) => e.kind === "pika.language" && e.data?.display === false)).toBe(true);
+		const pageJson = (await page.json()) as {
+			items: Array<{ kind: string; data?: { display?: boolean } }>;
+			entries?: unknown;
+		};
+		expect(pageJson.entries).toBeUndefined();
+		expect(pageJson.items.some((e) => e.kind === "pika.language" && e.data?.display === false)).toBe(true);
 	});
 });

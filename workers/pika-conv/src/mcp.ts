@@ -205,24 +205,75 @@ async function parseSseJsonRpcResponse(
 	throw new Error(`MCP SSE stream ended without JSON-RPC response for id ${expectedId}`);
 }
 
+/**
+ * Measures the exact UTF-8 byte length of a JSON-serialized Pi tool result carrying `text`
+ * (using the worst-case `"isError":false` envelope so both error and non-error results fit).
+ */
+export function measureToolResultJsonBytes(text: string): number {
+	return utf8ByteLength(JSON.stringify({ isError: false, output: [{ type: "text", text }] }));
+}
+
+/**
+ * Truncates `text` so that the final JSON-encoded tool result (`JSON.stringify({ isError, output })`)
+ * is guaranteed to fit within `maxBytes` UTF-8 bytes even under worst-case JSON escaping (e.g., 150k
+ * backslashes or control characters; RFC-010 P2-04).
+ */
+export function clampTextForToolResultJson(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES): string {
+	const cleanText = sanitizeWellFormed(text);
+	if (measureToolResultJsonBytes(cleanText) <= maxBytes) {
+		return cleanText;
+	}
+	const marker = "\n...[truncated]";
+	let lo = 0;
+	let hi = cleanText.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		let slice = cleanText.slice(0, mid);
+		if (slice.length > 0) {
+			const lastCode = slice.charCodeAt(slice.length - 1);
+			if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+				slice = slice.slice(0, -1);
+			}
+		}
+		if (measureToolResultJsonBytes(`${slice}${marker}`) <= maxBytes) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	let cut = cleanText.slice(0, lo);
+	if (cut.length > 0) {
+		const lastCode = cut.charCodeAt(cut.length - 1);
+		if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+			cut = cut.slice(0, -1);
+		}
+	}
+	return `${cut}${marker}`;
+}
+
 export function frameUntrustedExternalOutput(sourceLabel: string, text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES): string {
 	const safeSource = sanitizeWellFormed(sourceLabel).replace(/[^a-zA-Z0-9._:-]/g, "_").slice(0, 64);
 	const openTag = `<untrusted_external_tool_output source="${safeSource}">\n`;
 	const closeTag = `\n</untrusted_external_tool_output>`;
 	const cleanText = sanitizeWellFormed(text);
 	const full = `${openTag}${cleanText}${closeTag}`;
-	if (utf8ByteLength(full) <= maxBytes) {
+	if (measureToolResultJsonBytes(full) <= maxBytes) {
 		return full;
 	}
 	const marker = "\n...[truncated]";
-	const overhead = utf8ByteLength(openTag) + utf8ByteLength(closeTag) + utf8ByteLength(marker);
-	const textBudget = Math.max(0, maxBytes - overhead);
-	// Binary search UTF-8 slice boundary cleanly without splitting surrogate pairs
+	// Binary search slice boundary against actual JSON-encoded UTF-8 byte size without splitting surrogate pairs
 	let lo = 0;
 	let hi = cleanText.length;
 	while (lo < hi) {
 		const mid = Math.ceil((lo + hi) / 2);
-		if (utf8ByteLength(cleanText.slice(0, mid)) <= textBudget) {
+		let slice = cleanText.slice(0, mid);
+		if (slice.length > 0) {
+			const lastCode = slice.charCodeAt(slice.length - 1);
+			if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+				slice = slice.slice(0, -1);
+			}
+		}
+		if (measureToolResultJsonBytes(`${openTag}${slice}${marker}${closeTag}`) <= maxBytes) {
 			lo = mid;
 		} else {
 			hi = mid - 1;

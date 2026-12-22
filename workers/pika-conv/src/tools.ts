@@ -9,9 +9,9 @@ import {
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
-import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import { buildEdgeInternalUrl, signCloudConvHeaders } from "./auth.ts";
 import type { ServiceBindingBudget } from "./limits.ts";
-import { MAGPIE_WEB_ALLOWED_TOOLS, StreamableHttpMcpClient } from "./mcp.ts";
+import { clampTextForToolResultJson, MAGPIE_WEB_ALLOWED_TOOLS, StreamableHttpMcpClient } from "./mcp.ts";
 import {
 	type CloudConversationTools,
 	type CloudDataAccessMode,
@@ -48,22 +48,7 @@ export interface CloudToolHost {
 const MEMORY_FORBIDDEN_FIELDS = ["scopeKey", "projectName", "id", "tier", "scope", "action"] as const;
 
 function clampToolText(text: string, maxBytes = MAX_TOOL_OUTPUT_BYTES): string {
-	if (utf8ByteLength(text) <= maxBytes) return text;
-	const suffix = "\n...[truncated]";
-	const budget = Math.max(0, maxBytes - utf8ByteLength(suffix));
-	let lo = 0;
-	let hi = text.length;
-	while (lo < hi) {
-		const mid = Math.ceil((lo + hi) / 2);
-		if (utf8ByteLength(text.slice(0, mid)) <= budget) lo = mid;
-		else hi = mid - 1;
-	}
-	let cut = text.slice(0, lo);
-	if (cut.length > 0) {
-		const code = cut.charCodeAt(cut.length - 1);
-		if (code >= 0xd800 && code <= 0xdbff) cut = cut.slice(0, -1);
-	}
-	return `${cut}${suffix}`;
+	return clampTextForToolResultJson(text, maxBytes);
 }
 
 export function createCloudMemoryReadTool(host: CloudToolHost): ToolRegistration<any, any, any> {
@@ -340,7 +325,7 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 			required: ["serverId", "toolName"],
 			additionalProperties: false,
 		},
-		replay: "safe",
+		replay: "unsafe",
 		executionMode: "sequential",
 		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
 		async execute(args: JsonObject, _api, context) {

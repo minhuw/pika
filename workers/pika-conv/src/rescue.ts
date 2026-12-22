@@ -2,19 +2,43 @@ import { apply, type Op } from "@earendil-works/chord/delta";
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
 import { type EntryRecord, type InboxItem, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
-import { sha256Hex } from "./auth.ts";
+import { utf8ByteLength } from "./auth.ts";
 import { stripCompactionSummaryWrapper } from "./projector.ts";
+import { IncrementalSha256 } from "./sha256.ts";
+import {
+	type AdmissionEntry,
+	EXPORT_PAGE_MAX_BYTES,
+	MAX_SQLITE_BIND_PARAMS,
+} from "./types.ts";
 
-export interface NormalizedWireEntry extends Omit<EntryRecord, "id"> {
+const textEncoder = new TextEncoder();
+
+export interface NormalizedWireEntry {
 	id: number;
 	entryId: string;
+	conversationId: EntryRecord["conversationId"];
+	kind: string;
 	type: "message" | "compaction" | "system" | "custom";
 	role?: string;
 	timestamp?: number;
+	head?: EntryRecord["head"];
+	edits?: EntryRecord["edits"];
 	message?: Record<string, unknown>;
 	summary?: string;
 	customType?: string;
 	content?: unknown;
+	data?: unknown;
+	truncated?: boolean;
+}
+
+/** Splits an array into chunks of at most `chunkSize` (default `<= 90` SQLite bind params; P1-05). */
+export function chunkArray<T>(items: readonly T[], chunkSize = MAX_SQLITE_BIND_PARAMS): T[][] {
+	const safeSize = Math.max(1, Math.min(MAX_SQLITE_BIND_PARAMS, Math.trunc(chunkSize)));
+	const chunks: T[][] = [];
+	for (let i = 0; i < items.length; i += safeSize) {
+		chunks.push(items.slice(i, i + safeSize));
+	}
+	return chunks;
 }
 
 function extractTextFromWireUserContent(content: unknown): string {
@@ -33,8 +57,9 @@ function extractTextFromWireUserContent(content: unknown): string {
 }
 
 /**
- * Normalizes a `pi-durable` `EntryRecord` into the canonical wire shape consumed by `apps/web`
- * while preserving all raw `EntryRecord` fields (`kind`, `model`, `data`, `head`, `edits`, etc.).
+ * Normalizes a `pi-durable` `EntryRecord` into the canonical lightweight wire shape consumed
+ * by `apps/web` WITHOUT duplicating heavy raw `model` / `data` payloads once mapped into
+ * `message` / `summary` / `content` (RFC-010 P1-06).
  */
 export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
 	const id = Number(entry.id);
@@ -46,6 +71,15 @@ export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
 		typeof firstMsg?.timestamp === "number" && Number.isFinite(firstMsg.timestamp)
 			? firstMsg.timestamp
 			: undefined;
+	const baseMeta = {
+		id,
+		entryId,
+		conversationId: entry.conversationId,
+		kind: entry.kind,
+		...(entry.head !== undefined ? { head: entry.head } : {}),
+		...(entry.edits !== undefined ? { edits: entry.edits } : {}),
+		...(timestamp !== undefined ? { timestamp } : {}),
+	};
 
 	if (entry.kind === "pi.user" || entry.kind === "pi.assistant" || entry.kind === "pi.tool-result") {
 		const fallbackRole =
@@ -53,14 +87,10 @@ export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
 		const role = typeof firstMsg?.role === "string" ? firstMsg.role : fallbackRole;
 		const message = firstMsg ? { ...firstMsg, role } : { role };
 		return {
-			...entry,
-			id,
-			entryId,
+			...baseMeta,
 			type: "message",
 			role,
-			...(timestamp !== undefined ? { timestamp } : {}),
 			message,
-			...(firstMsg?.content !== undefined ? { content: firstMsg.content } : {}),
 		};
 	}
 
@@ -69,27 +99,19 @@ export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
 			firstMsg && firstMsg.role === "user" ? extractTextFromWireUserContent(firstMsg.content) : "";
 		const summary = stripCompactionSummaryWrapper(rawText);
 		return {
-			...entry,
-			id,
-			entryId,
+			...baseMeta,
 			type: "compaction",
-			...(timestamp !== undefined ? { timestamp } : {}),
 			summary,
-			content: summary,
 		};
 	}
 
 	if (entry.kind === "pi.system") {
 		const message = firstMsg ? { ...firstMsg, role: "system" } : { role: "system" };
 		return {
-			...entry,
-			id,
-			entryId,
+			...baseMeta,
 			type: "system",
 			role: "system",
-			...(timestamp !== undefined ? { timestamp } : {}),
 			message,
-			...(firstMsg?.content !== undefined ? { content: firstMsg.content } : {}),
 		};
 	}
 
@@ -105,15 +127,26 @@ export function normalizeEntryForWire(entry: EntryRecord): NormalizedWireEntry {
 				? firstMsg.content
 				: entry.data;
 
+	// Retain lightweight non-content metadata (e.g., `display: false` on `pika.language`) without duplicating `content`
+	let lightData: Record<string, unknown> | undefined;
+	if (dataObj) {
+		const rest: Record<string, unknown> = {};
+		let hasKeys = false;
+		for (const [k, v] of Object.entries(dataObj)) {
+			if (k === "content") continue;
+			rest[k] = v;
+			hasKeys = true;
+		}
+		if (hasKeys) lightData = rest;
+	}
+
 	return {
-		...entry,
-		id,
-		entryId,
+		...baseMeta,
 		type: "custom",
 		role: "custom",
 		customType,
-		...(timestamp !== undefined ? { timestamp } : {}),
 		...(content !== undefined ? { content } : {}),
+		...(lightData !== undefined ? { data: lightData } : {}),
 	};
 }
 
@@ -137,6 +170,17 @@ export interface RescueInboxResult {
 	reason?: string;
 }
 
+export interface CanonicalExportManifest {
+	sealedEntryId: number;
+	sealedEntryCount: number;
+	sealedInboxCount: number;
+	sealedSha256: string;
+	totalBytes: number;
+	incomplete: boolean;
+	incompleteReason?: string;
+	inboxItems: readonly InboxItem[];
+}
+
 export interface ExportBundleResult {
 	ndjson: string;
 	sealedEntryId: number;
@@ -145,6 +189,39 @@ export interface ExportBundleResult {
 	sealedSha256: string;
 	incomplete: boolean;
 	incompleteReason?: string;
+}
+
+export interface ReconciliationResult {
+	ok: boolean;
+	checkedCount: number;
+	missingSubmissionIds: number[];
+	reason?: string;
+}
+
+/**
+ * Shared canonical NDJSON line encoder for a committed `pi_entry` (used by BOTH streaming
+ * `seal` manifest computation and streaming `GET /export` so two encoders can never diverge).
+ */
+export function encodeCanonicalExportEntryLine(entry: EntryRecord): string {
+	return `${JSON.stringify({ type: "pi_entry", entry })}\n`;
+}
+
+/**
+ * Shared canonical NDJSON line encoder for a queued `cloud_pending_inbox` trailer.
+ */
+export function encodeCanonicalExportInboxLine(item: InboxItem): string {
+	return `${JSON.stringify({
+		type: "cloud_pending_inbox",
+		submissionId: item.id,
+		mode: item.mode,
+		...(item.mode === "write"
+			? { entry: item.entry }
+			: {
+					content: item.content,
+					...(item.entry !== undefined ? { entry: item.entry } : {}),
+					...(item.onAbort !== undefined ? { onAbort: item.onAbort } : {}),
+				}),
+	})}\n`;
 }
 
 /**
@@ -264,7 +341,9 @@ export async function rescueReadInbox(
 }
 
 /**
- * Read-only paged `pi_entries` loader that never runs migrations or writes to SQLite.
+ * Read-only paged `pi_entries` loader that never runs migrations or writes to SQLite,
+ * pre-selecting by true UTF-8 byte length (`length(CAST(record AS BLOB))`) and strictly
+ * chunking `IN (...)` queries to `<= 90` bind parameters (RFC-010 P1-05 & P1-06).
  */
 export async function rescueReadEntriesPage(
 	db: SqliteDatabase,
@@ -295,7 +374,7 @@ export async function rescueReadEntriesPage(
 	const dir = opts.order === "ascending" ? "ASC" : "DESC";
 
 	const metaRows = await db.all<{ id: number; byte_len: number }>(
-		`SELECT id, length(record) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
+		`SELECT id, length(CAST(record AS BLOB)) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
 		...params,
 	);
 
@@ -318,31 +397,246 @@ export async function rescueReadEntriesPage(
 
 	if (selectedIds.length === 0) return { entries: [], hasMore: false };
 
-	const placeholders = selectedIds.map(() => "?").join(", ");
-	const rows = await db.all<{ id: number; record: string }>(
-		`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ${dir}`,
-		...selectedIds,
-	);
+	const rows: Array<{ id: number; record: string }> = [];
+	for (const idChunk of chunkArray(selectedIds, MAX_SQLITE_BIND_PARAMS)) {
+		const placeholders = idChunk.map(() => "?").join(", ");
+		const chunkRows = await db.all<{ id: number; record: string }>(
+			`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ${dir}`,
+			...idChunk,
+		);
+		rows.push(...chunkRows);
+	}
 	const entries = rows.map((r) => normalizeEntryForWire(JSON.parse(r.record) as EntryRecord));
 	return { entries, hasMore };
 }
 
 /**
- * Builds the complete deterministic untruncated NDJSON export (all committed `pi_entries`
- * followed by `cloud_pending_inbox` trailers) using strictly read-only SQLite access so
- * both normal `seal`/`GET /export` AND `SQLITE_FULL` rescue paths share one canonical format
- * and SHA-256 hash!
+ * Fetches ONE fixed-byte-budget page of raw `pi_entries` rows (`<= 512 KiB`, `<= 90` bind params)
+ * in ascending ID order. Always advances by at least 1 entry when rows exist.
  */
-export async function buildCanonicalExportBundle(
+async function readRawEntriesExportPage(
+	db: SqliteDatabase,
+	opts: {
+		conversationId: number;
+		afterId: number;
+		maxEntryId?: number;
+		pageBudgetBytes: number;
+		maxRows?: number;
+	},
+): Promise<{ rows: Array<{ id: number; record: string }>; lastId: number }> {
+	const maxRows = Math.max(1, Math.min(MAX_SQLITE_BIND_PARAMS, opts.maxRows ?? 64));
+	const clauses = ["conversation_id = ?", "id > ?"];
+	const params: Array<number | string | null> = [opts.conversationId, opts.afterId];
+	if (opts.maxEntryId !== undefined) {
+		clauses.push("id <= ?");
+		params.push(opts.maxEntryId);
+	}
+	params.push(maxRows);
+
+	const metaRows = await db.all<{ id: number; byte_len: number }>(
+		`SELECT id, length(CAST(record AS BLOB)) AS byte_len
+		 FROM pi_entries
+		 WHERE ${clauses.join(" AND ")}
+		 ORDER BY id ASC
+		 LIMIT ?`,
+		...params,
+	);
+	if (metaRows.length === 0) {
+		return { rows: [], lastId: opts.afterId };
+	}
+
+	const selectedIds: number[] = [];
+	let accBytes = 0;
+	for (const row of metaRows) {
+		const len = Math.max(0, Number(row.byte_len) || 0);
+		if (selectedIds.length > 0 && accBytes + len > opts.pageBudgetBytes) {
+			break;
+		}
+		selectedIds.push(Number(row.id));
+		accBytes += len;
+	}
+
+	const rows: Array<{ id: number; record: string }> = [];
+	for (const idChunk of chunkArray(selectedIds, MAX_SQLITE_BIND_PARAMS)) {
+		const placeholders = idChunk.map(() => "?").join(", ");
+		const part = await db.all<{ id: number; record: string }>(
+			`SELECT id, record FROM pi_entries WHERE id IN (${placeholders}) ORDER BY id ASC`,
+			...idChunk,
+		);
+		rows.push(...part);
+	}
+	const lastId = rows.length > 0 ? Number(rows.at(-1)!.id) : Number(selectedIds.at(-1)!);
+	return { rows, lastId };
+}
+
+/**
+ * Reconciles EVERY admitted non-cancelled user submission (from both `PikaAdmissionDoc.entries`
+ * and Pi's durable `pi_submissions` table) against committed `pi_entries` and `InboxDoc.items`
+ * using O(1) memory and `<= 90` SQLite bind parameters per query (RFC-010 P0-01).
+ */
+export async function reconcileAdmittedSubmissions(
+	db: SqliteDatabase,
+	opts: {
+		conversationId?: number;
+		admissionEntries: readonly AdmissionEntry[];
+		inboxItems: readonly InboxItem[];
+	},
+): Promise<ReconciliationResult> {
+	const convId = opts.conversationId ?? Number(ROOT_CONVERSATION_ID);
+	const inboxIds = new Set<number>(opts.inboxItems.map((i) => Number(i.id)));
+	const expectedAdmissionIds = new Set<number>(opts.admissionEntries.map((e) => Number(e.submissionId)));
+	const seenAdmissionIds = new Set<number>();
+	const missingSubmissionIds: number[] = [];
+	let checkedCount = 0;
+
+	const subTbl = await db.get<{ name: string }>(
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_submissions'`,
+	);
+	if (!subTbl) {
+		if (expectedAdmissionIds.size > 0) {
+			return {
+				ok: false,
+				checkedCount: 0,
+				missingSubmissionIds: [...expectedAdmissionIds],
+				reason: "pi_submissions_table_missing",
+			};
+		}
+		return { ok: true, checkedCount: 0, missingSubmissionIds: [] };
+	}
+
+	const entriesTbl = await db.get<{ name: string }>(
+		`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
+	);
+
+	let afterSubId = -1;
+	const pageSize = 64; // <= 64 entry IDs per batch => <= 65 SQLite bind params!
+
+	for (;;) {
+		const subRows = await db.all<{ id: number; status: string; record: string }>(
+			`SELECT id, status, record
+			 FROM pi_submissions
+			 WHERE conversation_id = ? AND id > ?
+			 ORDER BY id ASC
+			 LIMIT ?`,
+			convId,
+			afterSubId,
+			pageSize,
+		);
+		if (subRows.length === 0) break;
+
+		const entryChecks: Array<{ subId: number; entryId: number }> = [];
+
+		for (const row of subRows) {
+			const subId = Number(row.id);
+			afterSubId = subId;
+			if (expectedAdmissionIds.has(subId)) {
+				seenAdmissionIds.add(subId);
+			}
+
+			let parsed: { type?: unknown; status?: unknown; entry?: unknown; reason?: unknown };
+			try {
+				parsed = JSON.parse(row.record) as { type?: unknown; status?: unknown; entry?: unknown; reason?: unknown };
+			} catch {
+				return {
+					ok: false,
+					checkedCount,
+					missingSubmissionIds: [subId],
+					reason: `corrupt_submission_record_${subId}`,
+				};
+			}
+
+			const isTrackedUserInput = parsed.type === "input" || expectedAdmissionIds.has(subId);
+			if (!isTrackedUserInput) continue;
+
+			const status = typeof parsed.status === "string" ? parsed.status : row.status;
+			const reason = typeof parsed.reason === "string" ? parsed.reason : undefined;
+			const entryId =
+				typeof parsed.entry === "number" && Number.isSafeInteger(parsed.entry) ? parsed.entry : undefined;
+
+			// Explicitly cancelled submission (never placed and explicitly marked cancelled)
+			if (status === "unanswered" && entryId === undefined && reason === "cancelled") {
+				continue;
+			}
+
+			checkedCount++;
+
+			if (entryId !== undefined) {
+				entryChecks.push({ subId, entryId });
+			} else if (status === "queued") {
+				if (!inboxIds.has(subId)) {
+					missingSubmissionIds.push(subId);
+				}
+			} else {
+				// Neither placed in pi_entries nor present in pi.inbox -> lost admitted submission!
+				missingSubmissionIds.push(subId);
+			}
+		}
+
+		if (entryChecks.length > 0) {
+			if (!entriesTbl) {
+				for (const chk of entryChecks) missingSubmissionIds.push(chk.subId);
+			} else {
+				const uniqueEntryIds = [...new Set(entryChecks.map((c) => c.entryId))];
+				const foundIds = new Set<number>();
+				// Reserve 1 bind param for conversation_id -> chunk size <= MAX_SQLITE_BIND_PARAMS - 1 (89)
+				for (const chunk of chunkArray(uniqueEntryIds, MAX_SQLITE_BIND_PARAMS - 1)) {
+					const placeholders = chunk.map(() => "?").join(", ");
+					const existingRows = await db.all<{ id: number }>(
+						`SELECT id FROM pi_entries WHERE conversation_id = ? AND id IN (${placeholders})`,
+						convId,
+						...chunk,
+					);
+					for (const r of existingRows) {
+						foundIds.add(Number(r.id));
+					}
+				}
+				for (const chk of entryChecks) {
+					if (!foundIds.has(chk.entryId)) {
+						missingSubmissionIds.push(chk.subId);
+					}
+				}
+			}
+		}
+	}
+
+	for (const expectedId of expectedAdmissionIds) {
+		if (!seenAdmissionIds.has(expectedId)) {
+			missingSubmissionIds.push(expectedId);
+		}
+	}
+
+	if (missingSubmissionIds.length > 0) {
+		return {
+			ok: false,
+			checkedCount,
+			missingSubmissionIds,
+			reason: `missing_admitted_submissions:${missingSubmissionIds.slice(0, 8).join(",")}`,
+		};
+	}
+
+	return { ok: true, checkedCount, missingSubmissionIds: [] };
+}
+
+/**
+ * O(1)-memory streaming Pass 1 over `pi_entries` + `pi.inbox` (RFC-010 P0-02):
+ * paginates SQLite with a fixed byte budget (`<= 512 KiB` per page, `<= 90` bind params)
+ * and computes the deterministic manifest (`sealedEntryId`, `sealedEntryCount`,
+ * `sealedInboxCount`, `sealedSha256`) using pure-TS `IncrementalSha256` without EVER
+ * accumulating a full `lines: string[]` or full NDJSON string in isolate memory!
+ */
+export async function computeCanonicalExportManifest(
 	db: SqliteDatabase,
 	opts?: {
 		conversationId?: number;
+		maxEntryId?: number;
 		overrideInboxItems?: readonly InboxItem[];
 		forceIncomplete?: boolean;
 		forceIncompleteReason?: string;
+		pageBudgetBytes?: number;
 	},
-): Promise<ExportBundleResult> {
+): Promise<CanonicalExportManifest> {
 	const convId = opts?.conversationId ?? Number(ROOT_CONVERSATION_ID);
+	const pageBudgetBytes = Math.max(1024, opts?.pageBudgetBytes ?? EXPORT_PAGE_MAX_BYTES);
 	let incomplete = opts?.forceIncomplete ?? false;
 	let incompleteReason = opts?.forceIncompleteReason;
 
@@ -357,9 +651,10 @@ export async function buildCanonicalExportBundle(
 		incompleteReason = err instanceof Error ? err.message : String(err);
 	}
 
-	const lines: string[] = [];
+	const hasher = new IncrementalSha256();
 	let sealedEntryId = 0;
 	let sealedEntryCount = 0;
+	let totalBytes = 0;
 
 	if (schemaVersion > 0) {
 		const entriesTbl = await db.get<{ name: string }>(
@@ -368,22 +663,26 @@ export async function buildCanonicalExportBundle(
 		if (entriesTbl) {
 			let afterId = -1;
 			for (;;) {
-				const rows = await db.all<{ id: number; record: string }>(
-					`SELECT id, record FROM pi_entries WHERE conversation_id = ? AND id > ? ORDER BY id ASC LIMIT 32`,
-					convId,
+				const { rows, lastId } = await readRawEntriesExportPage(db, {
+					conversationId: convId,
 					afterId,
-				);
+					maxEntryId: opts?.maxEntryId,
+					pageBudgetBytes,
+				});
 				if (rows.length === 0) break;
+				afterId = lastId;
 				for (const row of rows) {
-					afterId = Number(row.id);
 					try {
 						const parsed = JSON.parse(row.record) as EntryRecord;
-						lines.push(JSON.stringify({ type: "pi_entry", entry: parsed }));
+						const line = encodeCanonicalExportEntryLine(parsed);
+						const encoded = textEncoder.encode(line);
+						hasher.update(encoded);
+						totalBytes += encoded.byteLength;
 						sealedEntryId = Math.max(sealedEntryId, Number(parsed.id));
 						sealedEntryCount++;
 					} catch {
 						incomplete = true;
-						incompleteReason = `corrupt_pi_entry_${row.id}`;
+						incompleteReason = incompleteReason ?? `corrupt_pi_entry_${row.id}`;
 					}
 				}
 			}
@@ -403,32 +702,227 @@ export async function buildCanonicalExportBundle(
 	}
 
 	for (const item of inboxItems) {
-		lines.push(
-			JSON.stringify({
-				type: "cloud_pending_inbox",
-				submissionId: item.id,
-				mode: item.mode,
-				...(item.mode === "write"
-					? { entry: item.entry }
-					: {
-							content: item.content,
-							...(item.entry !== undefined ? { entry: item.entry } : {}),
-							...(item.onAbort !== undefined ? { onAbort: item.onAbort } : {}),
-						}),
-			}),
-		);
+		const line = encodeCanonicalExportInboxLine(item);
+		const encoded = textEncoder.encode(line);
+		hasher.update(encoded);
+		totalBytes += encoded.byteLength;
 	}
 
-	const ndjson = lines.length > 0 ? `${lines.join("\n")}\n` : "";
-	const sealedSha256 = await sha256Hex(ndjson);
-
 	return {
-		ndjson,
 		sealedEntryId,
 		sealedEntryCount,
 		sealedInboxCount: inboxItems.length,
-		sealedSha256,
+		sealedSha256: hasher.digestHex(),
+		totalBytes,
 		incomplete,
 		...(incompleteReason ? { incompleteReason } : {}),
+		inboxItems,
+	};
+}
+
+/**
+ * O(1)-memory pull-based `ReadableStream<Uint8Array>` emitter (Pass 2 of streaming `GET /export`)
+ * sharing the exact same fixed-byte-budget SQLite pagination and canonical NDJSON line encoders
+ * as `computeCanonicalExportManifest` (RFC-010 P0-02).
+ */
+export function createCanonicalExportStream(
+	db: SqliteDatabase,
+	opts: {
+		conversationId?: number;
+		maxEntryId?: number;
+		inboxItems: readonly InboxItem[];
+		pageBudgetBytes?: number;
+		onDone?: () => void;
+	},
+): ReadableStream<Uint8Array> {
+	const convId = opts.conversationId ?? Number(ROOT_CONVERSATION_ID);
+	const pageBudgetBytes = Math.max(1024, opts.pageBudgetBytes ?? EXPORT_PAGE_MAX_BYTES);
+	let doneCalled = false;
+	const finish = () => {
+		if (!doneCalled) {
+			doneCalled = true;
+			opts.onDone?.();
+		}
+	};
+
+	let phase: "check" | "entries" | "inbox" | "done" = "check";
+	let afterId = -1;
+	let inboxCursor = 0;
+
+	return new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			try {
+				for (;;) {
+					if (phase === "done") {
+						controller.close();
+						finish();
+						return;
+					}
+
+					if (phase === "check") {
+						const schemaVersion = await checkPiSchemaVersionReadOnly(db);
+						if (schemaVersion === 0 || opts.maxEntryId === 0) {
+							phase = "inbox";
+							continue;
+						}
+						const entriesTbl = await db.get<{ name: string }>(
+							`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pi_entries'`,
+						);
+						phase = entriesTbl ? "entries" : "inbox";
+						continue;
+					}
+
+					if (phase === "entries") {
+						const { rows, lastId } = await readRawEntriesExportPage(db, {
+							conversationId: convId,
+							afterId,
+							maxEntryId: opts.maxEntryId,
+							pageBudgetBytes,
+						});
+						if (rows.length === 0) {
+							phase = "inbox";
+							continue;
+						}
+						afterId = lastId;
+						const chunks: Uint8Array[] = [];
+						let totalLen = 0;
+						for (const row of rows) {
+							try {
+								const parsed = JSON.parse(row.record) as EntryRecord;
+								const encoded = textEncoder.encode(encodeCanonicalExportEntryLine(parsed));
+								chunks.push(encoded);
+								totalLen += encoded.byteLength;
+							} catch {
+								// Corrupt rows are already flagged via `incomplete` in Pass 1
+							}
+						}
+						if (totalLen > 0) {
+							const merged = new Uint8Array(totalLen);
+							let off = 0;
+							for (const c of chunks) {
+								merged.set(c, off);
+								off += c.byteLength;
+							}
+							controller.enqueue(merged);
+							return;
+						}
+						continue;
+					}
+
+					if (phase === "inbox") {
+						if (inboxCursor >= opts.inboxItems.length) {
+							phase = "done";
+							controller.close();
+							finish();
+							return;
+						}
+						const chunks: Uint8Array[] = [];
+						let totalLen = 0;
+						while (inboxCursor < opts.inboxItems.length) {
+							const encoded = textEncoder.encode(encodeCanonicalExportInboxLine(opts.inboxItems[inboxCursor]!));
+							if (chunks.length > 0 && totalLen + encoded.byteLength > pageBudgetBytes) {
+								break;
+							}
+							chunks.push(encoded);
+							totalLen += encoded.byteLength;
+							inboxCursor++;
+						}
+						if (totalLen > 0) {
+							const merged = new Uint8Array(totalLen);
+							let off = 0;
+							for (const c of chunks) {
+								merged.set(c, off);
+								off += c.byteLength;
+							}
+							controller.enqueue(merged);
+							return;
+						}
+					}
+				}
+			} catch (err) {
+				finish();
+				controller.error(err);
+			}
+		},
+		cancel() {
+			phase = "done";
+			finish();
+		},
+	});
+}
+
+/**
+ * Convenience helper for small unit tests (production `seal` and `GET /export` use
+ * `computeCanonicalExportManifest` + `createCanonicalExportStream` directly for O(1) memory).
+ */
+export async function buildCanonicalExportBundle(
+	db: SqliteDatabase,
+	opts?: {
+		conversationId?: number;
+		overrideInboxItems?: readonly InboxItem[];
+		forceIncomplete?: boolean;
+		forceIncompleteReason?: string;
+	},
+): Promise<ExportBundleResult> {
+	const manifest = await computeCanonicalExportManifest(db, opts);
+	const stream = createCanonicalExportStream(db, {
+		conversationId: opts?.conversationId,
+		maxEntryId: manifest.sealedEntryCount > 0 ? manifest.sealedEntryId : 0,
+		inboxItems: manifest.inboxItems,
+	});
+	const reader = stream.getReader();
+	const decoder = new TextDecoder("utf-8");
+	let ndjson = "";
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value) ndjson += decoder.decode(value, { stream: true });
+		}
+		ndjson += decoder.decode();
+	} finally {
+		reader.releaseLock();
+	}
+
+	return {
+		ndjson,
+		sealedEntryId: manifest.sealedEntryId,
+		sealedEntryCount: manifest.sealedEntryCount,
+		sealedInboxCount: manifest.sealedInboxCount,
+		sealedSha256: manifest.sealedSha256,
+		incomplete: manifest.incomplete,
+		...(manifest.incompleteReason ? { incompleteReason: manifest.incompleteReason } : {}),
+	};
+}
+
+/**
+ * Truncates a single normalized wire entry defensively if even 1 solitary entry somehow exceeds
+ * `maxBytes` when serialized to JSON, guaranteeing cursor progression within budget (P1-06).
+ */
+export function fitSingleWireEntryToBudget(entry: NormalizedWireEntry, maxBytes: number): NormalizedWireEntry {
+	if (utf8ByteLength(JSON.stringify(entry)) <= maxBytes) {
+		return entry;
+	}
+	return {
+		id: entry.id,
+		entryId: entry.entryId,
+		conversationId: entry.conversationId,
+		kind: entry.kind,
+		type: entry.type,
+		...(entry.role !== undefined ? { role: entry.role } : {}),
+		...(entry.timestamp !== undefined ? { timestamp: entry.timestamp } : {}),
+		...(entry.customType !== undefined ? { customType: entry.customType } : {}),
+		...(entry.message !== undefined
+			? {
+					message: {
+						role: entry.message.role ?? entry.role ?? "user",
+						content: "[Message exceeds 2 MiB single-page wire budget; use GET /export for full lossless content]",
+						...(entry.message.timestamp !== undefined ? { timestamp: entry.message.timestamp } : {}),
+					},
+				}
+			: entry.summary !== undefined
+				? { summary: "[Summary exceeds 2 MiB single-page wire budget; use GET /export for full lossless content]" }
+				: { content: "[Entry exceeds 2 MiB single-page wire budget; use GET /export for full lossless content]" }),
+		truncated: true,
 	};
 }

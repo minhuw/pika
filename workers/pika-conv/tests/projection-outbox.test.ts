@@ -118,6 +118,9 @@ async function seedOutboxLines(
 			     transport_400_count = 0,
 			     same_500_count = 0,
 			     last_500_offset = NULL,
+			     archive_retry_attempts = 0,
+			     uncertain_ingest_offset = NULL,
+			     projection_blocked_until_ack = 0,
 			     current_max_batch_lines = 64,
 			     ok_batches_since_halve = 0,
 			     sealed = 0

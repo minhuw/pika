@@ -142,14 +142,24 @@ export function estimatePromptTokens(utf8Bytes: number): number {
 	return Math.ceil(Math.max(0, utf8Bytes) / 3);
 }
 
+export const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS = 4_096;
+
 /**
- * Computes available input tokens for a model after reserving room for system prompt and output.
+ * Computes available input tokens for a model after reserving output `maxTokens` and
+ * fixed `4096`-token system prompt headroom — matching Rust
+ * `available_input_context_window(context_window, max_tokens)` exactly (RFC-010 P1-02).
+ */
+export function availableInputContextWindow(contextWindow: number, maxTokens: number): number {
+	const ctxWin = Number.isFinite(contextWindow) ? Math.max(0, Math.trunc(contextWindow)) : 0;
+	const maxOut = Number.isFinite(maxTokens) ? Math.max(0, Math.trunc(maxTokens)) : 0;
+	return Math.max(0, ctxWin - maxOut - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS);
+}
+
+/**
+ * Computes available input tokens for a model descriptor.
  */
 export function availableContextTokens(modelMeta: CloudModelDescriptor): number {
-	const ctxWin = Math.max(0, modelMeta.contextWindow);
-	const outputReserve = Math.min(Math.max(0, modelMeta.maxTokens || 4096), Math.floor(ctxWin * 0.25));
-	const systemReserve = Math.min(4096, Math.floor(ctxWin * 0.1));
-	return Math.max(1024, ctxWin - systemReserve - outputReserve);
+	return availableInputContextWindow(modelMeta.contextWindow, modelMeta.maxTokens);
 }
 
 export function assertFitsContextWindow(

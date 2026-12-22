@@ -471,9 +471,9 @@ export interface EntrySizeMeta {
 }
 
 /**
- * Size-first SQLite page selection (`SELECT id, length(record) ...`) so neither `GET /messages`
- * nor `#projectCommittedEntries` blindly loads `9 × 1.5 MiB` into the 128 MB shared isolate
- * (RFC-010 §4.2.2 item 5). Always selects at least 1 entry if available.
+ * Size-first SQLite page selection (`SELECT id, length(CAST(record AS BLOB)) ...`) so neither
+ * `GET /messages` nor `#projectCommittedEntries` blindly loads `9 × 1.5 MiB` into the 128 MB
+ * shared isolate (RFC-010 §4.2.2 item 5 & P1-06). Always selects at least 1 entry if available.
  */
 export async function selectEntryIdsSizeFirst(
 	db: SqliteDatabase,
@@ -504,7 +504,7 @@ export async function selectEntryIdsSizeFirst(
 
 	const dir = opts.order === "ascending" ? "ASC" : "DESC";
 	const rows = await db.all<EntrySizeMeta>(
-		`SELECT id, length(record) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
+		`SELECT id, length(CAST(record AS BLOB)) AS byte_len FROM pi_entries WHERE ${clauses.join(" AND ")} ORDER BY id ${dir} LIMIT ?`,
 		...params,
 	);
 

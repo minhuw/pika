@@ -263,14 +263,45 @@ export class CloudSseHub {
 	#buildBoundedSnapshot(view: ConversationView, afterEntry?: number): Record<string, unknown> {
 		const status = computeStatusFromView(view, this.#sealedGetter());
 		const live = extractLiveState(view);
+		const viewBefore = view.before !== undefined ? Number(view.before) : null;
+		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
+		const { streamingText, streamingThinking } = extractStreamingFromLive(live);
+		const compacting = Array.isArray(live.compactions) && live.compactions.length > 0;
+
+		// P1-04: detect when client's reconnect cursor (`afterEntry` / `Last-Event-ID`) falls strictly
+		// before the bounded watch window's coverage (`view.before`). Never send a misleadingly clean
+		// partial slice `[131..140]` that would cause Web to skip missed entries `[101..130]`!
+		const hasReconnectGap =
+			afterEntry !== undefined && viewBefore !== null && afterEntry < viewBefore;
+
+		if (hasReconnectGap) {
+			return {
+				conversationId: this.#conversationId,
+				status,
+				sealed: this.#sealedGetter(),
+				compacting,
+				lastEntryId,
+				before: viewBefore,
+				entries: [],
+				items: [],
+				streamingText: clampUtf8Prefix(streamingText, 32 * 1024),
+				streamingThinking: clampUtf8Prefix(streamingThinking, 32 * 1024),
+				live: {
+					run: live.run,
+					runFailure: live.runFailure,
+					compactions: live.compactions,
+				},
+				usage: view.docs["pi.usage"] ?? null,
+				snapshotTruncated: true,
+				gapFromEntry: afterEntry,
+			};
+		}
+
 		const filteredEntries = (
 			afterEntry !== undefined
 				? view.entries.filter((e) => Number(e.id) > afterEntry)
 				: view.entries
 		).map((e) => normalizeEntryForWire(e));
-		const lastEntryId = view.entries.length > 0 ? Number(view.entries.at(-1)!.id) : 0;
-		const { streamingText, streamingThinking } = extractStreamingFromLive(live);
-		const compacting = Array.isArray(live.compactions) && live.compactions.length > 0;
 
 		const full = {
 			conversationId: this.#conversationId,
@@ -278,7 +309,7 @@ export class CloudSseHub {
 			sealed: this.#sealedGetter(),
 			compacting,
 			lastEntryId,
-			before: view.before ?? null,
+			before: viewBefore,
 			entries: filteredEntries,
 			items: filteredEntries,
 			streamingText,
@@ -300,7 +331,7 @@ export class CloudSseHub {
 			sealed: this.#sealedGetter(),
 			compacting,
 			lastEntryId,
-			before: view.before ?? null,
+			before: viewBefore,
 			entries: [],
 			items: [],
 			streamingText: clampUtf8Prefix(streamingText, 32 * 1024),
@@ -312,6 +343,7 @@ export class CloudSseHub {
 			},
 			usage: view.docs["pi.usage"] ?? null,
 			snapshotTruncated: true,
+			...(afterEntry !== undefined ? { gapFromEntry: afterEntry } : {}),
 		};
 	}
 
@@ -468,11 +500,30 @@ export class CloudSseHub {
 							toolName: slot.name.slice(0, 256),
 						});
 					} else if (slot.status === "done") {
+						let isError = false;
+						if (slot.entry !== undefined) {
+							const resultEntry = view.entries.find((e) => Number(e.id) === Number(slot.entry));
+							const firstMsg = resultEntry?.model?.[0] as { isError?: unknown } | undefined;
+							isError = Boolean(firstMsg?.isError);
+						} else {
+							const byCallId = view.entries.find(
+								(e) =>
+									e.kind === "pi.tool-result" &&
+									(e.model?.[0] as { toolCallId?: unknown } | undefined)?.toolCallId === slot.callId,
+							);
+							if (byCallId) {
+								isError = Boolean((byCallId.model?.[0] as { isError?: unknown } | undefined)?.isError);
+							} else {
+								// Per pi-durable `finishSlot`: missing `slot.entry` indicates faulted/orphaned tool task
+								isError = true;
+							}
+						}
 						this.#broadcast("tool_execution_end", {
 							type: "tool_execution_end",
 							agentId,
 							toolCallId: slot.callId,
 							toolName: slot.name.slice(0, 256),
+							isError,
 						});
 					} else if (oldStatus !== undefined) {
 						this.#broadcast("tool_execution_update", {
