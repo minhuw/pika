@@ -7,6 +7,7 @@ import { useApi } from "../lib/api";
 import { getDesktopBridge, useDesktop } from "../lib/desktop";
 import {
 	cloudCapabilitiesOf,
+	cloudModeOf,
 	hasCloudConversationsFeature,
 	hasNodesFeature,
 	hasWorkspaceFeature,
@@ -137,6 +138,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const nodesEnabled = hasNodesFeature(health.data);
 	const cloudEnabled = hasCloudConversationsFeature(health.data);
 	const cloudCapabilities = useMemo(() => cloudCapabilitiesOf(health.data), [health.data]);
+	const cloudMode = useMemo(() => cloudModeOf(health.data), [health.data]);
 	const snapshot = useSnapshot(client);
 	const navigate = useNavigate();
 	const { pathname, search } = useLocation();
@@ -181,6 +183,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const cloudCtrl = useCloudConversations({
 		enabled: cloudEnabled,
 		capabilities: cloudCapabilities,
+		cloudMode,
 		client,
 		socketStatus: snapshot.status,
 		routeConversationId: routeView === "cloud" ? routeCloudId : undefined,

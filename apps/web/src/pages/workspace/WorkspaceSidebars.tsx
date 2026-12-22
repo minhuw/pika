@@ -142,7 +142,14 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						commands={shell.commands}
 						cloudEnabled={props.cloudCtrl.enabled}
 						cloudDrainMode={props.cloudCtrl.drainMode}
+						cloudAcceptNew={props.cloudCtrl.acceptNew}
 						cloudConversations={props.cloudCtrl.conversations}
+						cloudShowArchived={props.cloudCtrl.showArchived}
+						onToggleCloudArchived={props.cloudCtrl.setShowArchived}
+						cloudHasMore={props.cloudCtrl.hasMoreConversations}
+						cloudLoadingMore={props.cloudCtrl.loadingMoreConversations}
+						onLoadMoreCloud={() => void props.cloudCtrl.loadMoreConversations()}
+						hasVerifiedCloudExport={props.cloudCtrl.hasVerifiedExport}
 						{...(props.conversationRuntime === "cloud" && props.cloudCtrl.selectedId
 							? { selectedCloudId: props.cloudCtrl.selectedId }
 							: {})}
@@ -157,6 +164,7 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						}}
 						onToggleCloudPin={(conv) => void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
 						onArchiveCloud={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: true })}
+						onUnarchiveCloud={(conv) => void props.cloudCtrl.patchConversation(conv.id, { archived: false })}
 						onDeleteCloud={(conv) => void props.cloudCtrl.deleteConversation(conv)}
 						onRepairCloudArchive={(conv) => void props.cloudCtrl.repairArchive(conv.id)}
 						onExportCloud={(conv) => void props.cloudCtrl.exportConversation(conv.id)}

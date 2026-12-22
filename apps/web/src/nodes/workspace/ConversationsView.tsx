@@ -130,13 +130,21 @@ export interface ConversationsSidebarProps {
 	/** Additive RFC-010 Cloud Conversations sidebar props. */
 	cloudEnabled?: boolean;
 	cloudDrainMode?: boolean;
+	cloudAcceptNew?: boolean;
 	cloudConversations?: readonly CloudConversationSummary[];
+	cloudShowArchived?: boolean;
+	onToggleCloudArchived?: (archived: boolean) => void;
+	cloudHasMore?: boolean;
+	cloudLoadingMore?: boolean;
+	onLoadMoreCloud?: () => void;
+	hasVerifiedCloudExport?: (conv: CloudConversationSummary) => boolean;
 	selectedCloudId?: string;
 	isCloudDraft?: boolean;
 	onSelectCloud?: (id: string) => void;
 	onNewCloudConversation?: () => void;
 	onToggleCloudPin?: (conv: CloudConversationSummary) => void;
 	onArchiveCloud?: (conv: CloudConversationSummary) => void;
+	onUnarchiveCloud?: (conv: CloudConversationSummary) => void;
 	onDeleteCloud?: (conv: CloudConversationSummary) => void;
 	onRepairCloudArchive?: (conv: CloudConversationSummary) => void;
 	onExportCloud?: (conv: CloudConversationSummary) => void;
@@ -145,8 +153,10 @@ export interface ConversationsSidebarProps {
 export function ConversationsSidebar({
 	nodes, selectedKey, isDraft = false, darwinDesktop = false, onSelect, onNewConversation,
 	onPrefetchAgent, onTogglePin, onArchive, onDelete, onCollapse, commands,
-	cloudEnabled = false, cloudDrainMode = false, cloudConversations = [], selectedCloudId, isCloudDraft = false,
-	onSelectCloud, onNewCloudConversation, onToggleCloudPin, onArchiveCloud, onDeleteCloud, onRepairCloudArchive, onExportCloud,
+	cloudEnabled = false, cloudDrainMode = false, cloudAcceptNew = true, cloudConversations = [],
+	cloudShowArchived = false, onToggleCloudArchived, cloudHasMore = false, cloudLoadingMore = false, onLoadMoreCloud,
+	hasVerifiedCloudExport, selectedCloudId, isCloudDraft = false,
+	onSelectCloud, onNewCloudConversation, onToggleCloudPin, onArchiveCloud, onUnarchiveCloud, onDeleteCloud, onRepairCloudArchive, onExportCloud,
 }: ConversationsSidebarProps) {
 	const { query, setQuery, open: searchOpen, setOpen: setSearchOpen, inputRef: searchField } = useSidebarSearch(commands);
 	const listRef = useRef<HTMLDivElement>(null);
@@ -156,7 +166,7 @@ export function ConversationsSidebar({
 	const conversations = useMemo(() => listConversations(nodes), [nodes]);
 	const connectedNodes = useMemo(() => nodes.filter((n) => n.link.kind === "ready"), [nodes]);
 	const canSpawn = connectedNodes.length > 0;
-	const canCreateCloud = cloudEnabled && !cloudDrainMode && Boolean(onNewCloudConversation);
+	const canCreateCloud = cloudEnabled && !cloudDrainMode && cloudAcceptNew && Boolean(onNewCloudConversation);
 	const canCreateAny = canSpawn || canCreateCloud;
 	const multiNode = nodes.length > 1;
 
@@ -337,13 +347,21 @@ export function ConversationsSidebar({
 										Export NDJSON
 									</DropdownMenuItem>
 								)}
-								{!isSealed && !cloudDrainMode && onArchiveCloud && (
+								{!isSealed && !cloudDrainMode && !conv.archived && onArchiveCloud && (
 									<DropdownMenuItem onClick={() => onArchiveCloud(conv)}>Archive</DropdownMenuItem>
+								)}
+								{!isSealed && !cloudDrainMode && conv.archived && onUnarchiveCloud && (
+									<DropdownMenuItem onClick={() => onUnarchiveCloud(conv)}>Unarchive</DropdownMenuItem>
 								)}
 								{onDeleteCloud && (
 									<>
 										<DropdownMenuSeparator />
-										<DropdownMenuItem variant="destructive" onClick={() => onDeleteCloud(conv)}>
+										<DropdownMenuItem
+											variant="destructive"
+											disabled={(isSealed || cloudDrainMode) && !(isSealed && hasVerifiedCloudExport?.(conv))}
+											onClick={() => onDeleteCloud(conv)}
+											data-cloud-row-delete={conv.id}
+										>
 											Delete
 										</DropdownMenuItem>
 									</>
@@ -424,6 +442,23 @@ export function ConversationsSidebar({
 							<Cloud size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
 							<span className="flex-1">Cloud</span>
 							{cloudDrainMode && <span className="text-[11px] text-yellow">Drain</span>}
+							{onToggleCloudArchived && (
+								<button
+									type="button"
+									aria-pressed={cloudShowArchived}
+									onClick={() => onToggleCloudArchived(!cloudShowArchived)}
+									data-cloud-archived-toggle=""
+									{...tip(cloudShowArchived ? "Show active cloud conversations" : "Show archived cloud conversations")}
+									className={cx(
+										"inline-flex h-5 items-center rounded-[4px] px-1.5 text-[11px] transition-colors",
+										cloudShowArchived
+											? "bg-[var(--ws-active,var(--color-soft))] font-medium text-ink"
+											: "text-subtle hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+									)}
+								>
+									Archived
+								</button>
+							)}
 							<span className="tnum">{filteredCloud.length}</span>
 							{canCreateCloud && onNewCloudConversation && (
 								<button
@@ -439,10 +474,31 @@ export function ConversationsSidebar({
 							)}
 						</div>
 						{filteredCloud.length > 0 ? (
-							<ul className="space-y-0.5 p-1">{filteredCloud.map(renderCloudRow)}</ul>
+							<>
+								<ul className="space-y-0.5 p-1">{filteredCloud.map(renderCloudRow)}</ul>
+								{cloudHasMore && onLoadMoreCloud && (
+									<div className="px-1 pb-1">
+										<button
+											type="button"
+											disabled={cloudLoadingMore}
+											onClick={onLoadMoreCloud}
+											data-cloud-load-more=""
+											className="flex h-[26px] w-full items-center justify-center rounded-[4px] text-[12px] text-subtle transition-colors hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink disabled:opacity-45"
+										>
+											{cloudLoadingMore ? "Loading more…" : "Load more"}
+										</button>
+									</div>
+								)}
+							</>
 						) : (
 							<p className="px-2 pb-2 text-[12px] text-subtle" data-cloud-conversations-empty="">
-								{needle ? "No cloud matches" : cloudDrainMode ? "Drain mode — read-only" : "No cloud conversations yet"}
+								{needle
+									? "No cloud matches"
+									: cloudShowArchived
+										? "No archived cloud conversations"
+										: cloudDrainMode
+											? "Drain mode — read-only"
+											: "No cloud conversations yet"}
 							</p>
 						)}
 					</section>

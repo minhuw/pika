@@ -298,6 +298,7 @@ export function ConfirmDialog({
 	confirmLabel,
 	busy = false,
 	locked = false,
+	confirmDisabled = false,
 	label,
 	onConfirm,
 	onCancel,
@@ -307,6 +308,7 @@ export function ConfirmDialog({
 	confirmLabel: string;
 	busy?: boolean;
 	locked?: boolean;
+	confirmDisabled?: boolean;
 	label?: string;
 	onConfirm: () => void;
 	onCancel: () => void;
@@ -319,7 +321,7 @@ export function ConfirmDialog({
 				<Button ref={cancelRef} type="button" variant="outline" size="md" onClick={onCancel} disabled={locked} className="ui-button">
 					Cancel
 				</Button>
-				<Button type="button" variant="destructive" size="md" onClick={onConfirm} disabled={busy || locked} className="ui-button">
+				<Button type="button" variant="destructive" size="md" onClick={onConfirm} disabled={busy || locked || confirmDisabled} className="ui-button">
 					{confirmLabel}
 				</Button>
 			</DialogFooter>

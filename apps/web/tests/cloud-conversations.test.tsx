@@ -25,26 +25,32 @@ import {
 	type CloudConversationDetail,
 	type CloudConversationSummary,
 	type CloudMessageEntry,
+	computeCloudExportSha256,
 	createSseParser,
 	DEFAULT_CLOUD_TOOLS,
 	extractCloudSessionActiveError,
 	extractLiveStreamFromSnapshot,
 	isValidCloudRequestId,
 	mapCloudStatusToAgentRunState,
+	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
 	toWellFormedString,
 	validateCloudHttpsOrigin,
+	verifyCloudExportResult,
 } from "../src/lib/cloud";
 import { deviceLabel, isCloudDevice } from "../src/lib/devices";
 import {
+	canSealCloudConversations,
 	cloudCapabilitiesOf,
+	cloudModeOf,
 	HEALTH_KEY,
 	hasCloudCapability,
 	hasCloudConversationsFeature,
 	hasWorkspaceFeature,
 	invalidateHealthOnDegradedStatus,
+	isCloudDrainMode,
 } from "../src/lib/relay";
-import type { CloudCapability, Health, SessionSummary } from "../src/lib/types";
+import type { CloudCapability, CloudMode, Health, SessionSummary } from "../src/lib/types";
 import { buildNodesSnapshot, createNodeEntry } from "../src/nodes/client/trust";
 import { LearnedSlashCommandsStore } from "../src/nodes/slash-commands";
 import { NodeSocket } from "../src/nodes/socket";
@@ -88,11 +94,21 @@ function makeConversation(overrides: Partial<CloudConversationDetail> = {}): Clo
 
 function makeController(overrides: Partial<CloudConversationsController> = {}): CloudConversationsController {
 	const detail = makeConversation();
+	const verifiedExports = overrides.verifiedExports ?? {};
 	return {
 		enabled: true,
 		capabilities: new Set<CloudCapability>(["messages", "sse", "memory", "web", "images", "drain"]),
+		cloudMode: undefined,
 		drainMode: false,
+		pauseExec: false,
+		acceptNew: true,
+		canSeal: false,
 		conversations: [detail],
+		showArchived: false,
+		setShowArchived: vi.fn(),
+		hasMoreConversations: false,
+		loadingMoreConversations: false,
+		loadMoreConversations: vi.fn(async () => {}),
 		loadingList: false,
 		listError: null,
 		models: {
@@ -125,6 +141,8 @@ function makeController(overrides: Partial<CloudConversationsController> = {}): 
 		actionError: null,
 		actionErrorCode: undefined,
 		exportNotice: null,
+		verifiedExports,
+		hasVerifiedExport: (conv) => (conv ? matchesVerifiedCloudExport(verifiedExports[conv.id], conv) : false),
 		selectConversation: vi.fn(),
 		startNewDraft: vi.fn(),
 		createAndSend: vi.fn(async () => detail),
@@ -1123,5 +1141,793 @@ describe("RFC-010 verifier cross-layer contract parity", () => {
 		expect(latestCtrl?.messages[0]).toMatchObject({ id: 5, role: "user" });
 		// Verified P1 #1: listConversations explicitly requests includeSealed=true!
 		expect(requestedUrls.some((u) => u.includes("/api/v1/cloud/conversations?") && u.includes("includeSealed=true"))).toBe(true);
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 8. RFC-010 Astra audit regressions (P0-01, P1-04, P2-02, P2-03, P2-04)
+
+describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => {
+	it("P0-01: blocks sealed DELETE before verified export, on incomplete=true, and on client SHA-256 mismatch; passes exact verified receipt on DELETE", async () => {
+		const validNdjson = '{"type":"pi_entry","entry":{"id":1}}\n{"type":"pi_entry","entry":{"id":2}}\n';
+		const validSha = await computeCloudExportSha256(validNdjson);
+		const wrongSha = "0".repeat(64);
+
+		// Pure verifier unit checks
+		expect(
+			await verifyCloudExportResult(
+				{ ndjson: validNdjson, sealedEntryId: 2, count: 2, sha256: validSha, incomplete: false },
+				{ sealedEntryId: 2, sealedSha256: validSha, sealedEntryCount: 2, sealedInboxCount: 0 },
+			),
+		).toEqual({ verified: true, sealedEntryId: 2, sealedSha256: validSha, count: 2 });
+
+		const incRes = await verifyCloudExportResult(
+			{ ndjson: validNdjson, sealedEntryId: 2, count: 2, sha256: validSha, incomplete: true },
+			{ sealedEntryId: 2, sealedSha256: validSha },
+		);
+		expect(incRes.verified).toBe(false);
+
+		const mismatchRes = await verifyCloudExportResult(
+			{ ndjson: `${validNdjson}tampered\n`, sealedEntryId: 2, count: 2, sha256: validSha, incomplete: false },
+			{ sealedEntryId: 2, sealedSha256: validSha },
+		);
+		expect(mismatchRes.verified).toBe(false);
+
+		const manifestMismatchRes = await verifyCloudExportResult(
+			{ ndjson: validNdjson, sealedEntryId: 2, count: 2, sha256: validSha, incomplete: false },
+			{ sealedEntryId: 9, sealedSha256: validSha },
+		);
+		expect(manifestMismatchRes.verified).toBe(false);
+
+		// End-to-end controller + canvas flow
+		const sealedConv = makeConversation({
+			id: "cc_sealed_p0",
+			name: "Decommission Target",
+			lifecycleState: "sealed",
+			sealedEntryId: 2,
+			sealedEntryCount: 2,
+			sealedInboxCount: 0,
+			sealedSha256: validSha,
+		});
+		let exportAttempt = 0;
+		const deleteUrls: string[] = [];
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			if (method === "DELETE" && url.includes("/cloud/conversations/cc_sealed_p0")) {
+				deleteUrls.push(url);
+				return jsonResponse(200, { ok: true });
+			}
+			if (url.includes("/export")) {
+				exportAttempt++;
+				if (exportAttempt === 1) {
+					// Attempt 1: server flags X-Pika-Export-Incomplete: 1
+					return new Response(validNdjson, {
+						status: 200,
+						headers: {
+							"Content-Type": "application/x-ndjson",
+							"X-Pika-Export-Sealed-Entry-Id": "2",
+							"X-Pika-Export-Count": "2",
+							"X-Pika-Export-Sha256": validSha,
+							"X-Pika-Export-Incomplete": "1",
+						},
+					});
+				}
+				if (exportAttempt === 2) {
+					// Attempt 2: client-computed SHA-256 does NOT match X-Pika-Export-Sha256
+					return new Response('{"type":"pi_entry","entry":{"id":1,"corrupted":true}}\n', {
+						status: 200,
+						headers: {
+							"Content-Type": "application/x-ndjson",
+							"X-Pika-Export-Sealed-Entry-Id": "2",
+							"X-Pika-Export-Count": "2",
+							"X-Pika-Export-Sha256": validSha,
+							"X-Pika-Export-Incomplete": "0",
+						},
+					});
+				}
+				// Attempt 3: complete, valid, client SHA-256 matches header & sealed manifest
+				return new Response(validNdjson, {
+					status: 200,
+					headers: {
+						"Content-Type": "application/x-ndjson",
+						"X-Pika-Export-Sealed-Entry-Id": "2",
+						"X-Pika-Export-Count": "2",
+						"X-Pika-Export-Sha256": validSha,
+						"X-Pika-Export-Incomplete": "0",
+					},
+				});
+			}
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_sealed_p0")) {
+				return jsonResponse(200, sealedConv);
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [sealedConv], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse", "drain"]);
+		const cloudMode: CloudMode = { enabled: true, acceptNew: false, drainMode: true, pauseExec: false };
+		let latestCtrl!: CloudConversationsController;
+
+		function SealedHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				cloudMode,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_sealed_p0",
+			});
+			latestCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<SealedHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(document.querySelector("[data-cloud-sealed-banner]")).not.toBeNull());
+
+		// 1) Before any export: readonly delete button is disabled and deleteConversation throws without sending DELETE
+		const readonlyDelete = document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!;
+		expect(readonlyDelete.disabled).toBe(true);
+		await expect(latestCtrl.deleteConversation(sealedConv)).rejects.toThrow(/verify/i);
+		expect(deleteUrls).toHaveLength(0);
+
+		// 2) Export #1 returns incomplete=true -> warning shown, receipt NOT stored, DELETE stays blocked
+		await act(async () => {
+			await latestCtrl.exportConversation("cc_sealed_p0");
+		});
+		expect(latestCtrl.verifiedExports["cc_sealed_p0"]).toBeUndefined();
+		expect(document.querySelector("[data-cloud-export-notice]")?.getAttribute("data-cloud-export-verified")).toBe("false");
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!.disabled).toBe(true);
+		await expect(latestCtrl.deleteConversation(sealedConv)).rejects.toThrow(/verify/i);
+		expect(deleteUrls).toHaveLength(0);
+
+		// 3) Export #2 fails client SHA-256 verification -> error shown, receipt NOT stored, DELETE stays blocked
+		await act(async () => {
+			await latestCtrl.exportConversation("cc_sealed_p0");
+		});
+		expect(latestCtrl.verifiedExports["cc_sealed_p0"]).toBeUndefined();
+		expect(document.querySelector("[data-cloud-export-notice]")?.textContent).toMatch(/SHA-256 mismatch/i);
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!.disabled).toBe(true);
+		await expect(latestCtrl.deleteConversation(sealedConv)).rejects.toThrow(/verify/i);
+		expect(deleteUrls).toHaveLength(0);
+
+		// 4) Export #3 succeeds & verifies -> receipt stored, DELETE enabled, wrong manifest still blocked, exact receipt succeeds
+		await act(async () => {
+			await latestCtrl.exportConversation("cc_sealed_p0");
+		});
+		await waitFor(() => expect(latestCtrl.verifiedExports["cc_sealed_p0"]).toEqual({
+			verified: true,
+			sealedEntryId: 2,
+			sealedSha256: validSha,
+			count: 2,
+		}));
+		expect(document.querySelector("[data-cloud-export-notice]")?.getAttribute("data-cloud-export-verified")).toBe("true");
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!.disabled).toBe(false);
+
+		// Even with a verified receipt for (2, validSha), passing a mismatched manifest is rejected
+		await expect(
+			latestCtrl.deleteConversation({ ...sealedConv, sealedSha256: wrongSha }),
+		).rejects.toThrow(/verify/i);
+		expect(deleteUrls).toHaveLength(0);
+
+		// Deleting with matching manifest via UI ConfirmDialog sends the verified receipt's exact (sealedEntryId, sealedSha256)
+		fireEvent.click(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!);
+		const confirmBtn = await screen.findByRole("button", { name: "Delete conversation" });
+		expect((confirmBtn as HTMLButtonElement).disabled).toBe(false);
+		fireEvent.click(confirmBtn);
+		await waitFor(() => expect(deleteUrls).toHaveLength(1));
+		expect(deleteUrls[0]).toContain("expectedSealedEntryId=2");
+		expect(deleteUrls[0]).toContain(`expectedSealedSha256=${validSha}`);
+
+		// In drain mode, deleting an unsealed conversation is also blocked until sealed + verified export
+		const unsealedConv = makeConversation({ id: "cc_unsealed_drain", lifecycleState: "active" });
+		await expect(latestCtrl.deleteConversation(unsealedConv)).rejects.toThrow(/seal, export, and verify/i);
+		expect(deleteUrls).toHaveLength(1);
+	});
+
+	it.each([10, 20, 100, 200])(
+		"P1-04: SSE reconnect missing %i entries catches up completely via multi-page hasMoreAfter loop with zero skipped entries",
+		async (missedCount) => {
+			const baseCount = 100;
+			const totalAfterReconnect = baseCount + missedCount;
+			const makeEntries = (from: number, to: number) =>
+				Array.from({ length: Math.max(0, to - from + 1) }, (_, idx) => {
+					const id = from + idx;
+					return {
+						id,
+						type: "message",
+						role: id % 2 === 1 ? "user" : "assistant",
+						message: { role: id % 2 === 1 ? "user" : "assistant", content: `entry-${id}` },
+					};
+				});
+
+			let sseCalls = 0;
+			const afterEntryQueries: Array<number | null> = [];
+			const sseAfterEntries: Array<string | null> = [];
+			const includeLiveAppendDuringCatchUp = missedCount === 200;
+			const liveAppendId = totalAfterReconnect + 1;
+
+			const mockFetch: typeof fetch = async (input) => {
+				const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				const parsed = new URL(rawUrl, "http://pika.test");
+
+				if (parsed.pathname.endsWith("/events")) {
+					sseCalls++;
+					sseAfterEntries.push(parsed.searchParams.get("afterEntry"));
+					if (sseCalls === 1) {
+						// Initial connect at entry 100 -> goes idle/dormant, then reconnects on resync/wake
+						return new Response(
+							`event: snapshot\ndata: ${JSON.stringify({ entries: [], items: [], before: 1, snapshotTruncated: false })}\n\nevent: idle_close\ndata: {}\n\n`,
+							{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+						);
+					}
+					if (missedCount === 10) {
+						// Contiguous 10-entry window fits cleanly in watch snapshot
+						const delta = makeEntries(101, 110);
+						return new Response(
+							`event: snapshot\ndata: ${JSON.stringify({ entries: delta, items: delta, before: 100, snapshotTruncated: false })}\n\nevent: idle_close\ndata: {}\n\n`,
+							{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+						);
+					}
+					// >10 missed entries: server flags snapshotTruncated + gapFromEntry: 100 (even with tail entries present!)
+					const tailStart = totalAfterReconnect - 9;
+					const tailEntries = makeEntries(tailStart, totalAfterReconnect);
+					const frames = [
+						`event: snapshot\ndata: ${JSON.stringify({
+							entries: tailEntries,
+							items: tailEntries,
+							before: tailStart,
+							snapshotTruncated: true,
+							gapFromEntry: baseCount,
+						})}\n\n`,
+					];
+					if (includeLiveAppendDuringCatchUp) {
+						frames.push(
+							`event: entry_appended\ndata: ${JSON.stringify({
+								entry: { id: liveAppendId, type: "message", role: "user", message: { role: "user", content: `entry-${liveAppendId}` } },
+							})}\n\n`,
+						);
+					}
+					frames.push("event: idle_close\ndata: {}\n\n");
+					return new Response(frames.join(""), {
+						status: 200,
+						headers: { "Content-Type": "text/event-stream" },
+					});
+				}
+
+				if (parsed.pathname.endsWith("/messages")) {
+					const afterRaw = parsed.searchParams.get("afterEntry");
+					const limit = Number(parsed.searchParams.get("limit") ?? "100");
+					if (afterRaw === null) {
+						afterEntryQueries.push(null);
+						return jsonResponse(200, {
+							items: makeEntries(1, baseCount),
+							hasMoreBefore: false,
+							hasMoreAfter: false,
+						});
+					}
+					const after = Number(afterRaw);
+					afterEntryQueries.push(after);
+					const start = after + 1;
+					const end = Math.min(totalAfterReconnect, after + limit);
+					const items = start <= totalAfterReconnect ? makeEntries(start, end) : [];
+					const hasMoreAfter = end < totalAfterReconnect;
+					return jsonResponse(200, {
+						items,
+						nextAfterEntry: items.length > 0 ? items[items.length - 1]!.id : null,
+						hasMoreAfter,
+						hasMoreBefore: false,
+					});
+				}
+
+				if (parsed.pathname.endsWith("/cloud/conversations/cc_gap")) {
+					return jsonResponse(200, makeConversation({ id: "cc_gap", status: "running" }));
+				}
+				if (parsed.pathname.endsWith("/cloud/conversations")) {
+					return jsonResponse(200, { items: [makeConversation({ id: "cc_gap", status: "running" })], nextCursor: null });
+				}
+				if (parsed.pathname.endsWith("/cloud/models")) {
+					return jsonResponse(200, { providers: [] });
+				}
+				return jsonResponse(200, {});
+			};
+
+			// Test SSE reconnect directly via `useCloudConversations`: simulate a reconnect after initial connect
+			// by using `window.dispatchEvent(new Event("focus"))` after initial dormant `idle_close`?
+			// Note: `wake()` runs onResync("wake") before reconnect, so to explicitly exercise the `snapshotTruncated` + `gapFromEntry`
+			// SSE reconnect path (e.g. cold reconnect without wake HTTP resync first), emit `snapshot` directly on call #1 for reconnect!
+			// Let's wire sseCalls === 1 to be the reconnect snapshot right after initial HTTP load of 1..100!
+			sseCalls = 1;
+
+			const caps = new Set<CloudCapability>(["messages", "sse"]);
+			let latestCtrl!: CloudConversationsController;
+
+			function CatchUpHarness() {
+				const ctrl = useCloudConversations({
+					enabled: true,
+					capabilities: caps,
+					client: null,
+					socketStatus: "open",
+					routeConversationId: "cc_gap",
+				});
+				latestCtrl = ctrl;
+				return <output data-testid="count">{ctrl.messages.length}</output>;
+			}
+
+			const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+			render(
+				<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+					<QueryClientProvider client={qc}>
+						<CatchUpHarness />
+					</QueryClientProvider>
+				</ApiContext.Provider>,
+			);
+
+			const expectedTotal = includeLiveAppendDuringCatchUp ? liveAppendId : totalAfterReconnect;
+			await waitFor(() => expect(Number(screen.getByTestId("count").textContent)).toBe(expectedTotal), {
+				timeout: 5_000,
+			});
+
+			// Verify strictly contiguous 1..expectedTotal with ZERO skipped entries!
+			const ids = latestCtrl.messages.map((m) => m.id);
+			expect(ids[0]).toBe(1);
+			expect(ids[ids.length - 1]).toBe(expectedTotal);
+			for (let i = 0; i < ids.length; i++) {
+				expect(ids[i]).toBe(i + 1);
+			}
+			expect(sseAfterEntries[0]).toBe("100");
+			if (missedCount === 200) {
+				// Must paginate continuously: afterEntry=100 -> afterEntry=200 (never jumping to 300!)
+				expect(afterEntryQueries).toContain(100);
+				expect(afterEntryQueries).toContain(200);
+			} else if (missedCount >= 20) {
+				expect(afterEntryQueries).toContain(100);
+			}
+		},
+	);
+
+	it("P1-04: advances SSE afterEntry cursor ONLY after multi-page catch-up completes on resync_required", async () => {
+		const makeEntries = (from: number, to: number) =>
+			Array.from({ length: Math.max(0, to - from + 1) }, (_, idx) => {
+				const id = from + idx;
+				return {
+					id,
+					type: "message",
+					role: "user" as const,
+					message: { role: "user", content: `msg-${id}` },
+				};
+			});
+
+		let sseCalls = 0;
+		const sseAfterEntries: Array<string | null> = [];
+		const messageAfterQueries: Array<number | null> = [];
+
+		const mockFetch: typeof fetch = async (input) => {
+			const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = new URL(rawUrl, "http://pika.test");
+
+			if (parsed.pathname.endsWith("/events")) {
+				sseCalls++;
+				sseAfterEntries.push(parsed.searchParams.get("afterEntry"));
+				if (sseCalls === 1) {
+					return new Response('event: resync_required\ndata: {"reason":"gap"}\n\n', {
+						status: 200,
+						headers: { "Content-Type": "text/event-stream" },
+					});
+				}
+				return new Response('event: snapshot\ndata: {"entries":[],"items":[],"snapshotTruncated":false}\n\nevent: idle_close\ndata: {}\n\n', {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+
+			if (parsed.pathname.endsWith("/messages")) {
+				const afterRaw = parsed.searchParams.get("afterEntry");
+				if (afterRaw === null) {
+					messageAfterQueries.push(null);
+					return jsonResponse(200, { items: makeEntries(1, 100), hasMoreBefore: false, hasMoreAfter: false });
+				}
+				const after = Number(afterRaw);
+				messageAfterQueries.push(after);
+				const end = Math.min(300, after + 100);
+				const items = after < 300 ? makeEntries(after + 1, end) : [];
+				return jsonResponse(200, {
+					items,
+					nextAfterEntry: items.length > 0 ? items[items.length - 1]!.id : null,
+					hasMoreAfter: end < 300,
+					hasMoreBefore: false,
+				});
+			}
+
+			if (parsed.pathname.endsWith("/cloud/conversations/cc_resync")) {
+				return jsonResponse(200, makeConversation({ id: "cc_resync", status: "running" }));
+			}
+			if (parsed.pathname.endsWith("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_resync", status: "running" })], nextCursor: null });
+			}
+			if (parsed.pathname.endsWith("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+
+		function ResyncHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_resync",
+			});
+			latestCtrl = ctrl;
+			return <output data-testid="resync-count">{ctrl.messages.length}</output>;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<ResyncHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(sseAfterEntries.length).toBeGreaterThanOrEqual(2), { timeout: 5_000 });
+		expect(Number(screen.getByTestId("resync-count").textContent)).toBe(300);
+		expect(latestCtrl.messages.map((m) => m.id)).toEqual(Array.from({ length: 300 }, (_, i) => i + 1));
+		// First SSE connected at 100; after resync_required ran 100->200->300, reconnect advanced to 300!
+		expect(sseAfterEntries[0]).toBe("100");
+		expect(sseAfterEntries[1]).toBe("300");
+		expect(messageAfterQueries).toEqual([null, 100, 200]);
+	});
+
+	it("P2-02: supports server-side archived=false/true filtering and multi-page nextCursor pagination in Cloud sidebar", async () => {
+		const activePage1 = Array.from({ length: 100 }, (_, i) =>
+			makeConversation({
+				id: `cc_act_${String(i + 1).padStart(3, "0")}`,
+				name: `Active Thread ${i + 1}`,
+				archived: false,
+				updatedAt: 2_000_000 - i * 100,
+			}),
+		);
+		const activePage2 = Array.from({ length: 50 }, (_, i) =>
+			makeConversation({
+				id: `cc_act_${String(101 + i).padStart(3, "0")}`,
+				name: `Active Thread ${101 + i}`,
+				archived: false,
+				updatedAt: 1_900_000 - i * 100,
+			}),
+		);
+		const archivedItems = [
+			makeConversation({ id: "cc_arch_1", name: "Archived Postmortem", archived: true, updatedAt: 1_800_000 }),
+		];
+
+		const listRequests: Array<{ archived: string | null; cursor: string | null; includeSealed: string | null }> = [];
+		const mockFetch: typeof fetch = async (input) => {
+			const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = new URL(rawUrl, "http://pika.test");
+			if (parsed.pathname.endsWith("/cloud/conversations")) {
+				const archived = parsed.searchParams.get("archived");
+				const cursor = parsed.searchParams.get("cursor");
+				const includeSealed = parsed.searchParams.get("includeSealed");
+				listRequests.push({ archived, cursor, includeSealed });
+				if (archived === "true") {
+					return jsonResponse(200, { items: archivedItems, nextCursor: null });
+				}
+				if (cursor === "cursor_page_2") {
+					return jsonResponse(200, { items: activePage2, nextCursor: null });
+				}
+				return jsonResponse(200, { items: activePage1, nextCursor: "cursor_page_2" });
+			}
+			if (parsed.pathname.endsWith("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		function SidebarHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+			});
+			return (
+				<ConversationsSidebar
+					nodes={[]}
+					onSelect={vi.fn()}
+					onNewConversation={vi.fn()}
+					cloudEnabled={ctrl.enabled}
+					cloudDrainMode={ctrl.drainMode}
+					cloudAcceptNew={ctrl.acceptNew}
+					cloudConversations={ctrl.conversations}
+					cloudShowArchived={ctrl.showArchived}
+					onToggleCloudArchived={ctrl.setShowArchived}
+					cloudHasMore={ctrl.hasMoreConversations}
+					cloudLoadingMore={ctrl.loadingMoreConversations}
+					onLoadMoreCloud={() => void ctrl.loadMoreConversations()}
+					hasVerifiedCloudExport={ctrl.hasVerifiedExport}
+					onSelectCloud={ctrl.selectConversation}
+					onNewCloudConversation={ctrl.startNewDraft}
+				/>
+			);
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<SidebarHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// Page 1: server-side archived=false + includeSealed=true, 100 active items + Load more button visible
+		await waitFor(() => expect(document.querySelectorAll("[data-cloud-conversation-item]").length).toBe(100));
+		expect(listRequests[0]).toEqual({ archived: "false", cursor: null, includeSealed: "true" });
+		const loadMoreBtn = document.querySelector<HTMLButtonElement>("[data-cloud-load-more]");
+		expect(loadMoreBtn).not.toBeNull();
+
+		// Click Load more -> fetches cursor=cursor_page_2 and displays all 150 active conversations
+		fireEvent.click(loadMoreBtn!);
+		await waitFor(() => expect(document.querySelectorAll("[data-cloud-conversation-item]").length).toBe(150));
+		expect(listRequests.some((r) => r.archived === "false" && r.cursor === "cursor_page_2")).toBe(true);
+		expect(screen.getByText("Active Thread 150")).toBeTruthy();
+		expect(document.querySelector("[data-cloud-load-more]")).toBeNull();
+
+		// Toggle Archived -> fetches server-side archived=true and displays archived conversations
+		const archivedToggle = document.querySelector<HTMLButtonElement>("[data-cloud-archived-toggle]")!;
+		fireEvent.click(archivedToggle);
+		await waitFor(() => expect(screen.getByText("Archived Postmortem")).toBeTruthy());
+		expect(listRequests.some((r) => r.archived === "true" && r.includeSealed === "true")).toBe(true);
+		expect(document.querySelectorAll("[data-cloud-conversation-item]").length).toBe(1);
+	});
+
+	it("P2-03: separates cloudMode operational state from cloudCapabilities for Seal visibility and read-only banners", async () => {
+		const fullCaps = new Set<CloudCapability>(["messages", "sse", "memory", "web", "images", "drain"]);
+
+		// Helper checks
+		const enabledNormalHealth: Health = {
+			ok: true,
+			version: "0.4.1",
+			basePath: "/",
+			features: ["cloud_conversations"],
+			cloudCapabilities: ["messages", "sse", "memory", "web", "images", "drain"],
+			cloudMode: { enabled: true, acceptNew: true, drainMode: false, pauseExec: false },
+		};
+		const parsedNormal = cloudModeOf(enabledNormalHealth);
+		expect(parsedNormal).toEqual({ enabled: true, acceptNew: true, drainMode: false, pauseExec: false });
+		expect(isCloudDrainMode(parsedNormal, fullCaps)).toBe(false);
+		expect(canSealCloudConversations(parsedNormal, fullCaps)).toBe(false);
+
+		const enabledAndDrainingHealth: Health = {
+			...enabledNormalHealth,
+			cloudMode: { enabled: true, acceptNew: false, drainMode: true, pauseExec: false },
+		};
+		const parsedDraining = cloudModeOf(enabledAndDrainingHealth);
+		expect(isCloudDrainMode(parsedDraining, fullCaps)).toBe(true);
+		expect(canSealCloudConversations(parsedDraining, fullCaps)).toBe(true);
+
+		// Legacy N-1 server without cloudMode falls back to cloudCapabilities
+		expect(canSealCloudConversations(undefined, fullCaps)).toBe(true);
+		expect(isCloudDrainMode(undefined, new Set<CloudCapability>(["drain"]))).toBe(true);
+
+		const activeConv = makeConversation({ id: "cc_mode", lifecycleState: "active" });
+
+		// 1) enabled=true, drainMode=false, acceptNew=true -> hides Seal even though cloudCapabilities has "drain"!
+		const normalCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: parsedNormal,
+			drainMode: false,
+			pauseExec: false,
+			acceptNew: true,
+			canSeal: false,
+			activeDetail: activeConv,
+		});
+		const { rerender } = render(<CloudConversationCanvas ctrl={normalCtrl} />);
+		expect(document.querySelector("[data-cloud-composer-input]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-drain-banner]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-overflow]")!);
+		expect(document.querySelector("[data-cloud-menu-seal]")).toBeNull();
+
+		// 2) enabled=true, drainMode=true, acceptNew=false -> shows drain read-only banner AND Seal action!
+		const drainingCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: parsedDraining,
+			drainMode: true,
+			pauseExec: false,
+			acceptNew: false,
+			canSeal: true,
+			activeDetail: activeConv,
+		});
+		rerender(<CloudConversationCanvas ctrl={drainingCtrl} />);
+		expect(document.querySelector("[data-cloud-drain-banner]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-composer]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-seal]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-composer-input]")).toBeNull();
+
+		// 3) pauseExec=true, drainMode=false -> shows paused banner, hides Seal
+		const pausedCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: true },
+			drainMode: false,
+			pauseExec: true,
+			acceptNew: false,
+			canSeal: false,
+			activeDetail: activeConv,
+		});
+		rerender(<CloudConversationCanvas ctrl={pausedCtrl} />);
+		expect(document.querySelector("[data-cloud-paused-banner]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-composer]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-seal]")).toBeNull();
+
+		// 4) acceptNew=false, drainMode=false, pauseExec=false -> shows frozen banner, hides Seal
+		const frozenCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+			drainMode: false,
+			pauseExec: false,
+			acceptNew: false,
+			canSeal: false,
+			activeDetail: activeConv,
+		});
+		rerender(<CloudConversationCanvas ctrl={frozenCtrl} />);
+		expect(document.querySelector("[data-cloud-frozen-banner]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-composer]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-readonly-seal]")).toBeNull();
+
+		// 5) End-to-end hook derivation: useCloudConversations + CloudConversationCanvas
+		cleanup();
+		const hookFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			if (url.includes("/cloud/conversations/cc_mode")) return jsonResponse(200, activeConv);
+			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [activeConv], nextCursor: null });
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+		function HookModeHarness({ mode }: { mode: CloudMode }) {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: fullCaps,
+				cloudMode: mode,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_mode",
+			});
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const { rerender: rerenderHook } = render(
+			<ApiContext.Provider value={new PikaApi("/", hookFetch)}>
+				<QueryClientProvider client={qc}>
+					<HookModeHarness mode={{ enabled: true, acceptNew: true, drainMode: false, pauseExec: false }} />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-overflow]")).not.toBeNull());
+		expect(document.querySelector("[data-cloud-drain-banner]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-overflow]")!);
+		expect(document.querySelector("[data-cloud-menu-seal]")).toBeNull();
+
+		rerenderHook(
+			<ApiContext.Provider value={new PikaApi("/", hookFetch)}>
+				<QueryClientProvider client={qc}>
+					<HookModeHarness mode={{ enabled: true, acceptNew: false, drainMode: true, pauseExec: false }} />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-drain-banner]")).not.toBeNull());
+		expect(document.querySelector("[data-cloud-readonly-seal]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-composer-input]")).toBeNull();
+	});
+
+	it("P2-04: propagates SSE tool_execution_end isError=true vs isError=false to live tool pills", async () => {
+		const sseBody = [
+			'event: snapshot\ndata: {"status":"running","entries":[],"items":[],"snapshotTruncated":false}\n\n',
+			'event: tool_execution_start\ndata: {"type":"tool_execution_start","toolCallId":"tc_ok","toolName":"memory_read"}\n\n',
+			'event: tool_execution_end\ndata: {"type":"tool_execution_end","toolCallId":"tc_ok","toolName":"memory_read","isError":false}\n\n',
+			'event: tool_execution_start\ndata: {"type":"tool_execution_start","toolCallId":"tc_fail","toolName":"cloud_mcp_call"}\n\n',
+			'event: tool_execution_end\ndata: {"type":"tool_execution_end","toolCallId":"tc_fail","toolName":"cloud_mcp_call","isError":true}\n\n',
+			'event: tool_execution_end\ndata: {"type":"tool_execution_end","toolCallId":"tc_unmatched","toolName":"web_search","isError":true}\n\n',
+			'event: idle_close\ndata: {}\n\n',
+		].join("");
+
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/events")) {
+				return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_tools")) {
+				return jsonResponse(200, makeConversation({ id: "cc_tools", status: "running" }));
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_tools", status: "running" })], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		function ToolStatusHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_tools",
+			});
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<ToolStatusHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		const okPill = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-active-tool='tc_ok']");
+			if (!el) throw new Error("missing tc_ok");
+			return el;
+		});
+		const failPill = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-active-tool='tc_fail']");
+			if (!el) throw new Error("missing tc_fail");
+			return el;
+		});
+
+		expect(okPill.getAttribute("data-cloud-tool-status")).toBe("done");
+		expect(okPill.textContent).not.toMatch(/failed/i);
+
+		expect(failPill.getAttribute("data-cloud-tool-status")).toBe("error");
+		expect(failPill.textContent).toMatch(/cloud_mcp_call/);
+		expect(failPill.textContent).toMatch(/failed/i);
+
+		const unmatchedPill = document.querySelector("[data-cloud-active-tool='tc_unmatched']")!;
+		expect(unmatchedPill).not.toBeNull();
+		expect(unmatchedPill.getAttribute("data-cloud-tool-status")).toBe("error");
+		expect(unmatchedPill.textContent).toMatch(/web_search/);
 	});
 });

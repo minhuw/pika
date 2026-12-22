@@ -5,7 +5,10 @@ import { ApiError, apiErrorCode, useApi } from "./api";
 import { deviceLabel } from "./devices";
 import { formatDuration } from "./format";
 import { useNow } from "./hooks";
-import type { CloudCapability, Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
+import type { CloudCapability, CloudMode, Health, OnlineSession, RelayRejection, RelaySender, RelayTarget } from "./types";
+
+export type { CloudMode };
+export type ServerHealth = Health;
 
 /** How often the Active sessions page polls sessions and messages while visible. */
 export const RELAY_POLL_MS = 3_000;
@@ -79,6 +82,34 @@ export function cloudCapabilitiesOf(health: Health | undefined): ReadonlySet<Clo
 
 export function hasCloudCapability(health: Health | undefined, capability: CloudCapability): boolean {
 	return Boolean(health?.cloudCapabilities?.includes(capability));
+}
+
+/** Parses additive RFC-010 `cloudMode` operational state from `/api/health` (undefined on N-1 servers). */
+export function cloudModeOf(health: ServerHealth | undefined): CloudMode | undefined {
+	const raw = health?.cloudMode;
+	if (!raw || typeof raw !== "object") return undefined;
+	return {
+		enabled: Boolean(raw.enabled),
+		acceptNew: Boolean(raw.acceptNew),
+		drainMode: Boolean(raw.drainMode),
+		pauseExec: Boolean(raw.pauseExec),
+	};
+}
+
+/** Whether Cloud Conversations are currently in drain mode (prefers additive `cloudMode.drainMode` over legacy capability heuristic). */
+export function isCloudDrainMode(
+	cloudMode: CloudMode | undefined,
+	capabilities: ReadonlySet<CloudCapability>,
+): boolean {
+	return cloudMode ? cloudMode.drainMode : capabilities.has("drain") && !capabilities.has("messages");
+}
+
+/** Whether the `Seal` action may be shown: strictly `cloudMode.drainMode` when `cloudMode` is advertised, else `cloudCapabilities.includes("drain")`. */
+export function canSealCloudConversations(
+	cloudMode: CloudMode | undefined,
+	capabilities: ReadonlySet<CloudCapability>,
+): boolean {
+	return cloudMode ? cloudMode.drainMode : capabilities.has("drain");
 }
 
 /** Explicitly invalidates the 5-minute `/api/health` cache (e.g. on auth/settings changes or 404/503 responses). */

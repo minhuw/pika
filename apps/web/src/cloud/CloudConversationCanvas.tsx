@@ -334,10 +334,13 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 		<div className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink" data-cloud-streaming="">
 			{streaming.thinking && <ThinkingDisclosure text={streaming.thinking} live />}
 			{streaming.activeTools.length > 0 && (
-				<div className="flex flex-wrap items-center gap-1.5">
+				<div className="flex flex-wrap items-center gap-1.5" data-cloud-active-tools="">
 					{streaming.activeTools.map((tool) => (
 						<span
 							key={tool.id}
+							data-cloud-active-tool={tool.id}
+							data-cloud-tool-status={tool.status}
+							aria-label={`${tool.name}: ${tool.status === "error" ? "failed" : tool.status === "done" ? "succeeded" : "running"}`}
 							className={cx(
 								"inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]",
 								tool.status === "error"
@@ -347,8 +350,17 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 										: "border-line-strong bg-raised text-ink",
 							)}
 						>
-							{tool.status === "running" ? <WorkingRing size={10} /> : <Wrench size={11} {...ICON} />}
+							{tool.status === "running" ? (
+								<WorkingRing size={10} />
+							) : tool.status === "error" ? (
+								<AlertTriangle size={11} {...ICON} />
+							) : (
+								<Check size={11} {...ICON} />
+							)}
 							<span>{tool.name}</span>
+							{tool.status === "error" && (
+								<span className="font-sans text-[11px] font-medium">failed</span>
+							)}
 						</span>
 					))}
 				</div>
@@ -430,7 +442,15 @@ export function CloudConversationCanvas({
 	const providers: readonly HarnessModelProvider[] = ctrl.models?.providers ?? [];
 	const capabilities = ctrl.capabilities;
 	const isSealed = detail?.lifecycleState === "sealed";
-	const isReadOnly = isSealed || ctrl.drainMode;
+	const isDrainMode = ctrl.drainMode;
+	const isPausedExec = ctrl.pauseExec;
+	const acceptsNew = ctrl.acceptNew;
+	const canSeal = ctrl.canSeal;
+	const isReadOnly = isSealed || isDrainMode || isPausedExec || !acceptsNew;
+	const requiresVerifiedExport = isSealed || isDrainMode;
+	const verifiedReceipt = detail ? ctrl.verifiedExports[detail.id] : undefined;
+	const hasVerifiedExport = Boolean(detail && isSealed && ctrl.hasVerifiedExport(detail));
+	const deleteBlockedByExport = Boolean(detail && requiresVerifiedExport && !hasVerifiedExport);
 	const running = isActiveCloudStatus(detail?.status);
 	const canContinue = Boolean(
 		detail &&
@@ -868,7 +888,7 @@ export function CloudConversationCanvas({
 									</DropdownMenuIcon>
 									Export NDJSON
 								</DropdownMenuItem>
-								{capabilities.has("drain") && !isSealed && (
+								{canSeal && !isSealed && (
 									<DropdownMenuItem
 										disabled={ctrl.sealing}
 										onClick={() => setConfirmSeal(true)}
@@ -882,11 +902,17 @@ export function CloudConversationCanvas({
 								)}
 								<DropdownMenuSeparator />
 								{!isReadOnly && (
-									<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { archived: true })}>
-										Archive
+									<DropdownMenuItem onClick={() => void ctrl.patchConversation(detail.id, { archived: !detail.archived })}>
+										{detail.archived ? "Unarchive" : "Archive"}
 									</DropdownMenuItem>
 								)}
-								<DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)} data-cloud-menu-delete="">
+								<DropdownMenuItem
+									variant="destructive"
+									disabled={deleteBlockedByExport}
+									onClick={() => setConfirmDelete(true)}
+									data-cloud-menu-delete=""
+									data-cloud-delete-blocked={deleteBlockedByExport ? "true" : undefined}
+								>
 									Delete…
 								</DropdownMenuItem>
 							</DropdownMenuContent>
@@ -896,7 +922,7 @@ export function CloudConversationCanvas({
 			</header>
 
 			{/* Optional read-only / desync / export status banners */}
-			{(isSealed || ctrl.drainMode || detail?.archiveState === "desynced" || ctrl.exportNotice) && (
+			{(isSealed || isDrainMode || isPausedExec || !acceptsNew || detail?.archiveState === "desynced" || ctrl.exportNotice) && (
 				<div className="shrink-0 px-5 pt-3">
 					<div className="mx-auto w-full max-w-[780px] space-y-2">
 					{isSealed && (
@@ -907,15 +933,37 @@ export function CloudConversationCanvas({
 									{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
 									{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
 									{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
+									{hasVerifiedExport
+										? " · Export verified."
+										: " Export and verify NDJSON checksum before deleting."}
 								</p>
 							</Callout>
 						</div>
 					)}
-					{!isSealed && ctrl.drainMode && (
+					{!isSealed && isDrainMode && (
 						<div data-cloud-drain-banner="">
 							<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
 								<p className="text-[12px] text-muted">
-									New messages are temporarily paused while this server drains Cloud Conversations. You can inspect transcripts and export NDJSON.
+									New messages are paused while this server drains Cloud Conversations.
+									{isPausedExec ? " Execution is paused." : ""} You can inspect transcripts, seal, and export verified NDJSON before deleting.
+								</p>
+							</Callout>
+						</div>
+					)}
+					{!isSealed && !isDrainMode && isPausedExec && (
+						<div data-cloud-paused-banner="">
+							<Callout tone="yellow" title="Cloud execution paused">
+								<p className="text-[12px] text-muted">
+									Cloud execution is temporarily paused by the server administrator. You can inspect transcripts and export NDJSON.
+								</p>
+							</Callout>
+						</div>
+					)}
+					{!isSealed && !isDrainMode && !isPausedExec && !acceptsNew && (
+						<div data-cloud-frozen-banner="">
+							<Callout tone="yellow" title="New cloud messages paused">
+								<p className="text-[12px] text-muted">
+									This server is not accepting new Cloud Conversations or messages right now. You can inspect transcripts and export NDJSON.
 								</p>
 							</Callout>
 						</div>
@@ -943,16 +991,32 @@ export function CloudConversationCanvas({
 						</div>
 					)}
 					{ctrl.exportNotice && (
-						<div data-cloud-export-notice="">
+						<div data-cloud-export-notice="" data-cloud-export-verified={ctrl.exportNotice.verified ? "true" : "false"}>
 							<Callout
-								tone={ctrl.exportNotice.incomplete ? "yellow" : "neutral"}
-								title={ctrl.exportNotice.incomplete ? "Incomplete export (rescue mode)" : "Exported NDJSON"}
+								tone={
+									ctrl.exportNotice.incomplete
+										? "yellow"
+										: !ctrl.exportNotice.verified
+											? "red"
+											: "neutral"
+								}
+								title={
+									ctrl.exportNotice.incomplete
+										? "Incomplete export (rescue mode)"
+										: !ctrl.exportNotice.verified
+											? "Export verification failed"
+											: "Exported & verified NDJSON"
+								}
 							>
 								<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
 									<span>
 										{ctrl.exportNotice.incomplete
-											? "Server flagged X-Pika-Export-Incomplete. Inspect the downloaded NDJSON before deleting this conversation."
-											: `Downloaded ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}.`}
+											? ctrl.exportNotice.verificationError ??
+												"Server flagged X-Pika-Export-Incomplete. Sealed deletion remains blocked until a complete export is verified."
+											: !ctrl.exportNotice.verified
+												? ctrl.exportNotice.verificationError ??
+													"Export checksum verification failed. Sealed deletion remains blocked."
+												: `Downloaded & verified ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}.`}
 									</span>
 									<button
 										type="button"
@@ -1076,13 +1140,24 @@ export function CloudConversationCanvas({
 								<span>
 									{isSealed
 										? "This conversation is sealed and read-only."
-										: "Cloud Conversations are in drain mode — sending new messages is disabled."}
+										: isDrainMode
+											? "Cloud Conversations are in drain mode — sending new messages is disabled."
+											: isPausedExec
+												? "Cloud execution is paused — sending new messages is temporarily disabled."
+												: "This server is not accepting new Cloud messages right now."}
 								</span>
 							</span>
 							{detail && (
 								<div className="flex items-center gap-2">
-									{!isSealed && capabilities.has("drain") && (
-										<Button type="button" size="sm" variant="outline" disabled={ctrl.sealing} onClick={() => setConfirmSeal(true)}>
+									{!isSealed && canSeal && (
+										<Button
+											type="button"
+											size="sm"
+											variant="outline"
+											disabled={ctrl.sealing}
+											onClick={() => setConfirmSeal(true)}
+											data-cloud-readonly-seal=""
+										>
 											<Lock size={12} {...ICON} />
 											<span>{ctrl.sealing ? "Sealing…" : "Seal"}</span>
 										</Button>
@@ -1098,6 +1173,25 @@ export function CloudConversationCanvas({
 										<Download size={12} {...ICON} />
 										<span>{ctrl.exporting ? "Exporting…" : "Export NDJSON"}</span>
 									</Button>
+									{requiresVerifiedExport && (
+										<Button
+											type="button"
+											size="sm"
+											variant="destructive"
+											disabled={deleteBlockedByExport}
+											onClick={() => setConfirmDelete(true)}
+											data-cloud-readonly-delete=""
+											{...tip(
+												deleteBlockedByExport
+													? isSealed
+														? "Export and verify NDJSON checksum before deleting"
+														: "Seal, export, and verify NDJSON before deleting in drain mode"
+													: "Delete verified sealed conversation",
+											)}
+										>
+											<span>Delete</span>
+										</Button>
+									)}
 								</div>
 							)}
 						</div>
@@ -1383,7 +1477,9 @@ export function CloudConversationCanvas({
 				<ConfirmDialog
 					title={`Delete “${cloudConversationTitle(detail)}”?`}
 					confirmLabel="Delete conversation"
+					confirmDisabled={deleteBlockedByExport}
 					onConfirm={() => {
+						if (deleteBlockedByExport) return;
 						setConfirmDelete(false);
 						void ctrl.deleteConversation(detail);
 					}}
@@ -1391,7 +1487,11 @@ export function CloudConversationCanvas({
 				>
 					<p className="text-[13px] text-muted">
 						This permanently deletes this Cloud Conversation, withdraws its Archive mirror stream, and queues durable storage cleanup.
-						{isSealed && " Sealed export checksums will be verified before deletion."}
+						{isSealed && verifiedReceipt && hasVerifiedExport
+							? ` Verified export receipt (${verifiedReceipt.sealedSha256.slice(0, 12)}…) will be checked on delete.`
+							: requiresVerifiedExport
+								? " Export and verify the NDJSON checksum before deleting."
+								: ""}
 					</p>
 				</ConfirmDialog>
 			)}

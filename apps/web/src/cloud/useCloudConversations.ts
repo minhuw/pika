@@ -1,5 +1,5 @@
 import type { AgentThinkingLevel, ServiceTier } from "@pika/protocol";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApi } from "../lib/api";
 import {
@@ -8,6 +8,7 @@ import {
 	type CloudConversationDetail,
 	type CloudConversationStatus,
 	type CloudConversationSummary,
+	type CloudConversationsPage,
 	type CloudConversationTools,
 	type CloudDeliveryMode,
 	type CloudEventSubscription,
@@ -17,18 +18,29 @@ import {
 	type CloudModelsResponse,
 	type CloudSseEvent,
 	type CloudTransportMode,
+	type CloudVerifiedExportReceipt,
 	extractLiveStreamFromSnapshot,
+	extractLiveToolsFromSnapshot,
 	generateCloudRequestId,
 	generateIdempotencyKey,
+	matchesVerifiedCloudExport,
 	normalizeCloudMessageEntry,
 	triggerCloudExportDownload,
+	verifyCloudExportResult,
 } from "../lib/cloud";
-import { invalidateHealthOnDegradedStatus } from "../lib/relay";
-import type { CloudCapability } from "../lib/types";
+import {
+	canSealCloudConversations,
+	invalidateHealthOnDegradedStatus,
+	isCloudDrainMode,
+} from "../lib/relay";
+import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
 export const CLOUD_MODELS_KEY = ["cloud", "models"] as const;
+
+const CLOUD_MESSAGES_PAGE_LIMIT = 100;
+const MAX_CLOUD_CATCHUP_PAGES = 50;
 
 export interface CloudStreamingTool {
 	id: string;
@@ -72,6 +84,8 @@ export interface CloudExportNotice {
 	sealedEntryId: number | null;
 	sha256: string | null;
 	incomplete: boolean;
+	verified: boolean;
+	verificationError?: string | null;
 }
 
 export function cloudConversationTitle(conv: Pick<CloudConversationSummary, "name" | "id">): string {
@@ -126,6 +140,7 @@ function normalizeSseMessageEntry(raw: unknown): CloudMessageEntry | null {
 export interface UseCloudConversationsOptions {
 	enabled: boolean;
 	capabilities: ReadonlySet<CloudCapability>;
+	cloudMode?: CloudMode | undefined;
 	client: NodesClient | null;
 	socketStatus: NodesSnapshot["status"];
 	routeConversationId?: string | undefined;
@@ -135,8 +150,17 @@ export interface UseCloudConversationsOptions {
 export interface CloudConversationsController {
 	enabled: boolean;
 	capabilities: ReadonlySet<CloudCapability>;
+	cloudMode: CloudMode | undefined;
 	drainMode: boolean;
+	pauseExec: boolean;
+	acceptNew: boolean;
+	canSeal: boolean;
 	conversations: readonly CloudConversationSummary[];
+	showArchived: boolean;
+	setShowArchived: (archived: boolean) => void;
+	hasMoreConversations: boolean;
+	loadingMoreConversations: boolean;
+	loadMoreConversations: () => Promise<void>;
 	loadingList: boolean;
 	listError: unknown;
 	models: CloudModelsResponse | undefined;
@@ -159,6 +183,10 @@ export interface CloudConversationsController {
 	actionError: string | null;
 	actionErrorCode: string | undefined;
 	exportNotice: CloudExportNotice | null;
+	verifiedExports: Readonly<Record<string, CloudVerifiedExportReceipt>>;
+	hasVerifiedExport: (
+		conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
+	) => boolean;
 	selectConversation: (id: string) => void;
 	startNewDraft: () => void;
 	createAndSend: (input: CloudCreateAndSendInput) => Promise<CloudConversationDetail>;
@@ -177,7 +205,7 @@ export interface CloudConversationsController {
 }
 
 export function useCloudConversations(options: UseCloudConversationsOptions): CloudConversationsController {
-	const { enabled, capabilities, client, socketStatus, routeConversationId, onNavigateCloud } = options;
+	const { enabled, capabilities, cloudMode, client, socketStatus, routeConversationId, onNavigateCloud } = options;
 	const api = useApi();
 	const queryClient = useQueryClient();
 
@@ -191,12 +219,33 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[api, queryClient],
 	);
 
-	const drainMode = capabilities.has("drain") && !capabilities.has("messages");
+	const drainMode = isCloudDrainMode(cloudMode, capabilities);
+	const pauseExec = cloudMode ? cloudMode.pauseExec : false;
+	const acceptNew = cloudMode ? cloudMode.acceptNew : !drainMode;
+	const canSeal = canSealCloudConversations(cloudMode, capabilities);
 	const sseSupported = capabilities.has("sse");
 
-	const listQuery = useQuery({
-		queryKey: CLOUD_CONVERSATIONS_KEY,
-		queryFn: () => cloudApi.listConversations({ order: "updated", limit: 100, includeSealed: true }),
+	const [showArchived, setShowArchived] = useState(false);
+	const showArchivedRef = useRef(showArchived);
+	showArchivedRef.current = showArchived;
+
+	const listQueryKey = useMemo(
+		() => [...CLOUD_CONVERSATIONS_KEY, showArchived ? "archived" : "active"] as const,
+		[showArchived],
+	);
+
+	const listQuery = useInfiniteQuery({
+		queryKey: listQueryKey,
+		initialPageParam: undefined as string | undefined,
+		queryFn: ({ pageParam }) =>
+			cloudApi.listConversations({
+				order: "updated",
+				limit: 100,
+				archived: showArchived,
+				includeSealed: true,
+				...(pageParam ? { cursor: pageParam } : {}),
+			}),
+		getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
 		enabled,
 		staleTime: 15_000,
 	});
@@ -209,10 +258,19 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		retry: false,
 	});
 
-	const conversations = useMemo(
-		() => sortCloudConversations((listQuery.data?.items ?? []).filter((item) => !item.archived && item.lifecycleState !== "deleting")),
-		[listQuery.data?.items],
-	);
+	const conversations = useMemo(() => {
+		const byId = new Map<string, CloudConversationSummary>();
+		for (const page of listQuery.data?.pages ?? []) {
+			for (const item of page.items) {
+				if (item.lifecycleState === "deleting") continue;
+				if (item.archived !== showArchived) continue;
+				byId.set(item.id, item);
+			}
+		}
+		return sortCloudConversations([...byId.values()]);
+	}, [listQuery.data?.pages, showArchived]);
+	const conversationsRef = useRef<readonly CloudConversationSummary[]>(conversations);
+	conversationsRef.current = conversations;
 
 	const [selectedId, setSelectedId] = useState<string | undefined>(routeConversationId);
 	const [draftMode, setDraftMode] = useState<boolean>(() => !routeConversationId);
@@ -231,6 +289,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	const [actionError, setActionError] = useState<string | null>(null);
 	const [actionErrorCode, setActionErrorCode] = useState<string | undefined>(undefined);
 	const [exportNotice, setExportNotice] = useState<CloudExportNotice | null>(null);
+	const [verifiedExports, setVerifiedExports] = useState<Readonly<Record<string, CloudVerifiedExportReceipt>>>({});
 
 	const subscriptionRef = useRef<CloudEventSubscription | null>(null);
 	const messagesRef = useRef<CloudMessageEntry[]>(messages);
@@ -239,6 +298,17 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	detailRef.current = activeDetail;
 	const selectedIdRef = useRef<string | undefined>(selectedId);
 	selectedIdRef.current = selectedId;
+	const verifiedExportsRef = useRef<Readonly<Record<string, CloudVerifiedExportReceipt>>>(verifiedExports);
+	verifiedExportsRef.current = verifiedExports;
+
+	// Contiguous catch-up cursor & live-entry buffer (RFC-010 P1-04):
+	// `syncedAfterEntryRef` advances ONLY once continuous coverage up to that ID is verified,
+	// so truncated SSE snapshots or in-flight live appends never jump over missed entries.
+	const syncedAfterEntryRef = useRef<number | undefined>(undefined);
+	const catchUpActiveRef = useRef(false);
+	const bufferedLiveEntriesRef = useRef<CloudMessageEntry[]>([]);
+	const catchUpInFlightRef = useRef<Promise<void> | null>(null);
+	const catchUpRerunRef = useRef<{ requested: boolean; gapFromEntry?: number }>({ requested: false });
 
 	// Sync external route `/workspace/cloud/:conversationId` changes.
 	useEffect(() => {
@@ -259,11 +329,39 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 	const upsertListSummary = useCallback(
 		(updated: CloudConversationSummary) => {
-			queryClient.setQueryData(CLOUD_CONVERSATIONS_KEY, (prev: { items: CloudConversationSummary[]; nextCursor?: string | null } | undefined) => {
-				const existing = prev?.items ?? [];
-				const idx = existing.findIndex((item) => item.id === updated.id);
-				const nextItems = idx >= 0 ? existing.map((item, i) => (i === idx ? { ...item, ...updated } : item)) : [updated, ...existing];
-				return { items: nextItems, nextCursor: prev?.nextCursor ?? null };
+			const targetKey = [...CLOUD_CONVERSATIONS_KEY, updated.archived ? "archived" : "active"] as const;
+			const otherKey = [...CLOUD_CONVERSATIONS_KEY, updated.archived ? "active" : "archived"] as const;
+			queryClient.setQueryData<InfiniteData<CloudConversationsPage>>(targetKey, (prev) => {
+				if (!prev || prev.pages.length === 0) {
+					return { pages: [{ items: [updated], nextCursor: null }], pageParams: [undefined] };
+				}
+				let found = false;
+				const nextPages = prev.pages.map((page) => {
+					const idx = page.items.findIndex((item) => item.id === updated.id);
+					if (idx < 0) return page;
+					found = true;
+					return {
+						...page,
+						items: page.items.map((item, i) => (i === idx ? { ...item, ...updated } : item)),
+					};
+				});
+				if (!found) {
+					nextPages[0] = {
+						...nextPages[0]!,
+						items: [updated, ...nextPages[0]!.items],
+					};
+				}
+				return { ...prev, pages: nextPages };
+			});
+			queryClient.setQueryData<InfiniteData<CloudConversationsPage>>(otherKey, (prev) => {
+				if (!prev) return prev;
+				return {
+					...prev,
+					pages: prev.pages.map((page) => ({
+						...page,
+						items: page.items.filter((item) => item.id !== updated.id),
+					})),
+				};
 			});
 		},
 		[queryClient],
@@ -271,39 +369,185 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 	const removeFromList = useCallback(
 		(id: string) => {
-			queryClient.setQueryData(CLOUD_CONVERSATIONS_KEY, (prev: { items: CloudConversationSummary[]; nextCursor?: string | null } | undefined) => {
+			queryClient.setQueriesData<InfiniteData<CloudConversationsPage>>({ queryKey: CLOUD_CONVERSATIONS_KEY }, (prev) => {
 				if (!prev) return prev;
-				return { ...prev, items: prev.items.filter((item) => item.id !== id) };
+				return {
+					...prev,
+					pages: prev.pages.map((page) => ({
+						...page,
+						items: page.items.filter((item) => item.id !== id),
+					})),
+				};
 			});
 		},
 		[queryClient],
 	);
 
 	const hydrateConversation = useCallback(
-		async (id: string, opts?: { incremental?: boolean }) => {
-			if (!opts?.incremental) setLoadingDetail(true);
-			try {
-				const afterEntry = opts?.incremental ? highestEntryId(messagesRef.current) : undefined;
-				const [detail, page] = await Promise.all([
-					cloudApi.getConversation(id),
-					cloudApi.listMessages(id, afterEntry !== undefined ? { afterEntry, limit: 100 } : { limit: 100 }),
-				]);
-				if (selectedIdRef.current !== id) return;
-				setActiveDetail(detail);
-				upsertListSummary(detail);
-				setMessages((prev) => (opts?.incremental ? mergeCloudMessages(prev, page.items) : mergeCloudMessages([], page.items)));
-				if (!opts?.incremental) {
+		async (id: string, opts?: { incremental?: boolean; gapFromEntry?: number }) => {
+			const isIncremental = Boolean(opts?.incremental);
+			if (!isIncremental) {
+				setLoadingDetail(true);
+				syncedAfterEntryRef.current = undefined;
+				catchUpActiveRef.current = false;
+				bufferedLiveEntriesRef.current = [];
+				catchUpRerunRef.current = { requested: false };
+				try {
+					const [detail, page] = await Promise.all([
+						cloudApi.getConversation(id),
+						cloudApi.listMessages(id, { limit: CLOUD_MESSAGES_PAGE_LIMIT }),
+					]);
+					if (selectedIdRef.current !== id) return;
+					setActiveDetail(detail);
+					upsertListSummary(detail);
+					const merged = mergeCloudMessages([], page.items);
+					setMessages(merged);
 					setHasMoreBefore(Boolean(page.hasMoreBefore));
+					syncedAfterEntryRef.current = highestEntryId(merged);
+					if (!isActiveCloudStatus(detail.status)) {
+						setStreaming(EMPTY_CLOUD_STREAMING);
+						setCompacting(false);
+					}
+				} catch (cause) {
+					if (selectedIdRef.current === id) setErrorFromCause(cause);
+				} finally {
+					if (selectedIdRef.current === id) setLoadingDetail(false);
 				}
-				if (!isActiveCloudStatus(detail.status)) {
-					setStreaming(EMPTY_CLOUD_STREAMING);
-					setCompacting(false);
-				}
-			} catch (cause) {
-				if (selectedIdRef.current === id) setErrorFromCause(cause);
-			} finally {
-				if (!opts?.incremental && selectedIdRef.current === id) setLoadingDetail(false);
+				return;
 			}
+
+			// Incremental / gap catch-up: serialize concurrent calls and paginate continuously via `hasMoreAfter`.
+			if (catchUpInFlightRef.current) {
+				catchUpRerunRef.current.requested = true;
+				if (opts?.gapFromEntry !== undefined) {
+					catchUpRerunRef.current.gapFromEntry =
+						catchUpRerunRef.current.gapFromEntry !== undefined
+							? Math.min(catchUpRerunRef.current.gapFromEntry, opts.gapFromEntry)
+							: opts.gapFromEntry;
+				}
+				return catchUpInFlightRef.current;
+			}
+
+			const run = (async () => {
+				let passIndex = 0;
+				do {
+					const requestedGap = passIndex === 0 ? opts?.gapFromEntry : catchUpRerunRef.current.gapFromEntry;
+					catchUpRerunRef.current = { requested: false };
+					passIndex++;
+					catchUpActiveRef.current = true;
+
+					const startCursor =
+						requestedGap !== undefined
+							? syncedAfterEntryRef.current !== undefined
+								? Math.min(syncedAfterEntryRef.current, requestedGap)
+								: requestedGap
+							: syncedAfterEntryRef.current;
+
+					const detailSettledPromise = cloudApi.getConversation(id).then(
+						(value) => ({ ok: true as const, value }),
+						(error: unknown) => ({ ok: false as const, error }),
+					);
+
+					try {
+						if (startCursor === undefined) {
+							const page = await cloudApi.listMessages(id, { limit: CLOUD_MESSAGES_PAGE_LIMIT });
+							const detailSettled = await detailSettledPromise;
+							if (selectedIdRef.current !== id) return;
+							if (!detailSettled.ok) throw detailSettled.error;
+							const detail = detailSettled.value;
+							const buffered = bufferedLiveEntriesRef.current.splice(0);
+							const combined = buffered.length > 0 ? [...page.items, ...buffered] : page.items;
+							setActiveDetail(detail);
+							upsertListSummary(detail);
+							setMessages((prev) => mergeCloudMessages(prev, combined));
+							setHasMoreBefore(Boolean(page.hasMoreBefore));
+							const maxId = highestEntryId(combined);
+							if (maxId !== undefined) syncedAfterEntryRef.current = maxId;
+							if (!isActiveCloudStatus(detail.status)) {
+								setStreaming(EMPTY_CLOUD_STREAMING);
+								setCompacting(false);
+							}
+							continue;
+						}
+
+						let cursor = startCursor;
+						const collected: CloudMessageEntry[] = [];
+						let reachedEnd = false;
+						let loopError: unknown;
+						try {
+							for (let pageCount = 0; pageCount < MAX_CLOUD_CATCHUP_PAGES; pageCount++) {
+								const page = await cloudApi.listMessages(id, {
+									afterEntry: cursor,
+									limit: CLOUD_MESSAGES_PAGE_LIMIT,
+								});
+								if (selectedIdRef.current !== id) return;
+								if (page.items.length > 0) collected.push(...page.items);
+								const pageMaxId = highestEntryId(page.items);
+								const nextCursor =
+									typeof page.nextAfterEntry === "number" && page.nextAfterEntry > cursor
+										? page.nextAfterEntry
+										: pageMaxId !== undefined && pageMaxId > cursor
+											? pageMaxId
+											: undefined;
+								if (nextCursor !== undefined) cursor = nextCursor;
+								if (!page.hasMoreAfter) {
+									reachedEnd = true;
+									break;
+								}
+								if (nextCursor === undefined) break;
+							}
+						} catch (err) {
+							loopError = err;
+						}
+
+						const detailSettled = await detailSettledPromise;
+						if (selectedIdRef.current !== id) return;
+
+						const buffered = reachedEnd && !loopError ? bufferedLiveEntriesRef.current.splice(0) : [];
+						const toMerge = buffered.length > 0 ? [...collected, ...buffered] : collected;
+						if (toMerge.length > 0) {
+							setMessages((prev) => mergeCloudMessages(prev, toMerge));
+						}
+						if (cursor > startCursor || (reachedEnd && buffered.length > 0)) {
+							const bufferedMax = reachedEnd && !loopError ? highestEntryId(buffered) : undefined;
+							const nextSynced = bufferedMax !== undefined ? Math.max(cursor, bufferedMax) : cursor;
+							syncedAfterEntryRef.current =
+								syncedAfterEntryRef.current !== undefined
+									? Math.max(syncedAfterEntryRef.current, nextSynced)
+									: nextSynced;
+						}
+
+						if (detailSettled.ok) {
+							const detail = detailSettled.value;
+							setActiveDetail(detail);
+							upsertListSummary(detail);
+							if (!isActiveCloudStatus(detail.status)) {
+								setStreaming(EMPTY_CLOUD_STREAMING);
+								setCompacting(false);
+							}
+						}
+						if (loopError) {
+							setErrorFromCause(loopError);
+							return;
+						}
+						if (!detailSettled.ok) {
+							setErrorFromCause(detailSettled.error);
+							return;
+						}
+					} catch (cause) {
+						if (selectedIdRef.current === id) setErrorFromCause(cause);
+						return;
+					}
+				} while (catchUpRerunRef.current.requested && selectedIdRef.current === id);
+			})().finally(() => {
+				catchUpActiveRef.current = false;
+				if (catchUpInFlightRef.current === run) {
+					catchUpInFlightRef.current = null;
+				}
+			});
+
+			catchUpInFlightRef.current = run;
+			return run;
 		},
 		[cloudApi, setErrorFromCause, upsertListSummary],
 	);
@@ -339,13 +583,58 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 						: Array.isArray(payload.messages)
 							? payload.messages
 							: [];
-				const normalized = rawEntries.map(normalizeSseMessageEntry).filter((item): item is CloudMessageEntry => item !== null);
-				if (normalized.length > 0) {
-					setMessages((prev) => mergeCloudMessages(prev, normalized));
+				const normalized = rawEntries
+					.map(normalizeSseMessageEntry)
+					.filter((item): item is CloudMessageEntry => item !== null)
+					.sort((a, b) => a.id - b.id);
+
+				const explicitGapFrom =
+					typeof payload.gapFromEntry === "number" &&
+					Number.isSafeInteger(payload.gapFromEntry) &&
+					payload.gapFromEntry >= 0
+						? payload.gapFromEntry
+						: undefined;
+				const hasExplicitGap = payload.snapshotTruncated === true || explicitGapFrom !== undefined;
+				const beforeNum =
+					typeof payload.before === "number" && Number.isSafeInteger(payload.before) ? payload.before : undefined;
+				const syncedCursor = syncedAfterEntryRef.current;
+				const oldestNormalizedId = normalized.length > 0 ? normalized[0]!.id : undefined;
+				const hasInferredGap =
+					!hasExplicitGap &&
+					syncedCursor !== undefined &&
+					beforeNum !== undefined &&
+					beforeNum > syncedCursor &&
+					(oldestNormalizedId === undefined || oldestNormalizedId > syncedCursor + 1);
+
+				if (hasExplicitGap || hasInferredGap) {
+					// Hold live cursor steady until continuous multi-page catch-up fills the gap.
+					catchUpActiveRef.current = true;
+					if (hasInferredGap) {
+						void hydrateConversation(id, { incremental: true, gapFromEntry: syncedCursor });
+					}
+				} else if (normalized.length > 0) {
+					if (catchUpActiveRef.current) {
+						bufferedLiveEntriesRef.current.push(...normalized);
+					} else {
+						setMessages((prev) => mergeCloudMessages(prev, normalized));
+						const snapMax = highestEntryId(normalized);
+						if (snapMax !== undefined) {
+							syncedAfterEntryRef.current =
+								syncedAfterEntryRef.current !== undefined
+									? Math.max(syncedAfterEntryRef.current, snapMax)
+									: snapMax;
+						}
+					}
 				}
+
 				const liveStream = extractLiveStreamFromSnapshot(payload);
-				if (liveStream.text || liveStream.thinking) {
-					setStreaming((prev) => ({ ...prev, text: liveStream.text, thinking: liveStream.thinking }));
+				const liveTools = extractLiveToolsFromSnapshot(payload);
+				if (liveStream.text || liveStream.thinking || liveTools !== undefined) {
+					setStreaming((prev) => ({
+						text: liveStream.text || prev.text,
+						thinking: liveStream.thinking || prev.thinking,
+						activeTools: liveTools !== undefined ? liveTools : prev.activeTools,
+					}));
 				}
 				if (typeof payload.compacting === "boolean") {
 					setCompacting(payload.compacting);
@@ -417,11 +706,41 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 			if (frame.event === "tool_execution_end" && payload) {
 				const toolId = String(payload.toolCallId ?? payload.id ?? "");
-				const isError = Boolean(payload.isError);
-				setStreaming((prev) => ({
-					...prev,
-					activeTools: prev.activeTools.map((t) => (t.id === toolId ? { ...t, status: isError ? "error" : "done" } : t)),
-				}));
+				const toolName =
+					typeof payload.toolName === "string"
+						? payload.toolName
+						: typeof payload.name === "string"
+							? payload.name
+							: "tool";
+				const isError =
+					Boolean(payload.isError) ||
+					payload.status === "error" ||
+					(typeof payload.result === "object" &&
+						payload.result !== null &&
+						Boolean((payload.result as { isError?: unknown }).isError));
+				const detailText = typeof payload.error === "string" ? payload.error : undefined;
+				const nextStatus: CloudStreamingTool["status"] = isError ? "error" : "done";
+				setStreaming((prev) => {
+					const exists = toolId !== "" && prev.activeTools.some((t) => t.id === toolId);
+					if (exists) {
+						return {
+							...prev,
+							activeTools: prev.activeTools.map((t) =>
+								t.id === toolId
+									? { ...t, name: toolName || t.name, status: nextStatus, ...(detailText ? { detail: detailText } : {}) }
+									: t,
+							),
+						};
+					}
+					const fallbackId = toolId || `tool-${Date.now()}`;
+					return {
+						...prev,
+						activeTools: [
+							...prev.activeTools,
+							{ id: fallbackId, name: toolName, status: nextStatus, ...(detailText ? { detail: detailText } : {}) },
+						],
+					};
+				});
 				return;
 			}
 
@@ -434,7 +753,15 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			) {
 				const entry = normalizeSseMessageEntry(payload?.entry ?? payload);
 				if (entry) {
-					setMessages((prev) => mergeCloudMessages(prev, [entry]));
+					if (catchUpActiveRef.current) {
+						bufferedLiveEntriesRef.current.push(entry);
+					} else {
+						setMessages((prev) => mergeCloudMessages(prev, [entry]));
+						syncedAfterEntryRef.current =
+							syncedAfterEntryRef.current !== undefined
+								? Math.max(syncedAfterEntryRef.current, entry.id)
+								: entry.id;
+					}
 					const role = entry.role ?? (entry.message?.role as string | undefined);
 					if (role === "assistant") {
 						setStreaming(EMPTY_CLOUD_STREAMING);
@@ -453,7 +780,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 
 			if (frame.event === "compaction_end") {
 				setCompacting(false);
-				void hydrateConversation(id, { incremental: false });
+				void hydrateConversation(id, { incremental: true });
 				return;
 			}
 
@@ -477,6 +804,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	useEffect(() => {
 		subscriptionRef.current?.close();
 		subscriptionRef.current = null;
+		syncedAfterEntryRef.current = undefined;
+		catchUpActiveRef.current = false;
+		bufferedLiveEntriesRef.current = [];
+		catchUpInFlightRef.current = null;
+		catchUpRerunRef.current = { requested: false };
 		setStreaming(EMPTY_CLOUD_STREAMING);
 		setCompacting(false);
 
@@ -498,12 +830,15 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			if (cancelled || selectedIdRef.current !== selectedId) return;
 			const sub = cloudApi.subscribeEvents(selectedId, {
 				sseSupported,
-				getAfterEntry: () => highestEntryId(messagesRef.current),
+				getAfterEntry: () => syncedAfterEntryRef.current,
 				isActiveRun: () => isActiveCloudStatus(detailRef.current?.status),
 				onEvent: (frame) => handleSseEvent(selectedId, frame),
-				onResync: async (reason) => {
+				onResync: async (_reason, ctx) => {
 					if (cancelled || selectedIdRef.current !== selectedId) return;
-					await hydrateConversation(selectedId, { incremental: reason !== "resync_required" });
+					await hydrateConversation(selectedId, {
+						incremental: true,
+						...(ctx?.gapFromEntry !== undefined ? { gapFromEntry: ctx.gapFromEntry } : {}),
+					});
 				},
 				onModeChange: (mode) => {
 					if (!cancelled) setTransportMode(mode);
@@ -521,6 +856,11 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			cancelled = true;
 			subscriptionRef.current?.close();
 			subscriptionRef.current = null;
+			syncedAfterEntryRef.current = undefined;
+			catchUpActiveRef.current = false;
+			bufferedLiveEntriesRef.current = [];
+			catchUpInFlightRef.current = null;
+			catchUpRerunRef.current = { requested: false };
 		};
 	}, [cloudApi, draftMode, enabled, handleSseEvent, hydrateConversation, selectedId, sseSupported]);
 
@@ -529,19 +869,24 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		if (!enabled || !client) return;
 		return client.onCloudConvStatus((event) => {
 			let known = false;
-			queryClient.setQueryData(CLOUD_CONVERSATIONS_KEY, (prev: { items: CloudConversationSummary[]; nextCursor?: string | null } | undefined) => {
+			queryClient.setQueriesData<InfiniteData<CloudConversationsPage>>({ queryKey: CLOUD_CONVERSATIONS_KEY }, (prev) => {
 				if (!prev) return prev;
-				const nextItems = prev.items.map((item) => {
-					if (item.id !== event.conversationId) return item;
-					known = true;
-					return {
-						...item,
-						status: event.status as CloudConversationStatus,
-						...(event.archiveState ? { archiveState: event.archiveState as CloudConversationSummary["archiveState"] } : {}),
-						...(event.updatedAt !== undefined ? { updatedAt: event.updatedAt } : {}),
-					};
-				});
-				return { ...prev, items: nextItems };
+				return {
+					...prev,
+					pages: prev.pages.map((page) => ({
+						...page,
+						items: page.items.map((item) => {
+							if (item.id !== event.conversationId) return item;
+							known = true;
+							return {
+								...item,
+								status: event.status as CloudConversationStatus,
+								...(event.archiveState ? { archiveState: event.archiveState as CloudConversationSummary["archiveState"] } : {}),
+								...(event.updatedAt !== undefined ? { updatedAt: event.updatedAt } : {}),
+							};
+						}),
+					})),
+				};
 			});
 			if (!known) {
 				void queryClient.invalidateQueries({ queryKey: CLOUD_CONVERSATIONS_KEY });
@@ -696,17 +1041,16 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			setActionErrorCode(undefined);
 			try {
 				const updated = await cloudApi.patchConversation(id, patch);
-				if (updated.archived) {
-					removeFromList(id);
+				upsertListSummary(updated);
+				if (updated.archived && !showArchivedRef.current) {
 					if (selectedIdRef.current === id) {
 						setSelectedId(undefined);
 						setDraftMode(true);
 						setActiveDetail(undefined);
 						onNavigateCloud?.(undefined);
 					}
-				} else {
-					upsertListSummary(updated);
-					if (selectedIdRef.current === id) setActiveDetail((prev) => ({ ...(prev ?? updated), ...updated }));
+				} else if (selectedIdRef.current === id) {
+					setActiveDetail((prev) => ({ ...(prev ?? updated), ...updated }));
 				}
 				return updated;
 			} catch (cause) {
@@ -714,7 +1058,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				throw cause;
 			}
 		},
-		[cloudApi, onNavigateCloud, removeFromList, setErrorFromCause, upsertListSummary],
+		[cloudApi, onNavigateCloud, setErrorFromCause, upsertListSummary],
 	);
 
 	const sendCommand = useCallback(
@@ -776,6 +1120,13 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			setActionErrorCode(undefined);
 			try {
 				const res = await cloudApi.sealConversation(id);
+				setVerifiedExports((prev) => {
+					if (!(id in prev)) return prev;
+					const next = { ...prev };
+					delete next[id];
+					verifiedExportsRef.current = next;
+					return next;
+				});
 				setActiveDetail((prev) => {
 					if (!prev || prev.id !== id) return prev;
 					const updated: CloudConversationDetail = {
@@ -808,14 +1159,71 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 			setActionErrorCode(undefined);
 			try {
 				const result = await cloudApi.exportConversation(id);
-				triggerCloudExportDownload(id, result);
-				setExportNotice({
-					conversationId: id,
-					count: result.count,
-					sealedEntryId: result.sealedEntryId,
-					sha256: result.sha256,
-					incomplete: result.incomplete,
-				});
+				let known: CloudConversationSummary | undefined =
+					detailRef.current?.id === id
+						? detailRef.current
+						: conversationsRef.current.find((item) => item.id === id);
+				if (known?.lifecycleState === "sealed" && (known.sealedEntryId == null || !known.sealedSha256)) {
+					try {
+						known = await cloudApi.getConversation(id);
+					} catch {
+						// Fail closed during verification below if manifest cannot be read.
+					}
+				}
+				const expected =
+					known?.lifecycleState === "sealed"
+						? {
+								sealedEntryId: known.sealedEntryId ?? null,
+								sealedSha256: known.sealedSha256 ?? null,
+								...(typeof known.sealedEntryCount === "number" && typeof known.sealedInboxCount === "number"
+									? {
+											sealedEntryCount: known.sealedEntryCount,
+											sealedInboxCount: known.sealedInboxCount,
+										}
+									: {}),
+							}
+						: undefined;
+
+				const verification = await verifyCloudExportResult(result, expected);
+				if (verification.verified) {
+					triggerCloudExportDownload(id, result);
+					setVerifiedExports((prev) => {
+						const next = { ...prev, [id]: verification };
+						verifiedExportsRef.current = next;
+						return next;
+					});
+					setExportNotice({
+						conversationId: id,
+						count: verification.count,
+						sealedEntryId: verification.sealedEntryId,
+						sha256: verification.sealedSha256,
+						incomplete: false,
+						verified: true,
+						verificationError: null,
+					});
+				} else {
+					setVerifiedExports((prev) => {
+						if (!(id in prev)) return prev;
+						const next = { ...prev };
+						delete next[id];
+						verifiedExportsRef.current = next;
+						return next;
+					});
+					if (result.incomplete) {
+						triggerCloudExportDownload(id, result);
+					}
+					setExportNotice({
+						conversationId: id,
+						count: result.count,
+						sealedEntryId: result.sealedEntryId,
+						sha256: result.sha256,
+						incomplete: result.incomplete,
+						verified: false,
+						verificationError: verification.reason,
+					});
+					setActionError(verification.reason);
+					setActionErrorCode(result.incomplete ? "export_incomplete" : "export_verification_failed");
+				}
 				return result;
 			} catch (cause) {
 				setErrorFromCause(cause);
@@ -827,17 +1235,50 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		[cloudApi, setErrorFromCause],
 	);
 
+	const hasVerifiedExport = useCallback(
+		(conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined): boolean => {
+			if (!conv) return false;
+			return matchesVerifiedCloudExport(verifiedExports[conv.id], conv);
+		},
+		[verifiedExports],
+	);
+
 	const deleteConversation = useCallback(
 		async (conv: Pick<CloudConversationSummary, "id" | "lifecycleState" | "sealedEntryId" | "sealedSha256">): Promise<void> => {
 			setActionError(null);
 			setActionErrorCode(undefined);
+
+			const requiresVerifiedReceipt = conv.lifecycleState === "sealed" || drainMode;
+			let deleteOptions: { expectedSealedEntryId: number; expectedSealedSha256: string } | undefined;
+			if (requiresVerifiedReceipt) {
+				if (conv.lifecycleState !== "sealed") {
+					const msg = "Seal, export, and verify this conversation's NDJSON checksum before deleting in drain mode.";
+					setActionError(msg);
+					setActionErrorCode("export_verification_required");
+					throw new Error(msg);
+				}
+				const receipt = verifiedExportsRef.current[conv.id];
+				if (!matchesVerifiedCloudExport(receipt, conv)) {
+					const msg = "Export and verify this sealed conversation's NDJSON checksum before deleting.";
+					setActionError(msg);
+					setActionErrorCode("export_verification_required");
+					throw new Error(msg);
+				}
+				deleteOptions = {
+					expectedSealedEntryId: receipt.sealedEntryId,
+					expectedSealedSha256: receipt.sealedSha256,
+				};
+			}
+
 			try {
-				await cloudApi.deleteConversation(
-					conv.id,
-					conv.lifecycleState === "sealed" && conv.sealedEntryId != null && conv.sealedSha256
-						? { expectedSealedEntryId: conv.sealedEntryId, expectedSealedSha256: conv.sealedSha256 }
-						: undefined,
-				);
+				await cloudApi.deleteConversation(conv.id, deleteOptions);
+				setVerifiedExports((prev) => {
+					if (!(conv.id in prev)) return prev;
+					const next = { ...prev };
+					delete next[conv.id];
+					verifiedExportsRef.current = next;
+					return next;
+				});
 				removeFromList(conv.id);
 				if (selectedIdRef.current === conv.id) {
 					setSelectedId(undefined);
@@ -852,8 +1293,14 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 				throw cause;
 			}
 		},
-		[cloudApi, onNavigateCloud, removeFromList, setErrorFromCause],
+		[cloudApi, drainMode, onNavigateCloud, removeFromList, setErrorFromCause],
 	);
+
+	const { hasNextPage, isFetchingNextPage, fetchNextPage } = listQuery;
+	const loadMoreConversations = useCallback(async () => {
+		if (!hasNextPage || isFetchingNextPage) return;
+		await fetchNextPage();
+	}, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
 	const loadEarlierMessages = useCallback(async () => {
 		const id = selectedIdRef.current;
@@ -861,7 +1308,7 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		if (!id || oldest === undefined || loadingMore) return;
 		setLoadingMore(true);
 		try {
-			const page = await cloudApi.listMessages(id, { beforeEntry: oldest, limit: 100 });
+			const page = await cloudApi.listMessages(id, { beforeEntry: oldest, limit: CLOUD_MESSAGES_PAGE_LIMIT });
 			if (selectedIdRef.current !== id) return;
 			setMessages((prev) => mergeCloudMessages(page.items, prev));
 			setHasMoreBefore(Boolean(page.hasMoreBefore));
@@ -888,8 +1335,17 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	return {
 		enabled,
 		capabilities,
+		cloudMode,
 		drainMode,
+		pauseExec,
+		acceptNew,
+		canSeal,
 		conversations,
+		showArchived,
+		setShowArchived,
+		hasMoreConversations: Boolean(hasNextPage),
+		loadingMoreConversations: isFetchingNextPage,
+		loadMoreConversations,
 		loadingList: listQuery.isPending,
 		listError: listQuery.error,
 		models: modelsQuery.data,
@@ -912,6 +1368,8 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		actionError,
 		actionErrorCode,
 		exportNotice,
+		verifiedExports,
+		hasVerifiedExport,
 		selectConversation,
 		startNewDraft,
 		createAndSend,

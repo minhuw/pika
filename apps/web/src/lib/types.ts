@@ -580,6 +580,14 @@ export interface BrowserSession {
 /** RFC-010 granular sub-capabilities advertised by `/api/health` alongside `features: ["cloud_conversations"]`. */
 export type CloudCapability = "messages" | "sse" | "memory" | "web" | "images" | "drain" | (string & {});
 
+/** RFC-010 additive operational mode flags advertised by `/api/health` alongside `cloudCapabilities`. */
+export interface CloudMode {
+	enabled: boolean;
+	acceptNew: boolean;
+	drainMode: boolean;
+	pauseExec: boolean;
+}
+
 /** `GET {base}/api/health`. */
 export interface Health {
 	ok: boolean;
@@ -588,6 +596,8 @@ export interface Health {
 	features: string[];
 	/** RFC-010 granular Cloud Conversations sub-capabilities (absent on N-1 servers). */
 	cloudCapabilities?: CloudCapability[];
+	/** RFC-010 additive Cloud Conversations operational mode flags (absent on N-1 servers). */
+	cloudMode?: CloudMode;
 	/** The commit the server was built from, 7 hex digits; optional for local/dev builds without git metadata. */
 	revision?: string;
 }

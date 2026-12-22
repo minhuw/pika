@@ -185,6 +185,24 @@ export interface CloudExportResult {
 	incomplete: boolean;
 }
 
+export interface CloudExportExpectedManifest {
+	sealedEntryId?: number | null;
+	sealedSha256?: string | null;
+	sealedEntryCount?: number | null;
+	sealedInboxCount?: number | null;
+}
+
+export interface CloudVerifiedExportReceipt {
+	verified: true;
+	sealedEntryId: number;
+	sealedSha256: string;
+	count: number | null;
+}
+
+export type CloudExportVerificationResult =
+	| CloudVerifiedExportReceipt
+	| { verified: false; reason: string; computedSha256?: string };
+
 export interface CloudArchiveRepairResult {
 	id: string;
 	sessionId: string;
@@ -298,8 +316,124 @@ export interface CloudModelsResponse {
 const REQUEST_ID_RE = /^[\x21-\x7E]{1,128}$/;
 const RESERVED_REQUEST_ID_PREFIXES = ["resume:", "compaction:"] as const;
 const MAX_CLOUD_MCP_SERVERS = 16;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export const CLOUD_MCP_MAX_SERVERS = MAX_CLOUD_MCP_SERVERS;
+
+/** Computes lowercase hex SHA-256 of UTF-8 text via WebCrypto (`crypto.subtle.digest`). */
+export async function computeCloudExportSha256(ndjson: string): Promise<string> {
+	const subtle = globalThis.crypto?.subtle;
+	if (!subtle || typeof subtle.digest !== "function") {
+		throw new Error("WebCrypto SHA-256 digest is unavailable in this browser context.");
+	}
+	const bytes = new TextEncoder().encode(ndjson);
+	const digest = await subtle.digest("SHA-256", bytes);
+	return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Verifies a downloaded Cloud NDJSON export client-side before allowing conditional sealed deletion (RFC-010 P0-01):
+ * - Rejects `incomplete === true` (`X-Pika-Export-Incomplete`)
+ * - Requires a valid non-negative integer `sealedEntryId` and 64-hex `X-Pika-Export-Sha256`
+ * - Recomputes SHA-256 of `result.ndjson` via `crypto.subtle.digest` and compares against `X-Pika-Export-Sha256`
+ * - When `expected` is provided, requires exact match against the conversation's sealed manifest.
+ */
+export async function verifyCloudExportResult(
+	result: CloudExportResult,
+	expected?: CloudExportExpectedManifest,
+): Promise<CloudExportVerificationResult> {
+	if (result.incomplete) {
+		return {
+			verified: false,
+			reason: "Server flagged this export as incomplete (X-Pika-Export-Incomplete). Sealed deletion remains blocked until a complete export succeeds.",
+		};
+	}
+	if (result.sealedEntryId === null || !Number.isSafeInteger(result.sealedEntryId) || result.sealedEntryId < 0) {
+		return {
+			verified: false,
+			reason: "Export response is missing a valid X-Pika-Export-Sealed-Entry-Id header.",
+		};
+	}
+	const headerSha = result.sha256?.trim().toLowerCase() ?? "";
+	if (!SHA256_HEX_RE.test(headerSha)) {
+		return {
+			verified: false,
+			reason: "Export response is missing a valid 64-character SHA-256 checksum header (X-Pika-Export-Sha256).",
+		};
+	}
+
+	let computedSha256: string;
+	try {
+		computedSha256 = await computeCloudExportSha256(result.ndjson);
+	} catch (cause) {
+		return {
+			verified: false,
+			reason: cause instanceof Error ? cause.message : "Unable to compute client-side SHA-256 digest.",
+		};
+	}
+
+	if (computedSha256 !== headerSha) {
+		return {
+			verified: false,
+			reason: `Export SHA-256 mismatch: header reported ${headerSha.slice(0, 12)}…, downloaded NDJSON hashed to ${computedSha256.slice(0, 12)}….`,
+			computedSha256,
+		};
+	}
+
+	if (expected) {
+		if (expected.sealedEntryId !== undefined) {
+			if (expected.sealedEntryId === null || result.sealedEntryId !== expected.sealedEntryId) {
+				return {
+					verified: false,
+					reason: `Export sealed entry ID (${result.sealedEntryId}) does not match conversation manifest (${expected.sealedEntryId ?? "missing"}).`,
+					computedSha256,
+				};
+			}
+		}
+		if (expected.sealedSha256 !== undefined) {
+			const expectedSha = expected.sealedSha256?.trim().toLowerCase() ?? "";
+			if (!SHA256_HEX_RE.test(expectedSha) || computedSha256 !== expectedSha) {
+				return {
+					verified: false,
+					reason: `Export SHA-256 (${computedSha256.slice(0, 12)}…) does not match conversation sealed manifest (${expectedSha ? `${expectedSha.slice(0, 12)}…` : "missing"}).`,
+					computedSha256,
+				};
+			}
+		}
+		if (typeof expected.sealedEntryCount === "number" && typeof expected.sealedInboxCount === "number") {
+			const expectedTotal = expected.sealedEntryCount + expected.sealedInboxCount;
+			if (result.count === null || result.count !== expectedTotal) {
+				return {
+					verified: false,
+					reason: `Export record count (${result.count ?? "missing"}) does not match conversation sealed manifest (${expectedTotal}).`,
+					computedSha256,
+				};
+			}
+		}
+	}
+
+	return {
+		verified: true,
+		sealedEntryId: result.sealedEntryId,
+		sealedSha256: computedSha256,
+		count: result.count,
+	};
+}
+
+/** Returns true iff `receipt` is verified and matches the conversation's exact `(sealedEntryId, sealedSha256)`. */
+export function matchesVerifiedCloudExport(
+	receipt: CloudVerifiedExportReceipt | undefined,
+	conv: Pick<CloudConversationSummary, "lifecycleState" | "sealedEntryId" | "sealedSha256"> | undefined,
+): receipt is CloudVerifiedExportReceipt {
+	if (!receipt?.verified || !conv) return false;
+	if (conv.sealedEntryId == null || !conv.sealedSha256) return false;
+	const expectedSha = conv.sealedSha256.trim().toLowerCase();
+	return (
+		SHA256_HEX_RE.test(expectedSha) &&
+		receipt.sealedEntryId === conv.sealedEntryId &&
+		receipt.sealedSha256.toLowerCase() === expectedSha
+	);
+}
 
 /** Maps Cloud conversation status to existing Workbench `AgentRunState` (`error` and `paused` -> `interrupted` per RFC-010 §4.1.1). */
 export function mapCloudStatusToAgentRunState(status: CloudConversationStatus): AgentRunState {
@@ -719,6 +853,30 @@ export function extractLiveStreamFromSnapshot(payload: Record<string, unknown>):
 	return { text, thinking };
 }
 
+/** Extracts active tool slot states from an SSE `snapshot` payload (`live.tools`), preserving `isError`. */
+export function extractLiveToolsFromSnapshot(
+	payload: Record<string, unknown>,
+): Array<{ id: string; name: string; status: "running" | "done" | "error" }> | undefined {
+	const live = payload.live && typeof payload.live === "object" ? (payload.live as Record<string, unknown>) : undefined;
+	if (!Array.isArray(live?.tools)) return undefined;
+	const out: Array<{ id: string; name: string; status: "running" | "done" | "error" }> = [];
+	for (const item of live.tools) {
+		if (!item || typeof item !== "object") continue;
+		const rec = item as Record<string, unknown>;
+		const id = typeof rec.callId === "string" ? rec.callId : typeof rec.id === "string" ? rec.id : "";
+		if (!id) continue;
+		const name = typeof rec.name === "string" ? rec.name : typeof rec.toolName === "string" ? rec.toolName : "tool";
+		const status: "running" | "done" | "error" =
+			rec.status === "running"
+				? "running"
+				: rec.isError === true || rec.status === "error"
+					? "error"
+					: "done";
+		out.push({ id, name, status });
+	}
+	return out;
+}
+
 function safeJsonParse(text: string): unknown {
 	try {
 		return JSON.parse(text);
@@ -754,8 +912,11 @@ export interface SubscribeCloudEventsOptions {
 	isActiveRun: () => boolean;
 	/** Called for every parsed SSE event (`snapshot`, `message_update`, `turn_end`, etc.). */
 	onEvent: (event: CloudSseEvent) => void;
-	/** Called when `event: resync_required`, `snapshotTruncated: true`, polling tick, or focus/reconnect catch-up needs HTTP rehydration. */
-	onResync: (reason: "resync_required" | "snapshot_truncated" | "poll" | "wake") => Promise<void> | void;
+	/** Called when `event: resync_required`, `snapshotTruncated: true`, `gapFromEntry`, polling tick, or focus/reconnect catch-up needs HTTP rehydration. */
+	onResync: (
+		reason: "resync_required" | "snapshot_truncated" | "poll" | "wake",
+		context?: { gapFromEntry?: number },
+	) => Promise<void> | void;
 	/** Called when the transport mode changes (`sse`, `polling`, `dormant`, `closed`). */
 	onModeChange?: (mode: CloudTransportMode) => void;
 	/** Called on non-fatal stream errors (e.g. `404`/`503` degraded status). */
@@ -970,13 +1131,18 @@ export class CloudApiClient {
 		order?: "updated" | "id";
 		cursor?: string;
 		limit?: number;
+		archived?: boolean;
 		includeArchived?: boolean;
 		includeSealed?: boolean;
 	}): Promise<CloudConversationsPage> {
+		if (params?.archived !== undefined && params?.includeArchived !== undefined) {
+			throw new Error("archived and includeArchived cannot be used together.");
+		}
 		const raw = await this.requestJson<{ items?: unknown[]; nextCursor?: string | null }>("cloud/conversations", {
 			order: params?.order,
 			cursor: params?.cursor,
 			limit: params?.limit,
+			...(params?.archived !== undefined ? { archived: params.archived } : {}),
 			...(params?.includeArchived !== undefined ? { includeArchived: params.includeArchived } : {}),
 			...(params?.includeSealed !== undefined ? { includeSealed: params.includeSealed } : {}),
 		});
@@ -1242,13 +1408,17 @@ export class CloudApiClient {
 						return;
 					}
 					options.onEvent(frame);
-					if (
-						frame.event === "snapshot" &&
-						frame.data &&
-						typeof frame.data === "object" &&
-						(frame.data as { snapshotTruncated?: unknown }).snapshotTruncated === true
-					) {
-						void Promise.resolve(options.onResync("snapshot_truncated")).catch((err) => options.onError?.(err));
+					if (frame.event === "snapshot" && frame.data && typeof frame.data === "object") {
+						const snap = frame.data as { snapshotTruncated?: unknown; gapFromEntry?: unknown };
+						const gapFromEntry =
+							typeof snap.gapFromEntry === "number" && Number.isSafeInteger(snap.gapFromEntry) && snap.gapFromEntry >= 0
+								? snap.gapFromEntry
+								: undefined;
+						if (snap.snapshotTruncated === true || gapFromEntry !== undefined) {
+							void Promise.resolve(
+								options.onResync("snapshot_truncated", gapFromEntry !== undefined ? { gapFromEntry } : undefined),
+							).catch((err) => options.onError?.(err));
+						}
 					}
 				});
 
