@@ -390,7 +390,11 @@ pub fn parse_cloud_conversations_list_query(
         (None, Some(false)) => Some(false),
         (None, None) => None,
     };
-    let include_sealed = qp.opt_bool("includeSealed")?.unwrap_or(false);
+    // P1-10: `order=id` is the stable decommissioning enumeration order and includes sealed
+    // conversations by default unless `includeSealed=false` is explicitly requested.
+    let include_sealed = qp
+        .opt_bool("includeSealed")?
+        .unwrap_or(order == CloudListOrder::Id);
     let cursor = qp
         .get("cursor")
         .map(str::trim)

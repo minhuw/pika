@@ -8,16 +8,20 @@ use pika_core::catalog::{
     self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_INIT_DEADLINE_MS,
     CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState,
     CloudConversationRow, CloudConversationStatus, CloudDataAccessMode, CloudDisabledDeferOutcome,
-    CloudLifecycleState, CloudListCursor, CloudListOptions, CloudListOrder, CloudMaintenanceBegin,
-    CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback, CloudMetaUpdateOutcome,
-    CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState, CloudSealManifest,
-    CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
-    ExpectedSealedCondition, LatchDataAccessOutcome, MAX_CLOUD_ARCHIVAL_NOTES,
-    PatchCloudConversation, PatchCloudConversationOutcome, SealCloudConversationOutcome,
+    CloudFreezeStatus, CloudLifecycleState, CloudListCursor, CloudListOptions, CloudListOrder,
+    CloudMaintenanceBegin, CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback,
+    CloudMetaUpdateOutcome, CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState,
+    CloudSealManifest, CreateCloudConversationOutcome, CreateCloudConversationParams,
+    DeleteCloudConversationOutcome, ExpectedSealedCondition, LatchDataAccessOutcome,
+    MAX_CLOUD_ARCHIVAL_NOTES, NormalizeToolsModeError, PatchCloudConversation,
+    PatchCloudConversationOutcome, SealCloudConversationOutcome,
 };
+pub use pika_core::catalog::CloudToolsConfig;
 use pika_core::model_catalog::ModelCatalogResponse;
 use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly};
-use pika_core::traits::{Clock, IdGen, Meta, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt};
+use pika_core::traits::{
+    Clock, IdGen, Meta, MetaReadExt, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt,
+};
 use pika_core::util::sha256_hex;
 use pika_core::{EngineConfig, sql_params};
 use serde::{Deserialize, Serialize};
@@ -48,6 +52,39 @@ pub const MAX_CLOUD_LANGUAGE_CHARS: usize = 64;
 
 /// Maximum `Idempotency-Key` / `taskId` length.
 pub const MAX_CLOUD_IDEMPOTENCY_KEY_BYTES: usize = 128;
+
+/// System prompt & framing token reserve subtracted alongside `maxTokens` when validating model
+/// context-window switches (`RFC-010` §4.1.4, P1-02; matches `workers/pika-conv/src/admission.ts`).
+pub const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS: u64 = 4_096;
+
+/// Unified available-input context window formula shared between `PikaDO` `PATCH` and
+/// `workers/pika-conv` (`availableInputContextWindow(contextWindow, maxTokens)`).
+pub const fn available_input_context_window(context_window: u64, max_tokens: u64) -> u64 {
+    context_window
+        .saturating_sub(max_tokens)
+        .saturating_sub(CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS)
+}
+
+/// Evaluates the upstream `POST /__internal/config-sync` response from `ConversationDO` so
+/// `EdgeWorker` NEVER silently ignores `409`/4xx or upstream failures on `PATCH` (`P1-02`).
+pub fn check_config_sync_upstream_result(
+    res: Result<(u16, &[u8]), ApiError>,
+) -> Result<(), ApiError> {
+    match res {
+        Ok((st, _)) if (200..300).contains(&st) => Ok(()),
+        Ok((st, bytes)) if (400..500).contains(&st) => Err(parse_conv_do_upstream_error(
+            st,
+            bytes,
+            "cloud_conv_config_sync_rejected",
+        )),
+        Ok((st, bytes)) => Err(parse_conv_do_upstream_error(
+            st,
+            bytes,
+            "cloud_conv_config_sync_failed",
+        )),
+        Err(api) => Err(api),
+    }
+}
 
 // ============================================================================
 // HTTP-200 Typed RPC Envelope
@@ -172,54 +209,16 @@ impl<T> CloudDoRpcResult<T> {
 // Shared Domain DTOs & Field Validators
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloudToolsConfig {
-    #[serde(default = "default_true")]
-    pub memory: bool,
-    #[serde(default)]
-    pub web: bool,
-    #[serde(default)]
-    pub mcp: bool,
-    #[serde(default)]
-    pub browser: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for CloudToolsConfig {
-    fn default() -> Self {
-        Self {
-            memory: true,
-            web: false,
-            mcp: false,
-            browser: false,
-        }
-    }
-}
-
-impl CloudToolsConfig {
-    pub fn parse_json(raw: &str) -> Self {
-        serde_json::from_str::<Self>(raw).unwrap_or_default()
-    }
-
-    pub fn to_json_string(self) -> String {
-        serde_json::to_string(&self).unwrap_or_else(|_| catalog::CLOUD_DEFAULT_TOOLS_JSON.to_owned())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudToolsPatch {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<bool>,
 }
 
@@ -833,21 +832,21 @@ pub fn parse_conv_do_upstream_error(status: u16, bytes: &[u8], fallback_code: &s
 pub struct CloudConvCreateRpcReq {
     #[serde(default)]
     pub uid: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<CloudToolsPatch>,
 }
 
@@ -932,15 +931,34 @@ pub fn do_cloud_conv_create<M: Meta>(
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
-    let mut tools = match req.tools.unwrap_or_default().apply(CloudToolsConfig::default()) {
+    let raw_tools = match req.tools.unwrap_or_default().apply(CloudToolsConfig::default()) {
         Ok(t) => t,
         Err(e) => return CloudDoRpcResult::err(e),
     };
-    let initial_data_access_mode = if tools.web || tools.mcp {
-        tools.memory = false;
-        CloudDataAccessMode::ExternalTools
-    } else {
-        CloudDataAccessMode::Unrestricted
+    let (tools, initial_data_access_mode) = match catalog::normalize_cloud_tools_and_mode(
+        CloudDataAccessMode::Unrestricted,
+        None,
+        raw_tools,
+    ) {
+        Ok(v) => v,
+        Err(NormalizeToolsModeError::UnsupportedBrowserTool) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(400, "unsupported_tool")
+                    .with_message("browser tool is not supported in cloud conversations"),
+            );
+        }
+        Err(NormalizeToolsModeError::MemoryAlreadyExposed) => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(409, "memory_already_exposed"));
+        }
+        Err(NormalizeToolsModeError::MemoryTainted) => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(403, "memory_tainted"));
+        }
+        Err(NormalizeToolsModeError::InvalidDataAccessModeTransition { .. }) => {
+            return CloudDoRpcResult::err(CloudDoRpcError::new(
+                409,
+                "invalid_data_access_mode_transition",
+            ));
+        }
     };
 
     // Verify Magpie Cloud OR matching enabled direct provider is configured (zero fallback to `vault:magpie`).
@@ -1229,11 +1247,11 @@ pub struct CloudConvListRpcReq {
     pub order: CloudListOrder,
     #[serde(default = "default_list_limit")]
     pub limit: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
     #[serde(default)]
     pub include_sealed: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
 }
 
@@ -1364,28 +1382,44 @@ pub struct CloudConvPatchRpcReq {
     pub uid: String,
     #[serde(default)]
     pub id: String,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub thinking: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub service_tier: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub language: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<CloudToolsPatch>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_access_mode: Option<CloudDataAccessMode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
     /// Optional live active context tokens reported by `ConversationDO /status` before switching models.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_context_tokens: Option<u64>,
 }
 
@@ -1500,7 +1534,8 @@ pub fn do_cloud_conv_patch<M: Meta>(
             )));
         }
 
-        // Context-window downgrade check (`RFC-010` §4.1.4).
+        // Context-window downgrade check (`RFC-010` §4.1.4, P1-02): uses unified
+        // `available_input_context_window(contextWindow, maxTokens)` matching `workers/pika-conv`.
         let eff_provider = validated_provider
             .as_ref()
             .map_or(cur.provider.as_deref(), |v| v.as_deref());
@@ -1520,37 +1555,41 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 .as_ref()
                 .and_then(|m| m.get("contextWindow"))
                 .and_then(Value::as_u64)
-            && active_tokens > target_window
         {
-            return Ok(Err(CloudDoRpcError::new(
-                409,
-                "context_exceeds_target_model_window",
-            )
-            .with_details(json!({
-                "activeContextTokens": active_tokens,
-                "targetContextWindow": target_window,
-            }))));
+            let target_max_tokens = model_meta
+                .as_ref()
+                .and_then(|m| m.get("maxTokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| (target_window / 4).clamp(4_096, 64_000));
+            let available_tokens =
+                available_input_context_window(target_window, target_max_tokens);
+            if active_tokens > available_tokens {
+                return Ok(Err(CloudDoRpcError::new(
+                    409,
+                    "context_exceeds_target_model_window",
+                )
+                .with_message(format!(
+                    "active context ({active_tokens} tokens) exceeds target model available input window ({available_tokens} tokens)"
+                ))
+                .with_details(json!({
+                    "activeContextTokens": active_tokens,
+                    "targetContextWindow": target_window,
+                    "targetMaxTokens": target_max_tokens,
+                    "availableContextTokens": available_tokens,
+                }))));
+            }
         }
 
-        // Validate tools against latched `data_access_mode`.
+        // Apply optional tool patch against current tools; authoritative tool & `data_access_mode`
+        // normalization happens inside `catalog::patch_cloud_conversation` (`P0-03`).
         let cur_tools = CloudToolsConfig::parse_json(&cur.tools_json);
-        let next_tools = match req.tools {
+        let next_tools_json = match req.tools {
             Some(tp) => match tp.apply(cur_tools) {
-                Ok(nt) => nt,
+                Ok(nt) => Some(nt.to_json_string()),
                 Err(e) => return Ok(Err(e)),
             },
-            None => cur_tools,
+            None => None,
         };
-        if cur.data_access_mode == CloudDataAccessMode::PrivateMemory
-            && (next_tools.web || next_tools.mcp)
-        {
-            return Ok(Err(CloudDoRpcError::new(409, "memory_already_exposed")
-                .with_message("external tools cannot be enabled after private memory access")));
-        }
-        if cur.data_access_mode == CloudDataAccessMode::ExternalTools && next_tools.memory {
-            return Ok(Err(CloudDoRpcError::new(403, "memory_tainted")
-                .with_message("private memory cannot be enabled after external tool access")));
-        }
 
         let name_source = validated_name.as_ref().map(|v| {
             if v.is_some() {
@@ -1568,7 +1607,7 @@ pub fn do_cloud_conv_patch<M: Meta>(
             thinking: validated_thinking.clone(),
             service_tier: validated_service_tier.clone(),
             language: validated_language.clone(),
-            tools_json: req.tools.map(|_| next_tools.to_json_string()),
+            tools_json: next_tools_json,
             data_access_mode: req.data_access_mode,
             pinned: req.pinned,
             archived: req.archived,
@@ -1612,8 +1651,17 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 "conversation_initializing",
             ))),
             PatchCloudConversationOutcome::MemoryAlreadyExposed => {
-                Ok(Err(CloudDoRpcError::new(409, "memory_already_exposed")))
+                Ok(Err(CloudDoRpcError::new(409, "memory_already_exposed")
+                    .with_message("external tools cannot be enabled after private memory access")))
             }
+            PatchCloudConversationOutcome::MemoryTainted => {
+                Ok(Err(CloudDoRpcError::new(403, "memory_tainted")
+                    .with_message("private memory cannot be enabled after external tool access")))
+            }
+            PatchCloudConversationOutcome::UnsupportedBrowserTool => Ok(Err(
+                CloudDoRpcError::new(400, "unsupported_tool")
+                    .with_message("browser tool is not supported in cloud conversations"),
+            )),
             PatchCloudConversationOutcome::InvalidDataAccessModeTransition { from, to } => {
                 let code = if from == CloudDataAccessMode::ExternalTools
                     && to == CloudDataAccessMode::PrivateMemory
@@ -1865,9 +1913,9 @@ pub struct CloudConvDeleteRpcReq {
     pub id: String,
     #[serde(default)]
     pub drain_mode: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sealed_entry_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sealed_sha256: Option<String>,
 }
 
@@ -2140,15 +2188,19 @@ pub struct CloudConvMetaRpcReq {
     pub id: String,
     pub archive_epoch: i64,
     pub meta_seq: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<CloudConversationStatus>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
     pub last_error: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_state: Option<CloudArchiveState>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn_at: Option<i64>,
 }
 
@@ -2245,7 +2297,7 @@ pub fn do_cloud_conv_meta<M: Meta>(
 #[serde(rename_all = "camelCase")]
 pub struct CloudMemoryReadRpcReq {
     pub conversation_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
 }
 
@@ -2323,9 +2375,9 @@ pub struct CloudMemoryCreateRpcReq {
     pub task_id: String,
     pub title: String,
     pub body: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }
 
@@ -2624,18 +2676,112 @@ pub fn do_cloud_maint_commit<M: Meta>(
 }
 
 /// Direct `SkippedDisabled` deferral committed in `PikaDO::alarm()` when `PIKA_CLOUD_JOBS` is
-/// absent or Cloud purge is disabled (`+300 s`, zero `5 s` spin).
+/// absent or Cloud purge is disabled (`P1-08`: folds expired `initializing` rows into `deleting` +
+/// `pending_cloud_purges` FIRST without extending `init_deadline_ms`, then defers due repairs &
+/// purges by `+300 s`, zero `5 s` spin).
 pub fn do_cloud_maint_defer_disabled<M: Meta>(
     meta: &M,
+    engine_cfg: &EngineConfig,
     clock: &dyn Clock,
+    uid: &str,
 ) -> CloudDoRpcResult<CloudDisabledDeferOutcome> {
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::GcSweep);
-        catalog::defer_due_cloud_maintenance_disabled_tx(&mut t, now_ms)
+        Ok(catalog::defer_due_cloud_maintenance_disabled_tx(
+            &mut t, engine_cfg, uid, now_ms,
+        )?)
     });
     match res {
         Ok(outcome) => CloudDoRpcResult::ok(outcome),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+// ============================================================================
+// 12. Decommissioning Freeze & Live Stage 1 Capability RPCs (P1-10 & P0-05)
+// ============================================================================
+
+/// Reads tenant `cloud:freeze_gen` and per-lifecycle audit counts (`GET /api/v1/cloud/freeze`).
+pub fn do_cloud_freeze_status<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudFreezeStatus> {
+    let res = meta.read(|r| {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        catalog::get_cloud_freeze_status(&rt)
+    });
+    match res {
+        Ok(status) => CloudDoRpcResult::ok(status),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+/// Atomically bumps `cloud:freeze_gen += 1` and returns the live freeze/audit snapshot
+/// (`POST /api/v1/cloud/freeze`).
+pub fn do_cloud_freeze_bump<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudFreezeStatus> {
+    let res = meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        let _ = catalog::bump_cloud_freeze_gen(&mut t)?;
+        catalog::get_cloud_freeze_status(&t)
+    });
+    match res {
+        Ok(status) => CloudDoRpcResult::ok(status),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
+}
+
+/// Read-only live `PikaDO` Stage 1 capability probe response (`/__internal/cloud-stage1-capability`,
+/// surfaced inside `GET /__internal/cloud-conv/auth-status` so `scripts/deploy-edge.sh` can gate
+/// `ACCEPT_NEW=true` on live `PikaDO` Stage 1 readiness; `P0-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStage1CapabilityResp {
+    pub stage1_capable: bool,
+    pub pika_do_schema_version: u32,
+}
+
+const STAGE1_REQUIRED_CLOUD_TABLES: [&str; 6] = [
+    "cloud_conversations",
+    "deleted_cloud_conversations",
+    "withdrawn_cloud_sessions",
+    "pending_cloud_purges",
+    "cloud_idempotency_keys",
+    "cloud_memory_saves",
+];
+
+/// Verifies `PikaDO` SQLite schema version (`>= 1`) and presence of all 6 Stage 1 Cloud tables.
+pub fn do_cloud_stage1_capability<M: Meta>(meta: &M) -> CloudDoRpcResult<CloudStage1CapabilityResp> {
+    let res = meta.read(|r| {
+        let rt = r.tagged(QueryTag::TraceMeta);
+        let schema_v = catalog::get_u64_setting(&rt, catalog::SETTING_SCHEMA_VERSION)?.unwrap_or(0);
+        let found: Vec<String> = rt.query_col(
+            "SELECT name FROM sqlite_master \
+             WHERE type = 'table' \
+               AND name IN ( \
+                 'cloud_conversations', \
+                 'deleted_cloud_conversations', \
+                 'withdrawn_cloud_sessions', \
+                 'pending_cloud_purges', \
+                 'cloud_idempotency_keys', \
+                 'cloud_memory_saves' \
+               ) \
+             LIMIT 10",
+            &[],
+        )?;
+        let all_tables = STAGE1_REQUIRED_CLOUD_TABLES
+            .iter()
+            .all(|tbl| found.iter().any(|f| f == tbl));
+        Ok(CloudStage1CapabilityResp {
+            stage1_capable: schema_v >= 1 && all_tables,
+            pika_do_schema_version: u32::try_from(schema_v).unwrap_or(u32::MAX),
+        })
+    });
+    match res {
+        Ok(resp) => CloudDoRpcResult::ok(resp),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
@@ -2678,4 +2824,213 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
     }
+}
+
+// ============================================================================
+// 13. Rolling 15-Min Cron Cursor & Race-Safe Active-Tenant Markers (P1-09)
+// ============================================================================
+
+/// R2 prefix tracking active cloud tenants for 15-min Cron `/__internal/reconcile-alarm`.
+pub const CLOUD_ACTIVE_TENANTS_PREFIX: &str = "cloud-active-tenants/";
+
+/// R2 key persisting the rolling pagination cursor for 15-min Cron (`P1-09`).
+/// Skipped when iterating tenant markers under [`CLOUD_ACTIVE_TENANTS_PREFIX`].
+pub const CLOUD_ACTIVE_TENANTS_CURSOR_KEY: &str = "cloud-active-tenants/_cursor.json";
+
+/// Hard ceiling on tenants reconciled per 15-min Cron invocation.
+pub const CLOUD_CRON_MAX_TENANTS: usize = 64;
+
+/// Deterministic R2 marker key for a Cloud tenant (`cloud-active-tenants/<sha256(uid)>.json`).
+pub fn cloud_active_tenant_key(uid: &str) -> String {
+    format!(
+        "{CLOUD_ACTIVE_TENANTS_PREFIX}{}.json",
+        sha256_hex(uid.as_bytes())
+    )
+}
+
+/// Persisted rolling pagination cursor state stored at [`CLOUD_ACTIVE_TENANTS_CURSOR_KEY`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCronCursorState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wrap_at: Option<i64>,
+}
+
+/// Telemetry counters returned & logged by each 15-min Cron tick (`P1-09`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudCronReconcileStats {
+    pub processed: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub wrapped: bool,
+    pub markers_deleted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Single R2 listing page for the Cron active-tenant scanner.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudCronListPage {
+    pub keys: Vec<String>,
+    pub truncated: bool,
+    pub cursor: Option<String>,
+}
+
+/// Runtime-neutral backend abstraction for 15-min Cron rolling pagination & race-safe marker
+/// deletion (`workers/pika-edge` R2+DO implementation and host unit tests share identical logic).
+#[allow(async_fn_in_trait)]
+pub trait CloudCronBackend {
+    async fn get_text(&self, key: &str) -> Result<Option<String>, String>;
+    async fn put_text(&self, key: &str, body: String) -> Result<(), String>;
+    async fn delete_key(&self, key: &str) -> Result<(), String>;
+    async fn list_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<CloudCronListPage, String>;
+    async fn reconcile_tenant(&self, uid: &str) -> Result<ReconcileAlarmResp, String>;
+    fn now_ms(&self) -> i64;
+}
+
+/// Race-safe R2 active-tenant marker deletion (`P1-09`):
+/// 1. Re-checks `is_tenant_cloud_empty` on `PikaDO` BEFORE deleting the R2 marker.
+/// 2. If non-empty (e.g., concurrent conversation creation), aborts deletion and ensures the
+///    marker is present.
+/// 3. After deleting the R2 marker, performs a post-delete `is_tenant_cloud_empty` barrier check
+///    and immediately restores the marker if a concurrent create landed mid-delete.
+pub async fn delete_cloud_active_tenant_marker_guarded<B: CloudCronBackend>(
+    backend: &B,
+    uid: &str,
+) -> bool {
+    let key = cloud_active_tenant_key(uid);
+    let Ok(pre) = backend.reconcile_tenant(uid).await else {
+        return false;
+    };
+    if !pre.tenant_cloud_empty {
+        let _ = backend
+            .put_text(
+                &key,
+                json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
+            )
+            .await;
+        return false;
+    }
+    if backend.delete_key(&key).await.is_err() {
+        return false;
+    }
+    if let Ok(post) = backend.reconcile_tenant(uid).await
+        && !post.tenant_cloud_empty
+    {
+        let _ = backend
+            .put_text(
+                &key,
+                json!({ "uid": uid, "updatedAt": backend.now_ms() }).to_string(),
+            )
+            .await;
+        return false;
+    }
+    true
+}
+
+/// Runs one bounded 15-min Cron reconciliation tick with a persisted rolling cursor in R2
+/// (`cloud-active-tenants/_cursor.json`) so tenants #65 / #128 / #129+ are never starved (`P1-09`).
+pub async fn run_cloud_reconcile_cron_step<B: CloudCronBackend>(
+    backend: &B,
+) -> Result<CloudCronReconcileStats, String> {
+    let prev_state = backend
+        .get_text(CLOUD_ACTIVE_TENANTS_CURSOR_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<CloudCronCursorState>(&raw).ok())
+        .unwrap_or_default();
+
+    let page = match backend
+        .list_page(
+            CLOUD_ACTIVE_TENANTS_PREFIX,
+            prev_state.cursor.as_deref(),
+            CLOUD_CRON_MAX_TENANTS,
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(_) if prev_state.cursor.is_some() => {
+            // Stale/expired R2 cursor: fall back cleanly to the start of the prefix.
+            backend
+                .list_page(CLOUD_ACTIVE_TENANTS_PREFIX, None, CLOUD_CRON_MAX_TENANTS)
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut stats = CloudCronReconcileStats::default();
+    for key in page.keys {
+        if key == CLOUD_ACTIVE_TENANTS_CURSOR_KEY {
+            continue;
+        }
+        let text = match backend.get_text(&key).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                stats.skipped += 1;
+                continue;
+            }
+            Err(_) => {
+                stats.failed += 1;
+                continue;
+            }
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            stats.skipped += 1;
+            continue;
+        };
+        let Some(uid) = parsed.get("uid").and_then(Value::as_str) else {
+            stats.skipped += 1;
+            continue;
+        };
+        if !validate_cloud_uid(uid) {
+            stats.skipped += 1;
+            continue;
+        }
+        match backend.reconcile_tenant(uid).await {
+            Ok(resp) => {
+                stats.processed += 1;
+                if resp.tenant_cloud_empty
+                    && delete_cloud_active_tenant_marker_guarded(backend, uid).await
+                {
+                    stats.markers_deleted += 1;
+                }
+            }
+            Err(_) => {
+                stats.failed += 1;
+            }
+        }
+    }
+
+    let now_ms = backend.now_ms();
+    let wrapped = !page.truncated || page.cursor.is_none();
+    let next_cursor = if wrapped { None } else { page.cursor };
+    let next_state = CloudCronCursorState {
+        cursor: next_cursor.clone(),
+        updated_at: now_ms,
+        last_wrap_at: if wrapped {
+            Some(now_ms)
+        } else {
+            prev_state.last_wrap_at
+        },
+    };
+    if let Ok(serialized) = serde_json::to_string(&next_state) {
+        let _ = backend
+            .put_text(CLOUD_ACTIVE_TENANTS_CURSOR_KEY, serialized)
+            .await;
+    }
+
+    stats.wrapped = wrapped;
+    stats.next_cursor = next_cursor;
+    Ok(stats)
 }

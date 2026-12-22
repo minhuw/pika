@@ -118,6 +118,8 @@ impl CloudConvSecrets {
             send_key: self.send_key,
             proto: CLOUD_CONV_PROTO_VERSION.to_owned(),
             worker_version: worker_version.to_owned(),
+            stage1_capable: None,
+            pika_do_schema_version: None,
         }
     }
 }
@@ -130,6 +132,10 @@ pub struct WorkerAuthStatus {
     pub send_key: HmacKeyId,
     pub proto: String,
     pub worker_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage1_capable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pika_do_schema_version: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,6 +7,13 @@
 //!   passthrough (`/messages`, `/events`, `/export`, `/commands`), consuming ZERO `IsolateMemoryPool`
 //!   permits and performing ZERO WASM body copies.
 
+pub use pika_backend::split_rpc::{
+    CLOUD_ACTIVE_TENANTS_CURSOR_KEY, CLOUD_ACTIVE_TENANTS_PREFIX, CLOUD_CRON_MAX_TENANTS,
+    CloudCronBackend, CloudCronCursorState, CloudCronListPage, CloudCronReconcileStats,
+    cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded,
+    run_cloud_reconcile_cron_step,
+};
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod wasm {
     use std::pin::pin;
@@ -37,26 +44,28 @@ pub(crate) mod wasm {
         CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
         CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
         CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
-        CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudDoRpcResult,
-        CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
-        CloudModelSourcesResp, ReconcileAlarmResp, build_cloud_models_response,
+        CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudCronBackend,
+        CloudCronListPage, CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
+        CloudMemoryReadRpcReq, CloudModelSourcesResp, CloudStage1CapabilityResp,
+        ReconcileAlarmResp, build_cloud_models_response, check_config_sync_upstream_result,
+        cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded,
         normalize_direct_provider_models_list, normalize_magpie_models_list,
         parse_cloud_memory_create_body, parse_conv_do_upstream_error,
+        run_cloud_reconcile_cron_step,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
-        CloudLifecycleState, CloudMaintenanceBegin, CloudMaintenanceCommitOutcome,
-        CloudPurgeResult, CloudRepairResult, CloudSealManifest,
+        CloudFreezeStatus, CloudLifecycleState, CloudMaintenanceBegin,
+        CloudMaintenanceCommitOutcome, CloudPurgeResult, CloudRepairResult, CloudSealManifest,
     };
     use pika_core::traits::Clock;
-    use pika_core::util::sha256_hex;
     use serde_json::{Value, json};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use worker::{
         Delay, Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response,
-        Result, Stub,
+        Result, Stub, console_log, console_warn,
     };
 
     use crate::platform::{WasmClock, read_request_bounded, read_response_bounded, streamed_response};
@@ -74,10 +83,6 @@ pub(crate) mod wasm {
     pub const CLOUD_MAINT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
     /// Best-effort synchronous purge timeout on `DELETE /conversations/:id` (`3 s`).
     pub const CLOUD_SYNC_PURGE_TIMEOUT: Duration = Duration::from_secs(3);
-    /// R2 prefix tracking active cloud tenants for 15-min Cron `/__internal/reconcile-alarm`.
-    pub const CLOUD_ACTIVE_TENANTS_PREFIX: &str = "cloud-active-tenants/";
-    /// Hard ceiling on tenants reconciled per 15-min Cron invocation.
-    pub const CLOUD_CRON_MAX_TENANTS: usize = 64;
 
     fn json_resp(
         status: u16,
@@ -405,11 +410,89 @@ pub(crate) mod wasm {
     }
 
     // ========================================================================
-    // Active Tenant R2 Marker Helpers (15-min Cron Reconciliation)
+    // Active Tenant R2 Marker Helpers (15-min Cron Reconciliation, P1-09)
     // ========================================================================
 
-    pub(crate) fn cloud_active_tenant_key(uid: &str) -> String {
-        format!("{CLOUD_ACTIVE_TENANTS_PREFIX}{}.json", sha256_hex(uid.as_bytes()))
+    struct EdgeCloudCronBackend<'a> {
+        bucket: worker::Bucket,
+        namespace: worker::ObjectNamespace,
+        req_id: &'a str,
+    }
+
+    impl CloudCronBackend for EdgeCloudCronBackend<'_> {
+        async fn get_text(&self, key: &str) -> std::result::Result<Option<String>, String> {
+            let Some(obj) = self
+                .bucket
+                .get(key)
+                .execute()
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(None);
+            };
+            let Some(body) = obj.body() else {
+                return Ok(None);
+            };
+            body.text().await.map(Some).map_err(|e| e.to_string())
+        }
+
+        async fn put_text(&self, key: &str, body: String) -> std::result::Result<(), String> {
+            self.bucket
+                .put(key, body)
+                .execute()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+
+        async fn delete_key(&self, key: &str) -> std::result::Result<(), String> {
+            self.bucket.delete(key).await.map_err(|e| e.to_string())
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> std::result::Result<CloudCronListPage, String> {
+            let mut builder = self.bucket.list().prefix(prefix).limit(limit as u32);
+            if let Some(c) = cursor {
+                builder = builder.cursor(c);
+            }
+            let listed = builder.execute().await.map_err(|e| e.to_string())?;
+            let keys = listed.objects().into_iter().map(|o| o.key()).collect();
+            let truncated = listed.truncated();
+            let next_cursor = if truncated { listed.cursor() } else { None };
+            Ok(CloudCronListPage {
+                keys,
+                truncated,
+                cursor: next_cursor,
+            })
+        }
+
+        async fn reconcile_tenant(
+            &self,
+            uid: &str,
+        ) -> std::result::Result<ReconcileAlarmResp, String> {
+            let stub = self
+                .namespace
+                .get_by_name(uid)
+                .map_err(|e| e.to_string())?;
+            call_do_cloud_rpc::<_, ReconcileAlarmResp>(
+                &stub,
+                uid,
+                self.req_id,
+                "/__internal/reconcile-alarm",
+                &json!({}),
+                16 * 1024,
+            )
+            .await
+            .map_err(|e| format!("{}: {}", e.code, e.message))
+        }
+
+        fn now_ms(&self) -> i64 {
+            WasmClock.now_ms()
+        }
     }
 
     async fn mark_cloud_tenant_active_best_effort(env: &Env, uid: &str) {
@@ -421,12 +504,19 @@ pub(crate) mod wasm {
         let _ = bucket.put(key, payload).execute().await;
     }
 
-    async fn clear_cloud_tenant_active_best_effort(env: &Env, uid: &str) {
+    async fn delete_cloud_active_tenant_marker(env: &Env, uid: &str, req_id: &str) {
         let Ok(bucket) = env.bucket("PIKA_OBJECTS") else {
             return;
         };
-        let key = cloud_active_tenant_key(uid);
-        let _ = bucket.delete(key).await;
+        let Ok(namespace) = env.durable_object("PIKA_DO") else {
+            return;
+        };
+        let backend = EdgeCloudCronBackend {
+            bucket,
+            namespace,
+            req_id,
+        };
+        let _ = delete_cloud_active_tenant_marker_guarded(&backend, uid).await;
     }
 
     // ========================================================================
@@ -645,6 +735,51 @@ pub(crate) mod wasm {
         match matched.id {
             RouteId::OwnerCloudModels => {
                 handle_edge_cloud_models(is_head, env, stub, uid, req_id).await
+            }
+            RouteId::OwnerCloudFreeze if method_str == "GET" => {
+                let status: CloudFreezeStatus = match call_do_cloud_rpc(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-freeze-status",
+                    &json!({}),
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(api) => return api_err_resp(api, req_id),
+                };
+                json_resp(200, req_id, Vec::new(), &status)
+            }
+            RouteId::OwnerCloudFreeze => {
+                let ct = req.headers().get("content-type")?;
+                let body_bytes =
+                    match read_request_bounded(&mut req, MAX_EMPTY_ACTION_BODY_BYTES).await {
+                        Ok(b) => b,
+                        Err(413) => return api_err_resp(ApiError::payload_too_large(), req_id),
+                        Err(_) => {
+                            return api_err_resp(ApiError::bad_request("invalid body"), req_id);
+                        }
+                    };
+                if let Err(api) = parse_empty_or_empty_json_object_body(&body_bytes, ct.as_deref())
+                {
+                    return api_err_resp(api, req_id);
+                }
+                let status: CloudFreezeStatus = match call_do_cloud_rpc(
+                    stub,
+                    uid,
+                    req_id,
+                    "/__internal/cloud-freeze-bump",
+                    &json!({}),
+                    32 * 1024,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(api) => return api_err_resp(api, req_id),
+                };
+                json_resp(200, req_id, Vec::new(), &status)
             }
             RouteId::OwnerCloudConversations if matches!(method_str.as_str(), "GET" | "HEAD") => {
                 let parsed = match parse_cloud_conversations_list_query(qp) {
@@ -950,9 +1085,9 @@ pub(crate) mod wasm {
                     Err(api) => return api_err_resp(api, req_id),
                 };
 
-                // Best-effort immediate config-sync push to ConversationDO (ConversationDO also
-                // pulls fresh config on demand if this push fails).
-                let _ = call_pika_conv_json(
+                // Push updated authoritative config to ConversationDO and NEVER silently ignore
+                // `409`/4xx or upstream sync errors (`P1-02`).
+                let sync_res = call_pika_conv_json(
                     env,
                     cfg,
                     uid,
@@ -966,6 +1101,15 @@ pub(crate) mod wasm {
                     16 * 1024,
                 )
                 .await;
+                let sync_check = match sync_res {
+                    Ok((st, ref bytes)) => {
+                        check_config_sync_upstream_result(Ok((st, bytes.as_slice())))
+                    }
+                    Err(api) => check_config_sync_upstream_result(Err(api)),
+                };
+                if let Err(api) = sync_check {
+                    return api_err_resp(api, req_id);
+                }
 
                 json_resp(200, req_id, Vec::new(), &patched.conversation)
             }
@@ -1027,7 +1171,7 @@ pub(crate) mod wasm {
                     .await
                     && sync_done.tenant_cloud_empty
                 {
-                    clear_cloud_tenant_active_best_effort(env, uid).await;
+                    delete_cloud_active_tenant_marker(env, uid, req_id).await;
                 }
 
                 streamed_response(
@@ -1516,7 +1660,37 @@ pub(crate) mod wasm {
                     api, req_id,
                 )?));
             }
-            let edge_status = secrets.build_auth_status(env!("CARGO_PKG_VERSION"));
+            let mut edge_status = secrets.build_auth_status(env!("CARGO_PKG_VERSION"));
+            // P0-05: Probe live PikaDO Stage 1 capability via read-only RPC so deploy scripts can
+            // gate `ACCEPT_NEW=true` on live PikaDO Stage 1 readiness (failing closed on N-1 404).
+            let probe_uid = if !resolved.uid.is_empty() {
+                resolved.uid.as_str()
+            } else if !cfg.single_user.is_empty() {
+                cfg.single_user.as_str()
+            } else {
+                "default"
+            };
+            let (stage1_capable, pika_do_schema_version) = match env
+                .durable_object("PIKA_DO")
+                .and_then(|ns| ns.get_by_name(probe_uid))
+            {
+                Ok(stub) => match call_do_cloud_rpc::<_, CloudStage1CapabilityResp>(
+                    &stub,
+                    probe_uid,
+                    req_id,
+                    "/__internal/cloud-stage1-capability",
+                    &json!({}),
+                    16 * 1024,
+                )
+                .await
+                {
+                    Ok(cap) => (cap.stage1_capable, cap.pika_do_schema_version),
+                    Err(_) => (false, 0),
+                },
+                Err(_) => (false, 0),
+            };
+            edge_status.stage1_capable = Some(stage1_capable);
+            edge_status.pika_do_schema_version = Some(pika_do_schema_version);
             let (st, bytes) = match call_pika_conv_json(
                 env,
                 cfg,
@@ -2102,13 +2276,16 @@ pub(crate) mod wasm {
         };
 
         if outcome.tenant_cloud_empty {
-            clear_cloud_tenant_active_best_effort(env, uid).await;
+            delete_cloud_active_tenant_marker(env, uid, req_id).await;
+        } else {
+            // Re-ensure the R2 active-tenant marker whenever the tenant is non-empty (`P1-09`).
+            mark_cloud_tenant_active_best_effort(env, uid).await;
         }
         true
     }
 
     // ========================================================================
-    // 15-min Cron Trigger (`cloud-active-tenants/` <= 64 tenants/run)
+    // 15-min Cron Trigger (`cloud-active-tenants/` rolling cursor <= 64 tenants/run)
     // ========================================================================
 
     pub(crate) async fn run_cloud_reconcile_cron(env: &Env) -> Result<()> {
@@ -2118,50 +2295,27 @@ pub(crate) mod wasm {
         let Ok(namespace) = env.durable_object("PIKA_DO") else {
             return Ok(());
         };
-        let list = bucket
-            .list()
-            .prefix(CLOUD_ACTIVE_TENANTS_PREFIX)
-            .limit(CLOUD_CRON_MAX_TENANTS as u32)
-            .execute()
-            .await?;
-
-        for obj_meta in list.objects().into_iter().take(CLOUD_CRON_MAX_TENANTS) {
-            let key = obj_meta.key();
-            let Ok(Some(obj)) = bucket.get(&key).execute().await else {
-                continue;
-            };
-            let Some(body) = obj.body() else {
-                continue;
-            };
-            let Ok(text) = body.text().await else {
-                continue;
-            };
-            let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let Some(uid) = parsed.get("uid").and_then(Value::as_str) else {
-                continue;
-            };
-            if !validate_cloud_uid(uid) {
-                continue;
+        let backend = EdgeCloudCronBackend {
+            bucket,
+            namespace,
+            req_id: "cron_reconcile",
+        };
+        match run_cloud_reconcile_cron_step(&backend).await {
+            Ok(stats) => {
+                console_log!(
+                    "cloud_reconcile_cron processed={} skipped={} failed={} wrapped={} markersDeleted={}",
+                    stats.processed,
+                    stats.skipped,
+                    stats.failed,
+                    stats.wrapped,
+                    stats.markers_deleted,
+                );
+                Ok(())
             }
-            let Ok(stub) = namespace.get_by_name(uid) else {
-                continue;
-            };
-            if let Ok(resp) = call_do_cloud_rpc::<_, ReconcileAlarmResp>(
-                &stub,
-                uid,
-                "cron_reconcile",
-                "/__internal/reconcile-alarm",
-                &json!({}),
-                16 * 1024,
-            )
-            .await
-                && resp.tenant_cloud_empty
-            {
-                let _ = bucket.delete(&key).await;
+            Err(err) => {
+                console_warn!("cloud_reconcile_cron failed: {err}");
+                Ok(())
             }
         }
-        Ok(())
     }
 }

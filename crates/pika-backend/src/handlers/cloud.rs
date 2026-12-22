@@ -13,9 +13,10 @@ use crate::auth::{TurnHttpClient, WorkerConfig, check_json_content_type};
 use crate::query::{
     QueryParams, parse_cloud_conversations_list_query, parse_cloud_delete_query,
 };
-use crate::route_table::RouteId;
+use crate::route_table::{RouteId, parse_empty_or_empty_json_object_body};
 use crate::split_rpc::{
     CloudConvDeleteRpcReq, CloudConvListRpcReq, do_cloud_conv_delete, do_cloud_conv_list,
+    do_cloud_freeze_bump, do_cloud_freeze_status,
 };
 use crate::vault::{
     PutCloudMcpRequest, PutCloudProvidersRequest, PutMagpieCloudSettingsRequest, VaultError,
@@ -50,6 +51,12 @@ pub fn check_cloud_owner_feature_gate(
         | RouteId::OwnerCloudModels
         | RouteId::OwnerCloudConversationArchiveRepair => {
             if !worker_cfg.cloud_conv_enabled {
+                return Err(ApiError::new(404, "cloud_conv_disabled"));
+            }
+            Ok(())
+        }
+        RouteId::OwnerCloudFreeze => {
+            if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));
             }
             Ok(())
@@ -248,6 +255,38 @@ where
             Err(e) => map_vault_err(e),
         },
         _ => ApiError::method_not_allowed("GET, PUT, DELETE")
+            .with_no_store()
+            .into_http_response(),
+    }
+}
+
+pub(super) fn handle_cloud_freeze_route<M, O, Z, T>(
+    env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    req: &HttpRequest,
+) -> HttpResponse
+where
+    M: Meta,
+    O: Objects,
+    Z: ZstdCodec,
+    T: TurnHttpClient,
+{
+    match req.method.as_str() {
+        "GET" => match do_cloud_freeze_status(env.meta).into_result() {
+            Ok(status) => ok_json(&status).with_no_store(),
+            Err(e) => e.with_no_store().into_http_response(),
+        },
+        "POST" => {
+            if let Err(e) =
+                parse_empty_or_empty_json_object_body(&req.body, req.header("content-type"))
+            {
+                return e.with_no_store().into_http_response();
+            }
+            match do_cloud_freeze_bump(env.meta).into_result() {
+                Ok(status) => ok_json(&status).with_no_store(),
+                Err(e) => e.with_no_store().into_http_response(),
+            }
+        }
+        _ => ApiError::method_not_allowed("GET, POST")
             .with_no_store()
             .into_http_response(),
     }

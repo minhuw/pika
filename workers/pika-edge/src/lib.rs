@@ -2785,6 +2785,7 @@ mod entrypoints {
         if matches!(
             matched.id,
             RouteId::OwnerCloudModels
+                | RouteId::OwnerCloudFreeze
                 | RouteId::OwnerCloudConversations
                 | RouteId::OwnerCloudConversation
                 | RouteId::OwnerCloudConversationSeal
@@ -3149,7 +3150,7 @@ mod entrypoints {
                     ..
                 } => {
                     let p = permit.as_ref().expect("QueueSweepGc permit acquired");
-                    worker_execute_sweep_gc(objs, p, expired_intents, due)
+                    worker_execute_sweep_gc(objs, &clock, p, expired_intents, due)
                         .await
                         .map(|out| {
                             Some(JobCommitRpcReq::SweepGc {

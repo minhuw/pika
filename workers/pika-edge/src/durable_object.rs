@@ -35,8 +35,9 @@ mod wasm_do {
         do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create,
         do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
         do_cloud_conv_repair_begin, do_cloud_conv_repair_complete, do_cloud_conv_seal,
-        do_cloud_conv_sync_purge_done, do_cloud_magpie_creds, do_cloud_maint_begin,
-        do_cloud_maint_commit, do_cloud_maint_defer_disabled, do_cloud_model_sources,
+        do_cloud_conv_sync_purge_done, do_cloud_freeze_bump, do_cloud_freeze_status,
+        do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
+        do_cloud_maint_defer_disabled, do_cloud_model_sources, do_cloud_stage1_capability,
         do_commit_batch,
         do_compact_tombstones_page, do_herder_run_doc, do_herder_run_page, do_herder_run_plan,
         do_ingest_heads_budgeted, do_job_begin, do_job_commit, do_preflight, do_read_pin_page,
@@ -696,6 +697,18 @@ mod wasm_do {
                     }
                     json_response(200, &resp)
                 }
+                "/__internal/cloud-freeze-status" => {
+                    let resp = do_cloud_freeze_status(meta);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-freeze-bump" => {
+                    let resp = do_cloud_freeze_bump(meta);
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-stage1-capability" => {
+                    let resp = do_cloud_stage1_capability(meta);
+                    json_response(200, &resp)
+                }
                 "/__internal/reconcile-alarm" => {
                     let resp = do_reconcile_alarm_inspect(meta, &clock);
                     if let Some(data) = &resp.data
@@ -998,7 +1011,7 @@ mod wasm_do {
                 if cloud_queue.is_some() {
                     cloud_jobs_to_send = plan.cloud_jobs.clone();
                 } else {
-                    let defer = do_cloud_maint_defer_disabled(&counted_meta, &clock);
+                    let defer = do_cloud_maint_defer_disabled(&counted_meta, &cfg, &clock, &uid);
                     if let Some(d) = defer.data {
                         defer_next_alarm_ms = Some(d.next_alarm_ms);
                     }

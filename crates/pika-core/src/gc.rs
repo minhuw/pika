@@ -16,8 +16,15 @@ use crate::{
 /// Archived empty `#proj-*` rooms with messages are retained read-only for 30 days before GC.
 pub const ARCHIVED_PROJECT_ROOM_TTL_MS: i64 = 30 * 86_400 * 1000;
 
-/// Default bounded R2 prefix scan page budget per `SweepGc` invocation (`RFC-010` §4.1.3).
+/// Default bounded R2 prefix scan page budget per prefix per `SweepGc` invocation (`RFC-010` §4.1.3).
 pub const DEFAULT_PREFIX_DELETE_MAX_PAGES: usize = 2;
+
+/// Invocation-wide ceiling on total prefix `list_page` calls across ALL due prefixes in a single
+/// `SweepGc` invocation (`RFC-010` §4.1.3, P2-05).
+pub const MAX_SWEEP_TOTAL_PAGES: usize = 32;
+
+/// Invocation-wide wall-clock budget for a single `SweepGc` invocation (`20 s`, P2-05).
+pub const MAX_SWEEP_WALL_MS: i64 = 20_000;
 
 /// Explicit 3-way outcome for bounded R2 prefix deletion (`RFC-010` §4.1.3 item 4):
 /// callers MUST only delete the `retired_objects` row on [`PrefixDeleteOutcome::Complete`].
@@ -28,18 +35,29 @@ pub enum PrefixDeleteOutcome {
     Failed { objects_deleted: usize, error: CoreError },
 }
 
-/// Deletes up to `max_pages` pages of objects under `prefix`.
-/// Returns `Complete` iff `list_page` reached EOF (`next_cursor.is_none()`) with zero errors,
-/// `Partial` if more pages remain after `max_pages`, or `Failed` on the first object-store error.
-pub async fn delete_prefix_bounded(
+/// Deletes up to `max_pages` pages of objects under `prefix`, respecting `clock.now_ms() < deadline_ms`
+/// between pages, and returns `(outcome, pages_scanned)`.
+pub async fn delete_prefix_bounded_with_budget(
     objs: &impl Objects,
     prefix: &str,
     max_pages: usize,
-) -> PrefixDeleteOutcome {
-    let page_limit = max_pages.max(1);
+    clock: &dyn Clock,
+    deadline_ms: i64,
+) -> (PrefixDeleteOutcome, usize) {
+    if max_pages == 0 || clock.now_ms() >= deadline_ms {
+        return (PrefixDeleteOutcome::Partial { objects_deleted: 0 }, 0);
+    }
     let mut cursor: Option<String> = None;
     let mut objects_deleted = 0usize;
-    for _ in 0..page_limit {
+    let mut pages_used = 0usize;
+    for _ in 0..max_pages {
+        if pages_used > 0 && clock.now_ms() >= deadline_ms {
+            return (
+                PrefixDeleteOutcome::Partial { objects_deleted },
+                pages_used,
+            );
+        }
+        pages_used += 1;
         match objs
             .list_page(prefix, cursor.as_deref(), MAX_DELETE_BATCH_KEYS)
             .await
@@ -48,30 +66,66 @@ pub async fn delete_prefix_bounded(
                 if !page.keys.is_empty() {
                     let n = page.keys.len();
                     if let Err(err) = chunked_delete_batch(objs, &page.keys).await {
-                        return PrefixDeleteOutcome::Failed {
-                            objects_deleted,
-                            error: CoreError::from(err),
-                        };
+                        return (
+                            PrefixDeleteOutcome::Failed {
+                                objects_deleted,
+                                error: CoreError::from(err),
+                            },
+                            pages_used,
+                        );
                     }
                     objects_deleted += n;
                 }
                 match page.next_cursor {
-                    None => return PrefixDeleteOutcome::Complete { objects_deleted },
+                    None => {
+                        return (
+                            PrefixDeleteOutcome::Complete { objects_deleted },
+                            pages_used,
+                        );
+                    }
                     Some(next) => cursor = Some(next),
                 }
             }
             Err(ObjectsError::NotFound(_)) => {
-                return PrefixDeleteOutcome::Complete { objects_deleted };
+                return (
+                    PrefixDeleteOutcome::Complete { objects_deleted },
+                    pages_used,
+                );
             }
             Err(err) => {
-                return PrefixDeleteOutcome::Failed {
-                    objects_deleted,
-                    error: CoreError::from(err),
-                };
+                return (
+                    PrefixDeleteOutcome::Failed {
+                        objects_deleted,
+                        error: CoreError::from(err),
+                    },
+                    pages_used,
+                );
             }
         }
     }
-    PrefixDeleteOutcome::Partial { objects_deleted }
+    (
+        PrefixDeleteOutcome::Partial { objects_deleted },
+        pages_used,
+    )
+}
+
+/// Deletes up to `max_pages` pages of objects under `prefix`.
+/// Returns `Complete` iff `list_page` reached EOF (`next_cursor.is_none()`) with zero errors,
+/// `Partial` if more pages remain after `max_pages`, or `Failed` on the first object-store error.
+pub async fn delete_prefix_bounded(
+    objs: &impl Objects,
+    prefix: &str,
+    max_pages: usize,
+) -> PrefixDeleteOutcome {
+    struct NoDeadlineClock;
+    impl Clock for NoDeadlineClock {
+        fn now_ms(&self) -> i64 {
+            0
+        }
+    }
+    delete_prefix_bounded_with_budget(objs, prefix, max_pages.max(1), &NoDeadlineClock, i64::MAX)
+        .await
+        .0
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +135,8 @@ pub struct GcStats {
     pub retired_deleted: usize,
     pub objects_deleted: usize,
     pub multiparts_aborted: usize,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,22 +191,23 @@ pub async fn sweep_gc(
     clock: &dyn Clock,
     batch_limit: usize,
 ) -> CoreResult<GcStats> {
-    let now_ms = clock.now_ms();
-    let expired_intents = meta.tx(|tx| {
-        let expired = catalog::expire_intents_to_retired(tx, now_ms, now_ms)?;
+    let start_ms = clock.now_ms();
+    let deadline_ms = start_ms.saturating_add(MAX_SWEEP_WALL_MS);
+    let (expired_intents, mut has_more) = meta.tx(|tx| {
+        let expired = catalog::expire_intents_to_retired(tx, start_ms, start_ms)?;
         let _ = catalog::sweep_expired_archived_project_rooms(
             tx,
-            now_ms.saturating_sub(ARCHIVED_PROJECT_ROOM_TTL_MS),
+            start_ms.saturating_sub(ARCHIVED_PROJECT_ROOM_TTL_MS),
         )?;
-        let _ = catalog::sweep_expired_cloud_idempotency_keys(
+        let idem = catalog::sweep_expired_cloud_idempotency_keys(
             tx,
-            now_ms,
+            start_ms,
             catalog::CLOUD_IDEMPOTENCY_SWEEP_LIMIT,
         )?;
-        Ok(expired)
+        Ok((expired, idem.has_more))
     })?;
 
-    let due = meta.read(|r| catalog::list_due_retired(r, now_ms, batch_limit.max(1)))?;
+    let due = meta.read(|r| catalog::list_due_retired(r, start_ms, batch_limit.max(1)))?;
     let retired_scanned = due.len();
     if due.is_empty() {
         return Ok(GcStats {
@@ -159,6 +216,7 @@ pub async fn sweep_gc(
             retired_deleted: 0,
             objects_deleted: 0,
             multiparts_aborted: 0,
+            has_more,
         });
     }
 
@@ -166,9 +224,14 @@ pub async fn sweep_gc(
     let mut single_items: Vec<(i64, String)> = Vec::new();
     let mut objects_deleted = 0usize;
     let mut multiparts_aborted = 0usize;
+    let mut pages_used_total = 0usize;
     let mut first_err: Option<CoreError> = None;
 
     for row in due {
+        if clock.now_ms() >= deadline_ms {
+            has_more = true;
+            break;
+        }
         if let Some(upload_id) = &row.upload_id {
             match objs.abort_multipart(&row.key_or_prefix, upload_id).await {
                 Ok(()) | Err(ObjectsError::NotFound(_)) => {
@@ -187,42 +250,37 @@ pub async fn sweep_gc(
         }
 
         if row.is_prefix {
-            let mut cursor: Option<String> = None;
-            let mut prefix_ok = true;
-            loop {
-                match objs
-                    .list_page(&row.key_or_prefix, cursor.as_deref(), MAX_DELETE_BATCH_KEYS)
-                    .await
-                {
-                    Ok(page) => {
-                        if !page.keys.is_empty() {
-                            let n = page.keys.len();
-                            match chunked_delete_batch(objs, &page.keys).await {
-                                Ok(()) => {
-                                    objects_deleted += n;
-                                }
-                                Err(err) => {
-                                    prefix_ok = false;
-                                    first_err.get_or_insert_with(|| CoreError::from(err));
-                                    break;
-                                }
-                            }
-                        }
-                        if page.next_cursor.is_none() {
-                            break;
-                        }
-                        cursor = page.next_cursor;
-                    }
-                    Err(ObjectsError::NotFound(_)) => break,
-                    Err(err) => {
-                        prefix_ok = false;
-                        first_err.get_or_insert_with(|| CoreError::from(err));
-                        break;
-                    }
-                }
+            let remaining_pages = MAX_SWEEP_TOTAL_PAGES.saturating_sub(pages_used_total);
+            if remaining_pages == 0 {
+                has_more = true;
+                break;
             }
-            if prefix_ok {
-                succeeded_ids.push(row.id);
+            let per_prefix_cap = DEFAULT_PREFIX_DELETE_MAX_PAGES.min(remaining_pages);
+            let (outcome, pages_used) = delete_prefix_bounded_with_budget(
+                objs,
+                &row.key_or_prefix,
+                per_prefix_cap,
+                clock,
+                deadline_ms,
+            )
+            .await;
+            pages_used_total = pages_used_total.saturating_add(pages_used);
+            match outcome {
+                PrefixDeleteOutcome::Complete { objects_deleted: n } => {
+                    objects_deleted += n;
+                    succeeded_ids.push(row.id);
+                }
+                PrefixDeleteOutcome::Partial { objects_deleted: n } => {
+                    objects_deleted += n;
+                    has_more = true;
+                }
+                PrefixDeleteOutcome::Failed {
+                    objects_deleted: n,
+                    error,
+                } => {
+                    objects_deleted += n;
+                    first_err.get_or_insert(error);
+                }
             }
         } else {
             single_items.push((row.id, row.key_or_prefix));
@@ -230,6 +288,10 @@ pub async fn sweep_gc(
     }
 
     for chunk in single_items.chunks(MAX_DELETE_BATCH_KEYS) {
+        if clock.now_ms() >= deadline_ms {
+            has_more = true;
+            break;
+        }
         let keys: Vec<String> = chunk.iter().map(|(_, k)| k.clone()).collect();
         match objs.delete_batch(&keys).await {
             Ok(()) => {
@@ -238,9 +300,26 @@ pub async fn sweep_gc(
                     succeeded_ids.push(*id);
                 }
             }
+            Err(err) if chunk.len() == 1 => {
+                first_err.get_or_insert_with(|| CoreError::from(err));
+            }
             Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(CoreError::from(err));
+                // Isolate individual failures so a single poison key does not block healthy keys.
+                first_err.get_or_insert_with(|| CoreError::from(err));
+                for (id, key) in chunk {
+                    if clock.now_ms() >= deadline_ms {
+                        has_more = true;
+                        break;
+                    }
+                    match objs.delete_batch(std::slice::from_ref(key)).await {
+                        Ok(()) => {
+                            objects_deleted += 1;
+                            succeeded_ids.push(*id);
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert_with(|| CoreError::from(e));
+                        }
+                    }
                 }
             }
         }
@@ -262,6 +341,7 @@ pub async fn sweep_gc(
         retired_deleted,
         objects_deleted,
         multiparts_aborted,
+        has_more,
     })
 }
 

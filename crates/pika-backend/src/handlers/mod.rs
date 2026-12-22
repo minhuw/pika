@@ -915,6 +915,7 @@ where
         RouteId::OwnerSettingsCloudMcp => {
             (cloud::handle_settings_cloud_mcp_route(env, req), effects)
         }
+        RouteId::OwnerCloudFreeze => (cloud::handle_cloud_freeze_route(env, req), effects),
         RouteId::OwnerCloudConversations if matches!(req.method.as_str(), "GET" | "HEAD") => (
             cloud::handle_cloud_conversations_list_route(env, req, qp),
             effects,

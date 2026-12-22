@@ -169,6 +169,7 @@ pub enum RouteId {
     OwnerSettingsCloudMcp,
     OwnerSettingsPublishing,
     OwnerCloudModels,
+    OwnerCloudFreeze,
     OwnerCloudConversations,
     OwnerCloudConversation,
     OwnerCloudConversationSeal,
@@ -465,6 +466,7 @@ fn build_router() -> matchit::Router<RouteId> {
             RouteId::OwnerSettingsPublishing,
         ),
         ("/api/v1/cloud/models", RouteId::OwnerCloudModels),
+        ("/api/v1/cloud/freeze", RouteId::OwnerCloudFreeze),
         (
             "/api/v1/cloud/conversations",
             RouteId::OwnerCloudConversations,
@@ -755,6 +757,7 @@ impl RouteId {
             Self::PublicStatistics | Self::PublicUsage => "GET, OPTIONS",
             Self::AuthClientAuthorize
             | Self::InternalCloudConvMemory
+            | Self::OwnerCloudFreeze
             | Self::OwnerAuthClients
             | Self::OwnerNodes
             | Self::OwnerMemoryNotes
@@ -801,6 +804,7 @@ impl RouteId {
                 | Self::OwnerSettingsCloudProviders
                 | Self::OwnerSettingsCloudMcp
                 | Self::OwnerCloudModels
+                | Self::OwnerCloudFreeze
                 | Self::OwnerCloudConversations
                 | Self::OwnerCloudConversation
                 | Self::OwnerCloudConversationSeal
@@ -869,6 +873,7 @@ impl RouteId {
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerSettingsPublishing
             | Self::OwnerCloudModels
+            | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation
             | Self::OwnerCloudConversationSeal
@@ -1050,6 +1055,7 @@ impl RouteId {
             | Self::OwnerSettingsCloudProviders
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerCloudModels
+            | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation
             | Self::OwnerCloudConversationSeal
@@ -1264,7 +1270,9 @@ impl RouteId {
         //   `application/x-www-form-urlencoded`, OR missing `Content-Type` ONLY when `!raw_query.is_empty()`.
         if matches!(
             self,
-            Self::OwnerCloudConversationSeal | Self::OwnerCloudConversationArchiveRepair
+            Self::OwnerCloudConversationSeal
+                | Self::OwnerCloudConversationArchiveRepair
+                | Self::OwnerCloudFreeze
         ) && method == "POST"
         {
             if let Some(ct) = content_type {

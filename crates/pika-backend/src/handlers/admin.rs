@@ -102,6 +102,17 @@ where
     } else if env.worker_cfg.cloud_conv_drain_mode {
         body["cloudCapabilities"] = json!(["drain"]);
     }
+    if env.worker_cfg.cloud_conv_enabled
+        || env.worker_cfg.cloud_conv_drain_mode
+        || env.worker_cfg.cloud_conv_pause_exec
+    {
+        body["cloudMode"] = json!({
+            "enabled": env.worker_cfg.cloud_conv_enabled,
+            "acceptNew": env.worker_cfg.cloud_conv_accept_new,
+            "drainMode": env.worker_cfg.cloud_conv_drain_mode,
+            "pauseExec": env.worker_cfg.cloud_conv_pause_exec,
+        });
+    }
     if let Some(rev) = env
         .worker_cfg
         .revision

@@ -7,7 +7,8 @@
 
 use pika_core::catalog::RetiredObjectRow;
 use pika_core::gc::{
-    DEFAULT_PREFIX_DELETE_MAX_PAGES, GcStats, PrefixDeleteOutcome, delete_prefix_bounded,
+    DEFAULT_PREFIX_DELETE_MAX_PAGES, GcStats, MAX_SWEEP_TOTAL_PAGES, MAX_SWEEP_WALL_MS,
+    PrefixDeleteOutcome, delete_prefix_bounded_with_budget,
 };
 use pika_core::mem_cap::MemPermit;
 use pika_core::seal::{SealInlineFetcher, SealPlan, execute_seal_with_inline_fetcher};
@@ -31,14 +32,20 @@ pub struct SweepGcExecOutcome {
 }
 
 /// Executes `SweepGc` R2 deletions inside `QueueWorker` (outside `PikaDO`) under a pre-acquired
-/// `QueueSweepGc` [`MemPermit`], using bounded prefix scans (`DEFAULT_PREFIX_DELETE_MAX_PAGES`)
-/// and per-item failure isolation so failing rows are backed off cleanly without starving healthy rows.
+/// `QueueSweepGc` [`MemPermit`], enforcing an invocation-wide budget (`MAX_SWEEP_TOTAL_PAGES = 32`
+/// across all due prefixes and `MAX_SWEEP_WALL_MS = 20_000` wall-clock deadline) alongside
+/// per-prefix `DEFAULT_PREFIX_DELETE_MAX_PAGES` and per-item failure isolation (`RFC-010` §4.1.3,
+/// P2-05). When the budget is exhausted, stops cleanly leaving unfinished rows intact with
+/// `has_more = true`.
 pub async fn worker_execute_sweep_gc<O: Objects>(
     objs: &O,
+    clock: &dyn Clock,
     _permit: &MemPermit,
     expired_intents: usize,
     due: Vec<RetiredObjectRow>,
 ) -> CoreResult<SweepGcExecOutcome> {
+    let start_ms = clock.now_ms();
+    let deadline_ms = start_ms.saturating_add(MAX_SWEEP_WALL_MS);
     let retired_scanned = due.len();
     let mut succeeded_ids = Vec::new();
     let mut failed_ids = Vec::new();
@@ -46,8 +53,13 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
     let mut single_items: Vec<(i64, String)> = Vec::new();
     let mut objects_deleted = 0usize;
     let mut multiparts_aborted = 0usize;
+    let mut pages_used_total = 0usize;
 
     for row in due {
+        if clock.now_ms() >= deadline_ms {
+            has_more = true;
+            break;
+        }
         if let Some(upload_id) = row.upload_id {
             match objs.abort_multipart(&row.key_or_prefix, &upload_id).await {
                 Ok(()) | Err(ObjectsError::NotFound(_)) => {
@@ -65,9 +77,22 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
             continue;
         }
         if row.is_prefix {
-            match delete_prefix_bounded(objs, &row.key_or_prefix, DEFAULT_PREFIX_DELETE_MAX_PAGES)
-                .await
-            {
+            let remaining_pages = MAX_SWEEP_TOTAL_PAGES.saturating_sub(pages_used_total);
+            if remaining_pages == 0 {
+                has_more = true;
+                break;
+            }
+            let per_prefix_cap = DEFAULT_PREFIX_DELETE_MAX_PAGES.min(remaining_pages);
+            let (outcome, pages_used) = delete_prefix_bounded_with_budget(
+                objs,
+                &row.key_or_prefix,
+                per_prefix_cap,
+                clock,
+                deadline_ms,
+            )
+            .await;
+            pages_used_total = pages_used_total.saturating_add(pages_used);
+            match outcome {
                 PrefixDeleteOutcome::Complete { objects_deleted: n } => {
                     objects_deleted += n;
                     succeeded_ids.push(row.id);
@@ -90,6 +115,10 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
     }
 
     for chunk in single_items.chunks(MAX_DELETE_BATCH_KEYS) {
+        if clock.now_ms() >= deadline_ms {
+            has_more = true;
+            break;
+        }
         let keys: Vec<String> = chunk.iter().map(|(_, k)| k.clone()).collect();
         if objs.delete_batch(&keys).await.is_ok() {
             objects_deleted += keys.len();
@@ -99,6 +128,10 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         } else {
             // Isolate individual failures so a single poison key does not block healthy keys.
             for (id, key) in chunk {
+                if clock.now_ms() >= deadline_ms {
+                    has_more = true;
+                    break;
+                }
                 if objs.delete_batch(std::slice::from_ref(key)).await.is_ok() {
                     objects_deleted += 1;
                     succeeded_ids.push(*id);
@@ -115,6 +148,7 @@ pub async fn worker_execute_sweep_gc<O: Objects>(
         retired_deleted: succeeded_ids.len(),
         objects_deleted,
         multiparts_aborted,
+        has_more,
     };
     Ok(SweepGcExecOutcome {
         stats,

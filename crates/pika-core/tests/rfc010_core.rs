@@ -30,17 +30,18 @@ use pika_core::catalog::{
     CloudConversationStatus, CloudDataAccessMode, CloudLifecycleState, CloudListCursor,
     CloudListOptions, CloudListOrder, CloudMemorySaveRow, CloudMetaCallback,
     CloudMetaUpdateOutcome, CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState,
-    CloudSealManifest, CreateCloudConversationOutcome, CreateCloudConversationParams,
-    DEFAULT_EXPIRE_INTENTS_LIMIT, DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT,
-    DeleteCloudConversationOutcome, ExpectedSealedCondition, LatchDataAccessOutcome,
-    MAX_CLOUD_ARCHIVAL_NOTES, MAX_CLOUD_CONVERSATIONS, NON_DERIVED_TABLES, ObjectIntentRow,
-    PatchCloudConversation, PatchCloudConversationOutcome, REINDEX_CLEAR_TABLES,
+    CloudSealManifest, CloudToolsConfig, CreateCloudConversationOutcome,
+    CreateCloudConversationParams, DEFAULT_EXPIRE_INTENTS_LIMIT,
+    DEFAULT_SWEEP_ARCHIVED_ROOMS_LIMIT, DeleteCloudConversationOutcome, ExpectedSealedCondition,
+    LatchDataAccessOutcome, MAX_CLOUD_ARCHIVAL_NOTES, MAX_CLOUD_CONVERSATIONS, NON_DERIVED_TABLES,
+    ObjectIntentRow, PatchCloudConversation, PatchCloudConversationOutcome, REINDEX_CLEAR_TABLES,
     RETIRED_OBJECT_RETRY_BACKOFF_MS, SealCloudConversationOutcome,
 };
 use pika_core::fold::extract_line;
 use pika_core::gc::{
-    PrefixDeleteOutcome, delete_orphans_tx, delete_project_by_key_tx, delete_prefix_bounded,
-    delete_session_tx, withdraw_cloud_archive_stream_tx,
+    MAX_SWEEP_TOTAL_PAGES, MAX_SWEEP_WALL_MS, PrefixDeleteOutcome, delete_orphans_tx,
+    delete_prefix_bounded, delete_project_by_key_tx, delete_session_tx, sweep_gc,
+    withdraw_cloud_archive_stream_tx,
 };
 use pika_core::ingest::{
     Batch, CloudIngestCaller, CommitOutcome, IngestCaller, PrepareOutcome, StreamBatch,
@@ -741,14 +742,16 @@ async fn cloud_maintenance_memory_saves_and_bounded_sweeps() {
         })
         .unwrap();
 
-    // Disabled deferral (`SkippedDisabled` directly in PikaDO::alarm): pushes due deadlines +300 s, leaves attempts unchanged!
+    // Disabled deferral (`SkippedDisabled` directly in PikaDO::alarm, P1-08):
+    // folds ALL expired initializing rows into `deleting` + `pending_cloud_purges` (NEVER extending
+    // `init_deadline_ms`!), and pushes due repairs & purges forward +300 s, leaving attempts unchanged!
     let defer = h
         .meta
-        .tx(|tx| catalog::defer_due_cloud_maintenance_disabled_tx(tx, 10_000))
+        .tx(|tx| Ok(catalog::defer_due_cloud_maintenance_disabled_tx(tx, &cfg, "u1", 10_000)?))
         .unwrap();
-    assert_eq!(defer.deferred_initializing, 40);
+    assert_eq!(defer.folded_initializing, 40);
     assert_eq!(defer.deferred_repairs, 6);
-    assert_eq!(defer.deferred_purges, 12);
+    assert_eq!(defer.deferred_purges, 12 + 40);
     assert_eq!(defer.next_alarm_ms, 10_000 + CLOUD_DISABLED_DEFER_MS);
     let dl_after_defer = h
         .meta
@@ -757,8 +760,20 @@ async fn cloud_maintenance_memory_saves_and_bounded_sweeps() {
     assert!(!dl_after_defer.has_due);
     assert_eq!(dl_after_defer.next_future_ms, Some(10_000 + CLOUD_DISABLED_DEFER_MS));
 
-    // Advance past deferred time and run bounded `cloud_maintenance_begin_tx`.
+    // Seed 40 fresh expired initializing rows before testing `cloud_maintenance_begin_tx`'s 32-row cap!
     let now = 10_000 + CLOUD_DISABLED_DEFER_MS + 1;
+    h.meta
+        .tx(|tx| {
+            for i in 0..40 {
+                let id = format!("cc_exp2_{i:02}");
+                let sid = format!("s_exp2_{i:02}");
+                catalog::create_cloud_conversation(tx, &make_create_params(&id, &sid, now - 1_000 + i), now - 5_000)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Run bounded `cloud_maintenance_begin_tx`.
     let mut tok_seq = 0u32;
     let begin = h
         .meta
@@ -1911,4 +1926,348 @@ async fn uniform_omit_memory_golden_secret_marker_fixtures() {
     .unwrap();
     assert!(owner_entries[0].raw.to_string().contains(MARKER));
     assert!(owner_entries[1].raw.to_string().contains(MARKER));
+}
+
+// ============================================================================
+// 8. Astra Audit Regressions: P0-03, P1-08, & P2-05
+// ============================================================================
+
+#[test]
+fn astra_p1_08_skipped_disabled_never_reopens_expired_init_deadline() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+    let uid = "u1";
+
+    // Create two expired rows (deadline = 30_000) and one unexpired row (deadline = 60_000).
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_before", "s_before", 30_000), 1_000)?;
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_after", "s_after", 30_000), 1_000)?;
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_live", "s_live", 60_000), 1_000)?;
+        Ok(())
+    })
+    .unwrap();
+
+    // BEFORE SkippedDisabled at now = 31_000: expired init MUST fail activation CAS.
+    let before_act = meta
+        .tx(|tx| Ok(catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_before", "nonce_cc_before", 31_000)?))
+        .unwrap();
+    assert!(matches!(
+        before_act,
+        ActivateCloudConversationOutcome::RejectedAndPurgeQueued { frozen: false, .. }
+    ));
+
+    // Run `SkippedDisabled` deferral at now = 31_000.
+    let defer = meta
+        .tx(|tx| Ok(catalog::defer_due_cloud_maintenance_disabled_tx(tx, &cfg, uid, 31_000)?))
+        .unwrap();
+    assert_eq!(defer.folded_initializing, 1);
+    assert_eq!(defer.deferred_purges, 2); // cc_before + newly folded cc_after
+    assert_eq!(defer.next_alarm_ms, 31_000 + CLOUD_DISABLED_DEFER_MS);
+
+    // `cc_after` MUST be permanently folded to `deleting` (init_deadline_ms = NULL, tombstoned, withdrawn, purge deferred +300s).
+    let after_row = meta.read(|r| catalog::get_cloud_conversation(r, "cc_after")).unwrap().unwrap();
+    assert_eq!(after_row.lifecycle_state, CloudLifecycleState::Deleting);
+    assert!(after_row.init_deadline_ms.is_none());
+    assert!(meta.read(|r| catalog::get_deleted_cloud_conversation(r, "cc_after")).unwrap().is_some());
+    assert!(meta.read(|r| catalog::is_cloud_session_withdrawn(r, "s_after")).unwrap());
+    let purge_row = meta.read(|r| catalog::get_pending_cloud_purge(r, "cc_after")).unwrap().unwrap();
+    assert_eq!(purge_row.next_retry_at, 31_000 + CLOUD_DISABLED_DEFER_MS);
+    assert!(purge_row.claim_token.is_none());
+    assert_eq!(purge_row.attempts, 0);
+
+    // Unexpired `cc_live` MUST remain `initializing` with its original deadline untouched.
+    let live_row = meta.read(|r| catalog::get_cloud_conversation(r, "cc_live")).unwrap().unwrap();
+    assert_eq!(live_row.lifecycle_state, CloudLifecycleState::Initializing);
+    assert_eq!(live_row.init_deadline_ms, Some(60_000));
+
+    // AFTER SkippedDisabled at now = 31_000 and 31_001: expired `cc_after` MUST STILL fail activation CAS!
+    let after_act = meta
+        .tx(|tx| Ok(catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_after", "nonce_cc_after", 31_001)?))
+        .unwrap();
+    assert!(matches!(
+        after_act,
+        ActivateCloudConversationOutcome::RejectedAndPurgeQueued { frozen: false, .. }
+    ));
+
+    // Meanwhile unexpired `cc_live` can still activate cleanly before 60_000.
+    let live_act = meta
+        .tx(|tx| Ok(catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_live", "nonce_cc_live", 35_000)?))
+        .unwrap();
+    assert!(matches!(live_act, ActivateCloudConversationOutcome::Activated(_)));
+}
+
+#[test]
+fn astra_p0_03_shared_tool_and_mode_normalization_create_and_patch() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+    let uid = "u1";
+
+    // 1. Create with `web: true` while `memory: true` and `data_access_mode: Unrestricted` -> normalized!
+    let mut p_web = make_create_params("cc_create_web", "s_create_web", 30_000);
+    p_web.tools_json = CloudToolsConfig {
+        memory: true,
+        web: true,
+        mcp: false,
+        browser: false,
+    }
+    .to_json_string();
+    let created = meta
+        .tx(|tx| catalog::create_cloud_conversation(tx, &p_web, 1_000))
+        .unwrap();
+    let CreateCloudConversationOutcome::Created(row) = created else {
+        panic!("expected Created");
+    };
+    assert_eq!(row.data_access_mode, CloudDataAccessMode::ExternalTools);
+    let parsed_tools = CloudToolsConfig::parse_json(&row.tools_json);
+    assert!(!parsed_tools.memory);
+    assert!(parsed_tools.web);
+
+    // 2. PATCH enabling `web` on an active `Unrestricted` conversation (WITHOUT passing data_access_mode!)
+    //    MUST atomically force `memory = false` AND latch `data_access_mode = ExternalTools`!
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_patch_web", "s_patch_web", 30_000), 1_000)?;
+        catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_patch_web", "nonce_cc_patch_web", 2_000)?;
+        Ok(())
+    })
+    .unwrap();
+    let patched_web = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_patch_web",
+                &PatchCloudConversation {
+                    tools_json: Some(
+                        CloudToolsConfig {
+                            memory: true,
+                            web: true,
+                            mcp: false,
+                            browser: false,
+                        }
+                        .to_json_string(),
+                    ),
+                    ..Default::default()
+                },
+                3_000,
+            )
+        })
+        .unwrap();
+    let PatchCloudConversationOutcome::Updated(web_row) = patched_web else {
+        panic!("expected Updated, got {patched_web:?}");
+    };
+    assert_eq!(web_row.data_access_mode, CloudDataAccessMode::ExternalTools);
+    let wt = CloudToolsConfig::parse_json(&web_row.tools_json);
+    assert!(!wt.memory);
+    assert!(wt.web);
+
+    // 3. Subsequent PATCH attempting to re-enable `memory` MUST return `MemoryTainted`!
+    let tainted = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_patch_web",
+                &PatchCloudConversation {
+                    tools_json: Some(
+                        CloudToolsConfig {
+                            memory: true,
+                            web: false,
+                            mcp: false,
+                            browser: false,
+                        }
+                        .to_json_string(),
+                    ),
+                    ..Default::default()
+                },
+                4_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(tainted, PatchCloudConversationOutcome::MemoryTainted);
+
+    // 4. PATCH enabling `mcp` on a `PrivateMemory`-latched conversation MUST return `MemoryAlreadyExposed`!
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(tx, &make_create_params("cc_priv", "s_priv", 30_000), 1_000)?;
+        catalog::activate_cloud_conversation_tx(tx, &cfg, uid, "cc_priv", "nonce_cc_priv", 2_000)?;
+        catalog::latch_cloud_data_access_mode(tx, "cc_priv", CloudDataAccessMode::PrivateMemory, 2_500)?;
+        Ok(())
+    })
+    .unwrap();
+    let exposed = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_priv",
+                &PatchCloudConversation {
+                    tools_json: Some(
+                        CloudToolsConfig {
+                            memory: true,
+                            web: false,
+                            mcp: true,
+                            browser: false,
+                        }
+                        .to_json_string(),
+                    ),
+                    ..Default::default()
+                },
+                3_000,
+            )
+        })
+        .unwrap();
+    assert_eq!(exposed, PatchCloudConversationOutcome::MemoryAlreadyExposed);
+
+    // 5. `browser: true` MUST be rejected with `UnsupportedBrowserTool`.
+    let browser_err = meta
+        .tx(|tx| {
+            catalog::patch_cloud_conversation(
+                tx,
+                "cc_priv",
+                &PatchCloudConversation {
+                    tools_json: Some(
+                        CloudToolsConfig {
+                            memory: true,
+                            web: false,
+                            mcp: false,
+                            browser: true,
+                        }
+                        .to_json_string(),
+                    ),
+                    ..Default::default()
+                },
+                3_500,
+            )
+        })
+        .unwrap();
+    assert_eq!(browser_err, PatchCloudConversationOutcome::UnsupportedBrowserTool);
+}
+
+#[tokio::test]
+async fn astra_p2_05_native_sweep_gc_enforces_total_page_and_wall_clock_budgets() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use pika_core::traits::{MaybeSend, MultipartUploadedPart, ObjResult, ObjectListPage};
+
+    struct CountingClockObjects {
+        inner: common::MemoryObjects,
+        list_calls: AtomicUsize,
+        advance_ms_per_list: i64,
+        clock_ms: Arc<AtomicI64>,
+    }
+
+    struct SharedAtomicClock(Arc<AtomicI64>);
+    impl Clock for SharedAtomicClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Objects for CountingClockObjects {
+        async fn head_size(&self, key: &str) -> ObjResult<u64> {
+            self.inner.head_size(key).await
+        }
+        async fn put(&self, key: &str, data: Vec<u8>) -> ObjResult<()> {
+            self.inner.put(key, data).await
+        }
+        async fn create_multipart(&self, key: &str) -> ObjResult<String> {
+            self.inner.create_multipart(key).await
+        }
+        async fn upload_multipart_part(
+            &self,
+            key: &str,
+            upload_id: &str,
+            part_number: u16,
+            data: &[u8],
+        ) -> ObjResult<MultipartUploadedPart> {
+            self.inner
+                .upload_multipart_part(key, upload_id, part_number, data)
+                .await
+        }
+        async fn complete_multipart(
+            &self,
+            key: &str,
+            upload_id: &str,
+            parts: &[MultipartUploadedPart],
+        ) -> ObjResult<()> {
+            self.inner.complete_multipart(key, upload_id, parts).await
+        }
+        async fn abort_multipart(&self, key: &str, upload_id: &str) -> ObjResult<()> {
+            self.inner.abort_multipart(key, upload_id).await
+        }
+        async fn get_range(&self, key: &str, start: u64, end_excl: u64) -> ObjResult<Vec<u8>> {
+            self.inner.get_range(key, start, end_excl).await
+        }
+        async fn get_stream<F>(&self, key: &str, on_chunk: &mut F) -> ObjResult<()>
+        where
+            F: FnMut(&[u8]) -> anyhow::Result<()> + MaybeSend,
+        {
+            self.inner.get_stream(key, on_chunk).await
+        }
+        async fn delete_batch(&self, keys: &[String]) -> ObjResult<()> {
+            self.inner.delete_batch(keys).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> ObjResult<ObjectListPage> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            if self.advance_ms_per_list > 0 {
+                self.clock_ms
+                    .fetch_add(self.advance_ms_per_list, Ordering::SeqCst);
+            }
+            self.inner.list_page(prefix, cursor, limit).await
+        }
+    }
+
+    // 1. Invocation-wide total page budget (`MAX_SWEEP_TOTAL_PAGES = 32`):
+    //    40 due prefixes (1 object each = 40 pages > 32) -> first sweep stops cleanly at 32 pages!
+    let cfg = EngineConfig::default();
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let clock_ms = Arc::new(AtomicI64::new(100_000));
+    let clock = SharedAtomicClock(Arc::clone(&clock_ms));
+    let objs = CountingClockObjects {
+        inner: common::MemoryObjects::default(),
+        list_calls: AtomicUsize::new(0),
+        advance_ms_per_list: 0,
+        clock_ms: Arc::clone(&clock_ms),
+    };
+    for i in 0..40 {
+        let prefix = format!("u/u1/p/{i:03}/");
+        objs.put(&format!("{prefix}a.bin"), vec![1]).await.unwrap();
+        meta.tx(|tx| catalog::insert_retired_object(tx, &prefix, None, true, 50_000))
+            .unwrap();
+    }
+
+    let s1 = sweep_gc(&cfg, &meta, &objs, &clock, 100).await.unwrap();
+    assert_eq!(objs.list_calls.load(Ordering::SeqCst), MAX_SWEEP_TOTAL_PAGES);
+    assert_eq!(s1.retired_deleted, MAX_SWEEP_TOTAL_PAGES);
+    assert!(s1.has_more);
+    let rem1 = meta.read(|r| catalog::list_due_retired(r, 100_000, 100)).unwrap();
+    assert_eq!(rem1.len(), 40 - MAX_SWEEP_TOTAL_PAGES);
+
+    let s2 = sweep_gc(&cfg, &meta, &objs, &clock, 100).await.unwrap();
+    assert_eq!(s2.retired_deleted, 40 - MAX_SWEEP_TOTAL_PAGES);
+    assert!(!s2.has_more);
+    assert!(meta.read(|r| catalog::list_due_retired(r, 100_000, 100)).unwrap().is_empty());
+
+    // 2. Invocation-wide 20 s wall-clock budget (`MAX_SWEEP_WALL_MS = 20_000`):
+    let clock_ms2 = Arc::new(AtomicI64::new(200_000));
+    let clock2 = SharedAtomicClock(Arc::clone(&clock_ms2));
+    let objs2 = CountingClockObjects {
+        inner: common::MemoryObjects::default(),
+        list_calls: AtomicUsize::new(0),
+        advance_ms_per_list: 12_000, // 2 calls = 24_000 ms >= MAX_SWEEP_WALL_MS (20_000 ms)
+        clock_ms: Arc::clone(&clock_ms2),
+    };
+    for i in 0..5 {
+        let prefix = format!("u/u1/slow/{i:03}/");
+        objs2.put(&format!("{prefix}a.bin"), vec![2]).await.unwrap();
+        meta.tx(|tx| catalog::insert_retired_object(tx, &prefix, None, true, 150_000))
+            .unwrap();
+    }
+    let slow_s1 = sweep_gc(&cfg, &meta, &objs2, &clock2, 100).await.unwrap();
+    assert_eq!(MAX_SWEEP_WALL_MS, 20_000);
+    assert_eq!(objs2.list_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(slow_s1.retired_deleted, 2);
+    assert!(slow_s1.has_more);
+    let rem_slow = meta.read(|r| catalog::list_due_retired(r, 300_000, 100)).unwrap();
+    assert_eq!(rem_slow.len(), 3);
 }

@@ -650,7 +650,7 @@ async fn adversarial_zero_bulk_io_do_split_rpc_pipeline() {
             ..
         } => {
             let permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
-            let out = worker_execute_sweep_gc(&h.objs, &permit, expired_intents, due)
+            let out = worker_execute_sweep_gc(&h.objs, &h.clock, &permit, expired_intents, due)
                 .await
                 .unwrap();
             assert_eq!(out.stats.objects_deleted, 1);

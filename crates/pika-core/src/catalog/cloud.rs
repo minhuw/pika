@@ -190,6 +190,142 @@ impl CloudDataAccessMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Canonical per-conversation Cloud tool enablement flags (`RFC-010` §4.3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudToolsConfig {
+    #[serde(default = "default_true")]
+    pub memory: bool,
+    #[serde(default)]
+    pub web: bool,
+    #[serde(default)]
+    pub mcp: bool,
+    #[serde(default)]
+    pub browser: bool,
+}
+
+impl Default for CloudToolsConfig {
+    fn default() -> Self {
+        Self {
+            memory: true,
+            web: false,
+            mcp: false,
+            browser: false,
+        }
+    }
+}
+
+impl CloudToolsConfig {
+    pub fn parse_json(raw: &str) -> Self {
+        serde_json::from_str::<Self>(raw).unwrap_or_default()
+    }
+
+    pub fn to_json_string(self) -> String {
+        serde_json::to_string(&self).unwrap_or_else(|_| CLOUD_DEFAULT_TOOLS_JSON.to_owned())
+    }
+}
+
+/// Rejection reasons from authoritative tool + `data_access_mode` normalization (`RFC-010` §4.3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalizeToolsModeError {
+    UnsupportedBrowserTool,
+    MemoryAlreadyExposed,
+    MemoryTainted,
+    InvalidDataAccessModeTransition {
+        from: CloudDataAccessMode,
+        to: CloudDataAccessMode,
+    },
+}
+
+/// Authoritative tool & `data_access_mode` normalization shared by BOTH
+/// [`create_cloud_conversation`] and [`patch_cloud_conversation`] inside the `PikaDO` transaction
+/// (`RFC-010` §4.3.3):
+/// - Rejects `browser: true` (`UnsupportedBrowserTool`).
+/// - When `current_mode == ExternalTools`, rejects enabling `memory` (`MemoryTainted`) and any
+///   transition away from `ExternalTools`.
+/// - When `current_mode == PrivateMemory`, rejects enabling `web || mcp` or transitioning to
+///   `ExternalTools` (`MemoryAlreadyExposed`) and any transition away from `PrivateMemory`.
+/// - When `current_mode == Unrestricted`, enabling `web || mcp` (or requesting `ExternalTools`)
+///   atomically forces `tools.memory = false` and latches `data_access_mode = ExternalTools`.
+pub fn normalize_cloud_tools_and_mode(
+    current_mode: CloudDataAccessMode,
+    requested_mode: Option<CloudDataAccessMode>,
+    mut tools: CloudToolsConfig,
+) -> std::result::Result<(CloudToolsConfig, CloudDataAccessMode), NormalizeToolsModeError> {
+    if tools.browser {
+        return Err(NormalizeToolsModeError::UnsupportedBrowserTool);
+    }
+    tools.browser = false;
+
+    match current_mode {
+        CloudDataAccessMode::ExternalTools => {
+            if let Some(target) = requested_mode {
+                match target {
+                    CloudDataAccessMode::ExternalTools => {}
+                    CloudDataAccessMode::PrivateMemory => {
+                        return Err(NormalizeToolsModeError::MemoryTainted);
+                    }
+                    CloudDataAccessMode::Unrestricted => {
+                        return Err(NormalizeToolsModeError::InvalidDataAccessModeTransition {
+                            from: current_mode,
+                            to: target,
+                        });
+                    }
+                }
+            }
+            if tools.memory {
+                return Err(NormalizeToolsModeError::MemoryTainted);
+            }
+            tools.memory = false;
+            Ok((tools, CloudDataAccessMode::ExternalTools))
+        }
+        CloudDataAccessMode::PrivateMemory => {
+            if let Some(target) = requested_mode {
+                match target {
+                    CloudDataAccessMode::PrivateMemory => {}
+                    CloudDataAccessMode::ExternalTools => {
+                        return Err(NormalizeToolsModeError::MemoryAlreadyExposed);
+                    }
+                    CloudDataAccessMode::Unrestricted => {
+                        return Err(NormalizeToolsModeError::InvalidDataAccessModeTransition {
+                            from: current_mode,
+                            to: target,
+                        });
+                    }
+                }
+            }
+            if tools.web || tools.mcp {
+                return Err(NormalizeToolsModeError::MemoryAlreadyExposed);
+            }
+            Ok((tools, CloudDataAccessMode::PrivateMemory))
+        }
+        CloudDataAccessMode::Unrestricted => match requested_mode {
+            Some(CloudDataAccessMode::PrivateMemory) => {
+                if tools.web || tools.mcp {
+                    return Err(NormalizeToolsModeError::MemoryAlreadyExposed);
+                }
+                Ok((tools, CloudDataAccessMode::PrivateMemory))
+            }
+            Some(CloudDataAccessMode::ExternalTools) => {
+                tools.memory = false;
+                Ok((tools, CloudDataAccessMode::ExternalTools))
+            }
+            None | Some(CloudDataAccessMode::Unrestricted) => {
+                if tools.web || tools.mcp {
+                    tools.memory = false;
+                    Ok((tools, CloudDataAccessMode::ExternalTools))
+                } else {
+                    Ok((tools, CloudDataAccessMode::Unrestricted))
+                }
+            }
+        },
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudNameSource {
@@ -414,6 +550,51 @@ pub fn bump_cloud_freeze_gen(tx: &mut dyn MetaTx) -> Result<u64> {
 
 pub fn set_cloud_freeze_gen(tx: &mut dyn MetaTx, generation: u64) -> Result<()> {
     set_u64_setting(tx, SETTING_CLOUD_FREEZE_GEN, generation)
+}
+
+/// Decommissioning freeze & audit snapshot (`GET` / `POST /api/v1/cloud/freeze`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudFreezeStatus {
+    pub freeze_gen: u64,
+    pub total_conversations: usize,
+    pub initializing_count: usize,
+    pub active_count: usize,
+    pub sealed_count: usize,
+    pub deleting_count: usize,
+    pub pending_purges_count: usize,
+}
+
+/// Reads the tenant's live `cloud:freeze_gen` and per-lifecycle conversation/purge audit counts.
+pub fn get_cloud_freeze_status(r: &dyn MetaRead) -> Result<CloudFreezeStatus> {
+    let freeze_gen = get_cloud_freeze_gen(r)?;
+    let initializing_count = count_initializing_cloud_conversations(r)?;
+    let active_count = usize::try_from(r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'active'",
+        &[],
+    )?)
+    .unwrap_or(0);
+    let sealed_count = usize::try_from(r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'sealed'",
+        &[],
+    )?)
+    .unwrap_or(0);
+    let deleting_count = usize::try_from(r.query_count(
+        "SELECT COUNT(*) FROM cloud_conversations WHERE lifecycle_state = 'deleting'",
+        &[],
+    )?)
+    .unwrap_or(0);
+    let total_conversations = count_all_cloud_conversations(r)?;
+    let pending_purges_count = count_pending_cloud_purges(r)?;
+    Ok(CloudFreezeStatus {
+        freeze_gen,
+        total_conversations,
+        initializing_count,
+        active_count,
+        sealed_count,
+        deleting_count,
+        pending_purges_count,
+    })
 }
 
 // ============================================================================
@@ -761,6 +942,14 @@ pub fn create_cloud_conversation(
         return Ok(CreateCloudConversationOutcome::QuotaExceeded);
     }
 
+    let parsed_tools = CloudToolsConfig::parse_json(&params.tools_json);
+    let (norm_tools, norm_mode) = normalize_cloud_tools_and_mode(
+        CloudDataAccessMode::Unrestricted,
+        Some(params.data_access_mode),
+        parsed_tools,
+    )
+    .map_err(|err| anyhow::anyhow!("invalid cloud tools/data_access_mode on create: {err:?}"))?;
+
     let row = CloudConversationRow {
         id: params.id.clone(),
         lifecycle_state: CloudLifecycleState::Initializing,
@@ -775,7 +964,7 @@ pub fn create_cloud_conversation(
         sealed_entry_count: None,
         sealed_inbox_count: None,
         sealed_sha256: None,
-        data_access_mode: params.data_access_mode,
+        data_access_mode: norm_mode,
         name: params.name.clone(),
         name_source: params.name_source,
         provider: params.provider.clone(),
@@ -783,7 +972,7 @@ pub fn create_cloud_conversation(
         thinking: params.thinking.clone(),
         service_tier: params.service_tier.clone(),
         language: params.language.clone(),
-        tools_json: params.tools_json.clone(),
+        tools_json: norm_tools.to_json_string(),
         session_id: params.session_id.clone(),
         pinned: false,
         archived: false,
@@ -1158,6 +1347,10 @@ pub enum PatchCloudConversationOutcome {
     NotActive(CloudLifecycleState),
     /// Attempted to enable external tools after `private_memory` was already latched (`409`).
     MemoryAlreadyExposed,
+    /// Attempted to enable private memory after `external_tools` was already latched (`403`).
+    MemoryTainted,
+    /// Attempted to enable the unsupported `browser` tool (`400`).
+    UnsupportedBrowserTool,
     /// Attempted a non-monotonic `data_access_mode` transition.
     InvalidDataAccessModeTransition {
         from: CloudDataAccessMode,
@@ -1165,8 +1358,9 @@ pub enum PatchCloudConversationOutcome {
     },
 }
 
-/// Applies a config PATCH strictly to an `'active'` conversation, enforcing monotonic
-/// `data_access_mode` transitions and incrementing `config_revision`.
+/// Applies a config PATCH strictly to an `'active'` conversation, enforcing authoritative tool &
+/// monotonic `data_access_mode` normalization via [`normalize_cloud_tools_and_mode`] and
+/// incrementing `config_revision`.
 pub fn patch_cloud_conversation(
     tx: &mut dyn MetaTx,
     id: &str,
@@ -1197,22 +1391,39 @@ pub fn patch_cloud_conversation(
         CloudLifecycleState::Active => {}
     }
 
-    if let Some(target_mode) = patch.data_access_mode {
-        if row.data_access_mode == CloudDataAccessMode::PrivateMemory
-            && target_mode == CloudDataAccessMode::ExternalTools
-        {
+    let candidate_tools = match &patch.tools_json {
+        Some(raw) => CloudToolsConfig::parse_json(raw),
+        None => {
+            let mut cur_tools = CloudToolsConfig::parse_json(&row.tools_json);
+            if row.data_access_mode == CloudDataAccessMode::ExternalTools {
+                cur_tools.memory = false;
+            }
+            cur_tools
+        }
+    };
+    let (norm_tools, norm_mode) = match normalize_cloud_tools_and_mode(
+        row.data_access_mode,
+        patch.data_access_mode,
+        candidate_tools,
+    ) {
+        Ok(res) => res,
+        Err(NormalizeToolsModeError::UnsupportedBrowserTool) => {
+            return Ok(PatchCloudConversationOutcome::UnsupportedBrowserTool);
+        }
+        Err(NormalizeToolsModeError::MemoryAlreadyExposed) => {
             return Ok(PatchCloudConversationOutcome::MemoryAlreadyExposed);
         }
-        if !row.data_access_mode.can_transition_to(target_mode) {
+        Err(NormalizeToolsModeError::MemoryTainted) => {
+            return Ok(PatchCloudConversationOutcome::MemoryTainted);
+        }
+        Err(NormalizeToolsModeError::InvalidDataAccessModeTransition { from, to }) => {
             return Ok(
-                PatchCloudConversationOutcome::InvalidDataAccessModeTransition {
-                    from: row.data_access_mode,
-                    to: target_mode,
-                },
+                PatchCloudConversationOutcome::InvalidDataAccessModeTransition { from, to },
             );
         }
-        row.data_access_mode = target_mode;
-    }
+    };
+    row.data_access_mode = norm_mode;
+    row.tools_json = norm_tools.to_json_string();
 
     if let Some(name) = &patch.name {
         row.name = name.clone();
@@ -1234,9 +1445,6 @@ pub fn patch_cloud_conversation(
     }
     if let Some(language) = &patch.language {
         row.language = language.clone();
-    }
-    if let Some(tools_json) = &patch.tools_json {
-        row.tools_json = tools_json.clone();
     }
     if let Some(pinned) = patch.pinned {
         row.pinned = pinned;
@@ -2103,27 +2311,44 @@ pub fn cloud_maintenance_commit_tx(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudDisabledDeferOutcome {
-    pub deferred_initializing: usize,
+    pub folded_initializing: usize,
     pub deferred_repairs: usize,
     pub deferred_purges: usize,
     pub next_alarm_ms: i64,
 }
 
 /// Direct `SkippedDisabled` deferral committed in `PikaDO::alarm()` whenever `PIKA_CLOUD_JOBS` is
-/// absent or Cloud purge is disabled (`RFC-010` §4.1.3 item 2). Pushes all due `init_deadline_ms`,
-/// `repair_deadline_ms`, and `pending_cloud_purges.next_retry_at` forward by `+300_000 ms` with
-/// `claim_token = NULL`, leaving `attempts` unchanged, eliminating `5 s` alarm spin loops.
+/// absent or Cloud purge is disabled (`RFC-010` §4.1.3 item 2, P1-08):
+///
+/// NEVER extends `init_deadline_ms` on `cloud_conversations` (which would re-open an expired
+/// activation window!). Instead:
+/// 1. FIRST folds all expired `initializing` rows (`init_deadline_ms <= now_ms`) into `deleting`
+///    + `deleted_cloud_conversations` + `withdraw_cloud_archive_stream_tx` + `pending_cloud_purges`.
+/// 2. THEN pushes all due `repair_deadline_ms` and `pending_cloud_purges.next_retry_at` (including
+///    those newly folded in step 1) forward by `+300_000 ms` with `claim_token = NULL`, leaving
+///    `attempts` unchanged, eliminating `5 s` alarm spin loops.
 pub fn defer_due_cloud_maintenance_disabled_tx(
     tx: &mut dyn MetaTx,
+    cfg: &EngineConfig,
+    uid: &str,
     now_ms: i64,
-) -> Result<CloudDisabledDeferOutcome> {
+) -> CoreResult<CloudDisabledDeferOutcome> {
     let next_alarm_ms = now_ms.saturating_add(CLOUD_DISABLED_DEFER_MS);
-    let deferred_initializing = tx.execute(
-        "UPDATE cloud_conversations \
-         SET init_deadline_ms = ?2 \
-         WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1",
-        sql_params!(now_ms, next_alarm_ms),
+    let expired_init = tx.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE lifecycle_state = 'initializing' AND init_deadline_ms <= ?1 \
+             ORDER BY init_deadline_ms ASC, id ASC LIMIT ?2",
+            CloudConversationRow::COLS,
+            CloudConversationRow::TABLE,
+        ),
+        sql_params!(now_ms, MAX_CLOUD_CONVERSATIONS as i64),
+        CloudConversationRow::from_row,
     )?;
+    let folded_initializing = expired_init.len();
+    for row in &expired_init {
+        transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
+    }
     let deferred_repairs = tx.execute(
         "UPDATE cloud_conversations \
          SET repair_deadline_ms = ?2 \
@@ -2137,7 +2362,7 @@ pub fn defer_due_cloud_maintenance_disabled_tx(
         sql_params!(now_ms, next_alarm_ms),
     )?;
     Ok(CloudDisabledDeferOutcome {
-        deferred_initializing,
+        folded_initializing,
         deferred_repairs,
         deferred_purges,
         next_alarm_ms,
