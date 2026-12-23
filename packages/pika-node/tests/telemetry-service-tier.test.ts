@@ -9,6 +9,7 @@ import {
 	isAgentInfo,
 	isAgentTelemetrySnapshot,
 	utf8Length,
+	type AgentContextDetailsResult,
 	type AgentInfo,
 	type AgentTelemetrySnapshot,
 } from "@pika/protocol/protocol";
@@ -16,6 +17,8 @@ import { projectSessionEvent } from "../src/agent-host.ts";
 import {
 	AgentTelemetryTracker,
 	estimateSessionContextComposition,
+	extractBranchContextDetails,
+	extractSessionContextDetails,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
 	MAX_SPARKLINE_SAMPLES,
@@ -1238,6 +1241,196 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 			expect(attachedAfterRestart.agent.runState).toBe("hibernated");
 			expect(attachedAfterRestart.agent.telemetry?.toolStats?.totalCalls).toBe(beforeShutdown.toolStats?.totalCalls);
 			expect(attachedAfterRestart.agent.telemetry?.turns?.length).toBe(beforeShutdown.turns?.length);
+
+			// Hibernated agent.context_details reads snapshot/branch directly from disk without waking worker (liveCount stays 0)
+			const snapUser = await c2.request<AgentContextDetailsResult>("agent.context_details", {
+				agentId: agent.agentId,
+				category: "userMessages",
+			});
+			expect(env2.daemon.agents.liveCount).toBe(0);
+			expect(snapUser.source).toBe("snapshot");
+			expect(snapUser.items?.entries.length).toBeGreaterThanOrEqual(1);
+			expect(snapUser.items?.entries[0]?.text).toContain("__FAUX_CALL_TOOL__");
+		} finally {
+			while (activeEnvs.length > 0) {
+				await activeEnvs.pop()!.cleanup();
+			}
+			home.cleanup();
+			workspace.cleanup();
+		}
+	}, 30_000);
+
+	it("extractSessionContextDetails & extractBranchContextDetails return exact per-category details and strictly enforce wire byte budgets", () => {
+		const fakeSession = {
+			systemPrompt: "# Role\nYou are Pika.\n\n<rules>\nBe concise.\n</rules>",
+			model: { provider: "anthropic", id: "claude-opus-4", contextWindow: 200_000 },
+			agent: {
+				state: {
+					tools: [
+						{
+							name: "read",
+							description: "Read a file from disk",
+							parameters: {
+								type: "object",
+								properties: { path: { type: "string", description: "File path" } },
+								required: ["path"],
+							},
+						},
+						{
+							name: "bash",
+							description: "Run shell commands",
+							parameters: {
+								type: "object",
+								properties: { command: { type: "string" } },
+								required: ["command"],
+							},
+						},
+					],
+					messages: [
+						{ role: "user", content: "Inspect README.md" },
+						{
+							role: "assistant",
+							content: [
+								{ type: "thinking", thinking: "Let me read the README first." },
+								{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "README.md" } },
+								{ type: "text", text: "Reading README now." },
+							],
+						},
+						{
+							role: "toolResult",
+							toolCallId: "call-1",
+							toolName: "read",
+							content: [{ type: "text", text: "Hello from README\n".repeat(4_000) }],
+						},
+					],
+				},
+			},
+		};
+
+		const sysRes = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "systemPrompt",
+		});
+		expect(sysRes.source).toBe("live");
+		expect(sysRes.window).toBe(200_000);
+		expect(sysRes.systemPrompt?.text).toContain("You are Pika.");
+		expect(sysRes.toolDefinitions).toBeUndefined();
+
+		const toolsRes = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "toolDefinitions",
+		});
+		expect(toolsRes.toolDefinitions?.count).toBe(2);
+		expect(toolsRes.toolDefinitions?.tools.map((t) => t.name)).toEqual(["read", "bash"]);
+		expect(toolsRes.toolDefinitions?.tools[0]?.parameters).toBeDefined();
+
+		const callsRes = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "toolCalls",
+		});
+		expect(callsRes.items?.entries).toHaveLength(1);
+		expect(callsRes.items?.entries[0]?.toolName).toBe("read");
+		expect(callsRes.items?.entries[0]?.text).toContain("README.md");
+		// Tool calls are paired with their matching toolResult by toolCallId.
+		expect(callsRes.items?.entries[0]?.pairedText).toContain("Hello from README");
+		expect(callsRes.items?.entries[0]?.pairedTokens).toBeGreaterThan(0);
+
+		const resultsRes = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "toolResults",
+		});
+		expect(resultsRes.items?.entries).toHaveLength(1);
+		expect(resultsRes.items?.entries[0]?.pairedText).toContain("README.md");
+		expect(resultsRes.items?.entries[0]?.pairedTokens).toBeGreaterThan(0);
+
+		const thinkRes = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "thinking",
+		});
+		expect(thinkRes.items?.entries).toHaveLength(1);
+		expect(thinkRes.items?.entries[0]?.text).toContain("Let me read the README first.");
+
+		// Wire byte cap strictly bounds huge toolResult payloads without failing.
+		const tinyBudget = 12 * 1024;
+		const bounded = extractSessionContextDetails(fakeSession, {
+			agentId: "ag-1",
+			sessionId: "sess-1",
+			category: "toolResults",
+			maxBytes: tinyBudget,
+		});
+		expect(bounded.items?.entries[0]?.truncated).toBe(true);
+		expect(utf8Length(JSON.stringify(bounded))).toBeLessThanOrEqual(tinyBudget);
+
+		// Branch snapshot extractor reconstructs context-snapshot + post-compaction messages cleanly.
+		const branchRes = extractBranchContextDetails(
+			[
+				{ id: "e1", type: "message", message: { role: "user", content: "old pre-compaction message" } },
+				{ id: "e2", type: "compaction", summary: "Compacted summary", firstKeptEntryId: "e2" },
+				{
+					id: "e3",
+					type: "custom",
+					customType: "pi-extensions.context-snapshot",
+					data: {
+						sections: { preamble: "System preamble", rules: "Follow rules" },
+						tools: [{ name: "grep", description: "Search files", parameters: { type: "object", properties: {} } }],
+					},
+				},
+				{ id: "e4", type: "message", message: { role: "user", content: "kept post-compaction question" } },
+			],
+			{ agentId: "ag-2", sessionId: "sess-2", category: "systemPrompt", contextWindow: 128_000 },
+		);
+		expect(branchRes.source).toBe("snapshot");
+		expect(branchRes.systemPrompt?.sections?.map((s) => s.title)).toEqual(["preamble", "rules"]);
+		expect(branchRes.breakdown.toolDefinitions).toBeGreaterThan(0);
+
+		const branchUser = extractBranchContextDetails(
+			[
+				{ id: "e1", type: "message", message: { role: "user", content: "old pre-compaction message" } },
+				{ id: "e2", type: "compaction", summary: "Compacted summary", firstKeptEntryId: "e2" },
+				{ id: "e4", type: "message", message: { role: "user", content: "kept post-compaction question" } },
+			],
+			{ agentId: "ag-2", sessionId: "sess-2", category: "userMessages", contextWindow: 128_000 },
+		);
+		expect(branchUser.items?.entries.map((e) => e.text)).toEqual(["Compacted summary", "kept post-compaction question"]);
+	});
+
+	it("serves live agent.context_details from a running agent-host worker", async () => {
+		const home = tempHome();
+		const workspace = tempWorkspace();
+		try {
+			const env = createEnv({
+				home,
+				workspace,
+				workerPath: REAL_WORKER,
+				injectFauxProvider: true,
+				skipAgentModules: true,
+			});
+			const client = env.connect("admin");
+			const { agent } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+				profile: { kind: "coding", cwd: workspace.dir },
+				name: "Live Context Inspector",
+			});
+			await client.request("agent.attach", { agentId: agent.agentId });
+			const sysDetails = await client.request<AgentContextDetailsResult>("agent.context_details", {
+				agentId: agent.agentId,
+				category: "systemPrompt",
+			});
+			expect(sysDetails.source).toBe("live");
+			expect(sysDetails.agentId).toBe(agent.agentId);
+			expect(sysDetails.systemPrompt?.text.length).toBeGreaterThan(0);
+
+			const toolDetails = await client.request<AgentContextDetailsResult>("agent.context_details", {
+				agentId: agent.agentId,
+				category: "toolDefinitions",
+			});
+			expect(toolDetails.source).toBe("live");
+			expect(toolDetails.toolDefinitions?.count).toBeGreaterThan(0);
+			expect(toolDetails.toolDefinitions?.tools.some((t) => t.name === "read")).toBe(true);
 		} finally {
 			while (activeEnvs.length > 0) {
 				await activeEnvs.pop()!.cleanup();

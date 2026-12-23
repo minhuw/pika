@@ -899,7 +899,7 @@ export async function readSessionBranchSliceAsync(
 	resync: boolean;
 }> {
 	const index = await readSessionFileIndexAsync(filePath);
-	const branch = buildIndexedBranchOrder(index, leafId);
+	const branch = buildIndexedBranchOrder(index, leafId ?? null);
 	let candidate: IndexedSessionEntry[];
 	let candidateStartIdx = 0;
 	let hasMoreBefore = false;
@@ -1196,13 +1196,102 @@ export async function readSessionEntryChunkAsync(
 	return { data, byteLength: total, eof: offset + end >= total };
 }
 
+/**
+ * Reads the active post-compaction branch entries (plus latest `context-snapshot` / `system` entry)
+ * directly from disk for read-only inspection of hibernated sessions without booting an `agent-host` worker.
+ * Bounded to `maxTotalRawBytes` (8 MiB default) and skips single entries above `maxEntryBytes` (4 MiB).
+ */
+export async function readSessionActiveBranchEntriesAsync(
+	filePath: string,
+	leafId: string | null | undefined,
+	options: { maxTotalRawBytes?: number; maxEntryBytes?: number } = {},
+): Promise<SessionEntryRecord[]> {
+	const index = await readSessionFileIndexAsync(filePath);
+	const branch = buildIndexedBranchOrder(index, leafId ?? null);
+	if (branch.length === 0) return [];
+	const maxTotalRawBytes = Math.max(256 * 1024, Math.floor(options.maxTotalRawBytes ?? 8 * 1024 * 1024));
+	const maxEntryBytes = Math.max(64 * 1024, Math.floor(options.maxEntryBytes ?? 4 * 1024 * 1024));
+
+	// Walk back from leaf to latest compaction (if any), and keep enough prior entries to locate `firstKeptEntryId`
+	// plus any `context-snapshot` entry if present earlier on the branch.
+	let compactionIdx = -1;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		if (branch[i]!.type === "compaction") {
+			compactionIdx = i;
+			break;
+		}
+	}
+
+	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
+	try {
+		handle = await openAsync(filePath, "r");
+		const readItem = async (item: IndexedSessionEntry): Promise<SessionEntryRecord | undefined> => {
+			if (item.byteLength <= 0 || item.byteLength > maxEntryBytes) return undefined;
+			const buf = Buffer.allocUnsafe(item.byteLength);
+			let filled = 0;
+			while (filled < item.byteLength) {
+				const { bytesRead } = await handle!.read(buf, filled, item.byteLength - filled, item.byteOffset + filled);
+				if (bytesRead <= 0) break;
+				filled += bytesRead;
+			}
+			try {
+				return JSON.parse(buf.subarray(0, filled).toString("utf8")) as SessionEntryRecord;
+			} catch {
+				return undefined;
+			}
+		};
+
+		let startIdx = 0;
+		if (compactionIdx >= 0) {
+			const compEntry = await readItem(branch[compactionIdx]!);
+			const firstKeptId =
+				compEntry && typeof compEntry.firstKeptEntryId === "string" && compEntry.firstKeptEntryId
+					? compEntry.firstKeptEntryId
+					: undefined;
+			if (firstKeptId) {
+				const keptIdx = branch.slice(0, compactionIdx).findIndex((item) => item.id === firstKeptId);
+				startIdx = keptIdx >= 0 ? keptIdx : compactionIdx;
+			} else {
+				startIdx = compactionIdx;
+			}
+		}
+
+		// Read candidate slice from newest backward within raw byte budget, always ensuring the latest `custom`
+		// (context-snapshot) / `compaction` entries in the slice are prioritized.
+		const slice = branch.slice(startIdx);
+		const parsedByIdx = new Map<number, SessionEntryRecord>();
+		let totalBytes = 0;
+		for (let i = slice.length - 1; i >= 0; i--) {
+			const item = slice[i]!;
+			if (item.byteLength > maxEntryBytes) continue;
+			if (totalBytes + item.byteLength > maxTotalRawBytes) {
+				if (item.type !== "compaction" && item.type !== "custom") continue;
+				if (totalBytes + item.byteLength > maxTotalRawBytes + maxEntryBytes) continue;
+			}
+			const parsed = await readItem(item);
+			if (parsed) {
+				parsedByIdx.set(i, parsed);
+				totalBytes += item.byteLength;
+			}
+		}
+		const out: SessionEntryRecord[] = [];
+		for (let i = 0; i < slice.length; i++) {
+			const entry = parsedByIdx.get(i);
+			if (entry) out.push(entry);
+		}
+		return out;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
 /** Reads the latest non-empty assistant text from the session branch via index + single range read. */
 export async function readLatestAssistantTextAsync(
 	filePath: string,
 	leafId: string | null,
 ): Promise<string | undefined> {
 	const index = await readSessionFileIndexAsync(filePath);
-	const branch = buildIndexedBranchOrder(index, leafId);
+	const branch = buildIndexedBranchOrder(index, leafId ?? null);
 	let handle: Awaited<ReturnType<typeof openAsync>> | undefined;
 	try {
 		for (let i = branch.length - 1; i >= 0; i--) {

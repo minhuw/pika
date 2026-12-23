@@ -1195,6 +1195,84 @@ const agentContextBreakdownSchema = s.obj({
 });
 export type AgentContextBreakdown = Infer<typeof agentContextBreakdownSchema>;
 
+export const AGENT_CONTEXT_CATEGORIES = [
+	"systemPrompt",
+	"toolDefinitions",
+	"userMessages",
+	"assistantText",
+	"toolCalls",
+	"toolResults",
+	"thinking",
+] as const;
+const agentContextCategorySchema = s.lit(...AGENT_CONTEXT_CATEGORIES);
+export type AgentContextCategory = Infer<typeof agentContextCategorySchema>;
+export const isAgentContextCategory = s.guard(agentContextCategorySchema);
+
+export interface AgentContextSystemSection {
+	title: string;
+	text: string;
+	tokens: number;
+	truncated?: boolean;
+}
+
+export interface AgentContextToolDefinition {
+	name: string;
+	description?: string;
+	parameters?: unknown;
+	tokens: number;
+	truncated?: boolean;
+}
+
+export interface AgentContextMessageItem {
+	index: number;
+	role: string;
+	label?: string;
+	toolName?: string;
+	toolCallId?: string;
+	isError?: boolean;
+	text: string;
+	chars: number;
+	tokens: number;
+	truncated?: boolean;
+	/** Companion payload paired by `toolCallId` (response text when viewing `toolCalls`, call arguments when viewing `toolResults`). */
+	pairedText?: string;
+	pairedChars?: number;
+	pairedTokens?: number;
+	pairedTruncated?: boolean;
+	pairedIsError?: boolean;
+}
+
+export interface AgentContextDetailsResult {
+	agentId: string;
+	sessionId: string;
+	source: "live" | "snapshot";
+	category?: AgentContextCategory;
+	provider?: string;
+	model?: string;
+	window: number;
+	breakdown: AgentContextBreakdown;
+	systemPrompt?: {
+		text: string;
+		chars: number;
+		tokens: number;
+		sections?: AgentContextSystemSection[];
+		truncated?: boolean;
+	};
+	toolDefinitions?: {
+		count: number;
+		tokens: number;
+		tools: AgentContextToolDefinition[];
+		truncated?: boolean;
+	};
+	items?: {
+		category: Exclude<AgentContextCategory, "systemPrompt" | "toolDefinitions">;
+		totalCount: number;
+		tokens: number;
+		entries: AgentContextMessageItem[];
+		truncated?: boolean;
+	};
+}
+
 const agentToolStatsSchema = s.obj({
 	totalCalls: int(0), errorCount: int(0), totalDurationMs: nonNegNum,
 	byTool: s.arr(agentToolStatEntrySchema, 256), hotspots: s.arr(agentToolHotspotSchema, 64),
@@ -1981,6 +2059,7 @@ const requestSchemas = {
 	"agent.attach": s.obj({ agentId: id, afterEntryId: s.opt(safeId), limit: s.opt(int(1, LIMITS.maxAgentPageLimit)) }),
 	"agent.entries": s.obj({ agentId: id, beforeEntryId: safeId, limit: int(1, LIMITS.maxAgentPageLimit) }),
 	"agent.entry_read": s.obj({ agentId: id, entryId: safeId, offset: int(0), length: int(1, LIMITS.maxEntryReadBytes) }),
+	"agent.context_details": s.obj({ agentId: id, category: s.opt(agentContextCategorySchema) }),
 	"agent.detach": byAgentId,
 	"agent.command": s.obj({ agentId: id, command: agentCommandSchema }),
 	"agent.respond": s.obj({ agentId: id, requestId, response: agentUiResponseSchema }),
@@ -2232,6 +2311,7 @@ export interface Results {
 	"agent.attach": Infer<typeof agentAttachResultSchema>;
 	"agent.entries": { generation: number; sessionId: string; entries: AgentAttachEntry[]; hasMoreBefore: boolean };
 	"agent.entry_read": { entryId: string; offset: number; byteLength: number; data: string; encoding?: Encoding; eof: boolean };
+	"agent.context_details": AgentContextDetailsResult;
 	"agent.detach": Empty;
 	"agent.command": { response: AgentCommandResponse; agent?: AgentInfo };
 	"agent.respond": { agent: AgentInfo };

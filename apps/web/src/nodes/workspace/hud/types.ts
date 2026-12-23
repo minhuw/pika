@@ -5,6 +5,8 @@ export {
 	SERVICE_TIERS,
 	type AgentChatroomSummary,
 	type AgentContextBreakdown,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentTelemetrySnapshot,
 	type AgentToolHotspot,
 	type AgentToolStatEntry,

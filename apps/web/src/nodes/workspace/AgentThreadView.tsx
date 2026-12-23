@@ -24,7 +24,7 @@ import {
 	type AgentThreadState, type OptimisticUserPrompt, type SpawnPhase, type StreamingBashState, type StreamingMessageState,
 } from "../client";
 import {
-	sanitize, type AgentAttachEntry, type AgentCommand, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
+	sanitize, type AgentAttachEntry, type AgentCommand, type AgentContextCategory, type AgentContextDetailsResult, type AgentImage, type AgentInfo, type AgentOrchestrationCommand, type AgentRunState,
 	type AgentSignal, type AgentStopTaskResult, type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type OrchestrationStateSnapshot,
 	type OversizedSessionEntryStub, type PendingAgentUIRequest, type ServiceTier, type SessionEntryRecord, type StopTaskTarget, type TerminalInfo,
 } from "../contract";
@@ -35,6 +35,7 @@ import { AgentStreamTargetProvider, useAgentStream, useAgentStreamSource, useAge
 import { AskUserCard } from "./AskUserCard";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { FloatingHighlightsCard, type FloatingHighlightsCardProps, type FloatingHighlightsChangedFile, type FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
+import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import { isThinkingLevel, saveLastSelection, type HarnessModelProvider } from "./modelPreferences";
 import { OrchestrationInspector } from "./OrchestrationInspector";
 import { parseOrchestrationView, resolveLiveOrchestrationSelection, type OrchestrationSelection } from "./orchestration";
@@ -102,6 +103,7 @@ export interface AgentThreadViewProps {
 	onDetach: (agentId: string) => void;
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
+	onReadContextDetails?: (agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -2154,7 +2156,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const {
 		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems, projectTerminals,
 		onSelectTerminal, onNewProjectTerminal, onKillTerminal, onRestartTerminal,
-		onSelectChangedFile, onConnectProvider, onPrewarm, onStopTask,
+		onSelectChangedFile, onConnectProvider, onReadContextDetails, onPrewarm, onStopTask,
 		surfaceChips, onDismissSurfaceChip, onConsumeSurfaceChips, onSelectSurfaceChip, streamSource, surface = "agent", header, draft, toolsBar,
 		composerDisabled, composerPlaceholder, composerError, onDismissComposerError, composerClassName,
 		compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
@@ -2163,6 +2165,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 	const isDraft = !agent;
 	const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
 	const composerRef = useRef<ComposerDockHandle>(null);
+	const [inspectedContextCategory, setInspectedContextCategory] = useState<AgentContextCategory | null>(null);
 	const resolvedStreamSource = useAgentStreamSource(streamSource);
 	const liveThread = useAgentThread(resolvedStreamSource, node, agent?.agentId, thread);
 	const ctrl = useAgentThreadController({
@@ -2339,6 +2342,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							{...(isDraft && draft?.responseLanguage ? { responseLanguage: draft.responseLanguage } : {})}
 							{...(isDraft && draft?.onChangeResponseLanguage ? { onChangeResponseLanguage: draft.onChangeResponseLanguage } : {})}
 							{...(agent ? buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }) : {})}
+							{...(agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 							{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
@@ -2371,6 +2375,21 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 						selection={ctrl.inspectedDescendant} agentId={agent.agentId} thread={liveThread} swarmActive={ctrl.swarmActive} connected={connected}
 						onClose={() => ctrl.setInspectedDescendant(null)} onStopTask={onStopTask} onSteerWorker={ctrl.handleSteerWorker}
 						onOrchestrationCommand={ctrl.handleOrchestrationCommand} mutationMeta={ctrl.effectiveMutationMeta}
+					/>
+				)}
+				{agent && (
+					<ContextDetailsDialog
+						open={inspectedContextCategory !== null}
+						initialCategory={inspectedContextCategory ?? "systemPrompt"}
+						onOpenChange={(nextOpen) => {
+							if (!nextOpen) setInspectedContextCategory(null);
+						}}
+						agent={agent}
+						thread={liveThread}
+						telemetry={ctrl.hud.resolvedTelemetry}
+						contextUsage={agent.contextUsage}
+						connected={connected}
+						{...(onReadContextDetails ? { onReadContextDetails: (cat) => onReadContextDetails(agent.agentId, cat) } : {})}
 					/>
 				)}
 			</div>

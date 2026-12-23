@@ -10,6 +10,11 @@ import {
 	sanitize,
 	utf8Length,
 	type AgentContextBreakdown,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
+	type AgentContextMessageItem,
+	type AgentContextSystemSection,
+	type AgentContextToolDefinition,
 	type AgentContextUsage,
 	type AgentTelemetrySnapshot,
 	type AgentToolHotspot,
@@ -876,4 +881,871 @@ export class TelemetryBroadcaster {
 
 	flush(getSnapshot?: () => AgentTelemetrySnapshot | undefined): void { const g = getSnapshot ?? this.#pendingGetter; this.cancel(); this.#emitFrom(g); }
 	cancel(): void { if (this.#timer) { clearTimeout(this.#timer); this.#timer = undefined; } this.#pendingGetter = undefined; }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Live & snapshot context window detail extraction (`agent.context_details`)
+
+const DEFAULT_CONTEXT_DETAILS_MAX_BYTES = 512 * 1024;
+const CONTEXT_DETAILS_MIN_BYTES = 8 * 1024;
+
+type MessageContextCategory = Exclude<AgentContextCategory, "systemPrompt" | "toolDefinitions">;
+
+interface NormalizedToolLike {
+	name: string;
+	description?: string;
+	parameters?: unknown;
+	tokens: number;
+}
+
+interface ExtractedSystemPrompt {
+	text: string;
+	sections?: AgentContextSystemSection[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Truncates `text` so `utf8Length(JSON.stringify(result)) <= maxJsonBytes` without splitting UTF-16 surrogates. */
+function truncateTextToJsonBytes(text: string, maxJsonBytes: number): { text: string; truncated: boolean } {
+	if (maxJsonBytes <= 4) return { text: "", truncated: text.length > 0 };
+	if (utf8Length(JSON.stringify(text)) <= maxJsonBytes) return { text, truncated: false };
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = Math.ceil((lo + hi) / 2);
+		let cut = mid;
+		if (cut > 0 && cut < text.length) {
+			const code = text.charCodeAt(cut - 1);
+			if (code >= 0xd800 && code <= 0xdbff) cut--;
+		}
+		if (utf8Length(JSON.stringify(text.slice(0, cut))) <= maxJsonBytes) {
+			lo = mid;
+		} else {
+			hi = mid - 1;
+		}
+	}
+	let cut = lo;
+	if (cut > 0 && cut < text.length) {
+		const code = text.charCodeAt(cut - 1);
+		if (code >= 0xd800 && code <= 0xdbff) cut--;
+	}
+	return { text: text.slice(0, cut), truncated: cut < text.length };
+}
+
+function safeJsonPretty(value: unknown): string {
+	if (typeof value === "string") return value;
+	if (value === undefined) return "";
+	try {
+		return JSON.stringify(value, null, 2) ?? String(value);
+	} catch {
+		return String(value);
+	}
+}
+
+function contentToText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return content === undefined || content === null ? "" : safeJsonPretty(content);
+	const parts: string[] = [];
+	for (const part of content) {
+		if (typeof part === "string") {
+			if (part) parts.push(part);
+			continue;
+		}
+		if (!isPlainRecord(part)) continue;
+		if (part.type === "image") {
+			const mime = typeof part.mimeType === "string" && part.mimeType ? part.mimeType : "image";
+			parts.push(`[image: ${mime}]`);
+		} else if (typeof part.text === "string" && part.text.length > 0) {
+			parts.push(part.text);
+		} else if (typeof part.thinking === "string" && part.thinking.length > 0) {
+			parts.push(part.thinking);
+		} else if (typeof part.content === "string" && part.content.length > 0) {
+			parts.push(part.content);
+		}
+	}
+	return parts.join("\n");
+}
+
+function sectionsRecordToPrompt(sections: Record<string, unknown>, leadingContent?: string): ExtractedSystemPrompt {
+	const outSections: AgentContextSystemSection[] = [];
+	const parts: string[] = [];
+	if (typeof leadingContent === "string" && leadingContent.length > 0) {
+		parts.push(leadingContent);
+		outSections.push({ title: "preamble", text: leadingContent, tokens: estTokens(leadingContent) });
+	}
+	for (const [name, value] of Object.entries(sections)) {
+		if (value === null || value === undefined) continue;
+		let text: string | undefined;
+		if (typeof value === "string" && value.length > 0) {
+			text = value;
+		} else if (isPlainRecord(value) && value.omitted === "memory") {
+			text = name === "preamble" ? "[memory omitted]" : `<${name}>\n[memory omitted]\n</${name}>`;
+		}
+		if (!text) continue;
+		parts.push(text);
+		outSections.push({ title: name, text, tokens: estTokens(text) });
+	}
+	return {
+		text: parts.join("\n\n"),
+		...(outSections.length > 0 ? { sections: outSections } : {}),
+	};
+}
+
+function normalizeToolList(rawTools: readonly unknown[]): NormalizedToolLike[] {
+	const out: NormalizedToolLike[] = [];
+	for (const raw of rawTools) {
+		if (!isPlainRecord(raw)) continue;
+		const fn = isPlainRecord(raw.function) ? raw.function : raw;
+		const name = typeof fn.name === "string" && fn.name ? fn.name : typeof raw.type === "string" ? raw.type : undefined;
+		if (!name) continue;
+		const description = typeof fn.description === "string" && fn.description.length > 0 ? fn.description : undefined;
+		const parameters = fn.parameters !== undefined ? fn.parameters : fn.inputSchema !== undefined ? fn.inputSchema : undefined;
+		const tokens = estimateToolDefTokens({ name, description, parameters });
+		out.push({
+			name,
+			...(description !== undefined ? { description } : {}),
+			...(parameters !== undefined ? { parameters } : {}),
+			tokens,
+		});
+	}
+	return out;
+}
+
+function extractMessageItemsForCategory(messages: readonly unknown[], category: MessageContextCategory): AgentContextMessageItem[] {
+	// Pre-index paired tool calls & tool results by `toolCallId` so both tabs can display call + response together.
+	const toolCallsById = new Map<string, { toolName: string; text: string; chars: number; tokens: number }>();
+	const toolResultsById = new Map<string, { toolName?: string; text: string; chars: number; tokens: number; isError?: boolean }>();
+	if (category === "toolCalls" || category === "toolResults") {
+		for (const msg of messages) {
+			if (!isPlainRecord(msg)) continue;
+			if (msg.role === "assistant" && Array.isArray(msg.content)) {
+				for (const part of msg.content) {
+					if (!isPlainRecord(part) || part.type !== "toolCall") continue;
+					const id = typeof part.id === "string" && part.id ? part.id : undefined;
+					if (!id) continue;
+					const toolName = typeof part.name === "string" && part.name ? part.name : "tool";
+					const text = safeJsonPretty(part.arguments ?? {});
+					const callBytes = 32 + utf8Length(toolName) + jsonBytes(part.arguments);
+					toolCallsById.set(id, { toolName, text, chars: text.length, tokens: callBytes > 0 ? Math.round(callBytes / 4) : 0 });
+				}
+			} else if (msg.role === "toolResult") {
+				const id = typeof msg.toolCallId === "string" && msg.toolCallId ? msg.toolCallId : undefined;
+				if (!id) continue;
+				const text = contentToText(msg.content);
+				const toolName = typeof msg.toolName === "string" && msg.toolName ? msg.toolName : undefined;
+				toolResultsById.set(id, {
+					...(toolName ? { toolName } : {}),
+					text,
+					chars: text.length,
+					tokens: measureContent(msg.content),
+					...(msg.isError === true ? { isError: true } : {}),
+				});
+			}
+		}
+	}
+
+	const items: AgentContextMessageItem[] = [];
+	let itemIdx = 0;
+	for (const msg of messages) {
+		if (!isPlainRecord(msg)) continue;
+		const role = typeof msg.role === "string" ? msg.role : "unknown";
+		if (category === "userMessages") {
+			if (role !== "user" && role !== "compactionSummary" && role !== "branchSummary" && role !== "custom") continue;
+			const text =
+				role === "compactionSummary" || role === "branchSummary"
+					? typeof msg.summary === "string"
+						? msg.summary
+						: contentToText(msg.content)
+					: contentToText(msg.content);
+			const tokens = measureContent(msg.content) + (typeof msg.summary === "string" ? estTokens(msg.summary) : 0);
+			if (!text && tokens === 0) continue;
+			const label =
+				role === "compactionSummary"
+					? "Compaction summary"
+					: role === "branchSummary"
+						? "Branch summary"
+						: role === "custom"
+							? typeof msg.customType === "string" && msg.customType
+								? msg.customType
+								: "Custom"
+							: "User";
+			items.push({ index: ++itemIdx, role, label, text, chars: text.length, tokens });
+			continue;
+		}
+		if (category === "toolResults") {
+			if (role === "toolResult") {
+				const text = contentToText(msg.content);
+				const tokens = measureContent(msg.content);
+				const toolCallId = typeof msg.toolCallId === "string" && msg.toolCallId ? msg.toolCallId : undefined;
+				const pairedCall = toolCallId ? toolCallsById.get(toolCallId) : undefined;
+				const toolName =
+					typeof msg.toolName === "string" && msg.toolName ? msg.toolName : pairedCall?.toolName;
+				const isError = msg.isError === true ? true : undefined;
+				items.push({
+					index: ++itemIdx,
+					role,
+					...(toolName ? { toolName } : {}),
+					...(toolCallId ? { toolCallId } : {}),
+					...(isError ? { isError } : {}),
+					text,
+					chars: text.length,
+					tokens,
+					...(pairedCall
+						? {
+								pairedText: pairedCall.text,
+								pairedChars: pairedCall.chars,
+								pairedTokens: pairedCall.tokens,
+							}
+						: {}),
+				});
+			} else if (role === "bashExecution") {
+				const command = typeof msg.command === "string" ? msg.command : "";
+				const output = typeof msg.output === "string" ? msg.output : "";
+				const cmdText = command ? safeJsonPretty({ command }) : "";
+				const outText = output || contentToText(msg.content);
+				const cmdTokens = typeof msg.command === "string" ? estTokens(msg.command) : 0;
+				const outTokens = measureContent(msg.content) + (typeof msg.output === "string" ? estTokens(msg.output) : 0);
+				items.push({
+					index: ++itemIdx,
+					role,
+					toolName: "bash",
+					text: outText,
+					chars: outText.length,
+					tokens: outTokens,
+					...(cmdText
+						? {
+								pairedText: cmdText,
+								pairedChars: cmdText.length,
+								pairedTokens: cmdTokens,
+							}
+						: {}),
+				});
+			}
+			continue;
+		}
+		if (role !== "assistant") continue;
+		if (category === "assistantText") {
+			if (typeof msg.content === "string") {
+				if (msg.content.length > 0) {
+					items.push({
+						index: ++itemIdx,
+						role: "assistant",
+						label: "Assistant",
+						text: msg.content,
+						chars: msg.content.length,
+						tokens: estTokens(msg.content),
+					});
+				}
+			} else if (Array.isArray(msg.content)) {
+				const parts: string[] = [];
+				let textBytes = 0;
+				let imgTokens = 0;
+				for (const part of msg.content) {
+					if (!isPlainRecord(part)) continue;
+					if (part.type === "thinking" || part.type === "toolCall") continue;
+					if (part.type === "image") {
+						const mime = typeof part.mimeType === "string" && part.mimeType ? part.mimeType : "image";
+						parts.push(`[image: ${mime}]`);
+						imgTokens += IMAGE_TOKEN_ESTIMATE;
+					} else if (typeof part.text === "string" && part.text.length > 0) {
+						parts.push(part.text);
+						textBytes += utf8Length(part.text);
+					}
+				}
+				const text = parts.join("\n");
+				const tokens = (textBytes > 0 ? Math.round(textBytes / 4) : 0) + imgTokens;
+				if (text.length > 0 || tokens > 0) {
+					items.push({ index: ++itemIdx, role: "assistant", label: "Assistant", text, chars: text.length, tokens });
+				}
+			}
+			continue;
+		}
+		if (!Array.isArray(msg.content)) continue;
+		if (category === "toolCalls") {
+			for (const part of msg.content) {
+				if (!isPlainRecord(part) || part.type !== "toolCall") continue;
+				const toolName = typeof part.name === "string" && part.name ? part.name : "tool";
+				const toolCallId = typeof part.id === "string" && part.id ? part.id : undefined;
+				const text = safeJsonPretty(part.arguments ?? {});
+				const callBytes = 32 + utf8Length(toolName) + jsonBytes(part.arguments);
+				const tokens = callBytes > 0 ? Math.round(callBytes / 4) : 0;
+				const pairedResult = toolCallId ? toolResultsById.get(toolCallId) : undefined;
+				items.push({
+					index: ++itemIdx,
+					role: "assistant",
+					toolName,
+					...(toolCallId ? { toolCallId } : {}),
+					text,
+					chars: text.length,
+					tokens,
+					...(pairedResult
+						? {
+								pairedText: pairedResult.text,
+								pairedChars: pairedResult.chars,
+								pairedTokens: pairedResult.tokens,
+								...(pairedResult.isError ? { pairedIsError: true } : {}),
+							}
+						: {}),
+				});
+			}
+			continue;
+		}
+		if (category === "thinking") {
+			for (const part of msg.content) {
+				if (!isPlainRecord(part) || part.type !== "thinking") continue;
+				const rawText = typeof part.thinking === "string" ? part.thinking : typeof part.text === "string" ? part.text : "";
+				const redacted = part.redacted === true;
+				const text = rawText || (redacted ? "[redacted thinking block]" : "");
+				const tokens = rawText.length > 0 ? Math.round(utf8Length(rawText) / 4) : 0;
+				if (!text && tokens === 0) continue;
+				items.push({
+					index: ++itemIdx,
+					role: "assistant",
+					label: redacted ? "Thinking (redacted)" : "Thinking",
+					text,
+					chars: rawText.length,
+					tokens,
+				});
+			}
+		}
+	}
+	return items;
+}
+
+function packSystemPrompt(
+	prompt: ExtractedSystemPrompt,
+	tokens: number,
+	budgetBytes: number,
+): NonNullable<AgentContextDetailsResult["systemPrompt"]> {
+	const fullChars = prompt.text.length;
+	const textBudget = Math.max(1_024, budgetBytes - 512);
+	if (prompt.sections && prompt.sections.length > 0) {
+		// Fit both sections and full text only if tiny; otherwise store sections inside `sections` and keep `text` bounded.
+		const sectionsBudget = Math.floor(textBudget * 0.55);
+		const packedSections: AgentContextSystemSection[] = [];
+		let usedSecBytes = 0;
+		let anyTrunc = false;
+		for (const sec of prompt.sections) {
+			const shell = utf8Length(JSON.stringify({ title: sec.title, text: "", tokens: sec.tokens, truncated: true })) + 8;
+			if (usedSecBytes + shell >= sectionsBudget) {
+				anyTrunc = true;
+				break;
+			}
+			const rem = sectionsBudget - usedSecBytes - shell;
+			const cut = truncateTextToJsonBytes(sec.text, rem);
+			if (cut.truncated) anyTrunc = true;
+			const entry: AgentContextSystemSection = {
+				title: sec.title,
+				text: cut.text,
+				tokens: sec.tokens,
+				...(cut.truncated ? { truncated: true } : {}),
+			};
+			packedSections.push(entry);
+			usedSecBytes += utf8Length(JSON.stringify(entry)) + 2;
+		}
+		const remainingForText = Math.max(1_024, textBudget - usedSecBytes - 256);
+		const fullCut = truncateTextToJsonBytes(prompt.text, remainingForText);
+		return {
+			text: fullCut.text,
+			chars: fullChars,
+			tokens,
+			...(packedSections.length > 0 ? { sections: packedSections } : {}),
+			...(fullCut.truncated || anyTrunc ? { truncated: true } : {}),
+		};
+	}
+	const cut = truncateTextToJsonBytes(prompt.text, textBudget);
+	return {
+		text: cut.text,
+		chars: fullChars,
+		tokens,
+		...(cut.truncated ? { truncated: true } : {}),
+	};
+}
+
+function packToolDefinitions(
+	tools: readonly NormalizedToolLike[],
+	tokens: number,
+	budgetBytes: number,
+): NonNullable<AgentContextDetailsResult["toolDefinitions"]> {
+	const out: AgentContextToolDefinition[] = [];
+	let usedBytes = 256;
+	let anyTruncated = false;
+	const maxPerToolParamsBytes = Math.max(8 * 1024, Math.floor(budgetBytes / Math.max(1, Math.min(tools.length, 16))));
+	for (const tool of tools) {
+		const descCut = tool.description ? truncateTextToJsonBytes(tool.description, 8 * 1024) : undefined;
+		let params: unknown = tool.parameters;
+		let toolTruncated = Boolean(descCut?.truncated);
+		if (params !== undefined) {
+			let paramBytes = 0;
+			try {
+				paramBytes = utf8Length(JSON.stringify(params) ?? "");
+			} catch {
+				params = undefined;
+				toolTruncated = true;
+			}
+			if (paramBytes > maxPerToolParamsBytes) {
+				params = undefined;
+				toolTruncated = true;
+			}
+		}
+		let candidate: AgentContextToolDefinition = {
+			name: tool.name,
+			...(descCut?.text ? { description: descCut.text } : {}),
+			...(params !== undefined ? { parameters: params } : {}),
+			tokens: tool.tokens,
+			...(toolTruncated ? { truncated: true } : {}),
+		};
+		let entryBytes = utf8Length(JSON.stringify(candidate)) + 2;
+		if (usedBytes + entryBytes > budgetBytes && candidate.parameters !== undefined) {
+			candidate = {
+				name: tool.name,
+				...(descCut?.text ? { description: descCut.text } : {}),
+				tokens: tool.tokens,
+				truncated: true,
+			};
+			entryBytes = utf8Length(JSON.stringify(candidate)) + 2;
+		}
+		if (usedBytes + entryBytes > budgetBytes) {
+			anyTruncated = true;
+			break;
+		}
+		out.push(candidate);
+		usedBytes += entryBytes;
+	}
+	return {
+		count: tools.length,
+		tokens,
+		tools: out,
+		...(anyTruncated ? { truncated: true } : {}),
+	};
+}
+
+function packMessageItems(
+	category: MessageContextCategory,
+	entries: readonly AgentContextMessageItem[],
+	tokens: number,
+	budgetBytes: number,
+): NonNullable<AgentContextDetailsResult["items"]> {
+	const out: AgentContextMessageItem[] = [];
+	let usedBytes = 256;
+	let anyTruncated = false;
+	// Fair per-item ceiling so one massive tool result doesn't starve the remaining items.
+	const fairItemTextBytes = entries.length <= 2
+		? Math.max(16 * 1024, Math.floor(budgetBytes * 0.85))
+		: Math.max(4 * 1024, Math.min(32 * 1024, Math.floor((budgetBytes - 2_048) / Math.min(entries.length, 24))));
+	for (const item of entries) {
+		const hasPaired = item.pairedText !== undefined;
+		const shellBytes = utf8Length(
+			JSON.stringify({
+				index: item.index,
+				role: item.role,
+				...(item.label ? { label: item.label } : {}),
+				...(item.toolName ? { toolName: item.toolName } : {}),
+				...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
+				...(item.isError ? { isError: item.isError } : {}),
+				text: "",
+				chars: item.chars,
+				tokens: item.tokens,
+				truncated: true,
+				...(hasPaired
+					? {
+							pairedText: "",
+							pairedChars: item.pairedChars ?? 0,
+							pairedTokens: item.pairedTokens ?? 0,
+							pairedTruncated: true,
+							...(item.pairedIsError ? { pairedIsError: true } : {}),
+						}
+					: {}),
+			}),
+		) + 8;
+		if (usedBytes + shellBytes + 64 > budgetBytes) {
+			anyTruncated = true;
+			break;
+		}
+		const itemBudget = Math.min(fairItemTextBytes, budgetBytes - usedBytes - shellBytes);
+		let cut: { text: string; truncated: boolean };
+		let pairedCut: { text: string; truncated: boolean } | undefined;
+		if (hasPaired && item.pairedText !== undefined) {
+			if (category === "toolResults") {
+				// Prioritize preserving concise call arguments (up to 30%, min 512 B, max 6 KiB), give the rest to result output.
+				const argsCap = Math.min(6 * 1024, Math.max(512, Math.floor(itemBudget * 0.3)));
+				pairedCut = truncateTextToJsonBytes(item.pairedText, argsCap);
+				const usedPaired = utf8Length(JSON.stringify(pairedCut.text));
+				const remForResult = Math.max(256, itemBudget - usedPaired);
+				cut = truncateTextToJsonBytes(item.text, remForResult);
+			} else {
+				// On `toolCalls`, preserve call arguments (up to 45%, min 512 B), give remaining item budget to paired response.
+				const argsCap = Math.max(512, Math.floor(itemBudget * 0.45));
+				cut = truncateTextToJsonBytes(item.text, argsCap);
+				const usedArgs = utf8Length(JSON.stringify(cut.text));
+				const remForResp = Math.max(256, itemBudget - usedArgs);
+				pairedCut = truncateTextToJsonBytes(item.pairedText, remForResp);
+			}
+		} else {
+			cut = truncateTextToJsonBytes(item.text, itemBudget);
+		}
+		const packed: AgentContextMessageItem = {
+			...item,
+			text: cut.text,
+			...(cut.truncated ? { truncated: true } : {}),
+			...(pairedCut
+				? {
+						pairedText: pairedCut.text,
+						...(pairedCut.truncated ? { pairedTruncated: true } : {}),
+					}
+				: {}),
+		};
+		const entryBytes = utf8Length(JSON.stringify(packed)) + 2;
+		if (usedBytes + entryBytes > budgetBytes) {
+			anyTruncated = true;
+			break;
+		}
+		out.push(packed);
+		usedBytes += entryBytes;
+	}
+	return {
+		category,
+		totalCount: entries.length,
+		tokens,
+		entries: out,
+		...(anyTruncated || out.length < entries.length ? { truncated: true } : {}),
+	};
+}
+
+function findLatestContextSnapshotFromBranch(branchEntries: readonly unknown[]): { systemPrompt?: ExtractedSystemPrompt; tools?: NormalizedToolLike[] } {
+	let compactionIdx = -1;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const e = branchEntries[i];
+		if (isPlainRecord(e) && e.type === "compaction") {
+			compactionIdx = i;
+			break;
+		}
+	}
+	const searchLatest = (slice: readonly unknown[]) => {
+		for (let i = slice.length - 1; i >= 0; i--) {
+			const e = slice[i];
+			if (!isPlainRecord(e)) continue;
+			if (e.type === "custom" && e.customType === "pi-extensions.context-snapshot" && isPlainRecord(e.data)) {
+				const sections = isPlainRecord(e.data.sections) ? e.data.sections : undefined;
+				const content = typeof e.data.content === "string" && e.data.content.length > 0 ? e.data.content : undefined;
+				const rawTools = Array.isArray(e.data.tools) ? e.data.tools : Array.isArray(e.data.toolsAdded) ? e.data.toolsAdded : [];
+				return {
+					systemPrompt: sections ? sectionsRecordToPrompt(sections, content) : content ? { text: content } : undefined,
+					tools: normalizeToolList(rawTools),
+				};
+			}
+			if (e.type === "message" && isPlainRecord(e.message) && e.message.role === "system") {
+				const msg = e.message;
+				const sections = isPlainRecord(msg.sections) ? msg.sections : undefined;
+				const content = contentToText(msg.content);
+				const rawTools = Array.isArray(msg.tools) ? msg.tools : Array.isArray(msg.toolsAdded) ? msg.toolsAdded : [];
+				return {
+					systemPrompt: sections ? sectionsRecordToPrompt(sections, content || undefined) : content ? { text: content } : undefined,
+					tools: normalizeToolList(rawTools),
+				};
+			}
+		}
+		return undefined;
+	};
+	if (compactionIdx >= 0) {
+		const after = searchLatest(branchEntries.slice(compactionIdx + 1));
+		if (after) return after;
+		const comp = branchEntries[compactionIdx];
+		if (isPlainRecord(comp) && isPlainRecord(comp.systemMessage)) {
+			const sm = comp.systemMessage;
+			const sections = isPlainRecord(sm.sections) ? sm.sections : undefined;
+			const content = contentToText(sm.content);
+			const rawTools = Array.isArray(sm.tools) ? sm.tools : Array.isArray(sm.toolsAdded) ? sm.toolsAdded : [];
+			return {
+				systemPrompt: sections ? sectionsRecordToPrompt(sections, content || undefined) : content ? { text: content } : undefined,
+				tools: normalizeToolList(rawTools),
+			};
+		}
+	}
+	return searchLatest(branchEntries) ?? {};
+}
+
+function finalizeContextDetailsResult(params: {
+	agentId: string;
+	sessionId: string;
+	source: "live" | "snapshot";
+	category?: AgentContextCategory;
+	provider?: string;
+	model?: string;
+	window: number;
+	breakdown: AgentContextBreakdown;
+	systemPrompt: ExtractedSystemPrompt;
+	tools: readonly NormalizedToolLike[];
+	messages: readonly unknown[];
+	maxBytes?: number;
+}): AgentContextDetailsResult {
+	const maxBytes = Math.max(CONTEXT_DETAILS_MIN_BYTES, Math.floor(params.maxBytes ?? DEFAULT_CONTEXT_DETAILS_MAX_BYTES));
+	const base: AgentContextDetailsResult = {
+		agentId: params.agentId,
+		sessionId: params.sessionId,
+		source: params.source,
+		...(params.category ? { category: params.category } : {}),
+		...(params.provider ? { provider: params.provider } : {}),
+		...(params.model ? { model: params.model } : {}),
+		window: params.window,
+		breakdown: params.breakdown,
+	};
+	const baseBytes = utf8Length(JSON.stringify(base));
+	const payloadBudget = Math.max(4_096, maxBytes - baseBytes - 256);
+
+	if (params.category === "systemPrompt") {
+		return { ...base, systemPrompt: packSystemPrompt(params.systemPrompt, params.breakdown.systemPrompt, payloadBudget) };
+	}
+	if (params.category === "toolDefinitions") {
+		return { ...base, toolDefinitions: packToolDefinitions(params.tools, params.breakdown.toolDefinitions, payloadBudget) };
+	}
+	if (params.category) {
+		const entries = extractMessageItemsForCategory(params.messages, params.category);
+		return {
+			...base,
+			items: packMessageItems(params.category, entries, params.breakdown[params.category], payloadBudget),
+		};
+	}
+	const sysBudget = Math.floor(payloadBudget * 0.5);
+	const packedSys = packSystemPrompt(params.systemPrompt, params.breakdown.systemPrompt, sysBudget);
+	const remaining = Math.max(2_048, payloadBudget - utf8Length(JSON.stringify(packedSys)) - 64);
+	const packedTools = packToolDefinitions(params.tools, params.breakdown.toolDefinitions, remaining);
+	return { ...base, systemPrompt: packedSys, toolDefinitions: packedTools };
+}
+
+export interface ExtractContextDetailsOptions {
+	agentId: string;
+	sessionId: string;
+	category?: AgentContextCategory;
+	provider?: string;
+	model?: string;
+	contextWindow?: number;
+	contextUsageTokens?: number;
+	breakdownOverride?: AgentContextBreakdown;
+	maxBytes?: number;
+}
+
+/** Extracts live semantic context details directly from an active Pi `AgentSession`. */
+export function extractSessionContextDetails(session: unknown, opts: ExtractContextDetailsOptions): AgentContextDetailsResult {
+	const s = (session && typeof session === "object" ? session : {}) as {
+		systemPrompt?: unknown;
+		messages?: readonly unknown[];
+		model?: { provider?: unknown; id?: unknown; contextWindow?: unknown };
+		getActiveToolNames?: () => string[];
+		getAllTools?: () => readonly unknown[];
+		sessionManager?: { getBranch?: () => readonly unknown[] };
+		agent?: { state?: { systemPrompt?: unknown; tools?: readonly unknown[]; messages?: readonly unknown[] } };
+	};
+	const messages = Array.isArray(s.agent?.state?.messages)
+		? s.agent.state.messages
+		: Array.isArray(s.messages)
+			? s.messages
+			: [];
+
+	// System prompt: prefer live `session.systemPrompt` / `agent.state.systemPrompt`, fall back to system message or branch snapshot.
+	let systemPrompt: ExtractedSystemPrompt = { text: "" };
+	const rawSys =
+		typeof s.systemPrompt === "string" && s.systemPrompt.length > 0
+			? s.systemPrompt
+			: typeof s.agent?.state?.systemPrompt === "string" && s.agent.state.systemPrompt.length > 0
+				? s.agent.state.systemPrompt
+				: undefined;
+	if (rawSys) {
+		systemPrompt = { text: rawSys };
+	} else {
+		for (const msg of messages) {
+			if (isPlainRecord(msg) && msg.role === "system") {
+				const content = contentToText(msg.content);
+				if (isPlainRecord(msg.sections)) {
+					systemPrompt = sectionsRecordToPrompt(msg.sections, content || undefined);
+				} else if (content) {
+					systemPrompt = { text: content };
+				}
+				break;
+			}
+		}
+	}
+
+	// Active tool definitions: exact same lookup order as `estimateSessionContextComposition`.
+	let tools: NormalizedToolLike[] = [];
+	if (Array.isArray(s.agent?.state?.tools)) {
+		tools = normalizeToolList(s.agent.state.tools);
+	} else if (typeof s.getAllTools === "function") {
+		try {
+			const allTools = s.getAllTools();
+			if (Array.isArray(allTools) && allTools.length > 0) {
+				const active = typeof s.getActiveToolNames === "function" ? new Set(s.getActiveToolNames()) : undefined;
+				const filtered = active
+					? allTools.filter((t) => isPlainRecord(t) && typeof t.name === "string" && active.has(t.name))
+					: allTools;
+				tools = normalizeToolList(filtered);
+			}
+		} catch {
+			/* teardown safe */
+		}
+	}
+
+	// If live system prompt or tools are missing (e.g. cold wrapper), fall back to latest `context-snapshot` on branch.
+	if ((!systemPrompt.text || tools.length === 0) && typeof s.sessionManager?.getBranch === "function") {
+		try {
+			const snap = findLatestContextSnapshotFromBranch(s.sessionManager.getBranch());
+			if (!systemPrompt.text && snap.systemPrompt?.text) systemPrompt = snap.systemPrompt;
+			if (tools.length === 0 && snap.tools && snap.tools.length > 0) tools = snap.tools;
+		} catch {
+			/* ignore */
+		}
+	}
+
+	const rawWindow = nonNegInt(opts.contextWindow) || nonNegInt(s.model?.contextWindow) || nonNegInt(opts.breakdownOverride?.window);
+	let breakdown: AgentContextBreakdown;
+	if (opts.breakdownOverride && opts.breakdownOverride.window > 0) {
+		breakdown = { ...opts.breakdownOverride, window: rawWindow || opts.breakdownOverride.window };
+	} else {
+		const rawComp = estimateSessionContextComposition(session) ?? emptyComp();
+		if (rawComp.systemPrompt === 0 && systemPrompt.text) rawComp.systemPrompt = estTokens(systemPrompt.text);
+		if (rawComp.toolDefinitions === 0 && tools.length > 0) rawComp.toolDefinitions = tools.reduce((sum, t) => sum + t.tokens, 0);
+		const comp = opts.contextUsageTokens && opts.contextUsageTokens > 0 ? normalizeComposition(rawComp, opts.contextUsageTokens) : rawComp;
+		breakdown = { window: rawWindow, ...comp };
+	}
+
+	const provider = opts.provider ?? (typeof s.model?.provider === "string" ? s.model.provider : undefined);
+	const model = opts.model ?? (typeof s.model?.id === "string" ? s.model.id : undefined);
+
+	return finalizeContextDetailsResult({
+		agentId: opts.agentId,
+		sessionId: opts.sessionId,
+		source: "live",
+		...(opts.category ? { category: opts.category } : {}),
+		...(provider ? { provider } : {}),
+		...(model ? { model } : {}),
+		window: breakdown.window,
+		breakdown,
+		systemPrompt,
+		tools,
+		messages,
+		...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+	});
+}
+
+/** Reconstructs semantic context details from persisted session JSONL branch entries without waking a hibernated worker. */
+export function extractBranchContextDetails(
+	branchEntries: readonly unknown[],
+	opts: ExtractContextDetailsOptions,
+): AgentContextDetailsResult {
+	let compactionIdx = -1;
+	for (let i = branchEntries.length - 1; i >= 0; i--) {
+		const entry = branchEntries[i];
+		if (isPlainRecord(entry) && entry.type === "compaction") {
+			compactionIdx = i;
+			break;
+		}
+	}
+	let activeEntries: readonly unknown[] = branchEntries;
+	if (compactionIdx >= 0) {
+		const comp = branchEntries[compactionIdx] as Record<string, unknown>;
+		const firstKeptId = typeof comp.firstKeptEntryId === "string" && comp.firstKeptEntryId ? comp.firstKeptEntryId : undefined;
+		let kept: readonly unknown[] = [];
+		if (firstKeptId && firstKeptId !== comp.id) {
+			const keptIdx = branchEntries.slice(0, compactionIdx).findIndex((item) => isPlainRecord(item) && item.id === firstKeptId);
+			if (keptIdx >= 0) kept = branchEntries.slice(keptIdx, compactionIdx);
+		}
+		activeEntries = [comp, ...kept, ...branchEntries.slice(compactionIdx + 1)];
+	}
+
+	const edits = new Map<string, { content: unknown } | null>();
+	for (const entry of activeEntries) {
+		if (!isPlainRecord(entry) || entry.type !== "context_edit") continue;
+		const targetId = typeof entry.targetId === "string" ? entry.targetId : undefined;
+		if (!targetId) continue;
+		if (entry.replacement === null) edits.set(targetId, null);
+		else if (isPlainRecord(entry.replacement) && "content" in entry.replacement) {
+			edits.set(targetId, { content: entry.replacement.content });
+		}
+	}
+
+	const snap = findLatestContextSnapshotFromBranch(activeEntries.length > 0 ? activeEntries : branchEntries);
+	const systemPrompt: ExtractedSystemPrompt = snap.systemPrompt ?? { text: "" };
+	const tools: NormalizedToolLike[] = snap.tools ?? [];
+
+	const messages: unknown[] = [];
+	for (const entry of activeEntries) {
+		if (!isPlainRecord(entry)) continue;
+		const entryId = typeof entry.id === "string" ? entry.id : undefined;
+		if (entry.type === "compaction") {
+			messages.push({ role: "compactionSummary", summary: typeof entry.summary === "string" ? entry.summary : "" });
+			continue;
+		}
+		if (entry.type === "branch_summary") {
+			messages.push({ role: "branchSummary", summary: typeof entry.summary === "string" ? entry.summary : "" });
+			continue;
+		}
+		if (entry.type === "message" && isPlainRecord(entry.message)) {
+			const msg = entry.message;
+			const role = typeof msg.role === "string" ? msg.role : undefined;
+			if (role === "system") continue;
+			if (role === "bashExecution" && msg.excludeFromContext === true) continue;
+			if (entryId && edits.has(entryId)) {
+				const edit = edits.get(entryId);
+				if (edit === null) continue;
+				if (edit !== undefined) {
+					const content =
+						typeof edit.content === "string" && (role === "assistant" || role === "toolResult")
+							? [{ type: "text", text: edit.content }]
+							: edit.content;
+					messages.push({ ...msg, content });
+					continue;
+				}
+			}
+			messages.push(msg);
+			continue;
+		}
+		if (entry.type === "custom_message") {
+			if (entryId && edits.has(entryId)) {
+				const edit = edits.get(entryId);
+				if (edit === null) continue;
+				if (edit !== undefined) {
+					messages.push({ role: "custom", customType: entry.customType, content: edit.content });
+					continue;
+				}
+			}
+			messages.push({ role: "custom", customType: entry.customType, content: entry.content });
+		}
+	}
+
+	const rawComp = emptyComp();
+	if (systemPrompt.text) rawComp.systemPrompt = estTokens(systemPrompt.text);
+	if (tools.length > 0) rawComp.toolDefinitions = tools.reduce((sum, t) => sum + t.tokens, 0);
+	for (const msg of messages) {
+		const est = estimateMsgComp(msg);
+		rawComp.userMessages += est.userMessages;
+		rawComp.assistantText += est.assistantText;
+		rawComp.toolCalls += est.toolCalls;
+		rawComp.toolResults += est.toolResults;
+		rawComp.thinking += est.thinking;
+	}
+	const window = nonNegInt(opts.contextWindow) || nonNegInt(opts.breakdownOverride?.window);
+	const breakdown: AgentContextBreakdown =
+		opts.breakdownOverride && opts.breakdownOverride.window > 0
+			? { ...opts.breakdownOverride, window: window || opts.breakdownOverride.window }
+			: {
+					window,
+					...(opts.contextUsageTokens && opts.contextUsageTokens > 0 ? normalizeComposition(rawComp, opts.contextUsageTokens) : rawComp),
+				};
+
+	return finalizeContextDetailsResult({
+		agentId: opts.agentId,
+		sessionId: opts.sessionId,
+		source: "snapshot",
+		...(opts.category ? { category: opts.category } : {}),
+		...(opts.provider ? { provider: opts.provider } : {}),
+		...(opts.model ? { model: opts.model } : {}),
+		window: breakdown.window,
+		breakdown,
+		systemPrompt,
+		tools,
+		messages,
+		...(opts.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+	});
 }

@@ -19,7 +19,7 @@ import { isMenuKey, MenuIcon, useMenu, type MenuEntry, type MenuGlyph } from "..
 import { tip } from "../chrome/Tooltips";
 import { actionShortcut, type ActionId } from "../keys";
 import {
-	sanitize, type AgentCommand, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse,
+	sanitize, type AgentCommand, type AgentContextCategory, type AgentContextDetailsResult, type AgentInfo, type AgentSignal, type AgentStopTaskResult, type AgentUIResponse,
 	type Checkout, type ClientRole, type StopTaskTarget, type TerminalInfo,
 } from "../contract";
 import { isDirty, type EditorSnapshot, type EditorStore } from "../editor";
@@ -83,6 +83,7 @@ export interface AgentThreadActions {
 	detach(agentId: string): void;
 	loadMore?(agentId: string, beforeEntryId: string): Promise<void>;
 	readEntry?(agentId: string, entryId: string): Promise<string>;
+	readContextDetails?(agentId: string, category: AgentContextCategory): Promise<AgentContextDetailsResult>;
 	command(agentId: string, command: AgentCommand): Promise<void>;
 	prewarm?(agentId: string): void;
 	respond(agentId: string, requestId: string, response: AgentUIResponse): Promise<void>;
@@ -628,6 +629,7 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 		...opt({
 			listFolders: view.listFolders, onPickNative: view.onPickNative, telemetry, serviceTier, chatrooms,
 			onSelectChatroom: view.onSelectChatroom, mutationMeta, onLoadMore: aa?.loadMore, onReadEntry: aa?.readEntry,
+			onReadContextDetails: aa?.readContextDetails,
 			onPrewarm: aa?.prewarm, onStopTask: aa?.stopTask, onArchive: aa?.archive, onDelete: aa?.deleteSession,
 			onOpenBrowser: aa?.openBrowser, onOpenShell: aa?.openShell, streamSource: view.streamSource,
 			projectTerminals: view.projectTerminals, onSelectTerminal: view.onSelectTerminal,

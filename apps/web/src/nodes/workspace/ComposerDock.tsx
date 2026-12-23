@@ -32,7 +32,7 @@ import {
 } from "../../components/ui-shadcn/dropdown-menu";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { classifyImageContent } from "../../lib/safe-image";
-import { LIMITS, sanitize, type AgentImage, type AgentKind, type AgentThinkingLevel, type BotPermissionMode, type OrchestrationStateSnapshot } from "../contract";
+import { LIMITS, sanitize, type AgentContextCategory, type AgentImage, type AgentKind, type AgentThinkingLevel, type BotPermissionMode, type OrchestrationStateSnapshot } from "../contract";
 import { rankPaths } from "../fuzzy";
 import type { AgentMutationMeta } from "../optimistic-ledger";
 import { resolveSlashCommands } from "../slash-commands";
@@ -347,6 +347,7 @@ export interface ComposerDockProps {
 	contextUsage?: HarnessContextUsage;
 	onCompact?: () => void;
 	compacting?: boolean;
+	onSelectContextCategory?: (category: AgentContextCategory) => void;
 	mutationMeta?: AgentMutationMeta;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
@@ -418,6 +419,7 @@ export const ComposerDock = memo(function ComposerDock({
 	contextUsage,
 	onCompact,
 	compacting = false,
+	onSelectContextCategory,
 	mutationMeta,
 	surfaceChips,
 	onDismissSurfaceChip,
@@ -1160,6 +1162,7 @@ export const ComposerDock = memo(function ComposerDock({
 						contextUsage={contextUsage}
 						onCompact={onCompact}
 						compacting={isCompacting}
+						onSelectContextCategory={onSelectContextCategory}
 						activeCatalogModel={activeCatalogModel}
 						serviceTier={effectiveTierForModel}
 						chartEffort={chartEffort}

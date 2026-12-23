@@ -364,6 +364,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 						await client?.loadAgentEntries(targetNodeId, agentId, beforeEntryId, 100);
 					}}
 					onReadEntry={async (targetNodeId, agentId, entryId) => (client ? client.readAgentEntry(targetNodeId, agentId, entryId) : "")}
+					onReadContextDetails={
+						client ? async (targetNodeId, agentId, category) => client.readAgentContextDetails(targetNodeId, agentId, category) : undefined
+					}
 					onCommandAgent={async (targetNodeId, agentId, command) => {
 						await client?.commandAgent(targetNodeId, agentId, command);
 					}}
@@ -435,6 +438,9 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 						await client?.loadAgentEntries(targetNodeId, agentId, beforeEntryId, 100);
 					}}
 					onReadEntry={async (targetNodeId, agentId, entryId) => (client ? client.readAgentEntry(targetNodeId, agentId, entryId) : "")}
+					onReadContextDetails={
+						client ? async (targetNodeId, agentId, category) => client.readAgentContextDetails(targetNodeId, agentId, category) : undefined
+					}
 					onCommand={async (targetNodeId, agentId, command) => {
 						await client?.commandAgent(targetNodeId, agentId, command);
 					}}
@@ -777,6 +783,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 												onDetach: agentActions.detach,
 												...(agentActions.loadMore ? { onLoadMore: agentActions.loadMore } : {}),
 												...(agentActions.readEntry ? { onReadEntry: agentActions.readEntry } : {}),
+												...(agentActions.readContextDetails ? { onReadContextDetails: agentActions.readContextDetails } : {}),
 												onCommand: agentActions.command,
 												...(agentActions.prewarm ? { onPrewarm: agentActions.prewarm } : {}),
 												onRespond: agentActions.respond,

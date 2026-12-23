@@ -92,6 +92,8 @@ import { generateUuidV7 } from "./client/uuidv7";
 import {
 	type AgentCommand,
 	type AgentCommandResponse,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentInfo,
 	type AgentKind,
 	type AgentPrewarmStatus,
@@ -1076,6 +1078,10 @@ export class NodesClient {
 
 	readAgentEntry(node: string, agentId: string, entryId: string, chunkSize: number = LIMITS.maxEntryReadBytes): Promise<string> {
 		return executeReadAgentEntry(this.#commandCtx, node, agentId, entryId, chunkSize);
+	}
+
+	readAgentContextDetails(node: string, agentId: string, category?: AgentContextCategory): Promise<AgentContextDetailsResult> {
+		return this.#ask(node, "agent.context_details", { agentId, ...(category ? { category } : {}) });
 	}
 
 	async detachAgent(node: string, agentId: string, options: { immediate?: boolean } = {}): Promise<void> {

@@ -1,4 +1,6 @@
+import { ChevronRight } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { UI_ICON_STROKE } from "../../../components/icons";
 import { cx } from "../../../components/ui";
 import { Popover, PopoverContent } from "../../../components/ui-shadcn/popover";
 import { useOptionalTargetAgentStream, type AgentStreamTarget } from "../AgentStreamContext";
@@ -9,7 +11,7 @@ import { useHoverTimers } from "../threadCanvasHooks";
 import { modelMetrics, type ModelCatalogEntry } from "./modelCatalogClient";
 import { CompactCompressIcon, CubeTokensIcon, ReceiptCostIcon, ServiceTierIcon, WrenchToolIcon } from "./modelIcons";
 import { ToolStatsPopover } from "./ToolStatsPopover";
-import { fmtCost, fmtDurationMs, fmtTok, TIER_META, type AgentTelemetrySnapshot, type ChartEffort, type ServiceTier } from "./types";
+import { fmtCost, fmtDurationMs, fmtTok, TIER_META, type AgentContextCategory, type AgentTelemetrySnapshot, type ChartEffort, type ServiceTier } from "./types";
 import { WaterfallPopover } from "./WaterfallPopover";
 
 export type HudStripPopover = "waterfall" | "context" | "tools" | "tokens" | "cost" | null;
@@ -33,6 +35,7 @@ export interface ContextTelemetryTriggerProps {
 	onActivePopoverChange?: (next: HudStripPopover) => void;
 	suppressHover?: boolean;
 	onSelectHotspot?: (callId: string) => void;
+	onSelectContextCategory?: (category: AgentContextCategory) => void;
 }
 
 const HUD_TRIGGER_BASE =
@@ -109,7 +112,40 @@ function HudPopoverCard(props: {
 	);
 }
 
-function HudBreakdownRow(props: { color: string; opacity?: number; label: string; right: ReactNode; rowKey?: string }) {
+function HudBreakdownRow(props: {
+	color: string;
+	opacity?: number;
+	label: string;
+	right: ReactNode;
+	rowKey?: string;
+	onClick?: () => void;
+}) {
+	if (props.onClick) {
+		return (
+			<button
+				type="button"
+				onClick={props.onClick}
+				aria-label={`Inspect ${props.label} details`}
+				{...(props.rowKey ? { "data-hud-ctx-row": props.rowKey } : {})}
+				className="group/row -mx-1.5 flex w-[calc(100%+12px)] cursor-pointer items-center justify-between rounded-[5px] px-1.5 py-1 text-left transition-colors duration-[120ms] outline-none hover:bg-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+			>
+				<span className="inline-flex min-w-0 items-center gap-2 text-muted transition-colors group-hover/row:text-ink">
+					<span className="inline-block h-2.5 w-[2.5px] shrink-0 rounded-full" style={{ background: props.color, ...(props.opacity !== undefined ? { opacity: props.opacity } : {}) }} />
+					<span className="truncate">{props.label}</span>
+				</span>
+				<span className="inline-flex shrink-0 items-center gap-1">
+					{props.right}
+					<ChevronRight
+						size={12}
+						strokeWidth={UI_ICON_STROKE}
+						absoluteStrokeWidth
+						aria-hidden="true"
+						className="text-subtle opacity-0 transition-opacity duration-[120ms] group-hover/row:opacity-100 group-focus-visible/row:opacity-100"
+					/>
+				</span>
+			</button>
+		);
+	}
 	return (
 		<div className="flex items-center justify-between py-0.5" {...(props.rowKey ? { "data-hud-ctx-row": props.rowKey } : {})}>
 			<span className="inline-flex items-center gap-2 text-muted">
@@ -153,6 +189,7 @@ export function ContextTelemetryTrigger({
 	onActivePopoverChange,
 	suppressHover = false,
 	onSelectHotspot,
+	onSelectContextCategory,
 }: ContextTelemetryTriggerProps) {
 	const stream = useOptionalTargetAgentStream(true, streamTarget);
 	const telemetry = stream?.telemetry ?? propTelemetry;
@@ -591,6 +628,8 @@ export function ContextTelemetryTrigger({
 							<div className="mt-2 space-y-0.5 text-[12px] tnum">
 								{contextMap.rows.map((row) => {
 									const sharePct = contextMap.window > 0 ? Math.round((row.val / contextMap.window) * 100) : 0;
+									const targetCategory: AgentContextCategory =
+										contextMap.mode === "semantic" ? (row.key as AgentContextCategory) : "systemPrompt";
 									return (
 										<HudBreakdownRow
 											key={row.key}
@@ -598,6 +637,14 @@ export function ContextTelemetryTrigger({
 											color={row.color}
 											opacity={row.opacity}
 											label={row.label}
+											onClick={
+												onSelectContextCategory
+													? () => {
+															closePopover();
+															onSelectContextCategory(targetCategory);
+														}
+													: undefined
+											}
 											right={
 												<span className="inline-flex items-baseline gap-2.5">
 													<span className="font-mono text-[11px] font-medium text-ink">{fmtTok(row.val)}</span>

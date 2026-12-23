@@ -44,6 +44,8 @@ import {
 	type AgentChatroomSummary,
 	type AgentCommand,
 	type AgentCommandResponse,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentContextUsage,
 	type AgentEventPayload,
 	type AgentImage,
@@ -80,6 +82,7 @@ import {
 	type WorkerInitMessage,
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
+import { extractBranchContextDetails } from "./agent-telemetry.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { NodeError } from "./errors.ts";
 import { FffHost } from "./fff-host.ts";
@@ -97,6 +100,7 @@ import {
 	normalizeAgentSessionName,
 	readLatestAssistantTextAsync,
 	readPersistedSwarmModeFromIndexedBranch,
+	readSessionActiveBranchEntriesAsync,
 	readSessionBranchSliceAsync,
 	readSessionEntriesFromFile,
 	readSessionEntryChunkAsync,
@@ -2595,6 +2599,13 @@ export class AgentManager {
 				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "conversation.updateTools failed"));
 				return;
 			}
+			case "context_details.reply": {
+				const pending = this.#takePendingRequest<AgentContextDetailsResult>(worker, msg.reqId);
+				if (!pending) return;
+				if (msg.ok && msg.result) pending.resolve(msg.result);
+				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "agent.context_details failed"));
+				return;
+			}
 			case "fff.call": {
 				this.#replyBridgeCall(worker, "fff.reply", msg.callId, this.#fffHost.call(msg.method, msg.params));
 				return;
@@ -3814,6 +3825,64 @@ export class AgentManager {
 			encoding: "utf8",
 			eof: chunk.eof,
 		};
+	}
+
+	/**
+	 * Read-only context window detail inspection (`agent.context_details`).
+	 * Queries the live `agent-host` worker when active; falls back to reading the active JSONL branch
+	 * on disk without waking hibernated workers so inspection stays 0 MB RAM for cold sessions.
+	 */
+	async contextDetails(
+		agentId: string,
+		category?: AgentContextCategory,
+		maxWireBytes?: number,
+	): Promise<AgentContextDetailsResult> {
+		const session = this.#requireAgent(agentId);
+		const safeBudget = Math.max(
+			16_384,
+			Math.min(maxWireBytes ?? MAX_AGENT_REPLY_WIRE_BYTES, MAX_AGENT_REPLY_WIRE_BYTES) - REPLY_WRAPPER_OVERHEAD_BYTES - 1_024,
+		);
+		const liveWorker = isWorkerActive(session.worker) ? session.worker : undefined;
+		if (liveWorker) {
+			try {
+				return await this.#sendWorkerRequest<AgentContextDetailsResult>(
+					liveWorker,
+					"ctx",
+					(reqId) => ({
+						type: "context_details.query",
+						reqId,
+						...(category ? { category } : {}),
+						maxBytes: safeBudget,
+					}),
+					{ timeoutMs: 10_000, timeoutError: "agent.context_details timed out" },
+				);
+			} catch {
+				// Fall through to disk snapshot if worker exited mid-query.
+			}
+		}
+
+		const branchEntries =
+			session.record.sessionFile && existsSync(session.record.sessionFile)
+				? await readSessionActiveBranchEntriesAsync(session.record.sessionFile, session.record.leafId)
+				: [];
+		const contextWindow =
+			session.contextUsage?.contextWindow ??
+			session.telemetry?.contextBreakdown?.window ??
+			session.record.contextWindow ??
+			(session.record.provider && session.record.model
+				? this.#options.lookupModelInfo?.(session.record.provider, session.record.model)?.contextWindow
+				: undefined);
+		return extractBranchContextDetails(branchEntries, {
+			agentId: session.record.agentId,
+			sessionId: session.record.sessionId,
+			...(category ? { category } : {}),
+			...(session.record.provider ? { provider: session.record.provider } : {}),
+			...(session.record.model ? { model: session.record.model } : {}),
+			...(contextWindow ? { contextWindow } : {}),
+			...(session.contextUsage?.tokens ? { contextUsageTokens: session.contextUsage.tokens } : {}),
+			...(session.telemetry?.contextBreakdown ? { breakdownOverride: session.telemetry.contextBreakdown } : {}),
+			maxBytes: safeBudget,
+		});
 	}
 
 	detach(peer: AgentPeer, agentId: string): void {

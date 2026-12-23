@@ -16,6 +16,7 @@ const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/ModeStatusPill.tsx",
 	"apps/web/src/nodes/workspace/ConversationsView.tsx",
 	"apps/web/src/nodes/workspace/hud/HudBezel.tsx",
+	"apps/web/src/nodes/workspace/hud/ContextDetailsDialog.tsx",
 	"apps/web/src/nodes/workspace/ModelPickerPopover.tsx",
 	"apps/web/src/nodes/workspace/hud/ModelCatalogChart.tsx",
 	"apps/web/src/nodes/workspace/hud/WaterfallPopover.tsx",

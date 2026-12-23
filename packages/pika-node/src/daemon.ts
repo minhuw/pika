@@ -741,6 +741,8 @@ export class Daemon {
 				return this.agents.entries(request);
 			case "agent.entry_read":
 				return this.agents.entryRead(request);
+			case "agent.context_details":
+				return await this.agents.contextDetails(request.agentId, request.category, this.effectiveProducerBudget(peer));
 			case "agent.detach":
 				this.agents.detach(peer, request.agentId);
 				return {};

@@ -76,6 +76,8 @@ import {
 	sanitize,
 	type AgentAttachEntry,
 	type AgentCommand,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentContextUsage,
 	type AgentEventPayload,
 	type AgentImage,
@@ -110,6 +112,7 @@ import {
 	AgentTelemetryTracker,
 	DEFAULT_TELEMETRY_THROTTLE_MS,
 	estimateSessionContextComposition,
+	extractSessionContextDetails,
 	forwardServiceTierToSession,
 	installServiceTierWrapper,
 	TelemetryBroadcaster,
@@ -214,6 +217,7 @@ export type ParentToWorkerMessage =
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
 	| { type: "lease.desktop"; lease: unknown }
 	| { type: "stats.query"; reqId: string }
+	| { type: "context_details.query"; reqId: string; category?: AgentContextCategory; maxBytes?: number }
 	| { type: "hibernate"; reqId?: string; force?: boolean }
 	| { type: "shutdown" };
 
@@ -257,6 +261,7 @@ export type WorkerToParentMessage =
 	| { type: "bot.report_need"; callId: string; botId: string; runId?: string; input: BotReportNeedInput }
 	| { type: "bot.update_memory"; callId: string; botId: string; runId?: string; input: BotUpdateMemoryInput }
 	| { type: "stats.reply"; reqId: string; rssBytes: number; heapUsedBytes: number; rawSdkDeltas: number; coalescedWsFrames: number; activeOneShotProcesses: number; activeServiceProcesses: number; activeDescendants?: number }
+	| { type: "context_details.reply"; reqId: string; ok: boolean; result?: AgentContextDetailsResult; code?: string; message?: string }
 	| { type: "hibernating" }
 	| { type: "hibernate_declined"; reqId?: string; activeDescendants: number; reason: string }
 	| { type: "initial_prompt_done" }
@@ -3754,6 +3759,44 @@ async function runWorkerMain(): Promise<void> {
 					activeServiceProcesses,
 					activeDescendants: computeActiveDescendants(),
 				});
+				return;
+			}
+			case "context_details.query": {
+				const session = runtime?.session;
+				if (!session) {
+					sendToParent({
+						type: "context_details.reply",
+						reqId: msg.reqId,
+						ok: false,
+						code: "not_found",
+						message: "agent session is not initialized",
+					});
+					return;
+				}
+				try {
+					const usage = extractContextUsage(session);
+					const snap = telemetryTracker?.snapshot();
+					const result = extractSessionContextDetails(session, {
+						agentId,
+						sessionId: session.sessionId,
+						...(msg.category ? { category: msg.category } : {}),
+						...(session.model?.provider ? { provider: session.model.provider } : {}),
+						...(session.model?.id ? { model: session.model.id } : {}),
+						...(session.model?.contextWindow ? { contextWindow: session.model.contextWindow } : {}),
+						...(usage?.tokens ? { contextUsageTokens: usage.tokens } : {}),
+						...(snap?.contextBreakdown ? { breakdownOverride: snap.contextBreakdown } : {}),
+						...(msg.maxBytes !== undefined ? { maxBytes: msg.maxBytes } : {}),
+					});
+					sendToParent({ type: "context_details.reply", reqId: msg.reqId, ok: true, result });
+				} catch (error) {
+					sendToParent({
+						type: "context_details.reply",
+						reqId: msg.reqId,
+						ok: false,
+						code: "io",
+						message: error instanceof Error ? error.message : String(error),
+					});
+				}
 				return;
 			}
 			case "hibernate": {

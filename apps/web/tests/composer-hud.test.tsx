@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { AgentInfo } from "../src/nodes/contract";
+import type { AgentContextCategory, AgentContextDetailsResult, AgentInfo } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
 import type { TerminalSlots } from "../src/nodes/panes/slot-contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
@@ -608,6 +608,190 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		await waitFor(() => {
 			expect(onError).toHaveBeenCalledTimes(1);
 			expect(container.querySelector("[data-hud-tier-pill]")).toBeNull();
+		});
+	});
+
+	it("opens ContextDetailsDialog on clicked HUD Context category, supports tab switching, tool search, and older-daemon local fallback", async () => {
+		const readContextDetails = vi.fn(async (_agentId: string, category: AgentContextCategory): Promise<AgentContextDetailsResult> => {
+			const base = {
+				agentId: "ag-ctx-inspect",
+				sessionId: "sess-ctx-inspect",
+				source: "live" as const,
+				category,
+				provider: "anthropic",
+				model: "claude-fable-5-2",
+				window: 250_000,
+				breakdown: SAMPLE_TELEMETRY.contextBreakdown!,
+			};
+			if (category === "systemPrompt") {
+				return {
+					...base,
+					systemPrompt: {
+						text: "# Identity\nYou are **Pika**.\n\n<docs>\nPi documentation:\n- Main documentation: /repo/README.md\n- Additional docs: /repo/docs\n</docs>",
+						chars: 132,
+						tokens: 12_000,
+						sections: [
+							{ title: "preamble", text: "# Identity\nYou are **Pika**.", tokens: 4_000 },
+							{
+								title: "docs",
+								text: "<docs>\nPi documentation:\n- Main documentation: /repo/README.md\n- Additional docs: /repo/docs\n</docs>",
+								tokens: 8_000,
+							},
+						],
+					},
+				};
+			}
+			if (category === "toolDefinitions") {
+				return {
+					...base,
+					toolDefinitions: {
+						count: 2,
+						tokens: 8_000,
+						tools: [
+							{
+								name: "read_file",
+								description: "Read file contents from workspace",
+								parameters: {
+									type: "object",
+									properties: { path: { type: "string", description: "Absolute file path" } },
+									required: ["path"],
+								},
+								tokens: 3_000,
+							},
+							{
+								name: "run_bash",
+								description: "Execute shell command",
+								parameters: {
+									type: "object",
+									properties: { command: { type: "string", description: "Shell command" } },
+									required: ["command"],
+								},
+								tokens: 5_000,
+							},
+						],
+					},
+				};
+			}
+			return {
+				...base,
+				items: {
+					category,
+					totalCount: 1,
+					tokens: 40_000,
+					entries: [
+						{
+							index: 1,
+							role: "toolResult",
+							toolName: "read_file",
+							toolCallId: "tc-9",
+							text: "README contents",
+							chars: 15,
+							tokens: 40_000,
+							pairedText: '{\n  "path": "README.md"\n}',
+							pairedChars: 25,
+							pairedTokens: 16,
+						},
+					],
+				},
+			};
+		});
+
+		const agent = hudAgent("ag-ctx-inspect", { telemetry: SAMPLE_TELEMETRY });
+		const { container } = render(
+			<AgentThreadView
+				node="n1" nodeName="mac" home={DEFAULT_HOME} agent={agent} connected providers={PROVIDERS}
+				telemetry={SAMPLE_TELEMETRY} onAttach={noop} onDetach={noop} onReadContextDetails={readContextDetails}
+				onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
+			/>,
+		);
+
+		// Open Context popover and click "System prompt" row -> closes popover & opens ContextDetailsDialog on System prompt.
+		click(container, "[data-hud-telemetry-trigger]");
+		const sysRow = q<HTMLButtonElement>(document, "[data-hud-ctx-row='systemPrompt']");
+		expect(sysRow.tagName).toBe("BUTTON");
+		fireEvent.click(sysRow);
+
+		await waitFor(() => {
+			expect(document.querySelector("[data-context-details-dialog]")).not.toBeNull();
+			expect(readContextDetails).toHaveBeenCalledWith("ag-ctx-inspect", "systemPrompt");
+			expect(txt(document, "[data-ctx-body='systemPrompt']")).toContain("You are Pika.");
+			// Renders Markdown formatting inside sections via the shared `<Markdown>` viewer.
+			expect(document.querySelector("[data-ctx-body='systemPrompt'] .prose-pika strong")?.textContent).toBe("Pika");
+			// Unwraps outer `<docs>...</docs>` XML wrapper so bullet lists render as real `<ul><li>` instead of a flat HTML block.
+			const docsSection = document.querySelector("[data-ctx-sys-section='docs']");
+			expect(docsSection?.querySelectorAll("ul li").length).toBe(2);
+			expect(docsSection?.textContent).not.toContain("<docs>");
+		});
+		expect(document.querySelector("[data-hud-telemetry-popover]")).toBeNull();
+
+		// Switching System prompt view to full Markdown & Raw works cleanly.
+		click(document, "[data-ctx-sys-view='markdown']");
+		expect(document.querySelector("[data-ctx-body='systemPrompt'] .prose-pika h1")?.textContent).toBe("Identity");
+		expect(document.querySelectorAll("[data-ctx-body='systemPrompt'] .prose-pika ul li").length).toBe(2);
+		click(document, "[data-ctx-sys-view='raw']");
+		expect(document.querySelector("[data-ctx-body='systemPrompt'] pre")?.textContent).toContain("<docs>");
+
+		// Switch to Tool definitions tab -> sorted largest first ("run_bash" before "read_file"), expandable parameters & searchable.
+		click(document, "[data-ctx-tab='toolDefinitions']");
+		await waitFor(() => {
+			expect(readContextDetails).toHaveBeenCalledWith("ag-ctx-inspect", "toolDefinitions");
+			expect(document.querySelector("[data-ctx-tool-card='run_bash']")).not.toBeNull();
+			expect(document.querySelector("[data-ctx-tool-card='read_file']")).not.toBeNull();
+		});
+		fireEvent.change(q<HTMLInputElement>(document, "[data-ctx-search]"), { target: { value: "read_file" } });
+		expect(document.querySelector("[data-ctx-tool-card='read_file']")).not.toBeNull();
+		expect(document.querySelector("[data-ctx-tool-card='run_bash']")).toBeNull();
+		// Expand read_file card -> shows structured parameter "path" marked required.
+		click(document, "[data-ctx-tool-card='read_file'] [role='button']");
+		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("Absolute file path");
+		expect(txt(document, "[data-ctx-tool-card='read_file']")).toContain("required");
+
+		// Switching back to cached System prompt does not trigger a duplicate RPC fetch.
+		click(document, "[data-ctx-tab='systemPrompt']");
+		expect(readContextDetails).toHaveBeenCalledTimes(2);
+
+		// Tool results tab pairs Call arguments + Tool response together in one card.
+		click(document, "[data-ctx-tab='toolResults']");
+		await waitFor(() => {
+			expect(readContextDetails).toHaveBeenCalledWith("ag-ctx-inspect", "toolResults");
+			expect(txt(document, "[data-ctx-tool-call-part]")).toContain("README.md");
+			expect(txt(document, "[data-ctx-tool-result-part]")).toContain("README contents");
+		});
+
+		// Fallback test: when an older daemon returns `unsupported`, reconstructs from thread entries gracefully.
+		cleanup();
+		const unsupportedRpc = vi.fn(async () => {
+			const err = new Error("unknown request type: agent.context_details") as Error & { code?: string };
+			err.code = "unsupported";
+			throw err;
+		});
+		const fallbackThread = makeThread({
+			agentId: "ag-legacy-node",
+			entries: [
+				{
+					id: "e-snap",
+					type: "custom",
+					parentId: null,
+					customType: "pi-extensions.context-snapshot",
+					data: {
+						sections: { preamble: "Legacy snapshot system prompt" },
+						tools: [{ name: "legacy_tool", description: "From snapshot" }],
+					},
+				},
+			],
+		});
+		const legacyAgent = hudAgent("ag-legacy-node", { telemetry: SAMPLE_TELEMETRY });
+		const legacyRender = render(
+			<AgentThreadView
+				node="n1" nodeName="mac" home={DEFAULT_HOME} agent={legacyAgent} thread={fallbackThread} connected providers={PROVIDERS}
+				telemetry={SAMPLE_TELEMETRY} onAttach={noop} onDetach={noop} onReadContextDetails={unsupportedRpc}
+				onCommand={asyncNoop} onRespond={asyncNoop} onStop={asyncNoop}
+			/>,
+		);
+		click(legacyRender.container, "[data-hud-telemetry-trigger]");
+		fireEvent.click(q<HTMLButtonElement>(document, "[data-hud-ctx-row='systemPrompt']"));
+		await waitFor(() => {
+			expect(txt(document, "[data-ctx-body='systemPrompt']")).toContain("Legacy snapshot system prompt");
 		});
 	});
 });

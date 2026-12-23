@@ -30,6 +30,8 @@ import { tip } from "../chrome/Tooltips";
 import type { AgentThreadState, NodeView } from "../client";
 import {
 	type AgentCommand,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentInfo,
 	type AgentSignal,
 	type AgentSlashCommand,
@@ -240,6 +242,7 @@ export interface BotsCanvasProps {
 	onDetachAgent: (nodeId: string, agentId: string) => void;
 	onLoadMoreEntries?: (nodeId: string, agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
+	onReadContextDetails?: (nodeId: string, agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
 	onCommandAgent: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarmAgent?: (nodeId: string, agentId: string) => void;
 	onRespondAgent: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -287,6 +290,7 @@ export function BotsCanvas({
 	onDetachAgent,
 	onLoadMoreEntries,
 	onReadEntry,
+	onReadContextDetails,
 	onCommandAgent,
 	onPrewarmAgent,
 	onRespondAgent,
@@ -533,6 +537,9 @@ export function BotsCanvas({
 						hostNode && onLoadMoreEntries ? (agentId, beforeEntryId) => onLoadMoreEntries(hostNode.info.id, agentId, beforeEntryId) : undefined
 					}
 					onReadEntry={hostNode && onReadEntry ? (agentId, entryId) => onReadEntry(hostNode.info.id, agentId, entryId) : undefined}
+					onReadContextDetails={
+						hostNode && onReadContextDetails ? (agentId, category) => onReadContextDetails(hostNode.info.id, agentId, category) : undefined
+					}
 					onCommand={(agentId, command) => (hostNode ? onCommandAgent(hostNode.info.id, agentId, command) : Promise.resolve())}
 					onPrewarm={hostNode && onPrewarmAgent ? (agentId) => onPrewarmAgent(hostNode.info.id, agentId) : undefined}
 					onRespond={(agentId, reqId, resp) => (hostNode ? onRespondAgent(hostNode.info.id, agentId, reqId, resp) : Promise.resolve())}

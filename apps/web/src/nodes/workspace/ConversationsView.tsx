@@ -15,7 +15,7 @@ import { isMenuKey, menuAtPointer, menuBelow, useMenu, type MenuAnchor, type Men
 import { tip } from "../chrome/Tooltips";
 import { agentLabel, isConversationAgent, isSpawningPhase, type AgentThreadState, type NodeView } from "../client";
 import {
-	DEFAULT_CONVERSATION_TOOLS, type AgentCommand, type AgentInfo, type AgentSignal, type AgentSlashCommand,
+	DEFAULT_CONVERSATION_TOOLS, type AgentCommand, type AgentContextCategory, type AgentContextDetailsResult, type AgentInfo, type AgentSignal, type AgentSlashCommand,
 	type AgentThinkingLevel, type AgentUIResponse, type ClientRole, type ConversationTools, type ServiceTier,
 } from "../contract";
 import { actionShortcut, type PageCommands } from "../keys";
@@ -612,6 +612,7 @@ export interface ConversationCanvasProps {
 	onDetach: (nodeId: string, agentId: string) => void;
 	onLoadMore?: (nodeId: string, agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (nodeId: string, agentId: string, entryId: string) => Promise<string>;
+	onReadContextDetails?: (nodeId: string, agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
 	onCommand: (nodeId: string, agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (nodeId: string, agentId: string) => void;
 	onRespond: (nodeId: string, agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -636,7 +637,7 @@ interface DraftModelConfig {
 export function ConversationCanvas({
 	nodes, active, thread, providers = [], providersByNode, clientRole, clientRoleOf, onConnectProvider, onSpawnConversation,
 	onChangeServiceTier, onToggleTool, onUpdateTools, availableCommands, resolveCommands, mutationMeta, onAttach, onDetach,
-	onLoadMore, onReadEntry, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
+	onLoadMore, onReadEntry, onReadContextDetails, onCommand, onPrewarm, onRespond, onStop, onTogglePin, onArchive, onDelete,
 	onQuickOpen, streamSource, storeOwnedOptimistic = false, canSwitchToCloudDraft = false, onSwitchToCloudDraft,
 }: ConversationCanvasProps) {
 	const nodeSelectId = useId();
@@ -806,6 +807,13 @@ export function ConversationCanvas({
 	const boundReadEntry = useMemo(
 		() => (activeNodeId && onReadEntry ? (agentId: string, entryId: string) => onReadEntry(activeNodeId, agentId, entryId) : undefined),
 		[activeNodeId, onReadEntry],
+	);
+	const boundReadContextDetails = useMemo(
+		() =>
+			activeNodeId && onReadContextDetails
+				? (agentId: string, category: AgentContextCategory) => onReadContextDetails(activeNodeId, agentId, category)
+				: undefined,
+		[activeNodeId, onReadContextDetails],
 	);
 	const boundCommand = useCallback(
 		(agentId: string, command: AgentCommand) => (activeNodeId ? onCommand(activeNodeId, agentId, command) : Promise.resolve()),
@@ -994,6 +1002,7 @@ export function ConversationCanvas({
 			onDetach={boundDetach}
 			{...(boundLoadMore ? { onLoadMore: boundLoadMore } : {})}
 			{...(boundReadEntry ? { onReadEntry: boundReadEntry } : {})}
+			{...(boundReadContextDetails ? { onReadContextDetails: boundReadContextDetails } : {})}
 			onCommand={boundCommand}
 			{...(boundPrewarm ? { onPrewarm: boundPrewarm } : {})}
 			onRespond={boundRespond}

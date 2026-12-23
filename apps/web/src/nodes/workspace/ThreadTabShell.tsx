@@ -4,6 +4,8 @@ import { cx } from "../../components/ui";
 import { agentLabel, type AgentThreadState } from "../client";
 import type {
 	AgentCommand,
+	AgentContextCategory,
+	AgentContextDetailsResult,
 	AgentInfo,
 	AgentSignal,
 	AgentStopTaskResult,
@@ -20,6 +22,7 @@ import { AgentStreamTargetProvider, useAgentStreamSource, useAgentThread, type A
 import { AgentDescendantOverlay, AgentHighlightsCard, AgentThreadTranscriptBody, buildAgentLiveComposerProps } from "./AgentThreadView";
 import { ComposerAlertBanner, ComposerDock, type ComposerDockHandle, type ComposerDockProps, type ComposerSubmitPayload, type HarnessSlashCommand } from "./ComposerDock";
 import { DraftFolderPickerModal, DraftTargetHeader, useDraftTargetController, type DraftNodeOption, type DraftThreadSubmitParams } from "./DraftThreadView";
+import { ContextDetailsDialog } from "./hud/ContextDetailsDialog";
 import type { WorkspaceSummary } from "../../lib/types";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "./FloatingHighlightsCard";
 import { isThinkingLevel, type HarnessModelProvider } from "./modelPreferences";
@@ -73,6 +76,7 @@ export interface ThreadTabShellProps {
 	onDetach?: (agentId: string) => void;
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
+	onReadContextDetails?: (agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
 	onCommand?: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
 	onRespond?: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -130,6 +134,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		onConnectProvider,
 		onAttach = NOOP_ATTACH,
 		onDetach = NOOP_ATTACH,
+		onReadContextDetails,
 		onCommand = NOOP_ASYNC,
 		onPrewarm,
 		onRespond = NOOP_ASYNC,
@@ -156,6 +161,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 	const [rollbackNudge, setRollbackNudge] = useState(false);
 	const [draftHeaderExiting, setDraftHeaderExiting] = useState(false);
 	const [draftHeaderExitActive, setDraftHeaderExitActive] = useState(false);
+	const [inspectedContextCategory, setInspectedContextCategory] = useState<AgentContextCategory | null>(null);
 
 	const composerSlotRef = useRef<HTMLDivElement>(null);
 	const prevComposerTopRef = useRef<number | null>(null);
@@ -424,6 +430,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								{...(isDraft && draftController.responseLanguage ? { responseLanguage: draftController.responseLanguage } : {})}
 								{...(isDraft ? { onChangeResponseLanguage: draftController.handleResponseLanguageChange } : {})}
 								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
+								{...(!isDraft && agent ? { onSelectContextCategory: setInspectedContextCategory } : {})}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
 								{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
@@ -451,18 +458,33 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 				</div>
 
 				{!isDraft && agent && (
-					<AgentDescendantOverlay
-						selection={ctrl.inspectedDescendant}
-						agentId={agent.agentId}
-						thread={liveThread}
-						swarmActive={ctrl.swarmActive}
-						connected={connected}
-						onClose={() => ctrl.setInspectedDescendant(null)}
-						onStopTask={onStopTask}
-						onSteerWorker={ctrl.handleSteerWorker}
-						onOrchestrationCommand={ctrl.handleOrchestrationCommand}
-						mutationMeta={ctrl.effectiveMutationMeta}
-					/>
+					<>
+						<AgentDescendantOverlay
+							selection={ctrl.inspectedDescendant}
+							agentId={agent.agentId}
+							thread={liveThread}
+							swarmActive={ctrl.swarmActive}
+							connected={connected}
+							onClose={() => ctrl.setInspectedDescendant(null)}
+							onStopTask={onStopTask}
+							onSteerWorker={ctrl.handleSteerWorker}
+							onOrchestrationCommand={ctrl.handleOrchestrationCommand}
+							mutationMeta={ctrl.effectiveMutationMeta}
+						/>
+						<ContextDetailsDialog
+							open={inspectedContextCategory !== null}
+							initialCategory={inspectedContextCategory ?? "systemPrompt"}
+							onOpenChange={(nextOpen) => {
+								if (!nextOpen) setInspectedContextCategory(null);
+							}}
+							agent={agent}
+							thread={liveThread}
+							telemetry={ctrl.hud.resolvedTelemetry}
+							contextUsage={agent.contextUsage}
+							connected={connected}
+							{...(onReadContextDetails ? { onReadContextDetails: (cat) => onReadContextDetails(agent.agentId, cat) } : {})}
+						/>
+					</>
 				)}
 				<DraftFolderPickerModal nodeName={nodeName} home={home} controller={draftController} />
 			</div>

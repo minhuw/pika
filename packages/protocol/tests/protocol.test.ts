@@ -1994,4 +1994,18 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 			{ type: "fs.replace", id: "r2", root: "/repo", query: "foo", replacement: "bar", target: { path: "/repo/a.ts", line: 0, column: 1, length: 3 } },
 		]);
 	});
+
+	it("validates additive agent.context_details requests", () => {
+		expectParsed(parseClientMessage, [
+			{ type: "agent.context_details", id: "cd1", agentId: "ag-1" },
+			{ type: "agent.context_details", id: "cd2", agentId: "ag-1", category: "systemPrompt" },
+			{ type: "agent.context_details", id: "cd3", agentId: "ag-1", category: "toolDefinitions" },
+			{ type: "agent.context_details", id: "cd4", agentId: "ag-1", category: "toolResults" },
+			{ type: "agent.context_details", id: "cd5", agentId: "ag-1", category: "thinking" },
+		], [
+			{ type: "agent.context_details", id: "cd6" },
+			{ type: "agent.context_details", id: "cd7", agentId: "bad id" },
+			{ type: "agent.context_details", id: "cd8", agentId: "ag-1", category: "unknownCategory" },
+		]);
+	});
 });

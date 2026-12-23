@@ -7,6 +7,8 @@ import { Button } from "../../../components/ui-shadcn/button";
 import type { AgentThreadState, NodeView } from "../../client";
 import {
 	type AgentCommand,
+	type AgentContextCategory,
+	type AgentContextDetailsResult,
 	type AgentImage,
 	type AgentInfo,
 	type AgentSignal,
@@ -61,6 +63,7 @@ export interface BotChatTabProps {
 	onDetach: (agentId: string) => void;
 	onLoadMore?: (agentId: string, beforeEntryId: string) => Promise<void>;
 	onReadEntry?: (agentId: string, entryId: string) => Promise<string>;
+	onReadContextDetails?: (agentId: string, category: AgentContextCategory) => Promise<AgentContextDetailsResult>;
 	onCommand: (agentId: string, command: AgentCommand) => Promise<void>;
 	onPrewarm?: (agentId: string) => void;
 	onRespond: (agentId: string, requestId: string, response: AgentUIResponse) => Promise<void>;
@@ -125,6 +128,7 @@ export function BotChatTab({
 	onDetach,
 	onLoadMore,
 	onReadEntry,
+	onReadContextDetails,
 	onCommand,
 	onPrewarm,
 	onRespond,
@@ -213,6 +217,7 @@ export function BotChatTab({
 					onDetach={onDetach}
 					onLoadMore={onLoadMore}
 					onReadEntry={onReadEntry}
+					onReadContextDetails={onReadContextDetails}
 					onCommand={onCommand}
 					onPrewarm={onPrewarm}
 					onRespond={onRespond}

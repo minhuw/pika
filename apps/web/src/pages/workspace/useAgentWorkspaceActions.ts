@@ -722,6 +722,7 @@ export function useAgentWorkspaceActions(params: {
 							await client.loadAgentEntries(readyNodeId, agentId, beforeEntryId, 100);
 						},
 						readEntry: async (agentId, entryId) => client.readAgentEntry(readyNodeId, agentId, entryId),
+						readContextDetails: async (agentId, category) => client.readAgentContextDetails(readyNodeId, agentId, category),
 						command: async (agentId, command) => {
 							await client.commandAgent(readyNodeId, agentId, command);
 						},
