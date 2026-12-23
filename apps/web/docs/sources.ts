@@ -62,6 +62,7 @@ const commandEntries: [string, string, string][] = [
 	["agents", "orchestration", "Inspect worker roles, session worker status, and per-role model overrides."],
 	["council", "orchestration", "Convene the three-model technical council on an architectural or design question."],
 	["swarm", "orchestration", "Toggle swarm mode, inspect or clear the swarm board, or set the default."],
+	["foreman", "orchestration", "Coordinate approved background workers with Blind Arena and personal review."],
 	["herder", "orchestration", "Start or manage a verified coding run."],
 	["herder-improve", "orchestration", "Audit a repository and choose improvements for a Herder run."],
 	["herder-simplify", "orchestration", "Audit a repository and choose simplifications for a Herder run."],
@@ -81,6 +82,7 @@ const commandEntries: [string, string, string][] = [
 	["magpie-refresh", "magpie-provider", "Refresh the gateway's model catalog."],
 	["magpie-native-compaction", "magpie-provider", "Check whether native compaction is enabled for the selected model."],
 	["fast", "magpie-provider", "Toggle priority Fast mode for eligible Magpie Responses models."],
+	["quota", "magpie-provider", "Check Magpie quota usage and reset times."],
 	["magpie-auto-continue", "magpie-provider", "Inspect, toggle, cancel, or resume automatic retry after a quota reset."],
 ];
 
