@@ -329,7 +329,15 @@ pub fn classify_conv_status_for_seal_reconcile(
                 _ => SealReconcileProbeOutcome::NeedsSealFallback,
             }
         }
-        Some(false) => SealReconcileProbeOutcome::ConfirmedNotSealed,
+        Some(false) => {
+            if obj.get("sealInProgress").and_then(Value::as_bool) == Some(true) {
+                SealReconcileProbeOutcome::Ambiguous(
+                    "ConversationDO /status reports sealInProgress".to_owned(),
+                )
+            } else {
+                SealReconcileProbeOutcome::ConfirmedNotSealed
+            }
+        }
         None => SealReconcileProbeOutcome::Ambiguous(
             "ConversationDO /status omitted sealed boolean".to_owned(),
         ),

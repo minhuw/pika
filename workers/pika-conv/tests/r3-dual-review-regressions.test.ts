@@ -1,9 +1,9 @@
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import type { SqliteDatabase, SqliteValue } from "@earendil-works/chord/sqlite";
 import { DurableObjectSqliteDatabase } from "@earendil-works/chord/sqlite/cloudflare";
 import type { Api, AssistantMessage, JsonObject, Model, SystemMessage, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { IMAGE_TOKEN_COST_ESTIMATE, normalizePostMessageBody } from "../src/admission.ts";
 import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
@@ -88,18 +88,12 @@ function makeAssistant(
 function isCompactionPrompt(ctx: TranscriptContext): boolean {
 	const first = ctx.messages[0];
 	if (first?.role === "system") {
-		const sysText =
-			typeof first.content === "string"
-				? first.content
-				: first.content.map((b) => b.text).join("\n");
+		const sysText = typeof first.content === "string" ? first.content : first.content.map((b) => b.text).join("\n");
 		if (/summariz|compaction/i.test(sysText)) return true;
 	}
 	return ctx.messages.some((m) => {
 		if (m.role !== "user") return false;
-		const text =
-			typeof m.content === "string"
-				? m.content
-				: m.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+		const text = typeof m.content === "string" ? m.content : m.content.map((b) => (b.type === "text" ? b.text : "")).join("\n");
 		return text.includes("<conversation>") || text.includes("summarize the conversation");
 	});
 }
@@ -120,18 +114,15 @@ async function signedFetch(
 		scopeExtra: opts?.scopeExtra,
 	});
 	const qs = opts?.query ? `?${opts.query}` : "";
-	return SELF.fetch(
-		`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}${actionPath}${qs}`,
-		{
-			method,
-			headers: {
-				...headers,
-				...(opts?.body !== undefined ? { "content-type": "application/json" } : {}),
-				...(opts?.extraHeaders ?? {}),
-			},
-			...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+	return SELF.fetch(`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}${actionPath}${qs}`, {
+		method,
+		headers: {
+			...headers,
+			...(opts?.body !== undefined ? { "content-type": "application/json" } : {}),
+			...(opts?.extraHeaders ?? {}),
 		},
-	);
+		...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+	});
 }
 
 async function configureMockEdge(patch: Record<string, unknown>): Promise<void> {
@@ -487,9 +478,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 			if (isComp) compactionCalls++;
 			else generationCalls++;
 			queueMicrotask(() => {
-				const text = isComp
-					? "Proactive summary of older image turns."
-					: `Proactive reply #${generationCalls}.`;
+				const text = isComp ? "Proactive summary of older image turns." : `Proactive reply #${generationCalls}.`;
 				const msg = makeAssistant(model, [{ type: "text", text }]);
 				s.push({ type: "done", reason: "stop", message: msg });
 				s.end(msg);
@@ -753,9 +742,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 			body: { type: "compact" },
 		});
 		expect(compactRejected.status).toBe(409);
-		expect(((await compactRejected.json()) as { error?: string }).error).toBe(
-			"compaction_blocked_by_pending_input",
-		);
+		expect(((await compactRejected.json()) as { error?: string }).error).toBe("compaction_blocked_by_pending_input");
 		await new Promise((r) => setTimeout(r, 100));
 		const afterReject = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
 			status: string;
@@ -985,7 +972,11 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 			if (step === 1) {
 				const sysMsgs = ctx.messages.filter((m): m is SystemMessage => m.role === "system");
 				capturedSystemPrompt = sysMsgs
-					.map((m) => [typeof m.content === "string" ? m.content : m.content.map((b) => b.text).join("\n"), JSON.stringify(m.sections ?? {})].join("\n"))
+					.map((m) =>
+						[typeof m.content === "string" ? m.content : m.content.map((b) => b.text).join("\n"), JSON.stringify(m.sections ?? {})].join(
+							"\n",
+						),
+					)
 					.join("\n");
 				capturedSectionKeys = sysMsgs.flatMap((m) => Object.keys(m.sections ?? {}));
 				const addedTools = sysMsgs.flatMap((m) => m.toolsAdded ?? []);
@@ -1005,11 +996,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 			queueMicrotask(() => {
 				let msg: AssistantMessage;
 				if (step === 1) {
-					msg = makeAssistant(
-						model,
-						[{ type: "toolCall", id: "tc-list-all", name: "cloud_mcp_list_tools", arguments: {} }],
-						"toolUse",
-					);
+					msg = makeAssistant(model, [{ type: "toolCall", id: "tc-list-all", name: "cloud_mcp_list_tools", arguments: {} }], "toolUse");
 				} else if (step === 2) {
 					msg = makeAssistant(
 						model,
@@ -1105,9 +1092,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		expect(badToolRes?.text).toContain("list_issues");
 
 		// Valid tool call succeeded
-		const goodCallRes = seenToolResults.find(
-			(r) => r.toolName === "cloud_mcp_call" && r.text.includes("executed:list_issues"),
-		);
+		const goodCallRes = seenToolResults.find((r) => r.toolName === "cloud_mcp_call" && r.text.includes("executed:list_issues"));
 		expect(goodCallRes?.isError).toBe(false);
 		expect(externalMcpHttpCalls).toBeGreaterThan(0);
 
@@ -1195,11 +1180,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 				queueMicrotask(() => {
 					const msg =
 						callStep === 1
-							? makeAssistant(
-									model,
-									[{ type: "toolCall", id: `tc-fc-${i}`, name: sc.toolCallName, arguments: sc.toolArgs }],
-									"toolUse",
-								)
+							? makeAssistant(model, [{ type: "toolCall", id: `tc-fc-${i}`, name: sc.toolCallName, arguments: sc.toolArgs }], "toolUse")
 							: makeAssistant(model, [{ type: "text", text: `Handled ${sc.name}` }]);
 					s.push({ type: "done", reason: msg.stopReason === "toolUse" ? "toolUse" : "stop", message: msg });
 					s.end(msg);
@@ -1209,10 +1190,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 
 			// First /config fetch is for LLM credentials (needs 200 active); SECOND /config fetch is inside the MCP tool!
 			await configureMockEdge({
-				configResponses: [
-					{ status: 200, body: baseValidCfg },
-					sc.configResponse,
-				],
+				configResponses: [{ status: 200, body: baseValidCfg }, sc.configResponse],
 				configResponse: { status: 200, body: baseValidCfg },
 			});
 
@@ -1272,9 +1250,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		// Simpler & realistic: corrupt pi_document_revisions for pi.inbox with a bogus future delta so
 		// `rescueReadInbox` inside `/seal` rejects with `409 export_incomplete` AFTER `adm.sealed = true` was set!
 		await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			const inboxDoc = await db.get<{ id: number }>(
 				`SELECT id FROM pi_documents WHERE kind IN ('pi.inbox', '"pi.inbox"') AND retired_at IS NULL LIMIT 1`,
 			);
@@ -1294,9 +1270,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 
 		// Clean up the injected corrupt delta and verify conversation is NOT stuck sealed!
 		await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			await db.run(`DELETE FROM pi_document_revisions WHERE seq = 999999`);
 			const meta = await db.get<{ sealed: number }>(`SELECT sealed FROM host_meta WHERE singleton = 1`);
 			expect(meta?.sealed).toBe(0);
@@ -1312,17 +1286,12 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		// `PikaAdmissionDoc.sealed = true` (before committing `host_meta.sealed = 1`), reopen DO,
 		// and verify `#openInternal` heals `PikaAdmissionDoc.sealed = false` cleanly!
 		await runInDurableObject(stub, async (instance, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			const admDoc = await db.get<{ id: number }>(
 				`SELECT id FROM pi_documents WHERE kind IN ('pika.admission', '"pika.admission"') AND retired_at IS NULL LIMIT 1`,
 			);
 			expect(admDoc).toBeDefined();
-			const lastRev = await db.get<{ seq: number }>(
-				`SELECT MAX(seq) AS seq FROM pi_document_revisions WHERE document_id = ?`,
-				admDoc!.id,
-			);
+			const lastRev = await db.get<{ seq: number }>(`SELECT MAX(seq) AS seq FROM pi_document_revisions WHERE document_id = ?`, admDoc!.id);
 			await db.run(
 				`INSERT INTO pi_document_revisions (document_id, seq, kind, version, content) VALUES (?, ?, 'delta', 1, ?)`,
 				admDoc!.id,
@@ -1349,9 +1318,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 
 		// Part 1: Populate 1 base + 120 deltas on `pi.inbox` and verify `rescueReadInbox` paginates with strict row bounds
 		const paginationCheck = await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			const docRow = await db.get<{ id: number }>(
 				`SELECT id FROM pi_documents WHERE kind IN ('pi.inbox', '"pi.inbox"') AND retired_at IS NULL LIMIT 1`,
 			);
@@ -1461,9 +1428,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 					`UPDATE host_meta SET archive_state = 'ok', sealed = 0, current_max_batch_lines = ?, next_archive_retry_at = NULL WHERE singleton = 1`,
 					maxLines,
 				);
-				await db.run(
-					`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 24 WHERE singleton = 1`,
-				);
+				await db.run(`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 24 WHERE singleton = 1`);
 				// Inject corrupted duplicate offsets [0, 0, 16] with wire_bytes = 8 each
 				await db.run(
 					`INSERT INTO host_archive_outbox (outbox_seq, byte_offset, wire_bytes, line_utf8)
@@ -1500,9 +1465,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 				const meta = await db.get<{ archive_state: string; last_error: string | null }>(
 					`SELECT archive_state, last_error FROM host_meta WHERE singleton = 1`,
 				);
-				const remaining = await db.all<{ outbox_seq: number }>(
-					`SELECT outbox_seq FROM host_archive_outbox ORDER BY outbox_seq ASC`,
-				);
+				const remaining = await db.all<{ outbox_seq: number }>(`SELECT outbox_seq FROM host_archive_outbox ORDER BY outbox_seq ASC`);
 				return { edgeCalls, meta, remaining };
 			});
 
@@ -1555,9 +1518,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		// AND a pre-fix persisted internal `write` submission with `request_id = "lang-sync:3"`!
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
 		await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			await db.run(
 				`INSERT INTO pi_submissions (id, conversation_id, request_id, status, record)
 				 VALUES (90001, ?, 'lang-sync:2', 'done', ?),
@@ -1588,9 +1549,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		expect(sync2.status).toBe(200);
 
 		const entriesAfter2 = await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			return db.all<{ kind: string }>(
 				`SELECT json_extract(record, '$.kind') AS kind FROM pi_entries WHERE json_extract(record, '$.kind') = 'pika.language'`,
 			);
@@ -1604,9 +1563,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		expect(sync3.status).toBe(200);
 
 		const entriesAfter3 = await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			return db.all<{ kind: string }>(
 				`SELECT json_extract(record, '$.kind') AS kind FROM pi_entries WHERE json_extract(record, '$.kind') = 'pika.language'`,
 			);
@@ -1646,9 +1603,7 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
 		await runInDurableObject(stub, async (instance, state) => {
 			(instance as ConversationDO)._configureForTest({ maxDbBytes: 1 });
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			const tinyModel: CloudModelDescriptor = {
 				...MODEL_200K,
 				contextWindow: 16_000,
@@ -1688,11 +1643,83 @@ describe("R3 Dual-Review P1 & P2 Regressions (Opus + Astra)", () => {
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
 
 		const cols = await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			return db.all<{ name: string }>(`PRAGMA table_info(host_meta)`);
 		});
 		expect(cols.some((c) => c.name === "repair_pending")).toBe(false);
+	});
+
+	// -------------------------------------------------------------------------
+	// 11. Verifier-4 Seam 2: GET /status reports `sealInProgress: true` while POST /seal is mid-flight
+	it("reports sealInProgress: true on concurrent GET /status while /seal is draining tasks so maintenance cannot roll back seal_pending prematurely", async () => {
+		const uid = "alice";
+		const convId = "cc_r3_seal_in_progress";
+		let genStartedResolve!: () => void;
+		const genStarted = new Promise<void>((resolve) => {
+			genStartedResolve = resolve;
+		});
+		let finishAbortedStream: (() => void) | undefined;
+
+		setTestProviderStreamFactory((model, _ctx, opts) => {
+			const s = createAssistantMessageEventStream();
+			genStartedResolve();
+			opts?.signal?.addEventListener("abort", () => {
+				// Defer settling the aborted stream so concurrent GET /status observes in-flight seal!
+				finishAbortedStream = () => {
+					const msg = makeAssistant(model, [], "aborted");
+					s.push({ type: "error", reason: "aborted", error: msg });
+					s.end(msg);
+				};
+			});
+			return s;
+		});
+
+		await initConv(uid, convId);
+		const sendRes = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "seal-in-flight-1", content: "Start a long run before seal" },
+		});
+		expect(sendRes.status).toBe(202);
+		await genStarted;
+
+		// Before seal starts: sealed=false, sealInProgress=false
+		const preStatus = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
+			sealed: boolean;
+			sealInProgress: boolean;
+		};
+		expect(preStatus.sealed).toBe(false);
+		expect(preStatus.sealInProgress).toBe(false);
+
+		// Start POST /seal concurrently while the run waits to settle
+		const sealPromise = signedFetch(uid, convId, "POST", "/__internal/seal");
+		let sawInProgress = false;
+		for (let i = 0; i < 60; i++) {
+			const midStatus = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
+				sealed: boolean;
+				sealInProgress: boolean;
+			};
+			if (midStatus.sealInProgress === true && midStatus.sealed === false) {
+				sawInProgress = true;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		expect(sawInProgress).toBe(true);
+
+		// Wait until abort listener fired, then settle the aborted stream so /seal commits cleanly
+		for (let i = 0; i < 60 && !finishAbortedStream; i++) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		expect(finishAbortedStream).toBeDefined();
+		finishAbortedStream?.();
+
+		const sealRes = await sealPromise;
+		expect(sealRes.status).toBe(200);
+
+		const postStatus = (await (await signedFetch(uid, convId, "GET", "/status")).json()) as {
+			sealed: boolean;
+			sealInProgress: boolean;
+		};
+		expect(postStatus.sealed).toBe(true);
+		expect(postStatus.sealInProgress).toBe(false);
 	});
 });

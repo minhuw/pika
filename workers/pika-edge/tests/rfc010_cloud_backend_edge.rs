@@ -4595,12 +4595,30 @@ async fn astra_p0_01_seal_pending_fault_injection_and_reconcile_edge_rpc() {
         ),
         SealReconcileProbeOutcome::NeedsSealFallback
     );
+    assert!(matches!(
+        classify_conv_status_for_seal_reconcile(
+            &init_conv.id,
+            Ok((
+                200,
+                format!(
+                    r#"{{"conversationId":"{}","sealed":false,"sealInProgress":true}}"#,
+                    init_conv.id
+                )
+                .as_bytes()
+            ))
+        ),
+        SealReconcileProbeOutcome::Ambiguous(_)
+    ));
     assert_eq!(
         classify_conv_status_for_seal_reconcile(
             &init_conv.id,
             Ok((
                 200,
-                format!(r#"{{"conversationId":"{}","sealed":false}}"#, init_conv.id).as_bytes()
+                format!(
+                    r#"{{"conversationId":"{}","sealed":false,"sealInProgress":false}}"#,
+                    init_conv.id
+                )
+                .as_bytes()
             ))
         ),
         SealReconcileProbeOutcome::ConfirmedNotSealed
