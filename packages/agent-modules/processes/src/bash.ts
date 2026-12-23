@@ -1,5 +1,6 @@
 import { constants } from "node:os";
 import { createBashToolDefinition, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { assertTimerLimit } from "./core/timeout.ts";
 import type { ProcessInfo, ProcessManager } from "./types.ts";
 
 export interface BashTiming { promoteAfterMs: number; urlSettleMs: number; inputMinRunMs: number }
@@ -26,10 +27,11 @@ function ignoreUnknown<T>(id: string, fn: () => T): T | undefined {
 	}
 }
 
-function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
+function operations(manager: () => ProcessManager, ctx: ExtensionContext, child: boolean, timing: BashTiming, calls: Set<Foreground>, call: { promoted?: Promotion }): BashOperations {
 	return {
 		exec: (command, cwd, { onData, signal, timeout, env }) =>
 			new Promise((resolve, reject) => {
+				if (timeout !== undefined) assertTimerLimit(timeout, "timeout");
 				const processes = manager();
 				const timers: NodeJS.Timeout[] = [];
 				const exits = new Map<string, ProcessInfo>();
@@ -121,7 +123,7 @@ function operations(manager: () => ProcessManager, ctx: ExtensionContext, timing
 						signal?.addEventListener("abort", onAbort, { once: true });
 						scheduleUrlPromote(process.urls[0] ?? earlyUrls.get(process.id));
 						if (timeout !== undefined && timeout > 0) timers.push(setTimeout(() => stopWith(new Error(`timeout:${timeout}`)), timeout * 1000));
-						else if (!/^\s*sleep\b/.test(command)) timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
+						else if (!child && !/^\s*sleep\b/.test(command)) timers.push(setTimeout(() => foreground.promote(`it was still running after ${Math.round(timing.promoteAfterMs / 1000)}s`), timing.promoteAfterMs));
 					})
 					.catch((error) => { cleanup(); reject(error); });
 			}),
@@ -133,16 +135,16 @@ function backgroundNotice({ process, reason }: Promotion): string {
 	return `Command still running; moved to the background as process ${process.name} (${process.id}) because ${reason}.${urls} You will be notified when it exits. Use process_logs to read its output and process_stop to end it.`;
 }
 
-export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, timing: BashTiming = DEFAULT_TIMING): void {
+export function registerBash(pi: ExtensionAPI, manager: () => ProcessManager, isChild: () => boolean, timing: BashTiming = DEFAULT_TIMING): void {
 	const calls = new Set<Foreground>();
 	const base = createBashToolDefinition(".");
 
 	pi.registerTool({
 		...base,
-		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command.`,
+		description: `${base.description} A command that keeps running (the user sends a message, it prints a local URL and stays up, or, in a top-level session, it passes ${Math.round(timing.promoteAfterMs / 1000)}s without a timeout) moves to the background as a managed process; the result says so and you are notified when it exits. An explicit timeout still kills the command. In a child session (a subagent), elapsed time never moves a command: set \`timeout\` for one that could hang.`,
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const call: { promoted?: Promotion } = {};
-			const result = await createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, timing, calls, call) }).execute(toolCallId, params, signal, onUpdate, ctx);
+			const result = await createBashToolDefinition(ctx.cwd, { operations: operations(manager, ctx, isChild(), timing, calls, call) }).execute(toolCallId, params, signal, onUpdate, ctx);
 			if (!call.promoted) return result;
 			const first = result.content[0];
 			const output = first?.type === "text" && first.text !== "(no output)" ? first.text : "";

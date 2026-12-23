@@ -172,7 +172,7 @@ interface LintContext {
 	scripts: Map<string, Set<string> | null>;
 }
 
-/** Extensions that make a slash-free backticked token look like a file name (not `pi.extensions` or `Symbol.for`). */
+/** Extensions that make a backticked token look like a file name (not `pi.extensions` or `magpie/gpt-6.2-astra`). */
 const FILE_EXTENSIONS = new Set([
 	"ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "jsonc", "json5", "md", "mdx", "markdown", "rs",
 	"toml", "yaml", "yml", "py", "go", "sh", "bash", "zsh", "fish", "ps1", "txt", "html", "htm", "css", "scss", "sass",
@@ -384,18 +384,22 @@ function pathCandidate(content: string): string | undefined {
 	const segments = token.replace(/\/+$/, "").split("/");
 	if (!token.includes("/")) {
 		// A bare name needs a file extension and a stem: `.ts` and `.test.ts` name suffixes, not files.
-		if (token.startsWith(".")) return undefined;
-		const dot = token.lastIndexOf(".");
-		if (dot <= 0 || !FILE_EXTENSIONS.has(token.slice(dot + 1).toLowerCase())) return undefined;
+		if (token.startsWith(".") || !hasFileExtension(token)) return undefined;
 	}
 	// A host name first (`github.com/owner/repo`) is a URL without its scheme.
 	if (/^[\w-]+(\.[\w-]+)*\.(com|org|net|io|dev|app|ai|co|me|gg|xyz|edu|gov)$/i.test(segments[0] ?? "")) return undefined;
 	return token;
 }
 
+/** Whether `name` (one path segment) is a stem followed by a known file extension. */
+function hasFileExtension(name: string): boolean {
+	const dot = name.lastIndexOf(".");
+	return dot > 0 && FILE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
 /** The tokens of `tokens` that name nothing in the repository. */
 async function deadPaths(tokens: string[], context: LintContext): Promise<Set<string>> {
-	const unresolved = tokens.filter((token) => !pathResolves(token, context));
+	const unresolved = tokens.filter((token) => !pathResolves(token, context) && looksLikePath(token, context));
 	const { index } = context;
 	if (!index || unresolved.length === 0) return new Set(unresolved);
 	const remaining = unresolved.filter((token) => !inUnlistedNamespace(token, index));
@@ -409,6 +413,16 @@ function pathResolves(token: string, context: LintContext): boolean {
 	if (existsSync(resolve(context.root, path)) || existsSync(resolve(context.fileDir, path))) return true;
 	const relativePath = repositoryRelative(path);
 	return Boolean(context.index && relativePath && suffixMatches(context.index, relativePath).length > 0);
+}
+
+/**
+ * Whether an unresolved token is a path at all: it ends in `/` or a known file extension, or its first segment exists
+ * from the root or the file's directory. Otherwise it is a media type, model id, or branch name (`application/json`).
+ */
+function looksLikePath(token: string, context: LintContext): boolean {
+	if (token.endsWith("/") || hasFileExtension(token.slice(token.lastIndexOf("/") + 1))) return true;
+	const first = token.slice(0, token.indexOf("/"));
+	return existsSync(resolve(context.root, first)) || existsSync(resolve(context.fileDir, first));
 }
 
 /** `path` normalised to a `/`-separated path inside the root, or `undefined` when it climbs out with `..`. */

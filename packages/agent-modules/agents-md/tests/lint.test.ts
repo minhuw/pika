@@ -148,8 +148,21 @@ describe("dead-path", () => {
 				"/usr/local/bin/tool.sh", "/commit", "~/notes/todo.md", "~/.config/x.json", "--config=x.json", "-p", "@scope/pkg",
 				'Symbol.for("x")', "pi.extensions", "process.env", ".ts", ".test.ts", "x >= 1", "1/2", "test:unit",
 				"cd src && make", "refs/herder/", "origin/main", ".pi/pika/project.json", ".git/info/exclude",
+				"application/json", "magpie/gpt-6.2-astra", "feat/short-name", "try/catch", "react-dom/client",
 			];
 			expect(await lint(root, tokens.map((token) => `- \`${token}\``).join("\n"))).toEqual([]);
+		});
+	});
+
+	it("reports an extensionless path whose first segment exists from the root or the file's directory", async () => {
+		await withRepository(FIXTURE, async (root) => {
+			expect(await lint(root, "- `src/gone`, `src/gone-6.2-x`, and `foo/gone`\n", "extensions/AGENTS.md")).toEqual([
+				{ kind: "dead-path", line: 1, message: "`src/gone` names no file in the repository." },
+				{ kind: "dead-path", line: 1, message: "`src/gone-6.2-x` names no file in the repository." },
+				{ kind: "dead-path", line: 1, message: "`foo/gone` names no file in the repository." },
+			]);
+			// From the root, `foo` is not a first segment: only `extensions/foo` exists.
+			expect(await lint(root, "- `foo/gone`\n")).toEqual([]);
 		});
 	});
 

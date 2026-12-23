@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_TIMING } from "../../src/bash.ts";
 import { registerProcesses } from "../../src/extension.ts";
 import { CHANGED } from "../../src/footer.ts";
 import { sharedState } from "../../src/state.ts";
@@ -61,6 +62,33 @@ describe("manager lifecycle", () => {
 		await fire(replaced, "shutdown", "quit", "next");
 		expect(created[0]!.shutdowns).toBe(1);
 	});
+	it("moves a long bash command to the background in the root and its successor, never in a child", async () =>
+		withFakeTimers(async () => {
+			const start = async (reason: string, sessionId: string) => {
+				const pi = instance();
+				const ctx = createCtx(sessionId);
+				await pi.fire("session_start", { reason }, ctx);
+				return { pi, ctx };
+			};
+			/** Runs a command that outlasts the limit, then exits with code 3. */
+			const bash = async ({ pi, ctx }: Awaited<ReturnType<typeof start>>) => {
+				const pending = pi.tools.get("bash")!.execute("call", { command: "npm test" }, undefined, undefined, ctx);
+				await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.promoteAfterMs);
+				const [running] = created[0]!.processes;
+				created[0]!.emit({ type: "exit", process: { ...running!, status: "exited", exitCode: 3 }, requested: false, tail: [] });
+				created[0]!.processes = [];
+				return (await pending).structuredContent;
+			};
+			const moved = { background_reason: "it was still running after 120s" };
+			const parent = await start("startup", "parent");
+			const child = await start("startup", "child");
+			expect(await bash(parent)).toMatchObject(moved);
+			expect(await bash(child)).toMatchObject({ exit_code: 3 });
+			await parent.pi.fire("session_shutdown", { reason: "new" }, parent.ctx);
+			expect(await bash(await start("new", "next"))).toMatchObject(moved);
+			expect(await bash(child)).toMatchObject({ exit_code: 3 });
+		}),
+	);
 	it("routes manager events to the session's notifier and footer while subscribed", async () =>
 		withFakeTimers(async () => {
 			const bus = createBus();

@@ -15,8 +15,9 @@ import { createAgentHostContext, type AgentHostConfig } from "../../../host-cont
 import { createModule as createLanguageModule } from "../../index.ts";
 
 export const LANGUAGE_EXTENSION_PATH = fileURLToPath(new URL("../../index.ts", import.meta.url));
-export const section = (base: string) => `<language>\nDefault response language: ${base}. A later language message overrides it. Keep code, identifiers, commands, and file paths unchanged.\n</language>`;
-export const switchMessage = (active: string) => `Respond in ${active}, whatever language the user writes in. This overrides the default language. Keep code, identifiers, commands, and file paths unchanged.`;
+const WORK = "The language applies to what you write to the user; write messages to other agents, commit messages, and code comments in English unless the user or the project says otherwise.";
+export const section = (base: string) => `<language>\nDefault response language: ${base}. A later language message overrides it. ${WORK} Keep code, identifiers, commands, and file paths unchanged.\n</language>`;
+export const switchMessage = (active: string) => `Respond in ${active}, whatever language the user writes in. This overrides the default language. ${WORK} Keep code, identifiers, commands, and file paths unchanged.`;
 export const resetMessage = (base: string) => `Ignore earlier language overrides. Respond in ${base}.`;
 export const RESET_TO_USER = "Ignore earlier language overrides. Respond in the user's language.";
 

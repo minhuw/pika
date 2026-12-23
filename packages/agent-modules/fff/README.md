@@ -30,6 +30,7 @@ Compared to upstream `@ff-labs/pi-fff@0.11.0`, this port makes three runtime cha
 
 - `fffind` / `find`: fuzzy repo-relative path and glob search (`pattern`, `path`, `exclude`, `limit` default `30`, `cursor`). Supports outside-workspace `path` (`/...`, `~/...`, `../...`) via auxiliary indexes.
 - `ffgrep` / `grep`: smart-case literal/regex content search ranked by frecency (`pattern`, `path`, `exclude`, `caseSensitive`, `context`, `limit` default `20`, `cursor`).
+- `path` and `exclude` entries without an extension select exactly that file when it exists under the searched root (`LICENSE`, `Dockerfile`), and a directory prefix otherwise.
 - Commands: `/fff-health`, `/fff-rescan`, `/fff-mode [tools-and-ui | tools-only | override]` (switching to/from `override` applies tool names on `/reload`).
 
 ## Configuration & flags

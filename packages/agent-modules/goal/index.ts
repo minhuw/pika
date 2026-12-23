@@ -5,9 +5,11 @@ import { createAgentHostContext, type AgentHostContext } from "../host-context.t
 
 const SNAPSHOT = "goal-state";
 const MESSAGE = "goal-instruction";
+// Processes emits the details of "process-event" messages that start no turn here; Pi passes those to no extension.
+const QUIET_PROCESS_EVENTS = "processes:quiet-events";
 const GOAL_MENTION = /(?:^|\s)\/goal(?=\s|$)|\bgoal_update\b/i;
 type State = "active" | "paused" | "blocked" | "waiting" | "budget" | "completed" | "stopped";
-type Target = { kind: "executions"; executions: { id: string; executionId: string }[] } | { kind: "herder"; runId: string; launch: number };
+type WaitKeys = ReadonlySet<string>;
 interface Goal { version: 1; objective: string; state: State; budget: number | null; usage: number; reason: string }
 const HELP = "Usage: /goal <objective> | /goal --budget <tokens> <objective> | /goal status | pause | resume | stop | budget <tokens> | help. Use /goal -- <objective> for an objective beginning with a command word.";
 function readGoal(ctx: ExtensionContext): Goal | undefined {
@@ -18,7 +20,7 @@ function readGoal(ctx: ExtensionContext): Goal | undefined {
  return { ...g };
 }
 function instruction(g: Goal): string {
- return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any), or provide herder {runId, launch}; without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Herder approval.`;
+ return `Work toward the user's goal: ${g.objective}\nGather evidence, perform useful work, and report genuine blockers honestly. Call goal_update with completed and an honest summary only when you believe the objective is complete; this is your claim, not independent verification. Call goal_update with blocked and a reason for a real blocker, or waiting with a reason if external background work must finish. To wake on a completion, provide subagentExecutions [{id, executionId}] using the execution IDs returned by background spawn or resume (wake on any), or provide herder {runId, launch}, or provide processIds [id] using managed process IDs from process_start or from a bash command that moved to the background (wake when any exits); without a target, the user must resume. Do not poll or sleep waiting. Existing permissions and approval requirements still apply; this goal grants no Herder approval.`;
 }
 const inactive = (g: Goal) => `The goal is ${g.state}, not active. Do not continue pursuing it automatically. Respect the user's input and other extensions' instructions. Reason: ${g.reason}`;
 function tokens(value: string): number {
@@ -38,24 +40,34 @@ function shellInspection(args: unknown): boolean {
  return /^(?:pwd|git status(?: --short| -s| --porcelain(?:=v[12])?)?|git diff(?: --stat)?|git log(?: --oneline)?|git rev-parse (?:HEAD|--show-toplevel))$/.test(command);
 }
 type Completion = { target: string; identity: string };
+function executionKey(id: string, executionId: string) { return `execution:${digest([id, executionId])}`; }
+function herderKey(runId: string, launch: number) { return `herder:${runId}:${launch}`; }
+function processKey(id: string) { return `process:${id}`; }
 function notification(type: string, raw: unknown): Completion[] {
  if (!raw || typeof raw !== "object") return [];
- const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown };
+ const d = raw as { id?: unknown; others?: unknown; runId?: unknown; launch?: unknown; events?: unknown };
  if (type === "subagent-notification") {
   const all = [d, ...(Array.isArray(d.others) ? d.others : [])];
   return all.flatMap(v => {
    if (!v || typeof v !== "object" || typeof v.id !== "string" || !v.id) return [];
    const executionId = (v as { executionId?: unknown }).executionId;
    if (typeof executionId !== "string" || executionId.length === 0) return [];
-   return [{ target: `agent:${v.id}`, identity: `execution:${digest([v.id, executionId])}` }];
+   const key = executionKey(v.id, executionId);
+   return [{ target: key, identity: key }];
   });
  }
- if (type === "herder:launch" && typeof d.runId === "string" && Number.isSafeInteger(d.launch) && (d.launch as number) > 0) return [{ target: `herder:${d.runId}:${d.launch}`, identity: `herder:${d.runId}:${d.launch}` }];
+ if (type === "herder:launch" && typeof d.runId === "string" && typeof d.launch === "number" && Number.isSafeInteger(d.launch) && d.launch > 0) {
+  const key = herderKey(d.runId, d.launch);
+  return [{ target: key, identity: key }];
+ }
+ if (type === "process-event" && Array.isArray(d.events)) {
+  return d.events.flatMap(v => {
+   if (!v || typeof v !== "object" || v.type !== "exit" || typeof v.id !== "string" || !v.id || typeof v.startedAt !== "number") return [];
+   // A restarted process keeps its ID; startedAt tells its exits apart.
+   return [{ target: processKey(v.id), identity: `exit:${digest([v.id, v.startedAt])}` }];
+  });
+ }
  return [];
-}
-function matches(target: Target, identity: string, key: string): boolean {
- if (target.kind === "executions") return target.executions.some(({ id, executionId }) => identity === `execution:${digest([id, executionId])}`);
- return key === `herder:${target.runId}:${target.launch}`;
 }
 export function createModule(_host: AgentHostContext = createAgentHostContext()): ExtensionFactory {
 	return goalExtension;
@@ -69,9 +81,10 @@ export default function goalExtension(pi: ExtensionAPI): void {
  let lastAnswer = "", currentAnswer = "", repeated = 0, didWork = false;
  let lastFailure = "", failures = 0, lastInspections: string | undefined, inspections = "";
  const calls = new Map<string, { name: string; args: unknown }>();
- let waiting: Target | undefined;
+ let waiting: WaitKeys | undefined;
  const seen = new Map<string, string>();
  const consumed = new Set<string>();
+ let sessionCtx: ExtensionContext | undefined, unsubscribeProcesses: (() => void) | undefined;
  const eligible = (ctx: ExtensionContext) => ctx.mode === "tui" || ctx.mode === "rpc";
  function activateTool() {
   if (typeof pi.getActiveTools !== "function" || typeof pi.setActiveTools !== "function") return;
@@ -91,7 +104,15 @@ export default function goalExtension(pi: ExtensionAPI): void {
   ctx.ui.notify(`Goal ${state}: ${reason}`, state === "completed" || state === "stopped" ? "info" : "warning");
  }
  function abortOwned(ctx: ExtensionContext) { if (owned) ctx.abort(); }
+ const processListener = (details: unknown) => {
+  const match = observe("process-event", details);
+  if (!match || !sessionCtx) return;
+  if (!sessionCtx.isIdle() || sessionCtx.hasPendingMessages() || uiDepth) wake = match;
+  else if (activateWake(sessionCtx, match)) dispatch();
+ };
+ function detach() { unsubscribeProcesses?.(); unsubscribeProcesses = undefined; sessionCtx = undefined; }
  function restore(ctx: ExtensionContext) {
+  detach(); sessionCtx = ctx; unsubscribeProcesses = pi.events.on(QUIET_PROCESS_EVENTS, processListener);
   goal = undefined; broken = false; owned = false; completedInRun = false; wake = undefined; preparing = false; inactiveSent = false; uiDepth = 0;
   lastAnswer = ""; currentAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; calls.clear(); waiting = undefined; seen.clear(); consumed.clear();
   try {
@@ -112,13 +133,16 @@ export default function goalExtension(pi: ExtensionAPI): void {
   if (goal.state !== "waiting" || !waiting || wake) return;
   return findCompletion(waiting);
  }
- function findCompletion(target: Target): string | undefined {
-  return [...seen].find(([identity, key]) => matches(target, identity, key) && !consumed.has(identity))?.[0];
+ function matches(keys: WaitKeys, identity: string, target: string | undefined): boolean {
+  return target !== undefined && !consumed.has(identity) && (keys.has(identity) || keys.has(target));
  }
- function activateWake(ctx: ExtensionContext, key: string): boolean {
-  if (!goal || goal.state !== "waiting" || !waiting || !matches(waiting, key, seen.get(key) ?? "") || consumed.has(key)) return false;
+ function findCompletion(keys: WaitKeys): string | undefined {
+  for (const [identity, target] of seen) if (matches(keys, identity, target)) return identity;
+ }
+ function activateWake(ctx: ExtensionContext, identity: string): boolean {
+  if (!goal || goal.state !== "waiting" || !waiting || !matches(waiting, identity, seen.get(identity))) return false;
   if (goal.budget !== null && goal.usage >= goal.budget) { change(ctx, "budget", "soft token budget exhausted; increase it and resume"); return false; }
-  consumed.add(key); seen.delete(key); wake = undefined; waiting = undefined;
+  consumed.add(identity); seen.delete(identity); wake = undefined; waiting = undefined;
   goal.state = "active"; goal.reason = "expected background work reported a result"; save(ctx); return true;
  }
  pi.registerCommand("goal", { description: "Work toward an objective: /goal <objective> | status | pause | resume | stop | budget <tokens>", handler: async (args, ctx) => {
@@ -137,7 +161,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
     if (!goal || !["paused", "blocked", "waiting", "budget"].includes(goal.state)) throw new Error("No paused, blocked, waiting, or budget-limited goal to resume.");
     if (goal.budget !== null && goal.usage >= goal.budget) throw new Error("Budget exhausted; increase it with /goal budget <tokens> before resuming.");
     if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth || preparing || owned) throw new Error("Wait until the agent, queued messages, and dialogs are idle before resuming.");
-    goal.state = "active"; goal.reason = "resumed by user"; waiting = undefined; lastAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; save(ctx); activateTool(); dispatch(); return;
+    goal.state = "active"; goal.reason = "resumed by user"; waiting = undefined; wake = undefined; lastAnswer = ""; repeated = 0; didWork = false; lastFailure = ""; failures = 0; lastInspections = undefined; inspections = ""; save(ctx); activateTool(); dispatch(); return;
    }
    if (/^budget(?:\s|$)/.test(text)) {
     if (!goal || ["completed", "stopped"].includes(goal.state)) throw new Error("No live goal. " + HELP);
@@ -160,19 +184,24 @@ export default function goalExtension(pi: ExtensionAPI): void {
    goal = { version: 1, objective, state: "active", budget, usage: 0, reason: "" }; save(ctx); activateTool(); dispatch();
   } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
  } });
- pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, or herder runId and launch.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })) }), async execute(_id, params, _signal, _update, ctx) {
+ pi.registerTool({ name: "goal_update", label: "Goal Update", defaultActive: false, executionMode: "sequential", description: "Report the active goal completed, blocked, or waiting for external background work. Give an honest evidence-based summary or reason. For waiting, use subagentExecutions with id and executionId returned by background spawn or resume for exact matching, herder runId and launch, or processIds of managed processes to wake when any exits.", parameters: Type.Object({ state: Type.Union([Type.Literal("completed"), Type.Literal("blocked"), Type.Literal("waiting")]), reason: Type.String({ minLength: 1, maxLength: 2000 }), subagentExecutions: Type.Optional(Type.Array(Type.Object({ id: Type.String({ minLength: 1 }), executionId: Type.String({ minLength: 1 }) }), { minItems: 1, description: "Exact agent and execution ID pairs from background spawn or resume; wake on any." })), herder: Type.Optional(Type.Object({ runId: Type.String({ minLength: 1 }), launch: Type.Integer({ minimum: 1 }) })), processIds: Type.Optional(Type.Array(Type.String(), { description: "Managed process IDs from process_start or from a bash command that moved to the background; wake when any exits." })) }), async execute(_id, params, _signal, _update, ctx) {
   if (!owned || !goal || goal.state !== "active") throw new Error("No active goal owns this run.");
   if (!params.reason.trim()) throw new Error("An honest summary or reason is required.");
-  if ([params.subagentExecutions, params.herder].filter(Boolean).length > 1 || params.state !== "waiting" && (params.subagentExecutions || params.herder)) throw new Error("Supply one wake target only when waiting.");
-  const target: Target | undefined = params.subagentExecutions ? { kind: "executions", executions: params.subagentExecutions } : params.herder ? { kind: "herder", ...params.herder } : undefined;
-  const early = target && findCompletion(target);
+  const processIds = params.processIds?.filter(id => id.trim()) ?? [];
+  const targets = [params.subagentExecutions, params.herder, processIds.length].filter(Boolean).length;
+  if (targets > 1 || params.state !== "waiting" && targets) throw new Error("Supply one wake target only when waiting.");
+  let keys: WaitKeys | undefined;
+  if (params.subagentExecutions) keys = new Set(params.subagentExecutions.map(({ id, executionId }) => executionKey(id, executionId)));
+  else if (params.herder) keys = new Set([herderKey(params.herder.runId, params.herder.launch)]);
+  else if (processIds.length) keys = new Set(processIds.map(processKey));
+  const early = keys && findCompletion(keys);
   if (early) {
    // The notification was already delivered during this goal run. Consume it once.
    consumed.add(early); seen.delete(early);
    goal.reason = "expected background work already reported a result"; save(ctx);
    return { content: [{ type: "text", text: "The expected completion already arrived; continue the goal using that result." }], details: {} };
   }
-  change(ctx, params.state, params.reason.trim()); waiting = target;
+  change(ctx, params.state, params.reason.trim()); waiting = keys;
   if (params.state === "completed") completedInRun = true;
   return { content: [{ type: "text", text: `Goal ${params.state}: ${params.reason}` }], details: {} };
  } });
@@ -269,5 +298,5 @@ export default function goalExtension(pi: ExtensionAPI): void {
   uiDepth = Math.max(0, uiDepth - 1);
   if (!uiDepth && wake && ctx.isIdle() && !ctx.hasPendingMessages() && activateWake(ctx, wake)) dispatch();
  });
- pi.on("session_shutdown", (_event, ctx) => { if (!eligible(ctx)) return; if (goal?.state === "active" || goal?.state === "waiting") change(ctx, "paused", "session stopped; resume to continue"); ctx.ui.setStatus("goal", undefined); owned = false; preparing = false; waiting = undefined; seen.clear(); });
+ pi.on("session_shutdown", (_event, ctx) => { if (!eligible(ctx)) return; if (goal?.state === "active" || goal?.state === "waiting") change(ctx, "paused", "session stopped; resume to continue"); detach(); ctx.ui.setStatus("goal", undefined); owned = false; preparing = false; waiting = undefined; seen.clear(); });
 }

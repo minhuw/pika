@@ -8,6 +8,7 @@ import { groupAlive, pidAlive, signalGroup, spawnWatchdog, terminateGroup } from
 import { LogFile, openPrivateAppend } from "./core/logfile.ts";
 import { httpUp, pollUntil, tcpOpen } from "./core/probes.ts";
 import { compilePattern, findLocalUrls, LineSplitter, urlPort } from "./core/text.ts";
+import { assertTimerLimit } from "./core/timeout.ts";
 import { isLiveStatus } from "./types.ts";
 import type { LogQuery, LogRead, ManagerOptions, ProcessEvent, ProcessInfo, ProcessManager, StartOptions, StopResult, WaitOptions } from "./types.ts";
 
@@ -135,7 +136,8 @@ function createManagerCore(options: ManagerOptions) {
 	const addProbe = (r: ProcessRecord, run: Run, probe: () => Promise<boolean>, ms: number, kind: string) => {
 		run.stopProbes.push(pollUntil(probe, ms, () => satisfy(r, run, kind)));
 	};
-	const checkCapacity = () => { if (live().length >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`); };
+	const countedLive = () => live().filter((r) => !r.info.attached);
+	const checkCapacity = () => { if (countedLive().length >= maxLive) throw new Error(`Live process limit reached (${maxLive}); stop one first.`); };
 
 	function find(idOrName: string): ProcessRecord {
 		const byId = records.get(idOrName);
@@ -390,6 +392,8 @@ function createManagerCore(options: ManagerOptions) {
 				if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${record.info.name}".`);
 				checkCapacity();
 				record.info.restarts++;
+				// The call that waited for an attached run ended with the run this one replaces.
+				record.info.attached = false;
 				record.log.append(Buffer.from(`${record.lastByte === undefined || record.lastByte === 10 ? "" : "\n"}--- restart ${record.info.restarts} ---\n`));
 				record.lastByte = 10;
 				record.info.logBytes = record.log.bytes;
@@ -413,7 +417,7 @@ function createManagerCore(options: ManagerOptions) {
 				if (!path.isAbsolute(start.cwd)) throw new Error(`cwd must be absolute, got "${start.cwd}".`);
 				const plan = compile(start);
 				const twin = start.reuse === false ? undefined : live().find((r) =>
-					start.name === undefined ? r.options.command === start.command && r.options.cwd === start.cwd : r.info.name === start.name,
+					!r.info.attached && (start.name === undefined ? r.options.command === start.command && r.options.cwd === start.cwd : r.info.name === start.name),
 				);
 				if (twin) {
 					if (twin.options.command !== start.command || twin.options.cwd !== start.cwd) {
@@ -421,12 +425,16 @@ function createManagerCore(options: ManagerOptions) {
 					}
 					return { process: snapshot(twin), reused: true };
 				}
-				checkCapacity();
+				const name = start.name ?? defaultName(start.command);
+				const clash = live().find((other) => other.info.name === name);
+				if (clash) throw new Error(`Another live process (${clash.info.id}) is named "${name}".`);
+				// An attached run belongs to the call waiting for it; it takes a slot only once detached, even if that exceeds the limit.
+				if (!start.attached) checkCapacity();
 				const id = uniqueId("p", (c) => records.has(c));
 				const logPath = path.join(runDir, `${id}.log`);
 				const initialFd = openPrivateAppend(logPath);
 				const record: ProcessRecord = {
-					info: { id, name: start.name ?? defaultName(start.command), command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
+					info: { id, name, command: start.command, cwd: start.cwd, owner: start.owner, pid: undefined, status: "starting", startedAt: Date.now(), urls: [], logPath, logBytes: 0, restarts: 0, attached: start.attached ?? false },
 					options: { ...start, env: start.env && { ...start.env } },
 					plan,
 					log: new LogFile(logPath, maxLogBytes, initialFd),
@@ -461,6 +469,7 @@ function createManagerCore(options: ManagerOptions) {
 			if (until === "match" && waitOptions.pattern === undefined) throw new Error('A "match" wait needs a pattern.');
 			const pattern = until === "match" ? compilePattern(waitOptions.pattern!, "pattern") : undefined;
 			const seconds = assertPositive(waitOptions.timeoutSeconds ?? DEFAULTS.waitSec, "timeoutSeconds");
+			assertTimerLimit(seconds, "timeoutSeconds");
 			const id = uniqueId("w", (c) => waits.has(c));
 			const wait: Wait = { id, record, options: { ...waitOptions }, pattern, timer: setTimeout(() => finishWait(wait, "timeout"), seconds * 1000) };
 			waits.set(id, wait);
@@ -522,6 +531,7 @@ function compile(start: StartOptions): Plan {
 	if (spec.port !== undefined && !(Number.isInteger(spec.port) && spec.port > 0 && spec.port < 65536)) throw new Error(`ready.port must be a TCP port, got ${spec.port}.`);
 	if (spec.url !== undefined && !/^https?:$/.test(URL.canParse(spec.url) ? new URL(spec.url).protocol : "")) throw new Error(`ready.url must be an http(s) URL, got "${spec.url}".`);
 	const seconds = assertPositive(spec.timeoutSeconds ?? DEFAULTS.readySec, "ready.timeoutSeconds");
+	assertTimerLimit(seconds, "ready.timeoutSeconds");
 	return { disabled: false, pattern: spec.pattern === undefined ? undefined : compilePattern(spec.pattern, "ready.pattern"), port: spec.port, url: spec.url, timeoutMs: seconds * 1000, errorPattern };
 }
 

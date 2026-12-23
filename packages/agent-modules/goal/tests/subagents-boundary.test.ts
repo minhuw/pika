@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { OrchestrationKernel } from "../../orchestration/src/kernel.ts";
 import { WorkerRuntime } from "../../orchestration/src/runtime.ts";
 import { registerWorkerTool } from "../../orchestration/src/worker-tool.ts";
@@ -71,6 +72,7 @@ it("wakes once per execution across real grouped and resumed orchestration worke
 		},
 		appendEntry: (customType: string, data: any) => branch.push({ type: "custom", customType, data }),
 		sendMessage: (m: any) => sent.push(m),
+		events: createEventBus(),
 	} as any);
 
 	handlers.session_start({ reason: "startup" }, goalCtx);

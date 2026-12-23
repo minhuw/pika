@@ -295,6 +295,12 @@ describe("readiness", () => {
 		await sleep(400);
 		expect([events.filter((e) => e.type === "ready_timeout").length, manager.get(info.id).status]).toEqual([1, "starting"]);
 	});
+	it("rejects a timeout above Node's timer limit without starting a process", async () => {
+		const { manager, start, events } = setup();
+		await expect(start("sleep 30", { ready: { timeoutSeconds: 3_600_000 } })).rejects.toThrow("ready.timeoutSeconds is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(events).toEqual([]);
+		expect(manager.list()).toEqual([]);
+	});
 });
 
 it("rate-limits error output with a suppressed count", async () => {
@@ -366,6 +372,69 @@ describe("names and limits", () => {
 	});
 });
 
+describe("attached runs", () => {
+	const attached = { ready: false, reuse: false, attached: true } as const;
+
+	it("starts more attached runs than the limit without blocking other starts", async () => {
+		const { manager, start } = setup();
+		const pending = Array.from({ length: 17 }, () => start("sleep 30", attached));
+		await start("sleep 31", { ready: false });
+		await Promise.all(pending);
+		await start("sleep 32", { ready: false });
+		expect(manager.list().filter((info) => info.status === "running")).toHaveLength(19);
+	});
+
+	it("starts at the limit and counts a run once detached, even beyond the limit", async () => {
+		const { manager, start } = setup({ maxLive: 1 });
+		await start("sleep 30", { ready: false });
+		const { process: run } = await start("sleep 31", attached);
+		expect(manager.detach(run.id)).toMatchObject({ attached: false, status: "running" });
+		expect(manager.list().map((info) => info.status)).toEqual(["running", "running"]);
+		await manager.stop("sleep");
+		await expect(start("sleep 32", { ready: false })).rejects.toThrow(/limit reached \(1\)/);
+		await manager.stop(run.id);
+		await start("sleep 32", { ready: false });
+	});
+
+	it("is never reused by a start with the same command and cwd until detached", async () => {
+		const { manager, start } = setup();
+		const pending = start("sleep 30", attached);
+		const other = await start("sleep 30", { ready: false, owner: "other" });
+		const { process: run } = await pending;
+		await manager.stop(other.process.id);
+		const own = await start("sleep 30", { ready: false });
+		for (const { process: info, reused } of [other, own]) {
+			expect(reused).toBe(false);
+			expect(info.pid).not.toBe(run.pid);
+		}
+		expect(manager.get(run.id)).toMatchObject({ attached: true, status: "running" });
+		await manager.stop(own.process.id);
+		manager.detach(run.id);
+		expect(await start("sleep 30", { ready: false })).toMatchObject({ reused: true, process: { id: run.id } });
+	});
+
+	it("keeps its name taken", async () => {
+		const { start } = setup();
+		await start("sleep 30", attached);
+		await expect(start("sleep 30", { ready: false, name: "sleep" })).rejects.toThrow(/Another live process \(p_[0-9a-f]+\) is named "sleep"/);
+	});
+
+	it("is no longer attached after a restart, which ends the call waiting for it", async () => {
+		const { manager, start } = setup({ maxLive: 1 });
+		const { process: run } = await start("sleep 30", attached);
+		expect(await manager.restart(run.id)).toMatchObject({ attached: false, status: "running" });
+		await expect(start("sleep 31", { ready: false })).rejects.toThrow(/limit reached \(1\)/);
+	});
+
+	it("is stopped by shutdown", async () => {
+		const { manager, start } = setup();
+		const { process: run } = await start("sleep 30", attached);
+		await manager.shutdown();
+		expect(manager.get(run.id).status).toBe("stopped");
+		expect(groupAlive(run.pid!)).toBe(false);
+	});
+});
+
 describe("wait", () => {
 	it.each([["ready", "sleep 0.3; echo up; sleep 30", { ready: { pattern: "up" } }], ["exit", "sleep 0.3", { ready: false }]] as const)(
 		"is satisfied by %s, including when already met",
@@ -392,6 +461,15 @@ describe("wait", () => {
 		expect([manager.cancelWait(cancelled), manager.cancelWait(cancelled), (await next("wait_done", 2000, (e) => e.waitId === timeout)).outcome, (await next("wait_done", 3000, (e) => e.waitId === exited)).outcome]).toEqual([true, false, "timeout", "exited"]);
 		await sleep(100);
 		expect(events.some((e) => e.type === "wait_done" && e.waitId === cancelled)).toBe(false);
+	});
+	it("rejects a timeout above Node's timer limit without leaving a wait behind", async () => {
+		const { manager, start, events } = setup();
+		const { process: info } = await start("sleep 30", { ready: false });
+		expect(() => manager.wait(info.id, { until: "exit", timeoutSeconds: 3_600_000 })).toThrow("timeoutSeconds is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(manager.get(info.id).status).toBe("running");
+		// The exit would satisfy any wait that was registered.
+		await manager.stop(info.id);
+		expect(events.filter((event) => event.type === "wait_done")).toEqual([]);
 	});
 });
 

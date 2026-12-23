@@ -162,6 +162,33 @@ describe("query helpers", () => {
 		it.each(["/outside/other/src", "/workspace"])("throws on outside absolute path %j", (outside) => {
 			expect(() => normalizePathConstraint(outside, cwd)).toThrow(/Path constraint must be relative to the workspace/);
 		});
+
+		it("targets existing extensionless files exactly and keeps directories and missing paths as prefixes", () => {
+			const dir = tempDirs.make();
+			fs.mkdirSync(path.join(dir, "docker", "build"), { recursive: true });
+			fs.mkdirSync(path.join(dir, "app", "[id]"), { recursive: true });
+			for (const file of ["LICENSE", "main.rs", "docker/Dockerfile", "app/[id]/Dockerfile", "a*b?c\\d"]) {
+				fs.writeFileSync(path.join(dir, file), "", "utf8");
+			}
+
+			for (const root of ["LICENSE", "./LICENSE", "docker/../LICENSE", path.join(dir, "LICENSE")]) {
+				expect(normalizePathConstraint(root, dir)).toBe("./LICENSE{,}");
+			}
+			expect(normalizePathConstraint("docker/Dockerfile", dir)).toBe("./docker/Dockerfile{,}");
+			expect(normalizePathConstraint("app/[id]/Dockerfile", dir)).toBe("./app/[[]id]/Dockerfile{,}");
+			expect(normalizePathConstraint("a*b?c\\d", dir)).toBe("./a[*]b[?]c[\\]d{,}");
+
+			expect(normalizePathConstraint("main.rs", dir)).toBe("main.rs");
+			expect(normalizePathConstraint("docker/build", dir)).toBe("docker/build/");
+			expect(normalizePathConstraint("docker/missing", dir)).toBe("docker/missing/");
+			expect(normalizePathConstraint("LICENSE/child", dir)).toBe("LICENSE/child/");
+			// A file outside the queried root is not reachable from it.
+			expect(normalizePathConstraint("../LICENSE", path.join(dir, "docker"))).toBe("../LICENSE/");
+
+			expect(buildQuery("docker", "FROM", "LICENSE, !docker/Dockerfile", dir)).toBe(
+				"docker/ !./LICENSE{,} !./docker/Dockerfile{,} FROM",
+			);
+		});
 	});
 
 	describe("normalizeExcludes and buildQuery", () => {

@@ -32,9 +32,18 @@ export async function waitGroupGone(pgid: number, ms: number): Promise<boolean> 
 }
 
 export async function terminateGroup(pgid: number, graceMs: number): Promise<"terminated" | "killed" | "stuck"> {
-	signalGroup(pgid, "SIGTERM");
+	const signal = (name: NodeJS.Signals) => {
+		try {
+			signalGroup(pgid, name);
+		} catch (error) {
+			// macOS refuses to signal a group whose members have all exited but are not reaped yet. Only the polls
+			// below can tell that from a group we may not signal.
+			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+		}
+	};
+	signal("SIGTERM");
 	if (await waitGroupGone(pgid, graceMs)) return "terminated";
-	signalGroup(pgid, "SIGKILL");
+	signal("SIGKILL");
 	return (await waitGroupGone(pgid, 1000)) ? "killed" : "stuck";
 }
 

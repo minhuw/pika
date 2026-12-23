@@ -333,6 +333,106 @@ describe("pi-fff extension integration", () => {
 			await session.emit("session_shutdown");
 		});
 
+		it("searches exactly the extensionless file named by path and excludes exactly the one named by exclude", async () => {
+			const repoDir = path.join(sandboxDir, "extensionless-repo");
+			const siblingDir = path.join(sandboxDir, "extensionless-sibling");
+			const content = "FROM one\nFROM two\nFROM three\n";
+			const oddFiles = ["app/[id]/Dockerfile", "st*r", "q?m", "a{b}c", "back\\slash", "with space", "文档", "!bang"];
+			// Files the odd names would also match if their characters stayed glob syntax.
+			const decoys = ["app/i/Dockerfile", "stXr", "qXm", "abc", "a b c", "withXspace"];
+			const files = [
+				"Dockerfile",
+				"docker/Dockerfile",
+				"docker/nested/Dockerfile",
+				"other/docker/Dockerfile",
+				...oddFiles,
+				...decoys,
+			];
+			initGitRepo(repoDir, Object.fromEntries(files.map((file) => [file, content])));
+			for (const file of ["Dockerfile", "nested/Dockerfile"]) {
+				mkdirSync(path.dirname(path.join(siblingDir, file)), { recursive: true });
+				writeFileSync(path.join(siblingDir, file), content, "utf8");
+			}
+
+			const backend = backends.make();
+			const session = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: repoDir,
+				mode: "tui",
+			});
+			await session.emit("session_start");
+
+			const grepFiles = async (params: Record<string, unknown>) => {
+				const { text, result } = await session.callTool("ffgrep", { pattern: "FROM", limit: 100, ...params });
+				const headers = text.split("\n").filter((line) => line && !/^ \d+: /.test(line));
+				return { headers, totalMatched: (result.details as { totalMatched: number }).totalMatched };
+			};
+
+			for (const file of ["Dockerfile", "docker/Dockerfile", ...oddFiles]) {
+				expect(await grepFiles({ path: file })).toEqual({ headers: [file], totalMatched: 3 });
+				const found = await session.callTool("fffind", { pattern: "", path: file });
+				expect(found.text).toBe(file);
+			}
+
+			// Directories without an extension still select everything below them.
+			expect((await grepFiles({ path: "docker/nested" })).headers).toEqual(["docker/nested/Dockerfile"]);
+
+			for (const file of ["Dockerfile", "docker/Dockerfile", "st*r"]) {
+				const { headers } = await grepFiles({ exclude: file });
+				expect(headers.sort()).toEqual(files.filter((other) => other !== file).sort());
+			}
+
+			// Same rule on an auxiliary root, created for the file's directory...
+			expect((await grepFiles({ path: "../extensionless-sibling/Dockerfile" })).headers).toEqual(["Dockerfile"]);
+			expect((await grepFiles({ path: "../extensionless-sibling", exclude: "Dockerfile" })).headers).toEqual([
+				"nested/Dockerfile",
+			]);
+			// ...or reused from a covering directory.
+			expect((await grepFiles({ path: "../extensionless-sibling/nested/Dockerfile" })).headers).toEqual([
+				"nested/Dockerfile",
+			]);
+
+			await session.emit("session_shutdown");
+		});
+
+		it("treats limit 0 as omitted in ffgrep, fffind, and fff-multi-grep", async () => {
+			process.env.PI_FFF_MULTIGREP = "1";
+
+			const repoDir = path.join(sandboxDir, "zero-limit-repo");
+			initGitRepo(
+				repoDir,
+				Object.fromEntries(
+					Array.from({ length: 40 }, (_, i) => [`src/zero-limit-${i}.ts`, `export const ZERO_LIMIT_TOKEN = ${i};\n`]),
+				),
+			);
+
+			const backend = backends.make();
+			const session = createSessionHarness({
+				backend,
+				agentDir,
+				cwd: repoDir,
+				mode: "tui",
+			});
+			await session.emit("session_start");
+
+			for (const [name, params, defaultLimit] of [
+				["ffgrep", { pattern: "ZERO_LIMIT_TOKEN" }, 20],
+				["fffind", { pattern: "zero-limit" }, 30],
+				["fff-multi-grep", { patterns: ["ZERO_LIMIT_TOKEN"] }, 20],
+			] as const) {
+				const count = async (limit?: number) => {
+					const { text } = await session.callTool(name, { ...params, ...(limit === undefined ? {} : { limit }) });
+					return text.split("\n").filter((line) => line.startsWith("src/zero-limit-")).length;
+				};
+				expect(await count(), name).toBe(defaultLimit);
+				expect(await count(0), name).toBe(defaultLimit);
+				expect(await count(-1), name).toBe(1);
+			}
+
+			await session.emit("session_shutdown");
+		});
+
 		it("caps weak scattered fuzzy matches and paginates strong matches in fffind", async () => {
 			const repoDir = path.join(sandboxDir, "find-repo");
 			const files: Record<string, string> = {};
@@ -850,12 +950,12 @@ describe("pi-fff extension integration", () => {
 			expect(huge.text).toContain("Output truncated to");
 			expect(huge.result.details).toMatchObject({ truncated: true, hasMore: true });
 
-			// Non-positive, NaN, and Infinity limits clamp deterministically.
+			// Zero falls back to the default limit; negative, Infinity, and NaN clamp deterministically.
 			await session.callTool("fffind", { pattern: "item", limit: 0 });
 			await session.callTool("fffind", { pattern: "item", limit: -10 });
 			await session.callTool("fffind", { pattern: "item", limit: Number.POSITIVE_INFINITY });
 			await session.callTool("fffind", { pattern: "item", limit: Number.NaN });
-			expect(requestedPageSizes.slice(1)).toEqual([1, 1, FIND_LIMIT_MAX, 30]);
+			expect(requestedPageSizes.slice(1)).toEqual([30, 1, FIND_LIMIT_MAX, 30]);
 
 			// Single oversized multi-byte UTF-8 path is truncated safely without exceeding FIND_MAX_OUTPUT_BYTES.
 			const singleHugeStub = createStubBackend({

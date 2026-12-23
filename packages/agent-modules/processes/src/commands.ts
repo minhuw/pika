@@ -22,7 +22,7 @@ export function registerPsCommand(
 		description: "Managed processes: logs, restart, stop, clear finished",
 		handler: async (_args, ctx) => {
 			pi.appendEntry("pi-extensions.command", { command: "ps", kind: "extension", extension: "processes" });
-			const processes = manager().list();
+			const processes = manager().list().filter((process) => !process.attached);
 			if (!ctx.hasUI) return ctx.ui.notify(processTable(processes), "info");
 			if (processes.length === 0) return ctx.ui.notify("No managed processes.", "info");
 			const labels = processes.map(processLabel);

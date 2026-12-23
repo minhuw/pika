@@ -23,7 +23,7 @@ When the agent calls `edit` or `write` on a file named `AGENTS.override.md`, `AG
 The tool checks one context file (`path`), or every context file in the repository, without a model or network:
 
 - more than 200 lines or 25,000 bytes
-- backticked paths that name no file or directory in the repository
+- backticked paths that name no file or directory in the repository; a token with a slash but no trailing slash or known file extension (`application/json`) counts as a path only when its first segment exists in the repository root or the file's directory
 - `npm run <name>` where the root `package.json` has no such script
 - relative Markdown links to missing files
 - lines that repeat an earlier line

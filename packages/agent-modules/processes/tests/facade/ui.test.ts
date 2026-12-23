@@ -20,6 +20,17 @@ describe("/ps", () => {
 		expect(ctx.ui.notify.mock.calls[0]![0]).toMatch(/^NAME\s+ID/);
 		expect(ctx.ui.select).not.toHaveBeenCalled();
 	});
+	it.each([true, false])("shows an attached run only once it is detached (UI: %s)", async (hasUI) => {
+		const { manager, ctx, run } = setup({ hasUI });
+		const shown = () => (hasUI ? ctx.ui.select.mock.lastCall![1].join("\n") : ctx.ui.notify.mock.lastCall![0]);
+		manager.processes = [info(), info({ id: "p_2", name: "build", attached: true })];
+		await run();
+		expect(shown()).toContain("p_1");
+		expect(shown()).not.toContain("p_2");
+		manager.detach("p_2");
+		await run();
+		expect(shown()).toContain("p_2");
+	});
 	it("offers Clear finished only when something finished", async () => {
 		const { manager, ctx, pick, run } = setup();
 		pick(undefined);

@@ -59,6 +59,7 @@ export const info = (overrides: Partial<ProcessInfo> = {}): ProcessInfo => ({
 export class FakeManager implements ProcessManager {
 	readonly listeners = new Set<(event: ProcessEvent) => void>();
 	readonly starts: StartOptions[] = [];
+	readonly reads: { idOrName: string; query?: LogQuery }[] = [];
 	readonly waits: { idOrName: string; options: WaitOptions }[] = [];
 	readonly cancelled: string[] = [];
 	processes: ProcessInfo[] = [];
@@ -75,7 +76,10 @@ export class FakeManager implements ProcessManager {
 	}
 	list = () => this.processes;
 	get(q: string) { const f = this.processes.find((p) => p.id === q || p.name === q); if (!f) throw new Error(`Unknown process "${q}".`); return f; }
-	async logs(_q: string, _query?: LogQuery) { return { lines: ["one", "two"], nextCursor: 8, truncated: false, more: true }; }
+	async logs(idOrName: string, query?: LogQuery) {
+		this.reads.push({ idOrName, query });
+		return { lines: ["one", "two"], nextCursor: 8, truncated: false, more: true };
+	}
 	async stop(q: string) {
 		const p = this.get(q);
 		const stopped = { ...p, status: "stopped" as const, signal: "SIGTERM", endedAt: p.startedAt + 5_000 };
@@ -97,7 +101,7 @@ export class FakeManager implements ProcessManager {
 type Handler = (event: any, ctx: any) => unknown;
 export interface FakePi {
 	api: ExtensionAPI;
-	tools: Map<string, { execute: (...args: any[]) => Promise<any> }>;
+	tools: Map<string, { name: string; description: string; parameters: any; prepareArguments?: (args: unknown) => any; execute: (...args: any[]) => Promise<any> }>;
 	commands: Map<string, { handler: (args: string, ctx: any) => Promise<void> }>;
 	handlers: Map<string, Handler[]>;
 	sent: { message: any; options: any }[];
@@ -131,7 +135,7 @@ export function createPi(bus = createBus()): FakePi {
 }
 
 export const createCtx = (sid: string, overrides: Record<string, unknown> = {}) => ({
-	cwd: process.cwd(), mode: "tui", hasUI: true, sessionManager: { getSessionId: () => sid, getEntries: () => [] },
+	cwd: process.cwd(), mode: "tui", hasUI: true, sessionManager: { getSessionId: () => sid, getSessionFile: () => undefined, getEntries: () => [] },
 	ui: { notify: vi.fn(), select: vi.fn(), confirm: vi.fn(), custom: vi.fn() }, ...overrides,
 });
 export const resetShared = () => { resetDefaultProcessesState(); };

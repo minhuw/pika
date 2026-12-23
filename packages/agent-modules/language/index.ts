@@ -7,6 +7,7 @@ import { createAgentHostContext, resolveHostAgentDir, type AgentHostContext } fr
 const ENTRY = "language";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const KEEP_CODE = "Keep code, identifiers, commands, and file paths unchanged.";
+const WORK_TEXT = "The language applies to what you write to the user; write messages to other agents, commit messages, and code comments in English unless the user or the project says otherwise.";
 const SWITCH_TEXT = "Respond in ";
 const RESET_TEXT = "Ignore earlier language overrides.";
 
@@ -25,8 +26,8 @@ interface LanguageState {
 	resetPending: boolean;
 }
 
-const sectionText = (base: string) => `Default response language: ${base}. A later language message overrides it. ${KEEP_CODE}`;
-const switchText = (active: string) => `${SWITCH_TEXT}${active}, whatever language the user writes in. This overrides the default language. ${KEEP_CODE}`;
+const sectionText = (base: string) => `Default response language: ${base}. A later language message overrides it. ${WORK_TEXT} ${KEEP_CODE}`;
+const switchText = (active: string) => `${SWITCH_TEXT}${active}, whatever language the user writes in. This overrides the default language. ${WORK_TEXT} ${KEEP_CODE}`;
 const resetText = (base: string | undefined) => `${RESET_TEXT} Respond in ${base ?? "the user's language"}.`;
 const correctionText = (language: string) => `Your last answer was not in ${language}. Write it again in ${language}, in full; keep code, identifiers, commands, and paths unchanged.`;
 const hidden = (content: string) => ({ message: { customType: ENTRY, content, display: false } });

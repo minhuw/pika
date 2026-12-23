@@ -34,7 +34,8 @@ export function registerProcesses(pi: ExtensionAPI, create: CreateManager, host?
 
 	registerTools(pi, getManager, state);
 	registerPsCommand(pi, getManager, state);
-	registerBash(pi, getManager);
+	// Every session but the root is a child (see SharedState.root).
+	registerBash(pi, getManager, () => state.root !== instance);
 	registerBashGuard(pi);
 
 	pi.on("session_start", (event, ctx) => {

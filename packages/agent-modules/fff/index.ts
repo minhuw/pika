@@ -210,7 +210,7 @@ function formatGrepOutput(result: GrepResult): string {
 }
 
 function clampFindLimit(limit: number | undefined): number {
-	if (limit === undefined || Number.isNaN(limit)) return DEFAULT_FIND_LIMIT;
+	if (limit === undefined || Number.isNaN(limit) || limit === 0) return DEFAULT_FIND_LIMIT;
 	if (limit <= 1) return 1;
 	if (limit >= FIND_LIMIT_MAX) return FIND_LIMIT_MAX;
 	return Math.floor(limit);
@@ -293,7 +293,7 @@ function textResult<T>(text: string, details: T): AgentToolResult<T> {
 }
 
 function grepPaging(cursors: CursorStore, params: { limit?: number; context?: number; cursor?: string }) {
-	const rawLimit = params.limit === undefined || Number.isNaN(params.limit) ? DEFAULT_GREP_LIMIT : params.limit;
+	const rawLimit = !params.limit || Number.isNaN(params.limit) ? DEFAULT_GREP_LIMIT : params.limit;
 	const effectiveLimit = Math.max(1, Math.floor(rawLimit));
 	return {
 		effectiveLimit,
@@ -310,7 +310,7 @@ function grepPaging(cursors: CursorStore, params: { limit?: number; context?: nu
 const pathConstraintSchema = Type.Optional(
 	Type.String({
 		description:
-			"Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
+			"Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), existing file without one (docker/Dockerfile), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
 	}),
 );
 

@@ -5,8 +5,20 @@ import type { ProcessEvent, ProcessInfo } from "./types.ts";
 
 export const MESSAGE_TYPE = "process-event";
 export const COALESCE_MS = 250;
+/**
+ * Emitted on the session's own `pi.events` with the message's details when no event of a batch starts or steers a turn:
+ * Pi shows such a message to session listeners only, never to extensions.
+ */
+export const QUIET_EVENTS = "processes:quiet-events";
 
-export interface EventSummary { type: ProcessEvent["type"]; process: string; id: string; text: string }
+export interface EventSummary {
+	type: ProcessEvent["type"];
+	process: string;
+	id: string;
+	/** ProcessInfo.startedAt of the run this event belongs to; a restart keeps the id. */
+	startedAt: number;
+	text: string;
+}
 export interface ProcessEventDetails { events: EventSummary[] }
 export interface Notifier { handle(event: ProcessEvent): void; dispose(): void }
 
@@ -49,7 +61,7 @@ export function describeEvent(event: ProcessEvent, now = Date.now()): string | u
 }
 
 export function createNotifier(
-	pi: Pick<ExtensionAPI, "sendMessage">,
+	pi: Pick<ExtensionAPI, "sendMessage" | "events">,
 	ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 	sessionId: string,
 	state: SharedState = sharedState(),
@@ -63,13 +75,17 @@ export function createNotifier(
 		const batch = pending.filter((item) => !(item.readyKey && reportedReady.delete(item.readyKey)));
 		pending = [];
 		if (batch.length === 0) return;
+		const details: ProcessEventDetails = { events: batch.map((i) => i.summary) };
+		const triggerTurn = batch.some((i) => i.trigger);
 		pi.sendMessage<ProcessEventDetails>(
-			{ customType: MESSAGE_TYPE, content: batch.map((i) => i.summary.text).join("\n\n"), display: true, details: { events: batch.map((i) => i.summary) } },
-			{ deliverAs: "steer", triggerTurn: batch.some((i) => i.trigger) },
+			{ customType: MESSAGE_TYPE, content: batch.map((i) => i.summary.text).join("\n\n"), display: true, details },
+			{ deliverAs: "steer", triggerTurn },
 		);
+		// After the message, so that a turn a listener starts already has it in context.
+		if (!triggerTurn) pi.events.emit(QUIET_EVENTS, details);
 	};
 	const queue = (event: ProcessEvent, text: string, trigger: boolean) => {
-		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
+		pending.push({ summary: { type: event.type, process: event.process.name, id: event.process.id, startedAt: event.process.startedAt, text }, trigger, ...(event.type === "ready" ? { readyKey: readyKey(event.process) } : {}) });
 		timer ??= setTimeout(flush, COALESCE_MS);
 	};
 

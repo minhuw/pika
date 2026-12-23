@@ -10,13 +10,13 @@ const text = (r: { content: { type: string; text?: string }[] }) => r.content.ma
 const exitEv = (p: ProcessInfo, exitCode: number): ProcessEvent => ({ type: "exit", process: { ...p, status: "exited", exitCode }, requested: false, tail: [] });
 const inputEv = (source: string) => ({ type: "input", text: "hi", source, streamingBehavior: "steer" });
 
-function bindBash(manager: ProcessManager, cwd: string, timing: Partial<BashTiming> = {}) {
+function bindBash(manager: ProcessManager, cwd: string, timing: Partial<BashTiming> = {}, child = false) {
 	const pi = createPi();
-	registerBash(pi.api, () => manager, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
+	registerBash(pi.api, () => manager, () => child, { promoteAfterMs: 60_000, urlSettleMs: 200, inputMinRunMs: 0, ...timing });
 	const ctx = { ...createCtx("session-a", { cwd }), sessionManager: { getSessionId: () => "session-a", getSessionFile: () => undefined, getEntries: () => [] } };
 	return { pi, ctx, bash: (params: { command: string; timeout?: number }, signal?: AbortSignal) => pi.tools.get("bash")!.execute("call-1", params, signal, undefined, ctx) };
 }
-const setup = (timing: Partial<BashTiming> = {}) => { const m = realManager({}, undefined, "processes-bash-"); return { ...m, ...bindBash(m.manager, m.cwd, timing) }; };
+const setup = (timing: Partial<BashTiming> = {}, child = false) => { const m = realManager({}, undefined, "processes-bash-"); return { ...m, ...bindBash(m.manager, m.cwd, timing, child) }; };
 const setupFake = () => { const fake = new FakeManager(); return { fake, ...bindBash(fake, process.cwd(), { urlSettleMs: 50 }) }; };
 function removeOnExit(manager: ProcessManager, mode: "clear" | "discard") {
 	let count = 0;
@@ -37,6 +37,18 @@ describe("bash override", () => {
 		const { manager, bash } = setup({ promoteAfterMs: 100 });
 		await expect(bash({ command: "sleep 30", timeout: 1 })).rejects.toThrow("Command timed out after 1 seconds");
 		expect(manager.list()).toEqual([]);
+	});
+	it("rejects a timeout above Node's timer limit without starting a process", async () => {
+		const { manager, events, bash } = setup();
+		await expect(bash({ command: "sleep 30", timeout: 3_600_000 })).rejects.toThrow("timeout is in seconds and must be at most 2147483.647, got 3600000.");
+		expect(events).toEqual([]);
+		expect(manager.list()).toEqual([]);
+	});
+	it("runs a command with the largest allowed timeout", async () => {
+		const { bash } = setup();
+		const result = await bash({ command: "sleep 0.4; echo done", timeout: 2_147_483.647 });
+		expect(text(result)).toContain("done");
+		expect(result.structuredContent.exit_code).toBe(0);
 	});
 	it("kills the process group on abort", async () => {
 		const { manager, cwd, bash } = setup();
@@ -59,20 +71,35 @@ describe("bash override", () => {
 		await sleep(1200);
 		expect(events.find((e) => e.type === "exit")?.process).toMatchObject({ id: proc!.id, attached: false, exitCode: 0 });
 	});
+	it("keeps a child session's command in the foreground past promoteAfterMs and returns its exit code", async () => {
+		const { manager, events, bash } = setup({ promoteAfterMs: 100 }, true);
+		const result = await bash({ command: "echo started; sleep 1; echo done; exit 3" });
+		expect(text(result)).toContain("done");
+		expect(text(result)).not.toContain("moved to the background");
+		expect(result.isError).toBe(true);
+		expect(result.structuredContent.exit_code).toBe(3);
+		expect(events.find((event) => event.type === "exit")?.process).toMatchObject({ attached: true, exitCode: 3 });
+		expect(manager.list()).toEqual([]);
+	});
+	it("kills a child session's command on an explicit timeout", async () => {
+		const { manager, bash } = setup({ promoteAfterMs: 100 }, true);
+		await expect(bash({ command: "echo started; sleep 30", timeout: 1 })).rejects.toThrow("Command timed out after 1 seconds");
+		expect(manager.list()).toEqual([]);
+	});
 	it("never promotes a command that starts with sleep", async () => {
 		const res = await setup({ promoteAfterMs: 100 }).bash({ command: "sleep 0.5; echo woke" });
 		expect([text(res).includes("woke"), res.structuredContent.exit_code]).toEqual([true, 0]);
 	});
-	it("moves a server to the background once it prints a local URL and stays up", async () => {
-		const { manager, bash } = setup();
+	it.each([["top-level", false], ["child", true]] as const)("moves a %s session's server to the background once it prints a local URL and stays up", async (_kind, child) => {
+		const { manager, bash } = setup({}, child);
 		const res = await bash({ command: `${NODE} -e 'require("http").createServer((q,r)=>r.end("ok")).listen(0,"127.0.0.1",function(){console.log("Local: http://127.0.0.1:"+this.address().port+"/")})'` });
 		expect(text(res)).toMatch(/because it printed http:\/\/127\.0\.0\.1:\d+\/ and kept running/);
 		const [proc] = manager.list();
 		expect(proc).toMatchObject({ attached: false, status: "running" });
 		expect(await (await fetch(proc!.urls[0]!)).text()).toBe("ok");
 	});
-	it("moves running commands to the background when the user sends a message", async () => {
-		const { pi, ctx, manager, bash } = setup();
+	it.each([["top-level", false], ["child", true]] as const)("moves a %s session's running commands to the background when the user sends a message", async (_kind, child) => {
+		const { pi, ctx, manager, bash } = setup({}, child);
 		const pending = bash({ command: "sleep 30" });
 		await sleep(300);
 		expect(await pi.fire("input", inputEv("extension"), ctx)).toEqual([{ action: "continue" }]);

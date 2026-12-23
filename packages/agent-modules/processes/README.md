@@ -34,7 +34,7 @@ Events from a session's own processes arrive in that session as one `process-eve
   ...
 ```
 
-Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn. Other sessions' processes, a subagent's for example, only show a UI notification.
+Reported: ready, readiness timeout (the process keeps running), error output matching `errorPattern` (at most one per 30 s per process), exits the agent did not ask for (with up to 20 last lines), and results of `process_wait` calls the session made. Exits caused by the agent's own `process_stop`/`process_restart` are not reported again. A stop or restart from `/ps` is reported without starting a turn; the message's details are then also emitted as `processes:quiet-events` on `pi.events`, where a waiting [Goal](../goal/README.md) picks up the exit and resumes. Other sessions' processes, a subagent's for example, only show a UI notification.
 
 ## Lifecycle
 
@@ -48,13 +48,15 @@ The extension replaces Pi's `bash` tool with the same tool (parameters, output t
 
 - it prints a local URL and is still running 2 s later (a dev server);
 - the user sends a message while it runs (typed or over RPC, after it has run 3 s);
-- it runs 120 s without an explicit `timeout` and does not start with `sleep`.
+- in a top-level session, it runs 120 s without an explicit `timeout` and does not start with `sleep`.
 
-The result then keeps the output so far, drops `exit_code`, adds `process_id`, `process_name`, and `background_reason`, and says `Command still running; moved to the background as process <name> (<id>) because <reason>.` Its exit later arrives as a `process-event` notification. An explicit `timeout` and an abort still kill the process group. Another extension that also overrides `bash` conflicts with this one.
+In a child session (a subagent), elapsed time never moves a command, since a child that ends its turn reports without the result. Unless one of the other two triggers moves it, the command stays attached until it ends, or until its `timeout` or an abort kills it, so set `timeout` for a command that could hang.
+
+The result of a moved command keeps the output so far, drops `exit_code`, adds `process_id`, `process_name`, and `background_reason`, and says `Command still running; moved to the background as process <name> (<id>) because <reason>.` Its exit later arrives as a `process-event` notification. An explicit `timeout` and an abort still kill the process group. A `timeout` of 0 means no timeout, as if it were omitted, also in child sessions. Another extension that also overrides `bash` conflicts with this one.
 
 ## Bash guard
 
-A `bash` tool call that backgrounds a process itself is blocked, since a foreground command moves to the background on its own: a job-control `&` anywhere in the command (`npm run dev &`, `server & sleep 5 && curl ...`, `(x &)`), or `nohup`, `setsid`, or `disown` as a command word. The scanner understands quotes, escapes, comments, heredoc bodies, `$(...)`, `${...}`, arithmetic, `case` terminators, and redirections, so `&&`, `2>&1`, `>&2`, `&>file`, `|&`, and a quoted or escaped `&` pass.
+A `bash` tool call that backgrounds a process itself is blocked, since such a job outlives the call unobserved: a job-control `&` anywhere in the command (`npm run dev &`, `server & sleep 5 && curl ...`, `(x &)`), or `nohup`, `setsid`, or `disown` as a command word. The scanner understands quotes, escapes, comments, heredoc bodies, `$(...)`, `${...}`, arithmetic, `case` terminators, and redirections, so `&&`, `2>&1`, `>&2`, `&>file`, `|&`, and a quoted or escaped `&` pass.
 
 ## Limits and logs
 

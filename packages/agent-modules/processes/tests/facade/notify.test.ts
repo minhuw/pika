@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, type Notifier, readyKey } from "../../src/notify.ts";
+import { COALESCE_MS, createNotifier, describeEvent, MESSAGE_TYPE, type Notifier, QUIET_EVENTS, readyKey } from "../../src/notify.ts";
 import { sharedState, withUserStop } from "../../src/state.ts";
 import type { ProcessEvent } from "../../src/types.ts";
 import { createCtx, createPi, type FakePi, info, resetShared } from "./fakes.ts";
@@ -70,10 +70,37 @@ describe("createNotifier", () => {
 		await expect(outer).rejects.toThrow("boom");
 		expect(sharedState().userStops.size).toBe(0);
 	});
+	it("tells the runs of a restarted process apart by startedAt", () => {
+		notifier.handle(crash);
+		notifier.handle({ ...crash, process: { ...crash.process, startedAt: 40_000, endedAt: 41_000, restarts: 1 } } as ProcessEvent);
+		flush();
+		expect(pi.sent[0]!.message.details.events).toMatchObject([
+			{ type: "exit", id: "p_1", startedAt: 1_000 },
+			{ type: "exit", id: "p_1", startedAt: 40_000 },
+		]);
+	});
 	it("a batch with any unrequested event triggers a turn", () => {
 		sharedState().userStops.set("p_1", 1);
 		deliver(stoppedExit({ signal: undefined }), crash);
 		expect([pi.sent.length, pi.sent[0]!.options.triggerTurn]).toEqual([1, true]);
+	});
+	it("emits the details of a batch on the bus only when nothing in it triggers a turn", () => {
+		const stop = () => notifier.handle({ type: "exit", requested: true, tail: [], process: info({ status: "stopped" }) });
+		const seen: { data: unknown; sent: number }[] = [];
+		pi.bus.on(QUIET_EVENTS, (data) => seen.push({ data, sent: pi.sent.length }));
+		sharedState().userStops.set("p_1", 1);
+		stop();
+		notifier.handle(crash);
+		flush();
+		expect(pi.sent[0]!.options.triggerTurn).toBe(true);
+		expect(seen).toEqual([]);
+
+		stop();
+		flush();
+		expect(pi.sent[1]!.options.triggerTurn).toBe(false);
+		// The message is out before a listener can start a turn on it.
+		expect(seen).toEqual([{ data: { events: [expect.objectContaining({ type: "exit", id: "p_1", startedAt: 1_000 })] }, sent: 2 }]);
+		expect(seen[0]!.data).toBe(pi.sent[1]!.message.details);
 	});
 	it("delivers only the waits this session registered, once", () => {
 		const done = (waitId: string): ProcessEvent => ({ type: "wait_done", waitId, until: "exit", outcome: "satisfied", tail: [], process: info({ owner: "session-b", status: "exited", exitCode: 0, endedAt: 3_000 }) });

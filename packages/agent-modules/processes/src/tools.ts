@@ -2,13 +2,13 @@ import { realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { type Static, type TSchema, Type } from "typebox";
 import { exitDescription, processTable } from "./format.ts";
 import { readyKey } from "./notify.ts";
 import { sharedState, type SharedState } from "./state.ts";
 import type { ProcessInfo, ProcessManager, StartOptions } from "./types.ts";
 
-const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn.";
+const NOTIFIED = "You will be notified when it becomes ready, prints errors, or exits. Do not sleep or poll; continue other work or end your turn (in a child session, only once your work is done).";
 const NAME_PROP = Type.String({ minLength: 1, description: "Process name or id." });
 
 export const StartParameters = Type.Object({
@@ -43,6 +43,26 @@ export const WaitParameters = Type.Object({
 	timeoutSeconds: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Default 600." })),
 });
 
+/**
+ * A copy of a call's raw arguments without the optional fields that are blank, or 0 where `zeros` names the field.
+ * It runs as prepareArguments: validation would reject such a field, or turn a blank number into 0.
+ */
+function omitBlank<T extends TSchema & { required?: readonly string[] }>(schema: T, args: unknown, zeros: readonly string[] = []): Static<T> {
+	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<T>;
+	const omitted = ([key, value]: [string, unknown]) =>
+		!schema.required?.includes(key) && ((typeof value === "string" && !value.trim()) || (value === 0 && zeros.includes(key)));
+	return Object.fromEntries(Object.entries(args).filter((field) => !omitted(field))) as Static<T>;
+}
+
+/** `ready` is cleaned like the top level and goes entirely when nothing is left in it. */
+function prepareStart(args: unknown): Static<typeof StartParameters> {
+	const start = omitBlank(StartParameters, args);
+	if (!start?.ready || typeof start.ready !== "object") return start;
+	const { ready: raw, ...rest } = start;
+	const ready = omitBlank(StartParameters.properties.ready, raw, ["port", "timeoutSeconds"]);
+	return Object.keys(ready).length > 0 ? { ...rest, ready } : rest;
+}
+
 export function resolveProcessCwd(cwd: string, raw: string | undefined): string {
 	const target = resolve(cwd, (raw ?? ".").replace(/^@/, ""));
 	let real: string;
@@ -76,16 +96,18 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 	const session = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
 
 	pi.registerTool({
-		name: "process_start", label: "Process Start", parameters: StartParameters,
-		description: 'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process.',
+		name: "process_start", label: "Process Start", parameters: StartParameters, prepareArguments: prepareStart,
+		description: 'Start a long-running command (dev server, watcher) or a one-shot background job (kind "task", e.g. a build) in its own process group, with output logged. Returns at once; you are notified when it becomes ready, prints errors, or exits. Starting the same name, command, and cwd again reuses the live process. In a child session (a subagent), use it only for services you need while you work: run a build, test, or other one-shot command in bash with `timeout` set, and report after it has ended.',
 		promptSnippet: "Start dev servers, watchers, and long builds in the background with notifications (process_*).",
 		promptGuidelines: [
-			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash.",
-			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified.",
+			"Use process_start instead of bash for anything long-running or backgrounded; do not use `&`, nohup, or setsid in bash. In a child session (a subagent), use it only for services you need while you work: run a build, test, or other one-shot command in bash with `timeout` set, and report after it has ended.",
+			"After process_start or process_wait, do not sleep or poll process_logs; continue other work or end your turn until notified. In a child session, ending your turn is reporting: do it only once your work is done.",
 		],
 		async execute(_id, params, _sig, _upd, ctx) {
 			const kind = params.kind ?? "service";
-			if (kind === "task" && params.ready) throw new Error('ready applies only to kind "service".');
+			const { pattern, port, url } = params.ready ?? {};
+			// A timeout alone asks for no readiness check, so a task ignores it.
+			if (kind === "task" && (pattern ?? port ?? url) !== undefined) throw new Error('ready applies only to kind "service".');
 			const options: StartOptions = {
 				command: params.command, cwd: resolveProcessCwd(ctx.cwd, params.cwd), owner: session(ctx),
 				...(params.name ? { name: params.name } : {}),
@@ -103,13 +125,14 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 		name: "process_list", label: "Process List", parameters: Type.Object({}),
 		description: "List managed processes with status, pid, uptime, URLs, and exit code.",
 		async execute() {
-			const processes = manager().list();
+			const processes = manager().list().filter((process) => !process.attached);
 			return { content: text(processTable(processes)), details: { processes } };
 		},
 	});
 
 	pi.registerTool({
 		name: "process_logs", label: "Process Logs", parameters: LogsParameters,
+		prepareArguments: (args) => omitBlank(LogsParameters, args, ["tail"]),
 		description: "Read a managed process's output: the tail, or with cursor only output newer than an earlier read. Optional regex filter.",
 		async execute(_id, params) {
 			const read = await manager().logs(params.name, {
@@ -149,6 +172,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 
 	pi.registerTool({
 		name: "process_wait", label: "Process Wait", parameters: WaitParameters,
+		prepareArguments: (args) => omitBlank(WaitParameters, args, ["timeoutSeconds"]),
 		description: 'Ask to be notified once a managed process is ready, has exited, or prints a line matching pattern ("match"). Returns immediately; the notification arrives as a message.',
 		async execute(_id, params, _sig, _upd, ctx) {
 			if (params.until === "match" && !params.pattern) throw new Error('until "match" requires pattern.');
@@ -161,7 +185,7 @@ export function registerTools(pi: ExtensionAPI, manager: () => ProcessManager, s
 			});
 			state.waits.set(waitId, session(ctx));
 			return {
-				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do.`),
+				content: text(`Waiting for ${target.name} (${params.until}) as ${waitId}. You will be notified when it is done; end your turn if you have nothing else to do (in a child session, only once your work is done).`),
 				details: { waitId, process: target, until: params.until },
 			};
 		},
