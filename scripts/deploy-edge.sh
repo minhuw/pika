@@ -1575,15 +1575,20 @@ r2_state_validate_bucket_and_creds() {
   fi
 }
 
-# Helper: normalize ETag header value into quoted HTTP If-Match syntax ("<etag>") in pure bash.
+# Helper: normalize ETag header value into strong quoted HTTP If-Match syntax ("<etag>") in pure bash.
+# Strips any weak prefix (W/"..." / w/"...") added by Cloudflare gzipped GET responses.
 format_etag_for_if_match() {
   local raw="${1:-}"
   raw="${raw//$'\r'/}"
   raw="${raw//$'\n'/}"
   raw="${raw#"${raw%%[![:space:]]*}"}"
   raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ "$raw" == W/* || "$raw" == w/* ]]; then
+    raw="${raw:2}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+  fi
   [[ -n "$raw" ]] || return 0
-  if [[ ( "$raw" == \"*\" ) || ( "$raw" == W/\"*\" ) ]]; then
+  if [[ "$raw" == \"*\" ]]; then
     printf '%s' "$raw"
   else
     raw="${raw//\"/}"

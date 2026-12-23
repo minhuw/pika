@@ -488,8 +488,12 @@ format_etag_for_if_match() {
   raw="${raw//$'\n'/}"
   raw="${raw#"${raw%%[![:space:]]*}"}"
   raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ "$raw" == W/* || "$raw" == w/* ]]; then
+    raw="${raw:2}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+  fi
   [[ -n "$raw" ]] || return 0
-  if [[ ( "$raw" == \"*\" ) || ( "$raw" == W/\"*\" ) ]]; then
+  if [[ "$raw" == \"*\" ]]; then
     printf '%s' "$raw"
   else
     raw="${raw//\"/}"

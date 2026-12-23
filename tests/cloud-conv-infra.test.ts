@@ -528,6 +528,7 @@ function handleMockR2Request(
 		bucket?: string;
 		accessKeyId?: string;
 		secretAccessKey?: string;
+		weakGetEtag?: boolean;
 		failMode?: (method: string, key: string, headers: http.IncomingHttpHeaders) => { status: number; body: unknown } | null;
 		requests?: MockR2RequestRecord[];
 	} = {},
@@ -585,8 +586,9 @@ function handleMockR2Request(
 		}
 		const rawEtag = etagMap.get(key) ?? computeMockR2RawEtag(store.get(key)!);
 		etagMap.set(key, rawEtag);
-		// Cloudflare R2 S3-compatible GET returns double-quoted HTTP ETag header.
-		res.writeHead(200, { "content-type": "application/json", etag: quoteMockR2Etag(rawEtag) });
+		// Cloudflare R2 S3-compatible GET returns double-quoted HTTP ETag header (or W/"..." when gzip-compressed by edge).
+		const getEtag = opts.weakGetEtag ? `W/${quoteMockR2Etag(rawEtag)}` : quoteMockR2Etag(rawEtag);
+		res.writeHead(200, { "content-type": "application/json", etag: getEtag });
 		res.end(store.get(key));
 		return true;
 	}
@@ -4928,6 +4930,17 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				return;
 			}
 			const key = pathname.slice("/pika-objects/".length);
+			if (req.method === "GET") {
+				const val = brokenStore.get(key);
+				const etag = getOrInitR2EtagMap(brokenStore).get(key);
+				if (val === undefined || !etag) {
+					res.writeHead(404).end();
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json", etag: quoteMockR2Etag(etag) });
+				res.end(val);
+				return;
+			}
 			if (req.method === "PUT") {
 				const etag = setMockR2Object(brokenStore, key, body);
 				res.writeHead(200, { etag });
@@ -5053,5 +5066,23 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		expect(rotBlocked.stderr).toContain("Automatic TTL takeover is disabled");
 		expect(rotBlocked.stderr).toContain("--force-release-ops-lock expired-deploy-for-rot");
 		expect(rotH.readCluster().calls).toEqual([]);
+
+		// 6. Weak ETag W/"<hex>" returned on gzipped S3 GET normalizes to strong "<hex>" (zero drift against PUT ETag & If-Match).
+		const weakStore = new Map<string, string>();
+		const { baseUrl: weakBase } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, weakStore, { weakGetEtag: true })) return;
+			res.writeHead(404).end();
+		});
+		const weakPreflight = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
+			env: {
+				...process.env,
+				CI: "1",
+				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+				...mockR2S3Env(weakBase),
+			},
+		});
+		expect(weakPreflight.status, weakPreflight.stdout + weakPreflight.stderr).toBe(0);
+		expect(weakPreflight.stdout).toContain('"ok": true');
+		expect(weakStore.size).toBe(0);
 	});
 });

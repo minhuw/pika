@@ -25,14 +25,18 @@ const DEFAULT_SERVICE = "s3";
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
- * Normalizes an HTTP ETag into canonical double-quoted HTTP `If-Match` syntax (`"<etag>"`).
- * Preserves weak ETags (`W/"..."`) if ever returned.
+ * Normalizes an HTTP ETag into canonical strong double-quoted HTTP `If-Match` syntax (`"<etag>"`).
+ * Strips weak ETag prefixes (`W/"..."` / `w/"..."`) that Cloudflare R2's edge adds when serving
+ * gzip-compressed S3 GET responses, because S3/HTTP `If-Match` requires strong comparison (`"<etag>"`).
  */
 export function normalizeEtag(raw) {
 	if (typeof raw !== "string") return "";
-	const trimmed = raw.replace(/[\r\n]/g, "").trim();
+	let trimmed = raw.replace(/[\r\n]/g, "").trim();
 	if (!trimmed) return "";
-	if ((trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) || trimmed.startsWith('W/"')) {
+	if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
+		trimmed = trimmed.slice(2).trim();
+	}
+	if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
 		return trimmed;
 	}
 	const cleaned = trimmed.replace(/["\\]/g, "");
@@ -200,7 +204,7 @@ export async function r2S3Get({ bucket, key, config, fetchImpl = fetch, timeoutM
 	try {
 		const resp = await fetchImpl(signed.url, {
 			method: "GET",
-			headers: signed.headers,
+			headers: { ...signed.headers, "accept-encoding": "identity" },
 			signal: ac.signal,
 		});
 		const body = await resp.text();
@@ -375,11 +379,12 @@ export async function runR2S3Preflight({ bucket, config, fetchImpl = fetch }) {
 	const key = `_preflight/rfc010-r2-s3-cas-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.json`;
 	const report = { ok: false, bucket, key, endpoint: config.endpoint, steps: {} };
 	try {
-		// 1. Create with If-None-Match: * -> expect ok + quoted ETag
+		// 1. Create with If-None-Match: * using a >1 KiB JSON payload (above Cloudflare gzip threshold) -> expect ok + quoted ETag
+		const pad = "x".repeat(1200);
 		const s1 = await r2S3PutConditional({
 			bucket,
 			key,
-			bodyBytes: JSON.stringify({ step: 1 }),
+			bodyBytes: JSON.stringify({ step: 1, pad }),
 			mode: "create",
 			config,
 			fetchImpl,
@@ -387,6 +392,13 @@ export async function runR2S3Preflight({ bucket, config, fetchImpl = fetch }) {
 		report.steps.createIfNoneMatch = s1;
 		if (s1.status !== "ok" || !s1.etag) {
 			throw new Error(`step 1 (If-None-Match: * create) failed: ${JSON.stringify(s1)}`);
+		}
+
+		// 1b. GET immediately after PUT -> verifies GET ETag equals PUT ETag even for compressible JSON (>1 KiB)
+		const s1Get = await r2S3Get({ bucket, key, config, fetchImpl });
+		report.steps.getAfterCreate = { status: s1Get.status, etag: s1Get.etag };
+		if (s1Get.status !== "found" || s1Get.etag !== s1.etag) {
+			throw new Error(`step 1b (GET ETag parity) failed: put=${s1.etag} get=${JSON.stringify(s1Get)}`);
 		}
 
 		// 2. Duplicate create with If-None-Match: * -> MUST return precondition_failed (HTTP 412)!
