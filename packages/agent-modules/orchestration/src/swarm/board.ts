@@ -11,6 +11,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionFactory, SessionEntry } f
 import { Type } from "typebox";
 import type { AgentHostContext } from "../../../host-context.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
+import { omitBlankOptionals } from "../optional-args.ts";
 import {
 	clip,
 	collapseSpace,
@@ -27,6 +28,7 @@ const TOOL = "board";
 const HOOK_NAME = "swarm-board";
 const PERSIST_DELAY_MS = 100;
 const COORDINATOR = "coordinator";
+export const FOREMAN_REVIEW_NOTE = "Foreman worker awaiting coordinator review.";
 
 export const MAX_TITLE_CHARS = 240;
 export const MAX_NOTE_CHARS = 500;
@@ -49,6 +51,7 @@ interface SessionLink {
 	agentId?: string;
 	agentType?: string;
 	description?: string;
+	foremanArena?: boolean;
 }
 
 interface ChildRole {
@@ -142,6 +145,20 @@ const formatNote = (text?: string): string | undefined => {
 	const t = text?.trim();
 	return t ? clip(t, MAX_NOTE_CHARS) : undefined;
 };
+const hasReviewNote = (note?: string): boolean => note === FOREMAN_REVIEW_NOTE || note?.startsWith(`${FOREMAN_REVIEW_NOTE} `) === true;
+const awaitingReview = (card: OrchestrationBoardCard): boolean => card.status === "todo" && Boolean(card.workerId) && hasReviewNote(card.note);
+
+function withReviewNote(note?: string): string {
+	if (!note) return FOREMAN_REVIEW_NOTE;
+	return clip(hasReviewNote(note) ? note : `${FOREMAN_REVIEW_NOTE} ${note}`, MAX_NOTE_CHARS);
+}
+
+function clearReview(card: OrchestrationBoardCard): void {
+	if (!awaitingReview(card)) return;
+	const progress = card.note!.slice(FOREMAN_REVIEW_NOTE.length).trim();
+	if (progress) card.note = progress;
+	else delete card.note;
+}
 const serializedBytes = (sessionId: string, updatedAt: number, cards: OrchestrationBoardCard[]) =>
 	Buffer.byteLength(JSON.stringify({ version: 1, sessionId, updatedAt, cards }), "utf8");
 
@@ -294,6 +311,8 @@ export const isConversationEntry = (entry: SessionEntry): boolean =>
 function childRole(ctx: ExtensionContext): ChildRole | undefined {
 	const link = sessionLink(ctx);
 	if (link?.kind !== "subagent" || !link.agentId || !link.parentSessionId) return undefined;
+	// Keep Foreman Arena candidates (and their descendants) completely isolated from the shared board.
+	if (link.foremanArena === true || link.agentType === "foreman-arena") return undefined;
 	const sessionId = ctx.sessionManager.getSessionId();
 	const parent = link.parentSessionId;
 	const boardId = members.get(sessionId) ?? (boards.has(parent) ? parent : members.get(parent));
@@ -317,15 +336,16 @@ function linkWorkerToCard(
 ): void {
 	const other = cards.find((c) => c.workerId === workerId && c.id !== card.id);
 	if (other) {
+		const review = other.status === "todo" && other.note === FOREMAN_REVIEW_NOTE;
 		const auto =
 			other.createdBy === COORDINATOR &&
 			other.updatedBy === COORDINATOR &&
-			!other.note &&
-			(other.status === "doing" || other.status === "done" || other.status === "failed");
+			(review || (!other.note && (other.status === "doing" || other.status === "done" || other.status === "failed")));
 		if (!auto) throw new Error(`Worker ${workerId} is already on card ${other.id}.`);
 		cards.splice(cards.indexOf(other), 1);
 		if (!card.agent && other.agent) card.agent = other.agent;
-		if (card.status === "todo" && !explicitStatus) card.status = other.status;
+		if (!explicitStatus && (card.status === "todo" || (review && card.status === "doing"))) card.status = other.status;
+		if (review && card.status === "todo") card.note = withReviewNote(card.note);
 	}
 	card.workerId = workerId;
 }
@@ -362,16 +382,18 @@ function coordinatorAction(kernel: OrchestrationKernel, sessionId: string, param
 			let droppedWorkerId: string | undefined;
 			const board = mutate(sessionId, (cards, now) => {
 				const card = findCard(cards, id);
+				if ((status && status !== "todo") || (workerId && workerId !== card.workerId)) clearReview(card);
+				if (status) card.status = status;
 				if (workerId) linkWorkerToCard(cards, card, workerId, status !== undefined);
 				if (params.action === "update" && params.title !== undefined) {
 					const title = formatTitle(params.title);
 					if (!title) throw new Error("A card's title cannot be empty.");
 					card.title = title;
 				}
-				if (status) card.status = status;
 				if (params.note !== undefined) {
 					const note = formatNote(params.note);
-					if (note) card.note = note;
+					if (awaitingReview(card)) card.note = withReviewNote(note);
+					else if (note) card.note = note;
 					else delete card.note;
 				}
 				card.updatedBy = COORDINATOR;
@@ -472,26 +494,29 @@ const optStr = (description: string) => Type.Optional(Type.String({ description 
 const litUnion = <T extends string>(values: readonly T[]) => Type.Union(values.map((v) => Type.Literal(v)));
 const includeSettledParam = Type.Optional(Type.Boolean({ description: "For list: include done, failed, and dropped cards." }));
 
+const coordinatorBoardParameters = Type.Object({
+	action: litUnion(["list", "add", "update", "drop", "prune"] as const),
+	id: optStr("Card id (e.g. c1) for update or drop."),
+	title: optStr("Card title."),
+	status: Type.Optional(litUnion(STATUSES)),
+	note: optStr("Progress or blocker note; empty string clears it."),
+	workerId: optStr("Worker id to link to this card."),
+	includeSettled: includeSettledParam,
+});
+
 const coordinatorBoardTool = (kernel: OrchestrationKernel, isOn: (ctx: ExtensionContext) => boolean) => ({
 	name: TOOL,
 	label: "Swarm Board",
 	description:
-		"Swarm Kanban board shared with workers; workers launched in Swarm mode get cards linked directly by workerId. list shows open cards and settled summary; add creates a card (defaults to todo); update edits title/status/note/workerId; drop cancels a card and stops any linked worker; prune removes settled cards.",
-	parameters: Type.Object({
-		action: litUnion(["list", "add", "update", "drop", "prune"] as const),
-		id: optStr("Card id (e.g. c1) for update or drop."),
-		title: optStr("Card title."),
-		status: Type.Optional(litUnion(STATUSES)),
-		note: optStr("Progress or blocker note; empty string clears it."),
-		workerId: optStr("Worker id to link to this card."),
-		includeSettled: includeSettledParam,
-	}),
+		"Swarm Kanban board shared with workers; workers launched in Swarm or Foreman mode get cards linked directly by workerId. list shows open cards and settled summary; add creates a card (defaults to todo); update edits title/status/note/workerId; drop cancels a card and stops any linked worker; prune removes settled cards.",
+	parameters: coordinatorBoardParameters,
+	prepareArguments: (raw: unknown) => omitBlankOptionals(coordinatorBoardParameters, raw, { keepKeys: ["note"] }),
 	execute: async (_id: string, params: BoardParams, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) => {
 		const role = childRole(ctx);
 		if (role) return childAction(role, params);
 		if (isCoordinator(ctx)) {
 			if (!isOn(ctx)) {
-				throw new Error("Swarm mode is off in this session, so the swarm board is closed. Turn it on with /swarm.");
+				throw new Error("Swarm/Foreman mode is off in this session, so the board is closed. Turn it on with /swarm or /foreman.");
 			}
 			return coordinatorAction(kernel, ctx.sessionManager.getSessionId(), params);
 		}
@@ -499,19 +524,22 @@ const coordinatorBoardTool = (kernel: OrchestrationKernel, isOn: (ctx: Extension
 	},
 });
 
+const childBoardParameters = Type.Object({
+	action: litUnion(["list", "add", "update"] as const),
+	id: optStr("Optional own card id for update."),
+	title: optStr("For add: follow-up card title."),
+	status: Type.Optional(litUnion(["doing", "blocked"] as const)),
+	note: optStr("Progress or blocker reason."),
+	includeSettled: includeSettledParam,
+});
+
 const childBoardTool = {
 	name: TOOL,
 	label: "Swarm Board",
 	description:
 		"Swarm Kanban board shared with your coordinator and peer workers. list shows open cards; update posts progress or marks your own card doing/blocked with a note; add creates a todo card for follow-up work.",
-	parameters: Type.Object({
-		action: litUnion(["list", "add", "update"] as const),
-		id: optStr("Optional own card id for update."),
-		title: optStr("For add: follow-up card title."),
-		status: Type.Optional(litUnion(["doing", "blocked"] as const)),
-		note: optStr("Progress or blocker reason."),
-		includeSettled: includeSettledParam,
-	}),
+	parameters: childBoardParameters,
+	prepareArguments: (raw: unknown) => omitBlankOptionals(childBoardParameters, raw, { keepKeys: ["note"] }),
 	execute: async (_id: string, params: BoardParams, _signal: AbortSignal | undefined, _update: unknown, ctx: ExtensionContext) => {
 		const role = childRole(ctx);
 		if (!role) throw new Error("This child session has no swarm board.");
@@ -551,6 +579,7 @@ function syncChildHook(host: AgentHostContext | undefined = boundHost): void {
 }
 
 function resumeCard(card: OrchestrationBoardCard, now: number): void {
+	clearReview(card);
 	if (card.status === "blocked") delete card.note;
 	card.status = "doing";
 	card.updatedBy = COORDINATOR;
@@ -587,6 +616,8 @@ export function registerSwarmBoard(
 	let persisted: number | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let unsubModes: (() => void) | undefined;
+	/** Keep the review requirement through a mode switch for the lifetime of each Foreman worker run. */
+	const foremanWorkers = new Set<string>();
 
 	const instance: SwarmCoordinatorInstance = {
 		isActive: () => {
@@ -634,9 +665,18 @@ export function registerSwarmBoard(
 		const worker = event.worker;
 		if (worker.kind === "herder" || worker.kind === "council") return;
 		const ctx = current;
-		if (!ctx || sessionId === undefined || event.ownerSessionId !== sessionId || !isOn(ctx)) return;
+		if (!ctx || sessionId === undefined || event.ownerSessionId !== sessionId) return;
+		// Switching off stops new tracking, but a worker already assigned in Foreman still owes coordinator review.
+		if (!isOn(ctx) && !(event.type === "settled" && foremanWorkers.has(worker.id))) return;
+
+		const isForemanWorker = worker.role === "worker" && kernel.host.sessionModes.has(sessionId, "foreman");
 
 		if (event.type === "started") {
+			const existingCard = ownCard(sessionId, worker.id) ?? (worker.cardId ? boards.get(sessionId)?.cards.find((c) => c.id === worker.cardId) : undefined);
+			if (existingCard?.status === "dropped") return;
+			if (isForemanWorker || (existingCard && awaitingReview(existingCard))) {
+				foremanWorkers.add(worker.id);
+			}
 			mutate(sessionId, (cards, now, allocateId) => {
 				if (worker.cardId) {
 					const explicit = cards.find((c) => c.id === worker.cardId);
@@ -674,6 +714,7 @@ export function registerSwarmBoard(
 		}
 
 		if (event.type === "settled") {
+			const needsReview = foremanWorkers.delete(worker.id) || isForemanWorker;
 			const card = boards.get(sessionId)?.cards.find((c) => c.workerId === worker.id);
 			if (!card || TERMINAL.includes(card.status)) return;
 			if (event.result.status === "blocked" || card.status === "blocked") {
@@ -688,9 +729,13 @@ export function registerSwarmBoard(
 				return;
 			}
 			const ok = event.result.status === "done";
+			if (ok && awaitingReview(card)) return;
 			mutate(sessionId, (cards, now) => {
 				const target = findCard(cards, card.id);
-				target.status = ok ? "done" : "failed";
+				const status: OrchestrationBoardCardStatus = !ok ? "failed" : needsReview ? "todo" : "done";
+				if (status === "todo") target.note = withReviewNote(target.note);
+				else clearReview(target);
+				target.status = status;
 				target.updatedBy = COORDINATOR;
 				target.updatedAt = now;
 			});
@@ -710,6 +755,7 @@ export function registerSwarmBoard(
 		const id = ctx.sessionManager.getSessionId();
 		if (sessionId !== undefined && sessionId !== id) {
 			boards.delete(sessionId);
+			foremanWorkers.clear();
 		}
 		sessionId = id;
 		kernel.ensureSession(id);
@@ -776,6 +822,7 @@ export function registerSwarmBoard(
 		invalidateCoordinatorCache(current);
 		current = undefined;
 		sessionId = undefined;
+		foremanWorkers.clear();
 		syncChildHook();
 	});
 }

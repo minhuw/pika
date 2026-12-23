@@ -13,6 +13,7 @@ import { registerAgentsCommand } from "./src/commands.ts";
 import { registerCouncil } from "./src/council/index.ts";
 import { registerHerder } from "./src/herder/index.ts";
 import { getOrchestrationKernel, type OrchestrationKernel } from "./src/kernel.ts";
+import { registerArena } from "./src/swarm/arena.ts";
 import { registerSwarmBoard } from "./src/swarm/board.ts";
 import { registerSwarmCoach } from "./src/swarm/coach.ts";
 import { registerSwarmMode } from "./src/swarm/mode.ts";
@@ -74,7 +75,8 @@ export function createOrchestrationExtension(kernelOverride?: OrchestrationKerne
 			}
 		});
 
-		const isSwarmOn = registerSwarmMode(pi, kernel);
+		const arenaActivity = registerArena(pi, kernel);
+		const isSwarmOn = registerSwarmMode(pi, kernel, arenaActivity);
 		registerSwarmBoard(pi, kernel, isSwarmOn);
 		registerSwarmCoach(pi, kernel, isSwarmOn);
 		registerWorkerTool(pi, kernel, isSwarmOn);

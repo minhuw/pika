@@ -27,7 +27,7 @@ export const LOCK_HEARTBEAT_MS = 30_000;
 export const VERIFIER_DIFF_LINES = 80;
 
 export const DEFAULT_ROLE = "worker";
-export const HERDER_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const HERDER_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const BUILTIN_ROLES = ["worker", "tester", "verifier", "resolver", "curator", "explorer"] as const;
 export const CHECK_TAIL_LINES = 40;
 export const CHECK_ERROR_LINES = 20;
@@ -599,7 +599,15 @@ export function gateFailedError(key: string, failedChecks: readonly string[] = [
 export function normalizeThinkingEffort(effort: string | undefined): ThinkingLevel | undefined {
 	if (!effort) return undefined;
 	const lower = effort.trim().toLowerCase();
-	if (lower === "off" || lower === "minimal" || lower === "low" || lower === "medium" || lower === "high" || lower === "xhigh") {
+	if (
+		lower === "off" ||
+		lower === "minimal" ||
+		lower === "low" ||
+		lower === "medium" ||
+		lower === "high" ||
+		lower === "xhigh" ||
+		lower === "max"
+	) {
 		return lower;
 	}
 	return undefined;

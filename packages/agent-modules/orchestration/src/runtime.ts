@@ -30,8 +30,9 @@ import {
 	type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { AgentHostContext } from "../../host-context.ts";
+import { type AgentHostContext, resolveHostAgentDir } from "../../host-context.ts";
 import { isOrchestrationWorkerActive } from "../../orchestration-contract.ts";
+import { omitBlankOptionals } from "./optional-args.ts";
 import { CompletionOutbox, type OutboxMessage } from "./outbox.ts";
 import { allowedToolsForRole, isCouncilRoleName, loadRoles, readModelOverrides, resolveRole } from "./roles.ts";
 import {
@@ -43,6 +44,7 @@ import {
 	structuredReminder,
 } from "./structured.ts";
 import {
+	type ArenaWorktreeResult,
 	clampUtf8,
 	classifyProviderError,
 	clip,
@@ -66,7 +68,15 @@ import {
 	type WorkerSpawnRequest,
 	type WorkerUsage,
 } from "./types.ts";
-import { acquireWorkerWorktree, type FinalizeWorkerWorktreeOptions, finalizeWorkerWorktree, type WorkerWorktreeLease } from "./worktree.ts";
+import {
+	acquireArenaWorktree,
+	acquireWorkerWorktree,
+	type ArenaWorktreeLease,
+	type FinalizeWorkerWorktreeOptions,
+	finalizeArenaWorktree,
+	finalizeWorkerWorktree,
+	type WorkerWorktreeLease,
+} from "./worktree.ts";
 
 type Model = NonNullable<CreateAgentSessionOptions["model"]>;
 type Settings = ReturnType<SettingsManager["getGlobalSettings"]>;
@@ -118,6 +128,9 @@ export interface WorkerRuntimeOptions {
 		lease: WorkerWorktreeLease,
 		options: FinalizeWorkerWorktreeOptions,
 	) => OrchestrationWorkerWorktree | Promise<OrchestrationWorkerWorktree>;
+	/** Optional custom Arena worktree handlers for deterministic unit testing. */
+	acquireArenaWorktree?: (repoCwd: string, workerId: string, baseSha: string) => ArenaWorktreeLease | Promise<ArenaWorktreeLease>;
+	finalizeArenaWorktree?: (lease: ArenaWorktreeLease) => ArenaWorktreeResult | Promise<ArenaWorktreeResult>;
 }
 
 interface SemaphoreWaiter {
@@ -409,6 +422,7 @@ export class WorkerRuntime {
 	readonly host?: AgentHostContext;
 	private readonly records = new Map<string, WorkerRecord>();
 	private readonly recordsBySession = new Map<string, Set<string>>();
+	private readonly hiddenArenaRecords = new Map<string, WorkerRecord>();
 	private readonly settledOrder = new Set<string>();
 	private readonly retainedSessions = new Map<string, RetainedSessionEntry>();
 	private readonly depthSemaphores = new Map<number, DepthSemaphoreSlot>();
@@ -420,6 +434,8 @@ export class WorkerRuntime {
 		lease: WorkerWorktreeLease,
 		options: FinalizeWorkerWorktreeOptions,
 	) => OrchestrationWorkerWorktree | Promise<OrchestrationWorkerWorktree>;
+	private readonly acquireArenaWorktreeFn: (repoCwd: string, workerId: string, baseSha: string) => ArenaWorktreeLease | Promise<ArenaWorktreeLease>;
+	private readonly finalizeArenaWorktreeFn: (lease: ArenaWorktreeLease) => ArenaWorktreeResult | Promise<ArenaWorktreeResult>;
 	private blockedChecker?: (workerId: string) => boolean;
 	private seq = 0;
 
@@ -433,6 +449,8 @@ export class WorkerRuntime {
 		this.executor = options.executor ?? ((ctx) => this.executePiSession(ctx));
 		this.acquireWorktreeFn = options.acquireWorktree ?? acquireWorkerWorktree;
 		this.finalizeWorktreeFn = options.finalizeWorktree ?? finalizeWorkerWorktree;
+		this.acquireArenaWorktreeFn = options.acquireArenaWorktree ?? acquireArenaWorktree;
+		this.finalizeArenaWorktreeFn = options.finalizeArenaWorktree ?? finalizeArenaWorktree;
 	}
 
 	private tryAcquireSlot(depth: number): boolean {
@@ -729,7 +747,7 @@ export class WorkerRuntime {
 			throw new Error(`Nested worker depth limit exceeded (max depth ${this.maxDepth}).`);
 		}
 
-		const agentDir = request.agentDir ?? getAgentDir();
+		const agentDir = request.agentDir ?? resolveHostAgentDir(this.host) ?? getAgentDir();
 		const roles = loadRoles({ cwd: request.cwd, agentDir });
 		const roleDef = resolveRole(roles, request.role);
 		if (!roleDef) {
@@ -746,7 +764,8 @@ export class WorkerRuntime {
 			(!isCouncilRoleName(roleDef.name) ? overrides[roleDef.name] : undefined) ??
 			(roleDef.model !== "inherit" ? roleDef.model : undefined);
 
-		const workerId = `w-${++this.seq}-${randomUUID().slice(0, 6)}`;
+		const isArena = request.foremanArena !== undefined;
+		const workerId = isArena ? `arena-${++this.seq}-${randomUUID().slice(0, 6)}` : `w-${++this.seq}-${randomUUID().slice(0, 6)}`;
 		const executionId = `exec-${randomUUID().slice(0, 8)}`;
 		const now = Date.now();
 
@@ -776,10 +795,11 @@ export class WorkerRuntime {
 			cwd: request.cwd,
 			agentDir,
 			sessionDir: request.sessionDir,
-			retainSession:
-				request.retainSession ??
-				(!request.ownerSessionFile && !request.sessionDir && (request.kind === "agent" || request.kind === "swarm")),
-			notifyParent: request.notifyParent ?? Boolean(request.background),
+			retainSession: isArena
+				? false
+				: (request.retainSession ??
+					(!request.ownerSessionFile && !request.sessionDir && (request.kind === "agent" || request.kind === "swarm"))),
+			notifyParent: isArena ? false : (request.notifyParent ?? Boolean(request.background)),
 			pendingSteers: [],
 			usage: { input: 0, output: 0 },
 			toolUses: 0,
@@ -788,7 +808,12 @@ export class WorkerRuntime {
 			roleDefinition: roleDef,
 		};
 
-		this.indexRecord(record);
+		// Keep Foreman Arena candidates unlisted so `worker status`, Swarm board, Coach, and snapshots cannot leak identities.
+		if (isArena) {
+			this.hiddenArenaRecords.set(workerId, record);
+		} else {
+			this.indexRecord(record);
+		}
 
 		const normalizedRequest: WorkerSpawnRequest = {
 			...request,
@@ -984,6 +1009,15 @@ export class WorkerRuntime {
 		for (const id of ids) {
 			this.stop(id, "Session shutdown");
 		}
+		for (const [arenaId, arenaRec] of [...this.hiddenArenaRecords.entries()]) {
+			if (arenaRec.ownerSessionId !== ownerSessionId) continue;
+			arenaRec.worker.status = "stopped";
+			arenaRec.abortController?.abort(new Error("Session shutdown"));
+			if (arenaRec.liveSession && typeof arenaRec.liveSession.abort === "function") {
+				void Promise.resolve(arenaRec.liveSession.abort()).catch(() => {});
+			}
+			this.hiddenArenaRecords.delete(arenaId);
+		}
 		const disposals: Promise<void>[] = [];
 		for (const id of ids) {
 			const rec = this.unindexRecord(id);
@@ -1051,10 +1085,15 @@ export class WorkerRuntime {
 
 		let holdsSlot = preAcquiredSlot;
 		let worktreeLease: WorkerWorktreeLease | undefined;
+		let arenaLease: ArenaWorktreeLease | undefined;
 		let effectiveCwd = request.cwd;
+		const isArena = request.foremanArena !== undefined;
+		const emitVisible = (event: WorkerLifecycleEvent) => {
+			if (!isArena) this.emit(event);
+		};
 
 		try {
-			this.emit({
+			emitVisible({
 				type: "started",
 				ownerSessionId: record.ownerSessionId,
 				worker: cloneWorker(record.worker),
@@ -1067,7 +1106,7 @@ export class WorkerRuntime {
 				if (record.worker.status === "queued") {
 					record.worker.status = "running";
 					record.worker.updatedAt = Date.now();
-					this.emit({
+					emitVisible({
 						type: "updated",
 						ownerSessionId: record.ownerSessionId,
 						worker: cloneWorker(record.worker),
@@ -1076,7 +1115,12 @@ export class WorkerRuntime {
 				}
 			}
 
-			if (!resumeInfo && request.isolation === "worktree") {
+			if (!resumeInfo && isArena) {
+				arenaLease = await this.acquireArenaWorktreeFn(request.cwd, record.worker.id, request.foremanArena!.baseSha);
+				effectiveCwd = arenaLease.workPath;
+				record.cwd = effectiveCwd;
+				record.worktreeRepoCwd = request.cwd;
+			} else if (!resumeInfo && request.isolation === "worktree") {
 				worktreeLease = await this.acquireWorktreeFn(request.cwd, record.worker.id);
 				effectiveCwd = worktreeLease.path;
 				record.cwd = effectiveCwd;
@@ -1088,7 +1132,7 @@ export class WorkerRuntime {
 					status: "active",
 				};
 				record.worker.updatedAt = Date.now();
-				this.emit({
+				emitVisible({
 					type: "updated",
 					ownerSessionId: record.ownerSessionId,
 					worker: cloneWorker(record.worker),
@@ -1120,7 +1164,7 @@ export class WorkerRuntime {
 						}
 					}
 					record.worker.updatedAt = Date.now();
-					this.emit({
+					emitVisible({
 						type: "updated",
 						ownerSessionId: record.ownerSessionId,
 						worker: cloneWorker(record.worker),
@@ -1130,7 +1174,7 @@ export class WorkerRuntime {
 				onActiveTool: (toolName) => {
 					record.worker.activeTool = toolName;
 					record.worker.updatedAt = Date.now();
-					this.emit({
+					emitVisible({
 						type: "updated",
 						ownerSessionId: record.ownerSessionId,
 						worker: cloneWorker(record.worker),
@@ -1148,6 +1192,7 @@ export class WorkerRuntime {
 			const wasAborted = execResult.aborted === true || abortController.signal.aborted || record.worker.status === "stopped";
 			const wasBlocked =
 				!wasAborted &&
+				!isArena &&
 				(record.worker.status === "blocked" ||
 					this.blockedChecker?.(record.worker.id) === true ||
 					/^###\s*Status\s*\r?\n\s*BLOCKED\b/im.test(execResult.text));
@@ -1173,7 +1218,7 @@ export class WorkerRuntime {
 			const liveSession = execResult.session ?? record.liveSession;
 			if (liveSession) {
 				const canReopenFromDisk = Boolean(record.worker.sessionFile && existsSync(record.worker.sessionFile));
-				if (record.retainSession && !wasAborted && !canReopenFromDisk) {
+				if (!isArena && record.retainSession && !wasAborted && !canReopenFromDisk) {
 					await this.retainIdleSession(record, liveSession);
 				} else {
 					this.takeRetainedSession(record.worker.id);
@@ -1184,7 +1229,10 @@ export class WorkerRuntime {
 			}
 
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
-			if (worktreeLease) {
+			let arenaWorktreeResult: ArenaWorktreeResult | undefined;
+			if (arenaLease) {
+				arenaWorktreeResult = await this.finalizeArenaWorktreeFn(arenaLease);
+			} else if (worktreeLease) {
 				worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
 					succeeded: finalStatus === "done",
 					proposeOnly: this.host?.proposeOnly,
@@ -1209,9 +1257,14 @@ export class WorkerRuntime {
 				sessionId: record.worker.sessionId,
 				sessionFile: record.worker.sessionFile,
 				...(worktreeResult ? { worktree: worktreeResult } : {}),
+				...(arenaWorktreeResult ? { arenaWorktree: arenaWorktreeResult } : {}),
 			};
 
-			this.settleWorker(record, outcome);
+			if (isArena) {
+				this.hiddenArenaRecords.delete(record.worker.id);
+			} else {
+				this.settleWorker(record, outcome);
+			}
 			return outcome;
 		} catch (error) {
 			const aborted = abortController.signal.aborted || record.worker.status === "stopped";
@@ -1234,7 +1287,14 @@ export class WorkerRuntime {
 			}
 
 			let worktreeResult: OrchestrationWorkerWorktree | undefined;
-			if (worktreeLease) {
+			let arenaWorktreeResult: ArenaWorktreeResult | undefined;
+			if (arenaLease) {
+				try {
+					arenaWorktreeResult = await this.finalizeArenaWorktreeFn(arenaLease);
+				} catch {
+					arenaWorktreeResult = { hasChanges: true, recoveryPath: arenaLease.path, error: errMsg };
+				}
+			} else if (worktreeLease) {
 				try {
 					worktreeResult = await this.finalizeWorktreeFn(worktreeLease, {
 						succeeded: false,
@@ -1263,9 +1323,14 @@ export class WorkerRuntime {
 				sessionId: record.worker.sessionId,
 				sessionFile: record.worker.sessionFile,
 				...(worktreeResult ? { worktree: worktreeResult } : {}),
+				...(arenaWorktreeResult ? { arenaWorktree: arenaWorktreeResult } : {}),
 			};
 
-			this.settleWorker(record, outcome);
+			if (isArena) {
+				this.hiddenArenaRecords.delete(record.worker.id);
+			} else {
+				this.settleWorker(record, outcome);
+			}
 			return outcome;
 		} finally {
 			if (holdsSlot) {
@@ -1275,6 +1340,7 @@ export class WorkerRuntime {
 			if (request.signal) request.signal.removeEventListener("abort", onParentAbort);
 			if (record.abortController === abortController) record.abortController = undefined;
 			if (record.executionId === executionId) record.activePromise = undefined;
+			if (isArena) this.hiddenArenaRecords.delete(record.worker.id);
 		}
 	}
 
@@ -1326,7 +1392,7 @@ export class WorkerRuntime {
 		try {
 			if (!session) {
 				createdFresh = true;
-				const agentDir = request.agentDir ?? getAgentDir();
+				const agentDir = request.agentDir ?? resolveHostAgentDir(this.host) ?? getAgentDir();
 				const hooks: InlineExtension[] = (this.host?.childSessionHooks.list() ?? []).map((h) => ({
 					name: h.name,
 					factory: h.extensionFactory,
@@ -1408,16 +1474,30 @@ export class WorkerRuntime {
 						});
 
 						if (!ctx.resumeSessionFile) {
-							const linkData: WorkerSessionLinkData = request.sessionLink ?? {
-								kind: "subagent",
-								parentSessionId: request.ownerSessionId,
-								...(request.ownerSessionFile ? { parentSessionFile: request.ownerSessionFile } : {}),
-								...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
-								agentId: workerId,
-								agentType: role.name,
-								...(request.description ? { description: request.description } : {}),
-							};
+							const linkData: WorkerSessionLinkData =
+								request.sessionLink ??
+								(request.foremanArena
+									? {
+											kind: "subagent",
+											parentSessionId: request.ownerSessionId,
+											...(request.ownerSessionFile ? { parentSessionFile: request.ownerSessionFile } : {}),
+											...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+											agentType: "foreman-arena",
+											foremanArena: true,
+										}
+									: {
+											kind: "subagent",
+											parentSessionId: request.ownerSessionId,
+											...(request.ownerSessionFile ? { parentSessionFile: request.ownerSessionFile } : {}),
+											...(request.parentToolCallId ? { parentToolCallId: request.parentToolCallId } : {}),
+											agentId: workerId,
+											agentType: role.name,
+											...(request.description ? { description: request.description } : {}),
+										});
 							created.session.sessionManager.appendCustomEntry(SESSION_LINK_TYPE, linkData);
+							if (request.foremanArena && typeof created.session.setSessionName === "function") {
+								created.session.setSessionName("foreman-arena");
+							}
 						}
 
 						return created.session;
@@ -1528,17 +1608,19 @@ export class WorkerRuntime {
 		allowedSubroles: readonly string[],
 	): ToolDefinition {
 		const allowed = new Set(allowedSubroles.map((r) => r.toLowerCase()));
+		const nestedParams = Type.Object({
+			action: Type.Union([Type.Literal("spawn"), Type.Literal("status"), Type.Literal("stop")]),
+			role: Type.Optional(Type.String({ description: `Allowed nested roles: ${[...allowed].join(", ")}` })),
+			prompt: Type.Optional(Type.String({ description: "Task prompt for spawn." })),
+			description: Type.Optional(Type.String({ description: "Short description." })),
+			workerId: Type.Optional(Type.String({ description: "Nested worker ID for status or stop." })),
+		});
 		return defineTool({
 			name: "worker",
 			label: "Worker",
 			description: `Spawn a nested read-only worker (${[...allowed].join(", ")}) for bounded exploration.`,
-			parameters: Type.Object({
-				action: Type.Union([Type.Literal("spawn"), Type.Literal("status"), Type.Literal("stop")]),
-				role: Type.Optional(Type.String({ description: `Allowed nested roles: ${[...allowed].join(", ")}` })),
-				prompt: Type.Optional(Type.String({ description: "Task prompt for spawn." })),
-				description: Type.Optional(Type.String({ description: "Short description." })),
-				workerId: Type.Optional(Type.String({ description: "Nested worker ID for status or stop." })),
-			}),
+			parameters: nestedParams,
+			prepareArguments: (raw: unknown) => omitBlankOptionals(nestedParams, raw),
 			execute: async (toolCallId, params, signal) => {
 				if (params.action === "status") {
 					const list = this.listWorkers(parentRequest.ownerSessionId).filter((w) => w.parentId === parentWorkerId);

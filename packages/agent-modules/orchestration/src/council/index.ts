@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { OrchestrationKernel } from "../kernel.ts";
+import { omitBlankOptionals } from "../optional-args.ts";
 import {
 	COUNCIL_REPORT_MESSAGE_TYPE,
 	errorMessage,
@@ -24,7 +25,7 @@ export interface CouncilMemberSpec {
 	id: CouncilMemberId;
 	role: `council-${CouncilMemberId}`;
 	model: string;
-	thinking: "high" | "xhigh";
+	thinking: "high" | "xhigh" | "max";
 	label: string;
 }
 
@@ -32,7 +33,7 @@ const defineMember = (
 	id: CouncilMemberId,
 	displayName: string,
 	model: string,
-	thinking: "high" | "xhigh",
+	thinking: "high" | "xhigh" | "max",
 ): CouncilMemberSpec => ({
 	id,
 	role: `council-${id}`,
@@ -43,7 +44,7 @@ const defineMember = (
 
 export const COUNCIL_MEMBERS: Record<CouncilMemberId, CouncilMemberSpec> = {
 	caspar: defineMember("caspar", "Caspar", "magpie/gemini-4-carbon", "high"),
-	melchior: defineMember("melchior", "Melchior", "magpie/gpt-6.2-astra", "xhigh"),
+	melchior: defineMember("melchior", "Melchior", "magpie/gpt-6.3-astra", "max"),
 	balthasar: defineMember("balthasar", "Balthasar", "magpie/claude-fable-5-2", "high"),
 };
 
@@ -431,6 +432,7 @@ export function registerCouncil(pi: ExtensionAPI, kernel: OrchestrationKernel): 
 		promptSnippet:
 			"Convene the 3-model read-only technical council asynchronously for 2-round architectural deliberation (returns immediately; report arrives as a follow-up message)",
 		parameters: CouncilParameters,
+		prepareArguments: (raw: unknown) => omitBlankOptionals(CouncilParameters, raw, { dropZeroKeys: ["rounds"] }),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if ((params as Record<string, unknown>).model !== undefined) {
 				throw new Error("Model overrides are not permitted on council; members use pinned council advisor roles.");

@@ -5,7 +5,7 @@ import type { ProposeOnlyPolicyStore } from "../../../host-context.ts";
 import { resolveRole } from "../roles.ts";
 import type { WorkerRuntime } from "../runtime.ts";
 import { checkSchema, validateSchema } from "../structured.ts";
-import { classifyProviderError, type RoleDefinition, type WorkerUsage } from "../types.ts";
+import { classifyProviderError, type RoleDefinition, type ThinkingLevel, WorkerExecutionError, type WorkerUsage } from "../types.ts";
 import { GitError, hasHerderTrailer, RefConflictError, repositoryName, savedProjectName, type Vcs } from "../vcs.ts";
 import {
 	acquireReadOnlyWorktree,
@@ -248,6 +248,12 @@ export interface HerderStepExecutorDeps {
 	onProgress?: () => void;
 	onStepUpdate?: (update: HerderStepUpdate) => void;
 	proposeOnly?: ProposeOnlyPolicyStore;
+	/** Optional host route selector invoked per fresh step attempt (used by Foreman mode for writing steps). */
+	selectWorkerRoute?: (
+		role: RoleDefinition,
+		write: boolean,
+		signal: AbortSignal,
+	) => Promise<{ model: string; thinking?: ThinkingLevel } | undefined>;
 }
 
 export interface LaunchStats {
@@ -543,7 +549,8 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 				return { errorClass: "stopped", message: error instanceof Error ? error.message : String(signal.reason ?? "stopped"), session };
 			}
 			const msg = errorMessage(error);
-			return { errorClass: classifyHerderError(undefined, msg), message: msg, session };
+			const explicitClass = error instanceof WorkerExecutionError ? error.errorClass : undefined;
+			return { errorClass: classifyHerderError(explicitClass, msg), message: msg, session };
 		};
 
 		async function runAttempt(attemptNumber: number): Promise<StepResult | StepFailure> {
@@ -584,7 +591,10 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 					...(phase !== undefined ? { phase } : {}),
 				});
 
-				const thinking = normalizeThinkingEffort(opts.effort);
+				const selectedRoute = deps.selectWorkerRoute
+					? await deps.selectWorkerRoute(role, write, signal)
+					: undefined;
+				const thinking = selectedRoute?.thinking ?? normalizeThinkingEffort(opts.effort);
 				const handle = runtime.spawn({
 					ownerSessionId,
 					ownerSessionFile,
@@ -597,6 +607,7 @@ export function createHerderStepExecutor(deps: HerderStepExecutorDeps): HerderSt
 					sessionDir: store.paths.sessions,
 					background: false,
 					isolation: "inherit",
+					...(selectedRoute?.model !== undefined ? { model: selectedRoute.model } : {}),
 					...(thinking !== undefined ? { thinking } : {}),
 					runId,
 					stepId: key,
@@ -914,10 +925,21 @@ export interface IntegrateDeps {
 	proposeOnly?: ProposeOnlyPolicyStore;
 }
 
+/** A merge commit that passed its checks and is about to become the integration head. */
+export interface IntegrationCandidate {
+	commit: string;
+	from: string;
+	source: string;
+	task?: string;
+	checks: CheckResult[];
+}
+
 export interface IntegrateContext {
 	from?: string;
 	signal?: AbortSignal;
 	onCheck?: (id: string) => void;
+	/** Trusted host approval hook before advancing the integration ref. Rejecting keeps the head unchanged. */
+	beforeAdvance?: (candidate: IntegrationCandidate, signal: AbortSignal) => Promise<void>;
 }
 
 export interface Integrator {
@@ -973,8 +995,9 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 		specs: CheckSpec[],
 		logicalFrom: string,
 		signal: AbortSignal | undefined,
-		onCheck?: (id: string) => void,
+		ctx: Pick<IntegrateContext, "onCheck" | "beforeAdvance">,
 	): Promise<IntegrateResult> {
+		const { onCheck, beforeAdvance } = ctx;
 		const { message, task } = opts;
 		const key = integrationKey(logicalFrom, source, message);
 		const recorded = findIntegration(store.state(), key);
@@ -1022,6 +1045,10 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			return { status: "checks_failed", checks };
 		}
 		signal?.throwIfAborted();
+		if (beforeAdvance) {
+			await beforeAdvance({ commit, from, source, task, checks }, signal ?? new AbortController().signal);
+			signal?.throwIfAborted();
+		}
 		faults.hit("before-ref-advance", key);
 		await vcs.updateRef(ref, commit, from);
 		faults.hit("after-ref-advance", key);
@@ -1056,7 +1083,7 @@ export function createIntegrator(deps: IntegrateDeps): Integrator {
 			if (refused) throw gateFailedError(refused.key, refused.failedChecks, refused.commit, true);
 			const logicalFrom = ctx.from ?? (await realHead());
 			return serializeIntegration(store.paths.dir, () =>
-				integrateLocked(commit, opts, specs, logicalFrom, combineSignals(ctx.signal, deps.signal), ctx.onCheck),
+				integrateLocked(commit, opts, specs, logicalFrom, combineSignals(ctx.signal, deps.signal), ctx),
 			);
 		},
 	};
@@ -1488,6 +1515,7 @@ export interface HerderDagDeps extends HerderStepExecutorDeps {
 	integrator?: Integrator;
 	onStage?: (stage: string) => void;
 	onLaunchStarted?: (launch: number) => void;
+	beforeIntegrateAdvance?: (candidate: IntegrationCandidate, signal: AbortSignal, launch: number) => Promise<void>;
 }
 
 /** Validates step IDs, missing dependencies, and cycles (Kahn topological check). Returns topological order. */
@@ -1744,23 +1772,28 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 			});
 
 			// Optional capped fix loop when a writing step fails its gate checks.
+			// Keep the last real commit as the base of subsequent fix steps even if a fix attempt changes nothing.
 			const maxFix = Math.max(0, step.maxFixAttempts ?? 0);
-			if (result.status === "gate_failed" && result.commit && maxFix > 0 && !signal.aborted) {
+			let lastCommit: string | undefined = result.commit;
+			if (result.status === "gate_failed" && maxFix > 0 && !signal.aborted) {
 				let lastSignature = normalizeGateOutput(result.checks);
 				for (let fixAttempt = 1; fixAttempt <= maxFix; fixAttempt++) {
 					if (signal.aborted) break;
+					const fixBase = lastCommit ?? stepBase;
 					const fixResult = await executor.run(
 						buildFixPrompt(step, result.checks ?? [], fixAttempt),
 						{
 							...opts,
 							id: `fix-${step.id}-${fixAttempt}`,
 							label: `${step.label ?? step.id} (fix ${fixAttempt})`,
-							base: result.commit,
+							base: fixBase,
 						},
-						{ launch, occurrences, base: () => result.commit!, stats, signal },
+						{ launch, occurrences, base: () => fixBase, stats, signal },
 					);
+					if (fixResult.status === "no_changes") break;
 					result = fixResult;
-					if (fixResult.status !== "gate_failed" || !fixResult.commit) break;
+					if (fixResult.commit) lastCommit = fixResult.commit;
+					if (fixResult.status !== "gate_failed") break;
 					const nextSig = normalizeGateOutput(fixResult.checks);
 					if (nextSig && nextSig === lastSignature) break;
 					lastSignature = nextSig;
@@ -1778,11 +1811,16 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 					...(step.task !== undefined ? { task: step.task } : {}),
 					...(step.integrateChecks !== undefined ? { checks: step.integrateChecks } : {}),
 				};
+				const beforeAdvance = deps.beforeIntegrateAdvance
+					? (candidate: IntegrationCandidate, intSignal: AbortSignal) =>
+							deps.beforeIntegrateAdvance!(candidate, intSignal, launch)
+					: undefined;
 				deps.onStage?.(`${step.task ? `${step.task} ` : ""}integrating`);
 				integration = await integrator.integrate(result, intOpts, {
 					from: logicalHead,
 					signal,
 					onCheck: (id) => deps.onStage?.(`${step.task ? `${step.task} ` : ""}integrating · check ${id}`),
+					...(beforeAdvance ? { beforeAdvance } : {}),
 				});
 
 				if (
@@ -1813,6 +1851,7 @@ export async function runHerderDag(deps: HerderDagDeps, request: HerderDagReques
 							from: resolveBase,
 							signal,
 							onCheck: (id) => deps.onStage?.(`${step.task ? `${step.task} ` : ""}integrating · check ${id}`),
+							...(beforeAdvance ? { beforeAdvance } : {}),
 						});
 					}
 				}

@@ -110,6 +110,9 @@ export function createMockPiHarness(options: {
 	confirm?: (title: string, body: string) => Promise<boolean>;
 	editor?: (title: string, initial: string) => Promise<string | undefined>;
 	modelRegistry?: any;
+	model?: { provider: string; id: string };
+	thinkingLevel?: string;
+	signal?: AbortSignal;
 	entries?: SessionEntry[];
 } = {}): MockPiHarness {
 	const sessionId = options.sessionId ?? `sess-${Math.random().toString(36).slice(2, 8)}`;
@@ -130,6 +133,9 @@ export function createMockPiHarness(options: {
 		mode: options.mode ?? "rpc",
 		hasUI: options.hasUI ?? true,
 		modelRegistry: options.modelRegistry,
+		model: options.model,
+		thinkingLevel: options.thinkingLevel,
+		signal: options.signal,
 		isIdle: () => true,
 		hasPendingMessages: () => false,
 		getContextUsage: () => ({ percent: 10 }),
@@ -182,6 +188,7 @@ export function createMockPiHarness(options: {
 		setActiveTools: (next: string[]) => {
 			activeTools = [...next];
 		},
+		getThinkingLevel: () => options.thinkingLevel,
 		events: {
 			on(name: string, fn: (data: unknown) => void) {
 				const list = events.get(name) ?? [];

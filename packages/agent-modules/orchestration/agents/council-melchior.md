@@ -1,10 +1,10 @@
 ---
 name: council-melchior
 display_name: Council (Melchior)
-description: Read-only council advisor pinned to magpie/gpt-6.2-astra for multi-model technical deliberation.
+description: Read-only council advisor pinned to magpie/gpt-6.3-astra for multi-model technical deliberation.
 tools: read, bash, grep, find, ls
-model: magpie/gpt-6.2-astra
-thinking: xhigh
+model: magpie/gpt-6.3-astra
+thinking: max
 model_visible: false
 isolation: off
 ---

@@ -13,15 +13,17 @@ Unified, headless Pika-native orchestration kernel replacing the legacy `subagen
 
 | Tool | Actions / Purpose |
 | --- | --- |
-| `worker` | `spawn \| status \| wait \| steer \| resume \| stop` — run foreground/background workers with optional `isolation: "worktree"` auto-land and `cardId` board linking. |
-| `board` | `list \| add \| update \| drop \| prune` — Swarm Kanban board directly linked to `WorkerRuntime` (`drop` stops linked workers; child workers receive a restricted view allowing `list`, `add` todo, and updating their own card to `doing`/`blocked`). |
-| `herder` | `start \| plan \| launch \| status \| deliver \| abort \| findings` — durable verified coding runs with goal approval (`StructuredUiBridge` or propose-only policy), DAG step execution on `WorkerRuntime`, check & verifier gates, atomic delivery/rollback, and audit findings picker. |
-| `council` | Opt-in (`optionalModules: ["council"]` or `PIKA_OPTIONAL_MODULES=council`) two-round blinded deliberation across three pinned read-only advisors running directly on `WorkerRuntime`. |
+| `worker` | `spawn \| status \| wait \| steer \| resume \| stop` — run foreground/background workers with optional `isolation: "worktree"` auto-land, `cardId` board linking, and Foreman `worker_slot` selection. |
+| `board` | `list \| add \| update \| drop \| prune` — Swarm/Foreman Kanban board directly linked to `WorkerRuntime` (`drop` stops linked workers; Foreman worker completions stay open as `todo` awaiting coordinator review; child workers receive a restricted view; Arena candidates are excluded). |
+| `foreman_arena` / `foreman_verdict` | Headless Blind Arena tools active while Foreman Arena is enabled: parallel quota-paired coding runs in pinned isolated worktrees, redacted A/B previews, blind verdict & adoption recording (`foreman-arena` v1 session entries). |
+| `herder` | `start \| plan \| launch \| integrate \| review \| status \| deliver \| abort \| findings` — durable verified coding runs with goal approval (`StructuredUiBridge` or propose-only policy), DAG step execution on `WorkerRuntime` (with Foreman worker routing & paused main-agent integration review), check & verifier gates, atomic delivery/rollback, and audit findings picker. |
+| `council` | Opt-in (`optionalModules: ["council"]` or `PIKA_OPTIONAL_MODULES=council`) two-round blinded deliberation across three pinned read-only advisors (`caspar` on `magpie/gemini-4-carbon` high, `melchior` on `magpie/gpt-6.3-astra` max, `balthasar` on `magpie/claude-fable-5-2` high) running directly on `WorkerRuntime`. |
 
 ## Slash Commands
 
 - `/agents [list | status | model [role [model|reset]]]` — inspect roles, session worker status, and per-role model overrides.
 - `/swarm [on | off | status | board [clear] | default [on | off]]` — toggle prompt-cache-safe Swarm mode, inspect or prune the board, or set the new-session default.
+- `/foreman [on | off | status | board [clear] | arena [on|off|status] | concurrency [N] | <provider/model> ... [thinking]]` — toggle headless Foreman mode with an approved worker pool (remembered in `<agentDir>/foreman.json`), Blind Arena enabled by default, and mandatory coordinator/main-agent review gates.
 - `/herder [<goal> | status | resume | deliver | abort | clean | help]` — start or manage a durable, verified Herder run.
 - `/herder-improve` — read-only repository audit for prioritized improvements feeding into a Herder run.
 - `/herder-simplify` — read-only repository audit for complexity reduction feeding into a Herder run.

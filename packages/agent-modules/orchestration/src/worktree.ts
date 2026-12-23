@@ -6,10 +6,10 @@
  * 2. Isolated Agent / Swarm worker worktrees (`workers/<workerId>` on branch `pika/worker/<workerId>`)
  *    with conflict-free auto-land into the main worktree and safe conflict/dirty preservation.
  */
-import { access, readdir, writeFile } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { access, readdir, realpath, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ProposeOnlyPolicyStore } from "../../host-context.ts";
-import type { OrchestrationWorkerWorktree } from "./types.ts";
+import type { ArenaWorktreeResult, OrchestrationWorkerWorktree } from "./types.ts";
 import { HERDER_DIR, openVcs, type Vcs } from "./vcs.ts";
 
 export const POOL_SLOT = /^(?:ro-[0-9a-f]{12,64}|rw-\d+)$/;
@@ -477,4 +477,112 @@ export async function finalizeWorkerWorktree(
 		status: "merged",
 		...(diffStat ? { diffStat } : {}),
 	};
+}
+
+// ---------------------------------------------------------------------------
+// 3. Foreman Arena Pinned Isolated Worktrees (never auto-landed)
+
+export interface ArenaWorktreeLease {
+	readonly vcs: Vcs;
+	readonly path: string;
+	readonly workPath: string;
+	readonly branch: string;
+	readonly baseSha: string;
+	readonly workerId: string;
+}
+
+export function arenaWorktreeBranch(workerId: string): string {
+	const safe = workerId.replace(WORKER_ID_SAFE_RE, "-").slice(0, 64) || "arena";
+	return `pika/arena/${safe}`;
+}
+
+/**
+ * Acquires a detached Arena worktree pinned to exact `baseSha` under `<git-common-dir>/herder/worktrees/arena/`,
+ * preserving subdirectory scoping inside the copy and verifying HEAD matches `baseSha`.
+ */
+export async function acquireArenaWorktree(repoCwd: string, workerId: string, baseSha: string): Promise<ArenaWorktreeLease> {
+	const vcs = await openVcs(repoCwd);
+	const currentHead = await vcs.head();
+	if (currentHead.toLowerCase() !== baseSha.toLowerCase()) {
+		throw new Error("Foreman Arena baseSha no longer matches Git HEAD.");
+	}
+	const topReal = await realpath(vcs.topLevel());
+	const cwdReal = await realpath(repoCwd);
+	const subdir = relative(topReal, cwdReal);
+	if (isAbsolute(subdir) || subdir === ".." || subdir.startsWith(`..${sep}`)) {
+		throw new Error("Foreman Arena requires a working directory inside the pinned repository.");
+	}
+	const safe = workerId.replace(WORKER_ID_SAFE_RE, "-").slice(0, 64) || "arena";
+	const branch = arenaWorktreeBranch(workerId);
+	const targetPath = join(herderWorktreesRoot(vcs.commonDir()), "arena", safe);
+	if (await pathExists(targetPath)) await safeRemove(vcs, targetPath);
+	await vcs.addWorktree(targetPath, baseSha);
+
+	const workPath = subdir ? join(targetPath, subdir) : targetPath;
+	try {
+		const wtRoot = await realpath(targetPath);
+		const wtWorkReal = await realpath(workPath);
+		const wtHead = await vcs.worktreeHead(targetPath);
+		if (relative(wtRoot, wtWorkReal) !== subdir || wtHead.toLowerCase() !== baseSha.toLowerCase()) {
+			throw new Error("Foreman Arena worktree does not match the pinned checkout.");
+		}
+	} catch (error) {
+		await safeRemove(vcs, targetPath);
+		throw error;
+	}
+	return { vcs, path: targetPath, workPath, branch, baseSha: baseSha.toLowerCase(), workerId };
+}
+
+/**
+ * Finalizes an Arena candidate worktree WITHOUT touching the user's main checkout:
+ * - Snapshots uncommitted/untracked changes on top of worktree HEAD.
+ * - Verifies `baseSha` is an ancestor of the resulting commit.
+ * - No tree change -> removes worktree and leaves no branch (`hasChanges: false`).
+ * - Has changes -> writes `refs/heads/<branch>` pointing to the commit, verifies it, and removes the temporary worktree directory.
+ */
+export async function finalizeArenaWorktree(lease: ArenaWorktreeLease): Promise<ArenaWorktreeResult> {
+	const { vcs, path: targetPath, branch, baseSha, workerId } = lease;
+	if (!(await pathExists(targetPath))) {
+		return { hasChanges: true, recoveryPath: targetPath, error: "Pinned worktree disappeared." };
+	}
+
+	try {
+		const headBefore = await vcs.worktreeHead(targetPath);
+		const dirty = !(await vcs.isClean(targetPath));
+		let tip = headBefore;
+		if (dirty) {
+			const snap = await vcs.snapshot(targetPath, `arena(${workerId}): capture candidate changes`);
+			if (snap) tip = snap;
+		}
+		// Ensure tip descends from baseSha (revList base..tip or tip === baseSha).
+		if (tip.toLowerCase() !== baseSha.toLowerCase()) {
+			const merged = await vcs.revList(`${baseSha}..${tip}`);
+			if (merged.length === 0) {
+				return { hasChanges: true, recoveryPath: targetPath, error: "Candidate commit does not descend from Arena base." };
+			}
+		}
+		const [baseTree, tipTree] = await Promise.all([vcs.treeOf(baseSha), vcs.treeOf(tip)]);
+		if (baseTree === tipTree) {
+			await safeRemove(vcs, targetPath);
+			return { hasChanges: false };
+		}
+
+		let branchName = branch;
+		if ((await vcs.readRef(`refs/heads/${branchName}`)) !== null) {
+			branchName = `${branch}-${Date.now()}`;
+		}
+		await vcs.updateRef(`refs/heads/${branchName}`, tip, null);
+		const verified = await vcs.readRef(`refs/heads/${branchName}`);
+		if (verified?.toLowerCase() !== tip.toLowerCase()) {
+			return { hasChanges: true, recoveryPath: targetPath, error: `Branch ${branchName} did not resolve to candidate commit.` };
+		}
+		await safeRemove(vcs, targetPath);
+		return { hasChanges: true, branch: branchName, commit: tip };
+	} catch (error) {
+		return {
+			hasChanges: true,
+			recoveryPath: targetPath,
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
 }

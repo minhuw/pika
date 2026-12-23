@@ -3,7 +3,7 @@
  *
  * Single source of truth connecting WorkerRuntime, Swarm, Herder, Council, and the Pika Host Bridge.
  */
-import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
+import { type AgentHostContext, createAgentHostContext, type ForemanPool, getHostForemanPools } from "../../host-context.ts";
 import {
 	createEmptyOrchestrationSnapshot,
 	isOrchestrationWorkerActive,
@@ -460,6 +460,7 @@ export class OrchestrationKernel {
 	private readonly snapshotThrottleMs: number;
 	private readonly sessions = new Map<string, SessionState>();
 	private readonly listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
+	private readonly foremanListeners = new Set<(sessionId: string, pool: ForemanPool | undefined) => void>();
 	private disposeActiveDescendants?: () => void;
 	private totalActiveCount = 0;
 	private lastActiveTotal = 0;
@@ -505,10 +506,43 @@ export class OrchestrationKernel {
 		}
 		this.sessions.clear();
 		this.listeners.clear();
+		this.foremanListeners.clear();
+		getHostForemanPools(this.host).clear();
 		this.totalActiveCount = 0;
 		this.lastActiveTotal = 0;
 		this.registerHostIntegrations();
 		this.host.activeDescendants.notify();
+	}
+
+	getForemanPool(sessionId: string): ForemanPool | undefined {
+		return getHostForemanPools(this.host).get(sessionId);
+	}
+
+	setForemanPool(sessionId: string, pool: ForemanPool | undefined): void {
+		const pools = getHostForemanPools(this.host);
+		const prev = pools.get(sessionId);
+		if (pool) {
+			pools.set(sessionId, pool);
+		} else {
+			pools.delete(sessionId);
+		}
+		this.host.sessionModes.set(sessionId, "foreman", Boolean(pool));
+		if (prev !== pool) {
+			for (const listener of [...this.foremanListeners]) {
+				try {
+					listener(sessionId, pool);
+				} catch {
+					// Listener failures never break Foreman mode updates.
+				}
+			}
+		}
+	}
+
+	subscribeForeman(listener: (sessionId: string, pool: ForemanPool | undefined) => void): () => void {
+		this.foremanListeners.add(listener);
+		return () => {
+			this.foremanListeners.delete(listener);
+		};
 	}
 
 	private adjustRefCount(map: Map<string, number>, key: string | undefined, delta: number): void {
@@ -597,6 +631,7 @@ export class OrchestrationKernel {
 			this.totalActiveCount = Math.max(0, this.totalActiveCount - state.activeCount);
 			this.sessions.delete(sessionId);
 		}
+		this.setForemanPool(sessionId, undefined);
 		this.syncActiveDescendants();
 	}
 

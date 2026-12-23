@@ -374,26 +374,35 @@ function parseChecks(lines: Line[], problems: string[]): { checks: CheckSpec[]; 
 	return { checks, declared };
 }
 
-function splitRow(text: string): string[] {
-	const cells: string[] = [];
+/** Splits a Markdown table row on unescaped pipes outside balanced backtick code spans; `\|` becomes a literal pipe inside a cell. */
+export function splitTableRow(text: string): string[] {
 	const row = text.trim();
-	let cell = "";
-	for (let i = 0; i < row.length; i++) {
-		if (row[i] === "\\" && row[i + 1] === "|") {
-			cell += "|";
-			i++;
-		} else if (row[i] === "|") {
-			cells.push(cell);
-			cell = "";
-		} else {
-			cell += row[i];
+	// A backtick run can open a span only if another run of exactly that length can close it.
+	const lastRun = new Map<string, number>();
+	for (const run of row.matchAll(/`+/g)) lastRun.set(run[0], run.index);
+
+	const cells: string[] = [];
+	let delimiter = "";
+	let start = 0;
+	for (const match of row.matchAll(/`+|\|/g)) {
+		const token = match[0];
+		if (token === "|") {
+			if (delimiter || row[match.index - 1] === "\\") continue;
+			cells.push(row.slice(start, match.index));
+			start = match.index + 1;
+		} else if (token === delimiter) {
+			delimiter = "";
+		} else if (!delimiter && lastRun.get(token) !== match.index) {
+			delimiter = token;
 		}
 	}
-	cells.push(cell);
+	cells.push(row.slice(start));
 	if (row.startsWith("|")) cells.shift();
 	if (row.endsWith("|") && !row.endsWith("\\|")) cells.pop();
-	return cells.map((v) => v.trim());
+	return cells.map((value) => value.trim().replaceAll("\\|", "|"));
 }
+
+const splitRow = splitTableRow;
 
 function parseBudget(lines: Line[], problems: string[]): Goal["budget"] {
 	const budget: Goal["budget"] = {};

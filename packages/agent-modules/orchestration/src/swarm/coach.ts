@@ -16,8 +16,10 @@ export const COACH = {
 const ENTRY = "swarm-coach";
 const COORDINATOR = "coordinator";
 
-export const contextText = (percent: number) =>
-	`Swarm mode: your context is ${percent}% full. Delegate the remaining investigation and implementation to background workers and keep only their summaries.`;
+export const contextText = (percent: number, foreman = false) =>
+	foreman
+		? `Foreman mode: your context is ${percent}% full. Give background workers small tasks with explicit file boundaries and acceptance checks. Review each diff and run the relevant checks yourself before marking the card done on board. Allow one targeted retry, then take over.`
+		: `Swarm mode: your context is ${percent}% full. Delegate the remaining investigation and implementation to background workers and keep only their summaries.`;
 
 interface StalledWorker {
 	workerId: string;
@@ -48,7 +50,7 @@ export interface CoachOptions {
 	now?: () => number;
 }
 
-export const stallText = (workers: readonly StalledWorker[]) => {
+export const stallText = (workers: readonly StalledWorker[], foreman = false) => {
 	const hasTool = (w: StalledWorker) => Boolean(w.activeTool);
 	const anyActive = workers.some(hasTool);
 	const allActive = workers.every(hasTool);
@@ -65,23 +67,23 @@ export const stallText = (workers: readonly StalledWorker[]) => {
 		: allActive
 			? "been stuck in a tool call with no activity for a while"
 			: "stalled with no activity for a while";
-	return (
-		`Swarm mode: ${subject} ${reason}: ${list}. ` +
-		'Inspect with `worker` (action "status", verbose: true), redirect with action "steer", or drop its card on `board` to stop and relaunch it.'
-	);
+	const action = foreman
+		? 'Inspect progress with `worker` (action "status", verbose: true). Review partial changes yourself. Use action "steer" for one targeted retry. If the worker stalls again, drop its card on `board` to stop it and take over.'
+		: 'Inspect with `worker` (action "status", verbose: true), redirect with action "steer", or drop its card on `board` to stop and relaunch it.';
+	return `${foreman ? "Foreman" : "Swarm"} mode: ${subject} ${reason}: ${list}. ${action}`;
 };
 
-export const blockedText = (cards: readonly BlockedCard[]) => {
+export const blockedText = (cards: readonly BlockedCard[], foreman = false) => {
 	const list = cards
 		.map(({ id, title, agent, workerId, note }) => {
 			const who = [agent, workerId].filter(Boolean).join(" ");
 			return `${id} (${who ? `${who}, ` : ""}"${title}")${note ? `: ${note}` : ""}`;
 		})
 		.join("; ");
-	return (
-		`Swarm mode: ${cards.length === 1 ? "a worker marked a board card" : `${cards.length} board cards were marked`} blocked: ${list}. ` +
-		'Inspect the blocker, steer the worker with `worker` (action "steer"), or take over the card.'
-	);
+	const action = foreman
+		? "Inspect the blocker yourself. Allow one targeted retry with a clear acceptance check, then take over if still blocked. Review the changes before marking the card done."
+		: 'Inspect the blocker, steer the worker with `worker` (action "steer"), or take over the card.';
+	return `${foreman ? "Foreman" : "Swarm"} mode: ${cards.length === 1 ? "a worker marked a board card" : `${cards.length} board cards were marked`} blocked: ${list}. ${action}`;
 };
 
 export function registerSwarmCoach(
@@ -109,6 +111,10 @@ export function registerSwarmCoach(
 		} catch {
 			return undefined;
 		}
+	};
+	const isForeman = (ctx: ExtensionContext): boolean => {
+		const sid = sessionIdOf(ctx);
+		return sid !== undefined && kernel.host.sessionModes.has(sid, "foreman");
 	};
 	const isActive = (ctx: ExtensionContext): boolean => {
 		try {
@@ -153,7 +159,7 @@ export function registerSwarmCoach(
 		const newlyBlocked = board.cards.filter(
 			(c) => c.status === "blocked" && c.updatedBy !== COORDINATOR && reportedBlocked.get(c.id) !== (c.note ?? ""),
 		);
-		if (newlyBlocked.length > 0 && sendSteer(blockedText(newlyBlocked), true)) {
+		if (newlyBlocked.length > 0 && sendSteer(blockedText(newlyBlocked, isForeman(ctx)), true)) {
 			for (const c of newlyBlocked) reportedBlocked.set(c.id, c.note ?? "");
 		}
 	}
@@ -174,7 +180,7 @@ export function registerSwarmCoach(
 			idleMs: at - lastActivityAt,
 			...(worker.activeTool ? { activeTool: worker.activeTool } : {}),
 		}));
-		if (stalled.length > 0 && sendSteer(stallText(stalled), true)) {
+		if (stalled.length > 0 && sendSteer(stallText(stalled, isForeman(ctx)), true)) {
 			for (const item of marked) item.reported = true;
 		}
 	}
@@ -227,6 +233,6 @@ export function registerSwarmCoach(
 		const percent = ctx.getContextUsage()?.percent;
 		if (percent == null || percent < COACH.contextShare || !isOn(ctx)) return;
 		nudged = true;
-		sendSteer(contextText(Math.floor(percent)));
+		sendSteer(contextText(Math.floor(percent), isForeman(ctx)));
 	});
 }

@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { createLockFile, type LockFile, readLockFile, removeLockFile, replaceLockFile } from "./lock-file.ts";
 import {
 	type CheckCompletedEvent,
 	type CheckResult,
@@ -149,8 +150,7 @@ export interface LockOptions {
 	hook?: LockHook;
 }
 
-const isMissing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-const isExist = (error: unknown) => (error as NodeJS.ErrnoException).code === "EEXIST";
+const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 const serializeLock = (info: LockInfo) => `${JSON.stringify(info)}\n`;
 const ownsLock = (current: LockInfo | null, info: LockInfo) =>
 	current?.sessionId === info.sessionId && current.startedAt === info.startedAt && current.pid === info.pid && current.host === info.host;
@@ -172,27 +172,10 @@ function parseLock(text: string): LockInfo | null {
 	return null;
 }
 
-function readLockText(path: string): string | undefined {
-	try {
-		return readFileSync(path, "utf8");
-	} catch (error) {
-		if (isMissing(error)) return undefined;
-		throw error;
-	}
-}
-
-function readRawLock(path: string): { text: string; info: LockInfo | null; mtimeMs: number } | undefined {
-	const text = readLockText(path);
-	if (text === undefined) return undefined;
-	try {
-		return { text, info: parseLock(text), mtimeMs: statSync(path).mtimeMs };
-	} catch (error) {
-		if (isMissing(error)) return undefined;
-		throw error;
-	}
-}
-
-export const readLock = (path: string): LockInfo | null => readRawLock(path)?.info ?? null;
+export const readLock = (path: string): LockInfo | null => {
+	const lock = readLockFile(path);
+	return lock ? parseLock(lock.raw) : null;
+};
 
 export const isStale = (info: LockInfo, now: Date, staleMs = LOCK_STALE_MS): boolean =>
 	!(now.getTime() - Date.parse(info.heartbeatAt) <= staleMs);
@@ -207,176 +190,50 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
-function createLockFile(path: string, info: LockInfo): boolean {
-	try {
-		writeFileSynced(path, serializeLock(info), "wx");
-	} catch (error) {
-		if (isExist(error)) return false;
-		throw error;
-	}
-	syncDir(dirname(path));
-	return true;
+const writeLockContent = (path: string, text: string) => writeFileSynced(path, text, "wx");
+
+function createLock(path: string, info: LockInfo): boolean {
+	const created = createLockFile(path, serializeLock(info), writeLockContent);
+	if (created) syncDir(dirname(path));
+	return created;
 }
 
-function restoreLock(aside: string, path: string): void {
-	try {
-		linkSync(aside, path);
-	} catch (error) {
-		if (!isExist(error)) throw error;
-	}
-	rmSync(aside, { force: true });
-	syncDir(dirname(path));
+function replaceLock(path: string, current: LockFile, next: LockInfo, claimed?: () => void): boolean {
+	const replaced = replaceLockFile(path, current, serializeLock(next), { write: writeLockContent, claimed });
+	if (replaced) syncDir(dirname(path));
+	return replaced;
 }
 
-function takeAsideLock(path: string, matches: (text: string | undefined) => boolean): string | null {
-	const aside = siblingPath(path, "aside");
-	try {
-		renameSync(path, aside);
-	} catch (error) {
-		if (isMissing(error)) return null;
-		throw error;
-	}
-	if (!matches(readLockText(aside))) {
-		restoreLock(aside, path);
-		return null;
-	}
-	return aside;
-}
-
-function removeLockIf(path: string, matches: (text: string | undefined) => boolean): boolean {
-	const aside = takeAsideLock(path, matches);
-	if (!aside) return false;
-	rmSync(aside, { force: true });
-	syncDir(dirname(path));
-	return true;
-}
-
-function replaceLock(path: string, expected: string, next: LockInfo, hook?: LockHook): boolean {
-	const temp = siblingPath(path, "tmp");
-	let aside: string | null = null;
-	writeFileSynced(temp, serializeLock(next), "wx");
-	try {
-		hook?.("replace");
-		aside = takeAsideLock(path, (text) => text === expected);
-		if (!aside) return false;
-		hook?.("install");
-		try {
-			linkSync(temp, path);
-		} catch (error) {
-			if (isExist(error)) return false;
-			restoreLock(aside, path);
-			throw error;
-		}
-		return true;
-	} finally {
-		rmSync(temp, { force: true });
-		if (aside) rmSync(aside, { force: true });
-		syncDir(dirname(path));
-	}
-}
-
-async function readLockTextAsync(path: string): Promise<string | undefined> {
-	try {
-		return await fsp.readFile(path, "utf8");
-	} catch (error) {
-		if (isMissing(error)) return undefined;
-		throw error;
-	}
-}
-
-async function restoreLockAsync(aside: string, path: string): Promise<void> {
-	try {
-		await fsp.link(aside, path);
-	} catch (error) {
-		if (!isExist(error)) throw error;
-	}
-	await fsp.rm(aside, { force: true });
-}
-
-async function takeAsideLockAsync(path: string, matches: (text: string | undefined) => boolean): Promise<string | null> {
-	const aside = siblingPath(path, "aside");
-	try {
-		await fsp.rename(path, aside);
-	} catch (error) {
-		if (isMissing(error)) return null;
-		throw error;
-	}
-	if (!matches(await readLockTextAsync(aside))) {
-		await restoreLockAsync(aside, path);
-		return null;
-	}
-	return aside;
-}
-
-async function replaceLockAsync(path: string, expected: string, next: LockInfo, hook?: LockHook): Promise<boolean> {
-	const temp = siblingPath(path, "tmp");
-	let aside: string | null = null;
-	let handle: fsp.FileHandle | undefined;
-	try {
-		handle = await fsp.open(temp, "wx", 0o644);
-		await handle.writeFile(serializeLock(next));
-		await handle.sync();
-		await handle.close();
-		handle = undefined;
-	} catch (error) {
-		if (handle) await handle.close().catch(() => {});
-		await fsp.rm(temp, { force: true }).catch(() => {});
-		throw error;
-	}
-	try {
-		hook?.("replace");
-		aside = await takeAsideLockAsync(path, (text) => text === expected);
-		if (!aside) return false;
-		hook?.("install");
-		try {
-			await fsp.link(temp, path);
-		} catch (error) {
-			if (isExist(error)) return false;
-			await restoreLockAsync(aside, path);
-			throw error;
-		}
-		return true;
-	} finally {
-		await fsp.rm(temp, { force: true }).catch(() => {});
-		if (aside) await fsp.rm(aside, { force: true }).catch(() => {});
-	}
-}
-
-function lockLostError(path: string): Error {
+function lockLostError(path: string, info: LockInfo): Error {
 	const current = readLock(path);
-	return new Error(`run lock lost${current ? ` to session ${current.sessionId} (pid ${current.pid} on ${current.host})` : ""}`);
-}
-
-async function lockLostErrorAsync(path: string): Promise<Error> {
-	const text = await readLockTextAsync(path);
-	const current = text !== undefined ? parseLock(text) : null;
-	return new Error(`run lock lost${current ? ` to session ${current.sessionId} (pid ${current.pid} on ${current.host})` : ""}`);
+	return new Error(
+		`run lock lost${current && !ownsLock(current, info) ? ` to session ${current.sessionId} (pid ${current.pid} on ${current.host})` : ""}`,
+	);
 }
 
 function createLockHandle(path: string, initial: LockInfo, now: () => Date, hook?: LockHook): RunLock {
 	let info = initial;
+	const doHeartbeat = () => {
+		const current = readLockFile(path);
+		if (!current || !ownsLock(parseLock(current.raw), info)) throw lockLostError(path, info);
+		const next = { ...info, heartbeatAt: now().toISOString() };
+		hook?.("replace");
+		if (!replaceLock(path, current, next, () => hook?.("install"))) throw lockLostError(path, info);
+		info = next;
+	};
 	return {
 		get info() {
 			return info;
 		},
-		heartbeat() {
-			const text = readLockText(path);
-			if (text === undefined || !ownsLock(parseLock(text), info)) throw lockLostError(path);
-			const next = { ...info, heartbeatAt: now().toISOString() };
-			if (!replaceLock(path, text, next, hook)) throw lockLostError(path);
-			info = next;
-		},
-		async heartbeatAsync() {
-			const text = await readLockTextAsync(path);
-			if (text === undefined || !ownsLock(parseLock(text), info)) throw await lockLostErrorAsync(path);
-			const next = { ...info, heartbeatAt: now().toISOString() };
-			if (!(await replaceLockAsync(path, text, next, hook))) throw await lockLostErrorAsync(path);
-			info = next;
+		heartbeat: doHeartbeat,
+		heartbeatAsync() {
+			return Promise.resolve().then(doHeartbeat);
 		},
 		release() {
-			if (!ownsLock(readLock(path), info)) return;
+			const current = readLockFile(path);
+			if (!current || !ownsLock(parseLock(current.raw), info)) return;
 			hook?.("release");
-			removeLockIf(path, (text) => text !== undefined && ownsLock(parseLock(text), info));
+			if (removeLockFile(path, current, { write: writeLockContent })) syncDir(dirname(path));
 		},
 	};
 }
@@ -392,14 +249,16 @@ export function acquireLock(path: string, sessionId: string, options: LockOption
 	};
 	mkdirSync(dirname(path), { recursive: true });
 	for (let attempt = 0; attempt < 5; attempt++) {
+		if (attempt > 0) Atomics.wait(SLEEP, 0, 0, attempt * 20);
 		const info = make();
-		if (createLockFile(path, info)) return createLockHandle(path, info, now, hook);
-		const current = readRawLock(path);
+		if (createLock(path, info)) return createLockHandle(path, info, now, hook);
+		const current = readLockFile(path);
 		if (!current) continue;
-		const holder = current.info;
+		const holder = parseLock(current.raw);
 		if (holder?.sessionId === sessionId && holder.pid === process.pid && holder.host === host) {
 			const refreshed = make(holder.startedAt);
-			if (replaceLock(path, current.text, refreshed, hook)) return createLockHandle(path, refreshed, now, hook);
+			hook?.("replace");
+			if (replaceLock(path, current, refreshed, () => hook?.("install"))) return createLockHandle(path, refreshed, now, hook);
 			continue;
 		}
 		if (
@@ -415,11 +274,9 @@ export function acquireLock(path: string, sessionId: string, options: LockOption
 			);
 		}
 		hook?.("takeover");
-		if (!removeLockIf(path, (text) => text === current.text)) continue;
-		hook?.("create");
-		if (createLockFile(path, info)) return createLockHandle(path, info, now, hook);
+		if (replaceLock(path, current, info, () => hook?.("create"))) return createLockHandle(path, info, now, hook);
 	}
-	throw new Error(`could not acquire run lock ${path}`);
+	throw new Error(`could not acquire run lock ${path}: another session is changing it; if none is, delete ${path}.*.claim`);
 }
 
 // ---------------------------------------------------------------------------

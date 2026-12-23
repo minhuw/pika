@@ -37,7 +37,7 @@ export const HERDER_LAUNCH_MESSAGE_TYPE = "herder:launch";
 export const HERDER_RUN_EVENT = "herder:run";
 export const COUNCIL_REPORT_MESSAGE_TYPE = "council-report";
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export interface RoleDefinition {
@@ -82,6 +82,7 @@ export interface WorkerSessionLinkData {
 	agentId?: string;
 	agentType: string;
 	description?: string;
+	foremanArena?: boolean;
 	herder?: {
 		runId: string;
 		stepKey: string;
@@ -92,6 +93,19 @@ export interface WorkerSessionLinkData {
 		launch?: number;
 		repo: string;
 	};
+}
+
+export interface ForemanArenaSpawnOptions {
+	baseSha: string;
+	matchId: string;
+}
+
+export interface ArenaWorktreeResult {
+	hasChanges: boolean;
+	branch?: string;
+	commit?: string;
+	recoveryPath?: string;
+	error?: string;
 }
 
 export interface WorkerSpawnRequest {
@@ -122,6 +136,8 @@ export interface WorkerSpawnRequest {
 	stallMs?: number;
 	signal?: AbortSignal;
 	sessionLink?: WorkerSessionLinkData;
+	/** Internal Foreman Arena spawn config: detached worktree pinned to exact baseSha, hidden from parent listings/board. */
+	foremanArena?: ForemanArenaSpawnOptions;
 	/** Inherited Pi context used to resolve models/runtime/settings when executing real sessions. */
 	parentCtx?: ExtensionContext;
 	modelRuntime?: ModelRuntime;
@@ -144,6 +160,7 @@ export interface WorkerExecutionResult {
 	sessionId?: string;
 	sessionFile?: string;
 	worktree?: OrchestrationWorkerWorktree;
+	arenaWorktree?: ArenaWorktreeResult;
 }
 
 export interface WorkerHandle {

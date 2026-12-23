@@ -13,12 +13,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isOrchestrationWorkerActive, type OrchestrationHerderStopScope } from "../../../orchestration-contract.ts";
+import { resolveHostAgentDir } from "../../../host-context.ts";
 import type { OrchestrationKernel } from "../kernel.ts";
-import { loadRoles } from "../roles.ts";
+import { omitBlankOptionals } from "../optional-args.ts";
+import { loadRoles, resolveRole } from "../roles.ts";
 import { HERDER_LAUNCH_MESSAGE_TYPE, HERDER_RUN_EVENT, type OrchestrationHerderRun, type OrchestrationHerderStep } from "../types.ts";
 import { openVcs, repositoryName, savedProjectName, type Vcs } from "../vcs.ts";
 import { releaseRunPoolWorktrees, worktreePath } from "../worktree.ts";
-import { appendConvergence, GoalError, goalDraft, hashGoal, type PlanTask, parseDuration, parseGoal, parsePlanTasks } from "./artifacts.ts";
+import { appendConvergence, GoalError, goalDraft, hashGoal, type PlanTask, parseDuration, parseGoal, parsePlanTasks, splitTableRow } from "./artifacts.ts";
 import { killAllChecks, runCheck, runChecks, runChecksInWorktree, summarizeOutput } from "./checks.ts";
 import {
 	baseRef,
@@ -29,6 +31,8 @@ import {
 	type DeliveryMode,
 	errorMessage,
 	FOLLOWUP_RESULT_LIMIT,
+	failedCheckIds,
+	gateFailedError,
 	type GoalApprovedEvent,
 	HERDER_VERSION,
 	integrationKey,
@@ -69,6 +73,7 @@ import {
 	type HerderDagOutcome,
 	type HerderDagStep,
 	type HerderStepUpdate,
+	type IntegrationCandidate,
 	runHerderDag,
 	VERIFIER_SCHEMA,
 	validateDag,
@@ -76,9 +81,20 @@ import {
 	verifyRun,
 } from "./engine.ts";
 import {
+	foremanStepGuidance,
+	isForemanActive,
+	type PendingForemanReview,
+	type PendingReviewInfo,
+	pendingReviewInfo,
+	pendingReviewLines,
+	requireReviewSummary,
+} from "./foreman-review.ts";
+import { createForemanWorkerSelector } from "./foreman-workers.ts";
+import {
 	acquireLock,
 	activeRun,
 	createRun,
+	findGateFailedCommit,
 	fold,
 	isStale,
 	Journal,
@@ -98,6 +114,7 @@ import {
 	confirmLong,
 	describeChecks,
 	describeDelivery,
+	describeIntegration,
 	describeRun,
 	describeVerification,
 	type Finding,
@@ -183,6 +200,7 @@ export {
 	runHerderDag,
 	runPaths,
 	sincePolicy,
+	splitTableRow,
 	stepFingerprint,
 	stepId,
 	stepKey,
@@ -506,6 +524,7 @@ const DagStepSchema = Type.Object({
 				Type.Literal("medium"),
 				Type.Literal("high"),
 				Type.Literal("xhigh"),
+				Type.Literal("max"),
 			],
 			{ description: "Thinking level override" },
 		),
@@ -522,6 +541,8 @@ export const HerderToolParameters = Type.Object({
 		Type.Literal("start"),
 		Type.Literal("plan"),
 		Type.Literal("launch"),
+		Type.Literal("integrate"),
+		Type.Literal("review"),
 		Type.Literal("status"),
 		Type.Literal("deliver"),
 		Type.Literal("abort"),
@@ -551,12 +572,17 @@ export const HerderToolParameters = Type.Object({
 	background: optBool("launch: execute DAG in background, returning { runId, launch } immediately and posting herder:launch when done"),
 	stop: optBool("launch: stop the currently running background launch"),
 	checksOnly: optBool("launch: run goal checks directly without executing steps"),
-	checks: optCheckIds("launch (checksOnly): check IDs to run (default: all goal checks)"),
-	commit: optStr("launch (checksOnly): commit-ish to check (default: integration head)"),
+	checks: optCheckIds("launch (checksOnly) / integrate: check IDs to run"),
+	commit: optStr("launch (checksOnly) / review: commit-ish to check, or full candidate commit SHA from pending Foreman review"),
 	resume: optInt("launch: resume a previous launch from its recorded start head, reusing finished steps"),
 	concurrency: optInt("launch: max concurrent steps for this DAG"),
 	resolveConflicts: optBool("launch: default resolveConflict flag for writing steps"),
 	integrate: optBool("launch: default integrate flag for writing steps (default true)"),
+	// integrate & review
+	source: optStr("integrate: step key or commit SHA to integrate onto the run's integration line"),
+	message: optStr("integrate: commit message for the integrated task"),
+	task: optStr("integrate: optional plan task ID (e.g. T1)"),
+	review: optStr("integrate / review: your personal assessment of the inspected diff and checks (required in Foreman mode)"),
 	// deliver
 	mode: Type.Optional(
 		Type.Union([Type.Literal("series"), Type.Literal("branch"), Type.Literal("squash"), Type.Literal("uncommitted")], {
@@ -600,6 +626,8 @@ interface HeldRun {
 	closing?: boolean;
 	launch?: ActiveLaunchHandle;
 	launching?: boolean;
+	foremanReview?: PendingForemanReview;
+	foremanSelector?: ReturnType<typeof createForemanWorkerSelector>;
 	cachedPlanTasks?: CachedPlanTasks;
 	unannounce?: () => void;
 	announceNow?: () => void;
@@ -796,6 +824,7 @@ function buildStatusLine(
 ): string | undefined {
 	if (state.runId === undefined || isFinished(state)) return undefined;
 	const parts: string[] = [];
+	if (held.foremanReview) parts.push("awaiting Foreman review");
 	if (held.liveStage) parts.push(statusPart(held.liveStage));
 	const activeSteps = [...held.liveSteps.values()].filter((s) => s.running);
 	if (activeSteps.length > 0) {
@@ -965,6 +994,9 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		const held = s.held;
 		clearTimer(s);
 		s.held = undefined;
+		if (held?.foremanReview) {
+			held.foremanReview.cancel(new Error(`Herder run ${held.runId} was released before its Foreman review was answered.`));
+		}
 		kernel.host.sessionModes.set(s.id, "herder", false);
 		if (held) publishSnapshot(s, held);
 		refreshUi(s);
@@ -974,6 +1006,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 	function handleLockLost(s: HerderSession, held: HeldRun, error: unknown): void {
 		if (s.held !== held) return;
 		held.closing = true;
+		held.foremanReview?.cancel(new Error("run lock lost"));
 		held.controller.abort(new Error("run lock lost"));
 		const launch = held.launch;
 		void launch?.stop("run lock lost", 0, "always");
@@ -1255,11 +1288,93 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		};
 	}
 
+	function beginForemanReview(
+		s: HerderSession,
+		held: HeldRun,
+		launch: number,
+		candidate: IntegrationCandidate,
+		signal: AbortSignal,
+	): Promise<void> {
+		signal.throwIfAborted();
+		if (s.closed || held.closing || s.held !== held) {
+			return Promise.reject(new Error(`This session no longer holds Herder run ${held.runId}.`));
+		}
+		if (held.foremanReview) {
+			return Promise.reject(new Error(`Herder run ${held.runId} already has a pending Foreman review.`));
+		}
+		const info = pendingReviewInfo(held.runId, launch, candidate);
+		return new Promise<void>((resolvePromise, rejectPromise) => {
+			const settle = (error?: Error) => {
+				if (held.foremanReview !== pending) return;
+				held.foremanReview = undefined;
+				signal.removeEventListener("abort", onAbort);
+				refreshUi(s);
+				if (error) rejectPromise(error);
+				else resolvePromise();
+			};
+			const onAbort = () => settle(new Error(`Foreman review for ${info.commit} was cancelled.`, { cause: signal.reason }));
+			const pending: PendingForemanReview = { info, accept: () => settle(), cancel: settle };
+			held.foremanReview = pending;
+			signal.addEventListener("abort", onAbort, { once: true });
+			refreshUi(s);
+			try {
+				const maybePromise: unknown = pi.sendMessage(
+					{
+						customType: HERDER_LAUNCH_MESSAGE_TYPE,
+						display: true,
+						content: pendingReviewLines(info).join("\n"),
+						details: { runId: held.runId, launch, pendingReview: info },
+					},
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+				if (maybePromise instanceof Promise) {
+					void maybePromise.catch((error: unknown) =>
+						settle(new Error(`Could not request a Foreman review. ${errorMessage(error)}`, { cause: error })),
+					);
+				}
+			} catch (error) {
+				settle(new Error(`Could not request a Foreman review. ${errorMessage(error)}`, { cause: error }));
+			}
+		});
+	}
+
+	async function resolveForemanReview(
+		s: HerderSession,
+		held: HeldRun,
+		commit: string | undefined,
+		review: string | undefined,
+	): Promise<PendingReviewInfo> {
+		const pending = held.foremanReview;
+		if (!pending) throw new Error(`No Foreman review is pending for Herder run ${held.runId}.`);
+		const { info } = pending;
+		if (s.closed || held.closing || s.held !== held || held.launch?.launch !== info.launch) {
+			const error = new Error(`The pending Foreman review for Herder run ${held.runId} is no longer attached to the active launch.`);
+			pending.cancel(error);
+			throw error;
+		}
+		requireReviewSummary(review, "herder review");
+		if (!commit) throw new Error(`Review needs the pending candidate's full commit SHA (${info.commit}).`);
+		if (commit !== info.commit) {
+			throw new Error(`Commit ${commit} does not match the pending Foreman review candidate ${info.commit}.`);
+		}
+		const current = await held.vcs.readRef(integrationRef(held.runId));
+		if (current !== info.parent) {
+			const error = new Error(
+				`The review for ${info.commit} is stale. Expected integration head ${info.parent}, found ${current ?? "missing"}.`,
+			);
+			pending.cancel(error);
+			throw error;
+		}
+		pending.accept();
+		return info;
+	}
+
 	function makeDagDeps(s: HerderSession, held: HeldRun, signal: AbortSignal, onStage?: (stage: string) => void) {
 		const { checks, maxAgents } = buildGoalContext(held);
-		const agentDir = getAgentDir();
+		const agentDir = resolveHostAgentDir(kernel.host) ?? getAgentDir();
 		const roles = loadRoles({ cwd: s.ctx.cwd, agentDir });
 		const ownerSessionFile = s.ctx.sessionManager.getSessionFile?.() ?? undefined;
+		held.foremanSelector ??= createForemanWorkerSelector(kernel, pi, () => (s.closed ? undefined : s.ctx));
 		return {
 			runId: held.runId,
 			store: held.run,
@@ -1278,6 +1393,9 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			onProgress: makeProgressHandler(s, held),
 			onStepUpdate: makeStepUpdateHandler(s, held),
 			onStage,
+			selectWorkerRoute: held.foremanSelector,
+			beforeIntegrateAdvance: (candidate: IntegrationCandidate, intSignal: AbortSignal, launch: number) =>
+				isForemanActive(kernel, s.id) ? beginForemanReview(s, held, launch, candidate, intSignal) : Promise.resolve(),
 		};
 	}
 
@@ -1390,6 +1508,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 				}),
 			async stop(reason: string, waitMs: number, silence: "always" | "if-settled") {
 				activeLaunch.silenced = true;
+				held.foremanReview?.cancel(new Error(reason));
 				controller.abort(new Error(reason));
 				stopWorkersForRun(s.id, held.runId, reason);
 				await (activeLaunch.outcome ? Promise.resolve(activeLaunch.outcome) : raceTimeout(activeLaunch.settled, waitMs, undefined));
@@ -1474,6 +1593,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		if (isFinished(state)) throw new Error(`Herder run ${id} is already ${state.status}.`);
 		const held = await holdRun(s, id, run);
 		held.closing = true;
+		held.foremanReview?.cancel(new Error("run aborted"));
 		held.controller.abort(new Error("run aborted"));
 		stopWorkersForRun(s.id, id, "run aborted");
 
@@ -1552,8 +1672,10 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 			launch: s.held?.runId === run.runId ? s.held.launch?.launch : undefined,
 			now: new Date(),
 		});
+		const pendingReview = s.held?.runId === run.runId ? s.held.foremanReview?.info : undefined;
 		return [
 			text,
+			...(pendingReview ? ["", ...pendingReviewLines(pendingReview)] : []),
 			...parkedLines(resolvedUnfinished),
 			...otherUnfinishedLines(resolvedUnfinished, run.runId, (id) => readLock(runPaths(commonDir, id).lock), sid),
 		].join("\n");
@@ -1707,6 +1829,7 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		}
 		if (held) {
 			held.closing = true;
+			held.foremanReview?.cancel(new Error("session shutdown"));
 			held.controller.abort(new Error("session shutdown"));
 			stopWorkersForRun(id, held.runId, "session shutdown");
 		}
@@ -1734,9 +1857,11 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 		defaultActive: false,
 		executionMode: "sequential",
 		description:
-			"Durable, verified coding run engine on WorkerRuntime. Actions: start (create a run at HEAD), plan (write goal.md/plan.md, record decisions, validate & approve goal), launch (run topological DAG steps + serial integration + optional verification, run checksOnly, or stop background launch), status (inspect run progress), deliver (atomically deliver verified run after confirmation; blocked under propose-only policy), abort (stop and abandon run), findings (interactive audit findings picker).",
-		promptSnippet: "Run durable, verified Herder coding runs (start, plan, launch DAG steps, status, deliver, abort, findings)",
+			"Durable, verified coding run engine on WorkerRuntime. Actions: start (create a run at HEAD), plan (write goal.md/plan.md, record decisions, validate & approve goal), launch (run topological DAG steps + serial integration + optional verification, run checksOnly, or stop background launch), integrate (directly integrate a checked step/commit onto the integration line; requires review in Foreman mode), review (approve a paused Foreman launch integration candidate after inspecting its diff and checks), status (inspect run progress), deliver (atomically deliver verified run after confirmation; blocked under propose-only policy), abort (stop and abandon run), findings (interactive audit findings picker).",
+		promptSnippet:
+			"Run durable, verified Herder coding runs (start, plan, launch DAG steps, integrate, review, status, deliver, abort, findings)",
 		parameters: HerderToolParameters,
+		prepareArguments: (raw: unknown) => omitBlankOptionals(HerderToolParameters, raw),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const s = ensureSession(ctx);
 
@@ -1765,9 +1890,11 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 					const otherUnfinished = unfinished
 						.filter((e) => e.runId !== run.runId && !isParked(e.state))
 						.map(({ runId, state: o }) => ({ runId, title: o.title, status: o.status }));
+					const pendingReview = s.held?.runId === run.runId ? s.held.foremanReview?.info : undefined;
 					return reply(await buildStatusReport(s, params.runId, unfinished), {
 						...runDetails(run, state, planTasks(run)),
 						parked,
+						...(pendingReview ? { pendingReview } : {}),
 						...(otherUnfinished.length ? { otherUnfinished } : {}),
 					});
 				}
@@ -1924,6 +2051,22 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						);
 					}
 
+					const foremanOn = isForemanActive(kernel, s.id);
+					if (foremanOn) {
+						const agentDir = resolveHostAgentDir(kernel.host) ?? getAgentDir();
+						const roles = loadRoles({ cwd: s.ctx.cwd, agentDir });
+						const wouldIntegrateWriter = steps.some((step) => {
+							const role = resolveRole(roles, step.role ?? "worker");
+							const isWriter = step.write ?? role?.write ?? true;
+							return isWriter && (step.integrate ?? params.integrate ?? true);
+						});
+						if (wouldIntegrateWriter) {
+							throw new Error(
+								'In Foreman mode, launches that integrate writing steps must run with background: true so you can personally review each checked commit via herder { action: "review", commit, review } before it advances the integration head (or pass integrate: false and integrate directly via herder { action: "integrate", source, message, review }).',
+							);
+						}
+					}
+
 					requireIdle(held, "A launch");
 					const outcome = await runOp(
 						s,
@@ -1938,7 +2081,88 @@ export function registerHerder(pi: ExtensionAPI, kernel: OrchestrationKernel): v
 						verify && steps.length === 0 ? "verifying" : "launching",
 					);
 					refreshUi(s);
-					return reply(formatDagSummary(outcome, held.runId), { runId: held.runId, ...outcome });
+					const unintegratedGuidance = foremanOn
+						? outcome.order
+								.map((id) => outcome.steps[id])
+								.filter((o) => o && o.status === "ok" && o.step?.commit && !o.integration)
+								.map((o) => foremanStepGuidance(outcome.head, o!.step!.commit!))
+								.join("\n\n")
+						: "";
+					const text = unintegratedGuidance
+						? `${formatDagSummary(outcome, held.runId)}\n\n${unintegratedGuidance}`
+						: formatDagSummary(outcome, held.runId);
+					return reply(text, { runId: held.runId, ...outcome });
+				}
+
+				case "integrate": {
+					const held = await selectHeld(s, params.runId);
+					const state = requireApproved(held);
+					requireIdle(held, "A direct integration");
+					const rawSource = params.source?.trim();
+					const message = params.message?.trim();
+					if (!rawSource) throw new Error("herder integrate requires a non-empty source (step key or commit SHA).");
+					if (!message) throw new Error("herder integrate requires a non-empty message.");
+					const allChecks = state.goal!.checks;
+					if (params.checks) {
+						resolveCheckSpecs(
+							allChecks,
+							params.checks,
+							(id, known) => `Unknown check id(s): ${id}. goal.md declares: ${known || "none"}.`,
+						);
+					}
+					const step = state.steps.get(rawSource);
+					if (step?.status === "gate_failed") {
+						const failed = failedCheckIds(step.completed?.checks);
+						throw gateFailedError(rawSource, failed, step.completed?.commit, true);
+					}
+					if (step && !step.completed?.commit) {
+						throw new Error(`Step ${rawSource} has no commit to integrate (status ${step.status}).`);
+					}
+					const sourceCommit = await held.vcs.resolve(step?.completed?.commit ?? rawSource);
+					const refused = findGateFailedCommit(state, sourceCommit);
+					if (refused) throw gateFailedError(refused.key, refused.failedChecks, refused.commit, true);
+					if (isForemanActive(kernel, s.id)) {
+						requireReviewSummary(params.review, "herder integrate");
+					}
+					const integrator = createIntegrator({
+						runId: held.runId,
+						store: held.run,
+						vcs: held.vcs,
+						checks: allChecks,
+						signal: held.controller.signal,
+						onProgress: makeProgressHandler(s, held),
+						proposeOnly: kernel.host.proposeOnly,
+					});
+					const intOpts = {
+						message,
+						...(params.task?.trim() ? { task: params.task.trim() } : {}),
+						...(params.checks ? { checks: params.checks } : {}),
+					};
+					const result = await runOp(
+						s,
+						held,
+						signal,
+						(combined, setStage) =>
+							integrator.integrate(sourceCommit, intOpts, {
+								signal: combined,
+								onCheck: (id) => setStage(`${intOpts.task ? `${intOpts.task} ` : ""}integrating · check ${id}`),
+							}),
+						false,
+						`${intOpts.task ? `${intOpts.task} ` : ""}integrating`,
+					);
+					refreshUi(s);
+					return reply(describeIntegration(result), { runId: held.runId, ...result });
+				}
+
+				case "review": {
+					const held = await selectHeld(s, params.runId);
+					requireApproved(held);
+					signal?.throwIfAborted();
+					const info = await resolveForemanReview(s, held, params.commit?.trim(), params.review);
+					return reply(
+						`Review accepted for ${info.commit}. Launch ${info.launch} will continue and send a follow-up. Do not poll.`,
+						{ ...info, action: "review", review: params.review?.trim() },
+					);
 				}
 
 				case "deliver": {

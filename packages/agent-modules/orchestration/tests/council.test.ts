@@ -1,3 +1,4 @@
+import { type JsonObject, validateToolArguments } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
 	assertCouncilModelsAvailable,
@@ -10,6 +11,7 @@ import {
 	scrubModelIdentity,
 } from "../src/council/index.ts";
 import { OrchestrationKernel } from "../src/kernel.ts";
+import { loadRoles } from "../src/roles.ts";
 import { WorkerRuntime } from "../src/runtime.ts";
 import { createMockPiHarness } from "./support/git-fixture.ts";
 
@@ -31,6 +33,49 @@ function fakeModelRegistry(available: string[] = Object.values(COUNCIL_MEMBERS).
 }
 
 describe("Council direct WorkerRuntime deliberation", () => {
+	it("pins Melchior to magpie/gpt-6.3-astra with max thinking across council specs, agent markdown, and command help", async () => {
+		expect(COUNCIL_MEMBERS.melchior).toMatchObject({
+			id: "melchior",
+			role: "council-melchior",
+			model: "magpie/gpt-6.3-astra",
+			thinking: "max",
+		});
+		const roles = loadRoles();
+		expect(roles.get("council-melchior")).toMatchObject({
+			name: "council-melchior",
+			model: "magpie/gpt-6.3-astra",
+			thinking: "max",
+			modelVisible: false,
+		});
+
+		const kernel = new OrchestrationKernel(new WorkerRuntime());
+		const h = createMockPiHarness({ sessionId: "council-help-1", modelRegistry: fakeModelRegistry() });
+		registerCouncil(h.pi, kernel);
+		await h.commands.get("council").handler("help", h.ctx);
+		expect(h.notifications[0]?.message).toContain("magpie/gpt-6.3-astra, thinking: max");
+	});
+
+	it("omits blank optional council tool arguments and rounds: 0 via prepareArguments", () => {
+		const kernel = new OrchestrationKernel(new WorkerRuntime());
+		const h = createMockPiHarness({ sessionId: "council-args-1", modelRegistry: fakeModelRegistry() });
+		registerCouncil(h.pi, kernel);
+		const tool = h.tools.get("council");
+		const validate = (raw: Record<string, unknown>) =>
+			validateToolArguments(
+				{ name: "council", description: "", parameters: tool.parameters },
+				{ type: "toolCall", id: "c1", name: "council", arguments: tool.prepareArguments(raw) as JsonObject },
+			);
+
+		expect(validate({ topic: "Design X", paths: ["", " "], rounds: 0, members: [""] })).toEqual({ topic: "Design X" });
+		expect(validate({ topic: "Design X", paths: ["src/a.ts", " "], rounds: 1, members: ["caspar", "melchior", ""] })).toEqual({
+			topic: "Design X",
+			paths: ["src/a.ts"],
+			rounds: 1,
+			members: ["caspar", "melchior"],
+		});
+		expect(() => validate({ topic: "Design X", rounds: 3 })).toThrow(/Validation failed/);
+	});
+
 	it("rotates peers, scrubs model identities, and rejects unknown models or model overrides", () => {
 		const specs = resolveCouncilMembers(["caspar", "melchior", "balthasar"]);
 		expect(specs).toHaveLength(3);

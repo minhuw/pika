@@ -7,7 +7,7 @@
  * Security invariant: `AgentHostConfig` and `AgentHostContext` NEVER carry `pkn_` credentials or
  * direct server authorization tokens; all server HTTP/WS operations flow through typed daemon IPC (`ctx.daemon`).
  */
-import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
 	BOT_NEED_KINDS,
 	BOT_PERMISSION_MODES,
@@ -549,6 +549,43 @@ export interface OrchestrationHostBridge {
 }
 
 // ---------------------------------------------------------------------------
+// 10b. Foreman Worker Pool & Quota Bridge (additive optional contracts)
+
+export const FOREMAN_POOLS_STATE_KEY = "orchestration.foreman";
+export const FOREMAN_QUOTA_STATE_KEY = "magpie.foremanQuota";
+
+export interface ForemanWorkerSpec {
+	provider: string;
+	modelId: string;
+}
+
+export interface ForemanPool {
+	workers: readonly ForemanWorkerSpec[];
+	thinking?: string;
+	arena?: true;
+}
+
+export interface ForemanQuotaSlot {
+	slot: number;
+	canonicalId?: string;
+	providerGroup?: string;
+	status: "available" | "exhausted" | "unknown";
+}
+
+export interface ForemanQuotaRequest {
+	sessionId: string;
+	pool: ForemanPool;
+	ctx: ExtensionContext;
+	signal: AbortSignal;
+}
+
+export type ForemanQuotaFetcher = (request: ForemanQuotaRequest) => Promise<readonly ForemanQuotaSlot[]>;
+
+export interface ForemanQuotaBridge {
+	fetchQuotaSlots: ForemanQuotaFetcher;
+}
+
+// ---------------------------------------------------------------------------
 // 11. AgentHostContext (per-worker typed dependency container)
 
 export interface AgentHostContext {
@@ -563,6 +600,7 @@ export interface AgentHostContext {
 	fffBackend?: unknown;
 	botBridge?: BotHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
+	foremanQuota?: ForemanQuotaBridge;
 	daemon?: DaemonIpcBridge;
 	/** Per-host typed state container replacing module-local `Symbol.for(...)` singletons. */
 	readonly state: Map<string, unknown>;
@@ -579,6 +617,7 @@ export interface CreateAgentHostContextOptions {
 	fffBackend?: unknown;
 	botBridge?: BotHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
+	foremanQuota?: ForemanQuotaBridge;
 	daemon?: DaemonIpcBridge;
 }
 
@@ -597,6 +636,7 @@ export function createAgentHostContext(options: CreateAgentHostContextOptions = 
 		...(options.fffBackend !== undefined ? { fffBackend: options.fffBackend } : {}),
 		...(options.botBridge ? { botBridge: options.botBridge } : {}),
 		...(options.orchestrationBridge ? { orchestrationBridge: options.orchestrationBridge } : {}),
+		...(options.foremanQuota ? { foremanQuota: options.foremanQuota } : {}),
 		...(options.daemon ? { daemon: options.daemon } : {}),
 		state,
 		getState<T>(key: string): T | undefined {
@@ -614,6 +654,11 @@ export function createAgentHostContext(options: CreateAgentHostContextOptions = 
 		},
 	};
 	return ctx;
+}
+
+/** Convenience helper reading the host-scoped Foreman pools map (`sessionId -> ForemanPool`). */
+export function getHostForemanPools(host: AgentHostContext): Map<string, ForemanPool> {
+	return host.getOrCreateState<Map<string, ForemanPool>>(FOREMAN_POOLS_STATE_KEY, () => new Map());
 }
 
 /** Convenience helper reading `nodeHome` from an `AgentHostContext`. */
