@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { type FileHandle, mkdir, open, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ModelCost } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { AgentHostContext } from "../host-context.ts";
 import { abortable, isRecord as object, readBoundedBytes } from "./http-stream.ts";
 import { magpieModelName, magpiePricingNames } from "./model-identity.ts";
 import { type MagpieCost, UNAVAILABLE_COST } from "./pricing.ts";
@@ -128,8 +129,62 @@ async function withFile<T>(path: string, flags: string, mode: number | undefined
 		await file.close();
 	}
 }
-/** Optional unauthenticated lookup; caller cancellation is distinct from pricing source failure. */
-export async function loadModelsDevPricing(signal?: AbortSignal, agentDir = getAgentDir()): Promise<CatalogPricingResolver | undefined> {
+/** Fetch and validate the public catalog, then save its prices for later loads. */
+async function fetchPrices(path: string, signal?: AbortSignal): Promise<Prices> {
+	const bounded = AbortSignal.any([AbortSignal.timeout(PRICING_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+	const res = await abortable(fetch(MODELS_DEV_URL, { signal: bounded, redirect: "error", credentials: "omit" }), bounded);
+	if (!res.ok) throw new Error("Price source unavailable");
+	const onTooLarge = () => new Error("Catalog too large");
+	const base = { maxBytes: PRICING_MAX_BYTES, signal: bounded, overflow: "reject" as const, onTooLarge };
+	const bytes = await readBoundedBytes(res, { ...base, onMissingBody: () => new Error("Missing catalog body") });
+	const prices = modelsDevPrices(JSON.parse(bytes.toString("utf8")));
+	if (!Object.keys(prices).length) throw new Error("Empty price catalog");
+	bounded.throwIfAborted();
+	const tmp = `${path}.${randomUUID()}.tmp`;
+	try {
+		await mkdir(dirname(path), { recursive: true });
+		await withFile(tmp, "wx", 0o600, (file) => file.writeFile(JSON.stringify({ version: 2, fetchedAt: Date.now(), prices })));
+		signal?.throwIfAborted();
+		await rename(tmp, path);
+	} catch {
+		/* Persistence is best effort. */
+	} finally {
+		await unlink(tmp).catch(() => {});
+	}
+	return prices;
+}
+
+const PRICE_REFRESHES_STATE_KEY = "magpie.priceRefreshes";
+/** Running background refreshes by cache path (module default when no AgentHostContext is passed). They never reject. */
+export const pricingRefreshes = new Map<string, Promise<void>>();
+
+export function getPricingRefreshes(host?: AgentHostContext): Map<string, Promise<void>> {
+	return host
+		? host.getOrCreateState(PRICE_REFRESHES_STATE_KEY, () => new Map<string, Promise<void>>())
+		: pricingRefreshes;
+}
+
+function refreshPrices(path: string, host?: AgentHostContext): void {
+	const refreshes = getPricingRefreshes(host);
+	if (refreshes.has(path)) return;
+	// A failed refresh leaves the stale cache in place, so the next load retries.
+	refreshes.set(
+		path,
+		fetchPrices(path)
+			.then(
+				() => {},
+				() => {},
+			)
+			.finally(() => refreshes.delete(path)),
+	);
+}
+
+/** Optional unauthenticated lookup; caller cancellation is distinct from pricing source failure. A stale cache never waits for the network. */
+export async function loadModelsDevPricing(
+	signal?: AbortSignal,
+	agentDir = getAgentDir(),
+	host?: AgentHostContext,
+): Promise<CatalogPricingResolver | undefined> {
 	signal?.throwIfAborted();
 	const path = join(agentDir, "magpie-prices.json");
 	let cached: Snapshot | undefined;
@@ -142,32 +197,16 @@ export async function loadModelsDevPricing(signal?: AbortSignal, agentDir = getA
 		/* Missing or corrupt cache is optional. */
 	}
 	signal?.throwIfAborted();
-	if (cached && Date.now() - cached.fetchedAt < PRICING_TTL_MS) return resolver(cached.prices);
-	const bounded = AbortSignal.any([AbortSignal.timeout(PRICING_TIMEOUT_MS), ...(signal ? [signal] : [])]);
+	if (cached) {
+		if (Date.now() - cached.fetchedAt >= PRICING_TTL_MS) refreshPrices(path, host);
+		return resolver(cached.prices);
+	}
 	try {
-		const res = await abortable(fetch(MODELS_DEV_URL, { signal: bounded, redirect: "error", credentials: "omit" }), bounded);
-		if (!res.ok) throw new Error("Price source unavailable");
-		const onTooLarge = () => new Error("Catalog too large");
-		const base = { maxBytes: PRICING_MAX_BYTES, signal: bounded, overflow: "reject" as const, onTooLarge };
-		const bytes = await readBoundedBytes(res, { ...base, onMissingBody: () => new Error("Missing catalog body") });
-		const prices = modelsDevPrices(JSON.parse(bytes.toString("utf8")));
-		if (!Object.keys(prices).length) throw new Error("Empty price catalog");
-		bounded.throwIfAborted();
-		const tmp = `${path}.${randomUUID()}.tmp`;
-		try {
-			await mkdir(agentDir, { recursive: true });
-			await withFile(tmp, "wx", 0o600, (file) => file.writeFile(JSON.stringify({ version: 2, fetchedAt: Date.now(), prices })));
-			signal?.throwIfAborted();
-			await rename(tmp, path);
-		} catch {
-			/* Persistence is best effort. */
-		} finally {
-			await unlink(tmp).catch(() => {});
-		}
+		const prices = await fetchPrices(path, signal);
 		signal?.throwIfAborted();
 		return resolver(prices);
 	} catch {
 		signal?.throwIfAborted();
-		return cached ? resolver(cached.prices) : undefined;
+		return undefined;
 	}
 }

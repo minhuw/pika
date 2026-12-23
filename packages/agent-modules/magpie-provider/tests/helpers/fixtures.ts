@@ -5,7 +5,14 @@ import { join } from "node:path";
 import type { AssistantMessage, AssistantMessageEvent, Model, Provider, RefreshModelsContext, Usage } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, InMemoryCredentialStore, normalizeContext } from "@earendil-works/pi-ai";
 import type { AgentSession, CreateAgentSessionOptions, ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
+import {
+	createAgentSession,
+	createEventBus,
+	DefaultResourceLoader,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 
 export function useTempAgentDir(prefix: string, extraEnv?: Record<string, string>) {
@@ -54,8 +61,14 @@ export async function startHttpServer(handler: RequestListener) {
 }
 export function createMockPi(overrides: Record<string, unknown> = {}) {
 	const [handlers, commands] = [new Map<string, Array<(...args: any[]) => any>>(), new Map<string, any>()];
-	const fnsA = { registerProvider: vi.fn(), appendEntry: vi.fn(), registerMcpServer: vi.fn(), unregisterMcpServer: vi.fn() };
-	const fnsB = { sendMessage: vi.fn(), getAllTools: vi.fn(() => []), getSettings: vi.fn(() => ({})) };
+	const fnsA = {
+		registerProvider: vi.fn(),
+		registerTool: vi.fn(),
+		appendEntry: vi.fn(),
+		registerMcpServer: vi.fn(),
+		unregisterMcpServer: vi.fn(),
+	};
+	const fnsB = { sendMessage: vi.fn(), getAllTools: vi.fn(() => []), getSettings: vi.fn(() => ({})), events: createEventBus() };
 	const on = (e: string, fn: (...a: any[]) => any) => handlers.set(e, [...(handlers.get(e) ?? []), fn]);
 	const registerCommand = (n: string, d: unknown) => commands.set(n, d);
 	const pi = { on, registerCommand, ...fnsA, ...fnsB, ...overrides } as unknown as ExtensionAPI;

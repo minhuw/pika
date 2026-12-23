@@ -5,6 +5,11 @@ export function magpieModelName(id: string): string | undefined {
 	return segments.every((s) => s.length > 0) ? segments.at(-1) : undefined;
 }
 
+/** Whether an exact model name is an OpenAI chat model's; a naming heuristic, not proof of its vendor. */
+export function isOpenAiModelName(name: string): boolean {
+	return /^(?:(?:gpt|chatgpt)-.+|o\d+(?:[-.].+)?)$/.test(name);
+}
+
 /** Pricing candidates only: the exact final segment, then the base before one `@` parameter. */
 export function magpiePricingNames(id: string): string[] {
 	const name = magpieModelName(id);

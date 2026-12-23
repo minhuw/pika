@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
-import type { SessionManager } from "@earendil-works/pi-coding-agent";
-import { SPOKESMAN_REWRITE_ENTRY, type SpokesmanRewriteData } from "../index.ts";
+import type { ExtensionAPI, SessionManager } from "@earendil-works/pi-coding-agent";
+import { HIDDEN_ORIGINAL_MARKER, SPOKESMAN_REWRITE_ENTRY, type SpokesmanRewriteData } from "../index.ts";
 import {
 	createSpokesmanSessionRuntime,
 	createSpokesmanTestEnv,
@@ -67,7 +67,7 @@ describe("spokesman rewrites in the context of a compacted session", () => {
 		assistantTexts(manager.buildSessionContext().messages as Message[]);
 
 	/** Resumes the branch in a real Pi session and returns the assistant replies the next request carries. */
-	async function sentToModel(manager: SessionManager): Promise<string[]> {
+	async function sentToModel(manager: SessionManager, register?: (pi: ExtensionAPI) => void): Promise<string[]> {
 		const requests: Message[][] = [];
 		const { runtime } = await createSpokesmanSessionRuntime({
 			env,
@@ -76,6 +76,7 @@ describe("spokesman rewrites in the context of a compacted session", () => {
 			models: [{ id: MAIN_MODEL }],
 			initialModelId: MAIN_MODEL,
 			sessionManager: manager,
+			register,
 			configureFaux: (faux) => {
 				faux.setResponses([
 					(context) => {
@@ -129,6 +130,27 @@ describe("spokesman rewrites in the context of a compacted session", () => {
 		// Pi sends the summary, the kept replies A2 and A3, then A4 and A5.
 		expect(builtByPi(manager)).toEqual(["A2", "A3", "A4", "A5"]);
 		expect(await sentToModel(manager)).toEqual(["A2", "A3 rewritten", "A4 rewritten", "A5"]);
+	});
+
+	it("gives a native compaction request the replies the model gets, without changing the session", async () => {
+		const manager = newManager();
+		user(manager, "Q1");
+		assistant(manager, "A1");
+		user(manager, "Q2");
+		rewrite(manager, assistant(manager, "A2"), "A2 rewritten");
+		user(manager, "Q3");
+		// Recorded like an automatic rewrite: the stored reply is the marked rewrite.
+		rewrite(manager, assistant(manager, `${HIDDEN_ORIGINAL_MARKER}A3 rewritten`), "A3 rewritten");
+
+		let events: ExtensionAPI["events"] | undefined;
+		const sent = await sentToModel(manager, (pi) => {
+			events = pi.events;
+		});
+		const request = { messages: manager.buildSessionContext().messages, entries: manager.getBranch() };
+		events!.emit("pi-extensions.compaction-context.v1", request);
+		expect(sent).toEqual(["A1", "A2 rewritten", "A3 rewritten"]);
+		expect(assistantTexts(request.messages as Message[])).toEqual([...sent, "Ack."]);
+		expect(builtByPi(manager)).toEqual(["A1", "A2", `${HIDDEN_ORIGINAL_MARKER}A3 rewritten`, "Ack."]);
 	});
 
 	it("applies no rewrite whose target was summarized away", async () => {

@@ -6,6 +6,11 @@ import { resolveMagpieAlias } from "../model-aliases.ts";
 import * as nc from "./native-compaction.ts";
 
 const MAGPIE_COMPACTION_COMMAND = "magpie-native-compaction";
+/**
+ * Asks other extensions on `pi.events` for the changes their `context` handlers make: Pi runs those handlers only for its
+ * own requests. A listener answers synchronously by replacing `messages`, which were built from the session's `entries`.
+ */
+const COMPACTION_CONTEXT_EVENT = "pi-extensions.compaction-context.v1";
 export type MagpieCompactionConfig = { enabled: boolean; models: string[]; fallbackToBuiltin: boolean };
 
 export const isEligibleModel = (m: { provider?: unknown; api?: unknown; id?: unknown } | undefined, cfg: MagpieCompactionConfig): boolean =>
@@ -33,6 +38,8 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 			m?.provider === "magpie"
 		);
 	};
+	// Read for every request, as Pi does, so that a changed setting applies at once.
+	const imagesBlocked = (): boolean => pi.getSettings().images?.blockImages === true;
 	const tryLoad = (ctx: ExtensionContext, forceNotify = false): MagpieCompactionConfig | undefined => {
 		try {
 			return loadConfig(ctx);
@@ -44,25 +51,21 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 		}
 	};
 	pi.on("context", (event, ctx) => {
-		const cp = nc.inspectNativeCheckpoint(ctx.sessionManager.getBranch());
-		return cp.status === "none" || !inScope(ctx, cp)
-			? undefined
-			: { messages: event.messages.filter((m) => m.role !== "compactionSummary") };
+		const branch = ctx.sessionManager.getBranch();
+		const lookup = nc.inspectNativeCheckpoint(branch);
+		if (lookup.status !== "valid" || !inScope(ctx, lookup)) return undefined;
+		const messages = nc.withCheckpointPlaceholder(event.messages, branch, lookup.checkpoint);
+		return messages ? { messages } : undefined;
 	});
 	pi.on("before_provider_request", (event, ctx) => {
-		const branch = ctx.sessionManager.getBranch();
-		const cp = nc.inspectNativeCheckpoint(branch);
+		const cp = nc.inspectNativeCheckpoint(ctx.sessionManager.getBranch());
 		if (cp.status === "none") return undefined;
 		const model = activeModel(ctx);
 		try {
 			if (!inScope(ctx, cp)) return undefined;
 			if (!model) throw new Error("No active model is selected.");
-			const payload = rewritePayload(
-				event.payload,
-				nc.effectiveInputForBranch({ branch, model, tools: pi.getAllTools(), checkpoint: cp }),
-			);
-			if (!payload) throw new Error("The provider request payload is not an object.");
-			return payload;
+			if (!isRecord(event.payload)) throw new Error("The provider request payload is not an object.");
+			return rewritePayload(event.payload, nc.replayCheckpoint(event.payload.input, cp, model, imagesBlocked()));
 		} catch (error) {
 			ctx.abort();
 			notify(ctx, `Magpie native-compaction request blocked: ${errorMessage(error)}`, "error");
@@ -94,6 +97,12 @@ export function registerNativeCompaction(pi: ExtensionAPI, loadConfig: (ctx: Ext
 				tools: pi.getAllTools(),
 				excludeLastAssistantError,
 				...(excludeLastAssistantError ? {} : { checkpoint }),
+				applyContext: (messages, entries) => {
+					const request = { messages, entries };
+					pi.events?.emit(COMPACTION_CONTEXT_EVENT, request);
+					return request.messages;
+				},
+				blockImages: imagesBlocked(),
 			});
 			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 			if (!auth.ok || !auth.apiKey) throw new Error(auth.ok ? "Magpie authentication is unavailable." : auth.error);

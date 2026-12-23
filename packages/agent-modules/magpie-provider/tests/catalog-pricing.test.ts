@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { expect, it, vi } from "vitest";
+import { createAgentHostContext } from "../../host-context.ts";
 import * as cp from "../catalog-pricing.ts";
 import { createMagpieProvider, discoverModels, readConfig } from "../index.ts";
 import * as fx from "./helpers/fixtures.ts";
@@ -25,7 +26,19 @@ const priceCatalog = () => {
 const regular = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2, magpiePricing: "estimate" };
 const temp = fx.useTempAgentDir("magpie-prices-");
 const cachePath = () => join(temp.dir, "magpie-prices.json");
-const load = (dir = temp.dir, sig?: AbortSignal) => cp.loadModelsDevPricing(sig, dir);
+const load = (dir = temp.dir, sig?: AbortSignal, host?: ReturnType<typeof createAgentHostContext>) =>
+	cp.loadModelsDevPricing(sig, dir, host);
+const refreshed = (dir = temp.dir, host?: ReturnType<typeof createAgentHostContext>) =>
+	cp.getPricingRefreshes(host).get(join(dir, "magpie-prices.json"));
+/** Fetch stalls until the returned timer, standing in for the pricing timeout, is aborted. */
+function stall(mode: string) {
+	const timer = new AbortController();
+	const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timer.signal);
+	const fetch = fx.stubFetch(() =>
+		mode === "headers" ? new Promise(() => {}) : Promise.resolve(new Response(new ReadableStream({ start() {} }))),
+	);
+	return { timer, timeout, fetch };
+}
 const writeCache = (stale = false) => {
 	const fetchedAt = Date.now() - (stale ? cp.PRICING_TTL_MS + 1000 : 1000);
 	return writeFile(cachePath(), JSON.stringify({ version: 2, fetchedAt, prices: cp.modelsDevPrices(priceCatalog()) }));
@@ -147,7 +160,7 @@ it("caches atomically, recovers from corrupt/unwritable/rename/stale errors, and
 
 	for (const mode of ["network", "http", "json", "validation", "empty", "header-cap", "body-cap"] as const) {
 		await writeCache(true);
-		fx.stubFetch(async () => {
+		const fetch = fx.stubFetch(async () => {
 			if (mode === "network") throw new Error("offline");
 			if (mode === "http") return new Response(null, { status: 503 });
 			if (mode === "json") return new Response("{");
@@ -157,26 +170,70 @@ it("caches atomically, recovers from corrupt/unwritable/rename/stale errors, and
 			return new Response(new Uint8Array(cp.PRICING_MAX_BYTES + 1));
 		});
 		const orig = await readFile(cachePath(), "utf8");
-		expect([(await load())!("k3.1-pro"), await readFile(cachePath(), "utf8")]).toEqual([regular, orig]);
+		expect((await load())!("k3.1-pro")).toEqual(regular);
+		await refreshed();
+		expect(fetch).toHaveBeenCalledOnce();
+		expect(await readFile(cachePath(), "utf8")).toBe(orig);
 	}
 
 	await rm(cachePath(), { force: true });
 	const [c1, c2, f1] = [new AbortController(), new AbortController(), fx.stubJson(priceCatalog())];
 	c1.abort(), await expect(load(temp.dir, c1.signal)).rejects.toThrow(), expect(f1).not.toHaveBeenCalled();
+	await writeCache(true);
+	await expect(load(temp.dir, c1.signal)).rejects.toThrow(), expect(f1).not.toHaveBeenCalled();
+	await rm(cachePath(), { force: true });
 	fx.stubFetch(async () => (c2.abort(), Response.json(priceCatalog())));
 	await expect(load(temp.dir, c2.signal)).rejects.toThrow();
 	expect(await readdir(temp.dir)).toEqual(["not-a-directory", "rename-fail"]);
 });
 
-it.each(["headers", "body"])(
-	"bounds stalled %s request and retains stale pricing",
-	async (mode) => {
-		await writeCache(true);
-		fx.stubFetch(() => (mode === "headers" ? new Promise(() => {}) : Promise.resolve(new Response(new ReadableStream({ start() {} })))));
-		expect((await load())!("k3.1-pro")).toEqual(regular);
-	},
-	5000,
-);
+it.each(["headers", "body"])("returns stale pricing without waiting for a stalled %s request, which stays bounded", async (mode) => {
+	await writeCache(true);
+	const { timer, timeout } = stall(mode);
+	const orig = await readFile(cachePath(), "utf8");
+	expect((await load())!("k3.1-pro")).toEqual(regular);
+	const refresh = refreshed();
+	expect(refresh).toBeInstanceOf(Promise);
+	expect(timeout.mock.calls).toEqual([[3000]]);
+	timer.abort();
+	await refresh;
+	expect(refreshed()).toBeUndefined();
+	expect(await readFile(cachePath(), "utf8")).toBe(orig);
+});
+
+it.each(["headers", "body"])("waits for a stalled %s request only up to the timeout without a usable cache", async (mode) => {
+	const { timer, timeout, fetch } = stall(mode);
+	const loading = load();
+	await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+	expect(timeout.mock.calls).toEqual([[3000]]);
+	timer.abort();
+	expect(await loading).toBeUndefined();
+});
+
+it("refreshes a stale cache once per host/module for the next load, independently of its callers' signals", async () => {
+	await writeCache(true);
+	let respond!: (response: Response) => void;
+	const fetch = fx.stubFetch(() => new Promise<Response>((resolve) => void (respond = resolve)));
+	const caller = new AbortController();
+	const host = createAgentHostContext();
+	vi.resetModules();
+	const reloaded = await import("../catalog-pricing.ts");
+	expect(reloaded.loadModelsDevPricing).not.toBe(cp.loadModelsDevPricing);
+	for (const resolve of await Promise.all([
+		load(temp.dir, caller.signal, host),
+		load(temp.dir, undefined, host),
+		reloaded.loadModelsDevPricing(undefined, temp.dir, host),
+	])) {
+		expect(resolve!("k3.1-pro")).toEqual(regular);
+	}
+	caller.abort();
+	const refresh = refreshed(temp.dir, host);
+	respond(Response.json({ lab: { models: { "k3.1-pro": { id: "k3.1-pro", name: "K3.1 Pro", cost: { input: 3, output: 11 } } } } }));
+	await refresh;
+	expect((await load(temp.dir, undefined, host))!("k3.1-pro")).toMatchObject({ input: 3, output: 11 });
+	expect(fetch).toHaveBeenCalledOnce();
+	expect(await readdir(temp.dir)).toEqual(["magpie-prices.json"]);
+});
 
 it("integrates live pricing, fallback, ties, login/offline skips, separate timeouts, and cancellation", async () => {
 	const config = readConfig({ MAGPIE_BASE_URL: "https://gateway.example", MAGPIE_API_KEY: "secret-gateway-key" });

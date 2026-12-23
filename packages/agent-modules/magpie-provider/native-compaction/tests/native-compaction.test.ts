@@ -1,8 +1,9 @@
 import type { Model } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fx from "../../tests/helpers/fixtures.ts";
+import { piInput } from "../../tests/helpers/replay.ts";
 import { isEligibleModel, type MagpieCompactionConfig, registerNativeCompaction } from "../lifecycle.ts";
 import * as nc from "../native-compaction.ts";
 
@@ -348,12 +349,12 @@ it("runs Magpie-owned lifecycle: replay, alias, optouts, fail-closed, config/aut
 	const sealed = op("sealed");
 	const reg = (overrides: Partial<MagpieCompactionConfig> = {}, broken = false) => {
 		const c: MagpieCompactionConfig = { enabled: true, models: ["test-model"], fallbackToBuiltin: true, ...overrides };
-		const { pi, commands, emit } = fx.createMockPi();
+		const { pi, handlers, commands, emit } = fx.createMockPi();
 		registerNativeCompaction(pi, () => {
 			if (broken) throw new Error("bad config");
 			return c;
 		});
-		return { emit, commands };
+		return { handlers, emit, commands };
 	};
 	const fix = (current: string | Model<any> = "magpie", checkpoint?: string | Model<any>, malformed = false) => {
 		const [cur, cp] = [typeof current === "string" ? lm(current) : current, typeof checkpoint === "string" ? lm(checkpoint) : checkpoint];
@@ -367,39 +368,45 @@ it("runs Magpie-owned lifecycle: replay, alias, optouts, fail-closed, config/aut
 		const evBase = { type: "session_before_compact", branchEntries: session.getBranch(), reason: "manual", willRetry: false };
 		const event = { ...evBase, preparation: prep, signal: new AbortController().signal };
 		const payload = { model: cur.id, input: ["stale"], messages: ["stale"], previous_response_id: "stale" };
-		const before = (emit: ReturnType<typeof reg>["emit"]) => emit("before_provider_request", { payload }, ctx) as Promise<any>;
+		const before = async (r: ReturnType<typeof reg>) => {
+			const input = await piInput(ctx, r.handlers.get("context") ?? []);
+			return r.emit("before_provider_request", { payload: { ...payload, input } }, ctx) as Promise<any>;
+		};
 		const runC = (emit: ReturnType<typeof reg>["emit"]) => emit("session_before_compact", event, ctx) as Promise<any>;
 		const context = (emit: ReturnType<typeof reg>["emit"]) =>
 			emit("context", { messages: [{ role: "compactionSummary" }, { role: "user" }] }, ctx);
 		return { ctx, event, abort, notify, auth, before, compact: runC, context };
 	};
-	const { emit } = reg();
+	const r0 = reg();
+	const { emit } = r0;
 	const [f, fOk] = [fix("magpie", "magpie"), fx.stubJson({ output: [sealed] })];
-	expect(await f.before(emit)).toEqual({ model: "test-model", input: [sealed] });
-	expect(await f.context(emit)).toEqual({ messages: [{ role: "user" }] });
+	expect(await f.before(r0)).toEqual({ model: "test-model", input: [sealed] });
+	expect(await f.context(emit)).toEqual({
+		messages: [expect.objectContaining({ role: "custom", customType: nc.NATIVE_COMPACTION_KIND }), { role: "user" }],
+	});
 	const res = await f.compact(emit);
 	const gotOk = [res.compaction.details.modelKey, fOk.mock.calls[0]?.[0], f.abort.mock.calls.length];
 	expect(gotOk).toEqual([nc.modelKey(lm("magpie")), "https://gateway.example/v1/responses", 0]);
 	expect(res.compaction.summary).toContain("Magpie");
 	const other = fix("other");
 	fOk.mockClear();
-	const gotOther = [await other.before(emit), await other.context(emit), await other.compact(emit), fOk.mock.calls.length];
+	const gotOther = [await other.before(r0), await other.context(emit), await other.compact(emit), fOk.mock.calls.length];
 	expect(gotOther).toEqual([undefined, undefined, undefined, 0]);
 	const target = lm("magpie", "auto/gpt-6-astra");
 	const alias = { ...target, id: "gpt-6-astra", magpieAliasTarget: target.id };
-	const [fa, ea] = [fix(alias, target), reg({ models: [target.id] }).emit];
-	expect(await fa.before(ea)).toEqual({ model: alias.id, input: [sealed] });
-	const ac = await fa.compact(ea);
+	const [fa, ra] = [fix(alias, target), reg({ models: [target.id] })];
+	expect(await fa.before(ra)).toEqual({ model: alias.id, input: [sealed] });
+	const ac = await fa.compact(ra.emit);
 	const gotAlias = [ac.compaction.details.modelKey, JSON.parse(String(fOk.mock.calls[0]?.[1]?.body)).model, fa.abort.mock.calls.length];
 	expect(gotAlias).toEqual([nc.modelKey(target), target.id, 0]);
 	for (const opt of [{ enabled: false }, { models: [] }]) {
-		const [e, fo] = [reg(opt).emit, fix("magpie", "magpie")];
-		const gotOpt = [(await fo.before(e)).input, await fo.compact(e), fo.auth.mock.calls.length, await fix("magpie").compact(e)];
+		const [ro, fo] = [reg(opt), fix("magpie", "magpie")];
+		const gotOpt = [(await fo.before(ro)).input, await fo.compact(ro.emit), fo.auth.mock.calls.length, await fix("magpie").compact(ro.emit)];
 		expect(gotOpt).toEqual([[sealed], { cancel: true }, 0, undefined]);
 	}
 	const checkBad = async (cur: string, cp: string, bad: boolean) => {
 		const fm = fix(cur, cp, bad);
-		expect(await fm.before(emit)).toEqual({ model: "test-model", input: [] });
+		expect(await fm.before(r0)).toEqual({ model: "test-model", input: [] });
 		expect([fm.abort.mock.calls.length, await fm.compact(emit), fm.auth.mock.calls.length]).toEqual([1, { cancel: true }, 0]);
 	};
 	await checkBad("magpie", "other", false);
@@ -474,6 +481,18 @@ it("avoids redundant structuredClone calls across context and before_provider_re
 	session.appendMessage({ role: "user", content: "next", timestamp: 1 });
 	const branch = session.getBranch();
 
+	const { pi, handlers, emit } = fx.createMockPi();
+	registerNativeCompaction(pi, () => ({ enabled: true, models: [lm.id], fallbackToBuiltin: true }));
+	const ctx = {
+		model: lm,
+		sessionManager: session,
+		abort: vi.fn(),
+		hasUI: false,
+		ui: { notify: vi.fn() },
+		modelRegistry: { getApiKeyAndHeaders: vi.fn() },
+	} as unknown as ExtensionContext;
+	const input = await piInput(ctx, handlers.get("context") ?? []);
+
 	const cloneSpy = vi.spyOn(globalThis, "structuredClone");
 	try {
 		// Read-only checkpoint inspection performs zero structuredClone calls.
@@ -482,21 +501,10 @@ it("avoids redundant structuredClone calls across context and before_provider_re
 		expect(cloneSpy).toHaveBeenCalledTimes(0);
 
 		// A full turn (context + before_provider_request) clones each checkpoint item only once (inside normalizeItem).
-		const { pi, emit } = fx.createMockPi();
-		registerNativeCompaction(pi, () => ({ enabled: true, models: [lm.id], fallbackToBuiltin: true }));
-		const ctx = {
-			model: lm,
-			sessionManager: session,
-			abort: vi.fn(),
-			hasUI: false,
-			ui: { notify: vi.fn() },
-			modelRegistry: { getApiKeyAndHeaders: vi.fn() },
-		} as unknown as ExtensionContext;
-
 		await emit("context", { messages: [{ role: "compactionSummary" }, { role: "user" }] }, ctx);
 		expect(cloneSpy).toHaveBeenCalledTimes(0);
 
-		const rewritten = (await emit("before_provider_request", { payload: { model: lm.id, input: [] } }, ctx)) as {
+		const rewritten = (await emit("before_provider_request", { payload: { model: lm.id, input } }, ctx)) as {
 			input: nc.ResponseItem[];
 		};
 		expect(rewritten.input).toEqual([...history, uIn("next")]);
@@ -524,4 +532,238 @@ it("avoids redundant structuredClone calls across context and before_provider_re
 	});
 	const res = await compact({ fetchImpl: async () => new Response(body, { headers: sseHdr }) });
 	expect(res.replacementHistory).toEqual([bigOpaque]);
+});
+
+describe("HTTP retry cleanup cancellation", () => {
+	it.each([
+		[1, 503, "abort"],
+		[2, 429, "abort"],
+		[3, 503, "service_unavailable"],
+		[1, 400, "bad_request"],
+	] as const)("on attempt %i, abort during HTTP %i prefix cleanup rejects with %s", async (attempt, status, expected) => {
+		vi.useFakeTimers();
+		const controller = new AbortController();
+		const reason = new Error("cancel during HTTP cleanup");
+		let finishCancel!: () => void;
+		const cancel = vi.fn(() => new Promise<void>((resolve) => void (finishCancel = resolve)));
+		const body = new ReadableStream<Uint8Array>({
+			start(stream) {
+				stream.enqueue(new Uint8Array(16 * 1024));
+			},
+			cancel,
+		});
+		const fetchImpl = vi.fn<typeof fetch>();
+		for (let i = 1; i < attempt; i++) {
+			fetchImpl.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "0" } }));
+		}
+		fetchImpl.mockResolvedValueOnce(new Response(body, { status }));
+		try {
+			const result = compact({ signal: controller.signal, fetchImpl });
+			await tick(0);
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(body.locked).toBe(true);
+			expect(vi.getTimerCount()).toBe(1);
+			controller.abort(reason);
+			finishCancel();
+			if (expected === "abort") {
+				await expect(result).rejects.toBe(reason);
+			} else {
+				await expect(result).rejects.toMatchObject({
+					name: "RemoteCompactionError",
+					code: expected,
+					status,
+					retryable: status === 503,
+					message: `Native Responses compaction failed (${status}): ${expected}`,
+				});
+			}
+			expect(fetchImpl).toHaveBeenCalledTimes(attempt);
+			expect(body.locked).toBe(false);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});
+
+describe("images for a model without image input", () => {
+	const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };
+	const text = (value: string) => ({ type: "text" as const, text: value });
+	const omitted = text("(image omitted: model does not support images)");
+	const toolOmitted = text("(tool image omitted: model does not support images)");
+
+	it.each([
+		["one image", [image]],
+		["adjacent images", [text("look"), image, image, text("done")]],
+		["separated images", [image, text("between"), image]],
+		["images after a quoted placeholder", [omitted, toolOmitted, image, omitted, image]],
+		["a placeholder quoted twice", [image, omitted, omitted, toolOmitted, toolOmitted]],
+	])("sends %s as Pi's own converter does, also from a checkpoint", async (_case, content) => {
+		const session = SessionManager.inMemory();
+		const firstId = session.appendMessage({ role: "user", content, timestamp: 0 });
+		session.appendMessage({ role: "toolResult", toolCallId: "call_1", toolName: "screenshot", content, isError: false, timestamp: 1 });
+		const expected = await piInput({ sessionManager: session, model } as unknown as ExtensionContext, []);
+		expect(expected.map((item) => item.type ?? item.role)).toEqual(["user", "function_call_output"]);
+		expect(nc.effectiveInputForBranch({ branch: session.getBranch(), model, tools: [] })).toEqual(expected);
+
+		const withImages = { ...model, input: ["text", "image"] } as Model<any>;
+		const [stored] = nc.effectiveInputForBranch({ branch: session.getBranch(), model: withImages, tools: [] });
+		expect(JSON.stringify(stored)).toContain(image.data);
+		const opaque = op();
+		session.appendCompaction("native marker", firstId, 100, detailsOf(model, [stored, opaque]));
+		const branch = session.getBranch();
+		expect(nc.effectiveInputForBranch({ branch, model, tools: [] })).toEqual([expected[0], opaque]);
+		expect(nc.effectiveInputForBranch({ branch, model: withImages, tools: [] })).toEqual([stored, opaque]);
+	});
+});
+
+describe("replayed input", () => {
+	const sealed = op("sealed");
+	const history = [uIn("retained question"), sealed];
+	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as any;
+	const prompt = { role: "developer", content: "Pi rules\n\nPinned memory" };
+
+	function registration() {
+		const { pi, handlers, emit } = fx.createMockPi();
+		registerNativeCompaction(pi, () => ({ enabled: true, models: ["test-model"], fallbackToBuiltin: true }));
+		return { contextHandler: handlers.get("context")![0]!, beforeRequest: (payload: unknown, ctx: ExtensionContext) => emit("before_provider_request", { payload }, ctx) as Promise<any> };
+	}
+
+	/** A session whose raw messages from before the checkpoint are still in Pi's context, as after a real compaction. */
+	function compacted({
+		reasoning = true,
+		checkpointType = "compaction",
+	}: { reasoning?: boolean; checkpointType?: "compaction" | "custom" } = {}) {
+		const current = fx.magpieModel({ id: "test-model", reasoning });
+		const session = SessionManager.inMemory();
+		const answer = (value: string, timestamp: number) =>
+			session.appendMessage({
+				...fauxAssistantMessage(value, { timestamp }),
+				provider: current.provider,
+				api: current.api,
+				model: current.id,
+				providerThinkingLevel: "low",
+			});
+		session.appendMessage({
+			role: "system",
+			content: "",
+			sections: { rules: "Pi rules", memory: "Pinned memory" },
+			toolsAdded: [tool("read")],
+			timestamp: 1,
+		});
+		session.appendMessage({ role: "user", content: "summarized question", timestamp: 2 });
+		const keptId = answer("<!-- rewritten -->\nkept answer", 3);
+		session.appendMessage({ role: "user", content: "kept question", timestamp: 4 });
+		const details = detailsOf(current, history);
+		if (checkpointType === "compaction") session.appendCompaction("marker", keptId, 100, details);
+		else session.appendCustomEntry(nc.NATIVE_COMPACTION_KIND, details);
+		const abort = vi.fn();
+		const notify = vi.fn();
+		const ctx = { model: current, sessionManager: session, abort, hasUI: true, ui: { notify } } as unknown as ExtensionContext;
+		return { ctx, session, answer, abort, notify };
+	}
+
+	it.each([
+		["developer", true],
+		["system", false],
+	] as const)("keeps Pi's leading %s prompt first and once", async (role, reasoning) => {
+		const { contextHandler, beforeRequest } = registration();
+		const { ctx, session, abort } = compacted({ reasoning });
+		session.appendMessage({ role: "user", content: "new question", timestamp: 5 });
+		const input = await piInput(ctx, [contextHandler]);
+		expect(input[0]).toEqual({ ...prompt, role });
+		expect((await beforeRequest({ input }, ctx)).input).toEqual([{ ...prompt, role }, ...history, uIn("new question")]);
+		expect(abort).not.toHaveBeenCalled();
+	});
+
+	it.each(["compaction", "custom"] as const)(
+		"sends only what follows a %s checkpoint, even when queued messages share a timestamp",
+		async (checkpointType) => {
+			const { contextHandler, beforeRequest } = registration();
+			const { ctx, session } = compacted({ checkpointType });
+			session.appendMessage({ role: "user", content: "queued with the kept question", timestamp: 4 });
+			session.appendMessage({ role: "user", content: "new question", timestamp: 5 });
+			const input = await piInput(ctx, [contextHandler]);
+			expect((await beforeRequest({ input }, ctx)).input).toEqual([
+				prompt,
+				...history,
+				uIn("queued with the kept question"),
+				uIn("new question"),
+			]);
+		},
+	);
+
+	it("leaves the kept messages in the context for later handlers, ahead of the checkpoint's place", () => {
+		const { contextHandler } = registration();
+		const { ctx, session } = compacted();
+		session.appendMessage({ role: "user", content: "new question", timestamp: 5 });
+		const messages = session.buildSessionProjection().messages.filter((message) => message.role !== "system");
+		expect(contextHandler({ messages }, ctx).messages).toEqual([
+			expect.objectContaining({ role: "assistant", timestamp: 3 }),
+			expect.objectContaining({ content: "kept question" }),
+			expect.objectContaining({ role: "custom", customType: nc.NATIVE_COMPACTION_KIND }),
+			expect.objectContaining({ content: "new question" }),
+		]);
+	});
+
+	it("keeps tool declarations, thinking levels, and later prompt changes that Pi puts into input", async () => {
+		const { contextHandler, beforeRequest } = registration();
+		const { ctx, session, answer } = compacted();
+		session.appendMessage({ role: "user", content: "new question", timestamp: 5 });
+		answer("new answer", 6);
+		session.appendMessage({ role: "system", content: "", sections: { memory: "Updated memory" }, toolsAdded: [tool("grep")], timestamp: 7 });
+		session.appendMessage({ role: "user", content: "follow-up", timestamp: 8 });
+		const input = await piInput(ctx, [contextHandler], {
+			supportsMidConvoSystemMessages: true,
+			supportsAdditionalTools: true,
+			configurationUpdateEffort: "high",
+		});
+		expect((await beforeRequest({ input }, ctx)).input).toEqual([
+			{ type: "additional_tools", role: "developer", tools: [expect.objectContaining({ name: "read" }), expect.objectContaining({ name: "grep" })] },
+			{ ...prompt, content: "Pi rules\n\nUpdated memory" },
+			...history,
+			uIn("new question"),
+			{ type: "configuration_update", reasoning: { effort: "low" } },
+			expect.objectContaining({ type: "message", role: "assistant", content: [{ type: "output_text", text: "new answer", annotations: [] }] }),
+			uIn("follow-up"),
+			{ type: "configuration_update", reasoning: { effort: "high" } },
+		]);
+	});
+
+	it.each(["before", "after"])("sends the context as another extension's handler changed it %s this one", async (order) => {
+		const { contextHandler, beforeRequest } = registration();
+		const { ctx, session, answer } = compacted();
+		answer("<!-- rewritten -->\nnew answer", 5);
+		session.appendMessage({ role: "user", content: "follow-up", timestamp: 6 });
+		const strip = ({ messages }: any) => ({
+			messages: messages.map((message: any) =>
+				message.role !== "assistant"
+					? message
+					: {
+							...message,
+							content: message.content.map((part: any) => ({ ...part, text: part.text.replace("<!-- rewritten -->\n", "") })),
+						},
+			),
+		});
+		const input = await piInput(ctx, order === "before" ? [strip, contextHandler] : [contextHandler, strip]);
+		expect((await beforeRequest({ input }, ctx)).input).toEqual([
+			prompt,
+			...history,
+			expect.objectContaining({ role: "assistant", content: [{ type: "output_text", text: "new answer", annotations: [] }] }),
+			uIn("follow-up"),
+		]);
+	});
+
+	it("blocks a request that lost the checkpoint's place instead of sending part of the history", async () => {
+		const { contextHandler, beforeRequest } = registration();
+		const { ctx, session, abort, notify } = compacted();
+		session.appendMessage({ role: "user", content: "new question", timestamp: 5 });
+		const newest = ({ messages }: any) => ({ messages: messages.slice(-1) });
+		for (const contextHandlers of [[], [newest], [contextHandler, newest], [newest, contextHandler]]) {
+			abort.mockClear();
+			const input = await piInput(ctx, contextHandlers);
+			expect(await beforeRequest({ input }, ctx)).toEqual({ input: [] });
+			expect(abort).toHaveBeenCalledOnce();
+			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("request blocked"), "error");
+		}
+	});
 });

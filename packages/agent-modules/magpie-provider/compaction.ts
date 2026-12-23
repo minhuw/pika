@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./http-stream.ts";
-import { magpieModelName } from "./model-identity.ts";
+import { isOpenAiModelName, magpieModelName } from "./model-identity.ts";
 import { type MagpieCompactionConfig, registerNativeCompaction } from "./native-compaction/lifecycle.ts";
 
 export const COMPACTION_CONFIG_FILE = "magpie-native-compaction.json";
@@ -32,7 +32,7 @@ export function loadMagpieCompactionConfig(
 	catalog: readonly Pick<Model<any>, "provider" | "api" | "id">[] = [],
 ): MagpieCompactionConfig {
 	const responses = catalog.filter((m) => m.provider === "magpie" && m.api === "openai-responses");
-	const auto = (m: Pick<Model<any>, "id">) => /^(?:(?:gpt|chatgpt)-.+|o\d+(?:[-.].+)?)$/.test(magpieModelName(m.id) ?? "");
+	const auto = (m: Pick<Model<any>, "id">) => isOpenAiModelName(magpieModelName(m.id) ?? "");
 	const config: MagpieCompactionConfig = {
 		enabled: true,
 		models: [...new Set(responses.filter(auto).map((m) => m.id))],

@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
 import { calculateCost, type Message, type Model, type Usage } from "@earendil-works/pi-ai";
-import { buildSessionContext, convertToLlm, type SessionEntry, type ToolInfo } from "@earendil-works/pi-coding-agent";
+import {
+	buildSessionContext,
+	convertToLlm,
+	type SessionContext,
+	type SessionEntry,
+	type ToolInfo,
+} from "@earendil-works/pi-coding-agent";
 import { parseMagpieGatewayOrigin } from "../gateway-url.ts";
 import { abortable, isRecord as isJsonObject, readBoundedBytes, streamBoundedResponse } from "../http-stream.ts";
 import { markMagpieUsage } from "../pricing.ts";
@@ -17,8 +23,14 @@ const OPAQUE_TYPES = new Set(["compaction", "compaction_summary"]);
 const STREAM_ERROR_TYPES = new Set(["error", "response.failed", "response.incomplete", "response.error"]);
 const RETAINED_TOKEN_BUDGET = 64_000;
 const MAX_AGENT_MESSAGE_TOKENS = 10_000;
+/** What Pi sends in place of an image while `images.blockImages` is on. */
+const BLOCKED_IMAGE_TEXT = "Image reading is disabled.";
+/** What Pi sends in place of an image to a model without image input, in a user message and in a tool result. */
+const OMITTED_IMAGE_TEXT = "(image omitted: model does not support images)";
+const OMITTED_TOOL_IMAGE_TEXT = "(tool image omitted: model does not support images)";
 const MAX_REMOTE_RETRIES = 2;
 
+type AgentMessage = SessionContext["messages"][number];
 type JsonObject = Record<string, unknown>;
 export type ResponseItem = JsonObject & { type?: string };
 export type NativeCompactionDetails = {
@@ -56,6 +68,8 @@ type BranchInput = {
 	tools: ToolInfo[];
 	excludeLastAssistantError?: boolean;
 	checkpoint?: CheckpointLookupReadOnly;
+	applyContext?: (messages: AgentMessage[], entries: SessionEntry[]) => AgentMessage[];
+	blockImages?: boolean;
 };
 
 const HTTP_STATUS_CODES = {
@@ -258,6 +272,109 @@ export function findNativeCheckpoint(branch: SessionEntry[]): CheckpointLookup {
 		},
 	};
 }
+
+function requireReplayable(
+	lookup: Exclude<CheckpointLookup | CheckpointLookupReadOnly, { status: "none" }>,
+	model: Model<any>,
+): NativeCheckpointRef {
+	if (lookup.status === "invalid") {
+		throw new Error("The latest native Responses compaction checkpoint is malformed.");
+	}
+	if (lookup.checkpoint.details.modelKey !== modelKey(model)) {
+		throw new Error("The latest native compaction checkpoint belongs to a different model.");
+	}
+	return lookup.checkpoint;
+}
+
+/**
+ * Leave blocked images, and images for a model without image input, out of a message or Responses item as Pi does: one
+ * text in place of adjacent images. Pi replaces blocked images before it looks at the model, so their text wins.
+ */
+function withoutImages<T extends object>(message: T, model: Model<any>, blockImages: boolean): T {
+	if (!blockImages && model.input.includes("image")) return message;
+	const { role, content } = message as { role?: unknown; content?: unknown };
+	const isImage = (part: unknown) => isJsonObject(part) && (part.type === "image" || part.type === "input_image");
+	if (!Array.isArray(content) || !content.some(isImage)) return message;
+	const text = blockImages ? BLOCKED_IMAGE_TEXT : role === "toolResult" ? OMITTED_TOOL_IMAGE_TEXT : OMITTED_IMAGE_TEXT;
+	const parts = content.map((part) => (isImage(part) ? { type: part.type === "image" ? "text" : "input_text", text } : part));
+	const isReplacement = (part: unknown) => isJsonObject(part) && part.text === text;
+	// Only while images are blocked does Pi also drop a repeated text that was in the message itself.
+	const isRepeated = (part: unknown, index: number) =>
+		isReplacement(part) && isReplacement(parts[index - 1]) && (blockImages || isImage(content[index]));
+	return { ...message, content: parts.filter((part, index) => !isRepeated(part, index)) };
+}
+
+/** The stored history as it is sent; the checkpoint keeps its images for when they can be sent again. */
+function replayedHistory(checkpoint: NativeCheckpointRef, model: Model<any>, blockImages: boolean): ResponseItem[] {
+	return checkpoint.details.replacementHistory.map((item) => withoutImages(normalizeItem(item), model, blockImages));
+}
+
+function placeholderText(checkpoint: NativeCheckpointRef): string {
+	return `Native Responses compaction checkpoint ${checkpoint.entryId}.`;
+}
+
+/** Handlers get copies whose content other extensions may have edited, so compare where a message came from. */
+function messageOrigin(message: AgentMessage): string {
+	if (message.role === "compactionSummary") return message.role;
+	return `${message.role}:${message.timestamp}:${message.role === "toolResult" ? message.toolCallId : ""}`;
+}
+
+/**
+ * Put one placeholder between the messages up to the checkpoint and the later ones. The earlier ones stay for readers of
+ * the context that cannot use the checkpoint, such as relay side requests; `replayCheckpoint` leaves them out of the request.
+ * Returns undefined when none of them is found; the request is then blocked for lack of a placeholder.
+ */
+export function withCheckpointPlaceholder(
+	messages: AgentMessage[],
+	branch: SessionEntry[],
+	checkpoint: NativeCheckpointRef,
+): AgentMessage[] | undefined {
+	const replaced = buildSessionContext(branch.slice(0, checkpoint.entryIndex + 1)).messages.map(messageOrigin);
+	let boundary = 0;
+	for (const [index, message] of messages.entries()) {
+		const match = replaced.indexOf(messageOrigin(message));
+		if (match < 0) continue;
+		// Match in order: queued messages on both sides of the checkpoint can share a timestamp.
+		replaced.splice(0, match + 1);
+		boundary = index + 1;
+	}
+	if (boundary === 0) return undefined;
+	return [
+		...messages.slice(0, boundary).filter((message) => message.role !== "compactionSummary"),
+		{ role: "custom", customType: NATIVE_COMPACTION_KIND, content: placeholderText(checkpoint), display: false, timestamp: 0 },
+		...messages.slice(boundary),
+	];
+}
+
+/**
+ * Replace the conversation up to the placeholder in the input Pi built with the replacement history; the system prompt,
+ * tool declarations, and every later item are sent as Pi built them.
+ */
+export function replayCheckpoint(
+	input: unknown,
+	lookup: Exclude<CheckpointLookup | CheckpointLookupReadOnly, { status: "none" }>,
+	model: Model<any>,
+	blockImages = false,
+): ResponseItem[] {
+	const checkpoint = requireReplayable(lookup, model);
+	const items: ResponseItem[] = Array.isArray(input) ? input : [];
+	const text = placeholderText(checkpoint);
+	const index = items.findIndex(
+		(item) =>
+			isJsonObject(item) &&
+			item.role === "user" &&
+			Array.isArray(item.content) &&
+			item.content.length === 1 &&
+			isJsonObject(item.content[0]) &&
+			item.content[0].text === text,
+	);
+	if (index < 0) throw new Error("The request does not show where the native compaction checkpoint belongs.");
+	return [
+		...items.slice(0, index).filter((item) => item.role === "developer" || item.role === "system"),
+		...replayedHistory(checkpoint, model, blockImages),
+		...items.slice(index + 1),
+	];
+}
 function normalizedItemId(value: string | undefined): string | undefined {
 	if (!value) return undefined;
 	const s = value
@@ -285,11 +402,11 @@ function contentToUserParts(content: unknown): unknown[] {
 	}
 	return parts;
 }
-function toolResultOutput(message: JsonObject, model: Model<any>): unknown {
+function toolResultOutput(message: JsonObject): unknown {
 	const content = Array.isArray(message.content) ? message.content : [];
 	const text = content.flatMap((p) => (isJsonObject(p) && p.type === "text" && typeof p.text === "string" ? [p.text] : [])).join("\n");
 	const images = content.filter((p): p is JsonObject => isJsonObject(p) && p.type === "image");
-	if (!images.length || !model.input.includes("image")) return text || (images.length ? "(see attached image)" : "(no tool output)");
+	if (!images.length) return text || "(no tool output)";
 	return [...(text ? [{ type: "input_text", text }] : []), ...images.flatMap(toInputImage)];
 }
 const toSearchTool = ({ name, description, parameters }: ToolInfo) => ({
@@ -301,7 +418,7 @@ const toSearchTool = ({ name, description, parameters }: ToolInfo) => ({
 	defer_loading: true,
 });
 
-function messagesToResponseItems(model: Model<any>, messages: Message[], tools: ToolInfo[]): ResponseItem[] {
+function messagesToResponseItems(messages: Message[], tools: ToolInfo[]): ResponseItem[] {
 	const items: ResponseItem[] = [];
 	const toolsByName = new Map(tools.map((t) => [t.name, t]));
 	const pending = new Map<string, string>();
@@ -335,13 +452,20 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 					const id = normalizedItemId(rawItemId);
 					pending.set(b.id, call_id);
 					const name = String(b.name ?? "");
-					items.push({ type: "function_call", call_id, ...(id ? { id } : {}), name, arguments: JSON.stringify(b.arguments ?? {}) });
+					items.push({
+						type: "function_call",
+						call_id,
+						...(id ? { id } : {}),
+						name,
+						status: "completed",
+						arguments: JSON.stringify(b.arguments ?? {}),
+					});
 				}
 			}
 		} else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
 			const [call_id] = msg.toolCallId.split("|");
 			pending.delete(msg.toolCallId);
-			items.push({ type: "function_call_output", call_id, output: toolResultOutput(msg, model) });
+			items.push({ type: "function_call_output", call_id, output: toolResultOutput(msg) });
 			const added = Array.isArray(msg.addedToolNames)
 				? msg.addedToolNames.flatMap((n) => (typeof n === "string" && toolsByName.has(n) ? [toolsByName.get(n)!] : []))
 				: [];
@@ -362,7 +486,19 @@ function messagesToResponseItems(model: Model<any>, messages: Message[], tools: 
 	flushOrphaned();
 	return items;
 }
-export function effectiveInputForBranch({ branch: raw, model, tools, excludeLastAssistantError, checkpoint }: BranchInput): ResponseItem[] {
+/**
+ * Canonical input for a compaction request, which carries no system prompt. `applyContext` makes other extensions'
+ * context changes to the messages built from `entries`.
+ */
+export function effectiveInputForBranch({
+	branch: raw,
+	model,
+	tools,
+	excludeLastAssistantError,
+	checkpoint,
+	applyContext,
+	blockImages: rawBlockImages,
+}: BranchInput): ResponseItem[] {
 	let branch = raw;
 	let excluded = false;
 	if (excludeLastAssistantError) {
@@ -373,13 +509,23 @@ export function effectiveInputForBranch({ branch: raw, model, tools, excludeLast
 			excluded = true;
 		}
 	}
-	const cp = !excluded && checkpoint !== undefined ? checkpoint : inspectNativeCheckpoint(branch);
-	if (cp.status === "invalid") throw new Error("The latest native Responses compaction checkpoint is malformed.");
-	if (cp.status === "valid" && cp.checkpoint.details.modelKey !== modelKey(model))
-		throw new Error("The latest native compaction checkpoint belongs to a different model.");
-	const prefix = cp.status === "valid" ? cp.checkpoint.details.replacementHistory.map(normalizeItem) : [];
-	const slice = cp.status === "valid" ? branch.slice(cp.checkpoint.entryIndex + 1) : branch;
-	return [...prefix, ...messagesToResponseItems(model, convertToLlm(buildSessionContext(slice).messages), tools)];
+	const blockImages = rawBlockImages === true;
+	const itemsFor = (entries: SessionEntry[]): ResponseItem[] => {
+		const { messages } = buildSessionContext(entries);
+		const llmMessages = convertToLlm(applyContext ? applyContext(messages, entries) : messages);
+		return messagesToResponseItems(
+			llmMessages.map((message) => withoutImages(message, model, blockImages)),
+			tools,
+		);
+	};
+	const lookup = !excluded && checkpoint !== undefined ? checkpoint : inspectNativeCheckpoint(branch);
+	if (lookup.status === "none") return itemsFor(branch);
+	const cp = requireReplayable(lookup, model);
+	return [
+		...replayedHistory(cp, model, blockImages),
+		// Project only the tail: Pi stops at its missing checkpoint parent and applies context edits.
+		...itemsFor(branch.slice(cp.entryIndex + 1)),
+	];
 }
 export function resolveCompactUrl(baseUrl: string | undefined): string {
 	const trimmed = baseUrl?.trim();
@@ -547,7 +693,7 @@ export async function callRemoteCompaction(params: RemoteCompactionParams): Prom
 	const { url, headers, body, model, signal, fetchImpl = fetch, timeoutMs = DEFAULT_REMOTE_COMPACTION_TIMEOUT_MS } = params;
 	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError(`Invalid remote compaction timeoutMs: ${String(timeoutMs)}`);
 	for (let attempt = 0; ; attempt++) {
-		let retryAfterMs: number | undefined;
+		let errorResponse: Response | undefined;
 		try {
 			const timeout = new AbortController();
 			const attemptSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
@@ -557,6 +703,7 @@ export async function callRemoteCompaction(params: RemoteCompactionParams): Prom
 				const init: RequestInit = { method: "POST", redirect: "error", headers, body: JSON.stringify(body), signal: attemptSignal };
 				const response = await waitForAbort(fetchImpl(url, init), attemptSignal, (late) => void late.body?.cancel().catch(() => {}));
 				if (!response.ok) {
+					errorResponse = response;
 					const prefix = await readBoundedUtf8(response, MAX_ERROR_PREFIX_BYTES, "truncate", attemptSignal).catch((e) => {
 						if (attemptSignal.aborted) throw e;
 						return "";
@@ -565,7 +712,6 @@ export async function callRemoteCompaction(params: RemoteCompactionParams): Prom
 					const authUnavailable = isAuthUnavailable(prefix);
 					const code: RemoteCompactionErrorCode = authUnavailable ? "auth_unavailable" : httpStatusErrorCode(status);
 					const retryable = Boolean(status && (status === 408 || status === 409 || status === 429 || status >= 500) && !authUnavailable);
-					if (retryable) retryAfterMs = parseRetryDelay(response);
 					throw remoteErr(code, retryable, `Native Responses compaction failed (${status ?? "unknown"}): ${code}`, status);
 				}
 				const parsed = await readCompactResponse(response, attemptSignal);
@@ -579,7 +725,11 @@ export async function callRemoteCompaction(params: RemoteCompactionParams): Prom
 				if (timer !== undefined) clearTimeout(timer);
 			}
 		} catch (error) {
-			if (signal?.aborted || (error instanceof RemoteCompactionError && !error.retryable) || attempt === MAX_REMOTE_RETRIES) throw error;
+			if (attempt === MAX_REMOTE_RETRIES) throw error;
+			if (error instanceof RemoteCompactionError && !error.retryable) throw error;
+			// For retryable HTTP responses, delay propagates a caller abort during reader cleanup.
+			if (!errorResponse && signal?.aborted) throw error;
+			const retryAfterMs = errorResponse && parseRetryDelay(errorResponse);
 			await delay(retryAfterMs ?? Math.min(1000 * 2 ** attempt, MAX_RETRY_DELAY_MS), signal);
 		}
 	}

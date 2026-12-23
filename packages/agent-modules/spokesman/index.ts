@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Api, AssistantMessage, Context, Message, Model, TextContent, Usage } from "@earendil-works/pi-ai";
 import {
 	getAgentDir,
+	type ContextEvent,
 	type CustomEntry,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -47,6 +48,8 @@ export const SPOKESMAN_STATE_ENTRY = "spokesman";
 export const SPOKESMAN_REWRITE_ENTRY = "spokesman-rewrite";
 export const HIDDEN_ORIGINAL_MARKER = "<!-- spokesman:rewritten -->\n";
 
+/** Sent by Magpie's native compaction; the contract is in packages/agent-modules/magpie-provider/native-compaction/lifecycle.ts. */
+const COMPACTION_CONTEXT_EVENT = "pi-extensions.compaction-context.v1";
 const SESSION_LINK_TYPE = "pi-extensions.session-link";
 const RESERVED_SUBCOMMANDS = new Set(["off", "default", "status", "rewrite", "for"]);
 const INVALID_MODEL_WARNING =
@@ -508,15 +511,18 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 		};
 	});
 
-	pi.on("context", (event, ctx) => {
-		const branch = ctx.sessionManager.getBranch();
+	/** The messages with every rewritten reply as the transcript shows it and no marker, or undefined if none changes. */
+	function withRewrites(
+		contextMessages: ContextEvent["messages"],
+		branch: SessionEntry[],
+	): ContextEvent["messages"] | undefined {
 		const rewritesByTarget = new Map<string, string>();
 		for (const entry of branch) {
 			if (entry.type !== "custom" || entry.customType !== SPOKESMAN_REWRITE_ENTRY) continue;
 			const data = entry.data as SpokesmanRewriteData | undefined;
 			if (data?.targetEntryId && data.rewrittenText) rewritesByTarget.set(data.targetEntryId, data.rewrittenText);
 		}
-		const hasAnyMarker = event.messages.some(
+		const hasAnyMarker = contextMessages.some(
 			(m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b) => b.type === "text" && hasMarker(b.text)),
 		);
 		if (rewritesByTarget.size === 0 && !hasAnyMarker) return undefined;
@@ -536,7 +542,7 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 
 		let changed = false;
 		let cursor = 0;
-		const messages = event.messages.map((message) => {
+		const messages = contextMessages.map((message) => {
 			if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
 			const idx = assistantEntries.findIndex(
 				(entry, i) => i >= cursor && typeof message.timestamp === "number" && entry.message.timestamp === message.timestamp,
@@ -569,7 +575,17 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 			changed = true;
 			return { ...message, content: nextContent } as Message;
 		});
-		return changed ? { messages } : undefined;
+		return changed ? messages : undefined;
+	}
+
+	pi.on("context", (event, ctx) => {
+		const messages = withRewrites(event.messages, ctx.sessionManager.getBranch());
+		return messages ? { messages } : undefined;
+	});
+
+	pi.events?.on(COMPACTION_CONTEXT_EVENT, (data) => {
+		const request = data as { messages: ContextEvent["messages"]; entries: SessionEntry[] };
+		request.messages = withRewrites(request.messages, request.entries) ?? request.messages;
 	});
 
 	pi.registerCommand("spokesman", {

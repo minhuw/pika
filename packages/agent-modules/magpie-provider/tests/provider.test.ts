@@ -62,6 +62,21 @@ it("normalizes config, parses/validates metadata, chooses native APIs, and retai
 	expect(models[2]).toMatchObject({ api: "anthropic-messages", baseUrl: config.origin, compat: { forceAdaptiveThinking: true } });
 	expect(models[2].thinkingLevelMap).not.toHaveProperty("off");
 	expect([models[3].thinkingLevelMap?.off, models[3].compat]).toEqual([null, { sendSessionAffinityHeaders: true }]);
+	const every = ["/v1/chat/completions", "/v1/responses", "/v1/messages"];
+	for (const [id, native_endpoints, api] of [
+		["relay/claude/claude-opus-5-6", every, "anthropic-messages"],
+		["relay/claude-opus-5-6", ["/v1/chat/completions", "/v1/responses"], "openai-completions"],
+		["codex/gpt-6-astra", every, "openai-responses"],
+		["openai/o3-mini", every, "openai-responses"],
+		["volcengine/glm-5.4", every, "openai-completions"],
+		["minimax-cn/MiniMax-M4", ["/v1/chat/completions", "/v1/messages"], "openai-completions"],
+		["grok/grok-4.7@500k", ["/v1/responses"], "openai-responses"],
+		["relay/claude-opus-5-6", undefined, "openai-completions"],
+	] as const) {
+		const [model] = parseModels({ data: [{ id, native_endpoints }] }, config.origin);
+		expect(model).toMatchObject({ id, api, baseUrl: api === "anthropic-messages" ? config.origin : `${config.origin}/v1` });
+		expect((model as { promptCache?: unknown }).promptCache).toBeUndefined();
+	}
 	const badLim = { context_window: Number.MAX_SAFE_INTEGER + 1, max_output_tokens: -1, reasoning: "true", modalities: { input: "image" } };
 	const skipA = [null, {}, { id: " " }, { id: 4 }, { id: "image", modalities: { output: ["image"] } }];
 	const olderRow = { id: "claude-3-7-sonnet", native_endpoints: ["/v1/messages"], reasoning: true };
