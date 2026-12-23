@@ -519,7 +519,7 @@ The proxy can handle viewer authentication with basic auth, forward auth through
 PIKA_PRICES=off cargo test --locked --workspace  # no web build needed; the UI routes serve the placeholder
 ```
 
-Use a shared target directory when running from the repository root (`pnpm run rust:test` sets `CARGO_TARGET_DIR="$HOME/.cache/pika-target"`).
+Both the root workspace and `workers/pika-edge` share the repository `target/` directory via `.cargo/config.toml` (override with `CARGO_TARGET_DIR` if needed).
 
 The web UI is React 19, Vite 8, TypeScript, and Tailwind v4 in [`apps/web/`](../../apps/web/). Keep the full repository checkout: its Vite build reads the whitelisted Markdown sources outside `apps/web/` as well. Run the API and web dev server in separate terminals from the repository root:
 

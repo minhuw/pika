@@ -41,7 +41,7 @@ pnpm run build:web
 The web build reads repository Markdown, so copying only `apps/web` is insufficient. It writes `apps/web/dist`. Back at the repository root, build the release binary after the web build:
 
 ```bash
-CARGO_TARGET_DIR="$HOME/.cache/pika-target" cargo build --release --locked --bin pika
+cargo build --release --locked --bin pika
 ```
 
 Release builds embed `apps/web/dist` in the `pika` binary. Debug builds and Rust tests can run without it and serve a placeholder when no UI build exists. For the local API, Vite server, and end-to-end checks, follow [pika development](../crates/pika-server/README.md#development).

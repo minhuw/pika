@@ -7,7 +7,7 @@ It needs about 14 GiB of free disk in `$TMPDIR` and takes about 16 minutes on an
 
 The script:
 
-1. builds `pika` and the `perf` example in release mode (`CARGO_TARGET_DIR` defaults to `~/.cache/pika-target`);
+1. builds `pika` and the `perf` example in release mode (`CARGO_TARGET_DIR` defaults to `<repo>/target`);
 2. `perf load` generates the dataset and loads it through `pika::ingest::apply` into a temporary data dir;
 3. `perf check` checks the dataset's shape from the database's own counts and fails when it falls short;
 4. starts `pika serve` on a free localhost port;

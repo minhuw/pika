@@ -10,7 +10,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/.." && pwd)"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/pika-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
 
 scale=()
 if [[ -n "${PIKA_PERF_SCALE:-}" ]]; then
