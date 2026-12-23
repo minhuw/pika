@@ -220,6 +220,16 @@ export function sessionLabel(session: { id?: string; sessionId?: string; name?: 
 	return session.name || session.title || shortId(session.id ?? session.sessionId ?? "");
 }
 
+/** What rooms and direct messages call a session: its handle, or its label when it has none. */
+export function relayName(session: { handle?: string; id?: string; sessionId?: string; name?: string; title?: string }): string {
+	return session.handle || sessionLabel(session);
+}
+
+/** The session's own name or title, shown beside its handle; without a handle `relayName` says it already. */
+export function relayTitle(session: { handle?: string; name?: string; title?: string }): string | undefined {
+	return session.handle ? session.name || session.title : undefined;
+}
+
 export function senderLabel(sender: RelaySender): string {
 	return sender.kind === "web" ? "You (web)" : `${sessionLabel(sender)} on ${deviceLabel(sender)}`;
 }

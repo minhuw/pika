@@ -7,14 +7,15 @@ import { createFakeServer, type FakeMemory } from "./support/server";
 
 const USER: MemoryScope = { key: "user", kind: "user", label: "user" };
 const PIKA: MemoryScope = { key: "repo:https://github.com/acme/pika", kind: "project", label: "pika" };
+const OPS: MemoryScope = { key: "room:ops", kind: "room", label: "ops" };
 const EMPTY: MemoryScope = { key: "local:scratch@00000000-0000-4000-8000-000000000001", kind: "project", label: "scratch" };
 const DEVICE = "00000000-0000-4000-8000-000000000001";
 
 const at = (m: number) => new Date(Date.parse("2026-11-01T09:00:00.000Z") + m * 60_000).toISOString();
 const scopePath = (s: MemoryScope) => `/memory?${new URLSearchParams({ scope: s.key })}`;
 const summary = (scope: MemoryScope, noteCount: number, updatedAt: string | null, extra: Partial<MemoryScopeSummary> = {}): MemoryScopeSummary => ({ ...scope, noteCount, updatedAt, ...extra });
-const bScope = (s: MemoryScope, pinned: number, archival: number, indexBytes: number, indexLines: number, mins: number, limits = true) =>
-	summary(s, pinned + archival, at(mins), { pinnedCount: pinned, archivalCount: archival, indexBytes, indexLines, ...(limits ? { limitBytes: 8192, limitLines: 200 } : {}) });
+const bScope = (s: MemoryScope, pinned: number, archival: number, indexBytes: number, indexLines: number, mins: number, limitBytes: number | false = 8192) =>
+	summary(s, pinned + archival, at(mins), { pinnedCount: pinned, archivalCount: archival, indexBytes, indexLines, ...(limitBytes === false ? {} : { limitBytes, limitLines: 200 }) });
 const note = (id: string, scope: MemoryScope, fields: Partial<MemoryNote> = {}): MemoryNote => ({
 	id, scope, category: "feedback", title: `Note ${id}`, hook: `Hook ${id}`, body: "", provenance: "agent",
 	sources: [], revision: 1, createdAt: at(0), updatedAt: at(0), deletedAt: null, deviceId: DEVICE, sessionId: null, ...fields,
@@ -169,23 +170,46 @@ describe("Memory page", () => {
 	it("renders per-scope pinned budgets and tier counts, degrading cleanly when absent", async () => {
 		const OVER: MemoryScope = { key: "repo:https://github.com/acme/over", kind: "project", label: "over" };
 		mountMemory("/memory", {
-			scopes: [bScope(USER, 12, 5, 4120, 95, 30), bScope(PIKA, 3, 0, 6800, 140, 60, false), bScope(OVER, 4, 0, 9000, 210, 70), summary(EMPTY, 1, at(90))],
+			scopes: [bScope(USER, 12, 5, 2120, 95, 30, 4096), bScope(PIKA, 3, 0, 6800, 170, 60, false), bScope(OVER, 4, 0, 9000, 210, 70), summary(EMPTY, 1, at(90))],
 			notes: [note("u1", USER, { title: "User pinned", tier: "pinned" }), note("p1", PIKA, { title: "Pika pinned" }), note("o1", OVER, { title: "Over pinned" }), note("e1", EMPTY, { title: "Legacy note" })],
 			revisions: {},
 		});
 		const rows = await findScopeRows(4);
 		expect([Boolean(within(rows[0]).getByText("12 pinned · 5 archival")), Boolean(within(rows[1]).getByText("3 notes")), Boolean(within(rows[3]).getByText("1 note")), rows[3].querySelector("[data-scope-budget]")]).toEqual([true, true, true, null]);
-		for (const [i, state, text] of [[0, "ok", "4,120 / 8,192 B"], [1, "warn", "6,800 / 8,192 B"], [2, "over", "9,000 / 8,192 B"]] as const) expectBudget(rows[i], "[data-scope-budget]", state, text);
-		expectBudget(await screen.findByRole("region", { name: "user" }), "[data-scope-budget-header]", "ok", "4,120 / 8,192 B · 95 / 200 lines");
+		// Bytes without the server's limit are left out, as it differs by kind; >=80% of the lines -> warn state.
+		for (const [i, state, text] of [[0, "ok", "2,120 / 4,096 B"], [1, "warn", "170 / 200 lines"], [2, "over", "9,000 / 8,192 B"]] as const) expectBudget(rows[i], "[data-scope-budget]", state, text);
+		expectBudget(await screen.findByRole("region", { name: "user" }), "[data-scope-budget-header]", "ok", "2,120 / 4,096 B · 95 / 200 lines");
 
 		fireEvent.click(rows[1]);
 		const pikaRegion = await screen.findByRole("region", { name: "pika" });
-		expectBudget(pikaRegion, "[data-scope-budget-header]", "warn", "6,800 / 8,192 B · 140 / 200 lines");
+		const pikaHeaderBudget = expectBudget(pikaRegion, "[data-scope-budget-header]", "warn", "170 / 200 lines");
+		expect(pikaHeaderBudget.textContent).toBe("170 / 200 lines");
 		expect(pikaRegion.querySelector("[data-tier-filter]")).toBeNull();
 
 		fireEvent.click(rows[3]);
 		const emptyRegion = await screen.findByRole("region", { name: "scratch" });
 		expect([emptyRegion.querySelector("[data-scope-budget-header]"), emptyRegion.querySelector("[data-tier-filter]")]).toEqual([null, null]);
+	});
+
+	it("shows a room as #name with its own limits and no dreams", async () => {
+		const server = mountMemory("/memory", {
+			scopes: [
+				summary(PIKA, 0, at(60)),
+				bScope(OPS, 1, 0, 3500, 40, 30, 4096),
+			],
+			notes: [note("r1", OPS, { title: "Who owns what" })],
+			revisions: {},
+		});
+		await screen.findByRole("region", { name: "Dreams" }, firstRender);
+		const row = document.querySelector<HTMLElement>(`[data-memory-scope="${OPS.key}"]`)!;
+		expectTexts(row, ["#ops", "room"]);
+		expectBudget(row, "[data-scope-budget]", "warn", "3,500 / 4,096 B");
+
+		fireEvent.click(row);
+		const region = await screen.findByRole("region", { name: "#ops" });
+		expect(await within(region).findByRole("heading", { name: "Who owns what" })).toBeTruthy();
+		expect(screen.queryByRole("region", { name: "Dreams" })).toBeNull();
+		expect(server.calls.some((call) => call.includes("/memory/batches") && call.includes("room"))).toBe(false);
 	});
 
 	it("badges archival notes and revisions, and filters notes by tier", async () => {

@@ -17,7 +17,6 @@ import type {
 } from "../lib/types";
 
 const LINK = "text-accent underline decoration-accent/35 underline-offset-[3px] hover:decoration-accent";
-const DEFAULT_LIMIT_BYTES = 8192;
 const DEFAULT_LIMIT_LINES = 200;
 
 type TierFilter = "all" | MemoryTier;
@@ -59,19 +58,24 @@ interface ScopeBudgetInfo {
 	state: BudgetState;
 }
 
+/** A room reads as the chatroom list shows it. */
+function scopeName(scope: MemoryScopeSummary): string {
+	return scope.kind === "room" ? `#${scope.label}` : scope.label;
+}
+
 function scopeBudget(scope: MemoryScopeSummary): ScopeBudgetInfo | null {
-	const hasBytes = scope.indexBytes !== undefined;
+	// The byte limit differs by kind, so bytes show only against the limit the server names.
+	const hasBytes = scope.indexBytes !== undefined && scope.limitBytes !== undefined;
 	const hasLines = scope.indexLines !== undefined;
 	if (!hasBytes && !hasLines) return null;
 
-	const limitBytes = scope.limitBytes ?? DEFAULT_LIMIT_BYTES;
 	const limitLines = scope.limitLines ?? DEFAULT_LIMIT_LINES;
 
-	const byteRatio = hasBytes && limitBytes > 0 ? scope.indexBytes! / limitBytes : 0;
+	const byteRatio = hasBytes && scope.limitBytes! > 0 ? scope.indexBytes! / scope.limitBytes! : 0;
 	const lineRatio = hasLines && limitLines > 0 ? scope.indexLines! / limitLines : 0;
 	const ratio = Math.max(byteRatio, lineRatio);
 
-	const bytesLabel = hasBytes ? `${formatInt(scope.indexBytes!)} / ${formatInt(limitBytes)} B` : undefined;
+	const bytesLabel = hasBytes ? `${formatInt(scope.indexBytes!)} / ${formatInt(scope.limitBytes!)} B` : undefined;
 	const linesLabel = hasLines ? `${formatInt(scope.indexLines!)} / ${formatInt(limitLines)} lines` : undefined;
 	const rowLabel = lineRatio > byteRatio && linesLabel ? linesLabel : (bytesLabel ?? linesLabel!);
 	const summary = [bytesLabel, linesLabel].filter(Boolean).join(" · ");
@@ -173,7 +177,7 @@ function ScopeRow({ scope, selected }: { scope: MemoryScopeSummary; selected: bo
 			data-memory-scope={scope.key}
 		>
 			<span className="flex min-w-0 items-center gap-2">
-				<span className={cx("min-w-0 flex-1 truncate text-[13.5px]", selected ? "font-semibold" : "font-medium")}>{scope.label}</span>
+				<span className={cx("min-w-0 flex-1 truncate text-[13px]", selected ? "font-semibold" : "font-medium")}>{scopeName(scope)}</span>
 				<Pill>{scope.kind}</Pill>
 			</span>
 			<span className="flex min-w-0 items-center gap-x-3 text-[12px] text-muted">
@@ -461,7 +465,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 	const notes = useQuery({ queryKey: ["memory-notes", key], queryFn: () => api.memoryNotes(key), enabled: scope !== undefined });
 	const [tierFilter, setTierFilter] = useState<TierFilter>("all");
 	if (!scope || (notes.error instanceof ApiError && notes.error.status === 404)) {
-		return <EmptyState title="No such scope">It may have been deleted with its project.</EmptyState>;
+		return <EmptyState title="No such scope">It may have been deleted with its project or chatroom.</EmptyState>;
 	}
 	const budget = scopeBudget(scope);
 	const allNotes = notes.data?.notes ?? [];
@@ -476,7 +480,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 		<section aria-labelledby="memory-scope-title" data-memory-notes={scope.key}>
 			<div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line-strong pb-1.5">
 				<h2 id="memory-scope-title" className="text-[16px] font-semibold">
-					{scope.label}
+					{scopeName(scope)}
 				</h2>
 				<Pill>{scope.kind}</Pill>
 				<span className="mono min-w-0 truncate text-[12px] text-subtle">{scope.key}</span>
@@ -521,7 +525,7 @@ function ScopeNotes({ scope }: { scope: MemoryScopeSummary | undefined }) {
 					))}
 				</div>
 			)}
-			<ScopeDreams scope={scope} />
+			{scope.kind !== "room" && <ScopeDreams scope={scope} />}
 		</section>
 	);
 }
@@ -538,7 +542,7 @@ export function MemoryPage() {
 		<Page className="pb-24">
 			<div data-memory-page="">
 				<PageTitle>Memory</PageTitle>
-				<p className="mt-2 max-w-[70ch] text-[14px] text-muted">Notes your agents keep for you and for each project. Agents save and forget them, and dreams consolidate them from recent sessions; this page shows them and can undo a dream.</p>
+				<p className="mt-2 max-w-[70ch] text-[14px] text-muted">Notes your agents keep for you, for each project, and for each chatroom. Agents save and forget them, and dreams consolidate yours and the projects’ from recent sessions; this page shows them and can undo a dream.</p>
 				{scopes.isPending ? (
 					<div className="mt-6" aria-busy="true" aria-label="Loading memory">
 						{[0, 1, 2].map((i) => (

@@ -20,7 +20,7 @@ import {
 import { Link } from "react-router";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, formatRelative, plural } from "../../lib/format";
-import { formatBytes, messageShape, plainLine, previewSource, sessionLabel, shortId } from "../../lib/relay";
+import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTitle, shortId } from "../../lib/relay";
 import { Icon } from "../icons";
 import { Markdown } from "../Markdown";
 import { BUTTON, cx, Pill } from "../ui";
@@ -106,8 +106,10 @@ function MessageRecord({
 	const shape = useMemo(() => messageShape(message.text), [message.text]);
 	const whole = !shape.long || (!readerMode && expanded);
 	const where = senderWhere(message.from);
-	const bareSender = message.from.kind === "session" && !message.from.name && !message.from.title;
-	const bareRecipient = Boolean(message.to && !message.to.name && !message.to.title);
+	const senderTitle = message.from.kind === "session" ? relayTitle(message.from) : undefined;
+	const recipientTitle = message.to && relayTitle(message.to);
+	const bareSender = message.from.kind === "session" && !message.from.handle && !message.from.name && !message.from.title;
+	const bareRecipient = Boolean(message.to && !message.to.handle && !message.to.name && !message.to.title);
 	const readLabel = readerMode ? (selected ? "Close reader" : "Read in full") : expanded ? "Show less" : "Show all";
 
 	const handleCopy = () => {
@@ -155,6 +157,11 @@ function MessageRecord({
 						{senderName(message.from)}
 					</span>
 				)}
+				{senderTitle && (
+					<span className="max-w-[32ch] min-w-0 truncate text-[12px] text-muted" title={senderTitle}>
+						{senderTitle}
+					</span>
+				)}
 				{where && <span className="text-[12px] text-muted">{where}</span>}
 				{message.to && (
 					<>
@@ -171,11 +178,16 @@ function MessageRecord({
 									bareRecipient && "mono",
 								)}
 							>
-								{sessionLabel(message.to)}
+								{relayName(message.to)}
 							</Link>
 						) : (
 							<span className={cx("text-[14px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
-								{sessionLabel(message.to)}
+								{relayName(message.to)}
+							</span>
+						)}
+						{recipientTitle && (
+							<span className="max-w-[32ch] min-w-0 truncate text-[12px] text-muted max-sm:hidden" title={recipientTitle}>
+								{recipientTitle}
 							</span>
 						)}
 					</>

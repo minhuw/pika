@@ -18,6 +18,16 @@ export function StateDot({ state }: { state: PeerState }) {
 	);
 }
 
+/** A session's handle with its title after it, for a line that truncates: the title is cut first. Just the label without a handle. */
+export function SessionName({ label, title }: { label: string; title?: string }) {
+	if (!title) return label;
+	return (
+		<>
+			{label} <span className="font-normal text-muted">{title}</span>
+		</>
+	);
+}
+
 /** Marks a room's representative; outlined in a subtle badge, or softened on inverted surfaces. */
 export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 	return (

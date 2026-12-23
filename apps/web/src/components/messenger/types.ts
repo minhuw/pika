@@ -18,6 +18,8 @@ export interface DmThread {
 	key: string;
 	sessionId: string;
 	label: string;
+	/** The session's own name or title, when `label` is its handle. */
+	title?: string;
 	named: boolean;
 	device: string;
 	project: string;

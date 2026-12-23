@@ -4,7 +4,7 @@ import { useApi } from "../../lib/api";
 import { plural } from "../../lib/format";
 import { MAX_TEXT_BYTES, RELAY_EVENTS_KEY, RELAY_ROOMS_KEY, relayRoomKey, utf8Length } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
-import { buildMentionCandidates, detectActiveMention, formatError } from "./helpers";
+import { buildMentionCandidates, detectActiveMention, formatError, names } from "./helpers";
 import type { DmThread, MentionCandidate, ReplyDraft, SendFeedback, ThreadSelection } from "./types";
 
 export interface ComposerController {
@@ -176,14 +176,17 @@ export function useComposer({
 					onClearReply();
 					setSelectedMentions(new Set());
 					const notified = sent.notified?.length ?? 0;
-					const unmatched = sent.unmatched ?? [];
+					const ambiguous = sent.ambiguous ?? [];
+					// The server lists an ambiguous token among the unmatched too, for older clients.
+					const unmatched = (sent.unmatched ?? []).filter((token) => !ambiguous.some((item) => item.token === token));
 					setSendFeedback({
 						tone: "ok",
 						message:
 							(notified > 0 ? `Posted and notified ${plural(notified, "agent")}` : "Posted to the room's history")
 							+ (unmatched.length > 0
 								? `. Not members: ${unmatched.map((token) => `@${token.replace(/^@/, "")}`).join(", ")}`
-								: ""),
+								: "")
+							+ ambiguous.map((item) => `. @${item.token.replace(/^@/, "")} could be ${names(item.members)}`).join(""),
 					});
 				}
 				await Promise.all([

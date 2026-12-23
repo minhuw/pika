@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect } from "react";
-import { formatBytes, sessionLabel, shortId } from "../../lib/relay";
+import { formatBytes, relayName, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
 import { KeycapGroup } from "../Keycap";
@@ -113,7 +113,7 @@ export function Composer({
 									data-imessage-mention={m.sessionId}
 									data-imessage-notify-chip={m.sessionId}
 									aria-pressed={active}
-									title={[m.project, memberDevice(m)].filter(Boolean).join(" · ") || m.sessionId}
+									title={[relayTitle(m), m.project, memberDevice(m)].filter(Boolean).join(" · ") || m.sessionId}
 									className={cx(
 										"inline-flex h-6 max-w-[22ch] items-center gap-1 rounded-sm border px-2 font-medium transition-colors duration-100",
 										active
@@ -121,7 +121,7 @@ export function Composer({
 											: "border-line-strong bg-raised text-ink hover:bg-hover",
 									)}
 								>
-									<span className="truncate">{sessionLabel(m)}</span>
+									<span className="truncate">{relayName(m)}</span>
 									{isRep && <RepBadge />}
 								</button>
 							);

@@ -313,10 +313,10 @@ export interface RunDetail {
 	truncated?: boolean;
 }
 
-/** A memory scope: the single user scope, or a project's. */
+/** A memory scope: the single user scope, a project's, or a chatroom's. */
 export interface MemoryScope {
 	key: string;
-	kind: "user" | "project";
+	kind: "user" | "project" | "room";
 	label: string;
 }
 
@@ -609,6 +609,8 @@ export type RelaySessionState = "idle" | "busy";
 /** A pi session holding an open relay connection, from `GET relay/sessions`. */
 export interface OnlineSession {
 	id: string;
+	/** Its name in chatrooms, such as "Milo", permanent once it joined one; absent before that and from older servers. */
+	handle?: string;
 	device: string;
 	deviceName?: string;
 	host: string;
@@ -627,11 +629,12 @@ export interface OnlineSession {
 }
 
 export type RelaySender =
-	| { kind: "session"; sessionId: string; device: string; deviceName?: string; name?: string; title?: string; project?: string }
+	| { kind: "session"; sessionId: string; handle?: string; device: string; deviceName?: string; name?: string; title?: string; project?: string }
 	| { kind: "web" };
 
 export interface RelayTarget {
 	sessionId: string;
+	handle?: string;
 	device?: string;
 	deviceName?: string;
 	name?: string;
@@ -679,12 +682,15 @@ export interface RelaySendResult {
 	notified?: RelayTarget[];
 	/** Room posts only: mention tokens that matched no member. */
 	unmatched?: string[];
+	/** Room posts only: session id prefixes that matched several members and so woke none; also in `unmatched`. */
+	ambiguous?: { token: string; members: RelayTarget[] }[];
 }
 
 export type RelayRoomKind = "workspace" | "project" | "custom";
 
 export interface RelayRoomMember {
 	sessionId: string;
+	handle?: string;
 	device?: string;
 	deviceName?: string;
 	name?: string;
@@ -755,6 +761,7 @@ export interface SwarmCard {
 
 export interface SwarmBoard {
 	sessionId: string;
+	handle?: string;
 	device: string;
 	deviceName: string;
 	name?: string;

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, plural } from "../../lib/format";
-import { formatBytes, messageShape, reasonMessage, senderLabel, sessionLabel } from "../../lib/relay";
+import { formatBytes, messageShape, reasonMessage, relayName, senderLabel } from "../../lib/relay";
 import { Icon } from "../icons";
 import { Markdown } from "../Markdown";
 import { Segmented } from "../ui";
@@ -58,7 +58,7 @@ export function MessageReader({
 						{message.to && (
 							<>
 								<span className="text-muted"> → </span>
-								{sessionLabel(message.to)}
+								{relayName(message.to)}
 							</>
 						)}
 					</div>
@@ -125,7 +125,10 @@ export function MessageReader({
 			<dl className="divide-y divide-line border-t border-line bg-sidebar text-[12.5px]">
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-muted">From</dt>
-					<dd className="min-w-0 flex-1 truncate text-ink">{senderLabel(message.from)}</dd>
+					<dd className="min-w-0 flex-1 truncate text-ink">
+						{message.from.kind === "session" && message.from.handle && `${message.from.handle} · `}
+						{senderLabel(message.from)}
+					</dd>
 				</div>
 				<div className="flex items-baseline gap-3 px-4 py-2">
 					<dt className="w-24 shrink-0 text-muted">Sent</dt>

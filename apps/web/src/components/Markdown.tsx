@@ -2,6 +2,7 @@ import { createContext, memo, type ReactNode, useContext } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useCopyFeedback } from "../lib/clipboard";
+import { findMentions } from "../lib/mentions";
 import { classifyImageSrc } from "../lib/safe-image";
 import { CodeBlock } from "./code";
 import {
@@ -130,9 +131,8 @@ function MarkdownFileLink({ parsed, children }: { parsed: ParsedFileLink; childr
 }
 
 const MENTION_CHIP_CLASS =
-	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-[12.5px] font-medium text-ink";
+	"rounded-sm border border-line bg-soft px-1 py-px font-mono text-[12px] font-medium text-ink";
 
-const MENTION_TOKEN_RE = /(^|[\s([{"',:;])(@[A-Za-z0-9._-]{0,127}[A-Za-z0-9_-])/g;
 const SKIP_TAGS = new Set(["a", "code", "pre", "script", "style"]);
 
 interface HastNode {
@@ -141,27 +141,24 @@ interface HastNode {
 	value?: string;
 	properties?: Record<string, unknown>;
 	children?: HastNode[];
+	position?: { start: { offset?: number } };
 }
 
-function splitMentions(value: string): HastNode[] | null {
-	MENTION_TOKEN_RE.lastIndex = 0;
-	let match = MENTION_TOKEN_RE.exec(value);
-	if (!match) return null;
+function splitMentions(value: string, before: string): HastNode[] | null {
+	const mentions = findMentions(value, before);
+	if (mentions.length === 0) return null;
 
 	const out: HastNode[] = [];
 	let cursor = 0;
-	while (match) {
-		const prefix = value.slice(cursor, match.index) + match[1]!;
-		const token = match[2]!;
-		if (prefix) out.push({ type: "text", value: prefix });
+	for (const { index, token } of mentions) {
+		if (index > cursor) out.push({ type: "text", value: value.slice(cursor, index) });
 		out.push({
 			type: "element",
 			tagName: "span",
 			properties: { className: MENTION_CHIP_CLASS, "data-mention": "" },
-			children: [{ type: "text", value: token }],
+			children: [{ type: "text", value: `@${token}` }],
 		});
-		cursor = match.index + match[0].length;
-		match = MENTION_TOKEN_RE.exec(value);
+		cursor = index + 1 + token.length;
 	}
 	if (cursor < value.length) {
 		out.push({ type: "text", value: value.slice(cursor) });
@@ -169,7 +166,7 @@ function splitMentions(value: string): HastNode[] | null {
 	return out;
 }
 
-function walkMentions(node: HastNode): void {
+function walkMentions(node: HastNode, source: string): void {
 	if (node.type === "element" && node.tagName && SKIP_TAGS.has(node.tagName)) return;
 	if (!node.children) return;
 
@@ -177,14 +174,15 @@ function walkMentions(node: HastNode): void {
 	let changed = false;
 	for (const child of node.children) {
 		if (child.type === "text" && typeof child.value === "string") {
-			const parts = splitMentions(child.value);
+			// Markdown cuts text at its marks, so the character before a piece comes from the source: `*` in `**@Milo**`.
+			const parts = splitMentions(child.value, source.charAt((child.position?.start.offset ?? 0) - 1));
 			if (parts) {
 				next.push(...parts);
 				changed = true;
 				continue;
 			}
 		} else {
-			walkMentions(child);
+			walkMentions(child, source);
 		}
 		next.push(child);
 	}
@@ -192,8 +190,8 @@ function walkMentions(node: HastNode): void {
 }
 
 function rehypeHighlightMentions() {
-	return (tree: HastNode) => {
-		walkMentions(tree);
+	return (tree: HastNode, file: { value: unknown }) => {
+		walkMentions(tree, String(file.value));
 	};
 }
 

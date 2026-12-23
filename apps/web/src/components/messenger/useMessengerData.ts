@@ -74,8 +74,8 @@ export function useMessengerData({
 	);
 
 	const threads = useMemo(
-		() => buildThreads({ sessions, events, rooms: visibleRooms, requestedDmId, dmSession: dmSessionQuery.data }),
-		[sessions, events, visibleRooms, requestedDmId, dmSessionQuery.data],
+		() => buildThreads({ sessions, events, rooms: visibleRooms, allRooms: rooms, requestedDmId, dmSession: dmSessionQuery.data }),
+		[sessions, events, visibleRooms, rooms, requestedDmId, dmSessionQuery.data],
 	);
 
 	const searchMatchedThreads = useMemo(() => filterThreads(threads, search), [threads, search]);
@@ -177,6 +177,10 @@ export function useMessengerData({
 			onCloseDeleteDialog();
 		}
 		queryClient.removeQueries({ queryKey: relayRoomKey(roomName) });
+		// The room's memory went with it.
+		for (const key of ["memory-notes", "memory-scopes"]) {
+			void queryClient.invalidateQueries({ queryKey: [key] });
+		}
 		await queryClient.invalidateQueries({ queryKey: RELAY_ROOMS_KEY });
 		if (resolvedKeyRef.current === targetKey) {
 			onClearSelection();

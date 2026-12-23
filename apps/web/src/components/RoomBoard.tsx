@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError, useApi } from "../lib/api";
 import { deviceLabel } from "../lib/devices";
 import { formatDateTime, formatRelative } from "../lib/format";
-import { isRelayDisabled, RELAY_POLL_MS, relayRoomBoardsKey, sessionLabel } from "../lib/relay";
+import { isRelayDisabled, RELAY_POLL_MS, relayName, relayRoomBoardsKey, relayTitle } from "../lib/relay";
 import type { SwarmBoard, SwarmCard, SwarmCardStatus } from "../lib/types";
 import { useSigningOut } from "./Layout";
+import { SessionName } from "./messenger/primitives";
 import { Badge } from "./ui-shadcn/badge";
 import { ErrorState, SkeletonLines } from "./ui";
 
@@ -46,9 +47,11 @@ function BoardCard({ card, now }: { card: SwarmCard; now: number }) {
 function Board({ board, now }: { board: SwarmBoard; now: number }) {
 	const meta = [board.project, deviceLabel(board)].filter(Boolean).join(" · ");
 	return (
-		<section aria-label={`Board of ${sessionLabel(board)}`} data-board={board.sessionId} className="border-b border-line last:border-b-0">
+		<section aria-label={`Board of ${relayName(board)}`} data-board={board.sessionId} className="border-b border-line last:border-b-0">
 			<div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5 border-b border-line bg-sidebar/70 px-5 py-2 max-sm:px-4">
-				<h3 className="min-w-0 truncate text-[13.5px] font-semibold text-ink">{sessionLabel(board)}</h3>
+				<h3 className="min-w-0 truncate text-[14px] font-semibold text-ink">
+					<SessionName label={relayName(board)} title={relayTitle(board)} />
+				</h3>
 				{meta && <span className="min-w-0 truncate text-[12px] text-muted">{meta}</span>}
 				<span className="ml-auto shrink-0 text-[12px] text-subtle tnum" title={formatDateTime(board.updatedAt)}>
 					Updated {formatRelative(board.updatedAt, now)}

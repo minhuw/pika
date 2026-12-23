@@ -22,7 +22,7 @@
 3. **Emacs-Inspired Major Mode & Minor Mode Architecture**
    - Every workspace session is anchored to **one bound Agent session** `(nodeId, place, agentId)` and has **one active Major Mode** (mutually exclusive — defines the **Left Sidebar**, **40px Top Strip**, and **Main Canvas**) plus composable **Minor Modes** layered on top:
      - **Major Modes:** `agent-mode` (`Agent`), `code-mode` (`Code`), `writing-mode` (`Writing`), `browser-mode` (`Browser`), `desktop-mode` (`Desktop`). Each Agent session remembers its last Major Mode (e.g., a paper session re-opens in `writing-mode`, a debugging session in `code-mode` or `agent-mode`).
-     - **Minor Modes:** Composable overlays — agent-execution modes read cleanly from the protocol field `AgentInfo.sessionModes` (`selfdrive` / `review`, `goal`, `herder`, `swarm`), plus pure UI minor modes `companion-mode` (Docked Right Agent `⌘\`) and `terminal-mode` (bottom Xterm drawer `⌃\``).
+     - **Minor Modes:** Composable overlays — agent-execution modes read cleanly from the protocol field `AgentInfo.sessionModes` (`goal`, `herder`, `swarm`, plus Bot permission modes `read-only` / `propose-only` / `full-access`), plus pure UI minor modes `companion-mode` (Docked Right Agent `⌘\`) and `terminal-mode` (bottom Xterm drawer `⌃\``).
    - **Mode-Native Left Sidebar:** Switching Major Modes swaps the Left Sidebar cleanly to that mode's native navigation (no cramped `[Threads | Files | Changes]` sub-tabs inside the sidebar). To switch Agent sessions while in a human-driven Major Mode, use the Docked Right Agent header's session switcher, `⌘K`, or return to `agent-mode` (`⌘1`).
 
 4. **Anti-Slop Visual Craft Standards (Non-Negotiable)**
@@ -106,7 +106,7 @@
 
 ## 3. Five Major Modes & Bound Agent Session State
 
-Every session is anchored to **one bound Agent session** `(nodeId, place, agentId)` and carries **one active Major Mode** (`agent-mode | code-mode | writing-mode | browser-mode | desktop-mode`, switchable via `⌘1`–`⌘5` or `⌘K`) plus composable **Minor Modes** (`selfdrive`/`review`, `goal`, `herder`, `swarm`, `companion`, `terminal`). Switching Major Modes never unmounts or resets the bound Agent thread, open Monaco models, or terminal PTYs.
+Every session is anchored to **one bound Agent session** `(nodeId, place, agentId)` and carries **one active Major Mode** (`agent-mode | code-mode | writing-mode | browser-mode | desktop-mode`, switchable via `⌘1`–`⌘5` or `⌘K`) plus composable **Minor Modes** (`goal`, `herder`, `swarm`, `companion`, `terminal`). Switching Major Modes never unmounts or resets the bound Agent thread, open Monaco models, or terminal PTYs.
 
 | Major Mode | Shortcut | Mode-Native Left Sidebar | Main Canvas | Right Companion |
 | --- | --- | --- | --- | --- |
@@ -119,7 +119,7 @@ Every session is anchored to **one bound Agent session** `(nodeId, place, agentI
 ### 3.1 Agent Mode Floating Highlights Card & Read-Only Descendant Inspector
 - Replaces the cramped bottom `AgentLivePanels` strip with a calm, Codex/Antigravity-inspired floating card pinned to the top-right of the Agent canvas (`224px` wide, `12px` radius, `1px solid var(--line)`, subtle surface elevation).
 - **Sections (only non-empty sections render; whole card collapses to a tiny `Highlights` chip when minimized or on narrow viewports `<1080px`):**
-  - **Overview:** Active mode (`Interactive` / `Selfdrive` + `Goal` / `Swarm` chips), run state, context meter.
+  - **Overview:** Active runtime modes (`Goal` / `Herder` / `Swarm` chips or Bot permission mode), run state, context meter.
   - **Subagents:** Depth-indented live subagent tree fed by `subagentsTelemetry` (arbitrary depth via `parentSubagentId`/`children`); clicking any Subagent opens the **Read-Only Descendant Inspector** with **ZERO prompt composer** and a typed **Stop Subagent** action (`agent.stopTask { kind: "subagent", subagentId }`) explicitly stating subtree cancellation.
   - **Council:** Active Council deliberations and read-only advisors (`thread.councils`); clicking opens the **Read-Only Descendant Inspector** with **Stop Council** (`agent.stopTask { kind: "council", councilId }`) strictly at the deliberation header (no per-advisor Stop button).
   - **Tasks:** Active `herderRuns` (with clickable read-only steps) and `processes`; **Stop Launch** (`herder_launch`) and **Abort Run** (`herder_run`) appear strictly at the Herder run header (individual Herder steps render read-only with NO per-step Stop button).
@@ -144,7 +144,7 @@ Every session is anchored to **one bound Agent session** `(nodeId, place, agentI
 
 ### 4.2 Loop B — Agent → Human: Auto / Review Modes + Hunk Keep/Revert + Inline Review Comments
 - **Auto vs Review aligned to real Pi execution modes:**
-  - **Auto (`Selfdrive`):** Agent writes directly to the worktree; Monaco updates live via `pushEditOperations` (preserving undo history), and Writing Studio auto-recompiles the live preview on file change.
+  - **Auto (Direct / Unattended Bot `full-access`):** Agent writes directly to the worktree; Monaco updates live via `pushEditOperations` (preserving undo history), and Writing Studio auto-recompiles the live preview on file change.
   - **Review (`Interactive`):** Real Pi tool-approval gate (`standing-approval` / interactive approval cards) governs edits before execution.
 - **Post-edit Hunk Keep/Revert (both modes):**
   - Inside Monaco Diff views (`Code` and `Writing` diff), each changed hunk offers inline **Keep** / **Revert** controls (revert applies inverse hunk cleanly to disk via existing `files.write` / git checkout hunk).

@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useApi } from "../../lib/api";
-import { RELAY_ROOMS_KEY, relayRoomKey, sessionLabel } from "../../lib/relay";
+import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { BUTTON, cx, Dialog } from "../ui";
 import { FIELD, formatError, ROOM_NAME_RE } from "./helpers";
-import { StateDot } from "./primitives";
+import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
 
 export function NewRoomDialog({
@@ -46,11 +46,18 @@ export function NewRoomDialog({
 	}, []);
 
 	const candidates = useMemo(() => {
-		const list: { id: string; label: string; named: boolean; project: string; state: PeerState }[] = [];
+		const list: { id: string; label: string; title?: string; named: boolean; project: string; state: PeerState }[] = [];
 		const seen = new Set<string>();
 		for (const s of sessions) {
 			seen.add(s.id);
-			list.push({ id: s.id, label: sessionLabel(s), named: Boolean(s.name || s.title), project: s.project || "—", state: s.state });
+			list.push({
+				id: s.id,
+				label: relayName(s),
+				title: relayTitle(s),
+				named: Boolean(s.handle || s.name || s.title),
+				project: s.project || "—",
+				state: s.state,
+			});
 		}
 		for (const rec of recentQuery.data?.items ?? []) {
 			if (seen.has(rec.id)) continue;
@@ -60,7 +67,11 @@ export function NewRoomDialog({
 		const q = filter.trim().toLowerCase();
 		if (!q) return list;
 		return list.filter(
-			(item) => item.label.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || item.project.toLowerCase().includes(q),
+			(item) =>
+				item.label.toLowerCase().includes(q)
+				|| (item.title?.toLowerCase().includes(q) ?? false)
+				|| item.id.toLowerCase().includes(q)
+				|| item.project.toLowerCase().includes(q),
 		);
 	}, [sessions, recentQuery.data, filter]);
 
@@ -131,8 +142,8 @@ export function NewRoomDialog({
 					className={FIELD}
 				/>
 
-				<fieldset className="mt-3">
-					<legend className="text-[12.5px] font-medium text-ink">Initial members (optional)</legend>
+				<fieldset className="mt-3 min-w-0">
+					<legend className="text-[12px] font-medium text-ink">Initial members (optional)</legend>
 					{(sessions.length > 0 || (recentQuery.data?.items.length ?? 0) > 0) && (
 						<div className="mt-1 flex h-7 items-center gap-1.5 rounded-[5px] border border-line-strong bg-page px-2 text-muted focus-within:border-accent">
 							<Icon name="search" size={12} className="shrink-0" />
@@ -183,8 +194,10 @@ export function NewRoomDialog({
 											className="accent-accent"
 										/>
 										<StateDot state={s.state} />
-										<span className={cx("min-w-0 truncate font-medium", !s.named && "mono")}>{s.label}</span>
-										<span className="ml-auto shrink-0 text-[11.5px] text-muted">{s.project}</span>
+										<span className={cx("min-w-0 truncate font-medium", !s.named && "mono")}>
+											<SessionName label={s.label} title={s.title} />
+										</span>
+										<span className="ml-auto shrink-0 text-[11px] text-muted">{s.project}</span>
 									</label>
 								</li>
 							))}
@@ -253,8 +266,8 @@ export function DeleteRoomDialog({
 			onCancel={onCancel}
 		>
 			<p className="mt-2 text-[14px] text-muted">
-				Deletes <span className="mono text-ink">#{room.name}</span> and its room message history. Sessions in the room are not
-				stopped.
+				Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room
+				are not stopped.
 			</p>
 			{error && (
 				<p role="alert" data-imessage-delete-error="" className="mt-3 text-[12.5px] text-red">

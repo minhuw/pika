@@ -931,7 +931,7 @@ export function AutomationTool({ call, result }: ToolRenderProps) {
 }
 
 // =========================================================================
-// 9. Goal, Scratch, Selfdrive, Swarm Board, Agents-MD
+// 9. Goal, Scratch, Swarm Board, Agents-MD
 // =========================================================================
 
 export function goalSummary(call: ToolCall): string | undefined {

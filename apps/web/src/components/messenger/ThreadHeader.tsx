@@ -4,13 +4,13 @@ import { Link } from "react-router";
 import { useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { plural } from "../../lib/format";
-import { RELAY_ROOMS_KEY, relayRoomKey, sessionLabel, shortId } from "../../lib/relay";
+import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
 import { ModelMark } from "../ModelName";
 import { BUTTON, cx, Segmented } from "../ui";
 import { formatError, isManagedRoom, STATE_WORD } from "./helpers";
-import { RepBadge, StateDot } from "./primitives";
+import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
 
 export interface TopicEditorController {
@@ -180,7 +180,9 @@ export function RoomHeader({
 					{repMember && (
 						<span className="inline-flex min-w-0 items-center gap-1.5">
 							<span>Rep:</span>
-							<span className="truncate font-medium text-ink">{sessionLabel(repMember)}</span>
+							<span className={cx("truncate font-medium text-ink", repMember.handle && "max-w-[40ch]")}>
+								<SessionName label={relayName(repMember)} title={relayTitle(repMember)} />
+							</span>
 							<RepBadge />
 						</span>
 					)}
@@ -312,10 +314,12 @@ export function DmHeader({
 								!dm.named && "mono",
 							)}
 						>
-							{dm.label}
+							<SessionName label={dm.label} title={dm.title} />
 						</Link>
 					) : (
-						<span className={cx("min-w-0 truncate", !dm.named && "mono")}>{dm.label}</span>
+						<span className={cx("min-w-0 truncate", !dm.named && "mono")}>
+							<SessionName label={dm.label} title={dm.title} />
+						</span>
 					)}
 				</h2>
 			</div>

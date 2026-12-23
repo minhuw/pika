@@ -3,13 +3,13 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
 import { deviceLabel } from "../../lib/devices";
-import { sessionLabel, shortId } from "../../lib/relay";
+import { relayName, relayTitle, sessionLabel, shortId } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
 import { Icon } from "../icons";
 import { useSigningOut } from "../Layout";
 import { BUTTON, cx } from "../ui";
 import { formatError, isManagedRoom, memberLocation, STATE_WORD } from "./helpers";
-import { RepBadge, StateDot } from "./primitives";
+import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
 
 export function RoomMembersRail({
@@ -52,15 +52,16 @@ export function RoomMembersRail({
 	const memberIds = useMemo(() => new Set(room.members.map((m) => m.sessionId)), [room.members]);
 
 	const availableToAdd = useMemo(() => {
-		const list: { id: string; label: string; named: boolean; project: string; device: string; state: PeerState }[] = [];
+		const list: { id: string; label: string; title?: string; named: boolean; project: string; device: string; state: PeerState }[] = [];
 		const seen = new Set<string>(memberIds);
 		for (const s of onlineSessions) {
 			if (seen.has(s.id)) continue;
 			seen.add(s.id);
 			list.push({
 				id: s.id,
-				label: sessionLabel(s),
-				named: Boolean(s.name || s.title),
+				label: relayName(s),
+				title: relayTitle(s),
+				named: Boolean(s.handle || s.name || s.title),
 				project: s.project || "—",
 				device: deviceLabel(s),
 				state: s.state,
@@ -83,6 +84,7 @@ export function RoomMembersRail({
 		return list.filter(
 			(c) =>
 				c.label.toLowerCase().includes(q)
+				|| (c.title?.toLowerCase().includes(q) ?? false)
 				|| c.id.toLowerCase().includes(q)
 				|| c.project.toLowerCase().includes(q)
 				|| c.device.toLowerCase().includes(q),
@@ -174,8 +176,8 @@ export function RoomMembersRail({
 								const isRep = m.sessionId === room.representative;
 								const onlineEntry = onlineById.get(m.sessionId);
 								const canLink = onlineEntry ? onlineEntry.recorded : true;
-								const label = sessionLabel(m);
-								const named = Boolean(m.name || m.title);
+								const name = <SessionName label={relayName(m)} title={relayTitle(m)} />;
+								const named = Boolean(m.handle || m.name || m.title);
 								const subtitle = memberLocation(m);
 								return (
 									<li
@@ -194,11 +196,11 @@ export function RoomMembersRail({
 														)}
 														title={m.sessionId}
 													>
-														{label}
+														{name}
 													</Link>
 												) : (
 													<span className={cx("min-w-0 truncate font-medium", !named && "mono")} title={m.sessionId}>
-														{label}
+														{name}
 													</span>
 												)}
 												{isRep && <RepBadge />}
@@ -293,8 +295,10 @@ export function RoomMembersRail({
 											<li key={c.id} className="flex items-center gap-2 border-b border-line py-2 text-[12.5px] last:border-b-0">
 												<StateDot state={c.state} />
 												<div className="min-w-0 flex-1">
-													<div className={cx("truncate font-medium", !c.named && "mono")}>{c.label}</div>
-													<div className="truncate text-[11.5px] text-muted">
+													<div className={cx("truncate font-medium", !c.named && "mono")}>
+														<SessionName label={c.label} title={c.title} />
+													</div>
+													<div className="truncate text-[11px] text-muted">
 														{[c.project !== "—" ? c.project : "", c.device, STATE_WORD[c.state]].filter(Boolean).join(" · ")}
 													</div>
 												</div>

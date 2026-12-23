@@ -3,7 +3,7 @@ import { formatRelative } from "../../lib/format";
 import { Icon } from "../icons";
 import { cx, Segmented } from "../ui";
 import { formatError, isProjectRoomVisible, roomKindOf, STATE_WORD } from "./helpers";
-import { RepBadge, StateDot } from "./primitives";
+import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread, RoomThread, ThreadFilter, ThreadItem, ThreadSelection } from "./types";
 
 function ThreadRow({
@@ -69,8 +69,8 @@ function ThreadRow({
 			>
 				<span className="flex min-w-0 items-center gap-2">
 					<StateDot state={item.state} />
-					<span className={cx("min-w-0 flex-1 truncate text-[13.5px] leading-5 font-semibold", !item.named && "mono")}>
-						{item.label}
+					<span className={cx("min-w-0 flex-1 truncate text-[13px] leading-5 font-semibold", !item.named && "mono")}>
+						<SessionName label={item.label} title={item.title} />
 					</span>
 					{item.lastAt > 0 && (
 						<span className="tnum shrink-0 text-[11.5px] text-subtle">
