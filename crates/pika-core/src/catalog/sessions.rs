@@ -1,27 +1,41 @@
 //! Derived session projections, tool/priced-call tables, session links, dynamic visibility/dream
 //! queries, Herder runs/steps (with inline `goal_md`/`plan_md`), and daily activity/tool/command rollups.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::Result;
 
+use crate::arena::{ArenaEvent, ProjectedArenaMatch};
 use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, assert_bind_limit};
 
 use super::{assert_priced_calls_bound, chunk_params, tuple_placeholders};
 
+/// SQL predicate on `session_links` alias `l` identifying private agent roots
+/// (`memory-dream`, `foreman-arena`, or `foremanArena: true`).
+pub const PRIVATE_SESSION_LINK_PREDICATE: &str = "(l.agent_type IN ('memory-dream', 'foreman-arena') \
+    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))";
+
+/// SQL predicate on `session_links` alias `l` identifying Foreman Arena worker roots
+/// (`agentType: "foreman-arena"` or `foremanArena: true`).
+pub const ARENA_SESSION_LINK_PREDICATE: &str = "(l.agent_type = 'foreman-arena' \
+    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))";
+
 /// Cycle-safe recursive SQL subquery returning all hidden external session IDs (`sessions.id`):
-/// explicit `hidden_sessions` roots, `memory-dream` linked sessions, and all descendants thereof.
+/// explicit `hidden_sessions` roots, `memory-dream` & `foreman-arena` (`foremanArena: true`)
+/// linked sessions, and all descendants thereof.
 pub const HIDDEN_SESSION_IDS_SQL: &str = "WITH RECURSIVE _hs(id) AS (
     SELECT id FROM hidden_sessions
     UNION
-    SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid WHERE l.agent_type = 'memory-dream'
+    SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid
+    WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
+       OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
     UNION
     SELECT c.id FROM sessions c JOIN _hs h ON c.parent_session_id = h.id
 ) SELECT id FROM _hs";
 
 /// Returns `true` iff `ext_id` (or any cycle-safe `parent_session_id` ancestor) is in
-/// `hidden_sessions` or has a `memory-dream` `session_links` row.
+/// `hidden_sessions` or has a `memory-dream` / `foreman-arena` (`foremanArena: true`) link.
 pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
     r.exists(
         "WITH RECURSIVE anc(id) AS (
@@ -35,7 +49,9 @@ pub fn is_session_hidden(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
             OR EXISTS(
                 SELECT 1 FROM sessions s
                 JOIN session_links l ON l.sid = s.sid
-                WHERE s.id = anc.id AND l.agent_type = 'memory-dream'
+                WHERE s.id = anc.id
+                  AND (l.agent_type IN ('memory-dream', 'foreman-arena')
+                       OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))
             )
          LIMIT 1",
         sql_params!(ext_id),
@@ -75,6 +91,66 @@ pub fn is_session_dream_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
          JOIN sessions s ON s.id = anc.id
          JOIN session_links l ON l.sid = s.sid
          WHERE l.agent_type = 'memory-dream'
+         LIMIT 1",
+        sql_params!(ext_id),
+    )
+}
+
+/// Returns `true` iff `sid` (or any cycle-safe `parent_session_id` ancestor) belongs to a
+/// private unsearchable agent subtree (`memory-dream` or `foreman-arena` / `foremanArena: true`).
+pub fn is_session_unsearchable(r: &dyn MetaRead, sid: i64) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT id FROM sessions WHERE sid = ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         JOIN sessions s ON s.id = anc.id
+         JOIN session_links l ON l.sid = s.sid
+         WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
+            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
+         LIMIT 1",
+        sql_params!(sid),
+    )
+}
+
+/// Returns `true` iff external session `ext_id` (or any cycle-safe `parent_session_id` ancestor)
+/// belongs to a private unsearchable agent subtree (`memory-dream` or `foreman-arena`).
+pub fn is_session_unsearchable_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         JOIN sessions s ON s.id = anc.id
+         JOIN session_links l ON l.sid = s.sid
+         WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
+            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
+         LIMIT 1",
+        sql_params!(ext_id),
+    )
+}
+
+/// Returns `true` iff external session `ext_id` (or any cycle-safe `parent_session_id` ancestor)
+/// is a Foreman Arena worker session (`agentType: "foreman-arena"` or `foremanArena: true`).
+pub fn is_session_arena_by_id(r: &dyn MetaRead, ext_id: &str) -> Result<bool> {
+    r.exists(
+        "WITH RECURSIVE anc(id) AS (
+            SELECT ?1
+            UNION
+            SELECT s.parent_session_id FROM sessions s JOIN anc a ON s.id = a.id
+            WHERE s.parent_session_id IS NOT NULL
+         )
+         SELECT 1 FROM anc
+         JOIN sessions s ON s.id = anc.id
+         JOIN session_links l ON l.sid = s.sid
+         WHERE l.agent_type = 'foreman-arena'
+            OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
          LIMIT 1",
         sql_params!(ext_id),
     )
@@ -424,6 +500,76 @@ pub fn get_stream_tool_call_compat(
 pub fn list_memory_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {
     Ok(r.query_col::<String>(
         "SELECT call_id FROM stream_tool_calls WHERE sid = ?1 AND is_memory = 1",
+        sql_params!(sid),
+    )?
+    .into_iter()
+    .map(|id| crate::redact::truncate_tool_call_id(&id).to_owned())
+    .collect())
+}
+
+pub fn upsert_stream_arena_call(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    call_id: &str,
+    call_seq: Option<u32>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO stream_arena_calls (sid, call_id, call_seq)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(sid, call_id) DO UPDATE SET
+            call_seq = COALESCE(excluded.call_seq, stream_arena_calls.call_seq)",
+        sql_params!(sid, call_id, call_seq),
+    )?;
+    Ok(())
+}
+
+pub fn is_stream_arena_call_compat(
+    r: &dyn MetaRead,
+    sid: i64,
+    call_id: &str,
+    legacy_call_id: Option<&str>,
+) -> Result<bool> {
+    if r.exists(
+        "SELECT 1 FROM stream_arena_calls WHERE sid = ?1 AND call_id = ?2 LIMIT 1",
+        sql_params!(sid, call_id),
+    )? {
+        return Ok(true);
+    }
+    if let Some(leg) = legacy_call_id
+        && leg != call_id
+        && r.exists(
+            "SELECT 1 FROM stream_arena_calls WHERE sid = ?1 AND call_id = ?2 LIMIT 1",
+            sql_params!(sid, leg),
+        )?
+    {
+        return Ok(true);
+    }
+    let min_boundary = crate::redact::TOOL_CALL_ID_MAX_BYTES.saturating_sub(3);
+    if legacy_call_id.is_none()
+        && call_id.len() >= min_boundary
+        && call_id.len() < crate::redact::TOOL_CALL_ID_MAX_BYTES
+    {
+        let lo = format!("{call_id}\u{0080}");
+        let hi = format!("{call_id}\u{10FFFF}");
+        let ids = r.query_col::<String>(
+            "SELECT call_id FROM stream_arena_calls
+             WHERE sid = ?1 AND call_id >= ?2 AND call_id <= ?3
+             ORDER BY call_id ASC LIMIT 16",
+            sql_params!(sid, &lo, &hi),
+        )?;
+        if ids
+            .into_iter()
+            .any(|existing| crate::redact::truncate_tool_call_id(&existing) == call_id)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn list_arena_call_ids(r: &dyn MetaRead, sid: i64) -> Result<BTreeSet<String>> {
+    Ok(r.query_col::<String>(
+        "SELECT call_id FROM stream_arena_calls WHERE sid = ?1",
         sql_params!(sid),
     )?
     .into_iter()
@@ -803,5 +949,171 @@ pub fn insert_session_command(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         sql_params!(ts, sid, seq, command, kind, extension),
     )?;
+    Ok(())
+}
+
+// ============================================================================
+// Foreman Arena Derived Projection Tables (Active-Branch Replay & History)
+// ============================================================================
+
+/// Returns `None` when `sid` has never recorded a `foreman-arena` entry, or `Some(active_seq)`
+/// indicating the nearest `foreman-arena` ancestor on the session's active branch tip.
+pub fn get_session_arena_head(r: &dyn MetaRead, sid: i64) -> Result<Option<Option<u32>>> {
+    r.query_opt_map(
+        "SELECT active_arena_seq FROM session_arena_heads WHERE sid = ?1 LIMIT 1",
+        sql_params!(sid),
+        |row| {
+            let opt = row
+                .get_opt_i64(0)?
+                .and_then(|v| u32::try_from(v).ok());
+            Ok(opt)
+        },
+    )
+}
+
+pub fn upsert_session_arena_head(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    active_arena_seq: Option<u32>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_arena_heads (sid, active_arena_seq)
+         VALUES (?1, ?2)
+         ON CONFLICT(sid) DO UPDATE SET active_arena_seq = excluded.active_arena_seq",
+        sql_params!(sid, active_arena_seq),
+    )?;
+    Ok(())
+}
+
+pub fn get_session_arena_link(r: &dyn MetaRead, sid: i64, entry_id: &str) -> Result<Option<u32>> {
+    Ok(r.query_scalar::<i64>(
+        "SELECT nearest_arena_seq FROM session_arena_links WHERE sid = ?1 AND entry_id = ?2 LIMIT 1",
+        sql_params!(sid, entry_id),
+    )?
+    .and_then(|v| u32::try_from(v).ok()))
+}
+
+pub fn upsert_session_arena_link(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    entry_id: &str,
+    nearest_arena_seq: u32,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_arena_links (sid, entry_id, nearest_arena_seq)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(sid, entry_id) DO UPDATE SET nearest_arena_seq = excluded.nearest_arena_seq",
+        sql_params!(sid, entry_id, nearest_arena_seq),
+    )?;
+    Ok(())
+}
+
+pub fn delete_session_arena_link(tx: &mut dyn MetaTx, sid: i64, entry_id: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM session_arena_links WHERE sid = ?1 AND entry_id = ?2",
+        sql_params!(sid, entry_id),
+    )?;
+    Ok(())
+}
+
+pub fn upsert_session_arena_entry(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    seq: u32,
+    parent_arena_seq: Option<u32>,
+    ts: Option<i64>,
+    match_id: &str,
+    event_json: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_arena_entries (sid, seq, parent_arena_seq, ts, match_id, event_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(sid, seq) DO UPDATE SET
+            parent_arena_seq = excluded.parent_arena_seq,
+            ts = excluded.ts,
+            match_id = excluded.match_id,
+            event_json = excluded.event_json",
+        sql_params!(sid, seq, parent_arena_seq, ts, match_id, event_json),
+    )?;
+    Ok(())
+}
+
+/// Walks the active-branch `foreman-arena` chain for `sid` backwards from `active_arena_seq`
+/// via `parent_arena_seq` (cycle-safe) and returns chronological `(ts, match_id, ArenaEvent)`.
+pub fn load_session_arena_branch(
+    r: &dyn MetaRead,
+    sid: i64,
+    active_arena_seq: u32,
+) -> Result<Vec<(Option<i64>, String, ArenaEvent)>> {
+    let mut rev_events = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = Some(active_arena_seq);
+    while let Some(seq) = cur {
+        if !visited.insert(seq) {
+            break;
+        }
+        let Some((parent_seq, ts, match_id, event_json)) = r.query_opt_map(
+            "SELECT parent_arena_seq, ts, match_id, event_json
+             FROM session_arena_entries
+             WHERE sid = ?1 AND seq = ?2
+             LIMIT 1",
+            sql_params!(sid, seq),
+            |row| {
+                let p = row
+                    .get_opt_i64(0)?
+                    .and_then(|v| u32::try_from(v).ok());
+                Ok((
+                    p,
+                    row.get_opt_i64(1)?,
+                    row.get_str(2)?.to_owned(),
+                    row.get_str(3)?.to_owned(),
+                ))
+            },
+        )?
+        else {
+            break;
+        };
+        if let Ok(event) = serde_json::from_str::<ArenaEvent>(&event_json) {
+            rev_events.push((ts, match_id, event));
+        }
+        cur = parent_seq;
+    }
+    rev_events.reverse();
+    Ok(rev_events)
+}
+
+/// Atomically replaces all projected active-branch Arena match rows for `sid`.
+pub fn replace_session_arena_matches(
+    tx: &mut dyn MetaTx,
+    sid: i64,
+    matches: &[ProjectedArenaMatch],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM session_arena_matches WHERE sid = ?1",
+        sql_params!(sid),
+    )?;
+    for m in matches {
+        let match_json = serde_json::to_string(m)?;
+        let rated = m.rated_tuple();
+        tx.execute(
+            "INSERT INTO session_arena_matches (
+                sid, match_id, started_ms, phase_rank, phase, match_json,
+                rated_a_provider, rated_a_model, rated_b_provider, rated_b_model, rated_verdict
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            sql_params!(
+                sid,
+                &m.match_id,
+                m.started_ms,
+                i64::from(m.phase_rank()),
+                &m.phase,
+                &match_json,
+                rated.map(|r| r.0),
+                rated.map(|r| r.1),
+                rated.map(|r| r.2),
+                rated.map(|r| r.3),
+                rated.map(|r| r.4),
+            ),
+        )?;
+    }
     Ok(())
 }

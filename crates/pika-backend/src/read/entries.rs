@@ -5,7 +5,7 @@ use std::sync::Arc;
 use pika_core::mem_cap::MemPermit;
 use pika_core::pjl_cursor::{read_pinned_single_line_owned, stream_pinned_lines};
 use pika_core::read_pin::{
-    ReadPin, ReadPinMeta, ReadScope, for_each_image, omit_memory, oversized_strings,
+    ReadPin, ReadPinMeta, ReadScope, for_each_image, omit_memory, omit_private, oversized_strings,
     stream_two_pass_redacted_session, truncate_strings,
 };
 use pika_core::redact::json::{
@@ -15,7 +15,7 @@ use pika_core::redact::json::{
 use pika_core::redact::{
     ArrayElementAction, FieldAction, JsonScrubCursor, JsonStreamHook, NoopHook,
     OwnedPikaOmitMemoryHook, PIKA_RULES, PikaObjState, PikaOmitMemoryHook, PikaScope, REDACTED,
-    omit_memory_preview_bounded,
+    omit_private_preview_bounded,
 };
 use pika_core::traits::{Clock, Meta, Objects, ZstdCodec};
 use pika_core::util::{base64_decode, cut_bytes, cut_chars, format_iso_ms, parse_iso_ms, parse_json_lenient};
@@ -743,6 +743,7 @@ fn stream_rewrite_large_valid_json(
     seq: u32,
     image_url_prefix: Option<&str>,
     memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
     scope: Option<&PikaScope<'_>>,
     omit_mem: bool,
     out: &mut Vec<u8>,
@@ -761,7 +762,10 @@ fn stream_rewrite_large_valid_json(
         },
     }
 
-    let hook = PikaOmitMemoryHook::new(memory_calls);
+    let hook = match arena_calls {
+        Some(ac) => PikaOmitMemoryHook::with_arena(memory_calls, ac),
+        None => PikaOmitMemoryHook::new(memory_calls),
+    };
     let image_obj_starts = find_image_object_starts(text);
     let mut image_counter = 0usize;
     let mut truncated = false;
@@ -1162,13 +1166,19 @@ fn write_bounded_preview_string(
     text: &str,
     do_omit_mem: bool,
     memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
     scope: Option<&PikaScope<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<(), ReadError> {
     if do_omit_mem {
-        let preview =
-            omit_memory_preview_bounded(text, memory_calls, scope, MAX_ENTRY_PREVIEW_BYTES)
-                .map_err(map_mem_pool_err)?;
+        let preview = omit_private_preview_bounded(
+            text,
+            memory_calls,
+            arena_calls,
+            scope,
+            MAX_ENTRY_PREVIEW_BYTES,
+        )
+        .map_err(map_mem_pool_err)?;
         write_json_quoted(&preview, out).map_err(|_| ReadError::new(500, "internal_error"))?;
     } else if let Some(sc) = scope {
         let scrubbed = sc
@@ -1193,6 +1203,7 @@ fn serialize_single_entry(
     scope_kind: ReadScope,
     omit_memory_flag: bool,
     memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
     image_url_prefix: Option<&str>,
     redact_scope: Option<&PikaScope<'_>>,
     out: &mut Vec<u8>,
@@ -1235,7 +1246,10 @@ fn serialize_single_entry(
             let mut val =
                 serde_json::from_str::<Value>(text).or_else(|_| parse_json_lenient(text)).unwrap_or_else(|_| Value::String(text.to_owned()));
             if do_omit_mem {
-                omit_memory(&mut val, memory_calls);
+                match arena_calls {
+                    Some(ac) => omit_private(&mut val, memory_calls, ac),
+                    None => omit_memory(&mut val, memory_calls),
+                }
             }
             for_each_image(&mut val, &mut 0, &mut |index, image| {
                 image.insert("data".into(), Value::String(String::new()));
@@ -1266,6 +1280,7 @@ fn serialize_single_entry(
                 seq,
                 image_url_prefix,
                 memory_calls,
+                arena_calls,
                 redact_scope,
                 do_omit_mem,
                 out,
@@ -1274,9 +1289,16 @@ fn serialize_single_entry(
         None => {
             // Path (b): > 8,192 tokens or invalid JSON -> bounded <= 64 KiB preview with `truncated: true`.
             // Uniform `omit_memory=1` redaction (`RFC-010` §4.3.3 item 5): when `do_omit_mem` is true,
-            // runs `omit_memory_preview_bounded` so Owner `omit_memory=1` previews and malformed lines
-            // fail closed instead of leaking raw memory content.
-            write_bounded_preview_string(text, do_omit_mem, memory_calls, redact_scope, out)?;
+            // runs `omit_private_preview_bounded` so Owner `omit_memory=1` previews and malformed lines
+            // fail closed instead of leaking raw private content.
+            write_bounded_preview_string(
+                text,
+                do_omit_mem,
+                memory_calls,
+                arena_calls,
+                redact_scope,
+                out,
+            )?;
             true
         }
     };
@@ -1417,6 +1439,7 @@ pub async fn handle_session_entries_bytes_with_pin<M: ReadPinMeta, O: Objects>(
                     scope,
                     query.omit_memory,
                     mem_set,
+                    None,
                     image_url_prefix,
                     None,
                     &mut entry_buf,
@@ -1544,6 +1567,7 @@ pub async fn handle_session_entries_bytes_with_pin<M: ReadPinMeta, O: Objects>(
                 scope,
                 true,
                 mem_set,
+                Some(&pin.arena_calls),
                 image_url_prefix,
                 Some(&redact_scope),
                 &mut entry_buf,
@@ -1725,9 +1749,9 @@ pub async fn prepare_session_raw_stream<M: ReadPinMeta, O: Objects>(
         .map_err(|e| ReadError::from_err(anyhow::anyhow!("invalid utf8 entry line: {e}")))?;
 
     let mem_arc = Arc::new(pin.memory_calls.clone());
-    let hook = OwnedPikaOmitMemoryHook::new(mem_arc);
 
     if scope == ReadScope::Owner {
+        let hook = OwnedPikaOmitMemoryHook::new(mem_arc);
         if !omit_memory_flag || can_fast_path_owner_omit_memory(&raw_str, &pin.memory_calls) {
             return Ok(PreparedRawStream {
                 raw_str,
@@ -1750,6 +1774,7 @@ pub async fn prepare_session_raw_stream<M: ReadPinMeta, O: Objects>(
         });
     }
 
+    let hook = OwnedPikaOmitMemoryHook::with_arena(mem_arc, Arc::new(pin.arena_calls.clone()));
     let mut redact_scope = PikaScope::new();
     redact_scope.discover(&raw_str).map_err(map_mem_pool_err)?;
     redact_scope.check_limit().map_err(map_mem_pool_err)?;
@@ -1910,7 +1935,13 @@ pub async fn handle_session_image_with_pin<M: ReadPinMeta, O: Objects>(
         .map_err(|e| ReadError::from_err(anyhow::anyhow!("invalid utf8 entry line: {e}")))?;
 
     let omit_mem = scope != ReadScope::Owner;
-    let target_span = locate_image_block_key_order_safe(&text, omit_mem, &pin.memory_calls, block_index);
+    let target_span = locate_image_block_key_order_safe(
+        &text,
+        omit_mem,
+        &pin.memory_calls,
+        omit_mem.then_some(&pin.arena_calls),
+        block_index,
+    );
     let Some((mime, data_start, data_end)) = target_span else {
         return Err(ReadError::not_found());
     };
@@ -1938,6 +1969,7 @@ fn locate_image_block_key_order_safe(
     s: &str,
     omit_mem: bool,
     memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
     target_idx: usize,
 ) -> Option<(String, usize, usize)> {
     enum ImgFrame {
@@ -1951,7 +1983,10 @@ fn locate_image_block_key_order_safe(
         },
     }
 
-    let hook = PikaOmitMemoryHook::new(memory_calls);
+    let hook = match arena_calls {
+        Some(ac) => PikaOmitMemoryHook::with_arena(memory_calls, ac),
+        None => PikaOmitMemoryHook::new(memory_calls),
+    };
     let bytes = s.as_bytes();
     let mut p = 0usize;
     json_blanks(s, &mut p);
@@ -2243,6 +2278,7 @@ mod single_pass_rewrite_tests {
             7,
             Some("/api/v1/sessions/s1/entries"),
             &mem,
+            None,
             None,
             false,
             &mut out,

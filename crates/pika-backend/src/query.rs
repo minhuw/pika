@@ -18,9 +18,9 @@ use crate::api_error::ApiError;
 use crate::cloud_auth::validate_conversation_id;
 use crate::memory::ViewMode;
 use crate::read::{
-    EntriesQuery, HerderDetailQuery, HerderListQuery, SearchQuery, SessionListQuery,
-    StatisticsQuery, TurnsQuery, UsageQuery, parse_bool_param, parse_time_str,
-    validate_turns_query,
+    ArenaMatchesQuery, EntriesQuery, HerderDetailQuery, HerderListQuery, SearchQuery,
+    SessionListQuery, StatisticsQuery, TurnsQuery, UsageQuery, parse_arena_cursor,
+    parse_bool_param, parse_time_str, validate_turns_query,
 };
 
 /// Strictly parsed raw URL query parameters (rejects duplicate keys with `400 bad_request`).
@@ -161,6 +161,15 @@ pub fn parse_turns_query_params(qp: &QueryParams) -> Result<TurnsQuery, ApiError
     };
     validate_turns_query(&tq).map_err(ApiError::from)?;
     Ok(tq)
+}
+
+pub fn parse_arena_matches_query(qp: &QueryParams) -> Result<ArenaMatchesQuery, ApiError> {
+    let limit = qp.opt_int::<i64>("limit")?;
+    let cursor = qp.get_owned("cursor");
+    if let Some(ref raw) = cursor {
+        parse_arena_cursor(raw).map_err(ApiError::from)?;
+    }
+    Ok(ArenaMatchesQuery { limit, cursor })
 }
 
 pub fn parse_herder_list_query(qp: &QueryParams) -> Result<HerderListQuery, ApiError> {

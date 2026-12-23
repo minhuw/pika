@@ -11,20 +11,22 @@ use serde_json::Value;
 
 use super::herder::extract_herder_line;
 use super::parse::{
+    ARENA_AGENT_TYPE, ARENA_CALLS_TYPE, ARENA_CUSTOM_TYPE, ARENA_READY_CUSTOM_TYPE,
     COMMAND_CUSTOM_TYPE, ExtractedLine, ExtractedToolCall, FACTS_ARGUMENTS_INLINE_LIMIT,
     FACTS_MAX_LINE_BYTES, FACTS_REWRITE_INLINE_LIMIT, FACTS_TOOL_ARGS_INLINE_LIMIT,
     FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT, LINK_CUSTOM_TYPE,
     LineFactPayload, MAX_ASSISTANT_TOOL_CALLS_JSON_BYTES, MAX_ASSISTANT_TOOL_CALLS_PER_LINE,
     MAX_ENTRY_DOC_DRAFTS_JSON_BYTES, MAX_MEMORY_TOOL_CALLS_PER_LINE, MAX_PDX_LINE_TOOL_ARGS_BYTES,
     MEMORY_CALLS_TYPE, ParsedUsage, ROOM_MEMORY_CUSTOM_TYPE, SESSION_KIND_CUSTOM_TYPE,
-    SPOKESMAN_CUSTOM_TYPE,
-    SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TIMING_CUSTOM_TYPE, TOOL_CALL_BYTES,
-    TOOL_RESULT_BYTES, TailLineFacts, USER_TEXT_CHARS, append_tool_args_doc, build_user_fact,
-    calls_contain_memory_tool, cut_to, encode_tail_facts, is_memory_tool, pricing_state_for,
-    push_doc_draft, session_id_from_file, str_field, strip_marker, usage_tuple_opt,
+    SPOKESMAN_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TIMING_CUSTOM_TYPE,
+    TOOL_CALL_BYTES, TOOL_RESULT_BYTES, TailLineFacts, USER_TEXT_CHARS, append_tool_args_doc,
+    build_user_fact, calls_contain_private_tool, cut_to, encode_tail_facts, is_arena_tool,
+    is_memory_tool, is_private_tool, pricing_state_for, push_doc_draft, session_id_from_file,
+    str_field, strip_marker, usage_tuple_opt,
 };
 use super::reducer::tool_summary_from_json;
 use crate::EngineConfig;
+use crate::arena::extract_arena_event_from_data;
 use crate::pdx::PdxStreamKind;
 use crate::pricing::RECORDED;
 use crate::redact::{self, PikaScope, scrub_text};
@@ -684,19 +686,20 @@ enum ToolDocInput {
 
 const MAX_EXTRACTED_NESTED_CALL_IDS: usize = 64;
 
-fn extract_nested_memory_and_ids(
+fn extract_nested_private_and_ids(
     details_raw: Option<&str>,
     nested_calls_raw: Option<&str>,
-) -> (bool, Vec<String>) {
+) -> (bool, bool, Vec<String>) {
     let mut is_mem = false;
+    let mut is_arena = false;
     let mut ids: Vec<String> = Vec::new();
     let mut inspect_nc = |raw: &str| {
         let Some(nc) = raw_small_value(raw, RAW_META_MAX_BYTES) else {
             return;
         };
-        if calls_contain_memory_tool(&nc) {
-            is_mem = true;
-        }
+        let (has_mem, has_arena) = calls_contain_private_tool(&nc);
+        is_mem |= has_mem;
+        is_arena |= has_arena;
         if let Some(calls) = nc.get("calls").and_then(Value::as_array) {
             for call in calls {
                 if ids.len() >= MAX_EXTRACTED_NESTED_CALL_IDS {
@@ -725,7 +728,7 @@ fn extract_nested_memory_and_ids(
     if let Some(raw_nc) = nested_calls_raw {
         inspect_nc(raw_nc);
     }
-    (is_mem, ids)
+    (is_mem, is_arena, ids)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,6 +777,7 @@ fn synthesize_compact_link_json(
     herder_role: Option<&str>,
     herder_attempt: Option<i64>,
     herder_launch: Option<i64>,
+    foreman_arena: bool,
 ) -> String {
     let mut map = serde_json::Map::new();
     let mut put_str = |k: &str, v: Option<&str>| {
@@ -790,6 +794,9 @@ fn synthesize_compact_link_json(
     put_str("workflowId", workflow_id);
     put_str("agentType", agent_type);
     put_str("description", description);
+    if foreman_arena {
+        map.insert("foremanArena".to_owned(), Value::Bool(true));
+    }
     if herder_run_id.is_some()
         || herder_step_key.is_some()
         || herder_step_id.is_some()
@@ -1130,9 +1137,11 @@ pub fn extract_line(
                             let (call_id, legacy_call_id) = decode_opt_tool_call_id_pair(bid);
                             let name = decode_opt_str(bname, 256);
                             let is_mem = name.as_deref().is_some_and(is_memory_tool);
+                            let is_arena = name.as_deref().is_some_and(is_arena_tool);
+                            let is_priv = is_mem || is_arena;
 
-                            // Capped `ExtractedLine.assistant_tool_calls`: <= 256 non-memory calls
-                            // & <= 128 KiB JSON, preserving `is_memory == true` up to hard cap.
+                            // Capped `ExtractedLine.assistant_tool_calls`: <= 256 non-private calls
+                            // & <= 128 KiB JSON, preserving private (`is_memory || is_arena`) calls up to hard cap.
                             let mut admitted_assistant_tc = false;
                             if let Some(cid) = &call_id {
                                 let entry = ExtractedToolCall {
@@ -1142,10 +1151,11 @@ pub fn extract_line(
                                     arguments: None,
                                     part,
                                     is_memory: is_mem,
+                                    is_arena,
                                     summary_160: None,
                                 };
                                 let est_json = json_serialized_len(&entry).saturating_add(1);
-                                if is_mem {
+                                if is_priv {
                                     if mem_assistant_tc_count < MAX_MEMORY_TOOL_CALLS_PER_LINE {
                                         mem_assistant_tc_count += 1;
                                         assistant_tc_json_bytes =
@@ -1190,6 +1200,7 @@ pub fn extract_line(
                                             arguments: args_str,
                                             part,
                                             is_memory: is_mem,
+                                            is_arena,
                                             summary_160: None,
                                         });
                                     }
@@ -1197,12 +1208,12 @@ pub fn extract_line(
                             }
 
                             // Strict privacy coupling (`RFC-009` §6.1 `4A.2`):
-                            // NEVER emit a `SearchKind::ToolCall` doc_draft for any call omitted
-                            // from `assistant_tool_calls`, so every indexed ToolCall part has a
-                            // matching `stream_tool_calls` row for `nested_memory` retraction!
-                            // Still discover secrets from omitted non-memory calls in O(1) RAM so
+                            // NEVER emit a `SearchKind::ToolCall` doc_draft for any private call or
+                            // any call omitted from `assistant_tool_calls`, so every indexed ToolCall
+                            // part has a matching `stream_tool_calls` row for nested retraction!
+                            // Still discover secrets from omitted non-private calls in O(1) RAM so
                             // sibling prose/calls never echo a secret declared past call #256.
-                            if !is_mem
+                            if !is_priv
                                 && admitted_assistant_tc
                                 && let Some(part_num) = part
                             {
@@ -1252,7 +1263,7 @@ pub fn extract_line(
                                         });
                                     }
                                 }
-                            } else if !is_mem
+                            } else if !is_priv
                                 && !scope_overflowed
                                 && let Some(a_raw) = bargs
                                 && scope
@@ -1383,12 +1394,17 @@ pub fn extract_line(
                     let tool_name = decode_opt_str(msg.tool_name, 256);
                     let is_error = decode_opt_bool(msg.is_error).unwrap_or(false);
                     let cscan = scan_raw_content(msg.content, TOOL_RESULT_BYTES + 1024);
-                    let (is_nested_mem, nested_call_ids) =
-                        extract_nested_memory_and_ids(msg.details, msg.nested_calls);
+                    let (is_nested_mem, is_nested_arena, nested_call_ids) =
+                        extract_nested_private_and_ids(msg.details, msg.nested_calls);
                     if is_nested_mem {
                         custom_type = Some(MEMORY_CALLS_TYPE.to_owned());
+                    } else if is_nested_arena {
+                        custom_type = Some(ARENA_CALLS_TYPE.to_owned());
                     }
-                    if !tool_name.as_deref().is_some_and(is_memory_tool) && !is_nested_mem {
+                    if !tool_name.as_deref().is_some_and(is_private_tool)
+                        && !is_nested_mem
+                        && !is_nested_arena
+                    {
                         let scrubbed = scrub_text(&cscan.text_window);
                         push_doc_draft_bounded(
                             &mut doc_drafts,
@@ -1409,6 +1425,7 @@ pub fn extract_line(
                         output_size: cscan.content_size,
                         ts,
                         nested_memory: is_nested_mem,
+                        nested_arena: is_nested_arena,
                         nested_call_ids,
                     }
                 }
@@ -1485,6 +1502,7 @@ pub fn extract_line(
                         let mut f_agent_type: Option<&str> = None;
                         let mut f_desc: Option<&str> = None;
                         let mut f_herder: Option<&str> = None;
+                        let mut f_foreman_arena: Option<&str> = None;
                         let ok = for_each_obj_field(d_raw, |k, v| match k {
                             "kind" => f_kind = Some(v),
                             "parentSessionId" => f_parent_id = Some(v),
@@ -1496,6 +1514,7 @@ pub fn extract_line(
                             "agentType" => f_agent_type = Some(v),
                             "description" => f_desc = Some(v),
                             "herder" => f_herder = Some(v),
+                            "foremanArena" => f_foreman_arena = Some(v),
                             _ => {}
                         });
                         if ok {
@@ -1541,10 +1560,12 @@ pub fn extract_line(
                                 decode_opt_str(f_workflow_id, SESSION_LINK_ID_MAX_BYTES),
                                 SESSION_LINK_ID_MAX_BYTES,
                             );
+                            let foreman_arena = decode_opt_bool(f_foreman_arena).unwrap_or(false);
                             let agent_type = cap_opt_bytes(
                                 decode_opt_str(f_agent_type, SESSION_LINK_ID_MAX_BYTES),
                                 SESSION_LINK_ID_MAX_BYTES,
-                            );
+                            )
+                            .or_else(|| foreman_arena.then(|| ARENA_AGENT_TYPE.to_owned()));
                             let description = cap_opt_bytes(
                                 decode_opt_str(f_desc, SESSION_LINK_LONG_MAX_BYTES),
                                 SESSION_LINK_LONG_MAX_BYTES,
@@ -1589,6 +1610,7 @@ pub fn extract_line(
                                     herder_role.as_deref(),
                                     herder_attempt,
                                     herder_launch,
+                                    foreman_arena,
                                 )
                             };
 
@@ -1609,6 +1631,7 @@ pub fn extract_line(
                                 herder_role,
                                 herder_attempt,
                                 herder_launch,
+                                foreman_arena,
                             }
                         } else {
                             SessionLineFact::Other
@@ -1724,14 +1747,24 @@ pub fn extract_line(
                         _ => SessionLineFact::Other,
                     }
                 }
+                Some(ARENA_CUSTOM_TYPE) => {
+                    match data_raw.and_then(extract_arena_event_from_data) {
+                        Some((match_id, event)) => {
+                            SessionLineFact::ArenaEvent { match_id, event }
+                        }
+                        None => SessionLineFact::Other,
+                    }
+                }
                 _ => SessionLineFact::Other,
             }
         }
         "custom_message" => {
             custom_type = decode_opt_str(top.custom_type, 256);
-            // Room memory is never a turn prompt, as turns show their prompts in every namespace.
-            let display = custom_type.as_deref() != Some(ROOM_MEMORY_CUSTOM_TYPE)
-                && decode_opt_bool(top.display).unwrap_or(false);
+            // Private custom messages never start turns, as turns show their prompts in every namespace.
+            let display = !matches!(
+                custom_type.as_deref(),
+                Some(ROOM_MEMORY_CUSTOM_TYPE | ARENA_READY_CUSTOM_TYPE)
+            ) && decode_opt_bool(top.display).unwrap_or(false);
             let text = if display {
                 let cscan = scan_raw_content(top.content, FACTS_ARGUMENTS_INLINE_LIMIT + 1024);
                 if cscan.text_truncated
@@ -1823,6 +1856,7 @@ pub fn extract_line(
                     herder_role,
                     herder_attempt,
                     herder_launch,
+                    foreman_arena,
                 } => {
                     *data_json = synthesize_compact_link_json(
                         kind.as_deref(),
@@ -1840,6 +1874,7 @@ pub fn extract_line(
                         herder_role.as_deref(),
                         *herder_attempt,
                         *herder_launch,
+                        *foreman_arena,
                     );
                 }
                 SessionLineFact::Timing {
@@ -2010,8 +2045,9 @@ pub fn rehydrate_line_facts_for_pdx(
                         };
                         let name = decode_opt_str(bname, 256);
                         let is_mem = name.as_deref().is_some_and(is_memory_tool);
+                        let is_arena = name.as_deref().is_some_and(is_arena_tool);
 
-                        let admit = if is_mem {
+                        let admit = if is_mem || is_arena {
                             if mem_count < MAX_MEMORY_TOOL_CALLS_PER_LINE {
                                 mem_count += 1;
                                 true
@@ -2057,6 +2093,7 @@ pub fn rehydrate_line_facts_for_pdx(
                             arguments: args_str,
                             part,
                             is_memory: is_mem,
+                            is_arena,
                             summary_160,
                         });
                     });

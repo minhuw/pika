@@ -1534,7 +1534,9 @@ macro_rules! scope_sessions_sql {
     ($filter:literal, $limit:literal) => {
         concat!(
             "WITH RECURSIVE dream(id) AS (
-                 SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid WHERE l.agent_type = 'memory-dream'
+                 SELECT s.id FROM session_links l JOIN sessions s ON s.sid = l.sid
+                 WHERE l.agent_type IN ('memory-dream', 'foreman-arena')
+                    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1)
                  UNION SELECT c.id FROM sessions c JOIN dream d ON c.parent_session_id = d.id
              )
              SELECT s.id, s.title, s.project, s.last_at, s.entry_count - 1 AS to_seq, COALESCE(c.seq, -1) AS checkpoint

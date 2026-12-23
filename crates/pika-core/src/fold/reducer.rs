@@ -13,7 +13,8 @@ use super::extract::{for_each_array_elem, for_each_obj_field, raw_str_prefix_str
 use super::parse::{
     FOLD_TEXT_INLINE_LIMIT, LineFactPayload, MAX_PDX_SEGMENT_ERROR_BYTES,
     MAX_PDX_SEGMENT_SPOKESMAN_BYTES, MAX_PDX_SEGMENT_TOOL_ARGS_BYTES, MAX_PDX_SEGMENT_TOOL_CALLS,
-    PDX_EXCESS_ERROR_CUT_BYTES, ROOM_MEMORY_CUSTOM_TYPE, SUMMARY_CHARS, SessionLineFact,
+    ARENA_READY_CUSTOM_TYPE, PDX_EXCESS_ERROR_CUT_BYTES, ROOM_MEMORY_CUSTOM_TYPE, SUMMARY_CHARS,
+    SessionLineFact,
     TailLineFacts, is_memory_tool,
 };
 use crate::pdx::{
@@ -824,7 +825,10 @@ impl SessionReducer {
                 display: true,
                 custom_type,
                 text,
-            } if custom_type.as_deref() != Some(ROOM_MEMORY_CUSTOM_TYPE) => {
+            } if !matches!(
+                custom_type.as_deref(),
+                Some(ROOM_MEMORY_CUSTOM_TYPE | ARENA_READY_CUSTOM_TYPE)
+            ) => {
                 if let Some(closed) = self.turn_state.start_turn(
                     f.seq,
                     f.offset,

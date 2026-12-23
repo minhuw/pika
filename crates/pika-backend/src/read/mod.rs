@@ -1,3 +1,4 @@
+mod arena;
 mod assembly;
 mod entries;
 mod herder;
@@ -25,6 +26,7 @@ use serde_json::Value;
 
 use crate::platform::{IsolateCaps, MemOpClass, MemPermit};
 
+pub use arena::{ArenaMatchesQuery, ArenaPage, handle_arena_matches, parse_arena_cursor};
 pub use entries::{
     EntriesQuery, MAX_BUFFERED_RAW_RESPONSE_BYTES, MAX_ENTRIES_PAGE_BYTES, MAX_ENTRY_DOM_NODES,
     MAX_ENTRY_DOM_RAW_BYTES, MAX_ENTRY_PREVIEW_BYTES, PreparedRawStream,

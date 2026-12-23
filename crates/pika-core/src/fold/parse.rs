@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::arena::{
+    ARENA_AGENT_TYPE, ARENA_CALLS_TYPE, ARENA_CUSTOM_TYPE, ARENA_READY_CUSTOM_TYPE,
+    ARENA_TOOL_NAMES, ArenaEvent, is_arena_tool,
+};
 use crate::pricing::{RECORDED, UNPRICED, needs_price};
 use crate::redact::{self, scrub_text};
 use crate::search_seam::{DocDraft, SearchKind};
@@ -66,25 +70,95 @@ pub const MAX_PDX_SEGMENT_ERROR_BYTES: usize = 512 * 1024;
 /// Truncated byte ceiling for `PdxModelCall.error_message` once `MAX_PDX_SEGMENT_ERROR_BYTES` is reached.
 pub const PDX_EXCESS_ERROR_CUT_BYTES: usize = 256;
 
+/// Classification of private tool calls omitted from search and from Public/Agent reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateTool {
+    Memory,
+    Arena,
+}
+
+impl PrivateTool {
+    #[inline]
+    pub fn named(name: &str) -> Option<Self> {
+        if is_arena_tool(name) {
+            Some(Self::Arena)
+        } else if is_memory_tool(name) {
+            Some(Self::Memory)
+        } else {
+            None
+        }
+    }
+
+    /// Merges two optional private classifications, preserving `Memory` precedence over `Arena`
+    /// for mixed scripts (matching upstream `services/pika` `987470d6`).
+    #[inline]
+    pub fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(Self::Memory), _) | (_, Some(Self::Memory)) => Some(Self::Memory),
+            (Some(Self::Arena), _) | (_, Some(Self::Arena)) => Some(Self::Arena),
+            (None, None) => None,
+        }
+    }
+
+    #[inline]
+    pub const fn omitted_label(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Arena => ARENA_CUSTOM_TYPE,
+        }
+    }
+}
+
+#[inline]
 pub fn is_memory_tool(name: &str) -> bool {
     MEMORY_TOOL_NAMES.contains(&name)
 }
 
-pub(super) fn calls_contain_memory_tool(nested: &Value) -> bool {
-    nested
+#[inline]
+pub fn is_private_tool(name: &str) -> bool {
+    PrivateTool::named(name).is_some()
+}
+
+pub(super) fn calls_contain_private_tool(nested: &Value) -> (bool, bool) {
+    let mut has_mem = false;
+    let mut has_arena = false;
+    for call in nested
         .get("calls")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .any(|call| str_field(call, "name").is_some_and(is_memory_tool))
+    {
+        match str_field(call, "name").and_then(PrivateTool::named) {
+            Some(PrivateTool::Memory) => has_mem = true,
+            Some(PrivateTool::Arena) => has_arena = true,
+            None => {}
+        }
+    }
+    (has_mem, has_arena)
+}
+
+pub fn nested_private_tool(message: &Value) -> Option<PrivateTool> {
+    let mut out = None;
+    for nc in [
+        message.get("details").and_then(|d| d.get("nestedCalls")),
+        message.get("nestedCalls"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (has_mem, has_arena) = calls_contain_private_tool(nc);
+        if has_mem {
+            return Some(PrivateTool::Memory);
+        }
+        if has_arena {
+            out = Some(PrivateTool::Arena);
+        }
+    }
+    out
 }
 
 pub fn nested_memory(message: &Value) -> bool {
-    message
-        .get("details")
-        .and_then(|d| d.get("nestedCalls"))
-        .or_else(|| message.get("nestedCalls"))
-        .is_some_and(calls_contain_memory_tool)
+    nested_private_tool(message) == Some(PrivateTool::Memory)
 }
 
 #[inline]
@@ -192,6 +266,8 @@ pub struct ExtractedToolCall {
     pub arguments: Option<String>,
     pub part: Option<u16>,
     pub is_memory: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_arena: bool,
     #[serde(default)]
     pub summary_160: Option<String>,
 }
@@ -241,6 +317,8 @@ pub enum SessionLineFact {
         output_size: i64,
         ts: Option<i64>,
         nested_memory: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        nested_arena: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         nested_call_ids: Vec<String>,
     },
@@ -280,6 +358,12 @@ pub enum SessionLineFact {
         herder_role: Option<String>,
         herder_attempt: Option<i64>,
         herder_launch: Option<i64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreman_arena: bool,
+    },
+    ArenaEvent {
+        match_id: String,
+        event: ArenaEvent,
     },
     Timing {
         target_entry_id: String,

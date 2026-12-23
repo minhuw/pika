@@ -498,7 +498,13 @@ pub fn preflight_http_request<M: Meta>(
                 Some(&ip),
             ) {
                 Ok(p) => p,
-                Err(e) => return PreflightOutcome::ShortCircuit(map_auth_err(e)),
+                Err(e) => {
+                    let mut resp = map_auth_err(e);
+                    if matched.id.is_no_store_error() {
+                        resp = resp.with_no_store();
+                    }
+                    return PreflightOutcome::ShortCircuit(resp);
+                }
             };
             if matched.id.is_cloud_owner_route()
                 && let Err(e) = crate::auth::enforce_cloud_auth_mode_gate(worker_cfg, &principal)

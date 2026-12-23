@@ -6,16 +6,17 @@ use crate::auth::TurnHttpClient;
 use crate::jobs::JobMessage;
 use crate::maintenance::request_search_busy_flush;
 use crate::query::{
-    QueryParams, parse_entries_query, parse_herder_detail_query, parse_herder_list_query,
-    parse_raw_omit_memory, parse_search_query, parse_session_list_query, parse_statistics_query,
-    parse_turns_query_params, parse_updates_since, parse_usage_query,
+    QueryParams, parse_arena_matches_query, parse_entries_query, parse_herder_detail_query,
+    parse_herder_list_query, parse_raw_omit_memory, parse_search_query, parse_session_list_query,
+    parse_statistics_query, parse_turns_query_params, parse_updates_since, parse_usage_query,
 };
 use crate::read::{
-    VisitorViewRequest, handle_facets, handle_get_session, handle_herder_run_detail_bytes,
-    handle_herder_runs, handle_list_sessions, handle_record_visitor_view, handle_search,
-    handle_session_entries_bytes, handle_session_export, handle_session_image, handle_session_raw,
-    handle_session_trace, handle_session_turns_bytes, handle_session_updates_bytes,
-    handle_statistics, handle_tree, handle_usage,
+    VisitorViewRequest, handle_arena_matches, handle_facets, handle_get_session,
+    handle_herder_run_detail_bytes, handle_herder_runs, handle_list_sessions,
+    handle_record_visitor_view, handle_search, handle_session_entries_bytes,
+    handle_session_export, handle_session_image, handle_session_raw, handle_session_trace,
+    handle_session_turns_bytes, handle_session_updates_bytes, handle_statistics, handle_tree,
+    handle_usage,
 };
 
 use super::DispatchEnv;
@@ -377,6 +378,11 @@ where
                     }
                 },
             );
+        }
+        "/arena/matches" if scope == ReadScope::Owner => {
+            let q =
+                or_ret_some!(parse_arena_matches_query(qp).map_err(|e| e.into_http_response()));
+            return Some(resp_read(handle_arena_matches(env.meta, q)).with_no_store());
         }
         "/herder/runs" if scope != ReadScope::Public => {
             let q = or_ret_some!(parse_herder_list_query(qp).map_err(|e| e.into_http_response()));

@@ -216,11 +216,14 @@ fn hidden_by_tx(tx: &dyn MetaRead, id: &str) -> anyhow::Result<Option<String>> {
             "SELECT 1 FROM hidden_sessions WHERE id = ?1",
             sql_params!(&cid),
         )?;
-        let dream = tx.exists(
-            "SELECT 1 FROM sessions s JOIN session_links l ON l.sid = s.sid WHERE s.id = ?1 AND l.agent_type = 'memory-dream'",
+        let private_link = tx.exists(
+            "SELECT 1 FROM sessions s JOIN session_links l ON l.sid = s.sid \
+             WHERE s.id = ?1 \
+               AND (l.agent_type IN ('memory-dream', 'foreman-arena') \
+                    OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1))",
             sql_params!(&cid),
         )?;
-        if flagged || dream {
+        if flagged || private_link {
             return Ok(Some(cid));
         }
         current = tx
@@ -474,12 +477,9 @@ pub fn handle_list_sessions<M: Meta>(
                 .collect();
             let parent_vis =
                 batch_session_visibility_tx(tx, &hidden_ids, &published, &parent_ids, scope)?;
-            let child_counts = if scope == ReadScope::Public {
-                let ids: Vec<String> = result.items.iter().map(|s| s.id.clone()).collect();
-                batch_visible_child_counts_tx(tx, &hidden_ids, &published, &ids, scope)?
-            } else {
-                HashMap::new()
-            };
+            let ids: Vec<String> = result.items.iter().map(|s| s.id.clone()).collect();
+            let child_counts =
+                batch_visible_child_counts_tx(tx, &hidden_ids, &published, &ids, scope)?;
             if scope != ReadScope::Public {
                 populate_cloud_conversation_ids_tx(tx, result.items.iter_mut())?;
             }
@@ -489,9 +489,9 @@ pub fn handle_list_sessions<M: Meta>(
                 {
                     s.parent_session_id = None;
                 }
+                s.child_count = child_counts.get(&s.id).copied().unwrap_or(0);
                 if scope == ReadScope::Public {
                     strip_public_summary(s);
-                    s.child_count = child_counts.get(&s.id).copied().unwrap_or(0);
                 } else {
                     s.hidden = Some(false);
                     s.hidden_by = None;
@@ -592,13 +592,13 @@ pub fn handle_get_session<M: Meta>(
                     summary.parent_session_id = None;
                 }
             }
+            summary.child_count = children.len() as i64;
+            let child_ids: Vec<String> =
+                children.iter().map(|ch| ch.summary.id.clone()).collect();
+            let grand_counts =
+                batch_visible_child_counts_tx(tx, &hidden_ids, &published, &child_ids, scope)?;
             if scope == ReadScope::Public {
                 strip_public_summary(&mut summary);
-                summary.child_count = children.len() as i64;
-                let child_ids: Vec<String> =
-                    children.iter().map(|ch| ch.summary.id.clone()).collect();
-                let grand_counts =
-                    batch_visible_child_counts_tx(tx, &hidden_ids, &published, &child_ids, scope)?;
                 for ch in &mut children {
                     strip_public_summary(&mut ch.summary);
                     ch.summary.child_count =
@@ -610,6 +610,8 @@ pub fn handle_get_session<M: Meta>(
                 for ch in &mut children {
                     ch.summary.hidden = Some(false);
                     ch.summary.hidden_by = None;
+                    ch.summary.child_count =
+                        grand_counts.get(&ch.summary.id).copied().unwrap_or(0);
                 }
             }
         }

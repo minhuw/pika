@@ -481,6 +481,7 @@ async fn synthetic_274_7mb_session_pjl_cursor_8mib_and_two_pass_redaction_16mib(
         inline_tail: None,
         tail_chunks: Vec::new(),
         memory_calls: BTreeSet::new(),
+        arena_calls: BTreeSet::new(),
     };
     let clock = ManualClock::new(1_700_000_000_000);
     SlabPool::global().clear();

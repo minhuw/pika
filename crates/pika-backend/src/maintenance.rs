@@ -6,7 +6,7 @@ use pika_core::catalog::{
 };
 use pika_core::fold::{
     FoldState, extract_line, fold_herder_lines, fold_session_lines,
-    rehydrate_line_facts_for_pdx, retract_dream_subtree,
+    rehydrate_line_facts_for_pdx, retract_unsearchable_subtree,
 };
 use pika_core::gc::{GcStats, sweep_gc};
 use pika_core::pdx::PdxStreamKind;
@@ -1032,12 +1032,15 @@ pub async fn reindex_user<M: Meta, O: Objects>(
             )?;
         }
 
-        let dream_roots: Vec<String> = tx.query_col(
-            "SELECT s.id FROM session_links l JOIN sessions s USING (sid) WHERE l.agent_type = 'memory-dream' ORDER BY s.sid ASC",
+        let private_roots: Vec<String> = tx.query_col(
+            "SELECT s.id FROM session_links l JOIN sessions s USING (sid) \
+             WHERE l.agent_type IN ('memory-dream', 'foreman-arena') \
+                OR (l.data IS NOT NULL AND json_valid(l.data) AND json_extract(l.data, '$.foremanArena') = 1) \
+             ORDER BY s.sid ASC",
             &[],
         )?;
-        for sid_str in dream_roots {
-            retract_dream_subtree(tx, &sid_str, now)?;
+        for sid_str in private_roots {
+            retract_unsearchable_subtree(tx, &sid_str, now)?;
         }
         Ok(())
     })?;

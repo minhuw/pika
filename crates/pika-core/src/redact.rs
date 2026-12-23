@@ -114,10 +114,12 @@ const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 /// memory omission is active (`RFC-010` §4.3.3 item 5).
 pub const OMITTED_MEMORY_LINE_STR: &str = r#"{"omitted":"memory"}"#;
 pub const OMITTED_MEMORY_LINE_JSON: &[u8] = OMITTED_MEMORY_LINE_STR.as_bytes();
+use crate::arena::{ARENA_CUSTOM_TYPE, ARENA_READY_CUSTOM_TYPE};
 use crate::fold::{
-    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, ROOM_MEMORY_CUSTOM_TYPE, is_memory_tool,
+    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, PrivateTool, ROOM_MEMORY_CUSTOM_TYPE,
+    is_arena_tool, is_memory_tool,
 };
-use crate::read_pin::{OMITTED_RESULT, OMITTED_SECTION};
+use crate::read_pin::{OMITTED_ARENA_RESULT, OMITTED_RESULT, OMITTED_SECTION};
 use crate::{CoreError, CoreResult};
 
 /// pika's own credentials, found as `API_KEY` before any generic rule.
@@ -177,6 +179,100 @@ static OMITTED_RESULT_FIELD_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
     buf
 });
 
+static OMITTED_ARENA_RESULT_ARRAY_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(br#"[{"type":"text","text":"#);
+    write_json_quoted(OMITTED_ARENA_RESULT, &mut buf).unwrap();
+    buf.extend_from_slice(b"}]");
+    buf
+});
+
+static OMITTED_ARENA_RESULT_FIELD_JSON: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(br#""content":"#);
+    buf.extend_from_slice(&OMITTED_ARENA_RESULT_ARRAY_JSON);
+    buf
+});
+
+static EMPTY_CALL_IDS: LazyLock<BTreeSet<String>> = LazyLock::new(BTreeSet::new);
+
+#[inline]
+fn omitted_marker_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => br#"{"omitted":"memory"}"#,
+        PrivateTool::Arena => br#"{"omitted":"foreman-arena"}"#,
+    }
+}
+
+#[inline]
+fn omitted_kv_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => br#""omitted":"memory""#,
+        PrivateTool::Arena => br#""omitted":"foreman-arena""#,
+    }
+}
+
+#[inline]
+fn omitted_data_field_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => br#""data":{"omitted":"memory"}"#,
+        PrivateTool::Arena => br#""data":{"omitted":"foreman-arena"}"#,
+    }
+}
+
+#[inline]
+fn omitted_arguments_field_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => br#""arguments":{"omitted":"memory"}"#,
+        PrivateTool::Arena => br#""arguments":{"omitted":"foreman-arena"}"#,
+    }
+}
+
+#[inline]
+fn omitted_section_quoted_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => br#""[memory omitted]""#,
+        PrivateTool::Arena => br#""[foreman-arena omitted]""#,
+    }
+}
+
+#[inline]
+fn omitted_custom_msg_end_json(
+    kind: PrivateTool,
+    saw_content: bool,
+    saw_details: bool,
+) -> Option<&'static [u8]> {
+    match (kind, saw_content, saw_details) {
+        (PrivateTool::Memory, false, false) => {
+            Some(br#""content":"[memory omitted]","details":{"omitted":"memory"}"#)
+        }
+        (PrivateTool::Memory, false, true) => Some(br#""content":"[memory omitted]""#),
+        (PrivateTool::Memory, true, false) => Some(br#""details":{"omitted":"memory"}"#),
+        (PrivateTool::Arena, false, false) => {
+            Some(br#""content":"[foreman-arena omitted]","details":{"omitted":"foreman-arena"}"#)
+        }
+        (PrivateTool::Arena, false, true) => Some(br#""content":"[foreman-arena omitted]""#),
+        (PrivateTool::Arena, true, false) => Some(br#""details":{"omitted":"foreman-arena"}"#),
+        (_, true, true) => None,
+    }
+}
+
+#[inline]
+fn omitted_result_array_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => &OMITTED_RESULT_ARRAY_JSON,
+        PrivateTool::Arena => &OMITTED_ARENA_RESULT_ARRAY_JSON,
+    }
+}
+
+#[inline]
+fn omitted_result_field_json(kind: PrivateTool) -> &'static [u8] {
+    match kind {
+        PrivateTool::Memory => &OMITTED_RESULT_FIELD_JSON,
+        PrivateTool::Arena => &OMITTED_ARENA_RESULT_FIELD_JSON,
+    }
+}
+
 /// Scrubs one text on its own with [`PIKA_RULES`]: borrowed back unchanged, with nothing allocated, when nothing is
 /// found; [`REDACTED`] whole when its own learned values overflow [`MAX_SCOPE_BYTES`].
 pub fn scrub_text(s: &str) -> Cow<'_, str> {
@@ -197,12 +293,40 @@ pub fn scrub_content(value: &mut Value) -> CoreResult<()> {
 
 // ---- Pure zero-Write `PikaOmitMemoryHook` -------------------------------------------------------------------
 
-fn nested_calls_slice_has_memory(
+fn classify_stream_tool_name(name: &str, include_arena: bool) -> Option<PrivateTool> {
+    if is_memory_tool(name) {
+        Some(PrivateTool::Memory)
+    } else if include_arena && is_arena_tool(name) {
+        Some(PrivateTool::Arena)
+    } else {
+        None
+    }
+}
+
+fn classify_stream_call_id_span(
+    s: &str,
+    start: usize,
+    end: usize,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    if memory_calls_contains_json_span(s, start, end, memory_calls) {
+        Some(PrivateTool::Memory)
+    } else if arena_calls.is_some_and(|ac| memory_calls_contains_json_span(s, start, end, ac)) {
+        Some(PrivateTool::Arena)
+    } else {
+        None
+    }
+}
+
+fn nested_calls_slice_private(
     s: &str,
     nc_start: usize,
     memory_calls: &BTreeSet<String>,
-) -> bool {
-    let mut found = false;
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    let include_arena = arena_calls.is_some();
+    let mut kind: Option<PrivateTool> = None;
     for_each_obj_field(s, nc_start, |key, v_start, _v_end| {
         if key != "calls" || s.as_bytes().get(v_start) != Some(&b'[') {
             return true;
@@ -217,18 +341,30 @@ fn nested_calls_slice_has_memory(
                     for_each_obj_field(s, p, |ck, cs, ce| {
                         if ck == "name"
                             && let Some(name) = decode_small_json_string(s, cs, ce, 128)
-                            && is_memory_tool(&name)
+                            && let Some(k) = classify_stream_tool_name(&name, include_arena)
                         {
-                            found = true;
-                            return false;
+                            kind = PrivateTool::merge(kind, Some(k));
+                            if kind == Some(PrivateTool::Memory) {
+                                return false;
+                            }
                         }
-                        if ck == "id" && memory_calls_contains_json_span(s, cs, ce, memory_calls) {
-                            found = true;
-                            return false;
+                        if ck == "id"
+                            && let Some(k) = classify_stream_call_id_span(
+                                s,
+                                cs,
+                                ce,
+                                memory_calls,
+                                arena_calls,
+                            )
+                        {
+                            kind = PrivateTool::merge(kind, Some(k));
+                            if kind == Some(PrivateTool::Memory) {
+                                return false;
+                            }
                         }
                         true
                     });
-                    if found {
+                    if kind == Some(PrivateTool::Memory) {
                         return false;
                     }
                     p = elem_end;
@@ -251,7 +387,7 @@ fn nested_calls_slice_has_memory(
         }
         true
     });
-    found
+    kind
 }
 
 /// Locates `sections.memory`'s raw quoted string span `(svs, sve)` in `s` with zero heap allocation
@@ -280,33 +416,46 @@ fn classify_message_state(
     s: &str,
     msg_start: usize,
     memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
 ) -> PikaObjState {
+    let include_arena = arena_calls.is_some();
     let mut role: Option<String> = None;
-    let mut tool_name: Option<String> = None;
-    let mut tool_call_is_memory = false;
-    let mut nested_mem = false;
+    let mut tool_name_kind: Option<PrivateTool> = None;
+    let mut tool_call_id_kind: Option<PrivateTool> = None;
+    let mut nested_kind: Option<PrivateTool> = None;
     for_each_obj_field(s, msg_start, |k, vs, ve| {
         match k {
             "role" => role = decode_small_json_string(s, vs, ve, 32),
-            "toolName" => tool_name = decode_small_json_string(s, vs, ve, 128),
-            "toolCallId" => {
-                if memory_calls_contains_json_span(s, vs, ve, memory_calls) {
-                    tool_call_is_memory = true;
+            "toolName" => {
+                if let Some(name) = decode_small_json_string(s, vs, ve, 128) {
+                    tool_name_kind = PrivateTool::merge(
+                        tool_name_kind,
+                        classify_stream_tool_name(&name, include_arena),
+                    );
                 }
             }
+            "toolCallId" => {
+                tool_call_id_kind = PrivateTool::merge(
+                    tool_call_id_kind,
+                    classify_stream_call_id_span(s, vs, ve, memory_calls, arena_calls),
+                );
+            }
             "nestedCalls" if s.as_bytes().get(vs) == Some(&b'{') => {
-                if nested_calls_slice_has_memory(s, vs, memory_calls) {
-                    nested_mem = true;
-                }
+                nested_kind = PrivateTool::merge(
+                    nested_kind,
+                    nested_calls_slice_private(s, vs, memory_calls, arena_calls),
+                );
             }
             "details" if s.as_bytes().get(vs) == Some(&b'{') => {
                 for_each_obj_field(s, vs, |dk, dvs, _dve| {
-                    if dk == "nestedCalls"
-                        && s.as_bytes().get(dvs) == Some(&b'{')
-                        && nested_calls_slice_has_memory(s, dvs, memory_calls)
-                    {
-                        nested_mem = true;
-                        return false;
+                    if dk == "nestedCalls" && s.as_bytes().get(dvs) == Some(&b'{') {
+                        nested_kind = PrivateTool::merge(
+                            nested_kind,
+                            nested_calls_slice_private(s, dvs, memory_calls, arena_calls),
+                        );
+                        if nested_kind == Some(PrivateTool::Memory) {
+                            return false;
+                        }
                     }
                     true
                 });
@@ -320,24 +469,32 @@ fn classify_message_state(
             section_mem_span: peek_section_memory_span(s, msg_start),
         },
         Some("assistant") => PikaObjState::MessageAssistant,
-        Some("toolResult")
-            if tool_name.as_deref().is_some_and(is_memory_tool)
-                || tool_call_is_memory
-                || nested_mem =>
-        {
-            PikaObjState::MessageToolResultOmit { saw_content: false }
+        Some("toolResult") => {
+            let result_kind = PrivateTool::merge(
+                PrivateTool::merge(tool_name_kind, tool_call_id_kind),
+                nested_kind,
+            );
+            match result_kind {
+                Some(kind) => PikaObjState::MessageToolResultOmit {
+                    kind,
+                    saw_content: false,
+                },
+                None => PikaObjState::None,
+            }
         }
         _ => PikaObjState::None,
     }
 }
 
-fn is_omitted_assistant_tool_call(
+fn classify_omitted_assistant_tool_call(
     s: &str,
     block_start: usize,
     memory_calls: &BTreeSet<String>,
-) -> bool {
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    let include_arena = arena_calls.is_some();
     let mut is_tc = false;
-    let mut is_mem = false;
+    let mut kind: Option<PrivateTool> = None;
     for_each_obj_field(s, block_start, |k, vs, ve| {
         match k {
             "type" => {
@@ -346,41 +503,52 @@ fn is_omitted_assistant_tool_call(
                 }
             }
             "name" => {
-                if decode_small_json_string(s, vs, ve, 128)
-                    .as_deref()
-                    .is_some_and(is_memory_tool)
-                {
-                    is_mem = true;
+                if let Some(name) = decode_small_json_string(s, vs, ve, 128) {
+                    kind = PrivateTool::merge(kind, classify_stream_tool_name(&name, include_arena));
                 }
             }
-            "id" if memory_calls_contains_json_span(s, vs, ve, memory_calls) => {
-                is_mem = true;
+            "id" => {
+                kind = PrivateTool::merge(
+                    kind,
+                    classify_stream_call_id_span(s, vs, ve, memory_calls, arena_calls),
+                );
             }
             _ => {}
         }
         true
     });
-    is_tc && is_mem
+    if is_tc { kind } else { None }
 }
 
-fn is_memory_nested_call(s: &str, call_start: usize, memory_calls: &BTreeSet<String>) -> bool {
-    let mut is_mem = false;
+fn classify_private_nested_call(
+    s: &str,
+    call_start: usize,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    let include_arena = arena_calls.is_some();
+    let mut kind: Option<PrivateTool> = None;
     for_each_obj_field(s, call_start, |k, vs, ve| {
         if k == "name"
-            && decode_small_json_string(s, vs, ve, 128)
-                .as_deref()
-                .is_some_and(is_memory_tool)
+            && let Some(name) = decode_small_json_string(s, vs, ve, 128)
         {
-            is_mem = true;
-            return false;
+            kind = PrivateTool::merge(kind, classify_stream_tool_name(&name, include_arena));
+            if kind == Some(PrivateTool::Memory) {
+                return false;
+            }
         }
-        if k == "id" && memory_calls_contains_json_span(s, vs, ve, memory_calls) {
-            is_mem = true;
-            return false;
+        if k == "id" {
+            kind = PrivateTool::merge(
+                kind,
+                classify_stream_call_id_span(s, vs, ve, memory_calls, arena_calls),
+            );
+            if kind == Some(PrivateTool::Memory) {
+                return false;
+            }
         }
         true
     });
-    is_mem
+    kind
 }
 
 /// Per-container state machine for [`PikaOmitMemoryHook`].
@@ -388,10 +556,12 @@ fn is_memory_nested_call(s: &str, call_start: usize, memory_calls: &BTreeSet<Str
 pub enum PikaObjState {
     #[default]
     None,
-    TopCustomMemory {
+    TopCustomPrivate {
+        kind: PrivateTool,
         saw_data: bool,
     },
-    TopRoomMemory {
+    TopCustomMessagePrivate {
+        kind: PrivateTool,
         saw_content: bool,
         saw_details: bool,
     },
@@ -401,9 +571,11 @@ pub enum PikaObjState {
     MessageAssistant,
     AssistantContentArray,
     MessageToolResultOmit {
+        kind: PrivateTool,
         saw_content: bool,
     },
     DetailsWithNestedCalls {
+        kind: PrivateTool,
         had_other: bool,
         saw_nc: bool,
     },
@@ -420,20 +592,38 @@ pub enum PikaObjState {
     OmitNestedCalls,
     NestedCallsArray,
     OmitCallObj {
+        kind: PrivateTool,
         keep: &'static [&'static str],
         seen_mask: u8,
     },
 }
 
-/// Pure zero-`Write` [`JsonStreamHook`] implementing Pika's memory omission rules across raw
-/// session JSONL entries (matching `crate::read_pin::omit_memory`).
+/// Pure zero-`Write` [`JsonStreamHook`] implementing Pika's private payload omission rules across
+/// raw session JSONL entries (matching `crate::read_pin::omit_memory` / `omit_private`).
 pub struct PikaOmitMemoryHook<'a> {
     memory_calls: &'a BTreeSet<String>,
+    arena_calls: Option<&'a BTreeSet<String>>,
 }
 
 impl<'a> PikaOmitMemoryHook<'a> {
+    /// Memory-only omission hook (used by Owner `?omit_memory=1`).
     pub fn new(memory_calls: &'a BTreeSet<String>) -> Self {
-        Self { memory_calls }
+        Self {
+            memory_calls,
+            arena_calls: None,
+        }
+    }
+
+    /// Private omission hook omitting BOTH agent memory and Foreman Arena payloads (used by
+    /// Public and Agent scopes).
+    pub fn with_arena(
+        memory_calls: &'a BTreeSet<String>,
+        arena_calls: &'a BTreeSet<String>,
+    ) -> Self {
+        Self {
+            memory_calls,
+            arena_calls: Some(arena_calls),
+        }
     }
 }
 
@@ -442,11 +632,34 @@ impl<'a> PikaOmitMemoryHook<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct OwnedPikaOmitMemoryHook {
     memory_calls: std::sync::Arc<BTreeSet<String>>,
+    arena_calls: Option<std::sync::Arc<BTreeSet<String>>>,
 }
 
 impl OwnedPikaOmitMemoryHook {
+    /// Memory-only owned hook (used by Owner `?omit_memory=1`).
     pub fn new(memory_calls: std::sync::Arc<BTreeSet<String>>) -> Self {
-        Self { memory_calls }
+        Self {
+            memory_calls,
+            arena_calls: None,
+        }
+    }
+
+    /// Private owned hook omitting BOTH agent memory and Foreman Arena payloads.
+    pub fn with_arena(
+        memory_calls: std::sync::Arc<BTreeSet<String>>,
+        arena_calls: std::sync::Arc<BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            memory_calls,
+            arena_calls: Some(arena_calls),
+        }
+    }
+
+    fn as_borrowed(&self) -> PikaOmitMemoryHook<'_> {
+        match &self.arena_calls {
+            Some(ac) => PikaOmitMemoryHook::with_arena(&self.memory_calls, ac),
+            None => PikaOmitMemoryHook::new(&self.memory_calls),
+        }
     }
 }
 
@@ -454,11 +667,11 @@ impl JsonStreamHook for OwnedPikaOmitMemoryHook {
     type ObjState = PikaObjState;
 
     fn root_state(&self, s: &str, obj_start: usize) -> Self::ObjState {
-        PikaOmitMemoryHook::new(&self.memory_calls).root_state(s, obj_start)
+        self.as_borrowed().root_state(s, obj_start)
     }
 
     fn on_object_start(&self, state: &Self::ObjState) -> Option<Cow<'static, [u8]>> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_object_start(state)
+        self.as_borrowed().on_object_start(state)
     }
 
     fn on_array_element(
@@ -467,7 +680,7 @@ impl JsonStreamHook for OwnedPikaOmitMemoryHook {
         s: &str,
         elem_start: usize,
     ) -> ArrayElementAction<Self::ObjState> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_array_element(state, s, elem_start)
+        self.as_borrowed().on_array_element(state, s, elem_start)
     }
 
     fn on_field(
@@ -477,7 +690,7 @@ impl JsonStreamHook for OwnedPikaOmitMemoryHook {
         s: &str,
         val_start: usize,
     ) -> FieldAction<Self::ObjState> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_field(state, key, s, val_start)
+        self.as_borrowed().on_field(state, key, s, val_start)
     }
 
     fn on_object_end(
@@ -485,15 +698,15 @@ impl JsonStreamHook for OwnedPikaOmitMemoryHook {
         state: &Self::ObjState,
         first_field: bool,
     ) -> Option<Cow<'static, [u8]>> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_object_end(state, first_field)
+        self.as_borrowed().on_object_end(state, first_field)
     }
 
     fn on_invalid_json(&self, line: &str) -> Option<Cow<'static, [u8]>> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_invalid_json(line)
+        self.as_borrowed().on_invalid_json(line)
     }
 
     fn on_non_object_root(&self, line: &str) -> Option<Cow<'static, [u8]>> {
-        PikaOmitMemoryHook::new(&self.memory_calls).on_non_object_root(line)
+        self.as_borrowed().on_non_object_root(line)
     }
 }
 
@@ -511,12 +724,28 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
             }
             true
         });
+        let include_arena = self.arena_calls.is_some();
         match (ty.as_deref(), custom_ty.as_deref()) {
-            (Some("custom"), Some(MEMORY_CUSTOM_TYPE)) => {
-                PikaObjState::TopCustomMemory { saw_data: false }
+            (Some("custom"), Some(MEMORY_CUSTOM_TYPE)) => PikaObjState::TopCustomPrivate {
+                kind: PrivateTool::Memory,
+                saw_data: false,
+            },
+            (Some("custom"), Some(ARENA_CUSTOM_TYPE)) if include_arena => {
+                PikaObjState::TopCustomPrivate {
+                    kind: PrivateTool::Arena,
+                    saw_data: false,
+                }
             }
             (Some("custom_message"), Some(ROOM_MEMORY_CUSTOM_TYPE)) => {
-                PikaObjState::TopRoomMemory {
+                PikaObjState::TopCustomMessagePrivate {
+                    kind: PrivateTool::Memory,
+                    saw_content: false,
+                    saw_details: false,
+                }
+            }
+            (Some("custom_message"), Some(ARENA_READY_CUSTOM_TYPE)) if include_arena => {
+                PikaObjState::TopCustomMessagePrivate {
+                    kind: PrivateTool::Arena,
                     saw_content: false,
                     saw_details: false,
                 }
@@ -533,8 +762,10 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
     fn on_object_start(&self, state: &Self::ObjState) -> Option<Cow<'static, [u8]>> {
         match state {
             PikaObjState::DetailsWithNestedCalls {
-                had_other: true, ..
-            } => Some(Cow::Borrowed(br#""omitted":"memory""#)),
+                kind,
+                had_other: true,
+                ..
+            } => Some(Cow::Borrowed(omitted_kv_json(*kind))),
             _ => None,
         }
     }
@@ -548,8 +779,16 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
         let is_obj = s.as_bytes().get(elem_start) == Some(&b'{');
         match state {
             PikaObjState::AssistantContentArray => {
-                if is_obj && is_omitted_assistant_tool_call(s, elem_start, self.memory_calls) {
+                if is_obj
+                    && let Some(kind) = classify_omitted_assistant_tool_call(
+                        s,
+                        elem_start,
+                        self.memory_calls,
+                        self.arena_calls,
+                    )
+                {
                     ArrayElementAction::Recurse(PikaObjState::OmitCallObj {
+                        kind,
                         keep: &["type", "id", "name"],
                         seen_mask: 0,
                     })
@@ -558,8 +797,16 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                 }
             }
             PikaObjState::NestedCallsArray => {
-                if is_obj && is_memory_nested_call(s, elem_start, self.memory_calls) {
+                if is_obj
+                    && let Some(kind) = classify_private_nested_call(
+                        s,
+                        elem_start,
+                        self.memory_calls,
+                        self.arena_calls,
+                    )
+                {
                     ArrayElementAction::Recurse(PikaObjState::OmitCallObj {
+                        kind,
                         keep: &["id", "name", "status", "durationMs"],
                         seen_mask: 0,
                     })
@@ -589,24 +836,32 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
     ) -> FieldAction<Self::ObjState> {
         let val_first = s.as_bytes().get(val_start).copied();
         match state {
-            PikaObjState::TopCustomMemory { saw_data } if key == "data" => {
-                *saw_data = true;
-                FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            PikaObjState::TopCustomPrivate { kind, saw_data } if key == "data" => {
+                if *saw_data {
+                    FieldAction::OmitField
+                } else {
+                    *saw_data = true;
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(omitted_marker_json(*kind)))
+                }
             }
-            PikaObjState::TopRoomMemory { saw_content, .. } if key == "content" => {
+            PikaObjState::TopCustomMessagePrivate {
+                kind, saw_content, ..
+            } if key == "content" => {
                 if *saw_content {
                     FieldAction::OmitField
                 } else {
                     *saw_content = true;
-                    FieldAction::ReplaceLiteral(Cow::Borrowed(br#""[memory omitted]""#))
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(omitted_section_quoted_json(*kind)))
                 }
             }
-            PikaObjState::TopRoomMemory { saw_details, .. } if key == "details" => {
+            PikaObjState::TopCustomMessagePrivate {
+                kind, saw_details, ..
+            } if key == "details" => {
                 if *saw_details {
                     FieldAction::OmitField
                 } else {
                     *saw_details = true;
-                    FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(omitted_marker_json(*kind)))
                 }
             }
             PikaObjState::TopContextSnapshot if key == "data" && val_first == Some(b'{') => {
@@ -631,7 +886,12 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                 FieldAction::Recurse {
                     replace_sub: None,
                     content_mode: true,
-                    child_state: classify_message_state(s, val_start, self.memory_calls),
+                    child_state: classify_message_state(
+                        s,
+                        val_start,
+                        self.memory_calls,
+                        self.arena_calls,
+                    ),
                 }
             }
             PikaObjState::MessageAssistant if key == "content" && val_first == Some(b'[') => {
@@ -641,11 +901,15 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                     child_state: PikaObjState::AssistantContentArray,
                 }
             }
-            PikaObjState::MessageToolResultOmit { saw_content } if key == "content" => {
-                *saw_content = true;
-                FieldAction::ReplaceLiteral(Cow::Borrowed(&OMITTED_RESULT_ARRAY_JSON))
+            PikaObjState::MessageToolResultOmit { kind, saw_content } if key == "content" => {
+                if *saw_content {
+                    FieldAction::OmitField
+                } else {
+                    *saw_content = true;
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(omitted_result_array_json(*kind)))
+                }
             }
-            PikaObjState::MessageToolResultOmit { .. } if key == "details" => {
+            PikaObjState::MessageToolResultOmit { kind, .. } if key == "details" => {
                 if val_first == Some(b'{') {
                     let mut has_nc = false;
                     let mut had_other = false;
@@ -662,13 +926,14 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                             replace_sub: None,
                             content_mode: true,
                             child_state: PikaObjState::DetailsWithNestedCalls {
+                                kind: *kind,
                                 had_other,
                                 saw_nc: false,
                             },
                         };
                     }
                 }
-                FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+                FieldAction::ReplaceLiteral(Cow::Borrowed(omitted_marker_json(*kind)))
             }
             PikaObjState::MessageToolResultOmit { .. }
                 if key == "nestedCalls" && val_first == Some(b'{') =>
@@ -745,7 +1010,9 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
                     child_state: PikaObjState::NestedCallsArray,
                 }
             }
-            PikaObjState::OmitCallObj { keep, seen_mask } => {
+            PikaObjState::OmitCallObj {
+                keep, seen_mask, ..
+            } => {
                 if let Some(idx) = keep.iter().position(|&k| k == key) {
                     let bit = 1u8 << idx;
                     if (*seen_mask & bit) == 0 {
@@ -773,28 +1040,21 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
         _first_field: bool,
     ) -> Option<Cow<'static, [u8]>> {
         match state {
-            PikaObjState::TopCustomMemory { saw_data: false } => {
-                Some(Cow::Borrowed(br#""data":{"omitted":"memory"}"#))
-            }
-            PikaObjState::TopRoomMemory {
+            PikaObjState::TopCustomPrivate {
+                kind,
+                saw_data: false,
+            } => Some(Cow::Borrowed(omitted_data_field_json(*kind))),
+            PikaObjState::TopCustomMessagePrivate {
+                kind,
+                saw_content,
+                saw_details,
+            } => omitted_custom_msg_end_json(*kind, *saw_content, *saw_details).map(Cow::Borrowed),
+            PikaObjState::MessageToolResultOmit {
+                kind,
                 saw_content: false,
-                saw_details: false,
-            } => Some(Cow::Borrowed(
-                br#""content":"[memory omitted]","details":{"omitted":"memory"}"#,
-            )),
-            PikaObjState::TopRoomMemory {
-                saw_content: false,
-                saw_details: true,
-            } => Some(Cow::Borrowed(br#""content":"[memory omitted]""#)),
-            PikaObjState::TopRoomMemory {
-                saw_content: true,
-                saw_details: false,
-            } => Some(Cow::Borrowed(br#""details":{"omitted":"memory"}"#)),
-            PikaObjState::MessageToolResultOmit { saw_content: false } => {
-                Some(Cow::Borrowed(&OMITTED_RESULT_FIELD_JSON))
-            }
-            PikaObjState::OmitCallObj { .. } => {
-                Some(Cow::Borrowed(br#""arguments":{"omitted":"memory"}"#))
+            } => Some(Cow::Borrowed(omitted_result_field_json(*kind))),
+            PikaObjState::OmitCallObj { kind, .. } => {
+                Some(Cow::Borrowed(omitted_arguments_field_json(*kind)))
             }
             _ => None,
         }
@@ -910,12 +1170,28 @@ pub fn omit_memory_preview_bounded(
     scope: Option<&PikaScope<'_>>,
     max_bytes: usize,
 ) -> CoreResult<String> {
-    let hook = PikaOmitMemoryHook::new(memory_calls);
+    omit_private_preview_bounded(text, memory_calls, None, scope, max_bytes)
+}
+
+/// Same as [`omit_memory_preview_bounded`], optionally also omitting Foreman Arena payloads when
+/// `arena_calls` is `Some` (Public and Agent scopes).
+pub fn omit_private_preview_bounded(
+    text: &str,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+    scope: Option<&PikaScope<'_>>,
+    max_bytes: usize,
+) -> CoreResult<String> {
+    let hook = match arena_calls {
+        Some(ac) => PikaOmitMemoryHook::with_arena(memory_calls, ac),
+        None => PikaOmitMemoryHook::new(memory_calls),
+    };
     let mut cursor = match scope {
         Some(sc) => sc.new_json_scrub_cursor(text, &hook, true)?,
         None => JsonScrubCursor::new_hook_only(text, &hook).map_err(CoreError::from)?,
     };
-    let mut preview_bytes = Vec::with_capacity(max_bytes.min(text.len().max(OMITTED_MEMORY_LINE_JSON.len())));
+    let mut preview_bytes =
+        Vec::with_capacity(max_bytes.min(text.len().max(OMITTED_MEMORY_LINE_JSON.len())));
     while preview_bytes.len() < max_bytes {
         let want = (max_bytes - preview_bytes.len()).max(4096);
         let chunk_opt = match scope {
@@ -1055,22 +1331,48 @@ impl<'a> PikaScope<'a> {
         self.0.scrub_line_with_hook(line, hook).map_err(CoreError::from)
     }
 
-    /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`, applying pika's memory omission
-    /// (`memory_calls`), secret-field redaction, collision-free key renaming and the scope's learned echoes.
+    /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`, applying pika's
+    /// private payload omission (`memory_calls` + direct Arena), secret-field redaction,
+    /// collision-free key renaming and the scope's learned echoes.
     pub fn scrub_line_streaming<W: Write>(
         &self,
         line: &str,
         memory_calls: &BTreeSet<String>,
         out: &mut W,
     ) -> CoreResult<()> {
-        let hook = PikaOmitMemoryHook::new(memory_calls);
-        self.0.scrub_line_streaming_with_hook(line, &hook, out).map_err(CoreError::from)
+        self.scrub_line_streaming_private(line, memory_calls, &EMPTY_CALL_IDS, out)
+    }
+
+    /// Zero-DOM Pass-2 streaming redaction of one raw JSONL line into `out`, omitting both memory
+    /// and Foreman Arena payloads (direct and nested via `arena_calls`).
+    pub fn scrub_line_streaming_private<W: Write>(
+        &self,
+        line: &str,
+        memory_calls: &BTreeSet<String>,
+        arena_calls: &BTreeSet<String>,
+        out: &mut W,
+    ) -> CoreResult<()> {
+        let hook = PikaOmitMemoryHook::with_arena(memory_calls, arena_calls);
+        self.0
+            .scrub_line_streaming_with_hook(line, &hook, out)
+            .map_err(CoreError::from)
     }
 
     /// Pass-2 convenience redaction returning an owned `String`.
     pub fn scrub_line(&self, line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
+        self.scrub_line_private(line, memory_calls, &EMPTY_CALL_IDS)
+    }
+
+    /// Pass-2 convenience redaction returning an owned `String`, omitting both memory and Foreman
+    /// Arena payloads (direct and nested via `arena_calls`).
+    pub fn scrub_line_private(
+        &self,
+        line: &str,
+        memory_calls: &BTreeSet<String>,
+        arena_calls: &BTreeSet<String>,
+    ) -> CoreResult<String> {
         let mut buf = Vec::with_capacity(line.len().min(STREAM_SMALL_STRING_BYTES));
-        self.scrub_line_streaming(line, memory_calls, &mut buf)?;
+        self.scrub_line_streaming_private(line, memory_calls, arena_calls, &mut buf)?;
         String::from_utf8(buf).map_err(|e| CoreError::Internal(e.into()))
     }
 
@@ -1761,5 +2063,110 @@ mod tests {
         // 4,194,304 * 17 = 71,303,168 B (~68 MiB) + JSON envelope
         assert!(total_bytes > 68 * 1024 * 1024, "total_bytes={total_bytes}");
         assert!(chunks >= 1088, "chunks={chunks}");
+    }
+
+    #[test]
+    fn arena_and_mixed_private_streaming_matches_dom_parity() {
+        let mem_calls: BTreeSet<String> = ["tc-mem-id".to_owned()].into_iter().collect();
+        let arena_calls: BTreeSet<String> = ["tc-arena-id".to_owned()].into_iter().collect();
+        let hook_priv = PikaOmitMemoryHook::with_arena(&mem_calls, &arena_calls);
+        let hook_mem_only = PikaOmitMemoryHook::new(&mem_calls);
+
+        let cases = [
+            // 1. custom foreman-arena (with and without data, plus duplicate data)
+            format!(
+                r#"{{"type":"custom","customType":"{ARENA_CUSTOM_TYPE}","data":{{"version":1,"matchId":"m1","prompt":"ARENA_SECRET"}}}}"#
+            ),
+            format!(r#"{{"type":"custom","customType":"{ARENA_CUSTOM_TYPE}"}}"#),
+            // 2. custom_message foreman-arena-ready (all field presence combos)
+            format!(
+                r#"{{"type":"custom_message","customType":"{ARENA_READY_CUSTOM_TYPE}","content":"ARENA_SECRET ready","display":false,"details":{{"matchId":"m1","note":"ARENA_SECRET"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"custom_message","customType":"{ARENA_READY_CUSTOM_TYPE}","content":"ARENA_SECRET only"}}"#
+            ),
+            format!(
+                r#"{{"type":"custom_message","customType":"{ARENA_READY_CUSTOM_TYPE}","details":{{"note":"ARENA_SECRET"}}}}"#
+            ),
+            format!(r#"{{"type":"custom_message","customType":"{ARENA_READY_CUSTOM_TYPE}"}}"#),
+            // 3. Direct foreman_arena / foreman_verdict tool calls & nested arena id call
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c-direct","name":"foreman_arena","arguments":{"prompt":"ARENA_SECRET"}},{"type":"toolCall","id":"c-verdict","name":"foreman_verdict","arguments":{"reason":"ARENA_SECRET"}},{"type":"toolCall","id":"tc-arena-id","name":"codemode","arguments":{"code":"ARENA_SECRET"}},{"type":"toolCall","id":"c-safe","name":"read","arguments":{"path":"src/lib.rs"}}]}}"#.to_owned(),
+            // 4. Direct foreman_arena toolResult (including image in content)
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"c-direct","toolName":"foreman_arena","content":[{"type":"text","text":"ARENA_SECRET"},{"type":"image","mimeType":"image/png","data":"AAAA"}],"details":{"matchId":"m1","secret":"ARENA_SECRET"}}}"#.to_owned(),
+            // 5. Indirect toolResult matched via arena_calls id
+            r#"{"type":"message","message":{"role":"toolResult","toolCallId":"tc-arena-id","toolName":"codemode","content":"ARENA_SECRET","details":{"output":"ARENA_SECRET"}}}"#.to_owned(),
+            // 6. Mixed memory + arena nestedCalls in details AND top-level nestedCalls (memory wins outer, per-call markers distinct!)
+            r#"{"type":"message","message":{"role":"toolResult","toolName":"codemode","content":"MIXED_SECRET","details":{"output":"MIXED_SECRET"},"nestedCalls":{"calls":[{"id":"n1","name":"foreman_arena","status":"ok","durationMs":5,"arguments":{"prompt":"ARENA_SECRET"},"error":"ARENA_SECRET"},{"id":"n2","name":"memory_read","status":"ok","arguments":{"query":"MEM_SECRET"}},{"id":"n3","name":"read","status":"ok","arguments":{"path":"src/main.rs"}}]}}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"toolResult","toolName":"codemode","content":"MIXED_SECRET","details":{"extra":1,"nestedCalls":{"calls":[{"id":"n1","name":"foreman_verdict","status":"ok","arguments":{"reason":"ARENA_SECRET"}},{"id":"n2","name":"read","status":"ok","arguments":{"path":"src/main.rs"}}]}}}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"toolResult","toolName":"codemode","content":"MIXED_SECRET","details":{"nestedCalls":{"calls":[{"id":"n1","name":"foreman_arena","arguments":{"prompt":"ARENA_SECRET"}},{"id":"n2","name":"memory_save","arguments":{"note":"MEM_SECRET"}}]}}}}"#.to_owned(),
+            // 7. Reversed key order (content before role/toolName)
+            r#"{"type":"message","message":{"content":[{"type":"text","text":"ARENA_SECRET"}],"details":{"k":"ARENA_SECRET"},"toolName":"foreman_verdict","role":"toolResult"}}"#.to_owned(),
+        ];
+
+        for line in &cases {
+            let mut dom_val: serde_json::Value = serde_json::from_str(line).unwrap();
+            crate::read_pin::omit_private(&mut dom_val, &mem_calls, &arena_calls);
+            assert!(
+                !dom_val.to_string().contains("ARENA_SECRET"),
+                "DOM leaked ARENA_SECRET on {line}: {dom_val}"
+            );
+            assert!(
+                !dom_val.to_string().contains("MEM_SECRET"),
+                "DOM leaked MEM_SECRET on {line}: {dom_val}"
+            );
+            assert!(
+                !dom_val.to_string().contains("MIXED_SECRET"),
+                "DOM leaked MIXED_SECRET on {line}: {dom_val}"
+            );
+
+            let mut scope = PikaScope::new();
+            scope.discover(line).unwrap();
+            let streamed = scope
+                .scrub_line_private(line, &mem_calls, &arena_calls)
+                .unwrap();
+            let stream_val: serde_json::Value = serde_json::from_str(&streamed).unwrap();
+            let mut expected = dom_val.clone();
+            scope.apply_value(&mut expected).unwrap();
+            assert_eq!(stream_val, expected, "stream vs DOM mismatch on {line}");
+
+            let cursor_bytes = drain_pika_cursor(&scope, line, &hook_priv, true, 31).unwrap();
+            let cursor_val: serde_json::Value = serde_json::from_slice(&cursor_bytes).unwrap();
+            assert_eq!(cursor_val, expected, "cursor vs DOM mismatch on {line}");
+
+            // Memory-only hook (Owner `?omit_memory=1`) must preserve Arena-only payloads!
+            if !line.contains("memory_") && !line.contains("MEM_SECRET") {
+                let mut owner_dom: serde_json::Value = serde_json::from_str(line).unwrap();
+                crate::read_pin::omit_memory(&mut owner_dom, &mem_calls);
+                let owner_bytes = drain_pika_cursor(&scope, line, &hook_mem_only, false, 31).unwrap();
+                let owner_stream: serde_json::Value = serde_json::from_slice(&owner_bytes).unwrap();
+                assert_eq!(
+                    owner_stream, owner_dom,
+                    "memory-only stream vs DOM mismatch on {line}"
+                );
+            }
+        }
+
+        // Spot-check distinct markers in mixed nestedCalls case (#9)
+        let mixed = &cases[9];
+        let mut mixed_dom: serde_json::Value = serde_json::from_str(mixed).unwrap();
+        crate::read_pin::omit_private(&mut mixed_dom, &mem_calls, &arena_calls);
+        assert_eq!(
+            mixed_dom["message"]["details"],
+            serde_json::json!({"omitted": "memory"})
+        );
+        assert_eq!(
+            mixed_dom["message"]["content"][0]["text"],
+            crate::read_pin::OMITTED_RESULT
+        );
+        let calls = &mixed_dom["message"]["nestedCalls"]["calls"];
+        assert_eq!(
+            calls[0]["arguments"],
+            serde_json::json!({"omitted": "foreman-arena"})
+        );
+        assert_eq!(
+            calls[1]["arguments"],
+            serde_json::json!({"omitted": "memory"})
+        );
+        assert_eq!(calls[2]["arguments"], serde_json::json!({"path": "src/main.rs"}));
     }
 }

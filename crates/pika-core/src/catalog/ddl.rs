@@ -53,6 +53,11 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
     "session_models",
     "session_assistant_ids",
     "stream_tool_calls",
+    "stream_arena_calls",
+    "session_arena_entries",
+    "session_arena_links",
+    "session_arena_heads",
+    "session_arena_matches",
     "session_priced_calls",
     "session_links",
     "sessions",
@@ -760,6 +765,51 @@ CREATE TABLE IF NOT EXISTS stream_tool_calls (
     PRIMARY KEY (sid, call_id)
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS stream_arena_calls (
+    sid INTEGER NOT NULL,
+    call_id TEXT NOT NULL,
+    call_seq INTEGER,
+    PRIMARY KEY (sid, call_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS session_arena_entries (
+    sid INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    parent_arena_seq INTEGER,
+    ts INTEGER,
+    match_id TEXT NOT NULL,
+    event_json TEXT NOT NULL,
+    PRIMARY KEY (sid, seq)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS session_arena_links (
+    sid INTEGER NOT NULL,
+    entry_id TEXT NOT NULL,
+    nearest_arena_seq INTEGER NOT NULL,
+    PRIMARY KEY (sid, entry_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS session_arena_heads (
+    sid INTEGER PRIMARY KEY,
+    active_arena_seq INTEGER
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS session_arena_matches (
+    sid INTEGER NOT NULL,
+    match_id TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    phase_rank INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    match_json TEXT NOT NULL,
+    rated_a_provider TEXT,
+    rated_a_model TEXT,
+    rated_b_provider TEXT,
+    rated_b_model TEXT,
+    rated_verdict TEXT,
+    PRIMARY KEY (sid, match_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_session_arena_matches_order ON session_arena_matches(started_ms DESC, match_id DESC, sid ASC);
+
 CREATE TABLE IF NOT EXISTS session_priced_calls (
     sid INTEGER NOT NULL,
     chunk_idx INTEGER NOT NULL,
@@ -791,6 +841,7 @@ CREATE TABLE IF NOT EXISTS session_links (
 CREATE INDEX IF NOT EXISTS session_links_parent ON session_links(parent_session_id);
 CREATE INDEX IF NOT EXISTS session_links_herder ON session_links(herder_run_id, herder_step_key);
 CREATE INDEX IF NOT EXISTS session_links_dream ON session_links(sid) WHERE agent_type = 'memory-dream';
+CREATE INDEX IF NOT EXISTS session_links_arena ON session_links(sid) WHERE agent_type = 'foreman-arena';
 
 CREATE TABLE IF NOT EXISTS herder_runs (
     rid INTEGER PRIMARY KEY,

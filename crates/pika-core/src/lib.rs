@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod catalog;
 pub mod fold;
 pub mod gc;

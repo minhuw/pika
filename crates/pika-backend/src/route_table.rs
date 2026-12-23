@@ -10,14 +10,15 @@ use crate::auth::{WorkerConfig, check_json_content_type};
 use crate::cloud_auth::validate_conversation_id;
 use crate::handlers::{HttpResponse, pct_decode};
 use crate::query::{
-    QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view, parse_bot_runs_limit,
-    parse_cloud_conversations_list_query, parse_cloud_delete_query, parse_cloud_events_query,
-    parse_cloud_internal_conv_id_query, parse_cloud_internal_memory_query,
-    parse_cloud_messages_query, parse_entries_query, parse_extension_usage_days,
-    parse_herder_detail_query, parse_herder_list_query, parse_raw_omit_memory,
-    parse_relay_events_limit, parse_relay_room_detail_query, parse_relay_rooms_include_archived,
-    parse_search_query, parse_session_list_query, parse_statistics_query, parse_telemetry_days,
-    parse_turns_query_params, parse_updates_since, parse_usage_query,
+    QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view,
+    parse_arena_matches_query, parse_bot_runs_limit, parse_cloud_conversations_list_query,
+    parse_cloud_delete_query, parse_cloud_events_query, parse_cloud_internal_conv_id_query,
+    parse_cloud_internal_memory_query, parse_cloud_messages_query, parse_entries_query,
+    parse_extension_usage_days, parse_herder_detail_query, parse_herder_list_query,
+    parse_raw_omit_memory, parse_relay_events_limit, parse_relay_room_detail_query,
+    parse_relay_rooms_include_archived, parse_search_query, parse_session_list_query,
+    parse_statistics_query, parse_telemetry_days, parse_turns_query_params, parse_updates_since,
+    parse_usage_query,
 };
 use crate::routing::normalize_path;
 
@@ -161,6 +162,7 @@ pub enum RouteId {
     OwnerStatistics,
     OwnerUsage,
     OwnerSearch,
+    OwnerArenaMatches,
     OwnerHerderRuns,
     OwnerHerderRun,
     OwnerExtensionUsage,
@@ -454,6 +456,7 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/statistics", RouteId::OwnerStatistics),
         ("/api/v1/usage", RouteId::OwnerUsage),
         ("/api/v1/search", RouteId::OwnerSearch),
+        ("/api/v1/arena/matches", RouteId::OwnerArenaMatches),
         ("/api/v1/herder/runs", RouteId::OwnerHerderRuns),
         ("/api/v1/herder/runs/:runId", RouteId::OwnerHerderRun),
         ("/api/v1/extension-usage", RouteId::OwnerExtensionUsage),
@@ -738,6 +741,7 @@ impl RouteId {
             | Self::OwnerStatistics
             | Self::OwnerUsage
             | Self::OwnerSearch
+            | Self::OwnerArenaMatches
             | Self::OwnerHerderRuns
             | Self::OwnerHerderRun
             | Self::OwnerExtensionUsage
@@ -873,6 +877,7 @@ impl RouteId {
             | Self::OwnerStatistics
             | Self::OwnerUsage
             | Self::OwnerSearch
+            | Self::OwnerArenaMatches
             | Self::OwnerHerderRuns
             | Self::OwnerHerderRun
             | Self::OwnerExtensionUsage
@@ -1090,7 +1095,8 @@ impl RouteId {
             | Self::OwnerBotWebhookDeliveries
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
-            | Self::OwnerBotNeedResolve => true,
+            | Self::OwnerBotNeedResolve
+            | Self::OwnerArenaMatches => true,
 
             Self::Health
             | Self::NodeWs
@@ -1399,6 +1405,7 @@ impl RouteId {
             (Self::OwnerSearch, "GET") => parse_search_query(&qp, ReadScope::Owner).map(|_| ()),
             (Self::PublicSearch, "GET") => parse_search_query(&qp, ReadScope::Public).map(|_| ()),
             (Self::AgentSearch, "GET") => parse_search_query(&qp, ReadScope::Agent).map(|_| ()),
+            (Self::OwnerArenaMatches, "GET") => parse_arena_matches_query(&qp).map(|_| ()),
             (Self::OwnerHerderRuns | Self::AgentHerderRuns, "GET") => {
                 parse_herder_list_query(&qp).map(|_| ())
             }

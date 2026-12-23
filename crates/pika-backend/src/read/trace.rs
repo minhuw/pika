@@ -6,7 +6,7 @@ use flate2::write::GzEncoder;
 use pika_core::EngineConfig;
 use pika_core::catalog::{SETTING_CATALOG_REV, get_blob_setting, get_u64_setting};
 use pika_core::fold::{
-    SUMMARY_CHARS, TITLE_CHARS, for_each_array_elem, for_each_obj_field, is_memory_tool,
+    SUMMARY_CHARS, TITLE_CHARS, for_each_array_elem, for_each_obj_field, is_private_tool,
     raw_str_prefix_str,
 };
 use pika_core::pjl_cursor::stream_pinned_lines;
@@ -1016,9 +1016,10 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     let llm_seq_set: HashSet<u32> = asm.model_calls.iter().map(|mc| mc.seq).collect();
     let mut non_mem_tool_by_seq: HashMap<u32, HashMap<String, String>> = HashMap::new();
     for tc in &asm.tool_calls {
-        let is_mem = tc.name.as_deref().is_some_and(is_memory_tool)
-            || pika_core::redact::memory_calls_contains_id(&asm.pin.memory_calls, &tc.call_id);
-        if !is_mem && let Some(cs) = tc.call_seq {
+        let is_private = tc.name.as_deref().is_some_and(is_private_tool)
+            || pika_core::redact::memory_calls_contains_id(&asm.pin.memory_calls, &tc.call_id)
+            || pika_core::redact::memory_calls_contains_id(&asm.pin.arena_calls, &tc.call_id);
+        if !is_private && let Some(cs) = tc.call_seq {
             non_mem_tool_by_seq
                 .entry(cs)
                 .or_default()
@@ -1311,9 +1312,10 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
         let Some(seq) = tc.call_seq.or(tc.result_seq) else {
             continue;
         };
-        let is_mem = tc.name.as_deref().is_some_and(is_memory_tool)
-            || pika_core::redact::memory_calls_contains_id(&pin.memory_calls, &tc.call_id);
-        let summary = if is_mem {
+        let is_private = tc.name.as_deref().is_some_and(is_private_tool)
+            || pika_core::redact::memory_calls_contains_id(&pin.memory_calls, &tc.call_id)
+            || pika_core::redact::memory_calls_contains_id(&pin.arena_calls, &tc.call_id);
+        let summary = if is_private {
             String::new()
         } else {
             final_tool_summary.remove(&tc.call_id).unwrap_or_default()

@@ -1,11 +1,12 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::anyhow;
 use serde_json::Value;
 
 use super::parse::{
-    ExtractedLine, LineFactPayload, MEMORY_DREAM_AGENT_TYPE, ROOM_MEMORY_CUSTOM_TYPE,
-    SessionLineFact, session_id_from_file, str_field, string_field, utc_day_ms,
+    ARENA_AGENT_TYPE, ARENA_READY_CUSTOM_TYPE, ExtractedLine, LineFactPayload,
+    MEMORY_DREAM_AGENT_TYPE, ROOM_MEMORY_CUSTOM_TYPE, SessionLineFact, is_arena_tool,
+    is_memory_tool, session_id_from_file, str_field, string_field, utc_day_ms,
 };
 use super::reducer::{SessionTurnState, TurnSpillMode};
 use super::rollup::{
@@ -24,19 +25,21 @@ use crate::sql_params;
 use crate::traits::{MetaRead, MetaReadExt, MetaTx, ZstdCodec};
 use crate::{CoreError, CoreResult};
 
-fn dream_link_json(link_json: Option<&str>) -> bool {
-    link_json
-        .and_then(|l| serde_json::from_str::<Value>(l).ok())
-        .and_then(|v| str_field(&v, "agentType").map(str::to_owned))
-        .as_deref()
-        == Some(MEMORY_DREAM_AGENT_TYPE)
+fn private_link_json(link_json: Option<&str>) -> bool {
+    let Some(v) = link_json.and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
+        return false;
+    };
+    matches!(
+        str_field(&v, "agentType"),
+        Some(MEMORY_DREAM_AGENT_TYPE | ARENA_AGENT_TYPE)
+    ) || v.get("foremanArena").and_then(Value::as_bool) == Some(true)
 }
 
-fn is_dream_or_dream_ancestor(
+fn is_unsearchable_or_ancestor(
     tx: &dyn MetaRead,
     fold: &SessionFoldCheckpoint,
 ) -> CoreResult<bool> {
-    if dream_link_json(fold.link.as_deref()) {
+    if private_link_json(fold.link.as_deref()) {
         return Ok(true);
     }
     if let Some(parent) = fold
@@ -44,19 +47,20 @@ fn is_dream_or_dream_ancestor(
         .as_deref()
         .filter(|p| *p != fold.session_id)
     {
-        return Ok(catalog::is_session_dream_by_id(tx, parent)?);
+        return Ok(catalog::is_session_unsearchable_by_id(tx, parent)?);
     }
     Ok(false)
 }
 
-/// If `root_id` is in a `memory-dream` subtree, retracts search docs for `root_id` and all its
-/// recorded descendants inclusively up to `line_count - 1` (never `u32::MAX`).
-pub fn retract_dream_subtree(
+/// If `root_id` is in a private unsearchable subtree (`memory-dream` or `foreman-arena` /
+/// `foremanArena: true`), retracts search docs for `root_id` and all its recorded descendants
+/// inclusively up to `line_count - 1` (never `u32::MAX`).
+pub fn retract_unsearchable_subtree(
     tx: &mut dyn MetaTx,
     root_id: &str,
     now_ms: i64,
 ) -> CoreResult<()> {
-    if !catalog::is_session_dream_by_id(tx, root_id)? {
+    if !catalog::is_session_unsearchable_by_id(tx, root_id)? {
         return Ok(());
     }
     for (sid, line_count) in catalog::list_session_subtree_sids(tx, root_id)? {
@@ -70,6 +74,15 @@ pub fn retract_dream_subtree(
         }
     }
     Ok(())
+}
+
+/// Backward-compatible alias for [`retract_unsearchable_subtree`].
+pub fn retract_dream_subtree(
+    tx: &mut dyn MetaTx,
+    root_id: &str,
+    now_ms: i64,
+) -> CoreResult<()> {
+    retract_unsearchable_subtree(tx, root_id, now_ms)
 }
 
 fn apply_session_day_delta(
@@ -89,26 +102,26 @@ fn apply_session_day_delta(
     Ok(())
 }
 
-fn apply_parent_and_dream_update(
+fn apply_parent_and_visibility_update(
     tx: &mut dyn MetaTx,
     fold: &mut SessionFoldCheckpoint,
     sid_u32: u32,
     seq: u32,
-    in_dream: &mut bool,
+    unsearchable: &mut bool,
     search_docs: &mut Vec<SearchDoc>,
     retractions: &mut Vec<Retraction>,
 ) -> CoreResult<()> {
     fold_set_parent(tx, fold)?;
-    let now_in_dream = is_dream_or_dream_ancestor(tx, fold)?;
-    if now_in_dream || *in_dream {
-        if now_in_dream {
+    let now_unsearchable = is_unsearchable_or_ancestor(tx, fold)?;
+    if now_unsearchable || *unsearchable {
+        if now_unsearchable {
             search_docs.retain(|d| d.key.seq > seq);
         }
         retractions.push(Retraction::UpTo {
             sid: sid_u32,
             seq: seq.min(u32::MAX - 1),
         });
-        *in_dream = now_in_dream;
+        *unsearchable = now_unsearchable;
     }
     Ok(())
 }
@@ -167,8 +180,21 @@ pub fn fold_session_lines_with_prices(
     let prev_parent = fold.parent_session_id.clone();
     let prev_recorded_cost = fold.recorded_cost;
     let mut inline_estimated_delta = 0.0f64;
-    let was_dream_link = dream_link_json(fold.link.as_deref());
-    let mut in_dream = catalog::is_session_dream(tx, stream_id)?;
+    let was_private_link = private_link_json(fold.link.as_deref());
+    let mut unsearchable = catalog::is_session_unsearchable(tx, stream_id)?;
+
+    let existing_arena_head = catalog::get_session_arena_head(tx, stream_id)?;
+    let batch_has_arena = lines.iter().any(|l| {
+        matches!(
+            l.facts.payload,
+            LineFactPayload::Session(SessionLineFact::ArenaEvent { .. })
+        )
+    });
+    let track_arena = !lines.is_empty() && (existing_arena_head.is_some() || batch_has_arena);
+    let initial_active_arena = existing_arena_head.flatten();
+    let mut cur_active_arena = initial_active_arena;
+    let mut arena_dirty = false;
+    let mut batch_arena_links: HashMap<String, Option<u32>> = HashMap::new();
 
     let mut new_models: Vec<String> = Vec::new();
     let mut new_priced_calls: Vec<PricedCallTuple> = Vec::new();
@@ -194,6 +220,42 @@ pub fn fold_session_lines_with_prices(
         };
 
         let mut suppress_tool_result_docs = false;
+
+        if track_arena {
+            let parent_nearest = match f.parent_id.as_deref() {
+                Some(pid) => match batch_arena_links.get(pid) {
+                    Some(&v) => v,
+                    None => catalog::get_session_arena_link(tx, stream_id, pid)?,
+                },
+                None => None,
+            };
+            let this_nearest = if let SessionLineFact::ArenaEvent { match_id, event } = sf {
+                let event_json = serde_json::to_string(event)
+                    .map_err(|e| CoreError::Internal(e.into()))?;
+                catalog::upsert_session_arena_entry(
+                    tx,
+                    stream_id,
+                    seq,
+                    parent_nearest,
+                    ts,
+                    match_id,
+                    &event_json,
+                )?;
+                arena_dirty = true;
+                Some(seq)
+            } else {
+                parent_nearest
+            };
+            if let Some(eid) = f.entry_id.as_deref() {
+                batch_arena_links.insert(eid.to_owned(), this_nearest);
+                if let Some(n) = this_nearest {
+                    catalog::upsert_session_arena_link(tx, stream_id, eid, n)?;
+                } else if existing_arena_head.is_some() || arena_dirty {
+                    catalog::delete_session_arena_link(tx, stream_id, eid)?;
+                }
+            }
+            cur_active_arena = this_nearest;
+        }
 
         match sf {
             SessionLineFact::Header {
@@ -236,12 +298,12 @@ pub fn fold_session_lines_with_prices(
                         )?;
                     }
                 }
-                apply_parent_and_dream_update(
+                apply_parent_and_visibility_update(
                     tx,
                     fold,
                     sid_u32,
                     seq,
-                    &mut in_dream,
+                    &mut unsearchable,
                     &mut search_docs,
                     &mut retractions,
                 )?;
@@ -373,7 +435,7 @@ pub fn fold_session_lines_with_prices(
                     applied_rate_calls: rate_calls,
                 });
 
-                let mut pre_marked_memory_parts: BTreeSet<u16> = BTreeSet::new();
+                let mut pre_marked_private_parts: BTreeSet<u16> = BTreeSet::new();
                 for tc in tool_calls {
                     let prev = catalog::get_stream_tool_call_compat(
                         tx,
@@ -382,12 +444,22 @@ pub fn fold_session_lines_with_prices(
                         tc.legacy_call_id.as_deref(),
                     )?;
                     let already_memory = prev.as_ref().is_some_and(|p| {
-                        p.is_memory || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                        p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                     });
-                    if (tc.is_memory || already_memory)
+                    let already_arena = prev
+                        .as_ref()
+                        .is_some_and(|p| p.name.as_deref().is_some_and(is_arena_tool))
+                        || catalog::is_stream_arena_call_compat(
+                            tx,
+                            stream_id,
+                            &tc.call_id,
+                            tc.legacy_call_id.as_deref(),
+                        )?;
+                    let eff_is_arena = tc.is_arena || already_arena;
+                    if (tc.is_memory || already_memory || eff_is_arena)
                         && let Some(p) = tc.part
                     {
-                        pre_marked_memory_parts.insert(p);
+                        pre_marked_private_parts.insert(p);
                     }
                     catalog::upsert_stream_tool_call_assistant(
                         tx,
@@ -402,6 +474,9 @@ pub fn fold_session_lines_with_prices(
                             is_memory: tc.is_memory || already_memory,
                         },
                     )?;
+                    if eff_is_arena {
+                        catalog::upsert_stream_arena_call(tx, stream_id, &tc.call_id, Some(seq))?;
+                    }
                     if let (Some(name), Some(started)) = (&tc.name, ts) {
                         catalog::upsert_tool_day(
                             tx,
@@ -430,11 +505,11 @@ pub fn fold_session_lines_with_prices(
                     f.rehydrate_from_raw,
                 );
 
-                if !in_dream {
+                if !unsearchable {
                     let doc_at = ts.unwrap_or(turn_state.last_at);
                     for d in &line.doc_drafts {
                         if d.kind == SearchKind::ToolCall
-                            && pre_marked_memory_parts.contains(&d.part)
+                            && pre_marked_private_parts.contains(&d.part)
                         {
                             continue;
                         }
@@ -448,6 +523,7 @@ pub fn fold_session_lines_with_prices(
                 tool_name,
                 is_error,
                 nested_memory: is_nested_mem,
+                nested_arena: is_nested_arena,
                 nested_call_ids,
                 ..
             } => {
@@ -457,26 +533,41 @@ pub fn fold_session_lines_with_prices(
                     call_id,
                     legacy_call_id.as_deref(),
                 )?;
-                let mut nested_by_call_id = false;
+                let mut nested_mem_by_call_id = false;
+                let mut nested_arena_by_call_id = false;
                 for ncid in nested_call_ids {
                     if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
                         .is_some_and(|p| {
-                            p.is_memory
-                                || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                            p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                         })
                     {
-                        nested_by_call_id = true;
-                        break;
+                        nested_mem_by_call_id = true;
+                    }
+                    if catalog::is_stream_arena_call_compat(tx, stream_id, ncid, None)? {
+                        nested_arena_by_call_id = true;
                     }
                 }
                 let own_is_memory = *is_nested_mem
-                    || nested_by_call_id
-                    || tool_name.as_deref().is_some_and(super::parse::is_memory_tool);
+                    || nested_mem_by_call_id
+                    || tool_name.as_deref().is_some_and(is_memory_tool);
+                let own_is_arena = *is_nested_arena
+                    || nested_arena_by_call_id
+                    || tool_name.as_deref().is_some_and(is_arena_tool);
                 let prev_is_memory = prev.as_ref().is_some_and(|p| {
-                    p.is_memory || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                    p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                 });
+                let prev_is_arena = prev
+                    .as_ref()
+                    .is_some_and(|p| p.name.as_deref().is_some_and(is_arena_tool))
+                    || catalog::is_stream_arena_call_compat(
+                        tx,
+                        stream_id,
+                        call_id,
+                        legacy_call_id.as_deref(),
+                    )?;
                 let effective_is_memory = own_is_memory || prev_is_memory;
-                if effective_is_memory {
+                let effective_is_arena = own_is_arena || prev_is_arena;
+                if effective_is_memory || effective_is_arena {
                     suppress_tool_result_docs = true;
                 }
                 let turn_idx = turn_state.cur_turn_idx();
@@ -488,6 +579,10 @@ pub fn fold_session_lines_with_prices(
                     tool_name.as_deref(),
                     effective_is_memory,
                 )?;
+                if effective_is_arena {
+                    let known_seq = prev.as_ref().and_then(|p| p.call_seq);
+                    catalog::upsert_stream_arena_call(tx, stream_id, call_id, known_seq)?;
+                }
                 if let Some(p) = &prev
                     && *is_error
                     && let (Some(name), Some(started)) = (&p.name, p.started_at)
@@ -505,7 +600,7 @@ pub fn fold_session_lines_with_prices(
                 if *is_error {
                     turn_state.apply_tool_error();
                 }
-                if own_is_memory
+                if (own_is_memory || own_is_arena)
                     && let Some(p) = &prev
                     && let (Some(call_seq), Some(part)) = (p.call_seq, p.part)
                 {
@@ -520,24 +615,28 @@ pub fn fold_session_lines_with_prices(
                 call_id: None,
                 tool_name,
                 nested_memory: is_nested_mem,
+                nested_arena: is_nested_arena,
                 nested_call_ids,
                 ..
             } => {
-                let mut nested_by_call_id = false;
+                let mut nested_priv_by_call_id = false;
                 for ncid in nested_call_ids {
                     if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
                         .is_some_and(|p| {
-                            p.is_memory
-                                || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                            p.is_memory || p.name.as_deref().is_some_and(is_memory_tool)
                         })
+                        || catalog::is_stream_arena_call_compat(tx, stream_id, ncid, None)?
                     {
-                        nested_by_call_id = true;
+                        nested_priv_by_call_id = true;
                         break;
                     }
                 }
                 if *is_nested_mem
-                    || nested_by_call_id
-                    || tool_name.as_deref().is_some_and(super::parse::is_memory_tool)
+                    || *is_nested_arena
+                    || nested_priv_by_call_id
+                    || tool_name
+                        .as_deref()
+                        .is_some_and(super::parse::is_private_tool)
                 {
                     suppress_tool_result_docs = true;
                 }
@@ -620,6 +719,7 @@ pub fn fold_session_lines_with_prices(
                 herder_role,
                 herder_attempt,
                 herder_launch,
+                ..
             } => {
                 catalog::upsert_session_link(
                     tx,
@@ -648,12 +748,12 @@ pub fn fold_session_lines_with_prices(
                 fold.herder_run_id = herder_run_id.clone();
                 fold.link = Some(data_json.clone());
                 fold.is_child_link = true;
-                apply_parent_and_dream_update(
+                apply_parent_and_visibility_update(
                     tx,
                     fold,
                     sid_u32,
                     seq,
-                    &mut in_dream,
+                    &mut unsearchable,
                     &mut search_docs,
                     &mut retractions,
                 )?;
@@ -728,13 +828,19 @@ pub fn fold_session_lines_with_prices(
             }
             SessionLineFact::Command { ts: None, .. }
             | SessionLineFact::SpokesmanRewrite { .. }
+            | SessionLineFact::ArenaEvent { .. }
             | SessionLineFact::Other => {}
             SessionLineFact::CustomMessage {
                 display,
                 custom_type,
                 text,
             } => {
-                if *display && custom_type.as_deref() != Some(ROOM_MEMORY_CUSTOM_TYPE) {
+                if *display
+                    && !matches!(
+                        custom_type.as_deref(),
+                        Some(ROOM_MEMORY_CUSTOM_TYPE | ARENA_READY_CUSTOM_TYPE)
+                    )
+                {
                     let _ = turn_state.start_turn(
                         seq,
                         f.offset,
@@ -754,8 +860,8 @@ pub fn fold_session_lines_with_prices(
         turn_state.finish_line(seq, ts);
 
         // Index non-assistant SearchDocs (Title, User, ToolResult), suppressing any ToolResult
-        // classified as memory via prior `stream_tool_calls` correlation (`Astra P1-05`).
-        if !in_dream && !matches!(sf, SessionLineFact::Assistant { .. }) {
+        // classified as private via prior `stream_tool_calls` / `stream_arena_calls` correlation.
+        if !unsearchable && !matches!(sf, SessionLineFact::Assistant { .. }) {
             let doc_at = ts.unwrap_or(turn_state.last_at);
             for d in &line.doc_drafts {
                 if suppress_tool_result_docs && d.kind == SearchKind::ToolResult {
@@ -764,6 +870,20 @@ pub fn fold_session_lines_with_prices(
                 push_search_doc(&mut search_docs, d, sid_u32, seq, doc_at);
             }
         }
+    }
+
+    if track_arena
+        && (existing_arena_head.is_none() || cur_active_arena != initial_active_arena || arena_dirty)
+    {
+        catalog::upsert_session_arena_head(tx, stream_id, cur_active_arena)?;
+        let projected = match cur_active_arena {
+            Some(tip_seq) => {
+                let branch_events = catalog::load_session_arena_branch(tx, stream_id, tip_seq)?;
+                crate::arena::replay_arena_events(&branch_events)
+            }
+            None => Vec::new(),
+        };
+        catalog::replace_session_arena_matches(tx, stream_id, &projected)?;
     }
 
     turn_state.write_back_checkpoint(fold);
@@ -865,13 +985,13 @@ pub fn fold_session_lines_with_prices(
 
     if is_new_session
         || fold.parent_session_id != prev_parent
-        || dream_link_json(fold.link.as_deref()) != was_dream_link
+        || private_link_json(fold.link.as_deref()) != was_private_link
     {
-        retract_dream_subtree(tx, &fold.session_id, now_ms)?;
+        retract_unsearchable_subtree(tx, &fold.session_id, now_ms)?;
     }
 
-    // Check latest dream state directly from session_links before adding search docs.
-    if !catalog::is_session_dream(tx, stream_id)? && !search_docs.is_empty() {
+    // Check latest private-subtree state directly from session_links before adding search docs.
+    if !catalog::is_session_unsearchable(tx, stream_id)? && !search_docs.is_empty() {
         search_seam::add_search_docs(tx, &search_docs)?;
     }
     for r in retractions {

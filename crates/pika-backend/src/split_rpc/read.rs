@@ -54,6 +54,10 @@ pub struct ReadPinCursors {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mem_from_start: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_arena_after_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arena_from_start: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_priced_after_idx: Option<i64>,
     /// `(is_null, started_at, id, scanned_rows)` preserving raw DB sort order & pre-visibility `LIMIT 500`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +72,8 @@ impl ReadPinCursors {
             || self.next_tail_after_off.is_some()
             || self.next_mem_after_id.is_some()
             || self.mem_from_start
+            || self.next_arena_after_id.is_some()
+            || self.arena_from_start
             || self.next_priced_after_idx.is_some()
             || self.next_child_cursor.is_some()
             || self.children_from_start
@@ -196,6 +202,8 @@ pub struct ReadPinPageResp {
     pub segments: Vec<SegmentRow>,
     pub tail_chunks: Vec<PinnedTailChunk>,
     pub memory_calls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arena_calls: Vec<String>,
     pub priced_chunks_b64: Vec<(i64, String)>,
     pub children: Vec<TraceChildSnapshot>,
     pub cursors: ReadPinCursors,
@@ -232,6 +240,7 @@ struct PageCollectionOutput {
     tail_chunks: Vec<PinnedTailChunk>,
     inline_tail: Option<Vec<u8>>,
     memory_calls: Vec<String>,
+    arena_calls: Vec<String>,
     priced_chunks_b64: Vec<(i64, String)>,
     children: Vec<TraceChildSnapshot>,
     cursors: ReadPinCursors,
@@ -250,6 +259,7 @@ fn fill_read_pin_collections(
     let mut out_tail_chunks: Vec<PinnedTailChunk> = Vec::new();
     let mut out_inline_tail: Option<Vec<u8>> = None;
     let mut out_mem_calls: Vec<String> = Vec::new();
+    let mut out_arena_calls: Vec<String> = Vec::new();
     let mut out_priced: Vec<(i64, String)> = Vec::new();
     let mut out_children: Vec<TraceChildSnapshot> = Vec::new();
 
@@ -494,6 +504,69 @@ fn fill_read_pin_collections(
         }
     }
 
+    // 3b. Arena call IDs (`stream_arena_calls`, bounded by `DO_MAX_SQL_LIMIT` & shared byte budget)
+    let do_arena = if inp.is_page_one {
+        inp.stream_kind == "session"
+    } else {
+        in_cursors.arena_from_start || in_cursors.next_arena_after_id.is_some()
+    };
+    if do_arena {
+        if budget_exhausted {
+            if inp.is_page_one || in_cursors.arena_from_start {
+                out_cursors.arena_from_start = true;
+            } else {
+                out_cursors.next_arena_after_id = in_cursors.next_arena_after_id.clone();
+            }
+        } else {
+            let snap_seq_i64 = i64::from(inp.snapshot_end_seq);
+            let sql_limit = i64::try_from(DO_MAX_SQL_LIMIT).unwrap_or(500);
+            let mut after_id: Option<String> = if inp.is_page_one || in_cursors.arena_from_start {
+                None
+            } else {
+                in_cursors.next_arena_after_id.clone()
+            };
+            let rows: Vec<String> = match after_id.as_deref() {
+                None => rt.query_col::<String>(
+                    "SELECT call_id FROM stream_arena_calls
+                     WHERE sid = ?1 AND (call_seq IS NULL OR call_seq < ?2)
+                     ORDER BY call_id ASC LIMIT ?3",
+                    sql_params!(inp.stream_id, snap_seq_i64, sql_limit),
+                )?,
+                Some(prev) => rt.query_col::<String>(
+                    "SELECT call_id FROM stream_arena_calls
+                     WHERE sid = ?1 AND call_id > ?2 AND (call_seq IS NULL OR call_seq < ?3)
+                     ORDER BY call_id ASC LIMIT ?4",
+                    sql_params!(inp.stream_id, prev, snap_seq_i64, sql_limit),
+                )?,
+            };
+            let fetched_len = rows.len();
+            let mut stopped_early = false;
+            for cid in rows {
+                let item_len = json_serialized_len(&cid) + 1;
+                let can_force =
+                    !inp.has_updates_summary && !emitted_any && out_arena_calls.is_empty();
+                if used.saturating_add(item_len) > inp.budget_bytes && !can_force {
+                    if let Some(prev) = after_id.take() {
+                        out_cursors.next_arena_after_id = Some(prev);
+                    } else {
+                        out_cursors.arena_from_start = true;
+                    }
+                    stopped_early = true;
+                    budget_exhausted = true;
+                    break;
+                }
+                used = used.saturating_add(item_len);
+                after_id = Some(cid.clone());
+                out_arena_calls.push(cid);
+                emitted_any = true;
+            }
+            if !stopped_early && fetched_len == DO_MAX_SQL_LIMIT {
+                out_cursors.next_arena_after_id = after_id;
+                budget_exhausted = true;
+            }
+        }
+    }
+
     // 4. Priced call chunks (`session_priced_calls`, only when `include_priced_chunks == true`)
     let priced_after_opt: Option<i64> = if inp.include_priced_chunks {
         if inp.is_page_one {
@@ -700,6 +773,7 @@ fn fill_read_pin_collections(
         tail_chunks: out_tail_chunks,
         inline_tail: out_inline_tail,
         memory_calls: out_mem_calls,
+        arena_calls: out_arena_calls,
         priced_chunks_b64: out_priced,
         children: out_children,
         cursors: out_cursors,
@@ -713,8 +787,7 @@ fn check_stream_public_visibility(
     stream_kind: &str,
     scope: ReadScope,
 ) -> CoreResult<()> {
-    if scope == ReadScope::Public && stream_kind == "session" {
-        let published = catalog::get_published_projects(rt)?;
+    if scope != ReadScope::Owner && stream_kind == "session" {
         let row = rt.query_opt(
             "SELECT id, project_key FROM sessions WHERE sid = ?1",
             sql_params!(stream_id),
@@ -723,14 +796,20 @@ fn check_stream_public_visibility(
             Some(row) => {
                 let ext_id = row.get_str(0)?;
                 let pkey = row.get_opt_str(1)?;
-                !catalog::is_session_hidden(rt, ext_id)?
-                    && catalog::is_session_published(&published, pkey)
+                if catalog::is_session_hidden(rt, ext_id)? {
+                    false
+                } else if scope == ReadScope::Public {
+                    let published = catalog::get_published_projects(rt)?;
+                    catalog::is_session_published(&published, pkey)
+                } else {
+                    true
+                }
             }
             None => false,
         };
         if !visible {
             return Err(CoreError::NotFound(format!(
-                "stream {stream_key} is not publicly visible"
+                "stream {stream_key} is not visible in {scope:?} scope"
             )));
         }
     }
@@ -829,6 +908,11 @@ pub fn do_acquire_read_pin<M: Meta>(
                 .into_iter()
                 .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
                 .collect(),
+            arena_calls: col
+                .arena_calls
+                .into_iter()
+                .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
+                .collect(),
         };
 
         Ok(Ok(ReadPinRpcResp {
@@ -923,6 +1007,7 @@ pub fn do_session_read_plan<M: Meta>(
                     inline_tail: None,
                     tail_chunks: Vec::new(),
                     memory_calls: BTreeSet::new(),
+                    arena_calls: BTreeSet::new(),
                 };
                 Ok(Ok(Some(SessionReadPlanResp {
                     pin,
@@ -1065,6 +1150,11 @@ pub fn do_session_read_plan<M: Meta>(
                 .into_iter()
                 .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
                 .collect(),
+            arena_calls: col
+                .arena_calls
+                .into_iter()
+                .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
+                .collect(),
         };
 
         Ok(Ok(SessionReadPlanResp {
@@ -1158,6 +1248,7 @@ pub fn do_read_pin_page<M: Meta>(
             segments: col.segments,
             tail_chunks: col.tail_chunks,
             memory_calls: col.memory_calls,
+            arena_calls: col.arena_calls,
             priced_chunks_b64: col.priced_chunks_b64,
             children: col.children,
             cursors: col.cursors,
@@ -1206,6 +1297,11 @@ impl PaginatedPinMerger {
         for cid in page.memory_calls {
             self.pin
                 .memory_calls
+                .insert(pika_core::redact::truncate_tool_call_id(&cid).to_owned());
+        }
+        for cid in page.arena_calls {
+            self.pin
+                .arena_calls
                 .insert(pika_core::redact::truncate_tool_call_id(&cid).to_owned());
         }
         for (idx, b64) in page.priced_chunks_b64 {
@@ -2012,6 +2108,7 @@ pub fn do_herder_run_plan<M: Meta>(
                 inline_tail: col.inline_tail,
                 tail_chunks: col.tail_chunks,
                 memory_calls: BTreeSet::new(),
+                arena_calls: BTreeSet::new(),
             };
             (Some(p), snapshot_end_seq, col.cursors)
         } else {
@@ -2388,7 +2485,10 @@ where
             }
         }
 
-        let hook = OwnedPikaOmitMemoryHook::new(Arc::new(pin.memory_calls.clone()));
+        let hook = OwnedPikaOmitMemoryHook::with_arena(
+            Arc::new(pin.memory_calls.clone()),
+            Arc::new(pin.arena_calls.clone()),
+        );
         let phase = if pin.sealed_len > 0 && !pin.segments.is_empty() {
             ExportPullPhase::Sealed {
                 seg_idx: 0,

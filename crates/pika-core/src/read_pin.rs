@@ -6,11 +6,12 @@ use anyhow::anyhow;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::arena::{ARENA_CUSTOM_TYPE, ARENA_READY_CUSTOM_TYPE};
 use crate::catalog::{self, SegmentRow};
 use crate::fold::{
-    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, ROOM_MEMORY_CUSTOM_TYPE, SUMMARY_CHARS,
-    TITLE_CHARS,
-    USER_TEXT_CHARS, is_memory_tool, nested_memory,
+    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, PrivateTool, ROOM_MEMORY_CUSTOM_TYPE,
+    SUMMARY_CHARS, TITLE_CHARS, USER_TEXT_CHARS, is_arena_tool, is_memory_tool, is_private_tool,
+    nested_memory, nested_private_tool,
 };
 use crate::mem_cap::MemPermit;
 use crate::pjl::{PjlFooter, PjlLine, fetch_pjl_footer, read_pjl_range};
@@ -21,6 +22,8 @@ use crate::{CoreError, CoreResult, EngineConfig, sql_params};
 
 pub const OMITTED_RESULT: &str = "[memory tool result omitted]";
 pub const OMITTED_SECTION: &str = "[memory omitted]";
+pub const OMITTED_ARENA_RESULT: &str = "[foreman-arena tool result omitted]";
+pub const OMITTED_ARENA_SECTION: &str = "[foreman-arena omitted]";
 pub const MAX_STRING_CHARS: usize = 65_536;
 pub const PUBLIC_USER_TEXT_CHARS: usize = 200;
 pub const PUBLIC_SUMMARY_CHARS: usize = SUMMARY_CHARS;
@@ -58,6 +61,8 @@ pub struct ReadPin {
     pub inline_tail: Option<Vec<u8>>,
     pub tail_chunks: Vec<PinnedTailChunk>,
     pub memory_calls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub arena_calls: BTreeSet<String>,
 }
 
 /// Incremental span-coverage tracker for verifying contiguous `[start, end)` coverage across
@@ -154,8 +159,7 @@ pub fn acquire_read_pin(
     let sid = u32::try_from(sr.id)
         .map_err(|_| CoreError::Internal(anyhow!("stream id {} exceeds u32", sr.id)))?;
 
-    if scope == ReadScope::Public && sr.kind == "session" {
-        let published = catalog::get_published_projects(r)?;
+    if scope != ReadScope::Owner && sr.kind == "session" {
         let row = r.query_opt(
             "SELECT id, project_key FROM sessions WHERE sid = ?1",
             sql_params![sr.id],
@@ -164,14 +168,20 @@ pub fn acquire_read_pin(
             Some(row) => {
                 let ext_id = row.get_str(0)?;
                 let pkey = row.get_opt_str(1)?;
-                !catalog::is_session_hidden(r, ext_id)?
-                    && catalog::is_session_published(&published, pkey)
+                if catalog::is_session_hidden(r, ext_id)? {
+                    false
+                } else if scope == ReadScope::Public {
+                    let published = catalog::get_published_projects(r)?;
+                    catalog::is_session_published(&published, pkey)
+                } else {
+                    true
+                }
             }
             None => false,
         };
         if !visible {
             return Err(CoreError::NotFound(format!(
-                "stream {stream_key} is not publicly visible"
+                "stream {stream_key} is not visible in {scope:?} scope"
             )));
         }
     }
@@ -278,10 +288,13 @@ pub fn acquire_read_pin(
         })
         .collect::<CoreResult<Vec<_>>>()?;
 
-    let memory_calls = if sr.kind == "session" {
-        catalog::list_memory_call_ids(r, sr.id)?
+    let (memory_calls, arena_calls) = if sr.kind == "session" {
+        (
+            catalog::list_memory_call_ids(r, sr.id)?,
+            catalog::list_arena_call_ids(r, sr.id)?,
+        )
     } else {
-        BTreeSet::new()
+        (BTreeSet::new(), BTreeSet::new())
     };
 
     Ok(ReadPin {
@@ -297,6 +310,7 @@ pub fn acquire_read_pin(
         inline_tail,
         tail_chunks,
         memory_calls,
+        arena_calls,
     })
 }
 
@@ -758,18 +772,32 @@ pub async fn read_pinned_lines_with_footers(
 // Namespace Memory Omission, Image Rewrite, & Redaction Helpers
 // ============================================================================
 
-fn omitted_marker() -> Value {
-    json!({ "omitted": "memory" })
+fn omitted_marker(kind: PrivateTool) -> Value {
+    json!({ "omitted": kind.omitted_label() })
 }
 
-fn omitted_call(call: &Value, keep: &[&str]) -> Value {
+fn omitted_result_text(kind: PrivateTool) -> &'static str {
+    match kind {
+        PrivateTool::Memory => OMITTED_RESULT,
+        PrivateTool::Arena => OMITTED_ARENA_RESULT,
+    }
+}
+
+fn omitted_section_text(kind: PrivateTool) -> &'static str {
+    match kind {
+        PrivateTool::Memory => OMITTED_SECTION,
+        PrivateTool::Arena => OMITTED_ARENA_SECTION,
+    }
+}
+
+fn omitted_call(call: &Value, keep: &[&str], kind: PrivateTool) -> Value {
     let mut map = Map::new();
     for &key in keep {
         if let Some(value) = call.get(key) {
             map.insert(key.into(), value.clone());
         }
     }
-    map.insert("arguments".into(), omitted_marker());
+    map.insert("arguments".into(), omitted_marker(kind));
     Value::Object(map)
 }
 
@@ -780,7 +808,8 @@ fn omit_section(message: &mut Map<String, Value>) {
     let Some(section) = sections.get_mut("memory").filter(|s| !s.is_null()) else {
         return;
     };
-    let Value::String(text) = std::mem::replace(section, omitted_marker()) else {
+    let Value::String(text) = std::mem::replace(section, omitted_marker(PrivateTool::Memory))
+    else {
         return;
     };
     if text.is_empty() {
@@ -804,70 +833,134 @@ fn omit_section(message: &mut Map<String, Value>) {
     }
 }
 
-fn is_memory_call_id(memory_calls: &BTreeSet<String>, id: &str) -> bool {
-    crate::redact::memory_calls_contains_id(memory_calls, id)
+fn is_call_id_in(calls: &BTreeSet<String>, id: &str) -> bool {
+    crate::redact::memory_calls_contains_id(calls, id)
 }
 
-fn omit_nested_calls(nc: &mut Value, memory_calls: &BTreeSet<String>) {
+fn classify_tool_name(name: &str, include_arena: bool) -> Option<PrivateTool> {
+    if is_memory_tool(name) {
+        Some(PrivateTool::Memory)
+    } else if include_arena && is_arena_tool(name) {
+        Some(PrivateTool::Arena)
+    } else {
+        None
+    }
+}
+
+fn classify_call_id(
+    id: &str,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    if is_call_id_in(memory_calls, id) {
+        Some(PrivateTool::Memory)
+    } else if arena_calls.is_some_and(|ac| is_call_id_in(ac, id)) {
+        Some(PrivateTool::Arena)
+    } else {
+        None
+    }
+}
+
+fn classify_call_obj(
+    call: &Value,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    let by_name = call
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(|n| classify_tool_name(n, arena_calls.is_some()));
+    let by_id = call
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| classify_call_id(id, memory_calls, arena_calls));
+    PrivateTool::merge(by_name, by_id)
+}
+
+fn omit_nested_calls(
+    nc: &mut Value,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) {
     for call in nc
         .get_mut("calls")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        let is_mem = call["name"].as_str().is_some_and(is_memory_tool)
-            || call["id"]
-                .as_str()
-                .is_some_and(|id| is_memory_call_id(memory_calls, id));
-        if is_mem {
-            *call = omitted_call(call, &["id", "name", "status", "durationMs"]);
+        if let Some(kind) = classify_call_obj(call, memory_calls, arena_calls) {
+            *call = omitted_call(call, &["id", "name", "status", "durationMs"], kind);
         }
     }
 }
 
-fn nested_memory_with_calls(message: &Value, memory_calls: &BTreeSet<String>) -> bool {
-    if nested_memory(message) {
-        return true;
+fn nested_private_with_calls(
+    message: &Value,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) -> Option<PrivateTool> {
+    let mut kind = if arena_calls.is_some() {
+        nested_private_tool(message)
+    } else if nested_memory(message) {
+        Some(PrivateTool::Memory)
+    } else {
+        None
+    };
+    for nc in [
+        message.get("details").and_then(|d| d.get("nestedCalls")),
+        message.get("nestedCalls"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for call in nc
+            .get("calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            kind = PrivateTool::merge(kind, classify_call_obj(call, memory_calls, arena_calls));
+        }
     }
-    message
-        .get("details")
-        .and_then(|d| d.get("nestedCalls"))
-        .or_else(|| message.get("nestedCalls"))
-        .and_then(|nc| nc.get("calls"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|call| {
-            call.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| is_memory_call_id(memory_calls, id))
-        })
+    kind
 }
 
-/// Exact parity with [`crate::redact::PikaOmitMemoryHook`] (`RFC-010` §4.3.3 item 5):
-/// non-object values (including malformed-JSON `Value::String` fallbacks) fail closed to
-/// `{"omitted":"memory"}` so unparseable lines never leak raw memory content.
-pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
+fn omit_payloads(
+    line: &mut Value,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: Option<&BTreeSet<String>>,
+) {
     let Some(entry) = line.as_object_mut() else {
-        *line = omitted_marker();
+        *line = omitted_marker(PrivateTool::Memory);
         return;
     };
+    let include_arena = arena_calls.is_some();
     let custom_type = entry.get("customType").and_then(Value::as_str);
-    let custom = custom_type == Some(MEMORY_CUSTOM_TYPE);
+    let custom_private = match custom_type {
+        Some(MEMORY_CUSTOM_TYPE) => Some(PrivateTool::Memory),
+        Some(ARENA_CUSTOM_TYPE) if include_arena => Some(PrivateTool::Arena),
+        _ => None,
+    };
     let context_snapshot = custom_type == Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE);
-    let room_memory = custom_type == Some(ROOM_MEMORY_CUSTOM_TYPE);
+    let custom_message_private = match custom_type {
+        Some(ROOM_MEMORY_CUSTOM_TYPE) => Some(PrivateTool::Memory),
+        Some(ARENA_READY_CUSTOM_TYPE) if include_arena => Some(PrivateTool::Arena),
+        _ => None,
+    };
     match entry.get("type").and_then(Value::as_str) {
-        Some("custom") if custom => {
-            entry.insert("data".into(), omitted_marker());
+        Some("custom") if custom_private.is_some() => {
+            let kind = custom_private.unwrap();
+            entry.insert("data".into(), omitted_marker(kind));
         }
         Some("custom") if context_snapshot => {
             if let Some(data) = entry.get_mut("data").and_then(Value::as_object_mut) {
                 omit_section(data);
             }
         }
-        Some("custom_message") if room_memory => {
-            entry.insert("content".into(), OMITTED_SECTION.into());
-            entry.insert("details".into(), omitted_marker());
+        Some("custom_message") if custom_message_private.is_some() => {
+            let kind = custom_message_private.unwrap();
+            entry.insert("content".into(), omitted_section_text(kind).into());
+            entry.insert("details".into(), omitted_marker(kind));
         }
         Some("compaction") => {
             if let Some(system) = entry.get_mut("systemMessage").and_then(Value::as_object_mut) {
@@ -878,18 +971,19 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
             let Some(message) = entry.get_mut("message") else {
                 return;
             };
-            let nested = nested_memory_with_calls(message, memory_calls);
+            let nested = nested_private_with_calls(message, memory_calls, arena_calls);
             let Some(message) = message.as_object_mut() else {
                 return;
             };
             let own = message
                 .get("toolName")
                 .and_then(Value::as_str)
-                .is_some_and(is_memory_tool);
+                .and_then(|n| classify_tool_name(n, include_arena));
             let by_call_id = message
                 .get("toolCallId")
                 .and_then(Value::as_str)
-                .is_some_and(|id| is_memory_call_id(memory_calls, id));
+                .and_then(|id| classify_call_id(id, memory_calls, arena_calls));
+            let result_kind = PrivateTool::merge(PrivateTool::merge(own, by_call_id), nested);
             match message.get("role").and_then(Value::as_str) {
                 Some("system") => omit_section(message),
                 Some("assistant") => {
@@ -899,38 +993,37 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
                         .into_iter()
                         .flatten()
                     {
-                        let is_mem = block["name"].as_str().is_some_and(is_memory_tool)
-                            || block["id"]
-                                .as_str()
-                                .is_some_and(|id| is_memory_call_id(memory_calls, id));
-                        if block["type"] == "toolCall" && is_mem {
-                            *block = omitted_call(block, &["type", "id", "name"]);
+                        if block["type"] == "toolCall"
+                            && let Some(kind) = classify_call_obj(block, memory_calls, arena_calls)
+                        {
+                            *block = omitted_call(block, &["type", "id", "name"], kind);
                         }
                     }
                 }
-                Some("toolResult") if own || nested || by_call_id => {
+                Some("toolResult") if result_kind.is_some() => {
+                    let kind = result_kind.unwrap();
                     message.insert(
                         "content".into(),
-                        json!([{ "type": "text", "text": OMITTED_RESULT }]),
+                        json!([{ "type": "text", "text": omitted_result_text(kind) }]),
                     );
                     if let Some(details) = message.get_mut("details") {
                         if let Some((mut nc, had_other)) = details.as_object_mut().and_then(|d| {
                             let had_other = d.keys().any(|k| k != "nestedCalls");
                             d.remove("nestedCalls").map(|nc| (nc, had_other))
                         }) {
-                            omit_nested_calls(&mut nc, memory_calls);
+                            omit_nested_calls(&mut nc, memory_calls, arena_calls);
                             let mut new_details = serde_json::Map::new();
                             if had_other {
-                                new_details.insert("omitted".into(), json!("memory"));
+                                new_details.insert("omitted".into(), json!(kind.omitted_label()));
                             }
                             new_details.insert("nestedCalls".into(), nc);
                             *details = Value::Object(new_details);
                         } else {
-                            *details = omitted_marker();
+                            *details = omitted_marker(kind);
                         }
                     }
                     if let Some(nc) = message.get_mut("nestedCalls") {
-                        omit_nested_calls(nc, memory_calls);
+                        omit_nested_calls(nc, memory_calls, arena_calls);
                     }
                 }
                 _ => {}
@@ -938,6 +1031,23 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+/// Exact parity with [`crate::redact::PikaOmitMemoryHook::new`] (`RFC-010` §4.3.3 item 5):
+/// omits agent memory payloads only (used for Owner `?omit_memory=1`). Non-object values fail
+/// closed to `{"omitted":"memory"}` so unparseable lines never leak raw memory content.
+pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
+    omit_payloads(line, memory_calls, None);
+}
+
+/// Exact parity with [`crate::redact::PikaOmitMemoryHook::with_arena`]: omits BOTH agent memory
+/// and private Foreman Arena payloads for Public and Agent reads.
+pub fn omit_private(
+    line: &mut Value,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: &BTreeSet<String>,
+) {
+    omit_payloads(line, memory_calls, Some(arena_calls));
 }
 
 pub fn for_each_image(
@@ -1006,13 +1116,30 @@ pub struct ScrubbedEntry {
 }
 
 /// Formats and redacts a batch of entries for `Owner`, `Public`, or `Agent` scope:
-/// runs `omit_memory` first, rewrites images (`"data": ""` + optional `"src"`), checks pre-scrub
+/// runs `omit_private` first, rewrites images (`"data": ""` + optional `"src"`), checks pre-scrub
 /// `oversized_strings` (`truncated`), strips `request_id`, runs one `redact::Scope` across all
 /// entries, and truncates strings to `65_536` chars.
 pub fn redact_entries_batch(
     entries: &[(u32, u64, &[u8], Option<&str>)],
     scope_kind: ReadScope,
     memory_calls: &BTreeSet<String>,
+    image_url_prefix: Option<&str>,
+) -> CoreResult<Vec<ScrubbedEntry>> {
+    redact_entries_batch_private(
+        entries,
+        scope_kind,
+        memory_calls,
+        &BTreeSet::new(),
+        image_url_prefix,
+    )
+}
+
+/// Same as [`redact_entries_batch`], also accepting per-session nested `arena_calls`.
+pub fn redact_entries_batch_private(
+    entries: &[(u32, u64, &[u8], Option<&str>)],
+    scope_kind: ReadScope,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: &BTreeSet<String>,
     image_url_prefix: Option<&str>,
 ) -> CoreResult<Vec<ScrubbedEntry>> {
     let redact = scope_kind != ReadScope::Owner;
@@ -1023,7 +1150,7 @@ pub fn redact_entries_batch(
             .map_err(|e| CoreError::BadRequest(format!("invalid utf8 entry line: {e}")))?;
         let mut raw = parse_json_lenient(text).unwrap_or_else(|_| Value::String(text.to_owned()));
         if redact {
-            omit_memory(&mut raw, memory_calls);
+            omit_private(&mut raw, memory_calls, arena_calls);
         }
         for_each_image(&mut raw, &mut 0, &mut |index, image| {
             image.insert("data".into(), Value::String(String::new()));
@@ -1073,9 +1200,18 @@ pub fn redact_entries_batch(
 /// Line-scoped and fail-closed (`RFC-009` §3.3): a discovery overflow
 /// ([`CoreError::ScopeLimitExceeded`]) or scrub failure propagates instead of collapsing to `""`.
 pub fn redact_raw_line(line: &str, memory_calls: &BTreeSet<String>) -> CoreResult<String> {
+    redact_raw_line_private(line, memory_calls, &BTreeSet::new())
+}
+
+/// Same as [`redact_raw_line`], also omitting nested `arena_calls`.
+pub fn redact_raw_line_private(
+    line: &str,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: &BTreeSet<String>,
+) -> CoreResult<String> {
     let mut scope = PikaScope::new();
     scope.discover(line)?;
-    scope.scrub_line(line, memory_calls)
+    scope.scrub_line_private(line, memory_calls, arena_calls)
 }
 
 /// Streaming single-line redaction writing directly into `out` (`<= 4 MiB` flat RAM even on
@@ -1085,9 +1221,19 @@ pub fn redact_raw_line_streaming<W: std::io::Write>(
     memory_calls: &BTreeSet<String>,
     out: &mut W,
 ) -> CoreResult<()> {
+    redact_raw_line_streaming_private(line, memory_calls, &BTreeSet::new(), out)
+}
+
+/// Same as [`redact_raw_line_streaming`], also omitting nested `arena_calls`.
+pub fn redact_raw_line_streaming_private<W: std::io::Write>(
+    line: &str,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: &BTreeSet<String>,
+    out: &mut W,
+) -> CoreResult<()> {
     let mut scope = PikaScope::new();
     scope.discover(line)?;
-    scope.scrub_line_streaming(line, memory_calls, out)
+    scope.scrub_line_streaming_private(line, memory_calls, arena_calls, out)
 }
 
 /// Two-pass streaming redaction over an entire [`ReadPin`] (`RFC-007` §3.2.1):
@@ -1146,7 +1292,7 @@ where
         |seq, _off, bytes| {
             let line = std::str::from_utf8(bytes)
                 .map_err(|e| CoreError::BadRequest(format!("invalid utf8 line: {e}")))?;
-            scope.scrub_line_streaming(line, &pin.memory_calls, out)?;
+            scope.scrub_line_streaming_private(line, &pin.memory_calls, &pin.arena_calls, out)?;
             on_line_done(seq, out)?;
             emitted += 1;
             Ok(())
@@ -1196,7 +1342,7 @@ fn cut_to_trace(s: &mut String, max: usize) {
     s.truncate(len);
 }
 
-/// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing memory tool summaries),
+/// Scrubs a public/agent `PublicTrace` in one `redact::Scope` (clearing private tool summaries),
 /// then runs `finish_public` (`one_line`, `200`-char `user_text`, and `160`-char summaries).
 ///
 /// Session-scoped and fail-closed (`RFC-009` §3.3): returns [`CoreError::ScopeLimitExceeded`]
@@ -1204,6 +1350,15 @@ fn cut_to_trace(s: &mut String, max: usize) {
 pub fn redact_and_finish_public_trace(
     trace: &mut PublicTrace,
     memory_calls: &BTreeSet<String>,
+) -> CoreResult<()> {
+    redact_and_finish_public_trace_private(trace, memory_calls, &BTreeSet::new())
+}
+
+/// Same as [`redact_and_finish_public_trace`], also clearing summaries for nested `arena_calls`.
+pub fn redact_and_finish_public_trace_private(
+    trace: &mut PublicTrace,
+    memory_calls: &BTreeSet<String>,
+    arena_calls: &BTreeSet<String>,
 ) -> CoreResult<()> {
     let mut scope = PikaScope::new();
     for t in &mut trace.turns {
@@ -1224,9 +1379,10 @@ pub fn redact_and_finish_public_trace(
                 call_id,
                 summary,
             } => {
-                let is_mem = name.as_deref().is_some_and(is_memory_tool)
-                    || is_memory_call_id(memory_calls, call_id);
-                if is_mem {
+                let is_private = name.as_deref().is_some_and(is_private_tool)
+                    || is_call_id_in(memory_calls, call_id)
+                    || is_call_id_in(arena_calls, call_id);
+                if is_private {
                     summary.clear();
                 } else if !summary.is_empty() {
                     scope.text(summary);
