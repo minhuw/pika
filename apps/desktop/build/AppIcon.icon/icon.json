@@ -1,0 +1,76 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.99216,0.98824,0.98039,1.00000",
+          "extended-srgb:0.90980,0.90196,0.88627,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.16863,0.16863,0.16078,1.00000",
+          "extended-srgb:0.08627,0.08627,0.08235,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": true,
+          "image-name": "belly.svg",
+          "name": "belly",
+          "position": {
+            "scale": 1.02,
+            "translation-in-points": [
+              2,
+              -2
+            ]
+          }
+        },
+        {
+          "glass": true,
+          "image-name": "body.svg",
+          "name": "body",
+          "position": {
+            "scale": 1.02,
+            "translation-in-points": [
+              2,
+              -2
+            ]
+          }
+        },
+        {
+          "glass": true,
+          "image-name": "ear.svg",
+          "name": "ear",
+          "position": {
+            "scale": 1.02,
+            "translation-in-points": [
+              2,
+              -2
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.28
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

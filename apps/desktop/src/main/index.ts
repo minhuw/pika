@@ -218,7 +218,7 @@ if (hasSingleInstanceLock) {
 		}
 
 		const appIcon = resolveAppIconPath();
-		if (process.platform === "darwin" && appIcon && process.env.PIKA_DESKTOP_HEADLESS !== "1") {
+		if (process.platform === "darwin" && !app.isPackaged && appIcon && process.env.PIKA_DESKTOP_HEADLESS !== "1") {
 			try {
 				app.dock?.setIcon(appIcon);
 			} catch {

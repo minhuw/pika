@@ -78,6 +78,14 @@ export default async function afterPack(context) {
 				? join(appOutDir, `${productFilename}.exe`)
 				: join(appOutDir, executableName);
 
+	if (electronPlatformName === "darwin") {
+		const assetsCarSrc = join(packager.projectDir, "build", "Assets.car");
+		if (!existsSync(assetsCarSrc)) {
+			throw new Error(`afterPack: missing compiled macOS icon catalog at ${assetsCarSrc}`);
+		}
+		cpSync(assetsCarSrc, join(binaryPath, "Contents", "Resources", "Assets.car"), { force: true });
+	}
+
 	const skipStage = isTruthyFlag(process.env.PIKA_SKIP_STAGE_PIKA_NODE);
 	const stagedPikaNodeDir = join(packager.projectDir, "build", "pika-node");
 	if (electronPlatformName === "darwin" && !skipStage) {

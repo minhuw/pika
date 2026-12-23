@@ -25,6 +25,9 @@ extraResources:
       - PikaRtcHelper.app/**/*
 mac:
   category: public.app-category.developer-tools
+  icon: build/icon.icns
+  extendInfo:
+    CFBundleIconName: AppIcon
   # identity is intentionally omitted so electron-builder auto-discovers a valid
   # "Developer ID Application" certificate from the Keychain (or honors CSC_NAME / CSC_LINK).
   hardenedRuntime: true

@@ -719,7 +719,18 @@ describe("entitlements.mac.plist and electron-builder configs", () => {
 
 	it("copies bundled pika-node in after-pack.mjs, configures signIgnore in electron-builder.mac.yml, and prunes non-target-arch native binaries", () => {
 		const rawMacYml = readFileSync(resolve(desktopRoot, "electron-builder.mac.yml"), "utf8");
+		const rawUnsignedYml = readFileSync(resolve(desktopRoot, "electron-builder.yml"), "utf8");
 		expect(readFileSync(resolve(desktopRoot, "scripts", "after-pack.mjs"), "utf8")).toContain("pika-node");
+		expect(readFileSync(resolve(desktopRoot, "scripts", "after-pack.mjs"), "utf8")).toContain("Assets.car");
+		expect(rawMacYml).toContain("icon: build/icon.icns");
+		expect(rawMacYml).toContain("CFBundleIconName: AppIcon");
+		expect(rawUnsignedYml).toContain("icon: build/icon.icns");
+		expect(rawUnsignedYml).toContain("CFBundleIconName: AppIcon");
+		expect(existsSync(resolve(desktopRoot, "build", "Assets.car"))).toBe(true);
+		expect(existsSync(resolve(desktopRoot, "build", "icon.icns"))).toBe(true);
+		expect(existsSync(resolve(desktopRoot, "build", "icon.png"))).toBe(true);
+		expect(existsSync(resolve(desktopRoot, "build", "AppIcon.icon", "icon.json"))).toBe(true);
+		expect(readFileSync(resolve(desktopRoot, "src", "main", "index.ts"), "utf8")).toContain("!app.isPackaged");
 		expect(rawMacYml).toContain("signIgnore:");
 		expect(rawMacYml).toContain("quickjs-wasi/extensions");
 
