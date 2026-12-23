@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AgentHostContext } from "../host-context.ts";
 
 export const SESSION_LINK_TYPE = "pi-extensions.session-link";
 
@@ -19,7 +18,6 @@ export const parseJsonObject = (text: string): Record<string, unknown> | undefin
 };
 
 export const cwdOf = (ctx: ExtensionContext): string => ctx.sessionManager.getCwd() || ctx.cwd;
-export const isConversation = (host?: AgentHostContext): boolean => host?.config.sessionKind === "conversation";
 export const isTopLevelMode = (ctx: ExtensionContext): boolean => ctx.mode === "tui" || ctx.mode === "rpc";
 export const isChildLink = (ctx: ExtensionContext): boolean =>
 	ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === SESSION_LINK_TYPE);

@@ -16,7 +16,7 @@ pika does not collect transport request headers or read Pi's auth and settings f
 
 ## Install
 
-pika is included in `@pika/agent-modules` and listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_CONVERSATION_MODULES`, `AGENT_BOT_MODULES`), so its `before_provider_request` handler sees the payload after every other module has changed it. Capture starts automatically once `pika-node` is enrolled against a pika server. Relay, recall, and memory are included; they share the same node connection.
+pika is included in `@pika/agent-modules` and listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_BOT_MODULES`), so its `before_provider_request` handler sees the payload after every other module has changed it. Capture starts automatically once `pika-node` is enrolled against a pika server. Relay, recall, and memory are included; they share the same node connection.
 
 1. Run the server (`crates/pika-server` or `workers/pika-edge`). See the [server README](../../../crates/pika-server/README.md) for building, Docker, and reverse-proxy setup.
 2. Enroll the machine with `pika-node join <url>` (using a Join Ticket from **Settings → Nodes**, or `pika node create <name>` + `pika-node server <url>`).

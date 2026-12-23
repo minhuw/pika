@@ -2,7 +2,7 @@ import { act, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeRequestError } from "../src/nodes/channel";
 import type { AgentThreadState } from "../src/nodes/client";
-import type { AgentInfo, AgentStopTaskResult, AgentUIResponse, ConversationTools, PendingAgentUIRequest, SessionEntryRecord } from "../src/nodes/contract";
+import type { AgentInfo, AgentStopTaskResult, AgentUIResponse, PendingAgentUIRequest, SessionEntryRecord } from "../src/nodes/contract";
 import {
 	buildResolvedApprovalRecord,
 	EMPTY_AGENT_MUTATION_META,
@@ -13,7 +13,6 @@ import {
 import { AgentRail, type Inbox, type RailAgent } from "../src/nodes/workspace/AgentRail";
 import { AgentThreadView, ApprovalCard, filterUnmatchedOptimisticPrompts, type OptimisticUserPrompt } from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
-import { ConversationCanvas, ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { DraftThreadView } from "../src/nodes/workspace/DraftThreadView";
 import { FloatingHighlightsCard } from "../src/nodes/workspace/FloatingHighlightsCard";
 import { ContextTelemetryTrigger } from "../src/nodes/workspace/hud/HudBezel";
@@ -30,7 +29,6 @@ const makeNodeView = (id: string, agents: AgentInfo[]) => baseNodeView(id, agent
 const threadEl = (agent: AgentInfo, thread: AgentThreadState, onRespond: (a: string, r: string, resp: AgentUIResponse) => Promise<void> = async () => {}) => (
 	<AgentThreadView node="n1" nodeName="mac" home={HOME} agent={agent} thread={thread} connected onAttach={() => {}} onDetach={() => {}} onCommand={async () => {}} onRespond={onRespond} onStop={async () => {}} />
 );
-const convNoops = { onSpawnConversation: async () => {}, onUpdateTools: async () => {}, onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
 const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
 
 afterEach(() => vi.useRealTimers());
@@ -188,27 +186,11 @@ describe("Phase 2B UI Wiring: Hover prefetch 120ms debounce & cancellation", () 
 		expect(onPrefetchRail).toHaveBeenCalledTimes(1);
 		expect(onPrefetchRail).toHaveBeenCalledWith("n1", "ag-code-1");
 		railView.unmount();
-
-		const onPrefetchConv = vi.fn();
-		const convSidebar = render(<ConversationsSidebar nodes={[nodeView]} onSelect={() => {}} onNewConversation={() => {}} onPrefetchAgent={onPrefetchConv} />);
-		const convRow = convSidebar.container.querySelector<HTMLButtonElement>("[data-conversation-row='conv-1']")!;
-		expect(convRow).not.toBeNull();
-		fireEvent.mouseEnter(convRow);
-		tick(60);
-		fireEvent.mouseLeave(convRow);
-		tick(200);
-		expect(onPrefetchConv).not.toHaveBeenCalled();
-
-		fireEvent.focus(convRow);
-		tick(125);
-		expect(onPrefetchConv).toHaveBeenCalledTimes(1);
-		expect(onPrefetchConv).toHaveBeenCalledWith("n1", "conv-1");
-		convSidebar.unmount();
 	});
 });
 
-describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state, unblocked Conversation tools & StopTask guard", () => {
-	it("offers 0ms built-in slash commands in DraftThreadView and ConversationCanvas without waiting for agent.attach", () => {
+describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state & StopTask guard", () => {
+	it("offers 0ms built-in slash commands in DraftThreadView without waiting for agent.attach", () => {
 		const draftView = render(<DraftThreadView nodeId="n1" nodeName="mac" home={HOME} checkouts={[folderCheckout("c", `${HOME}/pika`, { id: "c1" })]} onSubmitDraft={async () => {}} />);
 		const draftInput = draftView.container.querySelector<HTMLTextAreaElement>("[data-composer-textarea]")!;
 		expect(draftInput.placeholder).toContain("/ for commands");
@@ -219,87 +201,6 @@ describe("Phase 2B UI Wiring: Instant 0ms slash commands, Compact tactile state,
 		fireEvent.keyDown(draftInput, { key: "Tab" });
 		expect(draftInput.value).toBe("/herder ");
 		draftView.unmount();
-
-		const convAgent = makeAgent({ agentId: "conv-1", kind: "conversation", name: "Chat" });
-		const nodeView = makeNodeView("n1", [convAgent]);
-		const settledApproval = settleApprovalRecord(buildResolvedApprovalRecord({
-			requestId: "req-conv-1",
-			request: { id: "req-conv-1", method: "confirm", title: "Allow web search", message: "Search the web?", createdAt: 1_700_000_000_000 },
-			response: { confirmed: true },
-			anchorEntryId: null,
-		}));
-		const convView = render(
-			<ConversationCanvas nodes={[nodeView]} active={{ key: "n1\nconv-1", node: nodeView, agent: convAgent }} thread={makeThread({ agentId: "conv-1", resolvedApprovals: [settledApproval] })} {...convNoops} />,
-		);
-		expect(convView.container.querySelector("[data-agent-approval='req-conv-1'] [data-approval-settled-row]")?.textContent).toContain("Approved");
-
-		const convInput = convView.container.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!;
-		fireEvent.change(convInput, { target: { value: "/me", selectionStart: 3 } });
-		const convPopup = document.querySelector("[data-conversation-autocomplete='slash']")!;
-		expect(convPopup).not.toBeNull();
-		expect(convPopup.textContent).toContain("/memory");
-		fireEvent.keyDown(convInput, { key: "Enter" });
-		expect(convInput.value).toBe("/memory ");
-
-		fireEvent.change(convInput, { target: { value: "/herder", selectionStart: 7 } });
-		expect(document.querySelector("[data-conversation-autocomplete='slash']")).toBeNull();
-		convView.unmount();
-	});
-
-	it("allows rapid concurrent Memory + Web toggles in ConversationCanvas without blocking disable lock", () => {
-		const convAgent = makeAgent({ agentId: "conv-tools", kind: "conversation", conversationTools: { memory: false, web: false, browser: false, mcp: false } });
-		const nodeView = makeNodeView("n1", [convAgent]);
-		const toggled: Array<keyof ConversationTools> = [];
-		const onToggleTool = vi.fn((_n: string, _a: string, tool: keyof ConversationTools) => { toggled.push(tool); return new Promise<void>(() => {}); });
-
-		const { container } = render(
-			<ConversationCanvas nodes={[nodeView]} active={{ key: "n1\nconv-tools", node: nodeView, agent: convAgent }} thread={makeThread({ agentId: "conv-tools" })} {...convNoops} onToggleTool={onToggleTool} />,
-		);
-		const webBtn = container.querySelector<HTMLButtonElement>("[data-conversation-tool='web']")!;
-		fireEvent.click(container.querySelector<HTMLButtonElement>("[data-conversation-tool='memory']")!);
-		expect(webBtn.disabled).toBe(false);
-		fireEvent.click(webBtn);
-		expect(toggled).toEqual(["memory", "web"]);
-	});
-
-	it("renders the integrated top telemetry status strip on active ConversationCanvas and omits it on empty drafts", () => {
-		const convAgent = makeAgent({
-			agentId: "conv-hud",
-			kind: "conversation",
-			provider: "anthropic",
-			model: "claude-sonnet-5-5",
-			telemetry: {
-				tokensPerSec: 92,
-				ttftMs: 410,
-				sparkline: [60, 78, 92],
-				contextBreakdown: { systemPrompt: 4_000, toolDefinitions: 2_000, userMessages: 6_000, assistantText: 7_000, toolCalls: 4_000, toolResults: 10_000, thinking: 2_000, window: 200_000 },
-				usage: { input: 6_000, output: 3_000, thinking: 2_000, cacheRead: 20_000, cacheWrite: 1_000, totalTokens: 32_000, costUsd: 0.08, cacheSavedUsd: 0.14 },
-				toolStats: { totalCalls: 3, totalDurationMs: 220, errorCount: 0, byTool: [], hotspots: [] },
-			},
-		});
-		const nodeView = makeNodeView("n1", [convAgent]);
-		const onCommand = vi.fn(async () => {});
-
-		const draftView = render(<ConversationCanvas nodes={[nodeView]} {...convNoops} onCommand={onCommand} />);
-		expect(draftView.container.querySelector("[data-hud-bezel]")).toBeNull();
-		draftView.unmount();
-
-		const activeView = render(
-			<ConversationCanvas nodes={[nodeView]} active={{ key: "n1\nconv-hud", node: nodeView, agent: convAgent }} thread={makeThread({ agentId: "conv-hud" })} {...convNoops} onCommand={onCommand} />,
-		);
-		const bezel = activeView.container.querySelector<HTMLElement>("[data-conversation-composer] [data-hud-bezel]")!;
-		expect(bezel).not.toBeNull();
-		expect(bezel.querySelector("[data-hud-tps]")?.textContent).toBe("92");
-		expect(bezel.querySelector("[data-hud-ttft]")?.textContent).toContain("410ms");
-		expect(bezel.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("18%");
-		expect(bezel.querySelector("[data-hud-tool-count]")?.textContent).toBe("3");
-		expect(bezel.querySelector("[data-hud-total-tokens]")?.textContent).toBe("32.0k");
-		expect(bezel.querySelector("[data-hud-cost]")?.textContent).toBe("$0.080");
-
-		fireEvent.click(bezel.querySelector("[data-hud-telemetry-trigger]")!);
-		fireEvent.click(document.querySelector("[data-hud-compact-btn]")!);
-		expect(onCommand).toHaveBeenCalledWith("n1", "conv-hud", { type: "compact" });
-		activeView.unmount();
 	});
 
 	it("shows immediate Compacting… tactile state in ContextTelemetryTrigger and dedups Compact & FloatingHighlightsCard Stop clicks", () => {

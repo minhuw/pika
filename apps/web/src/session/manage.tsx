@@ -80,7 +80,7 @@ export function SessionManageActions({ session, exportUrl }: { session: SessionS
 				path: `/workspace/cloud/${encodeURIComponent(session.cloudConversationId)}`,
 				title: "Open this Cloud Conversation in Workspace",
 			}
-		: isCloudDevice(session.device)
+		: isCloudDevice(session.device) || session.kind === "conversation"
 			? null
 			: session.device
 				? {

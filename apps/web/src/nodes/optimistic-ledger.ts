@@ -1,10 +1,8 @@
 import {
-	DEFAULT_CONVERSATION_TOOLS,
 	sanitize,
 	type AgentInfo,
 	type AgentUIResponse,
 	type Checkout,
-	type ConversationTools,
 	type PendingAgentUIRequest,
 	type ServiceTier,
 	type StopTaskTarget,
@@ -56,7 +54,6 @@ export type OptimisticPatch =
 	| { readonly kind: "delete"; readonly deleted: true }
 	| { readonly kind: "name"; readonly name: string | null }
 	| { readonly kind: "workspaceId"; readonly workspaceId: string | null }
-	| { readonly kind: "conversationTool"; readonly tool: keyof ConversationTools; readonly enabled: boolean }
 	| { readonly kind: "compact"; readonly compacting: true }
 	| { readonly kind: "abort"; readonly aborting: true }
 	| { readonly kind: "stopTask"; readonly targetKey: string }
@@ -275,9 +272,6 @@ function projectAgent(raw: AgentInfo, ledger: OptimisticLedger, resolvedApproval
 					if (cleaned) target().workspaceId = cleaned;
 					else delete target().workspaceId;
 				}
-				break;
-			case "conversationTool":
-				target().conversationTools = { ...(target().conversationTools ?? raw.conversationTools ?? DEFAULT_CONVERSATION_TOOLS), [patch.tool]: patch.enabled };
 				break;
 			case "respond":
 				(hiddenRequestIds ??= new Set()).add(patch.requestId);

@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 import {
 	AGENT_BOT_MODULES,
 	AGENT_BOT_READ_ONLY_MODULES,
-	AGENT_CONVERSATION_MODULES,
 	AGENT_MODULE_FACTORIES,
 	AGENT_OPTIONAL_MODULES,
 	AGENT_PROMPTS,
@@ -14,11 +13,9 @@ import {
 	AGENT_SKILL_DIRS,
 	AGENT_SKILLS,
 	createBotExtensions,
-	createConversationExtensions,
 	createRuntimeExtensions,
 	type OptionalAgentModule,
 	resolveBotManifest,
-	resolveConversationManifest,
 	resolveRuntimeManifest,
 } from "../packages/agent-modules/manifest.ts";
 import { createAgentHostContext } from "../packages/agent-modules/host-context.ts";
@@ -469,7 +466,6 @@ function diffCommandParity(actualCommands: Iterable<string>, documentedCommands:
 describe("agent-modules manifest contracts", () => {
 	it("points every manifest.ts entry at an existing path and keeps expected counts", () => {
 		expect(AGENT_RUNTIME_MODULES).toHaveLength(14);
-		expect(AGENT_CONVERSATION_MODULES).toHaveLength(6);
 		expect(AGENT_BOT_READ_ONLY_MODULES).toHaveLength(8);
 		expect(AGENT_BOT_MODULES).toHaveLength(12);
 		expect(Object.keys(AGENT_OPTIONAL_MODULES)).toEqual(["council"]);
@@ -485,7 +481,6 @@ describe("agent-modules manifest contracts", () => {
 
 		const groups = [
 			["AGENT_RUNTIME_MODULES", AGENT_RUNTIME_MODULES],
-			["AGENT_CONVERSATION_MODULES", AGENT_CONVERSATION_MODULES],
 			["AGENT_BOT_READ_ONLY_MODULES", AGENT_BOT_READ_ONLY_MODULES],
 			["AGENT_BOT_MODULES", AGENT_BOT_MODULES],
 			["AGENT_OPTIONAL_MODULES", optionalEntries],
@@ -505,10 +500,9 @@ describe("agent-modules manifest contracts", () => {
 
 		expect(missing, `Missing paths declared in packages/agent-modules/manifest.ts:\n${missing.join("\n")}`).toEqual([]);
 
-		// Every declared runtime/conversation/bot/optional module entry must have a direct typed factory in AGENT_MODULE_FACTORIES.
+		// Every declared runtime/bot/optional module entry must have a direct typed factory in AGENT_MODULE_FACTORIES.
 		const allDeclaredEntries = new Set<string>([
 			...AGENT_RUNTIME_MODULES,
-			...AGENT_CONVERSATION_MODULES,
 			...AGENT_BOT_READ_ONLY_MODULES,
 			...AGENT_BOT_MODULES,
 			...(Object.values(AGENT_OPTIONAL_MODULES) as readonly OptionalAgentModule[]).map((spec) => spec.entry),
@@ -519,8 +513,6 @@ describe("agent-modules manifest contracts", () => {
 		const host = createAgentHostContext();
 		expect(createRuntimeExtensions(host).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length);
 		expect(createRuntimeExtensions(host, ["council"]).extensions).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
-		expect(createConversationExtensions(host).extensions).toHaveLength(AGENT_CONVERSATION_MODULES.length);
-		expect(createConversationExtensions(host, { browser: true }).extensions).toHaveLength(AGENT_CONVERSATION_MODULES.length + 1);
 		expect(createBotExtensions(host, { permissionMode: "read-only" }).extensions).toHaveLength(AGENT_BOT_READ_ONLY_MODULES.length);
 		expect(createBotExtensions(host, { permissionMode: "propose-only" }).extensions).toHaveLength(AGENT_BOT_MODULES.length);
 	});
@@ -551,38 +543,6 @@ describe("agent-modules manifest contracts", () => {
 		expect(withCouncil.runtimeModules).toHaveLength(AGENT_RUNTIME_MODULES.length + 1);
 		expect(withCouncil.runtimeModules.at(-2)).toBe("./orchestration/council.ts");
 		expect(withCouncil.runtimeModules.at(-1)).toBe("./pika/index.ts");
-	});
-
-	it("keeps pika/index.ts strictly last in AGENT_CONVERSATION_MODULES and resolveConversationManifest()", () => {
-		expect(AGENT_CONVERSATION_MODULES).toEqual([
-			"./magpie-provider/index.ts",
-			"./molt/index.ts",
-			"./language/index.ts",
-			"./spokesman/index.ts",
-			"./session-name/index.ts",
-			"./pika/index.ts",
-		]);
-		const normalized = AGENT_CONVERSATION_MODULES.map(normalizeModuleRelative);
-		expect(normalized.filter((entry) => entry === "pika/index.ts")).toHaveLength(1);
-		expect(normalized.at(-1)).toBe("pika/index.ts");
-
-		const defaults = resolveConversationManifest();
-		expect(defaults.runtimeModules).toEqual([...AGENT_CONVERSATION_MODULES]);
-		expect(defaults.runtimeModules).not.toContain("./agent-browser/index.ts");
-		expect(defaults.runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(defaults.skills).toEqual([]);
-		expect(defaults.prompts).toEqual([]);
-
-		const browserDisabled = resolveConversationManifest({ browser: false, mcp: true, memory: true, web: true });
-		expect(browserDisabled.runtimeModules).toEqual([...AGENT_CONVERSATION_MODULES]);
-		expect(browserDisabled.skills).toEqual([]);
-
-		const browserEnabled = resolveConversationManifest({ browser: true, mcp: false, memory: true, web: false });
-		expect(browserEnabled.runtimeModules).toHaveLength(AGENT_CONVERSATION_MODULES.length + 1);
-		expect(browserEnabled.runtimeModules.at(-2)).toBe("./agent-browser/index.ts");
-		expect(browserEnabled.runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(browserEnabled.skills).toEqual(["./agent-browser/skills"]);
-		expect(browserEnabled.prompts).toEqual([]);
 	});
 
 	it("keeps pika/index.ts strictly last in AGENT_BOT_MODULES and resolveBotManifest()", () => {

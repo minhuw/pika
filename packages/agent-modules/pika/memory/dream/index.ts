@@ -2,7 +2,7 @@ import { type ExtensionAPI, type ExtensionContext, getAgentDir, type ModelRuntim
 import { type AgentHostContext, createAgentHostContext } from "../../../host-context.ts";
 import { checkDaemonAccess, loadMemorySettings, type MemorySettings } from "../../config.ts";
 import { resolveRepository } from "../../repository.ts";
-import { completeSubcommand, cwdOf, errorText, isChildLink, isConversation, isTopLevelMode, omitUndefined, plural, raceTimeout, unrefTimer } from "../../util.ts";
+import { completeSubcommand, cwdOf, errorText, isChildLink, isTopLevelMode, omitUndefined, plural, raceTimeout, unrefTimer } from "../../util.ts";
 import { MemoryServerError } from "../client.ts";
 import { DREAM_ENTRY, type DreamRecord } from "../entries.ts";
 import type { MemoryView } from "../format.ts";
@@ -24,7 +24,6 @@ const RELEASE_WAIT_MS = 5_000;
 const STATUS_KEY = "pika-memory";
 const USAGE = "Usage: /memory [status|dream|stop|log]";
 const SUBCOMMANDS = ["status", "dream", "stop", "log"];
-const CONVERSATION_NO_DREAM = "conversation sessions do not have project memory to dream over";
 const NOT_DUE_REASON = new Map<unknown, string>([
 	["cooldown", "the last dream finished less than 4 hours ago"],
 	["quota", "3 automatic dreams ran today already"],
@@ -96,7 +95,6 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 
 	function arm(ctx: ExtensionContext): void {
 		cancelIdle();
-		if (isConversation(host)) return;
 		const settings = loadMemorySettings(host);
 		if (!settings.autoDream) return;
 		waiting = true;
@@ -113,7 +111,7 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 		if (!waiting) return;
 		waiting = false;
 		try {
-			if (isConversation(host) || !ctx.isIdle() || ctx.hasPendingMessages() || uiDepth > 0) return;
+			if (!ctx.isIdle() || ctx.hasPendingMessages() || uiDepth > 0) return;
 			if (!isTopLevel(ctx) || !loadMemorySettings(host).autoDream || !ctx.sessionManager.getSessionFile() || accessProblem(host, cwdOf(ctx))) return;
 		} catch { return; }
 		void begin(ctx, "auto").catch(() => {});
@@ -140,7 +138,6 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 	}
 
 	async function begin(ctx: ExtensionContext, mode: DreamMode): Promise<{ run?: DreamRun; text: string }> {
-		if (isConversation(host)) return { text: CONVERSATION_NO_DREAM };
 		const state = shared(host);
 		if (state.running?.ended) return { text: "the last dream is still waiting for its commit's answer" };
 		if (state.running || state.starting) return { text: "a dream is already running in this pi process; /memory stop stops it" };
@@ -160,7 +157,7 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 			let why = cancelled();
 			if (why) return { text: why };
 			if (!repository.project && !repository.repository) return { text: `${cwd} is not in a git repository pika can name, so it has no project memory to dream over` };
-			const scopeParams = scopeParamsFromRepo(repository, false);
+			const scopeParams = scopeParamsFromRepo(repository);
 			const parentSessionId = ctx.sessionManager.getSessionId();
 			const parentSessionFile = ctx.sessionManager.getSessionFile();
 			let grant: Grant;
@@ -219,7 +216,7 @@ export default function dreamExtension(pi: ExtensionAPI, host: AgentHostContext 
 	function statusText(ctx: ExtensionContext): string {
 		const settings = loadMemorySettings(host);
 		const { model, note } = pickModel(ctx, settings);
-		const problem = isConversation(host) ? CONVERSATION_NO_DREAM : accessProblem(host, cwdOf(ctx));
+		const problem = accessProblem(host, cwdOf(ctx));
 		return [
 			`Dreams: automatic dreams ${settings.autoDream ? "on" : "off"} (memory.autoDream), after ${plural(settings.dreamIdleMinutes, "idle minute")} (memory.dreamIdleMinutes).`,
 			note ? `Dream model: ${note}.` : `Dream model: ${model ? `${model.provider}/${model.id}` : "none"} (memory.dreamModel).`,

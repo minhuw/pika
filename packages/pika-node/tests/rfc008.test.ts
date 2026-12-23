@@ -23,7 +23,6 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -42,11 +41,8 @@ import {
 	type OrchestrationStateSnapshot,
 } from "@pika/protocol/protocol";
 import {
-	computeConversationAllowedTools,
 	computeTotalActiveDescendants,
-	CONVERSATION_EXCLUDED_BUILTIN_TOOLS,
 	dispatchHostStopTask,
-	resolveConversationModulePaths,
 } from "../src/agent-host.ts";
 import type { Daemon } from "../src/daemon.ts";
 import { Link } from "../src/link.ts";
@@ -159,99 +155,6 @@ function runGit(cwd: string, args: string[]): void {
 	});
 }
 
-async function readRequestBody(req: IncomingMessage): Promise<string> {
-	const chunks: Buffer[] = [];
-	for await (const chunk of req) {
-		chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-	}
-	return Buffer.concat(chunks).toString("utf8");
-}
-
-/** Starts a loopback HTTP server and registers automatic cleanup. */
-async function startHttpServer(handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void): Promise<{
-	server: Server;
-	url: string;
-	port: number;
-}> {
-	const server = createServer((req, res) => {
-		void Promise.resolve(handler(req, res)).catch((err) => {
-			if (!res.headersSent) {
-				res.writeHead(500, { "content-type": "application/json" });
-				res.end(JSON.stringify({ error: String(err) }));
-			}
-		});
-	});
-	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-	const port = (server.address() as AddressInfo).port;
-	activeServers.push({
-		close: () =>
-			new Promise<void>((resolve) => {
-				server.close(() => resolve());
-			}),
-	});
-	return { server, url: `http://127.0.0.1:${port}`, port };
-}
-
-/** Minimal Streamable HTTP MCP JSON-RPC handler for real `createMcpExtension` tests. */
-function makeMcpHttpHandler(options: {
-	serverName: string;
-	tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-	onCall: (name: string, args: Record<string, unknown>) => string;
-	onRequest?: (method: string, path: string) => void;
-}) {
-	return async (req: IncomingMessage, res: ServerResponse) => {
-		const urlPath = req.url ?? "/";
-		if (req.method === "GET" && urlPath.startsWith("/v1/models")) {
-			res.writeHead(200, { "content-type": "application/json" });
-			res.end(JSON.stringify({ data: [{ id: "m1" }] }));
-			return;
-		}
-		if (req.method === "DELETE") {
-			res.writeHead(200);
-			res.end();
-			return;
-		}
-		if (req.method !== "POST") {
-			res.writeHead(405);
-			res.end();
-			return;
-		}
-		const body = await readRequestBody(req);
-		let rpc: { id?: string | number | null; method?: string; params?: Record<string, unknown> } = {};
-		try {
-			rpc = JSON.parse(body) as typeof rpc;
-		} catch {
-			res.writeHead(400);
-			res.end();
-			return;
-		}
-		options.onRequest?.(rpc.method ?? "", urlPath);
-
-		if (rpc.method === "notifications/initialized" || rpc.id === undefined) {
-			res.writeHead(202);
-			res.end();
-			return;
-		}
-
-		let result: unknown = {};
-		if (rpc.method === "initialize") {
-			result = {
-				protocolVersion: "2025-03-26",
-				capabilities: { tools: {} },
-				serverInfo: { name: options.serverName, version: "1.0.0" },
-			};
-		} else if (rpc.method === "tools/list") {
-			result = { tools: options.tools };
-		} else if (rpc.method === "tools/call") {
-			const params = (rpc.params ?? {}) as { name?: string; arguments?: Record<string, unknown> };
-			const text = options.onCall(params.name ?? "", params.arguments ?? {});
-			result = { content: [{ type: "text", text }], isError: false };
-		}
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
-	};
-}
-
 /** Sends a prompt to a real `agent-host` worker and returns the assistant's text reply. */
 async function promptAndCollectReply(
 	client: InnerClient,
@@ -259,7 +162,6 @@ async function promptAndCollectReply(
 	message: string,
 	timeoutMs = 25_000,
 ): Promise<string> {
-	// Ensure client is attached so `agent.event` frames are delivered to `client.inbox`
 	await client.request("agent.attach", { agentId });
 	const beforeCount = client.inbox.messages.length;
 	const waitDone = client.inbox.next(
@@ -285,7 +187,6 @@ async function promptAndCollectReply(
 			.map((b) => b.text)
 			.join("");
 	};
-	// Extract the last assistant message text from entry_appended / message_update / message_end / agent_end events
 	let lastText = "";
 	let streamedText = "";
 	for (const m of slice) {
@@ -315,8 +216,8 @@ async function promptAndCollectReply(
 	return lastText || streamedText;
 }
 
-describe("RFC-008: Persistence, sessionIndex, and conversation capability", () => {
-	it("advertises conversation capability, separates conversations.json from agents.json, and resolves S0->S1->S2->S3 resume to original agentId", async () => {
+describe("RFC-008: Persistence, sessionIndex, and retired local conversation guard", () => {
+	it("persists coding agents in node.sqlite, resolves S0->S1->S2->S3 resume to original agentId, and cleanly rejects retired local conversations", async () => {
 		const env = createEnv({ nodeId: "node-persist-1" });
 		const { client, welcome } = env.connect("admin");
 
@@ -324,41 +225,31 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 		expect(Array.isArray(welcome.capabilities)).toBe(true);
 		expect(welcome.capabilities as string[]).toContain("agent");
 
-		// 2. Spawn 1 coding Agent and 1 Conversation
+		// 2. Spawn 1 coding Agent; retired local conversation spawn & updateTools fail cleanly with `unsupported`
 		const { agent: coding } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
 			profile: { kind: "coding", cwd: env.workspace.dir },
 			name: "Coding Root",
 		});
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
+		expect(coding.kind).toBe("agent");
+		expect(coding.projectKey).toMatch(/^local:node-persist-1:[0-9a-f]{16}$/);
+
+		const convErr = await client.requestError("agent.spawn", {
 			profile: { kind: "conversation" },
 			name: "General Chat",
 		});
+		expect(convErr.code).toBe("unsupported");
 
-		expect(coding.kind).toBe("agent");
-		expect(coding.projectKey).toMatch(/^local:node-persist-1:[0-9a-f]{16}$/);
-		expect(conv.kind).toBe("conversation");
-		expect(conv.projectKey).toBeUndefined();
-		expect(conv.projectName).toBeUndefined();
-		expect(conv.projectRoot).toBeUndefined();
-		expect(conv.workspaceId).toBeUndefined();
-		expect(conv.conversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: false,
+		const updateToolsErr = await client.requestError("conversation.updateTools", {
+			agentId: coding.agentId,
+			conversationTools: { browser: false, mcp: false, memory: true, web: false },
 		});
+		expect(updateToolsErr.code).toBe("unsupported");
 
-		// 3. Unified node.sqlite `sessions` table persists coding Agent (`kind='agent'`) and Conversation (`kind='conversation'`) cleanly
+		// 3. Unified node.sqlite `sessions` table persists coding Agent (`kind='agent'`) cleanly
 		const sessionRows = readSessionRows(env.home);
 		const agentsDisk = sessionRows.filter((r) => r.kind === "agent");
-		const convsDisk = sessionRows.filter((r) => r.kind === "conversation");
 		expect(agentsDisk.map((a) => a.agent_id)).toEqual([coding.agentId]);
 		expect(agentsDisk[0]?.kind).toBe("agent");
-		expect(convsDisk.map((c) => c.agent_id)).toEqual([conv.agentId]);
-		expect(convsDisk[0]?.kind).toBe("conversation");
-		expect(convsDisk[0]?.project_key).toBeNull();
-		// Conversation session JSONL lives under $PIKA_NODE_HOME/conversations/<sessionId>/
-		expect(String(convsDisk[0]?.session_file)).toContain(env.home.conversationsDir);
 		expect(String(agentsDisk[0]?.session_file)).toContain(env.home.agentSessions);
 
 		// 4. Assign Workspace ID via authoritative workspace.sync and persist
@@ -387,31 +278,11 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 			);
 		}
 
-		// Also rotate Conversation C0 -> C1
-		const c0 = conv.sessionId;
-		const c1 = `conv-c1-${Date.now()}`;
-		await client.request("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "prompt", message: `ROTATE_SESSION ${c1}` },
-		});
-		await until(
-			async () => {
-				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-				return agents.find((a) => a.agentId === conv.agentId)?.sessionId === c1;
-			},
-			5_000,
-			`conversation rotation to ${c1}`,
-		);
-
-		// Verify durable node.sqlite `session_index` table maps all S0..S3 and C0..C1
+		// Verify durable node.sqlite `session_index` table maps all S0..S3
 		const indexDisk = readSessionIndexRows(env.home);
 		for (const sid of [s0, s1, s2, s3]) {
 			expect(indexDisk[sid]?.agentId).toBe(coding.agentId);
 			expect(indexDisk[sid]?.kind).toBe("agent");
-		}
-		for (const sid of [c0, c1]) {
-			expect(indexDisk[sid]?.agentId).toBe(conv.agentId);
-			expect(indexDisk[sid]?.kind).toBe("conversation");
 		}
 		const codingAfterRot = readSessionRows(env.home).find((r) => r.agent_id === coding.agentId);
 		expect(JSON.parse(String(codingAfterRot?.session_ids_json))).toEqual([s0, s1, s2, s3]);
@@ -429,20 +300,49 @@ describe("RFC-008: Persistence, sessionIndex, and conversation capability", () =
 		const catalogAfterResume = env.daemon.agents.catalogRecords().find((r) => r.agentId === coding.agentId);
 		expect(catalogAfterResume?.sessionIds).toEqual([s0, s1, s2, s3]);
 
-		// Resuming Conversation C0 resolves original Conversation agentId & conversationTools
-		const resumedConv = await client2.request<{ agent: AgentInfo }>("agent.resume", { sessionId: c0 });
-		expect(resumedConv.agent.agentId).toBe(conv.agentId);
-		expect(resumedConv.agent.kind).toBe("conversation");
-		expect(resumedConv.agent.conversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: false,
-		});
-
 		// No duplicate agents were allocated!
 		const finalCatalog = await client2.request<{ agents: AgentInfo[] }>("agent.list", {});
-		expect(finalCatalog.agents.map((a) => a.agentId).sort()).toEqual([coding.agentId, conv.agentId].sort());
+		expect(finalCatalog.agents.map((a) => a.agentId)).toEqual([coding.agentId]);
+	});
+
+	it("skips legacy local conversation SQLite rows on load, refuses legacy resume cleanly, and still deletes archived files on delete", async () => {
+		const home = tempHome();
+		const legacyConvDir = join(home.conversationsDir, "sess_legacy_conv_1");
+		mkdirSync(legacyConvDir, { recursive: true });
+		const legacyFile = join(legacyConvDir, "sess_legacy_conv_1.jsonl");
+		writeFileSync(
+			legacyFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "sess_legacy_conv_1", timestamp: "2026-12-20T00:00:00.000Z", cwd: legacyConvDir })}\n`,
+		);
+		seedSessionRows(home, [
+			{
+				agentId: "c_legacy_1",
+				sessionId: "sess_legacy_conv_1",
+				rootSessionId: "sess_legacy_conv_1",
+				kind: "conversation",
+				cwd: legacyConvDir,
+				realCwd: legacyConvDir,
+				sessionFile: legacyFile,
+				runState: "hibernated",
+			},
+		]);
+		const env = createEnv({ home, nodeId: "node-legacy-conv-skip" });
+		const { client } = env.connect("admin");
+
+		const listed = await client.request<{ agents: AgentInfo[] }>("agent.list", { includeArchived: true });
+		expect(listed.agents).toEqual([]);
+		expect(existsSync(legacyFile)).toBe(true);
+
+		const resumeErr = await client.requestError("agent.resume", { sessionId: "sess_legacy_conv_1" });
+		expect(resumeErr.code).toBe("unsupported");
+
+		const deleted = await client.request<{ deleted: boolean; deletedFiles: number }>("agent.delete", {
+			sessionId: "sess_legacy_conv_1",
+		});
+		expect(deleted.deleted).toBe(true);
+		expect(deleted.deletedFiles).toBe(1);
+		expect(existsSync(legacyFile)).toBe(false);
+		expect(readSessionRows(home).some((r) => r.agent_id === "c_legacy_1")).toBe(false);
 	});
 });
 
@@ -523,355 +423,6 @@ describe("RFC-008: Canonical projectKey derivation, empty-dir spawn, and remote 
 		expect(listed.agents.find((a) => a.agentId === agentA.agentId)?.projectKey).toBe("repo:https://github.com/client-a/api");
 		expect(listed.agents.find((a) => a.agentId === agentB.agentId)?.projectKey).toBe(agentB.projectKey);
 	});
-});
-
-describe("RFC-008: Real headless agent-host Conversation allowlist, MCP scoping, and updateTools", () => {
-	it("enforces pure Conversation tool allowlist helper invariants", () => {
-		const { extensionPaths: modulesOff, skillPaths: skillsOff } = resolveConversationModulePaths({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: false,
-		});
-		expect(modulesOff.at(-1)).toMatch(/\/pika\/index\.ts$/);
-		expect(modulesOff.some((p) => p.includes("agent-browser"))).toBe(false);
-		expect(skillsOff.some((p) => p.includes("agent-browser"))).toBe(false);
-
-		const { extensionPaths: modulesOn, skillPaths: skillsOn } = resolveConversationModulePaths({
-			browser: true,
-			mcp: false,
-			memory: true,
-			web: false,
-		});
-		expect(modulesOn.at(-1)).toMatch(/\/pika\/index\.ts$/);
-		expect(modulesOn.some((p) => p.includes("agent-browser"))).toBe(true);
-		expect(skillsOn.some((p) => p.includes("agent-browser"))).toBe(true);
-
-		const allTools: Array<{ name: string; exposure?: string }> = [
-			...CONVERSATION_EXCLUDED_BUILTIN_TOOLS.map((name) => ({ name })),
-			{ name: "memory_read" },
-			{ name: "memory_save" },
-			{ name: "recall_sessions" },
-			{ name: "agent_browser" },
-			{ name: "mcp__magpie_web_search__web_search", exposure: "direct" },
-			{ name: "mcp__magpie_web_search__web_fetch", exposure: "direct" },
-			{ name: "mcp__user_calc__secret_calc", exposure: "direct" },
-			{ name: "mcp__user_deferred__lazy_op", exposure: "deferred" },
-			{ name: "tool_search" },
-			{ name: "codemode" },
-		];
-		expect(computeConversationAllowedTools(allTools, { browser: false, mcp: false, memory: true, web: false })).toEqual([
-			"memory_read",
-			"memory_save",
-			"recall_sessions",
-		]);
-		expect(computeConversationAllowedTools(allTools, { browser: false, mcp: false, memory: true, web: true })).toEqual([
-			"memory_read",
-			"memory_save",
-			"recall_sessions",
-			"mcp__magpie_web_search__web_search",
-			"mcp__magpie_web_search__web_fetch",
-		]);
-		expect(computeConversationAllowedTools(allTools, { browser: false, mcp: true, memory: false, web: false })).toEqual([
-			"mcp__user_calc__secret_calc",
-			"tool_search",
-		]);
-		expect(computeConversationAllowedTools(allTools, { browser: true, mcp: false, memory: false, web: false })).toEqual([
-			"agent_browser",
-		]);
-	});
-
-	it("runs real headless agent-host Conversations proving memory-only, web-only MCP, user-only MCP, updateTools, and persistence across hibernation & restart", async () => {
-		const memoryRequests: Array<{ method: string; url: string }> = [];
-		const memoryServer = await startHttpServer(async (req, res) => {
-			const url = req.url ?? "/";
-			memoryRequests.push({ method: req.method ?? "GET", url });
-			if (req.method === "GET" && url.startsWith("/api/node/agent/memory")) {
-				res.writeHead(200, { "content-type": "application/json" });
-				res.end(
-					JSON.stringify({
-						index: "[n1] Prefers Rust — Language preference",
-						archivalCount: 0,
-						scopes: [{ kind: "user", label: "user" }],
-						notes: [
-							{
-								id: "n1",
-								scope: { kind: "user", label: "user" },
-								category: "user",
-								tier: "pinned",
-								title: "Prefers Rust",
-								hook: "Language preference",
-								body: "User prefers concise Rust code over verbose boilerplate.",
-								revision: 1,
-								createdAt: "2026-01-01T00:00:00Z",
-								updatedAt: "2026-01-01T00:00:00Z",
-							},
-						],
-					}),
-				);
-				return;
-			}
-			// Accept trajectory / memory/used / other pika agent API writes cleanly
-			await readRequestBody(req);
-			res.writeHead(200, { "content-type": "application/json" });
-			res.end(JSON.stringify({ ok: true }));
-		});
-
-		let magpieRequests = 0;
-		const magpieServer = await startHttpServer(
-			makeMcpHttpHandler({
-				serverName: "magpie-web-search",
-				tools: [
-					{
-						name: "web_search",
-						description: "Search the web via Magpie",
-						inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
-					},
-					{
-						name: "web_fetch",
-						description: "Fetch a URL via Magpie",
-						inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] },
-					},
-				],
-				onRequest: () => {
-					magpieRequests++;
-				},
-				onCall: (name, args) => `magpie-${name}-hit:${String(args.query ?? args.url ?? "")}`,
-			}),
-		);
-
-		let userMcpRequests = 0;
-		const userMcpServer = await startHttpServer(
-			makeMcpHttpHandler({
-				serverName: "user-calc",
-				tools: [
-					{
-						name: "secret_calc",
-						description: "User private MCP calculator",
-						inputSchema: { type: "object", properties: { x: { type: "number" } } },
-					},
-				],
-				onRequest: () => {
-					userMcpRequests++;
-				},
-				onCall: (_name, args) => `user-mcp-result:${Number(args.x ?? 0) * 2}`,
-			}),
-		);
-
-		const env = createEnv({
-			workerPath: REAL_WORKER,
-			injectFauxProvider: true,
-			skipAgentModules: false,
-			idleHibernateMs: 60_000,
-			serverUrl: memoryServer.url,
-			serverToken: `pkn_${"b".repeat(43)}`,
-		});
-
-		// Configure Magpie auth (for `magpie-web-search`) AND a separate user MCP server in `$PIKA_NODE_HOME/agent/`
-		mkdirSync(env.home.agentDir, { recursive: true });
-		writeFileSync(
-			join(env.home.agentDir, "auth.json"),
-			JSON.stringify({
-				magpie: {
-					type: "api_key",
-					key: "magpie-test-key",
-					env: { MAGPIE_BASE_URL: magpieServer.url },
-				},
-			}),
-		);
-		writeFileSync(
-			join(env.home.agentDir, "mcp.json"),
-			JSON.stringify({
-				mcpServers: {
-					user_calc: {
-						url: `${userMcpServer.url}/mcp`,
-						exposure: "direct",
-					},
-				},
-			}),
-		);
-
-		const { client } = env.connect("admin");
-
-		// 1. Default Conversation: memory=true, web=false, mcp=false, browser=false
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			profile: { kind: "conversation" },
-			name: "Real Conversation",
-		});
-		expect(conv.kind).toBe("conversation");
-		expect(conv.conversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: false,
-		});
-
-		const list1 = JSON.parse(await promptAndCollectReply(client, conv.agentId, "__FAUX_LIST_TOOLS__")) as {
-			tools: string[];
-		};
-		expect(list1.tools).toContain("memory_read");
-		expect(list1.tools).toContain("memory_save");
-		for (const forbidden of [
-			...CONVERSATION_EXCLUDED_BUILTIN_TOOLS,
-			"agent_browser",
-			"mcp__magpie_web_search__web_search",
-			"mcp__magpie_web_search__web_fetch",
-			"mcp__user_calc__secret_calc",
-			"codemode",
-			"tool_search",
-		]) {
-			expect(list1.tools).not.toContain(forbidden);
-		}
-		// Calling memory_read works end-to-end against mock memory server (user scope only)
-		const memRead = JSON.parse(
-			await promptAndCollectReply(client, conv.agentId, '__FAUX_CALL_TOOL__ memory_read {"scope":"user"}'),
-		) as { toolName: string; isError: boolean; text: string };
-		expect(memRead.toolName).toBe("memory_read");
-		expect(memRead.isError).toBe(false);
-		expect(memRead.text).toContain("Prefers Rust");
-
-		// Project scope memory call is refused in Conversation mode
-		const memProject = JSON.parse(
-			await promptAndCollectReply(client, conv.agentId, '__FAUX_CALL_TOOL__ memory_read {"scope":"project"}'),
-		) as { toolName: string; isError: boolean; text: string };
-		expect(memProject.isError).toBe(true);
-		expect(memProject.text.toLowerCase()).toContain("user");
-
-		// Neither MCP server was touched while web=false, mcp=false
-		expect(userMcpRequests).toBe(0);
-		expect(magpieRequests).toBe(0);
-
-		// 2. Toggle web=true, mcp=false -> Magpie web_search/web_fetch allowed, user MCP + coding tools excluded
-		const updatedWeb = await client.request<{ agent: AgentInfo }>("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, mcp: false, memory: true, web: true },
-		});
-		expect(updatedWeb.agent.conversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: true,
-		});
-
-		const list2 = JSON.parse(await promptAndCollectReply(client, conv.agentId, "__FAUX_LIST_TOOLS__")) as {
-			tools: string[];
-		};
-		expect(list2.tools).toContain("mcp__magpie_web_search__web_search");
-		expect(list2.tools).toContain("mcp__magpie_web_search__web_fetch");
-		expect(list2.tools).toContain("memory_read");
-		for (const forbidden of [
-			...CONVERSATION_EXCLUDED_BUILTIN_TOOLS,
-			"mcp__user_calc__secret_calc",
-			"codemode",
-			"tool_search",
-			"agent_browser",
-		]) {
-			expect(list2.tools).not.toContain(forbidden);
-		}
-		const webCall = JSON.parse(
-			await promptAndCollectReply(
-				client,
-				conv.agentId,
-				'__FAUX_CALL_TOOL__ mcp__magpie_web_search__web_search {"query":"rfc008"}',
-			),
-		) as { toolName: string; isError: boolean; text: string };
-		expect(webCall.isError).toBe(false);
-		expect(webCall.text).toContain("magpie-web_search-hit:rfc008");
-		// User MCP server STILL never touched when mcp=false!
-		expect(userMcpRequests).toBe(0);
-		expect(magpieRequests).toBeGreaterThan(0);
-
-		// 3. Toggle mcp=true, web=false, memory=false -> User MCP allowed, Magpie web_search + memory + coding excluded
-		const updatedMcp = await client.request<{ agent: AgentInfo }>("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, memory: false, web: false, mcp: true },
-		});
-		expect(updatedMcp.agent.conversationTools).toEqual({
-			browser: false,
-			mcp: true,
-			memory: false,
-			web: false,
-		});
-
-		const list3 = JSON.parse(await promptAndCollectReply(client, conv.agentId, "__FAUX_LIST_TOOLS__")) as {
-			tools: string[];
-		};
-		expect(list3.tools).toContain("mcp__user_calc__secret_calc");
-		for (const forbidden of [
-			...CONVERSATION_EXCLUDED_BUILTIN_TOOLS,
-			"mcp__magpie_web_search__web_search",
-			"mcp__magpie_web_search__web_fetch",
-			"memory_read",
-			"memory_save",
-			"codemode",
-			"agent_browser",
-		]) {
-			expect(list3.tools).not.toContain(forbidden);
-		}
-		const mcpCall = JSON.parse(
-			await promptAndCollectReply(client, conv.agentId, '__FAUX_CALL_TOOL__ mcp__user_calc__secret_calc {"x":21}'),
-		) as { toolName: string; isError: boolean; text: string };
-		expect(mcpCall.isError).toBe(false);
-		expect(mcpCall.text).toContain("user-mcp-result:42");
-		expect(userMcpRequests).toBeGreaterThan(0);
-
-		// 4. Toggle back to { memory: true, web: true, mcp: false } and verify persistence across hibernation & full restart
-		await client.request("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, memory: true, web: true, mcp: false },
-		});
-		// Verify node.sqlite persisted exact flags
-		const savedConvRow = readSessionRows(env.home).find((c) => c.agent_id === conv.agentId);
-		expect(JSON.parse(String(savedConvRow?.conversation_tools_json))).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: true,
-		});
-
-		// Restart with a short idleHibernateMs to verify BOTH cold restart AND idle hibernation re-hydration
-		await env.daemon.shutdown();
-		env.restart({ idleHibernateMs: 500 });
-		const { client: client2 } = env.connect("admin");
-
-		// Cold restart catalog preserves conversationTools
-		const listedAfterRestart = await client2.request<{ agents: AgentInfo[] }>("agent.list", {});
-		const restartedConv = listedAfterRestart.agents.find((a) => a.agentId === conv.agentId);
-		expect(restartedConv?.kind).toBe("conversation");
-		expect(restartedConv?.runState).toBe("hibernated");
-		expect(restartedConv?.conversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: true,
-		});
-
-		// Re-hydrate after cold restart and verify exact active tools
-		const listAfterRestart = JSON.parse(await promptAndCollectReply(client2, conv.agentId, "__FAUX_LIST_TOOLS__")) as {
-			tools: string[];
-		};
-		expect(listAfterRestart.tools).toContain("memory_read");
-		expect(listAfterRestart.tools).toContain("mcp__magpie_web_search__web_search");
-		expect(listAfterRestart.tools).not.toContain("mcp__user_calc__secret_calc");
-		expect(listAfterRestart.tools).not.toContain("bash");
-
-		// Wait for idle hibernation -> then re-hydrate again and verify allowlist still holds
-		await until(
-			async () => {
-				const { agents } = await client2.request<{ agents: AgentInfo[] }>("agent.list", {});
-				return agents.find((a) => a.agentId === conv.agentId)?.runState === "hibernated";
-			},
-			10_000,
-			"conversation idle hibernation",
-		);
-		const listAfterHibernate = JSON.parse(
-			await promptAndCollectReply(client2, conv.agentId, "__FAUX_LIST_TOOLS__"),
-		) as { tools: string[] };
-		expect(listAfterHibernate.tools).toContain("memory_read");
-		expect(listAfterHibernate.tools).toContain("mcp__magpie_web_search__web_search");
-		expect(listAfterHibernate.tools).not.toContain("mcp__user_calc__secret_calc");
-		expect(listAfterHibernate.tools).not.toContain("bash");
-	}, 90_000);
 });
 
 describe("RFC-008: Descendant-aware hibernation & capacity eviction", () => {
@@ -1505,21 +1056,15 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		await until(() => relay.online && received.some((f) => f.type === "agent.sync"), 5_000, "initial agent.sync");
 		expect(received.find((f) => f.type === "agent.sync")).toMatchObject({ type: "agent.sync", pruneMissing: true });
 
-		// 1. Spawn coding Agent + Conversation -> agent.upsert emitted for both; session.upsert excludes Conversation
+		// 1. Spawn coding Agent -> agent.upsert emitted with projectKey & sessionIds
 		const projDir = join(workspace.dir, "relay-proj");
 		mkdirSync(projDir, { recursive: true });
 		const { agent: coding } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
 			profile: { kind: "coding", cwd: projDir },
 			name: "Relay Coder",
 		});
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			profile: { kind: "conversation" },
-			name: "Relay Conv",
-		});
 		await until(
-			() =>
-				received.some((f) => f.type === "agent.upsert" && f.agentId === coding.agentId) &&
-				received.some((f) => f.type === "agent.upsert" && f.agentId === conv.agentId),
+			() => received.some((f) => f.type === "agent.upsert" && f.agentId === coding.agentId),
 			5_000,
 			"agent.upsert on spawn",
 		);
@@ -1527,10 +1072,6 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		expect(upsertCoding.kind).toBe("agent");
 		expect(upsertCoding.projectKey).toMatch(/^local:node-relay-1:[0-9a-f]{16}$/);
 		expect(upsertCoding.sessionIds).toEqual([coding.sessionId]);
-
-		const upsertConv = received.find((f) => f.type === "agent.upsert" && f.agentId === conv.agentId)!;
-		expect(upsertConv.kind).toBe("conversation");
-		expect(upsertConv.projectKey).toBeUndefined();
 
 		// 2. Session rotation emits agent.upsert with full sessionIds[]
 		const rotId = `rel-rot-${Date.now()}`;
@@ -1639,7 +1180,7 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		const sentRooms = ((sentUpsert.sessions as Array<{ rooms?: string[] }>)[0]?.rooms ?? []);
 		expect(sentRooms).toEqual(["#ops"]);
 
-		// 7. Reconnect emits full agent.sync (and session.upsert excludes Conversations)
+		// 7. Reconnect emits full agent.sync
 		const syncCountBefore = received.filter((f) => f.type === "agent.sync").length;
 		wsConn.close(1012, "server restart");
 		await until(
@@ -1650,16 +1191,11 @@ describe("RFC-008: Relay v2 agent.upsert / agent.sync / agent.remove / workspace
 		const lastSync = [...received].reverse().find((f) => f.type === "agent.sync")!;
 		const syncedAgents = lastSync.agents as Array<{ agentId: string; kind: string; sessionIds: string[] }>;
 		expect(syncedAgents.find((a) => a.agentId === coding.agentId)?.sessionIds).toEqual([coding.sessionId, rotId]);
-		expect(syncedAgents.find((a) => a.agentId === conv.agentId)?.kind).toBe("conversation");
-
-		const lastSessionUpsert = [...received].reverse().find((f) => f.type === "session.upsert")!;
-		const upsertedSessions = lastSessionUpsert.sessions as Array<{ sessionId: string }>;
-		expect(upsertedSessions.some((s) => s.sessionId === conv.sessionId)).toBe(false);
 
 		// 8. agent.delete emits agent.remove
-		await client.request("agent.delete", { sessionId: conv.sessionId });
+		await client.request("agent.delete", { sessionId: coding.sessionId });
 		await until(
-			() => received.some((f) => f.type === "agent.remove" && f.agentId === conv.agentId),
+			() => received.some((f) => f.type === "agent.remove" && f.agentId === coding.agentId),
 			5_000,
 			"agent.remove on delete",
 		);
@@ -1763,127 +1299,6 @@ describe("RFC-008: Review regressions (offline/online projectKey, deferred busy 
 		expect(resumed.agent.agentId).toBe("alegacy000000001");
 		expect(resumed.agent.projectKey).toBe(expectedRealLocalKey);
 		expect(readSessionRows(home).find((a) => a.agent_id === "alegacy000000001")?.project_key).toBe(expectedRealLocalKey);
-	});
-
-	it("defers conversation.updateTools recycle while worker is busy, cancels if toggled back, and broadcasts agent.status on busy_queued", async () => {
-		let lowRam = false;
-		const env = createEnv({
-			maxHostWorkers: 4,
-			memoryProvider: () => ({
-				free: lowRam ? 50 * 1024 * 1024 : 4 * 1024 * 1024 * 1024,
-				total: 16 * 1024 * 1024 * 1024,
-			}),
-		});
-		const { client } = env.connect("admin");
-
-		const { agent: conv } = await client.request<{ agent: AgentInfo }>("agent.spawn", {
-			profile: { kind: "conversation" },
-			name: "Deferred Recycle Conv",
-		});
-		const initialPid = conv.pid;
-		expect(initialPid).toBeTypeOf("number");
-
-		// 1. Put worker in busy `running` state and toggle `web: true` -> MUST NOT recycle mid-turn
-		await client.request("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "prompt", message: "STAY_RUNNING" },
-		});
-		await until(
-			async () => {
-				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-				return agents.find((a) => a.agentId === conv.agentId)?.runState === "running";
-			},
-			5_000,
-			"conv running",
-		);
-
-		const busyUpdate = await client.request<{ agent: AgentInfo }>("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, mcp: false, memory: true, web: true },
-		});
-		expect(busyUpdate.agent.conversationTools?.web).toBe(true);
-		expect(busyUpdate.agent.pid).toBe(initialPid);
-
-		// 2. Abort busy turn -> returns to idle -> deferred recycle AUTOMATICALLY recycles worker to a new PID with `web: true`
-		await client.request("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "abort" },
-		});
-		await until(
-			async () => {
-				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-				const info = agents.find((a) => a.agentId === conv.agentId);
-				return info?.runState === "idle" && typeof info.pid === "number" && info.pid !== initialPid;
-			},
-			5_000,
-			"deferred recycle to new PID after settle",
-		);
-		const afterRecycleList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-		const recycledPid = afterRecycleList.agents.find((a) => a.agentId === conv.agentId)!.pid!;
-		expect(recycledPid).not.toBe(initialPid);
-
-		const stateReply = await client.request<{ response: { data?: Record<string, unknown> } }>("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
-		});
-		expect(stateReply.response.data?.hostConfigConversationTools).toEqual({
-			browser: false,
-			mcp: false,
-			memory: true,
-			web: true,
-		});
-
-		// 3. Toggle `mcp: true` then back to `mcp: false` while busy -> clears pendingRecycle so settle does NOT recycle
-		await client.request("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "prompt", message: "STAY_RUNNING" },
-		});
-		await until(
-			async () => {
-				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-				return agents.find((a) => a.agentId === conv.agentId)?.runState === "running";
-			},
-			5_000,
-			"conv running again",
-		);
-		await client.request("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, mcp: true, memory: true, web: true },
-		});
-		await client.request("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: false, mcp: false, memory: true, web: true },
-		});
-		await client.request("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "abort" },
-		});
-		await until(
-			async () => {
-				const { agents } = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-				return agents.find((a) => a.agentId === conv.agentId)?.runState === "idle";
-			},
-			5_000,
-			"conv idle without recycle",
-		);
-		await new Promise((r) => setTimeout(r, 150));
-		const noRecycleList = await client.request<{ agents: AgentInfo[] }>("agent.list", {});
-		expect(noRecycleList.agents.find((a) => a.agentId === conv.agentId)?.pid).toBe(recycledPid);
-
-		// 4. Low-RAM pressure during idle recycle throws busy_queued yet STILL broadcasts updated agent.status
-		lowRam = true;
-		const beforeIdx = client.inbox.messages.length;
-		const err = await client.requestError("conversation.updateTools", {
-			agentId: conv.agentId,
-			conversationTools: { browser: true, mcp: false, memory: true, web: true },
-		});
-		expect(err.code).toBe("busy_queued");
-		const statusBroadcasts = client.inbox.messages
-			.slice(beforeIdx)
-			.filter((m) => m.type === "agent.status" && (m.agent as AgentInfo).agentId === conv.agentId);
-		const lastBroadcast = statusBroadcasts.at(-1)?.agent as AgentInfo | undefined;
-		expect(lastBroadcast?.conversationTools?.browser).toBe(true);
-		expect(lastBroadcast?.runState).toBe("queued");
 	});
 
 	it("treats clean exit (code=0, signal=null) during non-forced eviction as clean hibernation even before IPC hibernating frame", async () => {

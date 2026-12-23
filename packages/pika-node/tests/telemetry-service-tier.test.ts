@@ -1126,12 +1126,12 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 		const persistedContextUsage = { tokens: 8_300, contextWindow: 500_000, percent: 2 };
 
 		const env = createEnv({
-			beforeDaemon(home) {
-				const convDir = join(home.conversationsDir, "sess_hist_sqlite");
-				mkdirSync(convDir, { recursive: true });
-				const file = join(convDir, "sess_hist_sqlite.jsonl");
+			beforeDaemon(home, workspace) {
+				const sessDir = join(home.agentSessions, "sess_hist_sqlite");
+				mkdirSync(sessDir, { recursive: true });
+				const file = join(sessDir, "sess_hist_sqlite.jsonl");
 				writeJsonl(file, [
-					{ type: "session", version: 3, id: "sess_hist_sqlite", timestamp: "2026-12-08T00:00:00.000Z", cwd: convDir },
+					{ type: "session", version: 3, id: "sess_hist_sqlite", timestamp: "2026-12-08T00:00:00.000Z", cwd: workspace.dir },
 					{
 						id: "u1",
 						parentId: null,
@@ -1146,10 +1146,10 @@ describe("Daemon & AgentManager integration (serviceTier RPC, persistence, real 
 						sessionId: "sess_hist_sqlite",
 						rootSessionId: "sess_hist_sqlite",
 						sessionIds: ["sess_hist_sqlite"],
-						kind: "conversation",
+						kind: "agent",
 						name: "SQLite Persisted Telemetry",
-						cwd: convDir,
-						realCwd: convDir,
+						cwd: workspace.dir,
+						realCwd: workspace.dir,
 						provider: "magpie",
 						model: "grok/grok-4.7@500k",
 						contextWindow: 500_000,

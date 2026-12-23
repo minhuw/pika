@@ -37,7 +37,6 @@ export function createNodeEntry(): NodeEntry {
 		attachingAgents: new Map(),
 		prefetchingAgents: new Map(),
 		agentSyncAttemptedLeaf: new Map(),
-		toolsCoalescers: new Map(),
 		archiveCoalescers: new Map(),
 		inFlightCompact: new Map(),
 		inFlightAbort: new Map(),

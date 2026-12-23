@@ -136,7 +136,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const signOut = useSignOut();
 	const health = useHealth();
 	const relayOn = health.data?.features?.includes("relay") ?? false;
-	const nodesEnabled = hasNodesFeature(health.data);
 	const cloudEnabled = hasCloudConversationsFeature(health.data);
 	const cloudCapabilities = useMemo(() => cloudCapabilitiesOf(health.data), [health.data]);
 	const cloudMode = useMemo(() => cloudModeOf(health.data), [health.data]);
@@ -148,9 +147,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const [searchParams, setSearchParams] = useSearchParams();
 	const resumeSessionId = searchParams.get("resume");
 	const selected = snapshot.nodes.find((item) => item.info.id === nodeId);
-	const [conversationRuntime, setConversationRuntime] = useState<"cloud" | "node">(() =>
-		routeView === "cloud" || (!nodesEnabled && cloudEnabled) ? "cloud" : "node",
-	);
 
 	const lastWorkspacePathRef = useRef<string>(routeView === "workspace" ? `${pathname}${search}` : "/workspace");
 	if (routeView === "workspace") lastWorkspacePathRef.current = `${pathname}${search}`;
@@ -163,7 +159,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		else if (routeView === "active") shell.setDomain("fleet");
 		else if (routeView === "cloud") {
 			shell.setDomain("conversations");
-			setConversationRuntime("cloud");
 		} else if (prev !== "workspace") shell.setDomain("agents");
 	}, [routeView, shell]);
 	useEffect(() => {
@@ -699,6 +694,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		<WorkspaceActivityRail
 			snapshot={snapshot}
 			darwinDesktop={darwinDesktop}
+			cloudEnabled={cloudEnabled}
 			relayOn={relayOn}
 			onlineSessions={onlineSessions}
 			needs={inbox.layout.needs.length}
@@ -709,7 +705,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		/>
 	);
 
-	if ((domain === "agents" || (domain === "conversations" && !cloudEnabled)) && (snapshot.status === "insecure" || snapshot.status === "failed")) {
+	if (domain === "agents" && (snapshot.status === "insecure" || snapshot.status === "failed")) {
 		return (
 			<WorkspaceConnectionError
 				domain={domain}
@@ -824,8 +820,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							serverWorkspaces={serverWorkspaces}
 							botsCtrl={botsCtrl}
 							cloudCtrl={cloudCtrl}
-							conversationRuntime={conversationRuntime}
-							onConversationRuntimeChange={setConversationRuntime}
 							onSelectPikaSection={cmd.handleSelectPikaSection}
 							onRoot={(next) => setPicked({ key: rootKey, root: next })}
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
@@ -894,7 +888,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							surfaces={surfaces}
 							agentCtrl={agentCtrl}
 							cloudCtrl={cloudCtrl}
-							conversationRuntime={conversationRuntime}
 							terminalCtrl={terminalCtrl}
 							openBrowserTab={openBrowserTab}
 							openDesktopTab={openDesktopTab}
@@ -935,6 +928,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 						nodeClient={nodeClient}
 						openPlace={openPlace}
 						openEditor={terminalCtrl.openEditor}
+						cloudConversations={cloudCtrl.enabled ? cloudCtrl.conversations : []}
 						onSelectThread={(key) => {
 							if (domain !== "agents") {
 								shell.setDomain("agents");
@@ -944,9 +938,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							}
 							void cmd.goKey(key, agentMap.get(key)?.place);
 						}}
-						onSelectConversation={(key) => {
-							agentCtrl.setConversationDraft(false);
-							agentCtrl.setSelectedConversationKey(key);
+						onSelectConversation={(id) => {
+							cloudCtrl.selectConversation(id);
 							if (domain !== "conversations") cmd.handleSelectDomain("conversations");
 						}}
 						newTerminal={newTerminal}
@@ -1015,8 +1008,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					agentCtrl={agentCtrl}
 					botsCtrl={botsCtrl}
 					cloudCtrl={cloudCtrl}
-					conversationRuntime={conversationRuntime}
-					onConversationRuntimeChange={setConversationRuntime}
 					sidebarShown={sidebarShown}
 					darwinDesktop={darwinDesktop}
 					surfaces={surfaces}

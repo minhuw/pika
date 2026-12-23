@@ -2,14 +2,13 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isManagedRoom, isProjectRoomVisible } from "../src/components/messenger/helpers";
 import { ApiError } from "../src/lib/api";
+import { DEFAULT_CLOUD_TOOLS, type CloudConversationSummary } from "../src/lib/cloud";
 import type { RelayRoom } from "../src/lib/types";
-import { isConversationAgent } from "../src/nodes/client";
-import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type ClientRole, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
+import { DEFAULT_CONVERSATION_TOOLS, type AgentInfo, type NodeMessage, type StopTaskTarget } from "../src/nodes/contract";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { ConversationCanvas, ConversationsSidebar, conversationKey, listConversations } from "../src/nodes/workspace/ConversationsView";
+import { ConversationsSidebar } from "../src/nodes/workspace/ConversationsView";
 import { CreateWorkspaceDialog, DeleteWorkspaceDialog, RenameWorkspaceDialog } from "../src/nodes/workspace/WorkspaceDialogs";
 import { basenameOfProjectKey, collectLiveWorkspaceIds, disambiguateProjectGroups, normalizeRepoProjectKey, reconcileWorkspaceOverrides } from "../src/nodes/workspace/agent-grouping";
-import { loadModelPreferences, type HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import type { RailNode } from "../src/nodes/workspace/places";
 import { gitCheckout, rail } from "./support/checkouts";
 import { nodeCrypto, settle } from "./support/fakeNode";
@@ -24,7 +23,29 @@ const asyncNoop = async () => {};
 const q = (sel: string, root: ParentNode = document) => root.querySelector<HTMLElement>(sel);
 const rowIds = (root: ParentNode) => [...root.querySelectorAll("[data-agent-row]")].map((r) => r.getAttribute("data-agent-row")).sort();
 const apiAgent = (id: string, extra?: Partial<AgentInfo>) => makeAgent(id, { cwd: `${DEFAULT_HOME}/api`, ...extra });
-const canvasBase = { onSpawnConversation: asyncNoop, onUpdateTools: asyncNoop, onAttach: noop, onDetach: noop, onCommand: asyncNoop, onRespond: asyncNoop, onStop: asyncNoop };
+const makeCloudConv = (id: string, extra?: Partial<CloudConversationSummary>): CloudConversationSummary => ({
+	id,
+	lifecycleState: "active",
+	dataAccessMode: "unrestricted",
+	name: "Untitled",
+	nameSource: "owner",
+	provider: "magpie",
+	model: "claude-sonnet-5-5",
+	thinking: "medium",
+	serviceTier: "standard",
+	language: null,
+	tools: { ...DEFAULT_CLOUD_TOOLS },
+	sessionId: `sess-${id}`,
+	pinned: false,
+	archived: false,
+	status: "idle",
+	lastError: null,
+	archiveState: "ok",
+	createdAt: 1_798_000_000_000,
+	updatedAt: 1_798_000_100_000,
+	lastTurnAt: 1_798_000_100_000,
+	...extra,
+});
 
 function selectGroupBy(container: HTMLElement, mode: "workspace" | "project" | "machine" | "directory" | "recents") {
 	fireEvent.click(q("[data-group-by-trigger]", container)!);
@@ -39,7 +60,9 @@ async function withRfc8Workspace(opts: MountWorkspacePageOptions, run: (ctx: Awa
 		fetchOverride: (url, init) => {
 			const res = customFetch?.(url, init);
 			if (res) return res;
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.9.0", revision: "rfc8", basePath: "/", features: ["nodes", "relay"] });
+			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.9.0", revision: "rfc8", basePath: "/", features: ["nodes", "relay", "cloud_conversations"], cloudCapabilities: ["messages", "sse"] });
+			if (url.includes("/api/v1/cloud/conversations")) return jsonResponse({ items: [], nextCursor: null });
+			if (url.includes("/api/v1/cloud/models")) return jsonResponse({ providers: [], models: [] });
 			if (url.includes("/api/v1/workspace/projects")) return jsonResponse({ projects: [] });
 			if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
 		},
@@ -249,40 +272,22 @@ describe("RFC-008 Chatrooms Relay v2 grouping & managed room guards", () => {
 	});
 });
 
-describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
-	it("renders zero code/git/worktree/Major-Mode chrome, spawns via agent.spawn, and reads/toggles live conversationTools", async () => {
-		const convAgent = apiAgent("conv-42", { kind: "conversation", name: "Architecture Notes", pinned: true, conversationTools: { browser: false, mcp: true, memory: true, web: false } });
-		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["terminal", "files", "agent"] });
-		expect(isConversationAgent(convAgent)).toBe(true);
-		expect(listConversations([capableNode])).toHaveLength(1);
-
-		const onSpawnConversation = vi.fn().mockResolvedValue(undefined);
-		const onUpdateTools = vi.fn().mockResolvedValue(undefined);
-		const draft = render(<ConversationCanvas {...canvasBase} nodes={[capableNode]} onSpawnConversation={onSpawnConversation} onUpdateTools={onUpdateTools} />);
-		expect(q("[data-conversation-tool='memory']", draft.container)?.getAttribute("aria-pressed")).toBe("true");
-		expect(q("[data-conversation-tool='web']", draft.container)?.getAttribute("aria-pressed")).toBe("false");
-		fireEvent.click(q("[data-conversation-tool='web']", draft.container)!);
-		expect(q("[data-conversation-tool='web']", draft.container)?.getAttribute("aria-pressed")).toBe("true");
-		fireEvent.change(q("[data-conversation-input]", draft.container)!, { target: { value: "Summarize RFC-008" } });
-		fireEvent.click(q("[data-conversation-send]", draft.container)!);
-		await waitFor(() => expect(onSpawnConversation).toHaveBeenCalledWith("mac", expect.objectContaining({ message: "Summarize RFC-008", conversationTools: { browser: false, mcp: false, memory: true, web: true } })));
-		draft.unmount();
-
-		const active = render(<ConversationCanvas {...canvasBase} nodes={[capableNode]} active={{ key: conversationKey("mac", convAgent.agentId), node: capableNode, agent: convAgent }} onSpawnConversation={onSpawnConversation} onUpdateTools={onUpdateTools} />);
-		expect(q("[data-conversation-tool='mcp']", active.container)?.getAttribute("aria-pressed")).toBe("true");
-		expect(q("[data-conversation-tool='browser']", active.container)?.getAttribute("aria-pressed")).toBe("false");
-		fireEvent.click(q("[data-conversation-tool='browser']", active.container)!);
-		await waitFor(() => expect(onUpdateTools).toHaveBeenCalledWith("mac", "conv-42", { browser: true, mcp: true, memory: true, web: false }));
-		for (const sel of ["[data-mode-switcher-trigger]", "[data-floating-highlights]", "[data-workspace-place]", "[data-selfdrive-toggle]"]) expect(q(sel, active.container)).toBeNull();
-		expect(FORBIDDEN_SLOP_RE.test(active.container.textContent ?? "")).toBe(false);
-	});
-
+describe("Cloud-only ConversationsSidebar", () => {
 	it("opens polished right-click context menus on conversation rows and empty sidebar background", () => {
-		const convAgent = apiAgent("conv-42", { kind: "conversation", name: "Architecture Notes", pinned: true });
-		const capableNode = makeNodeView("mac", [convAgent], { capabilities: ["terminal", "files", "agent"] });
+		const conv = makeCloudConv("conv-42", { name: "Architecture Notes", pinned: true });
 		const onNewConversation = vi.fn();
 		const onTogglePin = vi.fn();
-		const { container } = render(<ConversationsSidebar nodes={[capableNode]} onSelect={vi.fn()} onNewConversation={onNewConversation} onTogglePin={onTogglePin} onArchive={vi.fn()} onDelete={vi.fn()} />);
+		const { container } = render(
+			<ConversationsSidebar
+				cloudEnabled
+				conversations={[conv]}
+				onSelect={vi.fn()}
+				onNewConversation={onNewConversation}
+				onTogglePin={onTogglePin}
+				onArchive={vi.fn()}
+				onDelete={vi.fn()}
+			/>,
+		);
 
 		const row = q("[data-conversation-row='conv-42']", container)!;
 		fireEvent.pointerDown(row, { button: 2 });
@@ -290,9 +295,9 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 		const rowMenu = q("[data-conversation-context-menu='conv-42']")!;
 		expect(rowMenu).not.toBeNull();
 		expect(q("[data-conversations-bg-menu]")).toBeNull();
-		expect([...rowMenu.querySelectorAll("[data-menu-item]")].map((el) => el.getAttribute("data-menu-item"))).toEqual(["open", "pin", "copy-session", "archive", "delete"]);
+		expect([...rowMenu.querySelectorAll("[data-menu-item]")].map((el) => el.getAttribute("data-menu-item"))).toEqual(["open", "pin", "archive", "delete"]);
 		fireEvent.click(q("[data-menu-item='pin']", rowMenu)!);
-		expect(onTogglePin).toHaveBeenCalledWith("mac", convAgent);
+		expect(onTogglePin).toHaveBeenCalledWith(conv);
 
 		const listBg = row.closest(".overflow-y-auto")!;
 		fireEvent.pointerDown(listBg, { button: 2 });
@@ -304,9 +309,12 @@ describe("RFC-008 Alma / Cherry Studio Conversations domain", () => {
 	});
 
 	it("keeps ConversationsSidebar clean at rest and reveals on-demand filter via rail.filter with filtering, ArrowDown focus, and Escape collapse", () => {
-		const capableNode = makeNodeView("mac", [apiAgent("conv-a", { kind: "conversation", name: "Infrastructure Benchmark Critique" }), apiAgent("conv-b", { kind: "conversation", name: "Carrel Planning Notes" })], { capabilities: ["terminal", "files", "agent"] });
+		const convs = [
+			makeCloudConv("conv-a", { name: "Infrastructure Benchmark Critique" }),
+			makeCloudConv("conv-b", { name: "Carrel Planning Notes" }),
+		];
 		const commands = { current: {} as Record<string, () => void> };
-		const { container } = render(<ConversationsSidebar nodes={[capableNode]} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />);
+		const { container } = render(<ConversationsSidebar cloudEnabled conversations={convs} onSelect={vi.fn()} onNewConversation={vi.fn()} commands={commands} />);
 
 		expect(q("[data-conversations-search-toggle]", container)).toBeNull();
 		expect(q("[data-rail-filter-toggle]", container)).toBeNull();
@@ -423,10 +431,10 @@ describe("RFC-008 Orchestration Inspector & Typed Stop Controls", () => {
 	});
 });
 
-describe("RFC-008 NodesClient wire helpers (agent.spawn conversation, conversation.updateTools, agent.command orchestration stop)", () => {
+describe("RFC-008 NodesClient wire helpers (agent.command orchestration stop)", () => {
 	afterEach(() => vi.unstubAllGlobals());
 
-	it("sends agent.spawn (conversation profile), conversation.updateTools, and agent.command (orchestration stop) over E2E channel", async () => {
+	it("sends agent.command (orchestration stop) over E2E channel", async () => {
 		vi.stubGlobal("crypto", nodeCrypto);
 		const { client, rpcCalls } = await connectFakeClient({
 			nodeId: "mac",
@@ -434,18 +442,12 @@ describe("RFC-008 NodesClient wire helpers (agent.spawn conversation, conversati
 			capabilities: ["terminal", "files", "agent"],
 			onMessage: (msg, node) => {
 				if (!("id" in msg)) return;
-				if (msg.type === "agent.spawn" && msg.profile.kind === "conversation") { reply(node, msg.id, { agent: apiAgent("conv-rpc-1", { kind: "conversation", conversationTools: msg.profile.tools ?? { ...DEFAULT_CONVERSATION_TOOLS } }) }); return true; }
-				if (msg.type === "conversation.updateTools") { reply(node, msg.id, { agent: apiAgent(msg.agentId, { kind: "conversation", conversationTools: msg.conversationTools }) }); return true; }
 				if (msg.type === "agent.command" && msg.command.type === "orchestration" && msg.command.action === "stop") { reply(node, msg.id, { response: { command: "orchestration", data: { action: "stop", stopped: true, scope: msg.command.target.kind, abortedIds: ["sub-9"] } } }); return true; }
 			},
 		});
 
-		const spawned = await client.spawnConversation("mac", { tools: { browser: false, mcp: true, memory: true, web: true } });
-		expect(spawned.kind).toBe("conversation");
-		expect(spawned.conversationTools).toEqual({ browser: false, mcp: true, memory: true, web: true });
-		expect((await client.updateConversationTools("mac", "conv-rpc-1", { browser: true, mcp: true, memory: true, web: true })).conversationTools?.browser).toBe(true);
 		expect(await client.stopAgentTask("mac", "ag-root", { kind: "worker", workerId: "sub-9" })).toEqual({ stopped: true, scope: "worker", abortedIds: ["sub-9"] });
-		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["agent.spawn", "conversation.updateTools", "agent.command"]));
+		expect(rpcCalls.map((m) => m.type)).toEqual(expect.arrayContaining(["agent.command"]));
 		client.dispose();
 	});
 });
@@ -504,97 +506,5 @@ describe("RFC-008 live workspace sync, multi-node draft providers, and Conversat
 		);
 
 		expect(collectLiveWorkspaceIds([makeNodeView("n1", [apiAgent("ag-1", { workspaceId: "ws-2" }), apiAgent("conv-1", { kind: "conversation" })])])).toEqual(new Map([["n1\nag-1", "ws-2"]]));
-	});
-
-	it("targets the selected node's providers, clientRole, and ModelsPanel in multi-node Draft Conversations", async () => {
-		const nodes = [
-			makeNodeView("node-a", [], { capabilities: ["terminal", "files", "agent"], name: "Studio A" }),
-			makeNodeView("node-b", [], { capabilities: ["terminal", "files", "agent"], name: "Studio B" }),
-		];
-		const prov = (providerId: string, name: string, modelId: string, modelName: string, reasoning = true): HarnessModelProvider[] => [{ providerId, name, configured: true, models: [{ id: modelId, name: modelName, reasoning }] }];
-		const providersByNode = new Map<string, readonly HarnessModelProvider[]>([
-			["node-a", prov("prov-a", "Provider A", "model-a1", "Alpha Model")],
-			["node-b", prov("prov-b", "Provider B", "model-b1", "Beta Model")],
-		]);
-		const roles: Record<string, ClientRole> = { "node-a": "member", "node-b": "admin" };
-		const onConnectProvider = vi.fn();
-		render(<ConversationCanvas {...canvasBase} nodes={nodes} providersByNode={providersByNode} clientRoleOf={(nodeId) => roles[nodeId]} onConnectProvider={onConnectProvider} />);
-
-		expect(q("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-a");
-		fireEvent.click(q("[data-model-picker-trigger]")!);
-		await waitFor(() => expect(q("[data-model-picker-list]")?.textContent).toContain("Alpha Model"));
-		expect(q("[data-model-connect-provider]")).toBeNull();
-		fireEvent.click(q("[data-model-picker-trigger]")!);
-
-		fireEvent.click(q("[data-conversation-node-select]")!);
-		const nodeBOption = await screen.findByRole("option", { name: "Studio B" });
-		fireEvent.pointerDown(nodeBOption);
-		fireEvent.click(nodeBOption);
-		await waitFor(() => expect(q("[data-conversation-canvas]")?.getAttribute("data-conversation-node-id")).toBe("node-b"));
-		fireEvent.click(q("[data-model-picker-trigger]")!);
-		await waitFor(() => expect(q("[data-model-picker-list]")?.textContent).toContain("Beta Model"));
-		expect(q("[data-model-picker-list]")?.textContent).not.toContain("Alpha Model");
-		const connectBtn = document.querySelector<HTMLButtonElement>("[data-model-connect-provider]")!;
-		expect(connectBtn).not.toBeNull();
-		fireEvent.click(connectBtn);
-		expect(onConnectProvider).toHaveBeenCalledWith(undefined, "node-b");
-	});
-
-	it("keeps draft model and thinking preferences live-synced with ModelPickerPopover without clobbering localStorage", async () => {
-		localStorage.clear();
-		const nodes = [makeNodeView("node-a", [], { capabilities: ["terminal", "files", "agent"], name: "Alpha" })];
-		const providers: HarnessModelProvider[] = [
-			{
-				providerId: "anthropic",
-				name: "Anthropic",
-				configured: true,
-				models: [
-					{ id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", reasoning: true, contextWindow: 200_000 },
-					{ id: "claude-opus-4-6", name: "Claude Opus 4.6", reasoning: true, contextWindow: 200_000 },
-				],
-			},
-		];
-		render(<ConversationCanvas {...canvasBase} nodes={nodes} providers={providers} />);
-
-		fireEvent.click(q("[data-model-picker-trigger]")!);
-		await waitFor(() => expect(q("[data-model-option='anthropic/claude-opus-4-6']")).not.toBeNull());
-		fireEvent.click(q("[data-model-option='anthropic/claude-opus-4-6']")!);
-		expect(loadModelPreferences().lastModel).toEqual({ provider: "anthropic", modelId: "claude-opus-4-6" });
-
-		// Change thinking effort in draft mode, then favorite another model in the popover:
-		// ctrl.modelPrefs must stay live-synced so favoriting does not overwrite lastModel/lastThinking.
-		fireEvent.click(q("[data-thinking-picker]")!);
-		await waitFor(() => expect(q("[data-thinking-option='high']")).not.toBeNull());
-		fireEvent.click(q("[data-thinking-option='high']")!);
-		expect(loadModelPreferences().lastThinking).toBe("high");
-
-		fireEvent.click(q("[data-model-picker-trigger]")!);
-		await waitFor(() => expect(q("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']")).not.toBeNull());
-		fireEvent.click(q("[data-model-favorite-toggle='anthropic/claude-sonnet-4-5']")!);
-
-		const prefs = loadModelPreferences();
-		expect(prefs.lastModel).toEqual({ provider: "anthropic", modelId: "claude-opus-4-6" });
-		expect(prefs.lastThinking).toBe("high");
-		expect(prefs.favorites).toContain("anthropic/claude-sonnet-4-5");
-		expect(q("[data-model-section='recent']")?.textContent).toContain("Claude Opus 4.6");
-	});
-
-	it("routes ?resume=<sessionId> for a Conversation into the Conversations domain without opening a coding Agent tab", async () => {
-		const resumedConversation = apiAgent("conv-resumed", { kind: "conversation", sessionId: "sess-conv-resume", rootSessionId: "sess-conv-resume", name: "Resumed Chat", cwd: "/home/me/.pika/conversations/sess-conv-resume", conversationTools: { browser: false, mcp: true, memory: true, web: true } });
-		await withRfc8Workspace(
-			{
-				checkouts: [],
-				initialPath: "/workspace/n1?resume=sess-conv-resume",
-				onMessage: (msg, node) => {
-					if ("id" in msg && msg.type === "agent.resume" && msg.sessionId === "sess-conv-resume") { reply(node, msg.id, { agent: resumedConversation }); return true; }
-				},
-			},
-			async () => {
-				await waitFor(() => expect(q("[data-workspace-subview='conversations'] [data-conversation-id='conv-resumed']")).not.toBeNull());
-				expect(q("[data-conversation-title]")?.textContent).toBe("Resumed Chat");
-				await waitFor(() => expect(q("[data-testid='loc']")?.textContent).not.toContain("resume="));
-				expect(q("[data-agent-thread='conv-resumed']")).toBeNull();
-			},
-		);
 	});
 });

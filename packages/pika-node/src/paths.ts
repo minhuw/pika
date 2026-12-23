@@ -92,7 +92,7 @@ export function paths(home = process.env.PIKA_NODE_HOME?.trim() || join(homedir(
 
 /** Creates the state directories with mode 0700 (and tightens them when they already exist). */
 export function ensureDirs(p: Paths): void {
-	for (const dir of [p.home, p.run, p.logs, p.leasesDir, p.agentDir, p.agentSessions, p.conversationsDir, p.botsDir, p.spoolDir]) {
+	for (const dir of [p.home, p.run, p.logs, p.leasesDir, p.agentDir, p.agentSessions, p.botsDir, p.spoolDir]) {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		try {
 			chmodSync(dir, 0o700);

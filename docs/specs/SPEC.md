@@ -620,7 +620,7 @@ Cloud Conversations run repo-less general AI chats (`kind: "conversation"`, `pro
 - **Disable override:** `PIKA_DISABLED=1` (or `host.config.disabled`) always disables pika uploads.
 - **Local state:** daemon-owned ingest cursors live under `$PIKA_NODE_HOME/pika/` (`streams/`, `streams/done/`, `spool/parked/`). Structured node state lives in `$PIKA_NODE_HOME/node.sqlite`. Inline timing and context snapshots are attached unconditionally.
 - **Commands:** `/pika [status|project]` inspects upload status or configures repository project identity (`.pi/pika/project.json`).
-- **Load order:** `packages/agent-modules/pika/index.ts` is listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_CONVERSATION_MODULES`, `AGENT_BOT_MODULES`, and `create*Extensions`), so its `before_provider_request` and trajectory capture hooks run after every other module.
+- **Load order:** `packages/agent-modules/pika/index.ts` is listed strictly last in `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES`, `AGENT_BOT_MODULES`, and `create*Extensions`), so its `before_provider_request` and trajectory capture hooks run after every other module.
 
 ### Visitor origins
 

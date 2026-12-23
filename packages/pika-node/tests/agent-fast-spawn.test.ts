@@ -18,7 +18,6 @@ import {
 	type AgentAttachEntry,
 	type AgentInfo,
 	type AgentSlashCommand,
-	type ConversationTools,
 	type Results,
 } from "@pika/protocol/protocol";
 import {
@@ -158,8 +157,8 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(messages.some((m) => m.role === "user")).toBe(true);
 		expect(messages.some((m) => m.role === "assistant")).toBe(true);
 
-		// 2. Conversation fast-spawn (1 RTT)
-		const convRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
+		// 2. Retired local conversation fast-spawn is rejected cleanly with `unsupported`
+		const convErr = await c1.requestError("agent.spawn", {
 			profile: { kind: "conversation" },
 			name: "Fast Conv",
 			provider: "pika-host-faux",
@@ -169,26 +168,7 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 			initialPrompt: { message: "hello fast conversation" },
 			deferHydration: true,
 		});
-		expect(convRes.clientNonce).toBe("nonce-fast-conv-1");
-		expect(convRes.attached).toBe(true);
-		expect(convRes.promptAccepted).toBe(true);
-		expect(convRes.agent.kind).toBe("conversation");
-
-		const convObserverCreated = await c2.inbox.waitFor(
-			(m) => m.type === "agent.created" && (m.agent as AgentInfo).agentId === convRes.agent.agentId,
-			5_000,
-			"observer conversation agent.created",
-		);
-		expect(convObserverCreated.clientNonce).toBe("nonce-fast-conv-1");
-
-		await c1.inbox.waitFor(
-			(m) =>
-				m.type === "agent.event" &&
-				m.agentId === convRes.agent.agentId &&
-				(m.event as Record<string, unknown>).type === "agent_end",
-			15_000,
-			"conversation initial prompt agent_end",
-		);
+		expect(convErr.code).toBe("unsupported");
 
 		// 3. Blocking spawn omitting deferHydration & clientNonce blocks until ready and broadcasts `agent.created` to observers (never self-echoing).
 		const blockingRes = await c1.request<Results["agent.spawn"]>("agent.spawn", {
@@ -394,92 +374,47 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		}
 	}, 25_000);
 
-	it("returns immediately from non-blocking updateConversationTools & archive while serializing command() via toolsUpdatePromise", async () => {
+	it("returns immediately from non-blocking archive while serializing resume across in-flight eviction", async () => {
 		const workerDir = tempWorkspace();
 		try {
-			// Worker with 180ms IPC latency on `conversation.update_tools` and `hibernate` so non-blocking timing is unmistakable.
+			// Worker with 180ms IPC latency on `hibernate` so non-blocking timing is unmistakable.
 			const delayedWorker = writeMockWorkerScript(workerDir.dir, "delayed-maintenance-worker.mjs", {
-				updateToolsDelayMs: 180,
 				hibernateDelayMs: 180,
-				onCommandBody: `send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { activeTools, loadedTools, pid: process.pid } });`,
+				onCommandBody: `send({ type: "command_reply", reqId: msg.reqId, ok: true, data: { pid: process.pid } });`,
 			});
 
 			const env = createEnv({ workerPath: delayedWorker });
 			const c = env.connect("admin");
 
-			const { agent: conv } = await c.request<Results["agent.spawn"]>("agent.spawn", {
-				profile: { kind: "conversation" },
-				name: "Non-Blocking Conv",
+			const { agent: coding } = await c.request<Results["agent.spawn"]>("agent.spawn", {
+				profile: { kind: "coding", cwd: env.workspace.dir },
+				name: "Non-Blocking Coding",
 			});
-			const pid1 = conv.pid!;
 
-			// 1. Non-recycle `memory` toggle returns immediately (< 80ms despite 180ms worker IPC),
-			//    yet an immediate `agent.command` awaits `toolsUpdatePromise` and sees `memory: false`!
-			const t0 = performance.now();
-			const updatedMem = await c.request<{ agent: AgentInfo }>("conversation.updateTools", {
-				agentId: conv.agentId,
-				conversationTools: { browser: false, mcp: false, memory: false, web: false },
-			});
-			const memElapsed = performance.now() - t0;
-			expect(memElapsed).toBeLessThan(120);
-			expect(updatedMem.agent.conversationTools?.memory).toBe(false);
-
-			const cmdAfterMem = await c.request<{ response: { data: { activeTools: ConversationTools; pid: number } } }>(
-				"agent.command",
-				{
-					agentId: conv.agentId,
-					command: { type: "prompt", message: "CHECK_TOOLS" },
-				},
-			);
-			expect(cmdAfterMem.response.data.activeTools.memory).toBe(false);
-			expect(cmdAfterMem.response.data.pid).toBe(pid1);
-
-			// 2. Recycle toggle (`web: true`) also returns immediately (< 120ms despite 180ms IPC + 180ms eviction + reboot),
-			//    yet an immediate `agent.command` awaits `toolsUpdatePromise` + `recyclePromise` and runs on the recycled worker!
-			const t1 = performance.now();
-			const updatedWeb = await c.request<{ agent: AgentInfo }>("conversation.updateTools", {
-				agentId: conv.agentId,
-				conversationTools: { browser: false, mcp: false, memory: false, web: true },
-			});
-			const webElapsed = performance.now() - t1;
-			expect(webElapsed).toBeLessThan(120);
-			expect(updatedWeb.agent.conversationTools?.web).toBe(true);
-
-			const cmdAfterWeb = await c.request<{ response: { data: { activeTools: ConversationTools; loadedTools: ConversationTools; pid: number } } }>(
-				"agent.command",
-				{
-					agentId: conv.agentId,
-					command: { type: "prompt", message: "CHECK_TOOLS" },
-				},
-			);
-			expect(cmdAfterWeb.response.data.loadedTools.web).toBe(true);
-			expect(cmdAfterWeb.response.data.activeTools.web).toBe(true);
-			expect(cmdAfterWeb.response.data.pid).not.toBe(pid1);
-
-			// 3. Non-blocking `archive` replies immediately (< 120ms despite 180ms hibernate exit),
-			//    persists `archived: true`, evicts in the background, and serializes cleanly with `agent.resume`.
+			// Non-blocking `archive` replies immediately (< 120ms despite 180ms hibernate exit),
+			// persists `archived: true`, evicts in the background, and serializes cleanly with `agent.resume`.
 			const t2 = performance.now();
 			const archived = await c.request<{ agent: AgentInfo }>("agent.archive", {
-				agentId: conv.agentId,
+				agentId: coding.agentId,
 				archived: true,
 			});
 			const archElapsed = performance.now() - t2;
 			expect(archElapsed).toBeLessThan(120);
 			expect(archived.agent.archived).toBe(true);
 			const savedRows = readSessionRows(env.home);
-			expect(savedRows.find((item) => item.agent_id === conv.agentId)?.archived).toBe(1);
+			expect(savedRows.find((item) => item.agent_id === coding.agentId)?.archived).toBe(1);
 
 			// Background eviction completes cleanly to 0 live workers.
 			await until(() => env.daemon.agents.liveCount === 0, 5_000, "background archive eviction finished");
 
 			// Archive -> immediate resume while eviction is in flight also serializes cleanly.
-			const resumed1 = await c.request<{ agent: AgentInfo }>("agent.resume", { sessionId: conv.sessionId });
+			const resumed1 = await c.request<{ agent: AgentInfo }>("agent.resume", { sessionId: coding.sessionId });
 			expect(resumed1.agent.archived).toBe(false);
 			expect(resumed1.agent.pid).toBeTypeOf("number");
 			const pidBeforeFastArchive = resumed1.agent.pid!;
 
-			await c.request("agent.archive", { agentId: conv.agentId, archived: true });
-			const resumed2 = await c.request<{ agent: AgentInfo }>("agent.resume", { sessionId: conv.sessionId });
+			await c.request("agent.archive", { agentId: coding.agentId, archived: true });
+			const resumed2 = await c.request<{ agent: AgentInfo }>("agent.resume", { sessionId: coding.sessionId });
 			expect(resumed2.agent.archived).toBe(false);
 			expect(resumed2.agent.pid).toBeTypeOf("number");
 			expect(resumed2.agent.pid).not.toBe(pidBeforeFastArchive);
@@ -775,15 +710,10 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(setModelRes.agent?.thinking).toBe("high");
 		expect(setModelRes.agent?.serviceTier).toBe("fast");
 
-		await daemon.agents.updateConversationTools("c_rb_1", {
-			browser: false,
-			mcp: false,
-			memory: false,
-			web: true,
-		});
 		await daemon.agents.archive({ agentId: "a_rb_1", archived: true, pinned: true });
 
-		// 2. Client-generated UUIDv7 `agentId` honored across coding & conversation profiles + duplicate rejected with `conflict`
+		// 2. Client-generated UUIDv7 `agentId` honored on coding profile + duplicate rejected with `conflict`;
+		//    legacy local conversation profile cleanly returns `unsupported`.
 		const observer = env.connect("admin", "observer-peer");
 		const customCodingId = "0195f1a2-7b3c-7def-8123-456789abcdef";
 		const customConvId = "0195f1a2-7b3d-7def-8123-456789abcde0";
@@ -801,13 +731,13 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		expect(spawnedCoding.agent.agentId).toBe(customCodingId);
 		expect(((await createdCodingWait).agent as AgentInfo).agentId).toBe(customCodingId);
 
-		const spawnedConv = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+		const convSpawnErr = await c.requestError("agent.spawn", {
 			agentId: customConvId,
 			profile: { kind: "conversation" },
 			name: "Custom ID Conv",
 			deferHydration: true,
 		});
-		expect(spawnedConv.agent.agentId).toBe(customConvId);
+		expect(convSpawnErr.code).toBe("unsupported");
 
 		// Duplicate `agentId` fails with `"conflict"`
 		await expect(
@@ -871,9 +801,9 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 
 		const recC = savedRows.find((cRow) => cRow.agent_id === "c_rb_1")!;
 		expect(recC.kind).toBe("conversation");
-		expect(JSON.parse(String(recC.conversation_tools_json))).toEqual({ browser: false, mcp: false, memory: false, web: true });
+		expect(JSON.parse(String(recC.conversation_tools_json))).toEqual({ browser: false, mcp: false, memory: true, web: false });
 
 		expect(savedRows.some((r) => r.agent_id === customCodingId && r.kind === "agent")).toBe(true);
-		expect(savedRows.some((r) => r.agent_id === customConvId && r.kind === "conversation")).toBe(true);
+		expect(savedRows.some((r) => r.agent_id === customConvId)).toBe(false);
 	}, 20_000);
 });

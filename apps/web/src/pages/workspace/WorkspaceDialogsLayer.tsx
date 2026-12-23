@@ -1,6 +1,8 @@
 import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useMemo } from "react";
 import type { NavigateFunction } from "react-router";
+import { cloudConversationTitle } from "../../cloud/useCloudConversations";
 import type { PikaApi } from "../../lib/api";
+import type { CloudConversationSummary } from "../../lib/cloud";
 import { AddNodeModal } from "../../nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../../nodes/CloneCheckoutDialog";
 import { ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
@@ -20,7 +22,6 @@ import type { QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes
 import type { Renderer } from "../../nodes/renderer";
 import type { RailAgent } from "../../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../../nodes/workspace/AgentSpawnDialog";
-import { listConversations } from "../../nodes/workspace/ConversationsView";
 import { DevLatencyHud } from "../../nodes/workspace/DevLatencyHud";
 import { addTab, agentTab, closeTab, fileTab } from "../../nodes/workspace/model";
 import { placeKey, placePath, type RailNode, worktreeCards } from "../../nodes/workspace/places";
@@ -137,8 +138,9 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 		tab: ReturnType<typeof fileTab>,
 		options?: { source?: string; focus?: boolean; at?: { line: number; column?: number } },
 	) => string;
+	cloudConversations?: readonly CloudConversationSummary[];
 	onSelectThread: (key: string) => void;
-	onSelectConversation: (key: string) => void;
+	onSelectConversation: (id: string) => void;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	handleConnectProvider: (nodeId: string, providerId?: string) => void;
 	refreshWorkspaces: () => Promise<void>;
@@ -230,15 +232,14 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 
 	const quickOpenConversations = useMemo<QuickOpenConversationItem[]>(() => {
 		if (!quickOpen) return [];
-		return listConversations(props.snapshot.nodes).map((entry) => ({
-			key: entry.key,
-			id: entry.agent.agentId,
-			label: agentLabel(entry.agent),
-			...(multiNode ? { nodeName: entry.node.info.name } : {}),
-			...(entry.agent.pinned ? { pinned: true } : {}),
-			updatedAt: entry.agent.updatedAt ?? entry.agent.createdAt ?? 0,
+		return (props.cloudConversations ?? []).map((conv) => ({
+			key: conv.id,
+			id: conv.id,
+			label: cloudConversationTitle(conv),
+			...(conv.pinned ? { pinned: true } : {}),
+			updatedAt: conv.updatedAt ?? conv.createdAt ?? 0,
 		}));
-	}, [quickOpen, props.snapshot.nodes, multiNode]);
+	}, [quickOpen, props.cloudConversations]);
 
 	return (
 		<>

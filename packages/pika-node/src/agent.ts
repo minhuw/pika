@@ -31,7 +31,6 @@ import type {
 	DaemonIngestIpcBridge,
 } from "@pika/agent-modules/host-context";
 import {
-	DEFAULT_CONVERSATION_TOOLS,
 	isBotPermissionMode,
 	isBotTriggerKind,
 	isServiceTier,
@@ -62,7 +61,6 @@ import {
 	type BotToolsConfig,
 	type BotTriggerKind,
 	type Checkout,
-	type ConversationTools,
 	type NodeEvent,
 	type NodeWorkerDiagnostic,
 	type OrchestrationBoardCard,
@@ -72,10 +70,8 @@ import {
 	type ServiceTier,
 } from "@pika/protocol/protocol";
 import {
-	conversationToolsRequireRecycle,
 	DEFAULT_COALESCE_MS,
 	IDLE_HIBERNATE_MS,
-	normalizeConversationTools,
 	PREWARM_IDLE_HIBERNATE_MS,
 	type HostConfigPayload,
 	type ParentToWorkerMessage,
@@ -309,7 +305,6 @@ export interface CatalogAgentRecord {
 	projectName?: string;
 	projectRoot?: string;
 	workspaceId?: string;
-	conversationTools?: ConversationTools;
 	botId?: string;
 	botPermissionMode?: BotPermissionMode;
 	botTriggerKind?: BotTriggerKind;
@@ -342,14 +337,12 @@ interface LiveWorker {
 	evicting: boolean;
 	stopping: boolean;
 	deleting: boolean;
-	pendingRecycle: boolean;
 	prewarmedOnly: boolean;
 	deferredHydration: boolean;
 	pendingInitialPrompt: boolean;
 	extensionErrorEmitted: boolean;
 	hostExitEmitted: boolean;
 	initErrorMessage?: string;
-	loadedConversationTools?: ConversationTools;
 	lastIdleAt: number;
 	rssBytes: number;
 	heapUsedBytes: number;
@@ -446,8 +439,6 @@ interface ManagedSession {
 	initialLanguage?: string;
 	worker?: LiveWorker;
 	hydrating?: Promise<void>;
-	toolsUpdatePromise?: Promise<void>;
-	recyclePromise?: Promise<void>;
 	evictPromise?: Promise<void>;
 	prewarmPromoted?: boolean;
 	cancelled?: boolean;
@@ -755,16 +746,6 @@ export class AgentManager {
 		return (indexed ? this.#sessions.get(indexed.agentId) : undefined) ?? this.#bySessionId.get(sessionId);
 	}
 
-	#maybeRecycleConversation(session: ManagedSession): void {
-		if (
-			session.record.kind === "conversation" &&
-			session.worker?.pendingRecycle &&
-			this.#canRecycleWorkerNow(session, session.worker)
-		) {
-			void this.#recycleConversationWorker(session, true).catch(() => {});
-		}
-	}
-
 	setRelayBridge(bridge: RelayWorkerBridge | undefined): void {
 		this.#options.relayBridge = bridge;
 	}
@@ -874,7 +855,8 @@ export class AgentManager {
 		const interactiveRows = db
 			.prepare(
 				`SELECT * FROM sessions
-				 WHERE NOT (kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat')
+				 WHERE kind != 'conversation'
+				   AND NOT (kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat')
 				 ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
 			)
 			.all(this.maxCatalogAgents) as unknown as SessionRow[];
@@ -889,6 +871,8 @@ export class AgentManager {
 		for (const row of rows) {
 			if (!row.agent_id || !row.session_id || !row.cwd) continue;
 			const resolvedKind: AgentKind = normalizeAgentKind(row.kind);
+			// Skip legacy local conversation rows cleanly without touching on-disk JSONL archives.
+			if (resolvedKind === "conversation") continue;
 			const isAutoBot = resolvedKind === "bot" && row.bot_trigger_kind !== null && row.bot_trigger_kind !== "chat";
 			if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) continue;
 			const rootSessionId = row.root_session_id || row.session_id;
@@ -901,15 +885,6 @@ export class AgentManager {
 			}
 			const sessionIds = normalizeSessionIds(rootSessionId, row.session_id, parsedSids);
 			const resolvedName = normalizeAgentSessionName(row.name ?? undefined);
-			let parsedConvTools: Partial<ConversationTools> | undefined;
-			if (resolvedKind === "conversation" && row.conversation_tools_json) {
-				try {
-					const obj = JSON.parse(row.conversation_tools_json) as unknown;
-					if (obj && typeof obj === "object" && !Array.isArray(obj)) parsedConvTools = obj as Partial<ConversationTools>;
-				} catch {
-					/* fallback */
-				}
-			}
 			let parsedBotTools: BotToolsConfig | undefined;
 			if (resolvedKind === "bot" && row.bot_tools_json) {
 				try {
@@ -948,14 +923,12 @@ export class AgentManager {
 							...(row.project_root ? { projectRoot: row.project_root } : {}),
 							...(row.workspace_id ? { workspaceId: row.workspace_id } : {}),
 						}
-					: resolvedKind === "bot"
-						? {
-								...(row.bot_id ? { botId: row.bot_id } : {}),
-								...(isBotPermissionMode(row.bot_permission_mode) ? { botPermissionMode: row.bot_permission_mode } : {}),
-								...(isBotTriggerKind(row.bot_trigger_kind) ? { botTriggerKind: row.bot_trigger_kind } : {}),
-								...(parsedBotTools ? { botTools: parsedBotTools } : {}),
-							}
-						: { conversationTools: normalizeConversationTools(parsedConvTools) }),
+					: {
+							...(row.bot_id ? { botId: row.bot_id } : {}),
+							...(isBotPermissionMode(row.bot_permission_mode) ? { botPermissionMode: row.bot_permission_mode } : {}),
+							...(isBotTriggerKind(row.bot_trigger_kind) ? { botTriggerKind: row.bot_trigger_kind } : {}),
+							...(parsedBotTools ? { botTools: parsedBotTools } : {}),
+						}),
 				createdAt: typeof row.created_at === "number" ? row.created_at : Date.now(),
 				updatedAt: typeof row.updated_at === "number" ? row.updated_at : Date.now(),
 				// No workers survive a daemon restart; previously active runs become hibernated/interrupted.
@@ -1011,7 +984,7 @@ export class AgentManager {
 			kind === "agent" ? (r.projectKey ?? null) : null,
 			kind === "agent" ? (r.projectName ?? null) : null,
 			kind === "agent" ? (r.projectRoot ?? null) : null,
-			kind === "conversation" ? JSON.stringify(normalizeConversationTools(r.conversationTools)) : null,
+			null,
 			kind === "bot" ? (r.botId ?? null) : null,
 			kind === "bot" ? (r.botPermissionMode ?? null) : null,
 			kind === "bot" ? (r.botTriggerKind ?? null) : null,
@@ -1208,7 +1181,6 @@ export class AgentManager {
 	#info(session: ManagedSession): AgentInfo {
 		const r = session.record;
 		const kind = normalizeAgentKind(r.kind);
-		const isConversation = kind === "conversation";
 		const isBot = kind === "bot";
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
 		const telemetry = this.#telemetryForInfo(session);
@@ -1234,18 +1206,17 @@ export class AgentManager {
 			...(r.serviceTier ? { serviceTier: r.serviceTier } : {}),
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
 			...(session.exited ? { exited: session.exited } : {}),
-			...(!isConversation && !isBot && session.placed
+			...(!isBot && session.placed
 				? { checkoutId: session.placed.checkoutId, worktreePath: session.placed.worktreePath }
 				: {}),
 			...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
 			...(telemetry ? { telemetry } : {}),
 			...(session.sessionModes !== undefined ? { sessionModes: session.sessionModes } : {}),
 			kind,
-			...(!isConversation && !isBot && r.workspaceId ? { workspaceId: r.workspaceId } : {}),
-			...(!isConversation && !isBot && r.projectKey ? { projectKey: r.projectKey } : {}),
-			...(!isConversation && !isBot && r.projectName ? { projectName: r.projectName } : {}),
-			...(!isConversation && !isBot && r.projectRoot ? { projectRoot: r.projectRoot } : {}),
-			...(isConversation ? { conversationTools: normalizeConversationTools(r.conversationTools) } : {}),
+			...(!isBot && r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+			...(!isBot && r.projectKey ? { projectKey: r.projectKey } : {}),
+			...(!isBot && r.projectName ? { projectName: r.projectName } : {}),
+			...(!isBot && r.projectRoot ? { projectRoot: r.projectRoot } : {}),
 			...(isBot && r.botId ? { botId: r.botId } : {}),
 			...(isBot && r.botPermissionMode ? { botPermissionMode: r.botPermissionMode } : {}),
 			...(isBot && r.botTriggerKind ? { botTriggerKind: r.botTriggerKind } : {}),
@@ -1501,7 +1472,6 @@ export class AgentManager {
 			...r,
 			kind: normalizeAgentKind(r.kind),
 			sessionIds: normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds),
-			...(r.conversationTools ? { conversationTools: { ...r.conversationTools } } : {}),
 			...(r.botTools ? { botTools: { ...r.botTools } } : {}),
 		};
 	}
@@ -1727,7 +1697,6 @@ export class AgentManager {
 		cleanEnv.PI_CODING_AGENT_DIR = this.#options.paths.agentDir;
 
 		const sessionKind: AgentKind = normalizeAgentKind(session.record.kind);
-		const isConversation = sessionKind === "conversation";
 		const isBot = sessionKind === "bot";
 
 		if (sessionKind === "agent") {
@@ -1737,7 +1706,6 @@ export class AgentManager {
 			chmodSync(session.record.cwd, 0o700);
 		}
 
-		const conversationTools = isConversation ? normalizeConversationTools(session.record.conversationTools) : undefined;
 		const resolvedBotConfig =
 			isBot && session.record.botId && !options.botMetadata && !session.botMetadata
 				? this.#options.botBridge?.resolveBotSessionConfig?.(session.record.botId)
@@ -1774,13 +1742,11 @@ export class AgentManager {
 			evicting: false,
 			stopping: false,
 			deleting: false,
-			pendingRecycle: false,
 			prewarmedOnly,
 			deferredHydration: Boolean(options.deferredHydration),
 			pendingInitialPrompt: Boolean(options.initialPrompt),
 			extensionErrorEmitted: false,
 			hostExitEmitted: false,
-			...(conversationTools ? { loadedConversationTools: { ...conversationTools } } : {}),
 			lastIdleAt: Date.now(),
 			rssBytes: 0,
 			heapUsedBytes: 0,
@@ -1842,11 +1808,7 @@ export class AgentManager {
 			worker.rejectReady(new NodeError("io", `agent-host spawn error: ${error.message}`));
 		});
 
-		const sessionDir = isConversation
-			? session.record.sessionFile
-				? dirname(session.record.sessionFile)
-				: session.record.cwd
-			: this.#options.paths.agentSessions;
+		const sessionDir = this.#options.paths.agentSessions;
 
 		const memoryConfig =
 			cfg.memory || cfg.dreamIdleMinutes !== undefined
@@ -1862,7 +1824,6 @@ export class AgentManager {
 			nodeHome: this.#options.paths.home,
 			agentDir: this.#options.paths.agentDir,
 			sessionKind,
-			...(conversationTools ? { conversationTools: { ...conversationTools } } : {}),
 			...(isBot && session.record.botId ? { botId: session.record.botId } : {}),
 			...(isBot && (botMetadata?.permissionMode ?? session.record.botPermissionMode)
 				? { botPermissionMode: botMetadata?.permissionMode ?? session.record.botPermissionMode }
@@ -1882,7 +1843,6 @@ export class AgentManager {
 			agentDir: this.#options.paths.agentDir,
 			sessionDir,
 			sessionKind,
-			...(conversationTools ? { conversationTools: { ...conversationTools } } : {}),
 			...(botMetadata ? { botMetadata } : {}),
 			...(botTools ? { botTools } : {}),
 			...(typeof options.maxTurns === "number" && options.maxTurns > 0 ? { maxTurns: options.maxTurns } : {}),
@@ -2561,7 +2521,6 @@ export class AgentManager {
 				if (prev !== next || nameChanged) this.#options.onChanged?.();
 				if (rotated || nameChanged) this.#notifyRelayUpsert(session, true);
 				this.#broadcastStatus(session, msg.availableCommands);
-				this.#maybeRecycleConversation(session);
 				return;
 			}
 			case "ui_request": {
@@ -2590,13 +2549,6 @@ export class AgentManager {
 					if (rotated) this.#notifyRelayUpsert(session, true);
 				}
 				pending.resolve({ command: pending.command ?? "", ...(msg.data ? { data: msg.data } : {}) });
-				return;
-			}
-			case "conversation.update_tools_reply": {
-				const pending = this.#takePendingRequest<{ needsRecycle: boolean; tools?: string[] }>(worker, msg.reqId);
-				if (!pending) return;
-				if (msg.ok) pending.resolve({ needsRecycle: Boolean(msg.needsRecycle), ...(msg.tools ? { tools: msg.tools } : {}) });
-				else pending.reject(new NodeError(msg.code ?? "io", msg.message ?? "conversation.updateTools failed"));
 				return;
 			}
 			case "context_details.reply": {
@@ -3185,10 +3137,7 @@ export class AgentManager {
 	): Promise<Results["agent.spawn"]> {
 		const { profile, ...base } = params;
 		if (profile.kind === "conversation") {
-			return await this.spawnConversation(peer, {
-				...base,
-				...(profile.tools ? { conversationTools: profile.tools } : {}),
-			});
+			throw new NodeError("unsupported", "Local node conversations have been removed; use Cloud Conversations");
 		}
 		if (profile.kind === "bot") {
 			const resolved = this.#options.botBridge?.resolveBotSessionConfig?.(profile.botId);
@@ -3325,59 +3274,6 @@ export class AgentManager {
 		);
 	}
 
-	async spawnConversation(
-		peer: AgentPeer | undefined,
-		params: {
-			agentId?: string;
-			name?: string;
-			provider?: string;
-			model?: string;
-			thinking?: string;
-			serviceTier?: ServiceTier;
-			language?: string;
-			conversationTools?: ConversationTools;
-			clientNonce?: string;
-			autoAttach?: boolean;
-			initialPrompt?: AgentInitialPrompt;
-			deferHydration?: boolean;
-		},
-	): Promise<Results["agent.spawn"]> {
-		const resolvedAgentId = params.agentId ?? newId();
-		if (params.agentId && this.#sessions.has(params.agentId)) {
-			throw new NodeError("conflict", `agent ${params.agentId} already exists`);
-		}
-		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
-			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
-		}
-		ensureDirs(this.#options.paths);
-		const sessionId = `sess_${randomBytes(12).toString("hex")}`;
-		const convDir = join(this.#options.paths.conversationsDir, sessionId);
-		mkdirSync(convDir, { recursive: true, mode: 0o700 });
-		chmodSync(convDir, 0o700);
-		const realCwd = safeRealpath(convDir);
-
-		return this.#spawnSession(
-			peer,
-			{
-				kind: "conversation",
-				agentId: resolvedAgentId,
-				sessionId,
-				cwd: convDir,
-				realCwd,
-				placed: undefined,
-				extraRecord: { conversationTools: normalizeConversationTools(params.conversationTools) },
-				onFailCleanup: () => {
-					try {
-						rmSync(convDir, { recursive: true, force: true });
-					} catch {
-						/* ignore */
-					}
-				},
-			},
-			params,
-		);
-	}
-
 	/**
 	 * Silent typing-triggered hibernated pre-warm (`"agent.prewarm"`, Locked Decision #1):
 	 * Never evicts, never queues (`#hydrationQueue`), never throws `busy_queued`.
@@ -3390,7 +3286,6 @@ export class AgentManager {
 			this.#disposed ||
 			session.record.archived ||
 			session.record.runState !== "hibernated" ||
-			session.recyclePromise ||
 			session.evictPromise
 		) {
 			return { status: "skipped_state", agentId };
@@ -3425,117 +3320,6 @@ export class AgentManager {
 			}
 		});
 		return { status: "hydrating", agentId };
-	}
-
-	#canRecycleWorkerNow(session: ManagedSession, worker: LiveWorker): boolean {
-		return (
-			isWorkerActive(worker) &&
-			session.record.runState === "idle" &&
-			session.pendingRequests.size === 0 &&
-			worker.activeDescendants === 0 &&
-			worker.activeOneShotProcesses === 0
-		);
-	}
-
-	async #recycleConversationWorker(session: ManagedSession, rehydrate: boolean): Promise<void> {
-		if (session.recyclePromise) {
-			await session.recyclePromise;
-			return;
-		}
-		const worker = session.worker;
-		if (!worker || !worker.pendingRecycle || !this.#canRecycleWorkerNow(session, worker)) return;
-		const run = (async () => {
-			worker.pendingRecycle = false;
-			const evicted = await this.#evictWorker(session);
-			if (!evicted) {
-				if (session.worker === worker) worker.pendingRecycle = true;
-				return;
-			}
-			if (rehydrate && !this.#disposed && this.#sessions.has(session.record.agentId)) {
-				await this.#ensureHydrated(session);
-			}
-		})();
-		session.recyclePromise = run;
-		try {
-			await run;
-		} finally {
-			if (session.recyclePromise === run) session.recyclePromise = undefined;
-		}
-	}
-
-	#sendUpdateToolsToWorker(
-		worker: LiveWorker,
-		conversationTools: ConversationTools,
-	): Promise<{ needsRecycle: boolean; tools?: string[] }> {
-		return this.#sendWorkerRequest(
-			worker,
-			"ctools",
-			(reqId) => ({ type: "conversation.update_tools", reqId, conversationTools }),
-			{ timeoutError: "conversation.updateTools timed out" },
-		);
-	}
-
-	async #applyToolsUpdateToWorker(session: ManagedSession, worker: LiveWorker, tools: ConversationTools): Promise<void> {
-		const reply = await this.#sendUpdateToolsToWorker(worker, tools);
-		if (session.worker === worker) worker.pendingRecycle = reply.needsRecycle;
-		if (reply.needsRecycle && this.#canRecycleWorkerNow(session, worker)) {
-			await this.#recycleConversationWorker(session, true);
-		}
-	}
-
-	async updateConversationTools(agentId: string, tools: ConversationTools): Promise<AgentInfo> {
-		const session = this.#requireAgent(agentId);
-		if (session.record.kind !== "conversation") {
-			throw new NodeError("invalid", `agent ${agentId} is not a conversation`);
-		}
-		const nextTools = normalizeConversationTools(tools);
-		session.record.conversationTools = nextTools;
-		session.record.updatedAt = Date.now();
-		this.#persistSessionNow(session);
-
-		const worker = session.worker;
-		const workerLive = isWorkerActive(worker, true);
-		const needsImmediateLowRamRecycle =
-			workerLive &&
-			Boolean(worker.loadedConversationTools && conversationToolsRequireRecycle(worker.loadedConversationTools, nextTools)) &&
-			this.#canRecycleWorkerNow(session, worker) &&
-			!this.#hasEnoughMemory();
-
-		if (needsImmediateLowRamRecycle && worker) {
-			try {
-				if (session.toolsUpdatePromise) await session.toolsUpdatePromise;
-				await this.#applyToolsUpdateToWorker(session, worker, nextTools);
-				return this.#info(session);
-			} finally {
-				this.#broadcastStatus(session);
-			}
-		}
-
-		const info = this.#info(session);
-		this.#options.broadcast({ type: "agent.status", agent: info });
-
-		if (workerLive || session.hydrating || session.recyclePromise) {
-			const prev = session.toolsUpdatePromise;
-			const task = (async () => {
-				if (prev) await prev.catch(() => {});
-				if (session.hydrating) await session.hydrating.catch(() => {});
-				if (session.recyclePromise) await session.recyclePromise.catch(() => {});
-				if (this.#disposed || !this.#sessions.has(session.record.agentId)) return;
-				const currentWorker = session.worker;
-				if (!isWorkerActive(currentWorker)) return;
-				await this.#applyToolsUpdateToWorker(session, currentWorker, normalizeConversationTools(session.record.conversationTools));
-			})()
-				.catch((error) => {
-					this.#options.log(
-						`background conversation.updateTools failed for ${session.record.agentId}: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				})
-				.finally(() => {
-					if (session.toolsUpdatePromise === task) session.toolsUpdatePromise = undefined;
-				});
-			session.toolsUpdatePromise = task;
-		}
-		return info;
 	}
 
 	#requireAgent(agentId: string): ManagedSession {
@@ -3670,7 +3454,7 @@ export class AgentManager {
 					this.#notifyRelayUpsert(session, true);
 				}
 			}
-			if (!session.worker && session.record.kind !== "conversation") {
+			if (!session.worker) {
 				if (readPersistedSwarmModeFromIndexedBranch(result.branch)) {
 					session.sessionModes = ["swarm"];
 				} else if (session.sessionModes?.includes("swarm")) {
@@ -3897,9 +3681,6 @@ export class AgentManager {
 
 	async command(agentId: string, command: AgentCommand): Promise<{ response: AgentCommandResponse; agent?: AgentInfo }> {
 		const session = this.#requireAgent(agentId);
-		if (command.type === "orchestration" && session.record.kind === "conversation") {
-			throw new NodeError("unsupported", "orchestration commands are not supported in conversation sessions");
-		}
 		session.cancelled = false;
 		const isConfigCommand =
 			command.type === "set_model" || command.type === "set_thinking_level" || command.type === "set_service_tier";
@@ -3911,8 +3692,6 @@ export class AgentManager {
 			isConfigCommand &&
 			!liveWorker &&
 			!session.hydrating &&
-			!session.recyclePromise &&
-			!session.toolsUpdatePromise &&
 			!session.evictPromise
 		) {
 			let data: Record<string, unknown>;
@@ -3983,17 +3762,8 @@ export class AgentManager {
 			this.#preemptDreamPeers(session.record.cwd, session.record.agentId);
 			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
 		}
-		while (session.toolsUpdatePromise || session.recyclePromise || session.evictPromise) {
-			if (session.toolsUpdatePromise) await session.toolsUpdatePromise;
-			if (session.recyclePromise) await session.recyclePromise;
-			if (session.evictPromise) await session.evictPromise;
-		}
-		if (
-			session.record.kind === "conversation" &&
-			session.worker?.pendingRecycle &&
-			this.#canRecycleWorkerNow(session, session.worker)
-		) {
-			await this.#recycleConversationWorker(session, true);
+		while (session.evictPromise) {
+			await session.evictPromise;
 		}
 		await this.#ensureHydrated(session);
 		const worker = session.worker;
@@ -4020,7 +3790,6 @@ export class AgentManager {
 		this.#sendToWorker(session.worker, { type: "ui_response", requestId, response });
 		const info = this.#info(session);
 		this.#options.broadcast({ type: "agent.status", agent: info });
-		this.#maybeRecycleConversation(session);
 		return info;
 	}
 
@@ -4092,12 +3861,15 @@ export class AgentManager {
 		const resumedName = typeof fileIndex.sessionName === "string" ? fileIndex.sessionName : undefined;
 
 		if (!session) {
+			const inConvDir = inside(sessionFile, this.#options.paths.conversationsDir);
+			const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : fileIndex.kind ?? "agent");
+			if (kind === "conversation") {
+				throw new NodeError("unsupported", "Legacy local conversations are read-only in Pika Archive; use Cloud Conversations for new chats");
+			}
 			if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
 				throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 			}
-			const inConvDir = inside(sessionFile, this.#options.paths.conversationsDir);
-			const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : fileIndex.kind ?? "agent");
-			const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : kind === "conversation" ? dirname(sessionFile) : this.#options.paths.home;
+			const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : this.#options.paths.home;
 			const realCwd = safeRealpath(cwd);
 			const agentId = indexed?.agentId ?? newId();
 			const now = Date.now();
@@ -4117,7 +3889,6 @@ export class AgentManager {
 				leafId: null,
 				sessionFile,
 				...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: project.projectRoot } : {}),
-				...(kind === "conversation" ? { conversationTools: { ...DEFAULT_CONVERSATION_TOOLS } } : {}),
 				createdAt: now,
 				updatedAt: now,
 				runState: "hibernated",
@@ -4214,6 +3985,14 @@ export class AgentManager {
 			for (const sid of [...targetSessionIds]) {
 				const session = this.#resolveSessionBySid(sid);
 				if (!session) {
+					const indexed = this.#sessionIndex.get(sid);
+					if (indexed?.sessionFile) {
+						targetFiles.add(indexed.sessionFile);
+						if (inside(indexed.sessionFile, this.#options.paths.conversationsDir)) {
+							removedConversationDirs.add(dirname(indexed.sessionFile));
+						}
+					}
+					if (indexed?.agentId) this.#markSessionDeleted(indexed.agentId);
 					if (this.#sessionIndex.delete(sid)) this.#markIndexDeleted(sid);
 					this.#deletedLineageSids.add(sid);
 					continue;

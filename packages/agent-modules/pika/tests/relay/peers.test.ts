@@ -3,7 +3,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { normalizePeerCwd, PEERS_TYPE, peerUpdate, sameCwdPeersFromRooms, sameCwdPeersFromSessions, toldPeers } from "../../relay/peers.ts";
 import type { OnlineSession, RelayRoom, RoomMember } from "../../relay/protocol.ts";
-import { appendReplies, branchCustom, fakeEntries, recordSystem, relayStatus, relaySuite, sleep, type Harness } from "./support/runtime.ts";
+import { appendReplies, branchCustom, fakeEntries, recordSystem, relaySuite, sleep, type Harness } from "./support/runtime.ts";
 
 const [ME, PEER_A, PEER_B, DEVICE, CWD] = ["019a0f3c-7d2e-7b1a-9c4f-2e8d6b5a4c3f", "019a0f3c-8e1f-7c2b-8d5e-3f9e7c6b5d4a", "019a0f3c-9f20-7d3c-9e6f-4a0f8d7c6e5b", "dev-macbook", "/Users/dev/repos/pika"];
 const mkMember = (sessionId: string, name: string, o: Partial<RoomMember> = {}): RoomMember => ({ sessionId, device: DEVICE, cwd: CWD, name, state: "idle", online: true, joinedAt: 0, ...o });
@@ -70,16 +70,5 @@ describe("relay same-(device, cwd) peer awareness (AgentSession integration)", (
 		const afterLeave = peerEntries(h1);
 		expect([systems.length, systems[3], afterLeave.length, afterLeave[1]!.display, String(afterLeave[1]!.content), String(afterLeave[1]!.content)])
 			.toEqual([4, systems[0], 2, false, expect.stringContaining("Peer left this directory"), expect.stringContaining(h2.id)]);
-	});
-
-	it("blocks relay connection and peer notices in Conversation mode", async () => {
-		s.workspace.enable({
-			serverUrl: s.relay.url,
-			relay: s.relay.createBridge(),
-			config: { sessionKind: "conversation", conversationTools: { browser: false, mcp: false, memory: true, web: false } },
-		});
-		const h = await s.open({ mode: "rpc" });
-		await sleep(40);
-		expect([s.relay.online(h.id), relayStatus(h.id), h.session.getActiveToolNames().includes("relay_send")]).toEqual([undefined, expect.stringMatching(/conversations do not connect to relay/i), false]);
 	});
 });

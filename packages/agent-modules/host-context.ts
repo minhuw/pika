@@ -24,7 +24,6 @@ import {
 	type BotPermissionMode,
 	type BotToolsConfig,
 	type BotTriggerKind,
-	type ConversationTools,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -60,7 +59,6 @@ export {
 	type BotPermissionMode,
 	type BotToolsConfig as RuntimeBotTools,
 	type BotTriggerKind,
-	type ConversationTools as RuntimeConversationTools,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -108,7 +106,6 @@ export interface AgentHostConfig {
 	agentDir?: string;
 	optionalModules?: readonly string[];
 	sessionKind?: AgentKind;
-	conversationTools?: ConversationTools;
 	botId?: string;
 	botPermissionMode?: BotPermissionMode;
 	memory?: RuntimeHostMemoryConfig;

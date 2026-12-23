@@ -597,23 +597,21 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		];
 		render(
 			<ConversationsSidebar
-				nodes={[]}
-				onSelect={vi.fn()}
-				onNewConversation={vi.fn()}
 				cloudEnabled
-				cloudConversations={items}
-				selectedCloudId="cc_run"
-				onSelectCloud={onSelectCloud}
-				onNewCloudConversation={onNewCloud}
-				onToggleCloudPin={vi.fn()}
-				onArchiveCloud={vi.fn()}
-				onDeleteCloud={vi.fn()}
-				onRepairCloudArchive={vi.fn()}
-				onExportCloud={vi.fn()}
+				conversations={items}
+				selectedId="cc_run"
+				onSelect={onSelectCloud}
+				onNewConversation={onNewCloud}
+				onTogglePin={vi.fn()}
+				onArchive={vi.fn()}
+				onDelete={vi.fn()}
+				onRepairArchive={vi.fn()}
+				onExport={vi.fn()}
 			/>,
 		);
 
-		expect(document.querySelector("[data-conversations-section='cloud']")).not.toBeNull();
+		expect(document.querySelector("[data-conversations-section='cloud']")).toBeNull();
+		expect(document.querySelector("[data-conversations-section='recents']")).not.toBeNull();
 		expect(document.querySelector("[data-conversation-no-nodes]")).toBeNull();
 		expect(document.querySelector("[data-cloud-row-desync='cc_desync']")).not.toBeNull();
 		expect(document.querySelector("[data-cloud-row-sealed='cc_sealed']")).not.toBeNull();
@@ -621,7 +619,7 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 		fireEvent.click(document.querySelector("[data-cloud-conversation-row='cc_desync']")!);
 		expect(onSelectCloud).toHaveBeenCalledWith("cc_desync");
 
-		fireEvent.click(document.querySelector("[data-new-cloud-conversation]")!);
+		fireEvent.click(document.querySelector("[data-new-conversation]")!);
 		expect(onNewCloud).toHaveBeenCalled();
 	});
 
@@ -1714,21 +1712,18 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 			});
 			return (
 				<ConversationsSidebar
-					nodes={[]}
-					onSelect={vi.fn()}
-					onNewConversation={vi.fn()}
 					cloudEnabled={ctrl.enabled}
 					cloudDrainMode={ctrl.drainMode}
 					cloudAcceptNew={ctrl.acceptNew}
-					cloudConversations={ctrl.conversations}
-					cloudShowArchived={ctrl.showArchived}
-					onToggleCloudArchived={ctrl.setShowArchived}
-					cloudHasMore={ctrl.hasMoreConversations}
-					cloudLoadingMore={ctrl.loadingMoreConversations}
-					onLoadMoreCloud={() => void ctrl.loadMoreConversations()}
-					hasVerifiedCloudExport={ctrl.hasVerifiedExport}
-					onSelectCloud={ctrl.selectConversation}
-					onNewCloudConversation={ctrl.startNewDraft}
+					conversations={ctrl.conversations}
+					showArchived={ctrl.showArchived}
+					onToggleArchived={ctrl.setShowArchived}
+					hasMore={ctrl.hasMoreConversations}
+					loadingMore={ctrl.loadingMoreConversations}
+					onLoadMore={() => void ctrl.loadMoreConversations()}
+					hasVerifiedExport={ctrl.hasVerifiedExport}
+					onSelect={ctrl.selectConversation}
+					onNewConversation={ctrl.startNewDraft}
 				/>
 			);
 		}
@@ -2113,15 +2108,12 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		const activeConv = makeConversation({ id: "cc_side_del", name: "Important Architecture Thread" });
 		render(
 			<ConversationsSidebar
-				nodes={[]}
+				cloudEnabled
+				conversations={[activeConv]}
+				selectedId={activeConv.id}
 				onSelect={vi.fn()}
 				onNewConversation={vi.fn()}
-				cloudEnabled
-				cloudConversations={[activeConv]}
-				selectedCloudId={activeConv.id}
-				onSelectCloud={vi.fn()}
-				onNewCloudConversation={vi.fn()}
-				onDeleteCloud={onDeleteCloud}
+				onDelete={onDeleteCloud}
 			/>,
 		);
 
@@ -3982,14 +3974,13 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		const onRetryCloudList = vi.fn();
 		const { rerender } = render(
 			<ConversationsSidebar
-				nodes={[]}
+				cloudEnabled
+				conversations={[]}
 				onSelect={vi.fn()}
 				onNewConversation={vi.fn()}
-				cloudEnabled
-				cloudConversations={[]}
-				cloudLoadingList
-				cloudListError={null}
-				onRetryCloudList={onRetryCloudList}
+				loading
+				listError={null}
+				onRetryList={onRetryCloudList}
 			/>,
 		);
 		expect(document.querySelector("[data-cloud-conversations-loading]")).not.toBeNull();
@@ -3997,14 +3988,13 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 
 		rerender(
 			<ConversationsSidebar
-				nodes={[]}
+				cloudEnabled
+				conversations={[]}
 				onSelect={vi.fn()}
 				onNewConversation={vi.fn()}
-				cloudEnabled
-				cloudConversations={[]}
-				cloudLoadingList={false}
-				cloudListError={new ApiError(503, "Cloud catalog unavailable")}
-				onRetryCloudList={onRetryCloudList}
+				loading={false}
+				listError={new ApiError(503, "Cloud catalog unavailable")}
+				onRetryList={onRetryCloudList}
 			/>,
 		);
 		const errBox = document.querySelector("[data-cloud-conversations-error]")!;

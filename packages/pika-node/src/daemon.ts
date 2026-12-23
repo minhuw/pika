@@ -782,7 +782,7 @@ export class Daemon {
 			case "agent.models":
 				return await this.models.catalog();
 			case "conversation.updateTools":
-				return { agent: await this.agents.updateConversationTools(request.agentId, request.conversationTools) };
+				throw new NodeError("unsupported", "Local node conversations have been removed; use Cloud Conversations");
 
 			// Native Pika Bots (`docs/specs/BOTS.md` §6.2)
 			case "bot.list":

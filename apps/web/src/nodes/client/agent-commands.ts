@@ -5,8 +5,6 @@ import {
 	type AgentInfo,
 	type AgentStopTaskResult,
 	type AgentUIResponse,
-	type ConversationTools,
-	DEFAULT_CONVERSATION_TOOLS,
 	isAgentStopTaskResult,
 	isServiceTier,
 	LIMITS,
@@ -47,7 +45,6 @@ import {
 import {
 	type AgentThreadState,
 	type ArchiveCoalescerState,
-	CONVERSATION_TOOL_KEYS,
 	type CommandAgentOptions,
 	type NodeEntry,
 } from "./types";
@@ -602,48 +599,4 @@ export async function executeStopAgentTask(
 			ctx.emit();
 		}
 	});
-}
-
-export async function executeUpdateConversationTools(
-	ctx: AgentCommandContext,
-	node: string,
-	agentId: string,
-	conversationTools: ConversationTools,
-): Promise<AgentInfo> {
-	const entry = ctx.getEntry(node);
-	const currentTools = entry.agents.find((a) => a.agentId === agentId)?.conversationTools ?? DEFAULT_CONVERSATION_TOOLS;
-
-	for (const key of CONVERSATION_TOOL_KEYS) {
-		const nextVal = Boolean(conversationTools[key]);
-		if (nextVal !== Boolean(currentTools[key])) {
-			entry.ledger.begin({
-				lane: agentLane(agentId, `conversationTools:${key}`),
-				entityKind: "agent",
-				entityId: agentId,
-				patch: { kind: "conversationTool", tool: key, enabled: nextVal },
-			});
-		}
-	}
-	reprojectAgents(entry);
-	ctx.emit();
-
-	return enqueueCoalesced(
-		entry.toolsCoalescers,
-		agentId,
-		() => ({ inFlight: false, dirty: false, pendingWaiters: [] }),
-		undefined,
-		async () => {
-			const projected = entry.agents.find((a) => a.agentId === agentId);
-			const desired: ConversationTools = { ...(projected?.conversationTools ?? conversationTools) };
-			const sentLanes: Array<{ lane: string; seq: number }> = [];
-			for (const key of CONVERSATION_TOOL_KEYS) {
-				const lane = agentLane(agentId, `conversationTools:${key}`);
-				const active = entry.ledger.get(lane);
-				if (active) sentLanes.push({ lane, seq: active.seq });
-			}
-			return commitCoalescedAgentMutation(ctx, node, entry, sentLanes, () =>
-				ctx.ask(node, "conversation.updateTools", { agentId, conversationTools: desired }),
-			);
-		},
-	);
 }

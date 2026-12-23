@@ -18,7 +18,7 @@ const CORE_BUILTINS: readonly AgentSlashCommand[] = [
 ];
 
 /**
- * Extension commands present in BOTH `AGENT_RUNTIME_MODULES` and `AGENT_CONVERSATION_MODULES`
+ * Core extension commands shared across agent sessions
  * (`packages/agent-modules/manifest.ts`).
  */
 const SHARED_EXTENSIONS: readonly AgentSlashCommand[] = [

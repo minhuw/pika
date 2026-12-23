@@ -14,7 +14,7 @@ import recallExtension from "./recall/index.ts";
 import relayExtension from "./relay/index.ts";
 import { type RepositoryInfo, resolveRepository } from "./repository.ts";
 import { usageExtension } from "./usage.ts";
-import { completeSubcommand, cwdOf, isChildLink, isRecord, SESSION_LINK_TYPE } from "./util.ts";
+import { completeSubcommand, cwdOf, isRecord, SESSION_LINK_TYPE } from "./util.ts";
 
 export { SESSION_LINK_TYPE };
 export const SESSION_KIND_TYPE = "pi-extensions.session-kind";
@@ -40,14 +40,14 @@ const shared = (host: AgentHostContext): SharedCaptureState =>
 
 export function sessionKindOf(ctx?: ExtensionContext, host?: AgentHostContext): RuntimeSessionKind {
 	const configured = host?.config.sessionKind;
-	if (configured === "conversation" || configured === "agent" || configured === "bot") return configured;
+	if (configured === "agent" || configured === "bot") return configured;
 	if (ctx) {
 		const entries = ctx.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i];
 			if (entry?.type === "custom" && entry.customType === SESSION_KIND_TYPE) {
 				const kind = (entry.data as { kind?: unknown } | undefined)?.kind;
-				if (kind === "conversation" || kind === "agent" || kind === "bot") return kind;
+				if (kind === "agent" || kind === "bot") return kind;
 			}
 		}
 	}
@@ -140,10 +140,10 @@ export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = crea
 		return undefined;
 	}
 
-	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo, isConv = sessionKindOf(ctx, host) === "conversation"): Record<string, unknown> {
+	function sessionMeta(ctx: ExtensionContext, repository: RepositoryInfo): Record<string, unknown> {
 		const manager = ctx.sessionManager;
 		const parentSession = manager.getHeader()?.parentSession;
-		return { sessionId: manager.getSessionId(), cwd: cwdOf(ctx), ...(parentSession ? { parentSession } : {}), ...(isConv ? { kind: "conversation" } : repository) };
+		return { sessionId: manager.getSessionId(), cwd: cwdOf(ctx), ...(parentSession ? { parentSession } : {}), ...repository };
 	}
 
 	function start(ctx: ExtensionContext): void {
@@ -158,16 +158,15 @@ export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = crea
 		const capture = new SessionCapture(id, key, self, (snapshot) => pi.appendEntry("pi-extensions.context-snapshot", snapshot));
 		capture.seedSnapshotHash(latestSnapshotHash(ctx));
 		captures.set(id, capture);
-		const isConv = sessionKindOf(ctx, host) === "conversation";
 		const cwd = cwdOf(ctx);
-		capture.opened = (isConv ? Promise.resolve<RepositoryInfo>({}) : resolveRepository(cwd))
+		capture.opened = resolveRepository(cwd)
 			.then((repository) => {
 				if (shared(host).captures.get(id) !== capture) return;
 				host.daemon?.ingest?.openStream({
 					sessionId: id,
 					sessionFile: file,
 					cwd,
-					meta: sessionMeta(ctx, repository, isConv),
+					meta: sessionMeta(ctx, repository),
 				});
 			})
 			.catch(() => undefined);
@@ -177,16 +176,9 @@ export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = crea
 		const capture = owned(ctx);
 		if (!capture) return;
 		await capture.opened;
-		const isConv = sessionKindOf(ctx, host) === "conversation";
-		const repository = isConv ? {} : await resolveRepository(cwdOf(ctx));
+		const repository = await resolveRepository(cwdOf(ctx));
 		if (shared(host).captures.get(capture.sessionId) !== capture) return;
-		host.daemon?.ingest?.setMeta({ sessionId: capture.sessionId, meta: sessionMeta(ctx, repository, isConv) });
-	}
-
-	function stampSessionKind(ctx: ExtensionContext): void {
-		if (host.config.sessionKind !== "conversation" || isChildLink(ctx)) return;
-		const stamped = ctx.sessionManager.getEntries().some((e) => e.type === "custom" && e.customType === SESSION_KIND_TYPE && (e.data as { kind?: unknown } | undefined)?.kind === "conversation");
-		if (!stamped) pi.appendEntry(SESSION_KIND_TYPE, { kind: "conversation" });
+		host.daemon?.ingest?.setMeta({ sessionId: capture.sessionId, meta: sessionMeta(ctx, repository) });
 	}
 
 	function attach(ctx: ExtensionContext): void {
@@ -207,7 +199,7 @@ export function captureExtension(pi: ExtensionAPI, host: AgentHostContext = crea
 	const pokeStream = (capture: SessionCapture) => host.daemon?.ingest?.poke(capture.sessionId);
 
 	pi.on("session_start", (_event, ctx) => {
-		guard(() => { stampSessionKind(ctx); attach(ctx); });
+		guard(() => { attach(ctx); });
 	});
 	pi.on("context_with_system", (event, ctx) => { withOwned(ctx, (c) => c.onContext(event.messages)); return undefined; });
 	pi.on("before_provider_request", (_event, ctx) => { withOwned(ctx, (c) => c.onPayload()); return undefined; });

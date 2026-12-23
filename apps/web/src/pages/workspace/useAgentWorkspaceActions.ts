@@ -3,10 +3,9 @@ import type { NavigateFunction, SetURLSearchParams } from "react-router";
 import type { PikaApi } from "../../lib/api";
 import type { WorkspaceSummary } from "../../lib/types";
 import { NodeRequestError } from "../../nodes/channel";
-import { isConversationAgent, type NodesClient, type NodesSnapshot, type NodeView } from "../../nodes/client";
-import type { AgentInfo, ConversationTools, ServiceTier, TerminalInfo } from "../../nodes/contract";
+import type { NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
+import type { AgentInfo, ServiceTier, TerminalInfo } from "../../nodes/contract";
 import { collectLiveWorkspaceIds, reconcileWorkspaceOverrides } from "../../nodes/workspace/agent-grouping";
-import { conversationKey, listConversations } from "../../nodes/workspace/ConversationsView";
 import type { OpenAgentDraftOptions } from "../../nodes/workspace/AgentRail";
 import type { DraftThreadSubmitParams } from "../../nodes/workspace/DraftThreadView";
 import { agentInboxKey } from "../../nodes/workspace/inbox";
@@ -213,7 +212,6 @@ export function useAgentWorkspaceActions(params: {
 	const {
 		client,
 		hub,
-		snapshot,
 		shell,
 		majorMode,
 		ready,
@@ -232,19 +230,6 @@ export function useAgentWorkspaceActions(params: {
 		onAssignAgentWorkspace,
 	} = params;
 
-	// RFC-008 repo-less Conversations domain state.
-	const conversations = useMemo(() => listConversations(snapshot.nodes), [snapshot.nodes]);
-	const [selectedConversationKey, setSelectedConversationKey] = useState<string | undefined>();
-	const [conversationDraft, setConversationDraft] = useState(false);
-	const activeConversation = useMemo(() => {
-		if (conversationDraft) return undefined;
-		if (selectedConversationKey) {
-			const matched = conversations.find((item) => item.key === selectedConversationKey);
-			if (matched) return matched;
-		}
-		return conversations[0];
-	}, [conversationDraft, conversations, selectedConversationKey]);
-
 	const [unreadAgents, setUnreadAgents] = useState<ReadonlySet<string>>(() => new Set());
 	const [companionDraft, setCompanionDraft] = useState(false);
 	const [boundAgentByNode, setBoundAgentByNode] = useState<Record<string, string>>({});
@@ -252,13 +237,9 @@ export function useAgentWorkspaceActions(params: {
 	const [companionAgentMountKey, setCompanionAgentMountKey] = useState<Record<string, string>>({});
 
 	const cancelledSpawnsRef = useRef(new Set<string>());
-	const selectedConversationKeyRef = useRef<string | undefined>(selectedConversationKey);
 	const boundAgentByNodeRef = useRef<Record<string, string>>(boundAgentByNode);
 	const attachCountsRef = useRef(new Map<string, number>());
 
-	useEffect(() => {
-		selectedConversationKeyRef.current = selectedConversationKey;
-	}, [selectedConversationKey]);
 	useEffect(() => {
 		boundAgentByNodeRef.current = boundAgentByNode;
 	}, [boundAgentByNode]);
@@ -321,14 +302,6 @@ export function useAgentWorkspaceActions(params: {
 		void (async () => {
 			try {
 				const resumed = await client.resumeAgent(ready.info.id, resumeSessionId);
-				if (isConversationAgent(resumed)) {
-					shell.setDomain("conversations");
-					shell.setLayout({ domain: "conversations", railOpen: true });
-					setConversationDraft(false);
-					setSelectedConversationKey(conversationKey(ready.info.id, resumed.agentId));
-					clearResumeParam();
-					return;
-				}
 				const targetWs = hub.get(ready.info.id);
 				const targetPlace = placeFor(ready.info.id, resumed);
 				targetWs.knowAgent(resumed.agentId);
@@ -573,70 +546,6 @@ export function useAgentWorkspaceActions(params: {
 		[client, companionDraftKeyByNode, executeAgentSpawn, hub, majorMode, place, placeFor, ready],
 	);
 
-	const handleSpawnConversation = useCallback(
-		async (
-			targetNodeId: string,
-			input: {
-				message: string;
-				provider?: string;
-				model?: string;
-				thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-				serviceTier?: ServiceTier;
-				language?: string;
-				conversationTools: { browser: boolean; mcp: boolean; memory: boolean; web: boolean };
-			},
-		) => {
-			if (!client) throw new Error("Workspace is not connected.");
-			const spawn = client.beginThreadSpawn(targetNodeId, {
-				kind: "conversation",
-				cwd: "",
-				conversationTools: input.conversationTools,
-				...optionalModelFields(input),
-				message: input.message,
-				phase: "spawning",
-			});
-			const convKey = conversationKey(targetNodeId, spawn.agentId);
-			setConversationDraft(false);
-			setSelectedConversationKey(convKey);
-
-			const restoreDraftIfSelected = () => {
-				if (selectedConversationKeyRef.current === convKey) {
-					setSelectedConversationKey(undefined);
-					setConversationDraft(true);
-				}
-			};
-			let spawnRes: Awaited<ReturnType<NodesClient["spawnConversationDetailed"]>>;
-			try {
-				spawnRes = await client.spawnConversationDetailed(targetNodeId, {
-					agentId: spawn.agentId,
-					...optionalModelFields(input),
-					tools: input.conversationTools,
-					...buildFastSpawnFields(input.message),
-				});
-			} catch (error) {
-				client.failPendingSpawn(targetNodeId, spawn.agentId);
-				restoreDraftIfSelected();
-				throw error;
-			}
-			const created = spawnRes.agent;
-			if (client.isSpawnCancelled(targetNodeId, spawn.agentId) || client.isSpawnCancelled(targetNodeId, created.agentId)) {
-				client.releaseSpawnQueue(targetNodeId, created.agentId, { rejectError: new Error("Thread cancelled before start.") });
-				restoreDraftIfSelected();
-				return;
-			}
-			if (created.agentId !== spawn.agentId) {
-				const realKey = conversationKey(targetNodeId, created.agentId);
-				setSelectedConversationKey((current) => (current === convKey ? realKey : current));
-			}
-			await runPostSpawnBootstrap(client, targetNodeId, created.agentId, spawnRes, {
-				message: input.message,
-				initialPromptId: spawn.initialPromptId,
-				attach: true,
-			});
-		},
-		[client],
-	);
-
 	const archiveAgent = useCallback(
 		async (node: string, agentId: string, archived: boolean) => {
 			if (!client) return;
@@ -663,22 +572,6 @@ export function useAgentWorkspaceActions(params: {
 		async (targetNodeId: string, agentId: string, tier: ServiceTier) => {
 			if (!client) return;
 			await client.setAgentServiceTier(targetNodeId, agentId, tier);
-		},
-		[client],
-	);
-
-	const handleUpdateConversationTools = useCallback(
-		async (targetNodeId: string, agentId: string, tools: ConversationTools) => {
-			if (!client) throw new Error("Workspace is not connected.");
-			await client.updateConversationTools(targetNodeId, agentId, tools);
-		},
-		[client],
-	);
-
-	const handleToggleConversationTool = useCallback(
-		async (targetNodeId: string, agentId: string, tool: keyof ConversationTools) => {
-			if (!client) throw new Error("Workspace is not connected.");
-			await client.toggleConversationTool(targetNodeId, agentId, tool);
 		},
 		[client],
 	);
@@ -750,26 +643,7 @@ export function useAgentWorkspaceActions(params: {
 		[client, readyNodeId, attachAgentRef, detachAgentRef, shell, archiveAgent, openBrowserTab, newTerminal, place],
 	);
 
-	const toggleConversationPin = useCallback(
-		(targetNodeId: string, agent: AgentInfo) => void shell.runOptimistic(() => client!.toggleAgentPin(targetNodeId, agent.agentId)),
-		[client, shell],
-	);
-	const archiveConversation = useCallback(
-		(targetNodeId: string, agent: AgentInfo) => void shell.runOptimistic(() => client!.archiveAgent(targetNodeId, agent.agentId, true)),
-		[client, shell],
-	);
-	const deleteConversation = useCallback(
-		(targetNodeId: string, agent: AgentInfo) => shell.setDeletingAgent({ node: targetNodeId, agent }),
-		[shell],
-	);
-
 	return {
-		conversations,
-		selectedConversationKey,
-		setSelectedConversationKey,
-		conversationDraft,
-		setConversationDraft,
-		activeConversation,
 		unreadAgents,
 		setUnreadAgents,
 		clearAgentUnread,
@@ -785,18 +659,12 @@ export function useAgentWorkspaceActions(params: {
 		openDraftThread,
 		submitDraftThread,
 		submitCompanionDraft,
-		handleSpawnConversation,
 		archiveAgent,
 		handlePrefetchAgent,
 		handleChangeServiceTier,
-		handleUpdateConversationTools,
-		handleToggleConversationTool,
 		attachAgentRef,
 		detachAgentRef,
 		agentActions,
-		toggleConversationPin,
-		archiveConversation,
-		deleteConversation,
 	};
 }
 

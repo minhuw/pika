@@ -4,10 +4,6 @@
  * - `AGENT_RUNTIME_MODULES` lists the 14 always-on runtime modules loaded by
  *   `agent-host` for coding Agents in order, with `./pika/index.ts` strictly
  *   last so payload capture runs last.
- * - `AGENT_CONVERSATION_MODULES` lists the 6 base runtime modules loaded for
- *   repo-less Conversations (`kind: "conversation"`), with `./pika/index.ts`
- *   strictly last. `resolveConversationManifest()` inserts `./agent-browser/index.ts`
- *   strictly before `./pika/index.ts` iff `tools?.browser === true`.
  * - `AGENT_BOT_MODULES` lists the 12 default runtime modules loaded for
  *   `propose-only` and `full-access` Bots (`kind: "bot"`), with `./bot/index.ts`
  *   ahead of orchestration/file modules and `./pika/index.ts` strictly last.
@@ -19,10 +15,9 @@
  *   from `./orchestration/council.ts`) loaded only when explicitly enabled via
  *   `$PIKA_NODE_HOME/config.json` (`optionalModules`) or `PIKA_OPTIONAL_MODULES`,
  *   always inserted before `./pika/index.ts`.
- * - `createRuntimeExtensions`, `createConversationExtensions`, and
- *   `createBotExtensions` statically instantiate each module's typed
- *   `createModule(host: AgentHostContext): ExtensionFactory` with zero dynamic
- *   path loading and zero `Symbol.for` process globals.
+ * - `createRuntimeExtensions` and `createBotExtensions` statically instantiate
+ *   each module's typed `createModule(host: AgentHostContext): ExtensionFactory`
+ *   with zero dynamic path loading and zero `Symbol.for` process globals.
  * - `AGENT_SKILL_DIRS` lists the 5 static prompt/skill-only module directories
  *   (no runtime entry point).
  */
@@ -59,15 +54,6 @@ export const AGENT_RUNTIME_MODULES = [
 	"./fff/index.ts",
 	"./scratch/index.ts",
 	"./processes/index.ts",
-	"./pika/index.ts",
-] as const;
-
-export const AGENT_CONVERSATION_MODULES = [
-	"./magpie-provider/index.ts",
-	"./molt/index.ts",
-	"./language/index.ts",
-	"./spokesman/index.ts",
-	"./session-name/index.ts",
 	"./pika/index.ts",
 ] as const;
 
@@ -116,16 +102,13 @@ export const AGENT_MODULE_FACTORIES: Readonly<Record<string, AgentModuleFactory>
 	"./pika/index.ts": createPikaModule,
 };
 
-export interface ConversationManifestTools {
+export type BotManifestPermissionMode = "read-only" | "propose-only" | "full-access";
+
+export interface BotManifestTools {
 	browser?: boolean;
 	mcp?: boolean;
 	memory?: boolean;
 	web?: boolean;
-}
-
-export type BotManifestPermissionMode = "read-only" | "propose-only" | "full-access";
-
-export interface BotManifestTools extends ConversationManifestTools {
 	desktop?: boolean;
 }
 
@@ -254,45 +237,6 @@ export function createRuntimeExtensions(
 		skills: resolved.skills,
 		prompts: resolved.prompts,
 		enabledOptional: resolved.enabledOptional,
-	};
-}
-
-/**
- * Resolves the effective runtime module, skill, and prompt entries for a
- * repo-less Conversation (`kind: "conversation"`), inserting `./agent-browser/index.ts`
- * strictly before `./pika/index.ts` iff `tools?.browser === true`.
- */
-export function resolveConversationManifest(tools?: ConversationManifestTools): {
-	runtimeModules: string[];
-	skills: string[];
-	prompts: string[];
-} {
-	const coreWithoutPika = AGENT_CONVERSATION_MODULES.slice(0, -1);
-	const pikaEntry = AGENT_CONVERSATION_MODULES.at(-1)!;
-	const includeBrowser = tools?.browser === true;
-	return {
-		runtimeModules: includeBrowser
-			? [...coreWithoutPika, "./agent-browser/index.ts", pikaEntry]
-			: [...coreWithoutPika, pikaEntry],
-		skills: includeBrowser ? ["./agent-browser/skills"] : [],
-		prompts: [],
-	};
-}
-
-/** Statically creates ordered conversation `InlineExtension` factories bound to `host` (with `pika` strictly last). */
-export function createConversationExtensions(
-	host: AgentHostContext,
-	tools?: ConversationManifestTools,
-): {
-	extensions: InlineExtension[];
-	skills: string[];
-	prompts: string[];
-} {
-	const resolved = resolveConversationManifest(tools);
-	return {
-		extensions: createExtensionsForEntries(resolved.runtimeModules, host),
-		skills: resolved.skills,
-		prompts: resolved.prompts,
 	};
 }
 

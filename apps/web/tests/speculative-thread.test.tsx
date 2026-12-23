@@ -2,7 +2,6 @@ import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { generateUuidV7, type OptimisticUserPrompt } from "../src/nodes/client";
 import type { AgentAttachEntry, AgentInfo, ClientMessage, NodeMessage } from "../src/nodes/contract";
-import { ConversationCanvas } from "../src/nodes/workspace/ConversationsView";
 import { tabOfAgent } from "../src/nodes/workspace/model";
 import { NodeWorkspaces } from "../src/nodes/workspace/store";
 import { ThreadTabShell } from "../src/nodes/workspace/ThreadTabShell";
@@ -13,11 +12,8 @@ import {
 	createDeferred,
 	DEFAULT_HOME,
 	FAKE_TIMERS_OPTS,
-	flushAsync,
 	makeAgent as baseAgent,
 	makeAgentEntry,
-	makeConversation as baseConv,
-	makeNodeView,
 	makeThread,
 	reply,
 	replyError,
@@ -41,8 +37,6 @@ type SpawnClientMsg = Extract<ClientMessage, { type: "agent.spawn" }>;
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
 	baseAgent({ agentId: "ag-real-1", name: "Real Agent", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", pid: 4242, ...overrides });
-const makeConv = (overrides: Partial<AgentInfo> = {}) =>
-	baseConv({ agentId: "conv-real-1", name: "CRDT Discussion", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", pid: 4242, conversationTools: { memory: true, web: false, browser: false, mcp: false }, ...overrides });
 const makeUserEntry = (id: string, text: string): AgentAttachEntry => makeAgentEntry(id, "user", text, { timestamp: "2026-12-07T09:00:00.000Z" });
 const q = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelector<T>(sel);
 const qa = <T extends Element = HTMLElement>(sel: string, root: ParentNode = document) => root.querySelectorAll<T>(sel);
@@ -74,19 +68,11 @@ function sendAgentPrompt(text: string, root: ParentNode = document) {
 	return ta;
 }
 
-function sendConvPrompt(text: string, root: ParentNode = document) {
-	const input = q<HTMLTextAreaElement>("[data-conversation-input]", root)!;
-	fireEvent.change(input, { target: { value: text } });
-	fireEvent.click(q<HTMLButtonElement>("[data-conversation-send]", root)!);
-	return input;
-}
-
 interface HarnessOptions {
 	initialAgents?: AgentInfo[];
 	capabilities?: string[];
 	initialPath?: string;
 	onSpawn?: (msg: SpawnClientMsg, node: FakeNode) => void;
-	onSpawnConversation?: (msg: SpawnClientMsg, node: FakeNode) => void;
 	onWorktreeCreate?: (msg: Extract<ClientMessage, { type: "worktree.create" }>, node: FakeNode) => void;
 	onAttach?: (msg: Extract<ClientMessage, { type: "agent.attach" }>, node: FakeNode) => void;
 	onCommand?: (msg: Extract<ClientMessage, { type: "agent.command" }>, node: FakeNode) => void;
@@ -102,10 +88,7 @@ function mountWorkspaceHarness(options: HarnessOptions = {}) {
 		initialPath: options.initialPath ?? "/workspace/n1",
 		onMessage: (msg, node) => {
 			if (msg.type === "worktree.create" && options.onWorktreeCreate) { options.onWorktreeCreate(msg, node); return true; }
-			if (msg.type === "agent.spawn") {
-				if (msg.profile.kind === "conversation" && options.onSpawnConversation) { options.onSpawnConversation(msg, node); return true; }
-				if (msg.profile.kind !== "conversation" && options.onSpawn) { options.onSpawn(msg, node); return true; }
-			}
+			if (msg.type === "agent.spawn" && options.onSpawn) { options.onSpawn(msg, node); return true; }
 			if (msg.type === "agent.attach" && options.onAttach) { options.onAttach(msg, node); return true; }
 			if (msg.type === "agent.command" && options.onCommand) { options.onCommand(msg, node); return true; }
 			if (msg.type === "agent.stop" && options.onStop) { options.onStop(msg, node); return true; }
@@ -506,178 +489,6 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		view.unmount();
 	});
 
-	it("transitions ConversationCanvas at t = 0ms with optimistic bubble, delayed status, handoffKeys continuity, never flashing empty copy, and rolls back cleanly on spawn failure", async () => {
-		let convAttempt = 0;
-		let convCmdReceived = false;
-		let convId = "";
-
-		const { fake, client, agents, view } = await mountWorkspaceHarness({
-			onSpawnConversation: (msg, node) => {
-				if (++convAttempt === 1) {
-					convId = msg.agentId!;
-					const convAgent = makeConv({ agentId: convId, name: "CRDT Primer", runState: "running" });
-					agents.push(convAgent);
-					setTimeout(() => {
-						reply(node, msg.id, { agent: convAgent });
-						void node.send({ type: "agent.created", agent: convAgent } as NodeMessage);
-					}, 1200);
-				} else {
-					setTimeout(() => replyError(node, msg.id, "conversation_failed", "Conversation worker unavailable"), 300);
-				}
-			},
-			onCommand: (msg, node) => {
-				convCmdReceived = true;
-				setTimeout(() => reply(node, msg.id, { response: { command: msg.command.type } }), 300);
-			},
-		});
-
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-rail-domain='conversations']"));
-		await waitFor(() => expect(q("[data-conversation-draft-empty]")).not.toBeNull());
-		vi.useFakeTimers(FAKE_TIMERS_OPTS);
-
-		const input = q<HTMLTextAreaElement>("[data-conversation-input]")!;
-		act(() => {
-			input.focus();
-			fireEvent.change(input, { target: { value: "Explain CRDTs in 3 bullets" } });
-		});
-		act(() => { fireEvent.click(q<HTMLButtonElement>("[data-conversation-send]")!); });
-		await waitUntil(() => convAttempt === 1, "first conversation.spawn RPC");
-
-		expect(convId).toMatch(UUIDV7_RE);
-		expect(input.value).toBe("");
-		expect(q("[data-conversation-draft-empty]")).toBeNull();
-		expect(q("[data-conversation-empty]")).toBeNull();
-		expect(q(`[data-conversation-id='${convId}']`)).not.toBeNull();
-		const bubbleAtZero = q("[data-conversation-optimistic-prompt]");
-		expect(bubbleAtZero).not.toBeNull();
-		expect(bubbleAtZero?.textContent).toContain("Explain CRDTs in 3 bullets");
-		expect(bubbleAtZero?.className).toContain("pika-bubble-morph");
-		expect(q("[data-conversation-pending-status]")).toBeNull();
-
-		await advance(250);
-		expect(q("[data-conversation-pending-status]")?.textContent).toContain("Starting conversation…");
-
-		await advance(950);
-		await waitUntil(() => !client.isSpawningAgent("n1", convId) && convCmdReceived, "conversation spawn confirmation & initial prompt RPC");
-		expect(q(`[data-conversation-id='${convId}']`)).not.toBeNull();
-		expect(q("[data-conversation-empty]")).toBeNull();
-		expect(q("[data-conversation-optimistic-prompt]")).toBe(bubbleAtZero);
-
-		await advance(300);
-		await waitUntil(
-			() => (client.getSnapshot().nodes[0]?.agentThreads?.get(convId)?.optimisticPrompts?.[0]?.settled ?? false) === true,
-			"conversation command ACK",
-		);
-		await emitEntry(fake, convId, makeUserEntry("conv-u-1", "Explain CRDTs in 3 bullets"));
-		await waitUntil(() => q("[data-entry-id='conv-u-1']") !== null, "persisted conversation entry");
-
-		const persistedConvBubble = q("[data-entry-id='conv-u-1']");
-		expect(persistedConvBubble).toBe(bubbleAtZero);
-		expect(persistedConvBubble?.className).not.toContain("pika-bubble-morph");
-		expect(q("[data-conversation-optimistic-prompt]")).toBeNull();
-		expect(client.getAgentStreamSnapshot("n1", convId).handoffKeys.has("conv-u-1")).toBe(true);
-
-		// Spawn failure rollback
-		act(() => { fireEvent.click(q<HTMLButtonElement>("[data-new-conversation]")!); });
-		await waitUntil(() => q("[data-conversation-draft-empty]") !== null, "new conversation draft");
-		act(() => { fireEvent.change(input, { target: { value: "This conversation fails" } }); });
-		act(() => { fireEvent.click(q<HTMLButtonElement>("[data-conversation-send]")!); });
-		await waitUntil(() => convAttempt === 2, "second conversation.spawn RPC");
-
-		expect(input.value).toBe("");
-		expect(q("[data-conversation-optimistic-prompt]")?.textContent).toContain("This conversation fails");
-		await advance(300);
-		await waitUntil(() => q("[data-conversation-draft-empty]") !== null && q("[data-conversation-error]") !== null, "conversation rollback to draft");
-		await flushAsync();
-
-		expect(q("[data-conversation-draft-empty]")).not.toBeNull();
-		expect(input.value).toBe("This conversation fails");
-		expect(q("[data-conversation-error]")?.textContent).toContain("Conversation worker unavailable");
-		expect(document.activeElement).toBe(input);
-		view.unmount();
-	});
-
-	it("handles standalone ConversationCanvas draft -> optimistic handoff and binds pending spawn across child consumeDraftPending before rollback", async () => {
-		const spawnGate = createDeferred<void>();
-		const node = makeNodeView("mac", [], { name: "Mac", capabilities: ["terminal", "files", "agent"] });
-		const view = render(
-			<ConversationCanvas
-				nodes={[node]}
-				onSpawnConversation={vi.fn(() => spawnGate.promise)}
-				onUpdateTools={async () => {}}
-				onAttach={() => {}}
-				onDetach={() => {}}
-				onCommand={async () => {}}
-				onRespond={async () => {}}
-				onStop={async () => {}}
-			/>,
-		);
-
-		const input = sendConvPrompt("Standalone draft prompt", view.container);
-		expect(input.value).toBe("");
-		expect(q("[data-conversation-draft-empty]", view.container)).toBeNull();
-		expect(q("[data-conversation-optimistic-prompt]", view.container)?.textContent).toContain("Standalone draft prompt");
-
-		spawnGate.reject(new Error("Standalone spawn error"));
-		await waitFor(() => expect(q("[data-conversation-error]", view.container)?.textContent).toContain("Standalone spawn error"));
-		expect(input.value).toBe("Standalone draft prompt");
-		expect(q("[data-conversation-draft-empty]", view.container)).not.toBeNull();
-
-		// Now verify activePendingForSeqRef binds even though child <AgentThreadView> consumes draftPending before parent effect runs:
-		// reject BEFORE reverting `active` to undefined so rollback relies on `bound.seq === spawnSeq && currentActive === bound.pendingId`.
-		const boundGate = createDeferred<void>();
-		const spawningId = generateUuidV7();
-		const spawningConv = makeConv({ agentId: spawningId, runState: "running" });
-		const spawningThread = makeThread({
-			agentId: spawningId,
-			sessionId: spawningId,
-			generation: 0,
-			runState: "running",
-			spawnPhase: "spawning",
-			optimisticPrompts: [{ id: "opt-bound-1", agentId: spawningId, text: "Bound pending prompt", imageCount: 0, baselineLastEntryId: null, waking: true, settled: false }],
-		});
-		const onSpawnBound = vi.fn(() => {
-			view.rerender(
-				<ConversationCanvas
-					nodes={[node]}
-					active={{ key: `mac\n${spawningId}`, node, agent: spawningConv }}
-					thread={spawningThread}
-					storeOwnedOptimistic
-					onSpawnConversation={onSpawnBound}
-					onUpdateTools={async () => {}}
-					onAttach={() => {}}
-					onDetach={() => {}}
-					onCommand={async () => {}}
-					onRespond={async () => {}}
-					onStop={async () => {}}
-				/>,
-			);
-			return boundGate.promise;
-		});
-		view.rerender(
-			<ConversationCanvas
-				nodes={[node]}
-				storeOwnedOptimistic
-				onSpawnConversation={onSpawnBound}
-				onUpdateTools={async () => {}}
-				onAttach={() => {}}
-				onDetach={() => {}}
-				onCommand={async () => {}}
-				onRespond={async () => {}}
-				onStop={async () => {}}
-			/>,
-		);
-		const boundInput = sendConvPrompt("Bound pending prompt", view.container);
-		await waitFor(() => expect(q(`[data-conversation-id='${spawningId}']`, view.container)).not.toBeNull());
-		expect(boundInput.value).toBe("");
-
-		// Reject while `active` is STILL pointing at `spawningId` (before parent clears active back to draft).
-		boundGate.reject(new Error("Bound spawn rejected before unmount"));
-		await waitFor(() => expect(q("[data-conversation-error]", view.container)?.textContent).toContain("Bound spawn rejected before unmount"));
-		expect(boundInput.value).toBe("Bound pending prompt");
-		view.unmount();
-	});
-
 	it("skips FLIP transform and draft header exit ghost under prefers-reduced-motion: reduce", () => {
 		const restore = installMatchMedia((query) => query === "(prefers-reduced-motion: reduce)");
 		try {
@@ -775,12 +586,10 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		view.unmount();
 	});
 
-	it("aborts cancelled Companion and Conversation mid-spawn cleanly without leaking pending spawns, adding tabs, or re-waking stopped agents", async () => {
+	it("aborts cancelled Companion mid-spawn cleanly without leaking pending spawns, adding tabs, or re-waking stopped agents", async () => {
 		seedCompanionLayout();
 		const compSpawnGate = createDeferred<void>();
-		const convSpawnGate = createDeferred<void>();
 		let compCancelledId = "";
-		let convCancelledId = "";
 		const stoppedIds: string[] = [];
 		const attachedIds: string[] = [];
 		const commandedIds: string[] = [];
@@ -792,18 +601,11 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				agents.push(compLate);
 				void compSpawnGate.promise.then(() => reply(node, msg.id, { agent: compLate }));
 			},
-			onSpawnConversation: (msg, node) => {
-				convCancelledId = msg.agentId!;
-				const convLate = makeConv({ agentId: convCancelledId, name: "Cancelled Conv", runState: "running" });
-				agents.push(convLate);
-				void convSpawnGate.promise.then(() => reply(node, msg.id, { agent: convLate }));
-			},
 			onAttach: (msg, node) => { attachedIds.push(msg.agentId); reply(node, msg.id, attachRes("idle")); },
 			onCommand: (msg, node) => { commandedIds.push(msg.agentId); reply(node, msg.id, { response: { command: msg.command.type } }); },
 			onStop: (msg, node) => { stoppedIds.push(msg.agentId); reply(node, msg.id, { stopped: true }); },
 		});
 
-		// 1. Companion mid-spawn abort
 		const companionPane = await waitForEl("[data-companion-agent]");
 		await waitFor(() => expect(q("[data-draft-thread]", companionPane)).not.toBeNull());
 		sendAgentPrompt("Abort companion mid-spawn", companionPane);
@@ -824,43 +626,6 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		expect(commandedIds).not.toContain(compCancelledId);
 		expect((client.getSnapshot().nodes[0]?.agents ?? []).some((a) => client.isSpawningAgent("n1", a.agentId))).toBe(false);
 		await expect(client.commandAgent("n1", spawningCompId, { type: "prompt", message: "probe" })).rejects.toThrow(/no longer active/i);
-
-		// 2. Conversation mid-spawn abort
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-rail-domain='conversations']"));
-		await waitFor(() => expect(q("[data-conversation-draft-empty]")).not.toBeNull());
-		sendConvPrompt("Abort conversation mid-spawn");
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-conversation-abort]"));
-		convSpawnGate.resolve();
-		await waitFor(() => expect(stoppedIds).toContain(convCancelledId));
-		await new Promise((r) => setTimeout(r, 30));
-		expect(commandedIds).not.toContain(convCancelledId);
-		view.unmount();
-	});
-
-	it("does NOT leak failed draft text, error banner, or focus into another conversation when the user switches mid-spawn", async () => {
-		const failGate = createDeferred<void>();
-		const { view } = await mountWorkspaceHarness({
-			initialAgents: [makeConv({ agentId: "conv-b", name: "Existing Conv B", runState: "idle" })],
-			onSpawnConversation: (msg, node) => void failGate.promise.then(() => replyError(node, msg.id, "spawn_failed", "Draft A failed")),
-		});
-
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-rail-domain='conversations']"));
-		await waitFor(() => expect(q("[data-conversation-id='conv-b']")).not.toBeNull());
-
-		fireEvent.click(q<HTMLButtonElement>("[data-new-conversation]")!);
-		await waitFor(() => expect(q("[data-conversation-draft-empty]")).not.toBeNull());
-		const input = sendConvPrompt("Draft A should not leak into B");
-		await waitFor(() => expect(q("[data-conversation-optimistic-prompt]")?.textContent).toContain("Draft A should not leak into B"));
-
-		fireEvent.click(q<HTMLButtonElement>("[data-conversation-row='conv-b']")!);
-		await waitFor(() => expect(q("[data-conversation-id='conv-b']")).not.toBeNull());
-		expect(input.value).toBe("");
-
-		failGate.resolve();
-		await new Promise((r) => setTimeout(r, 40));
-		expect(q("[data-conversation-id='conv-b']")).not.toBeNull();
-		expect(q("[data-conversation-error]")).toBeNull();
-		expect(input.value).toBe("");
 		view.unmount();
 	});
 
@@ -975,14 +740,12 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		view.unmount();
 	});
 
-	it("uses 1-RTT agent.fast_spawn for ConversationCanvas and CompanionAgentPane, and falls back cleanly on partial spawn replies", async () => {
+	it("uses 1-RTT agent.fast_spawn for CompanionAgentPane, and falls back cleanly on partial spawn replies", async () => {
 		seedCompanionLayout();
 		const compSpawnMsgs: SpawnClientMsg[] = [];
-		const convSpawnMsgs: SpawnClientMsg[] = [];
 		const fastAttachCalls: string[] = [];
 		const fastCommandCalls: string[] = [];
 		let compFastId = "";
-		let convFastId = "";
 
 		const fastHarness = await mountWorkspaceHarness({
 			onSpawn: (msg, node) => {
@@ -991,13 +754,6 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 				const compFast = makeAgent({ agentId: compFastId, sessionId: "s-cf", rootSessionId: "s-cf", runState: "running" });
 				fastHarness.agents.push(compFast);
 				reply(node, msg.id, { agent: compFast, attached: true, promptAccepted: true });
-			},
-			onSpawnConversation: (msg, node) => {
-				convSpawnMsgs.push(msg);
-				convFastId = msg.agentId!;
-				const convFast = makeConv({ agentId: convFastId, sessionId: "s-convf", rootSessionId: "s-convf", runState: "running" });
-				fastHarness.agents.push(convFast);
-				reply(node, msg.id, { agent: convFast, attached: true, promptAccepted: true });
 			},
 			onAttach: (msg, node) => { fastAttachCalls.push(msg.agentId); reply(node, msg.id, attachRes("running")); },
 			onCommand: (msg, node) => { fastCommandCalls.push(`${msg.agentId}:${msg.command.type}`); reply(node, msg.id, { response: { command: msg.command.type } }); },
@@ -1011,15 +767,6 @@ describe("Canonical UUIDv7 Instant Thread Spawn, Store-Owned Optimistic Prompts 
 		expect(compSpawnMsgs[0]!.agentId).toMatch(UUIDV7_RE);
 		expect(compSpawnMsgs[0]!.clientNonce).toBeUndefined();
 		await waitFor(() => expect(q(`[data-agent-thread='${compFastId}']`, companionPane)).not.toBeNull());
-
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-rail-domain='conversations']"));
-		await waitFor(() => expect(q("[data-conversation-draft-empty]")).not.toBeNull());
-		sendConvPrompt("Fast conversation prompt");
-		await waitFor(() => expect(convSpawnMsgs).toHaveLength(1));
-		expect(convSpawnMsgs[0]).toMatchObject({ autoAttach: true, deferHydration: true, initialPrompt: { message: "Fast conversation prompt" } });
-		expect(convSpawnMsgs[0]!.agentId).toMatch(UUIDV7_RE);
-		expect(convSpawnMsgs[0]!.clientNonce).toBeUndefined();
-		await waitFor(() => expect(q(`[data-conversation-id='${convFastId}']`)).not.toBeNull());
 
 		await new Promise((r) => setTimeout(r, 30));
 		expect(fastAttachCalls).toEqual([]);

@@ -474,9 +474,6 @@ export function resolveCloudDraftModel(
 
 export interface CloudConversationCanvasProps {
 	ctrl: CloudConversationsController;
-	/** Whether physical nodes are also ready, enabling a Cloud ↔ Node draft switcher on new drafts. */
-	canSwitchToNodeDraft?: boolean;
-	onSwitchToNodeDraft?: () => void;
 	onOpenCloudSettings?: () => void;
 	onQuickOpen?: () => void;
 	/** Optional image downscaler override (for deterministic tests). */
@@ -485,8 +482,6 @@ export interface CloudConversationCanvasProps {
 
 export function CloudConversationCanvas({
 	ctrl,
-	canSwitchToNodeDraft = false,
-	onSwitchToNodeDraft,
 	onOpenCloudSettings,
 	onQuickOpen,
 	downscaleImage = downscaleCloudImage,
@@ -984,7 +979,7 @@ export function CloudConversationCanvas({
 			? ctrl.activeSummary
 				? cloudConversationTitle(ctrl.activeSummary)
 				: "Loading conversation…"
-			: "New Cloud Conversation";
+			: "New Conversation";
 	const showCloudMagpieCta =
 		ctrl.actionErrorCode === "magpie_cloud_unconfigured" ||
 		Boolean(ctrl.actionError && /magpie_cloud_unconfigured|cloud magpie/i.test(ctrl.actionError));
@@ -1049,33 +1044,6 @@ export function CloudConversationCanvas({
 				</div>
 
 				<div className="flex shrink-0 items-center gap-1.5">
-					{/* Runtime switcher on draft when physical nodes are also ready */}
-					{isDraft && canSwitchToNodeDraft && onSwitchToNodeDraft && (
-						<div
-							role="group"
-							aria-label="Conversation runtime"
-							data-conversation-runtime-switch=""
-							className="inline-flex items-center rounded-[6px] border border-line bg-soft p-0.5 text-[12px]"
-						>
-							<button
-								type="button"
-								aria-pressed={true}
-								className="inline-flex h-[22px] items-center gap-1 rounded-[4px] bg-raised px-2 font-medium text-ink"
-							>
-								<Cloud size={12} {...ICON} />
-								<span>Cloud</span>
-							</button>
-							<button
-								type="button"
-								aria-pressed={false}
-								onClick={onSwitchToNodeDraft}
-								className="inline-flex h-[22px] items-center gap-1 rounded-[4px] px-2 text-muted transition-colors hover:text-ink"
-							>
-								<span>Node</span>
-							</button>
-						</div>
-					)}
-
 					{canContinue && detail && (
 						<Button
 							type="button"
@@ -1308,10 +1276,9 @@ export function CloudConversationCanvas({
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
-							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a cloud conversation</h2>
+							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
 							<p className="mt-1.5 max-w-[440px] text-[13px] leading-[1.55] text-muted">
-								Durable server-hosted chat — works without any local node connected. Pick a model and toggle Memory, Web, or MCP tools
-								below.
+								Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below.
 							</p>
 							{!ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
 								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">

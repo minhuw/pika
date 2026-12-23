@@ -15,10 +15,8 @@ import {
 import {
 	AGENT_BOT_MODULES,
 	AGENT_BOT_READ_ONLY_MODULES,
-	AGENT_CONVERSATION_MODULES,
 	AGENT_RUNTIME_MODULES,
 	resolveBotManifest,
-	resolveConversationManifest,
 } from "../packages/agent-modules/manifest.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -376,13 +374,9 @@ describe("agent-modules headless Stage-1 & Wave 2 direct-factory boundary gates"
 		).toEqual([]);
 	});
 
-	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES, AGENT_CONVERSATION_MODULES, or AGENT_BOT_MODULES", () => {
+	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES or AGENT_BOT_MODULES", () => {
 		expect(AGENT_RUNTIME_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(AGENT_CONVERSATION_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
-		expect(AGENT_CONVERSATION_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(resolveConversationManifest().runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(resolveConversationManifest({ browser: true }).runtimeModules.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_BOT_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_BOT_MODULES.at(-1)).toBe("./pika/index.ts");
 		expect(AGENT_BOT_READ_ONLY_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
@@ -444,21 +438,14 @@ describe("AgentHostContext direct-factory contract", () => {
 				agentDir: "/tmp/pika-node/agent",
 				serverUrl: "https://pika.example",
 				optionalModules: ["council"],
-				sessionKind: "conversation",
-				conversationTools: { browser: true, mcp: false, memory: true, web: false },
+				sessionKind: "agent",
 				memory: { autoDream: false, dreamIdleMinutes: 10, dreamModel: "anthropic/claude-haiku-4-5" },
 				relay: { sideAnswers: false, sideAnswerSeconds: 45 },
 			},
 		});
 		expect(host.config.optionalModules).toEqual(["council"]);
-		expect(host.config.sessionKind).toBe("conversation");
+		expect(host.config.sessionKind).toBe("agent");
 		expect(host.config.serverUrl).toBe("https://pika.example");
-		expect(host.config.conversationTools).toEqual({
-			browser: true,
-			mcp: false,
-			memory: true,
-			web: false,
-		});
 		expect(host.config.memory).toEqual({
 			autoDream: false,
 			dreamIdleMinutes: 10,

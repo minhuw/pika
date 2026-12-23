@@ -709,9 +709,8 @@ export function beginThreadSpawnState(
 ): BeginThreadSpawnResult {
 	const agentId = params.agentId?.trim() || generateUuidV7();
 	const now = Date.now();
-	const isConv = params.kind === "conversation";
 	const trimmedMsg = (params.message ?? "").trim();
-	const derivedName = params.name?.trim() || (isConv && trimmedMsg ? trimmedMsg.slice(0, 48) : undefined);
+	const derivedName = params.name?.trim() || undefined;
 	const phase: SpawnPhase = params.phase ?? "spawning";
 
 	const agent = cleanAgent({
@@ -726,8 +725,6 @@ export function beginThreadSpawnState(
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
-		...(isConv ? { kind: "conversation" } : {}),
-		...(isConv && params.conversationTools ? { conversationTools: { ...params.conversationTools } } : {}),
 		runState: "running",
 		archived: false,
 		pinned: false,

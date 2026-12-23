@@ -11,7 +11,6 @@ import { DevLatencyController, getDevLatencyController, wrapWebSocketWithLatency
 import type { WebSocketLike } from "../src/nodes/socket";
 import { AgentStreamProvider } from "../src/nodes/workspace/AgentStreamContext";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
-import { ConversationCanvas, conversationKey } from "../src/nodes/workspace/ConversationsView";
 import { DevLatencyHud } from "../src/nodes/workspace/DevLatencyHud";
 import { clearScrollOffsetCache, useLoadMoreScrollAnchor } from "../src/nodes/workspace/useStickyScroll";
 import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
@@ -124,28 +123,6 @@ function ThreadHarness({
 				{...noopThreadHandlers}
 				onAttach={(id) => void client.attachAgent("n1", id)}
 				onDetach={(id) => client.detachAgent("n1", id)}
-			/>
-		</AgentStreamProvider>
-	);
-}
-
-function ConversationHandoffHarness({ client }: { client: NodesClient }) {
-	const snap = useSyncExternalStore(client.subscribe, client.getSnapshot);
-	const nv = snap.nodes[0]!;
-	const agent = nv.agents?.[0];
-	return (
-		<AgentStreamProvider value={client}>
-			<ConversationCanvas
-				nodes={snap.nodes}
-				active={agent ? { key: conversationKey(nv.info.id, agent.agentId), node: nv, agent } : undefined}
-				thread={agent ? nv.agentThreads?.get(agent.agentId) : undefined}
-				onSpawnConversation={async () => {}}
-				onUpdateTools={async () => {}}
-				onAttach={(n, id) => void client.attachAgent(n, id)}
-				onDetach={(n, id) => client.detachAgent(n, id)}
-				onCommand={async () => {}}
-				onRespond={async () => {}}
-				onStop={async () => {}}
 			/>
 		</AgentStreamProvider>
 	);
@@ -299,22 +276,6 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 		fireEvent.click(settledWorklog.querySelector("[data-worklog-summary]")!);
 		expect(settledWorklog.dataset.worklogExpanded).toBe("false");
 
-		await teardown(unmount, client);
-	});
-
-	it("preserves identical DOM node identity across streaming -> entry_appended handoff in ConversationCanvas", async () => {
-		const convAgent = makeAgent({ agentId: "conv-handoff-1", kind: "conversation", leafId: "conv-u1" });
-		const { fake, client } = await createConnectedClient(convAgent, [makeEntry("conv-u1", "user", "Hello conversation")]);
-		const { container, unmount } = render(<ConversationHandoffHarness client={client} />);
-		await waitFor(() => expect(container.querySelector("[data-entry-id='conv-u1']")).not.toBeNull());
-
-		await sendEv(fake, convAgent, 1, { type: "message_update", agentId: convAgent.agentId, messageId: "conv-msg-1", contentIndex: 0, kind: "text_delta", delta: "Streaming conversation answer." });
-		await waitFor(() => expect(container.querySelector("[data-conversation-streaming='conv-msg-1']")).not.toBeNull());
-		const prevEl = container.querySelector<HTMLElement>("[data-conversation-streaming='conv-msg-1']")!;
-
-		await sendEv(fake, convAgent, 2, { type: "entry_appended", agentId: convAgent.agentId, entry: makeEntry("conv-a1", "assistant", "Streaming conversation answer.", "conv-u1") });
-		await waitFor(() => expect(container.querySelector("[data-agent-assistant][data-entry-id='conv-a1']")).not.toBeNull());
-		expect(container.querySelector<HTMLElement>("[data-agent-assistant][data-entry-id='conv-a1']")).toBe(prevEl);
 		await teardown(unmount, client);
 	});
 

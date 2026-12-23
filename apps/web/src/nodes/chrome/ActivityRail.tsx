@@ -26,6 +26,8 @@ export interface ActivityRailProps {
 	onSelectDomain: (domain: ShellDomain) => void;
 	/** Adds macOS `hiddenInset` traffic-light clearance at the top of the rail. */
 	darwinDesktop?: boolean;
+	/** Whether to show the Conversations domain button (defaults to `true`). */
+	showConversations?: boolean;
 	/** Whether to show the Chatrooms domain button (defaults to `true`). */
 	showChatrooms?: boolean;
 	/** Count of currently online relay sessions surfaced in the Fleet tooltip & label. */
@@ -71,6 +73,7 @@ export function ActivityRail({
 	domain,
 	onSelectDomain,
 	darwinDesktop = false,
+	showConversations = true,
 	showChatrooms = true,
 	onlineSessions = 0,
 	unreadChatrooms = false,
@@ -141,19 +144,21 @@ export function ActivityRail({
 						<span className="relative z-10 flex items-center justify-center"><KubaiAgentsIcon active={domain === "agents"} /></span>
 					</button>
 
-					<button
-						type="button"
-						aria-label="Conversations"
-						aria-pressed={domain === "conversations"}
-						data-rail-domain="conversations"
-						data-active={domain === "conversations" ? "true" : undefined}
-						onClick={() => onSelectDomain("conversations")}
-						{...tip("Conversations")}
-						className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
-					>
-						{domain === "conversations" && <ActiveRailPill />}
-						<span className="relative z-10 flex items-center justify-center"><KubaiConversationsIcon active={domain === "conversations"} /></span>
-					</button>
+					{showConversations && (
+						<button
+							type="button"
+							aria-label="Conversations"
+							aria-pressed={domain === "conversations"}
+							data-rail-domain="conversations"
+							data-active={domain === "conversations" ? "true" : undefined}
+							onClick={() => onSelectDomain("conversations")}
+							{...tip("Conversations")}
+							className={cx(RAIL_DOMAIN_BUTTON, domain === "conversations" && RAIL_DOMAIN_ACTIVE)}
+						>
+							{domain === "conversations" && <ActiveRailPill />}
+							<span className="relative z-10 flex items-center justify-center"><KubaiConversationsIcon active={domain === "conversations"} /></span>
+						</button>
+					)}
 
 					<button
 						type="button"

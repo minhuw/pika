@@ -358,6 +358,7 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 			getSnapshot: () => emptySnap,
 			subscribe: () => () => {},
 			onEvent: () => () => {},
+			onCloudConvStatus: () => () => {},
 			capabilities: () => new Set<string>(),
 			channel: () => undefined,
 			files: () => undefined,
@@ -369,8 +370,17 @@ describe("WorkspaceShellStore dual-mount isolation", () => {
 		} as unknown as NodesClient;
 		const fetchImpl = (async (input: RequestInfo | URL) => {
 			const url = String(input);
-			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes"] });
-			return jsonResponse({ items: [], bots: [], keys: [] });
+			if (url.includes("/api/health")) {
+				return jsonResponse({
+					ok: true,
+					version: "0.7.0",
+					basePath: "/",
+					features: ["nodes", "cloud_conversations"],
+					cloudCapabilities: ["messages", "sse"],
+				});
+			}
+			if (url.includes("/api/v1/cloud/models")) return jsonResponse({ providers: [], models: [] });
+			return jsonResponse({ items: [], bots: [], keys: [], nextCursor: null });
 		}) as typeof fetch;
 
 		renderWithApi(

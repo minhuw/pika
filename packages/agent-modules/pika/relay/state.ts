@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
 import { checkDaemonAccess, loadRelaySettings } from "../config.ts";
-import { cwdOf, foldSpaces, isConversation, isTopLevelMode, omitUndefined } from "../util.ts";
+import { cwdOf, foldSpaces, isTopLevelMode, omitUndefined } from "../util.ts";
 import type { RelayConnection } from "./connection.ts";
 import type { ActivePeer, PeerIdentity } from "./peers.ts";
 import { cut, headerField, type HelloSession, type MessageFrame, preview, type RelayRoom, type SentFrame, type SessionState, since, type StatusFrame, timing } from "./protocol.ts";
@@ -143,7 +143,6 @@ export function firstPrompt(ctx: ExtensionContext): string | undefined {
 /** Pre-connection offline reason; `starting` skips waiting for `decided` (used by child hook). */
 export function blocked(state: RelayState, starting = false): string | undefined {
 	if (process.env.PI_RELAY_DISABLED === "1") return "PI_RELAY_DISABLED=1 is set";
-	if (isConversation(state.host)) return "conversations do not connect to relay";
 	if (!state.started || !state.ctx) return "the session has not started";
 	if (state.child) return "this is a child session (a subagent or Herder step); relay connects only top-level sessions";
 	if (!isTopLevelMode(state.ctx)) return `relay connects only in the TUI and RPC modes, and this session runs in ${state.ctx.mode} mode`;

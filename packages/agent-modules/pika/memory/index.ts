@@ -7,8 +7,6 @@ import dreamExtension from "./dream/index.ts";
 import { type MemoryPin, PIN_ENTRY } from "./entries.ts";
 import { type MemoryView, sectionText } from "./format.ts";
 import {
-	isConversationMemoryDisabled,
-	isConversationMode,
 	memoryForgetTool,
 	memoryReadTool,
 	memorySaveTool,
@@ -25,24 +23,16 @@ const readPin = (ctx: ExtensionContext): MemoryPin | undefined =>
 	(ctx.sessionManager.getBranch().find(isPin) ?? ctx.sessionManager.getEntries().find(isPin))?.data;
 
 export default function memoryExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): void {
-	const toolOpts = omitUndefined({
-		userOnly: isConversationMode(host) || undefined,
-		defaultActive: isConversationMemoryDisabled(host) ? false : undefined,
-	});
-	for (const make of [memoryReadTool, memorySaveTool, memoryForgetTool]) pi.registerTool(make(host, toolOpts));
+	for (const make of [memoryReadTool, memorySaveTool, memoryForgetTool]) pi.registerTool(make(host));
 
 	async function fetchPin(cwd: string): Promise<MemoryPin> {
 		const fetchedAt = new Date().toISOString();
 		const deadline = Date.now() + timing.indexTimeoutMs;
 		try {
-			let repository: RepositoryInfo = {};
-			const userOnly = isConversationMode(host);
-			if (!userOnly) {
-				const info = await raceTimeout(resolveRepository(cwd), timing.indexTimeoutMs, true);
-				if (!info) throw new Error(`no repository within ${timing.indexTimeoutMs / 1000} s`);
-				repository = where(info);
-			}
-			const scopeParams = scopeParamsFromRepo(repository, userOnly);
+			const info = await raceTimeout(resolveRepository(cwd), timing.indexTimeoutMs, true);
+			if (!info) throw new Error(`no repository within ${timing.indexTimeoutMs / 1000} s`);
+			const repository: RepositoryInfo = where(info);
+			const scopeParams = scopeParamsFromRepo(repository);
 			const view = await request<MemoryView>(host, cwd, "GET", "/memory", {
 				query: omitUndefined({ view: "index", scopeKey: scopeParams.scopeKey, projectName: scopeParams.projectName }),
 				resolveProjectScope: scopeParams.resolveProjectScope,
@@ -61,7 +51,7 @@ export default function memoryExtension(pi: ExtensionAPI, host: AgentHostContext
 			// Existing pins apply in every mode so print/JSON resumes preserve prompt cache.
 			let pin = readPin(ctx);
 			if (!pin) {
-				if (isConversationMemoryDisabled(host) || !isTopLevelMode(ctx) || ctx.sessionManager.getEntries().some(isRequested)) return undefined;
+				if (!isTopLevelMode(ctx) || ctx.sessionManager.getEntries().some(isRequested)) return undefined;
 				pin = await fetchPin(cwdOf(ctx));
 				pi.appendEntry<MemoryPin>(PIN_ENTRY, pin);
 			}

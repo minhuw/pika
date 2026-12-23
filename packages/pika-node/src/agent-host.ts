@@ -5,7 +5,7 @@
  * - Disables `process.chdir` (`process.chdir.disabled === true`)
  * - Receives ONLY non-secret `AgentHostConfig` over Node IPC (ZERO `pkn_` tokens or direct server HTTP/WS!)
  * - Instantiates ONE typed `AgentHostContext` per worker and binds all modules statically via
- *   `createRuntimeExtensions` / `createConversationExtensions` / `createBotExtensions` (zero `Symbol.for`
+ *   `createRuntimeExtensions` / `createBotExtensions` (zero `Symbol.for`
  *   process globals, zero `DefaultResourceLoader` dynamic `additionalExtensionPaths`, `pika` strictly last)
  * - Delegates `/api/node/agent/*` HTTP, JSONL/Herder ingest, multiplexed Relay RPCs, dream preemption,
  *   `fff` IPC, structured UI, bot bridges, and human leases strictly through typed daemon IPC
@@ -61,16 +61,13 @@ import {
 } from "@pika/agent-modules/host-context";
 import {
 	createBotExtensions,
-	createConversationExtensions,
 	createRuntimeExtensions,
 	resolveBotManifest,
-	resolveConversationManifest,
 	resolveRuntimeManifest,
 	type BotManifestPermissionMode,
 	type BotManifestTools,
 } from "@pika/agent-modules/manifest";
 import {
-	DEFAULT_CONVERSATION_TOOLS,
 	isServiceTier,
 	LIMITS,
 	sanitize,
@@ -92,7 +89,6 @@ import {
 	type AskUserPayload,
 	type AskUserQuestion,
 	type BotToolsConfig,
-	type ConversationTools,
 	type DiffReviewPayload,
 	type ErrorCode,
 	type FindingsPickerPayload,
@@ -171,7 +167,6 @@ export interface WorkerInitMessage {
 	agentDir: string;
 	sessionDir: string;
 	sessionKind?: AgentKind;
-	conversationTools?: ConversationTools;
 	botMetadata?: BotSessionMetadata;
 	botTools?: BotToolsConfig;
 	/** Maximum completed turns before aborting an automated bot run. */
@@ -201,7 +196,6 @@ export interface WorkerInitMessage {
 export type ParentToWorkerMessage =
 	| WorkerInitMessage
 	| { type: "command"; reqId: string; command: AgentCommand }
-	| { type: "conversation.update_tools"; reqId: string; conversationTools: ConversationTools }
 	| { type: "ui_response"; requestId: string; response: AgentUIResponse }
 	| { type: "fff.reply"; callId: string; ok: boolean; value?: unknown; error?: string }
 	| { type: "agent.http_reply"; callId: string; response: DaemonAgentHttpResponse }
@@ -243,7 +237,6 @@ export type WorkerToParentMessage =
 	| { type: "telemetry"; telemetry: AgentTelemetrySnapshot }
 	| ({ type: "status"; runState: string; sessionId?: string } & WorkerSnapshotFields)
 	| { type: "command_reply"; reqId: string; ok: boolean; data?: Record<string, unknown>; code?: string; message?: string }
-	| { type: "conversation.update_tools_reply"; reqId: string; ok: boolean; needsRecycle?: boolean; tools?: string[]; code?: string; message?: string }
 	| { type: "ui_request"; request: PendingAgentUIRequest }
 	| { type: "fff.call"; callId: string; method: string; params: Record<string, unknown> }
 	| { type: "agent.http"; callId: string; request: Omit<DaemonAgentHttpRequest, "signal"> }
@@ -652,58 +645,17 @@ export function resolveAgentModulePaths(enabledOptional: readonly string[] = [])
 	return resolveManifestPaths(resolveRuntimeManifest(enabledOptional), "AGENT_RUNTIME_MODULES");
 }
 
-/** Pi built-in coding tools excluded from Conversation sessions (RFC-008 §4.4). */
-export const CONVERSATION_EXCLUDED_BUILTIN_TOOLS = [
-	"bash",
-	"read",
-	"write",
-	"edit",
-	"grep",
-	"find",
-	"ls",
-	"powershell",
-] as const;
-
 export const MAGPIE_WEB_SEARCH_PREFIX = "mcp__magpie_web_search__";
 export const MAGPIE_WEB_SEARCH_TOOLS = new Set<string>([
 	"mcp__magpie_web_search__web_search",
 	"mcp__magpie_web_search__web_fetch",
 ]);
 
-const CONVERSATION_EXCLUDED_BUILTIN_SET = new Set<string>(CONVERSATION_EXCLUDED_BUILTIN_TOOLS);
 const MCP_RESOURCE_TOOL_NAMES = new Set<string>([
 	"list_mcp_resources",
 	"list_mcp_resource_templates",
 	"read_mcp_resource",
 ]);
-
-/** Normalizes a partial `ConversationTools` object against `DEFAULT_CONVERSATION_TOOLS`. */
-export function normalizeConversationTools(raw?: Partial<ConversationTools>): ConversationTools {
-	return {
-		browser: typeof raw?.browser === "boolean" ? raw.browser : DEFAULT_CONVERSATION_TOOLS.browser,
-		mcp: typeof raw?.mcp === "boolean" ? raw.mcp : DEFAULT_CONVERSATION_TOOLS.mcp,
-		memory: typeof raw?.memory === "boolean" ? raw.memory : DEFAULT_CONVERSATION_TOOLS.memory,
-		web: typeof raw?.web === "boolean" ? raw.web : DEFAULT_CONVERSATION_TOOLS.web,
-	};
-}
-
-/** Whether toggling Conversation tools changes loaded extension / MCP server membership and requires an idle recycle. */
-export function conversationToolsRequireRecycle(prev: ConversationTools, next: ConversationTools): boolean {
-	return prev.browser !== next.browser || prev.web !== next.web || prev.mcp !== next.mcp;
-}
-
-/**
- * Resolves the `packages/agent-modules/` paths for a Conversation session (`kind: "conversation"`),
- * enforcing `./pika/index.ts` strictly last and `./agent-browser/index.ts` iff `tools.browser === true`.
- */
-export function resolveConversationModulePaths(tools?: Partial<ConversationTools>): {
-	modulesDir: string;
-	extensionPaths: string[];
-	skillPaths: string[];
-	promptPaths: string[];
-} {
-	return resolveManifestPaths(resolveConversationManifest(normalizeConversationTools(tools)), "AGENT_CONVERSATION_MODULES");
-}
 
 /**
  * Resolves the `packages/agent-modules/` paths for a Bot session (`kind: "bot"`),
@@ -719,88 +671,6 @@ export function resolveBotModulePaths(options: {
 	promptPaths: string[];
 } {
 	return resolveManifestPaths(resolveBotManifest(options), "AGENT_BOT_MODULES");
-}
-
-/** Whether `toolName` is permitted for a Conversation under `tools` (RFC-008 §4.4). */
-export function isConversationToolAllowed(toolName: string, tools: ConversationTools): boolean {
-	if (toolName === "ask_user") return true;
-	if (CONVERSATION_EXCLUDED_BUILTIN_SET.has(toolName)) return false;
-	if (toolName === "codemode") return false;
-	if (toolName.startsWith("memory_") || toolName.startsWith("recall_")) {
-		return tools.memory === true;
-	}
-	if (toolName === "agent_browser") {
-		return tools.browser === true;
-	}
-	if (toolName === "tool_search") {
-		return tools.mcp === true;
-	}
-	if (toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) {
-		return tools.web === true && MAGPIE_WEB_SEARCH_TOOLS.has(toolName);
-	}
-	if (toolName.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(toolName)) {
-		return tools.mcp === true;
-	}
-	return false;
-}
-
-/**
- * Computes the exact active tool allowlist for `session.setActiveToolsByName(allowed)` in a Conversation session,
- * preserving deferred MCP tools loaded via `tool_search` when `tools.mcp === true`.
- */
-export function computeConversationAllowedTools(
-	allTools: readonly { name: string; exposure?: string }[],
-	tools: ConversationTools,
-	currentActive: readonly string[] = [],
-): string[] {
-	const activeSet = new Set(currentActive);
-	const allowed: string[] = [];
-	const seen = new Set<string>();
-	let hasIndirectUserMcp = false;
-
-	for (const tool of allTools) {
-		if (!isConversationToolAllowed(tool.name, tools)) continue;
-		if (tool.exposure === "hidden") continue;
-		const isUserMcp =
-			(tool.name.startsWith("mcp__") && !tool.name.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) ||
-			MCP_RESOURCE_TOOL_NAMES.has(tool.name);
-		if (isUserMcp && (tool.exposure === "deferred" || tool.exposure === "codemode")) {
-			hasIndirectUserMcp = true;
-		}
-	}
-
-	for (const tool of allTools) {
-		const { name, exposure } = tool;
-		if (seen.has(name) || !isConversationToolAllowed(name, tools) || exposure === "hidden") continue;
-		if (name === "ask_user") {
-			seen.add(name);
-			allowed.push(name);
-			continue;
-		}
-		if (name.startsWith("memory_") || name.startsWith("recall_") || name === "agent_browser") {
-			seen.add(name);
-			allowed.push(name);
-			continue;
-		}
-		if (MAGPIE_WEB_SEARCH_TOOLS.has(name)) {
-			seen.add(name);
-			allowed.push(name);
-			continue;
-		}
-		if (name === "tool_search") {
-			if (activeSet.has("tool_search") || hasIndirectUserMcp) {
-				seen.add(name);
-				allowed.push(name);
-			}
-			continue;
-		}
-		// User MCP tools & MCP resource tools (only reachable here when tools.mcp === true)
-		if (exposure === undefined || exposure === "direct" || exposure === "model-only" || activeSet.has(name)) {
-			seen.add(name);
-			allowed.push(name);
-		}
-	}
-	return allowed;
 }
 
 /**
@@ -1158,7 +1028,7 @@ export function createAskUserExtension(host: AgentHostContext): ExtensionFactory
 	};
 }
 
-/** Shared defense-in-depth active-tool allowlist + `tool_call` barrier for Conversation and Bot profiles. */
+/** Shared defense-in-depth active-tool allowlist + `tool_call` barrier for restricted Bot profiles. */
 export function createToolGuardExtension(options: {
 	syncActiveTools: (pi: ExtensionAPI) => void;
 	isAllowed: (toolName: string) => boolean;
@@ -1188,27 +1058,6 @@ export function createToolGuardExtension(options: {
 			return undefined;
 		});
 	};
-}
-
-/**
- * Extension factory installed strictly after `createMcpExtension()` in Conversation sessions so the exact
- * active-tool allowlist is re-applied after async MCP discovery (`before_agent_start`, `turn_start`,
- * `mcp_servers_change`) and enforced as a defense-in-depth `tool_call` barrier.
- */
-export function createConversationToolGuardExtension(
-	getTools: () => ConversationTools,
-	initialMcpEnabled?: boolean,
-): ExtensionFactory {
-	const mcpSectionEnabled = initialMcpEnabled ?? getTools().mcp;
-	return createToolGuardExtension({
-		syncActiveTools: (pi) => {
-			const tools = getTools();
-			pi.setActiveTools(computeConversationAllowedTools(pi.getAllTools(), tools, pi.getActiveTools()));
-		},
-		isAllowed: (toolName) => isConversationToolAllowed(toolName, getTools()),
-		stripMcpSection: !mcpSectionEnabled,
-		blockedReason: (toolName) => `Tool "${toolName}" is disabled in this Conversation.`,
-	});
 }
 
 /**
@@ -2073,8 +1922,6 @@ async function runWorkerMain(): Promise<void> {
 	let agentId = "";
 	let currentServiceTier: ServiceTier | undefined;
 	let sessionKind: AgentKind = "agent";
-	let currentConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
-	let loadedConversationTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 	let steadyIdleHibernateMs = IDLE_HIBERNATE_MS;
 	let currentBotTools: BotToolsConfig | undefined;
 	let currentBotPermissionMode: BotManifestPermissionMode = "propose-only";
@@ -2104,16 +1951,6 @@ async function runWorkerMain(): Promise<void> {
 
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(host, runtime?.session.sessionId, activeOneShotProcesses);
-
-	const applyConversationToolAllowlist = (session: AgentSession): void => {
-		if (sessionKind !== "conversation") return;
-		const allowed = computeConversationAllowedTools(
-			session.getAllTools(),
-			currentConversationTools,
-			session.getActiveToolNames(),
-		);
-		session.setActiveToolsByName(allowed);
-	};
 
 	const applyBotToolFilter = (session: AgentSession): void => {
 		if (sessionKind !== "bot" || currentBotIsMemoryUpkeep) return;
@@ -2398,8 +2235,9 @@ async function runWorkerMain(): Promise<void> {
 		agentId = init.agentId;
 		currentServiceTier = isServiceTier(init.serviceTier) ? init.serviceTier : undefined;
 		sessionKind = init.sessionKind ?? init.hostConfig.sessionKind ?? "agent";
-		currentConversationTools = normalizeConversationTools(init.conversationTools ?? init.hostConfig.conversationTools);
-		loadedConversationTools = { ...currentConversationTools };
+		if (sessionKind === "conversation") {
+			throw new Error("Local node conversations have been removed; use Cloud Conversations");
+		}
 		steadyIdleHibernateMs = init.idleHibernateMs ?? IDLE_HIBERNATE_MS;
 		const hasInitialIdleOverride =
 			typeof init.initialIdleHibernateMs === "number" &&
@@ -2434,9 +2272,6 @@ async function runWorkerMain(): Promise<void> {
 			...init.hostConfig,
 			agentDir: init.hostConfig.agentDir ?? init.agentDir,
 			sessionKind,
-			...(sessionKind === "conversation"
-				? { conversationTools: { ...currentConversationTools }, optionalModules: undefined }
-				: {}),
 			...(sessionKind === "bot"
 				? {
 						botId: init.botMetadata?.botId ?? init.hostConfig.botId,
@@ -2734,17 +2569,15 @@ async function runWorkerMain(): Promise<void> {
 			refreshOnCreate: false,
 		});
 		const trustStore = new ProjectTrustStore(init.agentDir);
-		const isConversation = sessionKind === "conversation";
 		const isBot = sessionKind === "bot";
 		const isAutomatedBotRun = isBot && init.botMetadata?.triggerKind !== "chat";
-		const initialProjectTrusted =
-			!isConversation && (trustStore.get(init.cwd) === true || !hasTrustRequiringProjectResources(init.cwd));
+		const initialProjectTrusted = trustStore.get(init.cwd) === true || !hasTrustRequiringProjectResources(init.cwd);
 		const settingsManager = SettingsManager.create(init.cwd, init.agentDir, {
 			projectTrusted: initialProjectTrusted,
 		});
 		let projectTrustPromise: Promise<void> | undefined;
 		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
-			if (isConversation || isAutomatedBotRun) return;
+			if (isAutomatedBotRun) return;
 			const targetCwd = init.cwd;
 			if (!hasTrustRequiringProjectResources(targetCwd)) return;
 			const existingTrust = trustStore.get(targetCwd);
@@ -2791,28 +2624,24 @@ async function runWorkerMain(): Promise<void> {
 		const enabledOptional = resolveEnabledOptionalModules(init.hostConfig.optionalModules);
 		const modulePaths = init.skipAgentModules
 			? { skillPaths: [] as string[], promptPaths: [] as string[] }
-			: isConversation
-				? resolveConversationModulePaths(currentConversationTools)
-				: isBot
-					? resolveBotModulePaths({
-							permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
-							...(init.botTools ? { tools: init.botTools } : {}),
-						})
-					: resolveAgentModulePaths(enabledOptional);
+			: isBot
+				? resolveBotModulePaths({
+						permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
+						...(init.botTools ? { tools: init.botTools } : {}),
+					})
+				: resolveAgentModulePaths(enabledOptional);
 		const moduleExtensions: InlineExtension[] = init.skipAgentModules
 			? []
-			: isConversation
-				? createConversationExtensions(host, currentConversationTools).extensions
-				: isBot
-					? createBotExtensions(host, {
-							permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
-							...(init.botTools ? { tools: init.botTools } : {}),
-						}).extensions
-					: createRuntimeExtensions(host, enabledOptional).extensions;
+			: isBot
+				? createBotExtensions(host, {
+						permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
+						...(init.botTools ? { tools: init.botTools } : {}),
+					}).extensions
+				: createRuntimeExtensions(host, enabledOptional).extensions;
 
 		const extraFactories: ExtensionFactory[] = [];
 		if (!init.skipAgentModules) {
-			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: !isConversation }));
+			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: true }));
 			if (!isAutomatedBotRun) {
 				extraFactories.push(createAskUserExtension(host));
 			}
@@ -2952,31 +2781,7 @@ async function runWorkerMain(): Promise<void> {
 			sessionStartEvent,
 		}) => {
 			let builtinFactories: ExtensionFactory[];
-			if (isConversation) {
-				builtinFactories = [];
-				if (currentConversationTools.web || currentConversationTools.mcp) {
-					builtinFactories.push(
-						createMcpExtension(
-							currentConversationTools.mcp
-								? {}
-								: {
-										loadConfig: () => ({
-											servers: [],
-											errors: [],
-											autoEnableCodemode: false,
-										}),
-									},
-						),
-					);
-				}
-				if (currentConversationTools.mcp) {
-					builtinFactories.push(createToolSearchExtension());
-				}
-				builtinFactories.push(...extraFactories);
-				builtinFactories.push(
-					createConversationToolGuardExtension(() => currentConversationTools, loadedConversationTools.mcp),
-				);
-			} else if (isBot) {
+			if (isBot) {
 				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
 				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
 				const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
@@ -3021,7 +2826,7 @@ async function runWorkerMain(): Promise<void> {
 			// Never block worker startup (`ready`) on a UI confirm dialog: `agent.spawn` awaits `ready`
 			// before any client attaches to render approval cards. Apply already-persisted trust here;
 			// undecided projects prompt via `ensureProjectTrust` on the first interactive prompt.
-			if (!isConversation && trustStore.get(runtimeCwd) === true && !settingsManager.isProjectTrusted()) {
+			if (trustStore.get(runtimeCwd) === true && !settingsManager.isProjectTrusted()) {
 				settingsManager.setProjectTrusted(true);
 			}
 			const services = await createAgentSessionServices({
@@ -3033,7 +2838,6 @@ async function runWorkerMain(): Promise<void> {
 					eventBus,
 					noExtensions: true,
 					noThemes: true,
-					...(isConversation ? { noSkills: true, noPromptTemplates: true, noContextFiles: true } : {}),
 					additionalExtensionPaths: [],
 					additionalSkillPaths: modulePaths.skillPaths,
 					additionalPromptTemplatePaths: modulePaths.promptPaths,
@@ -3043,14 +2847,8 @@ async function runWorkerMain(): Promise<void> {
 
 			const selectedModel = resolveInitialModel(modelRuntime, init.provider, init.model, Boolean(init.injectFauxProvider));
 
-			// NEVER pass `tools: []` in Conversations (which strips extension tools!).
-			// Instead explicitly exclude Pi's built-in coding tools (and magpie-web-search when web === false).
 			let excludedTools: string[] | undefined;
-			if (isConversation) {
-				excludedTools = currentConversationTools.web
-					? [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS]
-					: [...CONVERSATION_EXCLUDED_BUILTIN_TOOLS, `${MAGPIE_WEB_SEARCH_PREFIX}*`];
-			} else if (isBot) {
+			if (isBot) {
 				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
 				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
 				if (!isMemoryUpkeep) {
@@ -3115,7 +2913,6 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 			ensureOrchestrationSubscription();
-			applyConversationToolAllowlist(session);
 			applyBotToolFilter(session);
 			applyTierToSession(session, true);
 			if (pendingInitialTelemetry) {
@@ -3268,9 +3065,7 @@ async function runWorkerMain(): Promise<void> {
 			seedSessionEntries();
 		}
 
-		const activeTools = isConversation
-			? runtime.session.getActiveToolNames()
-			: runtime.session.getAllTools().map((t) => t.name);
+		const activeTools = runtime.session.getAllTools().map((t) => t.name);
 		const availableCommands = collectAvailableCommands(runtime.session);
 		isReady = true;
 		sendToParent({
@@ -3621,31 +3416,6 @@ async function runWorkerMain(): Promise<void> {
 				promoteIdleTimer();
 				void executeCommand(msg.reqId, msg.command);
 				return;
-			case "conversation.update_tools": {
-				if (sessionKind !== "conversation" || !runtime) {
-					sendToParent({
-						type: "conversation.update_tools_reply",
-						reqId: msg.reqId,
-						ok: false,
-						code: "invalid",
-						message: "worker is not a live conversation session",
-					});
-					return;
-				}
-				currentConversationTools = normalizeConversationTools(msg.conversationTools);
-				host.config.sessionKind = "conversation";
-				host.config.conversationTools = { ...currentConversationTools };
-				applyConversationToolAllowlist(runtime.session);
-				const needsRecycle = conversationToolsRequireRecycle(loadedConversationTools, currentConversationTools);
-				sendToParent({
-					type: "conversation.update_tools_reply",
-					reqId: msg.reqId,
-					ok: true,
-					needsRecycle,
-					tools: runtime.session.getActiveToolNames(),
-				});
-				return;
-			}
 			case "agent.http_reply": {
 				const pending = pendingAgentHttp.get(msg.callId);
 				if (pending) pending.resolve(msg.response);

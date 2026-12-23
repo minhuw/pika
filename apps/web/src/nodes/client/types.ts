@@ -13,7 +13,6 @@ import type {
 	BotRecord,
 	BotRunRecord,
 	Checkout,
-	ConversationTools,
 	NodeInfo,
 	OrchestrationStateSnapshot,
 	Requests,
@@ -59,7 +58,6 @@ export const isSpawningPhase = (phase: SpawnPhase | undefined): boolean => phase
 /** Wire `agent.spawn` params (includes optional client-generated canonical UUIDv7 `agentId`). */
 export type AgentSpawnParams = Requests["agent.spawn"];
 
-export const CONVERSATION_TOOL_KEYS = ["memory", "web", "browser", "mcp"] as const;
 export const FS_MUTATING_TOOLS: ReadonlySet<string> = new Set([
 	"write",
 	"edit",
@@ -94,7 +92,6 @@ export interface BeginThreadSpawnParams {
 	model?: string;
 	thinking?: string;
 	serviceTier?: ServiceTier;
-	conversationTools?: ConversationTools;
 	/** First user prompt captured at t=0ms into store-owned `optimisticPrompts`. */
 	message?: string;
 	images?: readonly AgentImage[];
@@ -330,7 +327,6 @@ export interface NodeEntry {
 	attachingAgents: Map<string, { channel: NodeChannel; promise: Promise<Results["agent.attach"]> }>;
 	prefetchingAgents: Map<string, { channel: NodeChannel; promise: Promise<Results["agent.attach"] | undefined> }>;
 	agentSyncAttemptedLeaf: Map<string, string>;
-	toolsCoalescers: Map<string, CoalescerState<AgentInfo>>;
 	archiveCoalescers: Map<string, ArchiveCoalescerState>;
 	inFlightCompact: Map<string, Promise<AgentCommandResponse>>;
 	inFlightAbort: Map<string, Promise<AgentCommandResponse>>;

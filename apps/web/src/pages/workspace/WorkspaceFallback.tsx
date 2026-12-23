@@ -3,7 +3,7 @@ import { useNavigate } from "react-router";
 import { useSignOut } from "../../components/Layout";
 import { Callout } from "../../components/ui";
 import { useDesktop } from "../../lib/desktop";
-import { useHealth } from "../../lib/relay";
+import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
 import { ActivityRail } from "../../nodes/chrome/ActivityRail";
 import { WorkspaceTopStrip } from "../../nodes/chrome/Chrome";
 import { type ClientSettingsSection, ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
@@ -29,6 +29,7 @@ export function WorkspaceFallback() {
 	const [fallbackSidebarOpen, setFallbackSidebarOpen] = useState(true);
 	const [fallbackSettingsSection, setFallbackSettingsSection] = useState<ClientSettingsSection | null>(null);
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
+	const cloudEnabled = hasCloudConversationsFeature(health.data);
 	const relayOn = health.data?.features?.includes("relay") ?? false;
 
 	useOpenSettingsEvent(setFallbackSettingsSection, true);
@@ -65,6 +66,7 @@ export function WorkspaceFallback() {
 						if (next === "pika") setFallbackSidebarOpen(true);
 					}}
 					darwinDesktop={darwinDesktop}
+					showConversations={cloudEnabled}
 					showChatrooms={relayOn}
 					socket="loading"
 					online={0}

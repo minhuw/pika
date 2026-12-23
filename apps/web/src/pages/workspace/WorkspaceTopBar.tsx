@@ -37,6 +37,7 @@ import { useShallow } from "zustand/react/shallow";
 export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
 	darwinDesktop: boolean;
+	cloudEnabled?: boolean;
 	relayOn: boolean;
 	onlineSessions: number;
 	botNeeds?: number;
@@ -49,6 +50,7 @@ export interface WorkspaceActivityRailProps {
 export function WorkspaceActivityRail({
 	snapshot,
 	darwinDesktop,
+	cloudEnabled = true,
 	relayOn,
 	onlineSessions,
 	botNeeds = 0,
@@ -64,6 +66,7 @@ export function WorkspaceActivityRail({
 			domain={domain}
 			onSelectDomain={onSelectDomain}
 			darwinDesktop={darwinDesktop}
+			showConversations={cloudEnabled}
 			showChatrooms={relayOn}
 			onlineSessions={onlineSessions}
 			botNeeds={botNeeds}
@@ -109,7 +112,6 @@ export interface WorkspaceTopBarProps {
 	surfaces: ReturnType<typeof useSurfaceModes>;
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	cloudCtrl: CloudConversationsController;
-	conversationRuntime: "cloud" | "node";
 	terminalCtrl: ReturnType<typeof useTerminalPaneActions>;
 	openBrowserTab: (node: string, agentId: string) => void;
 	openDesktopTab: (node: string) => void;
@@ -149,14 +151,13 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		surfaces,
 		agentCtrl,
 		cloudCtrl,
-		conversationRuntime,
 		terminalCtrl,
 		openBrowserTab,
 		openDesktopTab,
 		newTerminal,
 	} = props;
 
-	const { activeConversation, agentActions, openDraftThread } = agentCtrl;
+	const { agentActions, openDraftThread } = agentCtrl;
 	const { actions } = terminalCtrl;
 
 	const stripTitle =
@@ -169,13 +170,9 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 					: domain === "bots"
 						? "Bots"
 						: domain === "conversations"
-							? conversationRuntime === "cloud" && cloudCtrl.enabled
-								? cloudCtrl.activeDetail && !cloudCtrl.draftMode
-									? cloudConversationTitle(cloudCtrl.activeDetail)
-									: "Cloud Conversations"
-								: activeConversation
-									? agentLabel(activeConversation.agent)
-									: "Conversations"
+							? cloudCtrl.enabled && cloudCtrl.activeDetail && !cloudCtrl.draftMode
+								? cloudConversationTitle(cloudCtrl.activeDetail)
+								: "Conversations"
 						: activeAgentInfo
 							? agentLabel(activeAgentInfo)
 							: activeWorkspaceTab?.kind === "draft"

@@ -5,7 +5,7 @@ import { type AgentHostContext, createAgentHostContext } from "../host-context.t
 import { writeFileAtomic } from "./atomic-write.ts";
 import { checkDaemonAccess } from "./config.ts";
 import { inspectRepository, PROJECT_CONFIG, type ProjectConfig, type RepositoryState, validProjectName } from "./repository.ts";
-import { cwdOf, errorText, isChildLink, isConversation, isErrno, omitUndefined } from "./util.ts";
+import { cwdOf, errorText, isChildLink, isErrno, omitUndefined } from "./util.ts";
 
 const NAME_CHOICE = "None of these: I'll type a project name";
 const PROJECT_STATE_KEY = "pika.project";
@@ -89,7 +89,6 @@ export async function projectCommand(
 	changed: IdentityChanged,
 	host: AgentHostContext = createAgentHostContext(),
 ): Promise<void> {
-	if (isConversation(host)) { ctx.ui.notify("pika: conversation sessions are not associated with a project.", "info"); return; }
 	const cwd = cwdOf(ctx);
 	const state = await inspectRepository(cwd);
 	const current = describeIdentity(state);
@@ -133,7 +132,7 @@ export function projectExtension(
 
 	pi.on("session_start", (_event, ctx) => {
 		ended = false;
-		if (isConversation(host) || ctx.mode !== "tui" || isChildLink(ctx)) return;
+		if (ctx.mode !== "tui" || isChildLink(ctx)) return;
 		const cwd = cwdOf(ctx);
 		if (!checkDaemonAccess(host, cwd).ok) return;
 		void ask(ctx, cwd).catch(() => undefined);

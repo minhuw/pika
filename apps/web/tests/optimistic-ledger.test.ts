@@ -15,13 +15,11 @@ import type {
 	AgentInfo,
 	AgentPrewarmStatus,
 	ClientMessage,
-	ConversationTools,
 	TerminalInfo,
 } from "../src/nodes/contract";
 import { DevLatencyController } from "../src/nodes/dev-latency";
 import { AgentThreadView } from "../src/nodes/workspace/AgentThreadView";
 import { ComposerDock } from "../src/nodes/workspace/ComposerDock";
-import { ConversationCanvas } from "../src/nodes/workspace/ConversationsView";
 import { resetModelCatalogCacheForTests } from "../src/nodes/workspace/hud/modelCatalogClient";
 import type { HarnessModelProvider } from "../src/nodes/workspace/modelPreferences";
 import { groupTranscriptEntries, hasVisibleTranscriptItems } from "../src/nodes/workspace/WorklogGroup";
@@ -29,11 +27,8 @@ import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
 import {
 	connectFakeClient,
 	makeAgent as baseAgent,
-	makeConversation as baseConv,
 	makeDiffRequest,
-	makeNodeView,
 	makeTerminal as baseTerminal,
-	makeThread,
 	reply,
 	replyError,
 } from "./support/workspace";
@@ -57,10 +52,7 @@ afterEach(() => {
 
 const makeAgent = (overrides: Partial<AgentInfo> = {}) =>
 	baseAgent({ agentId: "ag-1", sessionId: "sess-1", rootSessionId: "sess-1", name: "Worker One", cwd: "/home/me/pika", leafId: "e2", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard", sessionModes: [], ...overrides });
-const makeConversation = (overrides: Partial<AgentInfo> = {}) =>
-	baseConv({ agentId: "conv-1", sessionId: "conv-sess-1", rootSessionId: "conv-sess-1", name: "Chat One", cwd: "/home/me/pika", leafId: "e2", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "medium", serviceTier: "standard", sessionModes: [], ...overrides });
 const makeTerminal = (overrides: Partial<TerminalInfo> = {}) => baseTerminal({ cwd: "/home/me/pika", createdAt: 1, ...overrides });
-const noopConvProps = { onSpawnConversation: async () => {}, onUpdateTools: async () => {}, onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
 const noopAgentProps = { onAttach: () => {}, onDetach: () => {}, onCommand: async () => {}, onRespond: async () => {}, onStop: async () => {} };
 
 async function createConnectedHarness(
@@ -320,66 +312,6 @@ describe("Unified OptimisticLedger & Mutations", () => {
 		replyDelete!(true);
 		await pOk;
 		expect(ids()).toEqual(["ag-1", "ag-3"]);
-	});
-
-	it("coalesces rapid conversationTools toggles (Memory -> Web -> MCP) in single-flight with ZERO clobber race", async () => {
-		const rpcLog: Array<{ tools: ConversationTools; reply: (ok: boolean) => void }> = [];
-		let serverConv = makeConversation({ conversationTools: { memory: false, web: false, browser: false, mcp: false } });
-
-		const { client, agentOf } = await createConnectedHarness({
-			agents: [serverConv],
-			onMessage: (msg, fake) => {
-				if (msg.type === "conversation.updateTools") {
-					rpcLog.push({
-						tools: { ...msg.conversationTools },
-						reply: (ok) => {
-							if (!ok) return replyError(fake, msg.id, "internal", "worker recycle failed");
-							serverConv = { ...serverConv, conversationTools: { ...msg.conversationTools } };
-							reply(fake, msg.id, { agent: serverConv });
-						},
-					});
-					return true;
-				}
-			},
-		});
-
-		const pMem = client.toggleConversationTool("node-1", "conv-1", "memory");
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: false, browser: false, mcp: false });
-
-		const pWeb = client.toggleConversationTool("node-1", "conv-1", "web");
-		const pMcp = client.toggleConversationTool("node-1", "conv-1", "mcp");
-		const wantAll = { memory: true, web: true, browser: false, mcp: true };
-		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
-		await settle();
-		expect(rpcLog).toHaveLength(1);
-		expect(rpcLog[0]!.tools).toEqual({ memory: true, web: false, browser: false, mcp: false });
-
-		rpcLog[0]!.reply(true);
-		await pMem;
-		await settle();
-		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
-		expect(rpcLog).toHaveLength(2);
-		expect(rpcLog[1]!.tools).toEqual(wantAll);
-		rpcLog[1]!.reply(true);
-		await Promise.all([pWeb, pMcp]);
-		expect(agentOf("conv-1")?.conversationTools).toEqual(wantAll);
-
-		rpcLog.length = 0;
-		const pFailBrowser = client.toggleConversationTool("node-1", "conv-1", "browser");
-		const pToggleMcpOff = client.toggleConversationTool("node-1", "conv-1", "mcp");
-		expect(agentOf("conv-1")?.conversationTools).toEqual({ memory: true, web: true, browser: true, mcp: false });
-		await settle();
-		expect(rpcLog).toHaveLength(1);
-		rpcLog[0]!.reply(false);
-		await expect(pFailBrowser).rejects.toThrow("worker recycle failed");
-		await settle();
-		const wantFinal = { memory: true, web: true, browser: false, mcp: false };
-		expect(agentOf("conv-1")?.conversationTools).toEqual(wantFinal);
-		expect(rpcLog).toHaveLength(2);
-		expect(rpcLog[1]!.tools).toEqual(wantFinal);
-		rpcLog[1]!.reply(true);
-		await pToggleMcpOff;
-		expect(agentOf("conv-1")?.conversationTools).toEqual(wantFinal);
 	});
 
 	it("handles compact, abort, and stopTask deduplication cleanly", async () => {
@@ -882,7 +814,7 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(await pAfterHeadroom).toBe("already_warm");
 	});
 
-	it("debounces silent typing pre-warm in ComposerDock and ConversationCanvas (500ms, cancel on clear/submit/unmount/switch, image attach, 0 spinner)", async () => {
+	it("debounces silent typing pre-warm in ComposerDock (500ms, cancel on clear/submit/unmount/switch, image attach, 0 spinner)", async () => {
 		vi.useFakeTimers();
 		const tick = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
 		const onPrewarm = vi.fn();
@@ -928,22 +860,6 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		dockView.unmount();
 		tick(PREWARM_DEBOUNCE_MS);
 		expect(onPrewarm).not.toHaveBeenCalled();
-
-		const onConvPrewarm = vi.fn();
-		const convAgent = makeConversation({ agentId: "conv-hib", runState: "hibernated" });
-		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["terminal", "files", "agent"] });
-		const convView = render(
-			createElement(ConversationCanvas, { nodes: [convNode], active: { key: "node-1:conv-hib", node: convNode, agent: convAgent }, ...noopConvProps, onPrewarm: onConvPrewarm }),
-		);
-		const convInput = convView.container.querySelector<HTMLTextAreaElement>("[data-conversation-input]")!;
-		fireEvent.change(convInput, { target: { value: "   " } });
-		tick(PREWARM_DEBOUNCE_MS + 50);
-		expect(onConvPrewarm).not.toHaveBeenCalled();
-		fireEvent.change(convInput, { target: { value: "hello" } });
-		tick(PREWARM_DEBOUNCE_MS);
-		expect(onConvPrewarm).toHaveBeenCalledTimes(1);
-		expect(onConvPrewarm).toHaveBeenCalledWith("node-1", "conv-hib");
-		convView.unmount();
 	});
 
 	it("supports agent.atomic_config: 1-RPC set_model with thinking + serviceTier in NodesClient ledger AND capability-gated scatter-plot click vs N-1 fallback", async () => {
@@ -1119,36 +1035,5 @@ describe("Phase 4 Client Wiring: Capabilities, Prewarm, Atomic Config, Live Comm
 		expect(persistedCard.querySelector("[data-approval-decision]")?.textContent).toBe("Applied");
 		expect(persistedCard.querySelector("[data-approval-note]")?.textContent).toContain("ship it");
 		liveView.unmount();
-
-		const convAgent = makeConversation({ agentId: "conv-reload", runState: "idle" });
-		const convNode = makeNodeView("node-1", [convAgent], { name: "Mac", capabilities: ["terminal", "files", "agent"] });
-		const reloadedThread = makeThread({
-			agentId: "conv-reload",
-			hydrationState: "hydrated",
-			sessionId: "conv-sess-1",
-			leafId: "e-conv-deny",
-			entries: [
-				approvalResolutionEntry("e-conv-deny", null, "req-conv-deny", {
-					method: "confirm",
-					title: "Run external script",
-					outcome: { tone: "negative", decisionLabel: "Denied", summary: "rm -rf /tmp/demo", note: "too risky" },
-					resolvedAt: 1_700_000_001_000,
-				}),
-			],
-			resolvedApprovals: [],
-			optimisticPrompts: [],
-		});
-		const reloadView = render(
-			createElement(ConversationCanvas, { nodes: [convNode], active: { key: "node-1:conv-reload", node: convNode, agent: convAgent }, thread: reloadedThread, ...noopConvProps }),
-		);
-		expect(reloadView.container.querySelector("[data-conversation-empty]")).toBeNull();
-		const reloadedRow = reloadView.container.querySelector<HTMLElement>("[data-entry-id='e-conv-deny'] [data-approval-settled-row]")!;
-		expect(reloadedRow).not.toBeNull();
-		expect(reloadedRow.getAttribute("data-approval-tone")).toBe("negative");
-		expect(reloadedRow.querySelector("[data-approval-decision]")?.textContent).toBe("Denied");
-		expect(reloadedRow.querySelector("[data-approval-title]")?.textContent).toBe("Run external script");
-		expect(reloadedRow.querySelector("[data-approval-summary]")?.textContent).toBe("rm -rf /tmp/demo");
-		expect(reloadedRow.querySelector("[data-approval-note]")?.textContent).toContain("too risky");
-		reloadView.unmount();
 	});
 });

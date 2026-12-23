@@ -62,8 +62,6 @@ export interface WorkspaceSidebarProps {
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
 	cloudCtrl: CloudConversationsController;
-	conversationRuntime: "cloud" | "node";
-	onConversationRuntimeChange: (runtime: "cloud" | "node") => void;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
 	onRoot: (next: string) => void;
 	onOpenChange: (change: Change) => void;
@@ -125,72 +123,46 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 					/>
 				) : domain === "conversations" ? (
 					<ConversationsSidebar
-						nodes={props.snapshot.nodes}
-						{...(props.conversationRuntime === "node" && props.agentCtrl.activeConversation
-							? { selectedKey: props.agentCtrl.activeConversation.key }
-							: {})}
-						isDraft={props.conversationRuntime === "node" && props.agentCtrl.conversationDraft}
 						darwinDesktop={props.darwinDesktop}
-						onSelect={(key) => {
-							props.onConversationRuntimeChange("node");
-							props.agentCtrl.setConversationDraft(false);
-							props.agentCtrl.setSelectedConversationKey(key);
-						}}
-						onNewConversation={() => {
-							props.onConversationRuntimeChange("node");
-							props.agentCtrl.setConversationDraft(true);
-						}}
-						onPrefetchAgent={props.agentCtrl.handlePrefetchAgent}
-						onTogglePin={props.agentCtrl.toggleConversationPin}
-						onArchive={props.agentCtrl.archiveConversation}
-						onDelete={props.agentCtrl.deleteConversation}
-						onCollapse={collapseSidebar}
-						commands={shell.commands}
 						cloudEnabled={props.cloudCtrl.enabled}
 						cloudDrainMode={props.cloudCtrl.drainMode}
 						cloudAcceptNew={props.cloudCtrl.acceptNew}
-						cloudConversations={props.cloudCtrl.conversations}
-						cloudLoadingList={props.cloudCtrl.loadingList}
-						cloudListError={props.cloudCtrl.listError}
-						onRetryCloudList={() => void props.cloudCtrl.refreshList()}
-						cloudShowArchived={props.cloudCtrl.showArchived}
-						onToggleCloudArchived={props.cloudCtrl.setShowArchived}
-						cloudHasMore={props.cloudCtrl.hasMoreConversations}
-						cloudLoadingMore={props.cloudCtrl.loadingMoreConversations}
-						onLoadMoreCloud={() => void props.cloudCtrl.loadMoreConversations()}
-						hasVerifiedCloudExport={props.cloudCtrl.hasVerifiedExport}
-						cloudVerifiedExports={props.cloudCtrl.verifiedExports}
-						onVerifyCloudBackupFile={props.cloudCtrl.verifyLocalBackupFile}
-						{...(props.conversationRuntime === "cloud" && props.cloudCtrl.selectedId
-							? { selectedCloudId: props.cloudCtrl.selectedId }
-							: {})}
-						isCloudDraft={props.conversationRuntime === "cloud" && props.cloudCtrl.draftMode}
-						onSelectCloud={(id) => {
-							props.onConversationRuntimeChange("cloud");
-							props.cloudCtrl.selectConversation(id);
-						}}
-						onNewCloudConversation={() => {
-							props.onConversationRuntimeChange("cloud");
-							props.cloudCtrl.startNewDraft();
-						}}
-						onToggleCloudPin={(conv) =>
+						conversations={props.cloudCtrl.conversations}
+						loading={props.cloudCtrl.loadingList}
+						listError={props.cloudCtrl.listError}
+						onRetryList={() => void props.cloudCtrl.refreshList()}
+						showArchived={props.cloudCtrl.showArchived}
+						onToggleArchived={props.cloudCtrl.setShowArchived}
+						hasMore={props.cloudCtrl.hasMoreConversations}
+						loadingMore={props.cloudCtrl.loadingMoreConversations}
+						onLoadMore={() => void props.cloudCtrl.loadMoreConversations()}
+						hasVerifiedExport={props.cloudCtrl.hasVerifiedExport}
+						verifiedExports={props.cloudCtrl.verifiedExports}
+						onVerifyBackupFile={props.cloudCtrl.verifyLocalBackupFile}
+						{...(props.cloudCtrl.selectedId ? { selectedId: props.cloudCtrl.selectedId } : {})}
+						isDraft={props.cloudCtrl.draftMode}
+						onSelect={props.cloudCtrl.selectConversation}
+						onNewConversation={props.cloudCtrl.startNewDraft}
+						onTogglePin={(conv) =>
 							void props.cloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned }, { allowNonSelected: true })
 						}
-						onArchiveCloud={(conv) =>
+						onArchive={(conv) =>
 							void props.cloudCtrl.patchConversation(conv.id, { archived: true }, { allowNonSelected: true })
 						}
-						onUnarchiveCloud={(conv) =>
+						onUnarchive={(conv) =>
 							void props.cloudCtrl.patchConversation(conv.id, { archived: false }, { allowNonSelected: true })
 						}
-						onDeleteCloud={(conv, opts) =>
+						onDelete={(conv, opts) =>
 							void props.cloudCtrl.deleteConversation(conv, { ...opts, allowNonSelected: true })
 						}
-						onRepairCloudArchive={(conv) =>
+						onRepairArchive={(conv) =>
 							void props.cloudCtrl.repairArchive(conv.id, { allowNonSelected: true })
 						}
-						onExportCloud={(conv) =>
+						onExport={(conv) =>
 							void props.cloudCtrl.exportConversation(conv.id, { allowNonSelected: true })
 						}
+						onCollapse={collapseSidebar}
+						commands={shell.commands}
 					/>
 				) : domain === "bots" ? (
 					<BotsSidebar

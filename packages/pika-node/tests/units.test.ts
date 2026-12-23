@@ -8,7 +8,6 @@ import {
     buildFormattingPromptSection,
     createAskUserExtension,
     createFormattingPromptExtension,
-    isConversationToolAllowed,
     normalizeAskUserPayload,
     summarizeAskUserAnswers,
 } from "../src/agent-host.ts";
@@ -522,7 +521,6 @@ describe("ask_user interactive UI tool", () => {
             ],
         });
         expect(normalized?.questions[1]).toMatchObject({ id: "q2", kind: "text" });
-        expect(isConversationToolAllowed("ask_user", { browser: false, mcp: false, memory: false, web: false })).toBe(true);
     });
 
     it("executes via structuredUi bridge, summarizes answers for persisted resolutions, and degrades cleanly without UI", async () => {

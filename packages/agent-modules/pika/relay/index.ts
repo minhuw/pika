@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 import { type AgentHostContext, createAgentHostContext } from "../../host-context.ts";
 import { resolveRepository } from "../repository.ts";
-import { foldSpaces, isConversation, raceTimeout, unrefTimer } from "../util.ts";
+import { foldSpaces, raceTimeout, unrefTimer } from "../util.ts";
 import { registerRelayCommand } from "./commands.ts";
 import { type ConnectionState, RelayConnection } from "./connection.ts";
 import { createMessaging } from "./messaging.ts";
@@ -165,7 +165,7 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 		state.decided = true;
 		clearTimeout(state.fallback);
 		if (shared(host).children.has(state.sessionId)) state.child = true;
-		if (!state.child && state.ctx && supportedMode(state.ctx) && !isConversation(host)) tools.registerTools();
+		if (!state.child && state.ctx && supportedMode(state.ctx)) tools.registerTools();
 		evaluate();
 	}
 
@@ -208,7 +208,7 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 
 	// Separate handler so both role and same-directory peer notices can attach on the same user turn.
 	pi.on("before_agent_start", (event, context) => {
-		if (event.messageType !== "user" || state.child || isConversation(host) || !state.device || !state.peers) return undefined;
+		if (event.messageType !== "user" || state.child || !state.device || !state.peers) return undefined;
 		return hiddenNotice(PEERS_TYPE, tryNotice(() => peerUpdate(state.peers, { device: state.device!, cwd: cwdOf(context) }, context.sessionManager.getBranch())));
 	});
 

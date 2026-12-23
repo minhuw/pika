@@ -1489,18 +1489,15 @@ export function DesignPlayground() {
 						>
 							{domain === "conversations" ? (
 								<ConversationsSidebar
-									nodes={[]}
-									onSelect={noop}
-									onNewConversation={noop}
 									cloudEnabled
-									cloudConversations={designCloudCtrl.conversations}
-									{...(designCloudCtrl.selectedId ? { selectedCloudId: designCloudCtrl.selectedId } : {})}
-									isCloudDraft={designCloudCtrl.draftMode}
-									onSelectCloud={designCloudCtrl.selectConversation}
-									onNewCloudConversation={designCloudCtrl.startNewDraft}
-									onToggleCloudPin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
-									onRepairCloudArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
-									onExportCloud={(conv) => void designCloudCtrl.exportConversation(conv.id)}
+									conversations={designCloudCtrl.conversations}
+									{...(designCloudCtrl.selectedId ? { selectedId: designCloudCtrl.selectedId } : {})}
+									isDraft={designCloudCtrl.draftMode}
+									onSelect={designCloudCtrl.selectConversation}
+									onNewConversation={designCloudCtrl.startNewDraft}
+									onTogglePin={(conv) => void designCloudCtrl.patchConversation(conv.id, { pinned: !conv.pinned })}
+									onRepairArchive={(conv) => void designCloudCtrl.repairArchive(conv.id)}
+									onExport={(conv) => void designCloudCtrl.exportConversation(conv.id)}
 									onCollapse={() => setSidebarOpen(false)}
 								/>
 							) : domain === "bots" ? (

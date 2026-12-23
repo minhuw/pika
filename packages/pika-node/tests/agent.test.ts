@@ -1187,22 +1187,18 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		expect(sdErr.code).toBe("invalid");
 
-		// 5. Unknown worker stop via typed command returns a clean error; Conversation rejects orchestration commands cleanly.
+		// 5. Unknown worker stop via typed command returns a clean error; retired local conversation spawn returns unsupported cleanly.
 		const missingWorkerErr = await c.requestError("agent.command", {
 			agentId: "a3333333333333333",
 			command: { type: "orchestration", action: "worker_stop", workerId: "w-does-not-exist" },
 		});
 		expect(missingWorkerErr.code).toBe("not_found");
 
-		const { agent: conv } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+		const convSpawnErr = await c.requestError("agent.spawn", {
 			profile: { kind: "conversation" },
 			name: "No Orchestration Conv",
 		});
-		const convErr = await c.requestError("agent.command", {
-			agentId: conv.agentId,
-			command: { type: "orchestration", action: "set_swarm", enabled: true },
-		});
-		expect(convErr.code).toBe("unsupported");
+		expect(convSpawnErr.code).toBe("unsupported");
 
 		// 6. Session rebind (`new_session`) on `a4444444444444444` emits a fresh `orchestration_state` for the new sessionId.
 		const reboundSnapWait = c.inbox.next(
@@ -1237,7 +1233,7 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		expect(hibernatedSwarm?.sessionModes).toEqual(["swarm"]);
 	}, 45_000);
 
-	it("forwards optional spawn language to worker hostConfig.defaultLanguage for coding and conversation sessions", async () => {
+	it("forwards optional spawn language to worker hostConfig.defaultLanguage for coding sessions", async () => {
 		const env = createEnv({ idleHibernateMs: 500 });
 		const c = env.connect("admin", "lang-peer");
 
@@ -1259,11 +1255,11 @@ describe("RFC-004 Phase 2 & RFC-007 §3.4 per-root-session agent-host", () => {
 		});
 		expect(wokenState.response.data?.hostConfigDefaultLanguage).toBe("简体中文");
 
-		const { agent: autoConv } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
-			profile: { kind: "conversation" },
+		const { agent: defaultLangCoding } = await c.request<{ agent: AgentInfo }>("agent.spawn", {
+			profile: { kind: "coding", cwd: env.workspace.dir },
 		});
 		const autoState = await c.request<{ response: { data?: { hostConfigDefaultLanguage?: string | null } } }>("agent.command", {
-			agentId: autoConv.agentId,
+			agentId: defaultLangCoding.agentId,
 			command: { type: "prompt", message: "CHECK_CONVERSATION_STATE" },
 		});
 		expect(autoState.response.data?.hostConfigDefaultLanguage).toBeNull();

@@ -18,7 +18,6 @@ import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
-import { ConversationCanvas } from "../../nodes/workspace/ConversationsView";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
@@ -192,8 +191,6 @@ export interface WorkspaceMainCanvasProps {
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
 	cloudCtrl: CloudConversationsController;
-	conversationRuntime: "cloud" | "node";
-	onConversationRuntimeChange: (runtime: "cloud" | "node") => void;
 	sidebarShown: boolean;
 	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -262,8 +259,6 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		agentCtrl,
 		botsCtrl,
 		cloudCtrl,
-		conversationRuntime,
-		onConversationRuntimeChange,
 		sidebarShown,
 		darwinDesktop,
 		surfaces,
@@ -390,20 +385,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 	}
 
 	if (domain === "conversations") {
-		const { activeConversation } = agentCtrl;
-		const hasReadyPhysicalNode = snapshot.nodes.some((n) => n.link.kind === "ready");
-		const showCloudCanvas =
-			cloudCtrl.enabled && (conversationRuntime === "cloud" || (!hasReadyPhysicalNode && !activeConversation));
-		if (showCloudCanvas) {
+		if (cloudCtrl.enabled) {
 			return (
 				<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
 					<CloudConversationCanvas
 						ctrl={cloudCtrl}
-						canSwitchToNodeDraft={hasReadyPhysicalNode}
-						onSwitchToNodeDraft={() => {
-							onConversationRuntimeChange("node");
-							agentCtrl.setConversationDraft(true);
-						}}
 						onOpenCloudSettings={() => shell.openClientSettings("models")}
 						onQuickOpen={() => shell.setQuickOpen(true)}
 					/>
@@ -412,58 +398,10 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		}
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-workspace-subview="conversations">
-				<ConversationCanvas
-					nodes={snapshot.nodes}
-					{...(activeConversation ? { active: activeConversation } : {})}
-					{...(activeConversation ? { thread: activeConversation.node.agentThreads?.get(activeConversation.agent.agentId) } : {})}
-					providersByNode={modelCatalogs}
-					clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
-					onConnectProvider={(providerId, targetNodeId) => {
-						const targetNode = targetNodeId ?? activeConversation?.node.info.id ?? ready?.info.id ?? snapshot.nodes[0]?.info.id;
-						shell.openClientSettings("models", providerId === "magpie" ? undefined : targetNode);
-					}}
-					onSpawnConversation={agentCtrl.handleSpawnConversation}
-					onChangeServiceTier={agentCtrl.handleChangeServiceTier}
-					onToggleTool={agentCtrl.handleToggleConversationTool}
-					onUpdateTools={agentCtrl.handleUpdateConversationTools}
-					resolveCommands={(targetNodeId, agentId) =>
-						client?.resolveCommands(targetNodeId, agentId, "conversation") ?? resolveSlashCommands("conversation")
-					}
-					{...(activeConversation
-						? { mutationMeta: activeConversation.node.agentMutationMeta?.get(activeConversation.agent.agentId) }
-						: {})}
-					onAttach={agentCtrl.attachAgentRef}
-					onDetach={agentCtrl.detachAgentRef}
-					onLoadMore={async (targetNodeId, agentId, beforeEntryId) => {
-						await client?.loadAgentEntries(targetNodeId, agentId, beforeEntryId, 100);
-					}}
-					onReadEntry={async (targetNodeId, agentId, entryId) => (client ? client.readAgentEntry(targetNodeId, agentId, entryId) : "")}
-					onReadContextDetails={
-						client ? async (targetNodeId, agentId, category) => client.readAgentContextDetails(targetNodeId, agentId, category) : undefined
-					}
-					onCommand={async (targetNodeId, agentId, command) => {
-						await client?.commandAgent(targetNodeId, agentId, command);
-					}}
-					onPrewarm={(targetNodeId, agentId) => {
-						void client?.prewarmAgent(targetNodeId, agentId);
-					}}
-					onRespond={async (targetNodeId, agentId, requestId, response) => {
-						await client?.respondAgent(targetNodeId, agentId, requestId, response);
-					}}
-					onStop={async (targetNodeId, agentId, signal) => {
-						await client?.stopAgent(targetNodeId, agentId, signal);
-					}}
-					onTogglePin={agentCtrl.toggleConversationPin}
-					onArchive={agentCtrl.archiveConversation}
-					onDelete={agentCtrl.deleteConversation}
-					onQuickOpen={() => shell.setQuickOpen(true)}
-					storeOwnedOptimistic={Boolean(client)}
-					canSwitchToCloudDraft={cloudCtrl.enabled && !cloudCtrl.drainMode}
-					onSwitchToCloudDraft={() => {
-						onConversationRuntimeChange("cloud");
-						cloudCtrl.startNewDraft();
-					}}
-				/>
+				<WorkspaceEmpty title="Cloud Conversations are not enabled on this server">
+					Conversations run on Cloudflare Workers (<code className="code-chip">workers/pika-conv</code>). Switch to{" "}
+					<code className="code-chip">Agents</code> to chat with local coding agents on your nodes.
+				</WorkspaceEmpty>
 			</div>
 		);
 	}

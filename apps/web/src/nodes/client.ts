@@ -8,7 +8,6 @@ import {
 	executeRespondAgent,
 	executeSetAgentServiceTier,
 	executeStopAgentTask,
-	executeUpdateConversationTools,
 } from "./client/agent-commands";
 import {
 	type AgentReducerContext,
@@ -111,8 +110,6 @@ import {
 	type CheckoutSettings,
 	type ClientRole,
 	type CloudConvStatus,
-	type ConversationTools,
-	DEFAULT_CONVERSATION_TOOLS,
 	type Identity,
 	LIMITS,
 	type ModelAuthType,
@@ -1164,30 +1161,6 @@ export class NodesClient {
 
 	stopAgentTask(node: string, agentId: string, target: StopTaskTarget): Promise<AgentStopTaskResult> {
 		return executeStopAgentTask(this.#commandCtx, node, agentId, target);
-	}
-
-	spawnConversationDetailed(
-		node: string,
-		params: Omit<AgentSpawnParams, "profile"> & { tools?: ConversationTools } = {},
-	): Promise<SpawnAgentDetailedResult> {
-		const { tools, ...base } = params;
-		return this.#spawnDetailed(node, { profile: { kind: "conversation", ...(tools ? { tools } : {}) }, ...base });
-	}
-
-	async spawnConversation(
-		node: string,
-		params: Omit<AgentSpawnParams, "profile"> & { tools?: ConversationTools } = {},
-	): Promise<AgentInfo> {
-		return (await this.spawnConversationDetailed(node, params)).agent;
-	}
-
-	updateConversationTools(node: string, agentId: string, conversationTools: ConversationTools): Promise<AgentInfo> {
-		return executeUpdateConversationTools(this.#commandCtx, node, agentId, conversationTools);
-	}
-
-	toggleConversationTool(node: string, agentId: string, tool: keyof ConversationTools): Promise<AgentInfo> {
-		const base = this.#entry(node).agents.find((a) => a.agentId === agentId)?.conversationTools ?? DEFAULT_CONVERSATION_TOOLS;
-		return this.updateConversationTools(node, agentId, { ...base, [tool]: !base[tool] });
 	}
 
 	setAgentWorkspaceLocal(node: string, agentId: string, workspaceId: string | null): void {
