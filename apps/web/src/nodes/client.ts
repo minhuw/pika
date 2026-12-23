@@ -16,6 +16,7 @@ import {
 	commitAttachResult,
 	upsertAgentState,
 } from "./client/agent-events";
+import { normalizeMagpieQuotaReport } from "./client/magpie-quota";
 import {
 	cleanAgent,
 	cleanTerminal,
@@ -77,7 +78,9 @@ import {
 	type CommandAgentOptions,
 	DETACH_GRACE_MS,
 	EMPTY_CAPABILITIES,
+	type FetchMagpieQuotaOptions,
 	type LocalTrustInfo,
+	MAGPIE_QUOTA_CACHE_TTL_MS,
 	type NodeEntry,
 	type NodesClientOptions,
 	type NodesSnapshot,
@@ -112,6 +115,7 @@ import {
 	type CloudConvStatus,
 	type Identity,
 	LIMITS,
+	type MagpieQuotaReport,
 	type ModelAuthType,
 	type NodeDiagnosticsResult,
 	type NodeEvent,
@@ -166,8 +170,10 @@ export {
 	type BeginThreadSpawnResult,
 	type CommandAgentOptions,
 	DETACH_GRACE_MS,
+	type FetchMagpieQuotaOptions,
 	isSpawningPhase,
 	type LocalNodeTrustProvider,
+	MAGPIE_QUOTA_CACHE_TTL_MS,
 	MAX_GLOBAL_LOADED_ENTRIES_BYTES,
 	MAX_GLOBAL_THREAD_BUDGET_BYTES,
 	MAX_THREAD_NOTICES,
@@ -1311,8 +1317,57 @@ export class NodesClient {
 	async modelsLogout(node: string, providerId: string): Promise<void> {
 		await this.#ask(node, "models.logout", { providerId });
 	}
-	modelsSyncMagpie(node: string, params: Requests["models.sync_magpie"]): Promise<Results["models.sync_magpie"]> {
-		return this.#ask(node, "models.sync_magpie", params);
+	async modelsSyncMagpie(node: string, params: Requests["models.sync_magpie"]): Promise<Results["models.sync_magpie"]> {
+		const res = await this.#ask(node, "models.sync_magpie", params);
+		this.#entries.get(node)?.magpieQuotaCache.clear();
+		return res;
+	}
+
+	/** Synchronously returns the most recent cached `MagpieQuotaReport` for `node`, if any. */
+	peekMagpieQuota(node: string, selectedModelId?: string): MagpieQuotaReport | undefined {
+		const entry = this.#entries.get(node);
+		if (!entry || entry.link.kind !== "ready" || !this.hasCapability(node, "magpie-quota")) return undefined;
+		const key = selectedModelId ?? "";
+		const hit = entry.magpieQuotaCache.get(key) ?? (key ? entry.magpieQuotaCache.get("") : undefined);
+		if (!hit || hit.epoch !== entry.epoch) return undefined;
+		return hit.report;
+	}
+
+	/**
+	 * Queries Magpie subscription quota from `node` (`magpie.quota` RPC), gated on the
+	 * `"magpie-quota"` node capability. Returns `undefined` cleanly on N-1 nodes without the
+	 * capability, disconnected nodes, or peers replying with `unsupported` / `not_found`.
+	 */
+	async fetchMagpieQuota(node: string, options: FetchMagpieQuotaOptions = {}): Promise<MagpieQuotaReport | undefined> {
+		if (!this.hasCapability(node, "magpie-quota")) return undefined;
+		const channel = this.channel(node);
+		if (!channel) return undefined;
+		const entry = this.#entry(node);
+		const cacheKey = options.selectedModelId ?? "";
+		if (!options.force && !options.refreshCatalog) {
+			const cached = entry.magpieQuotaCache.get(cacheKey);
+			if (cached && cached.epoch === entry.epoch && Date.now() - cached.cachedAt < MAGPIE_QUOTA_CACHE_TTL_MS) {
+				return cached.report;
+			}
+		}
+		const params: Requests["magpie.quota"] = {
+			...(options.selectedModelId ? { selectedModelId: options.selectedModelId } : {}),
+			...(options.refreshCatalog ? { refreshCatalog: true } : {}),
+		};
+		try {
+			const raw = await channel.requestCancelable("magpie.quota", params, options.signal).promise;
+			const report = normalizeMagpieQuotaReport(raw);
+			if (!report) return undefined;
+			if (this.#entries.get(node)?.epoch === entry.epoch) {
+				entry.magpieQuotaCache.set(cacheKey, { report, cachedAt: Date.now(), epoch: entry.epoch });
+			}
+			return report;
+		} catch (error) {
+			if (error instanceof NodeRequestError && (error.code === "unsupported" || error.code === "not_found")) {
+				return undefined;
+			}
+			throw error;
+		}
 	}
 	upgradeNode(node: string, params: Requests["node.upgrade"] = {}): Promise<NodeUpgradeResult> {
 		return this.#ask(node, "node.upgrade", params);
@@ -1629,6 +1684,7 @@ export class NodesClient {
 		entry.files?.dispose();
 		entry.files = undefined;
 		entry.lsp?.setChannel(undefined);
+		entry.magpieQuotaCache.clear();
 		markThreadsDetached(entry);
 		if (code !== undefined) channel?.close(code);
 	}

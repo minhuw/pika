@@ -3,7 +3,7 @@
  * Powers both the Workspace overlay and standalone `/settings/:section` routes.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMe } from "../../components/AuthGate";
 import { Icon, type IconName } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
@@ -18,12 +18,18 @@ import { AppearanceSection, DirectProvidersSection, PublishingDataSection, type 
 import { Callout, cx, Pill, SkeletonLines, Switch } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
 import { Input } from "../../components/ui-shadcn/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui-shadcn/select";
 import { ToggleGroup, ToggleGroupItem } from "../../components/ui-shadcn/toggle-group";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodePolicy, type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, type PikaDesktopBridge, useDesktop } from "../../lib/desktop";
 import { hasCloudConversationsFeature, useHealth } from "../../lib/relay";
+import { NodeRequestError } from "../channel";
+import type { NodesSnapshot } from "../client";
+import { formatQuotaPercent, formatQuotaReset, quotaSeverityTone } from "../client/magpie-quota";
+import type { MagpieQuotaReport } from "../contract";
 import { KeysHelpContent } from "../KeysHelp";
 import type { Renderer } from "../renderer";
+import { useOptionalWorkspaceRuntime } from "../runtime";
 import { errorMessage, SettingRow, SettingsDisclosure } from "../workspace/settingsPrimitives";
 import { WORKSPACE_ROOT } from "./tokens";
 
@@ -86,6 +92,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
 	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Unified gateway URL, API key for nodes and Cloud Conversations, and per-node overrides", keywords: "magpie cloud gateway api key vault sync override url conversations", expandMagpieOverrides: true },
+	{ id: "magpie-quota", section: "models", title: "Magpie Subscription Quota", description: "Live remaining provider and subscription quota windows and reset times", keywords: "magpie quota subscription limit remaining reset usage allowance" },
 	{ id: "cloud-providers", section: "models", cloudOnly: true, title: "Direct Cloud Providers", description: "Origin-bound direct HTTPS providers stored in vault:cloud_providers", keywords: "cloud providers direct anthropic openai google https" },
 	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
 	{ id: "direct-providers", section: "models", title: "Direct providers (per-node)", description: "Optional local OAuth or API-key logins stored per machine", keywords: "anthropic openai google oauth direct provider login", expandDirectProviders: true },
@@ -132,6 +139,309 @@ const SECTION_HEADINGS: Readonly<Record<ClientSettingsSection, { title: string; 
 
 const NAV_ROW_CLS =
 	"flex h-[28px] w-full items-center gap-2 rounded-[4px] px-2 text-left text-[12px] outline-none ws-nav-row focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
+
+const EMPTY_RUNTIME_SNAPSHOT: NodesSnapshot = { status: "loading", nodes: [] };
+const noopSubscribe = () => () => {};
+const getEmptyRuntimeSnapshot = () => EMPTY_RUNTIME_SNAPSHOT;
+
+function formatQuotaTimestamp(ts: number): string {
+	try {
+		return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+	} catch {
+		return "";
+	}
+}
+
+function MagpieQuotaSection({
+	workspace,
+	refreshSignal,
+}: {
+	workspace?: SettingsWorkspaceContext;
+	refreshSignal: number;
+}) {
+	const runtime = useOptionalWorkspaceRuntime();
+	const client = workspace?.client ?? runtime?.client ?? null;
+	const hasExternalNodes = workspace?.nodes !== undefined;
+	const canSubscribe = !hasExternalNodes && typeof client?.subscribe === "function" && typeof client?.getSnapshot === "function";
+	const runtimeSnapshot = useSyncExternalStore(
+		canSubscribe ? client.subscribe : noopSubscribe,
+		canSubscribe ? client.getSnapshot : getEmptyRuntimeSnapshot,
+	);
+	const allNodes = workspace?.nodes ?? runtimeSnapshot.nodes;
+	const canFetchQuota = typeof client?.fetchMagpieQuota === "function";
+	const quotaNodes = useMemo(
+		() =>
+			canFetchQuota
+				? allNodes.filter((n) => {
+						if (n.link.kind !== "ready") return false;
+						return typeof client.hasCapability === "function"
+							? client.hasCapability(n.info.id, "magpie-quota")
+							: n.link.welcome.capabilities.includes("magpie-quota");
+					})
+				: [],
+		[allNodes, canFetchQuota, client],
+	);
+	const nodeSelectId = useId();
+	const nodeItems = useMemo(() => quotaNodes.map((n) => ({ value: n.info.id, label: n.info.name })), [quotaNodes]);
+	const [selectedNodeId, setSelectedNodeId] = useState<string>(() => quotaNodes[0]?.info.id ?? "");
+	const [report, setReport] = useState<MagpieQuotaReport | null>(null);
+	const [loading, setLoading] = useState(false);
+	const [errorCode, setErrorCode] = useState<string | null>(null);
+	const [errorText, setErrorText] = useState<string | null>(null);
+	const [unsupported, setUnsupported] = useState(false);
+
+	useEffect(() => {
+		if (quotaNodes.length > 0 && !quotaNodes.some((n) => n.info.id === selectedNodeId)) {
+			setSelectedNodeId(quotaNodes[0]!.info.id);
+		}
+	}, [quotaNodes, selectedNodeId]);
+
+	const activeNode = quotaNodes.find((n) => n.info.id === selectedNodeId) ?? quotaNodes[0];
+	const activeNodeId = activeNode?.info.id;
+
+	const loadQuota = useCallback(
+		async (force: boolean, signal?: AbortSignal) => {
+			if (!client || !activeNodeId || typeof client.fetchMagpieQuota !== "function") return;
+			if (!force) {
+				setReport(typeof client.peekMagpieQuota === "function" ? (client.peekMagpieQuota(activeNodeId) ?? null) : null);
+			}
+			setLoading(true);
+			setErrorCode(null);
+			setErrorText(null);
+			setUnsupported(false);
+			try {
+				const next = await client.fetchMagpieQuota(activeNodeId, { force, ...(signal ? { signal } : {}) });
+				if (signal?.aborted) return;
+				if (!next) {
+					setReport(null);
+					setUnsupported(true);
+				} else {
+					setReport(next);
+				}
+			} catch (cause) {
+				if (signal?.aborted) return;
+				setReport(null);
+				if (cause instanceof NodeRequestError) {
+					setErrorCode(cause.code);
+					setErrorText(cause.message);
+				} else {
+					setErrorCode("quota_unavailable");
+					setErrorText(errorMessage(cause));
+				}
+			} finally {
+				if (!signal?.aborted) setLoading(false);
+			}
+		},
+		[activeNodeId, client],
+	);
+
+	useEffect(() => {
+		if (!client || !activeNodeId) return;
+		const controller = new AbortController();
+		void loadQuota(refreshSignal > 0, controller.signal);
+		return () => controller.abort();
+	}, [activeNodeId, client, loadQuota, refreshSignal]);
+
+	if (!client || !activeNode || unsupported) return null;
+
+	const updatedAtLabel = report ? formatQuotaTimestamp(report.fetchedAt) : "";
+
+	return (
+		<section className="border-t border-line pt-6" aria-labelledby="magpie-quota-title" data-magpie-quota-section="">
+			<div className="flex flex-wrap items-center justify-between gap-2">
+				<div className="flex flex-wrap items-center gap-2">
+					<h2 id="magpie-quota-title" className="text-[14px] font-semibold text-ink">
+						Magpie Subscription Quota
+					</h2>
+					{updatedAtLabel && (
+						<span className="text-[11px] text-subtle tnum" data-magpie-quota-updated="">
+							Updated {updatedAtLabel}
+						</span>
+					)}
+				</div>
+				<div className="flex items-center gap-2">
+					{quotaNodes.length > 1 && (
+						<Select
+							items={nodeItems}
+							value={activeNode.info.id}
+							onValueChange={(next) => {
+								if (next) setSelectedNodeId(next);
+							}}
+						>
+							<SelectTrigger
+								id={nodeSelectId}
+								size="sm"
+								aria-label="Select node for Magpie quota"
+								data-magpie-quota-node-select=""
+								className="w-auto min-w-[132px]"
+							>
+								<SelectValue />
+							</SelectTrigger>
+							<SelectContent>
+								{quotaNodes.map((node) => (
+									<SelectItem key={node.info.id} value={node.info.id}>
+										{node.info.name}
+									</SelectItem>
+								))}
+							</SelectContent>
+						</Select>
+					)}
+					<button
+						type="button"
+						disabled={loading}
+						onClick={() => void loadQuota(true)}
+						title={loading ? "Refreshing quota…" : "Refresh Magpie quota"}
+						aria-label="Refresh Magpie quota"
+						data-magpie-quota-refresh=""
+						className="inline-flex size-6 items-center justify-center rounded-[4px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+					>
+						<Icon name="refresh" size={13} />
+					</button>
+				</div>
+			</div>
+
+			<p className="mt-1 text-[12px] text-muted">
+				Live provider and subscription quota windows reported by {activeNode.info.name}. Account identifiers and API keys are never shown.
+			</p>
+
+			{loading && !report ? (
+				<div className="mt-3" data-magpie-quota-loading="">
+					<SkeletonLines lines={2} />
+				</div>
+			) : errorCode === "magpie_unconfigured" ? (
+				<div className="mt-3 border-y border-line py-3 text-[12px] text-muted" data-magpie-quota-unconfigured="">
+					Magpie is not configured on {activeNode.info.name}. Save your Magpie Gateway settings above to view subscription quota.
+				</div>
+			) : errorText ? (
+				<div className="mt-3" data-magpie-quota-error="">
+					<Callout tone="neutral" title="Quota unavailable">
+						<div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+							<span className="text-muted">{errorText}</span>
+							<Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadQuota(true)} data-magpie-quota-retry="">
+								Retry
+							</Button>
+						</div>
+					</Callout>
+				</div>
+			) : report && report.groups.length === 0 ? (
+				<div className="mt-3 border-y border-line py-3 text-[12px] text-muted" data-magpie-quota-empty="">
+					No subscription quota data reported by Magpie.
+				</div>
+			) : report ? (
+				<div className="mt-3 border-t border-line" data-magpie-quota-groups="">
+					{report.groups.map((group, groupIndex) => (
+						<div
+							key={`${group.provider}-${groupIndex}`}
+							data-magpie-quota-group={group.provider}
+							className="border-b border-line py-3"
+						>
+							<div className="flex flex-wrap items-center gap-2">
+								<span className="text-[13px] font-medium text-ink">{group.provider}</span>
+								{group.shared && (
+									<Pill tone="neutral">
+										<span data-magpie-quota-shared="">Shared limit</span>
+									</Pill>
+								)}
+								{group.uncertain && (
+									<Pill tone="yellow">
+										<span data-magpie-quota-uncertain="">{group.cards.length > 0 ? "Provider-level" : "Unknown"}</span>
+									</Pill>
+								)}
+							</div>
+
+							{group.note && <p className="mt-0.5 text-[12px] text-muted">{group.note}</p>}
+
+							{group.cards.length > 0 && (
+								<div className="mt-2 space-y-2.5">
+									{group.cards.map((card, cardIndex) => (
+										<div key={`${card.label}-${cardIndex}`} className="space-y-1">
+											<div className="text-[11px] font-medium text-subtle">{card.label}</div>
+											{card.windows.length === 0 ? (
+												<div className="text-[12px] text-subtle">No current window reading.</div>
+											) : (
+												<div className="space-y-1">
+													{card.windows.map((win, winIndex) => {
+														const pctText = formatQuotaPercent(win.remaining, win.unlimited, false);
+														const resetText = formatQuotaReset(win.resetsAt);
+														const tone = quotaSeverityTone(win.remaining, win.unlimited, group.uncertain);
+														const barPct = win.unlimited
+															? 100
+															: win.remaining !== undefined
+																? Math.max(0, Math.min(100, win.remaining))
+																: undefined;
+														return (
+															<div
+																key={`${win.label}-${winIndex}`}
+																data-magpie-quota-window={win.label}
+																className="flex flex-wrap items-center justify-between gap-2 py-0.5 text-[12px]"
+															>
+																<div className="flex min-w-0 items-center gap-2">
+																	<span className="truncate text-ink">{win.label}</span>
+																	{win.credits && <span className="text-[11px] text-subtle">Credits may apply</span>}
+																</div>
+																<div className="flex shrink-0 items-center gap-2.5">
+																	{barPct !== undefined && (
+																		<span className="inline-flex h-1.5 w-16 overflow-hidden rounded-full bg-soft" aria-hidden="true">
+																			<span
+																				className={cx(
+																					"h-full rounded-full transition-[width] duration-[180ms]",
+																					tone === "red"
+																						? "bg-red"
+																						: tone === "yellow"
+																							? "bg-yellow"
+																							: tone === "green"
+																								? "bg-green"
+																								: "bg-subtle/60",
+																				)}
+																				style={{ width: `${barPct}%` }}
+																			/>
+																		</span>
+																	)}
+																	<span
+																		data-magpie-quota-remaining=""
+																		className={cx(
+																			"min-w-[44px] text-right font-mono text-[12px] font-medium tnum",
+																			tone === "red"
+																				? "text-red"
+																				: tone === "yellow"
+																					? "text-yellow"
+																					: tone === "green"
+																						? "text-ink"
+																						: "text-muted",
+																		)}
+																	>
+																		{pctText}
+																	</span>
+																	<span
+																		data-magpie-quota-reset=""
+																		className="min-w-[84px] text-right text-[11px] text-subtle tnum"
+																	>
+																		{resetText ? `Resets ${resetText}` : "Reset unknown"}
+																	</span>
+																</div>
+															</div>
+														);
+													})}
+												</div>
+											)}
+										</div>
+									))}
+								</div>
+							)}
+
+							{group.models.length > 0 && (
+								<div className="mt-2 truncate font-mono text-[11px] text-subtle" title={group.models.join(", ")}>
+									Models: {group.models.slice(0, 8).join(", ")}
+									{group.models.length > 8 ? ` +${group.models.length - 8} more` : ""}
+								</div>
+							)}
+						</div>
+					))}
+				</div>
+			) : null}
+		</section>
+	);
+}
 
 function ClientGeneralSection({
 	notificationPermission,
@@ -642,6 +952,7 @@ export function ClientSettingsView({
 	const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 	const [internalNodeId, setInternalNodeId] = useState<string | null>(null);
 	const [magpieOverridesOpen, setMagpieOverridesOpen] = useState(false);
+	const [magpieQuotaRefreshTick, setMagpieQuotaRefreshTick] = useState(0);
 	const [directProvidersOpen, setDirectProvidersOpen] = useState(Boolean(initialDirectProvidersNodeId));
 	const [toast, setToast] = useState<string | null>(null);
 	const toastTimerRef = useRef<number | null>(null);
@@ -944,11 +1255,15 @@ export function ClientSettingsView({
 									<div className="space-y-8" data-client-settings-panel="models">
 										<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
 										<MagpieSettingsSection
-											onSynced={workspace?.onRefreshAllModels}
+											onSynced={() => {
+												workspace?.onRefreshAllModels?.();
+												setMagpieQuotaRefreshTick((n) => n + 1);
+											}}
 											onFeedback={showFeedback}
 											defaultOverridesOpen={magpieOverridesOpen}
 											cloudEnabled={cloudEnabled}
 										/>
+										<MagpieQuotaSection workspace={workspace} refreshSignal={magpieQuotaRefreshTick} />
 										{cloudEnabled && (
 											<>
 												<CloudProvidersSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />

@@ -10,22 +10,37 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync } from "node:fs";
 import type { AuthEvent, AuthInteraction, AuthPrompt, AuthType, Credential, Provider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { createMagpieProvider } from "@pika/agent-modules/magpie-provider";
-import type {
-	AgentModelCost,
-	AgentModelOption,
-	AgentModelProviderCatalog,
-	ModelAuthType,
-	ModelLoginEventPayload,
-	ModelLoginPromptSpec,
-	ModelProviderStatus,
-	NodeEvent,
+import {
+	createMagpieProvider,
+	fetchMagpieQuotaReport,
+	type MagpieConnection,
+	type MagpieModel,
+	QuotaLookupError,
+	type QuotaReport,
+	quotaModelRoute,
+	readConfig,
+} from "@pika/agent-modules/magpie-provider";
+import {
+	sanitize,
+	type AgentModelCost,
+	type AgentModelOption,
+	type AgentModelProviderCatalog,
+	type MagpieQuotaCard,
+	type MagpieQuotaGroup,
+	type MagpieQuotaResult,
+	type MagpieQuotaWindow,
+	type ModelAuthType,
+	type ModelLoginEventPayload,
+	type ModelLoginPromptSpec,
+	type ModelProviderStatus,
+	type NodeEvent,
 } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { readSyncState, writeSyncState } from "./node-db.ts";
 import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 
 const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
+export const DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS = 10_000;
 
 export interface SyncedMagpiePayload {
 	revision: number;
@@ -85,6 +100,7 @@ export interface ModelsRuntimeLike {
 		getModels?: () => readonly RawModelLike[];
 	}[];
 	getModels?(providerId?: string): readonly RawModelLike[];
+	getAllModels?(providerId?: string): readonly RawModelLike[];
 	hasConfiguredAuth?(providerId: string): boolean;
 	registerNativeProvider?(provider: Provider): void;
 	refresh?(options?: { providers?: string[]; allowNetwork?: boolean; force?: boolean; signal?: AbortSignal }): Promise<{ errors?: ReadonlyMap<string, unknown> }>;
@@ -97,6 +113,9 @@ export interface ModelsRuntimeLike {
 export interface ModelsManagerOptions {
 	paths: Paths;
 	promptTimeoutMs?: number;
+	quotaTimeoutMs?: number;
+	/** Optional environment override for deterministic tests. */
+	env?: NodeJS.ProcessEnv;
 	/** Optional runtime override for deterministic tests. */
 	runtimeFactory?: () => Promise<ModelsRuntimeLike>;
 	log?: (line: string) => void;
@@ -206,18 +225,129 @@ export interface CachedModelMetadata {
 	cost?: AgentModelCost;
 }
 
+function cleanQuotaLine(value: string, maxLen: number): string {
+	return sanitize(value).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxLen);
+}
+
+function sanitizeQuotaErrorMessage(message: string, secret?: string): string {
+	const cleaned = cleanQuotaLine(message, 512);
+	if (!cleaned) return "Magpie quota is currently unavailable.";
+	if (secret && secret.length >= 4 && cleaned.includes(secret)) {
+		return "Magpie quota is currently unavailable.";
+	}
+	return cleaned;
+}
+
+function toWireQuotaReport(
+	report: QuotaReport,
+	catalog: readonly MagpieModel[],
+	pickerModels: readonly RawModelLike[],
+): MagpieQuotaResult {
+	const routeToModelIds = new Map<string, Set<string>>();
+	const recordModel = (raw: MagpieModel | RawModelLike) => {
+		if (!raw || typeof raw.id !== "string" || !raw.id.trim()) return;
+		const route = quotaModelRoute(raw as MagpieModel);
+		if (!route.concrete) return;
+		const cleanId = cleanQuotaLine(raw.id, 256);
+		if (!cleanId) return;
+		let set = routeToModelIds.get(route.id);
+		if (!set) {
+			set = new Set();
+			routeToModelIds.set(route.id, set);
+		}
+		set.add(cleanId);
+	};
+	for (const m of catalog) recordModel(m);
+	for (const raw of pickerModels) recordModel(raw);
+
+	const groups: MagpieQuotaGroup[] = [];
+	for (const group of report.groups.slice(0, 128)) {
+		const provider = cleanQuotaLine(group.provider, 256) || "Unassigned";
+		const models = group.models
+			.map((m) => cleanQuotaLine(m, 256))
+			.filter(Boolean)
+			.slice(0, 2_048);
+		const catalogIds = new Set<string>();
+		if (provider !== "Unassigned") {
+			for (const modelName of models) {
+				const matched = routeToModelIds.get(`${provider}/${modelName}`);
+				if (matched) {
+					for (const id of matched) catalogIds.add(id);
+				}
+			}
+		}
+		const catalogModelIds = [...catalogIds].sort().slice(0, 2_048);
+
+		const cards: MagpieQuotaCard[] = group.cards.slice(0, 64).map((card) => {
+			const windows: MagpieQuotaWindow[] = card.windows.slice(0, 32).map((w) => {
+				const winLabel = cleanQuotaLine(w.label, 256) || "Window";
+				const unlimited = winLabel.includes("Unlimited");
+				const remaining =
+					typeof w.remaining === "number" && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 100
+						? w.remaining
+						: undefined;
+				const resetsAt =
+					typeof w.resetsAt === "number" && Number.isSafeInteger(w.resetsAt) && w.resetsAt >= 0 ? w.resetsAt : undefined;
+				return {
+					label: winLabel,
+					...(remaining !== undefined ? { remaining } : {}),
+					...(resetsAt !== undefined ? { resetsAt } : {}),
+					...(w.credits === true ? { credits: true } : {}),
+					...(unlimited ? { unlimited: true } : {}),
+				};
+			});
+			return {
+				label: cleanQuotaLine(card.label, 256) || "Subscription",
+				windows,
+			};
+		});
+
+		const note = group.note !== undefined ? cleanQuotaLine(group.note, 512) : undefined;
+		const shared = Boolean(note && /shared across models/i.test(note));
+		const hasReadableWindow = cards.some((card) =>
+			card.windows.some((w) => w.remaining !== undefined || w.unlimited === true),
+		);
+		const uncertain = Boolean(
+			!hasReadableWindow ||
+				(note && /(?:provider-level only|applicability unknown|quota unknown|unavailable)/i.test(note)),
+		);
+
+		groups.push({
+			provider,
+			models,
+			...(catalogModelIds.length > 0 ? { catalogModelIds } : {}),
+			...(group.selected ? { selected: true } : {}),
+			...(note !== undefined ? { note } : {}),
+			...(shared ? { shared: true } : {}),
+			...(uncertain ? { uncertain: true } : {}),
+			cards,
+		});
+	}
+
+	const fetchedAt =
+		typeof report.fetchedAt === "number" && Number.isSafeInteger(report.fetchedAt) && report.fetchedAt >= 0
+			? report.fetchedAt
+			: Date.now();
+	return { report: { fetchedAt, groups } };
+}
+
 export class ModelsManager {
 	#options: ModelsManagerOptions;
 	#promptTimeoutMs: number;
+	#quotaTimeoutMs: number;
+	#env: NodeJS.ProcessEnv;
 	#runtimePromise: Promise<ModelsRuntimeLike> | undefined;
 	#magpieRefreshPromise: Promise<{ modelCount: number; error?: string }> | undefined;
 	#lastMagpieRefreshAt = 0;
 	#activeLogins = new Map<string, ActiveLogin>();
+	#activeQuotaControllers = new Set<AbortController>();
 	#modelInfoCache = new Map<string, CachedModelMetadata>();
 
 	constructor(options: ModelsManagerOptions) {
 		this.#options = options;
 		this.#promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
+		this.#quotaTimeoutMs = options.quotaTimeoutMs ?? DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS;
+		this.#env = options.env ?? process.env;
 	}
 
 	async #runtime(): Promise<ModelsRuntimeLike> {
@@ -235,7 +365,7 @@ export class ModelsManager {
 							refreshOnCreate: false,
 						});
 						try {
-							const magpie = createMagpieProvider(process.env);
+							const magpie = createMagpieProvider(this.#env);
 							runtime.registerNativeProvider(magpie as unknown as Provider);
 						} catch (error) {
 							this.#options.log?.(`models: failed to register magpie provider: ${error instanceof Error ? error.message : String(error)}`);
@@ -313,7 +443,7 @@ export class ModelsManager {
 		}
 	}
 
-	async #refreshMagpie(force = false): Promise<{ modelCount: number; error?: string }> {
+	async #refreshMagpie(force = false, signal?: AbortSignal): Promise<{ modelCount: number; error?: string }> {
 		if (this.#magpieRefreshPromise) return await this.#magpieRefreshPromise;
 		const now = Date.now();
 		if (!force && now - this.#lastMagpieRefreshAt < MAGPIE_REFRESH_COOLDOWN_MS) {
@@ -332,7 +462,12 @@ export class ModelsManager {
 				if (!runtime.getProviders().some((p) => p.id === "magpie")) {
 					return { modelCount: 0 };
 				}
-				const result = await runtime.refresh({ providers: ["magpie"], allowNetwork: true, force });
+				const result = await runtime.refresh({
+					providers: ["magpie"],
+					allowNetwork: true,
+					force,
+					...(signal ? { signal } : {}),
+				});
 				this.#lastMagpieRefreshAt = Date.now();
 				const models = runtime.getModels ? runtime.getModels("magpie") : [];
 				const errVal = result?.errors?.get("magpie");
@@ -690,6 +825,126 @@ export class ModelsManager {
 		};
 	}
 
+	#getMagpieCatalogModels(runtime: ModelsRuntimeLike): MagpieModel[] {
+		if (runtime.getAllModels) {
+			const all = runtime.getAllModels("magpie");
+			if (all.length > 0) return all as MagpieModel[];
+		}
+		const providerModels = runtime.getProviders().find((p) => p.id === "magpie")?.getModels?.();
+		if (providerModels && providerModels.length > 0) return providerModels as MagpieModel[];
+		return (runtime.getModels ? runtime.getModels("magpie") : []) as MagpieModel[];
+	}
+
+	#resolveMagpieConnection(runtime?: ModelsRuntimeLike): MagpieConnection {
+		const auth = this.#readAuthFileObject();
+		const rawMagpie = auth.magpie;
+		const stored =
+			rawMagpie && typeof rawMagpie === "object" && !Array.isArray(rawMagpie)
+				? (rawMagpie as Record<string, unknown>)
+				: undefined;
+		const storedEnv =
+			stored?.env && typeof stored.env === "object" && !Array.isArray(stored.env)
+				? (stored.env as Record<string, unknown>)
+				: undefined;
+		const storedBaseUrl =
+			typeof storedEnv?.MAGPIE_BASE_URL === "string" && storedEnv.MAGPIE_BASE_URL.trim()
+				? storedEnv.MAGPIE_BASE_URL.trim()
+				: undefined;
+		const storedKey = typeof stored?.key === "string" && stored.key.trim() ? stored.key.trim() : undefined;
+		const envBaseUrl = this.#env.MAGPIE_BASE_URL?.trim() || undefined;
+		const envApiKey = this.#env.MAGPIE_API_KEY?.trim() || undefined;
+
+		const hasExplicitConfig = Boolean(stored || envBaseUrl || envApiKey);
+		if (!hasExplicitConfig) {
+			const hasDiscoveredModels = runtime ? this.#getMagpieCatalogModels(runtime).length > 0 : false;
+			const hasRuntimeAuth = runtime?.hasConfiguredAuth?.("magpie") === true;
+			if (!hasDiscoveredModels && !hasRuntimeAuth) {
+				throw new NodeError("magpie_unconfigured", "Magpie is not configured on this node.");
+			}
+		}
+
+		let config: { origin: string; apiKey?: string };
+		try {
+			config = readConfig({
+				MAGPIE_BASE_URL: storedBaseUrl ?? envBaseUrl,
+				MAGPIE_API_KEY: storedKey ?? envApiKey,
+			});
+		} catch {
+			throw new NodeError("magpie_unconfigured", "Magpie gateway configuration is invalid.");
+		}
+		if (!config.apiKey) {
+			throw new NodeError("magpie_unconfigured", "Magpie API key is required for a non-loopback gateway.");
+		}
+		return { origin: config.origin, apiKey: config.apiKey };
+	}
+
+	/**
+	 * `magpie.quota`: resolves this node's configured Magpie connection + live model catalog,
+	 * queries Magpie subscription quota with a bounded abort timeout, and returns a sanitized
+	 * `MagpieQuotaResult` without ever exposing API keys or account identifiers.
+	 */
+	async magpieQuota(params?: { selectedModelId?: string; refreshCatalog?: boolean }): Promise<MagpieQuotaResult> {
+		const existingRuntime = this.#runtimePromise ? await this.#runtimePromise.catch(() => undefined) : undefined;
+		const connection = this.#resolveMagpieConnection(existingRuntime);
+
+		const controller = new AbortController();
+		this.#activeQuotaControllers.add(controller);
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort(new Error("Magpie quota request timed out."));
+		}, this.#quotaTimeoutMs);
+		timer.unref();
+
+		const abortWait = new Promise<never>((_resolve, reject) => {
+			const onAbort = () => reject(new Error("aborted"));
+			if (controller.signal.aborted) onAbort();
+			else controller.signal.addEventListener("abort", onAbort, { once: true });
+		});
+		// Prevent unhandled rejections if the main path finishes first.
+		abortWait.catch(() => {});
+
+		try {
+			let catalog: MagpieModel[] = [];
+			let pickerModels: readonly RawModelLike[] = [];
+			try {
+				const runtime = await Promise.race([this.#runtime(), abortWait]);
+				catalog = this.#getMagpieCatalogModels(runtime);
+				if ((params?.refreshCatalog || catalog.length === 0) && runtime.getProviders().some((p) => p.id === "magpie")) {
+					await Promise.race([this.#refreshMagpie(params?.refreshCatalog === true, controller.signal), abortWait]);
+					catalog = this.#getMagpieCatalogModels(runtime);
+				}
+				pickerModels = runtime.getModels ? runtime.getModels("magpie") : [];
+			} catch {
+				// Proceed with whatever catalog we have; provider-level quota still works without /v1/models.
+			}
+
+			if (controller.signal.aborted) {
+				throw new NodeError("quota_unavailable", timedOut ? "Magpie quota request timed out." : "Magpie quota request cancelled.");
+			}
+
+			const report = await fetchMagpieQuotaReport({
+				connection,
+				catalog,
+				...(params?.selectedModelId ? { selectedModelId: params.selectedModelId } : {}),
+				signal: controller.signal,
+			});
+			return toWireQuotaReport(report, catalog, pickerModels);
+		} catch (error) {
+			if (error instanceof NodeError) throw error;
+			if (timedOut) {
+				throw new NodeError("quota_unavailable", "Magpie quota request timed out.");
+			}
+			if (error instanceof QuotaLookupError) {
+				throw new NodeError("quota_unavailable", sanitizeQuotaErrorMessage(error.message, connection.apiKey));
+			}
+			throw new NodeError("quota_unavailable", "Magpie quota is currently unavailable.");
+		} finally {
+			clearTimeout(timer);
+			this.#activeQuotaControllers.delete(controller);
+		}
+	}
+
 	cancelPeer(peer: ModelsPeer): void {
 		for (const active of this.#activeLogins.values()) {
 			if (active.peer === peer) {
@@ -703,6 +958,10 @@ export class ModelsManager {
 			active.controller.abort(new Error("daemon shutting down"));
 		}
 		this.#activeLogins.clear();
+		for (const controller of this.#activeQuotaControllers) {
+			controller.abort(new Error("daemon shutting down"));
+		}
+		this.#activeQuotaControllers.clear();
 		if (this.#runtimePromise) {
 			const runtime = await this.#runtimePromise.catch(() => undefined);
 			await runtime?.settleCredentialWrites?.();

@@ -127,16 +127,16 @@ export type ChannelCloseCode = typeof CHANNEL_CLOSE_CODES[number];
 export const ERROR_CODES = [
 	"invalid", "unsupported", "not_found", "exists", "conflict", "too_large", "permission_denied", "forbidden",
 	"is_a_directory", "not_a_directory", "outside_roots", "exited", "busy", "busy_queued", "origin_unavailable",
-	"limit", "io",
+	"limit", "io", "magpie_unconfigured", "quota_unavailable",
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
- * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`) capability flags.
+ * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`) capability flags.
  */
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search",
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -1316,6 +1316,70 @@ export const isAgentModelProviderCatalog: Check = agentModelProviderCatalogSchem
 const agentModelsResultSchema = s.obj({ providers: s.arr(agentModelProviderCatalogSchema, 512) });
 export const isAgentModelsResult: Check = agentModelsResultSchema.check;
 
+const FORBIDDEN_QUOTA_KEYS = [
+	"apiKey", "token", "key", "secret", "credentials", "credential", "env", "pin", "email", "user", "authorization",
+] as const;
+const noForbiddenQuotaKeys: Check = v => isRecord(v) && FORBIDDEN_QUOTA_KEYS.every(k => data(v, k) === undefined);
+const percentNum = s.num(v => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100);
+
+const magpieQuotaWindowSchema = s.obj(
+	{
+		label: label(256),
+		remaining: s.opt(percentNum),
+		resetsAt: s.opt(time),
+		credits: s.opt(s.bool),
+		unlimited: s.opt(s.bool),
+	},
+	{ rawCheck: noForbiddenQuotaKeys },
+);
+export type MagpieQuotaWindow = Infer<typeof magpieQuotaWindowSchema>;
+export const isMagpieQuotaWindow = s.guard(magpieQuotaWindowSchema);
+
+const magpieQuotaCardSchema = s.obj(
+	{
+		label: label(256),
+		windows: s.arr(magpieQuotaWindowSchema, 32),
+	},
+	{ rawCheck: noForbiddenQuotaKeys },
+);
+export type MagpieQuotaCard = Infer<typeof magpieQuotaCardSchema>;
+export const isMagpieQuotaCard = s.guard(magpieQuotaCardSchema);
+
+const magpieQuotaGroupSchema = s.obj(
+	{
+		provider: label(256),
+		models: s.arr(label(256), 2_048),
+		catalogModelIds: s.opt(s.arr(label(256), 2_048)),
+		selected: s.opt(s.bool),
+		note: s.opt(singleLineStr(512)),
+		shared: s.opt(s.bool),
+		uncertain: s.opt(s.bool),
+		cards: s.arr(magpieQuotaCardSchema, 64),
+	},
+	{ rawCheck: noForbiddenQuotaKeys },
+);
+export type MagpieQuotaGroup = Infer<typeof magpieQuotaGroupSchema>;
+export const isMagpieQuotaGroup = s.guard(magpieQuotaGroupSchema);
+
+const magpieQuotaReportSchema = s.obj(
+	{
+		fetchedAt: time,
+		groups: s.arr(magpieQuotaGroupSchema, 128),
+	},
+	{ rawCheck: noForbiddenQuotaKeys },
+);
+export type MagpieQuotaReport = Infer<typeof magpieQuotaReportSchema>;
+export const isMagpieQuotaReport = s.guard(magpieQuotaReportSchema);
+
+const magpieQuotaResultSchema = s.obj(
+	{
+		report: magpieQuotaReportSchema,
+	},
+	{ rawCheck: noForbiddenQuotaKeys },
+);
+export type MagpieQuotaResult = Infer<typeof magpieQuotaResultSchema>;
+export const isMagpieQuotaResult = s.guard(magpieQuotaResultSchema);
+
 const agentInfoSchema = s.obj(
 	{
 		agentId: id, sessionId: safeId, rootSessionId: safeId, cwd: absPath, name: s.opt(label(LIMITS.maxAgentName)),
@@ -2126,6 +2190,7 @@ const requestSchemas = {
 	"models.login_cancel": s.obj({ loginId: id }),
 	"models.logout": s.obj({ providerId: agentIdent }),
 	"models.sync_magpie": s.obj({ providerId: s.opt(agentIdent), apiKey: nonBlankString(16 * KiB), baseUrl: s.opt(httpUrl), env: s.opt(env) }),
+	"magpie.quota": s.obj({ selectedModelId: s.opt(agentModelId), refreshCatalog: s.opt(s.bool) }),
 	"node.upgrade": s.obj({ version: s.opt(agentIdent), force: s.opt(s.bool), drainTimeoutSec: s.opt(int(0, 3_600)) }),
 	"node.upgrade_status": s.obj({ checkNow: s.opt(s.bool) }),
 	"node.upgrade_config": s.obj({ autoUpgrade: s.opt(s.bool), checkIntervalMinutes: s.opt(int(15, 10_080)) }),
@@ -2364,6 +2429,7 @@ export interface Results {
 	"models.login_cancel": Empty;
 	"models.logout": Empty;
 	"models.sync_magpie": { providerId: string; synced: boolean; modelCount?: number; effectiveBaseUrl?: string; error?: string };
+	"magpie.quota": MagpieQuotaResult;
 	"node.upgrade": NodeUpgradeResult;
 	"node.upgrade_status": NodeUpgradeStatusResult;
 	"node.upgrade_config": NodeUpgradeStatusResult;

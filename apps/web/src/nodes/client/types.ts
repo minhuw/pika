@@ -13,6 +13,7 @@ import type {
 	BotRecord,
 	BotRunRecord,
 	Checkout,
+	MagpieQuotaReport,
 	NodeInfo,
 	OrchestrationStateSnapshot,
 	Requests,
@@ -50,6 +51,23 @@ export const PREWARM_DEBOUNCE_MS = 500;
 export const PREWARM_COOLDOWN_MS = 30_000;
 /** Extended per-agent cooldown when `agent.prewarm` returns `"skipped_headroom"`. */
 export const PREWARM_HEADROOM_COOLDOWN_MS = 60_000;
+/** Short in-memory cache TTL for `magpie.quota` lookups per node. */
+export const MAGPIE_QUOTA_CACHE_TTL_MS = 30_000;
+
+export interface FetchMagpieQuotaOptions {
+	selectedModelId?: string;
+	refreshCatalog?: boolean;
+	/** Bypass the short per-node cache and query the node immediately. */
+	force?: boolean;
+	/** Optional cancellation signal. */
+	signal?: AbortSignal;
+}
+
+export interface MagpieQuotaCacheEntry {
+	report: MagpieQuotaReport;
+	cachedAt: number;
+	epoch: number;
+}
 
 export type AgentThreadHydrationState = "unloaded" | "loading" | "hydrated";
 export type SpawnPhase = "creating_worktree" | "spawning" | "attaching" | "hydrating" | "queued";
@@ -347,6 +365,8 @@ export interface NodeEntry {
 	prewarmCooldownUntil: Map<string, number>;
 	/** Cached `ReadonlySet<string>` derived from the active `welcome.capabilities` array. */
 	cachedCapabilities?: { source: readonly string[]; set: ReadonlySet<string> };
+	/** Per-node cached `magpie.quota` reports keyed by `selectedModelId ?? ""`. */
+	magpieQuotaCache: Map<string, MagpieQuotaCacheEntry>;
 	/** Live Bot records materialized on this node. */
 	bots?: BotRecord[];
 	/** Live Bot runs keyed by `botId`, newest first. */

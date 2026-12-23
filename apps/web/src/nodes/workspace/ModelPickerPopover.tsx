@@ -16,7 +16,10 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Input } from "../../components/ui-shadcn/input";
 import { Popover, PopoverContent } from "../../components/ui-shadcn/popover";
 import { PortalContainer } from "../../components/ui-shadcn/portal";
-import type { AgentThinkingLevel } from "../contract";
+import type { NodesClient } from "../client";
+import { resolveModelQuota } from "../client/magpie-quota";
+import type { AgentThinkingLevel, MagpieQuotaReport } from "../contract";
+import { useOptionalWorkspaceRuntime } from "../runtime";
 import { type ChartMode, type EquippedLoadoutRef, ModelCatalogChart } from "./hud/ModelCatalogChart";
 import { type ModelCatalogEntry, matchCatalogEntry, modelMetrics, useModelCatalog } from "./hud/modelCatalogClient";
 import {
@@ -141,6 +144,12 @@ export interface ModelPickerPopoverProps {
 	onConnectProvider?: (providerId?: string) => void;
 	preferences?: ModelPreferences;
 	onPreferencesChange?: (prefs: ModelPreferences) => void;
+	/** Optional pre-fetched Magpie quota report (skips automatic node lookup when supplied). */
+	magpieQuota?: MagpieQuotaReport | null;
+	/** Optional node id to query for Magpie quota when `magpieQuota` is omitted. */
+	nodeId?: string;
+	/** Optional `NodesClient` override for Magpie quota lookup (defaults to workspace runtime client). */
+	nodesClient?: NodesClient | null;
 	side?: "top" | "bottom";
 	align?: "start" | "center" | "end";
 	className?: string;
@@ -339,15 +348,65 @@ export function ModelPickerPopover({
 	onConnectProvider,
 	preferences: controlledPreferences,
 	onPreferencesChange,
+	magpieQuota,
+	nodeId,
+	nodesClient,
 	side = "top",
 	align = "start",
 	className,
 }: ModelPickerPopoverProps) {
+	const runtime = useOptionalWorkspaceRuntime();
+	const effectiveNodesClient = nodesClient !== undefined ? nodesClient : (runtime?.client ?? null);
 	const [localOpen, setLocalOpen] = useState(false);
 	const isOpen = controlledOpen ?? localOpen;
 	const [localPrefs, setLocalPrefs] = useState<ModelPreferences>(() => loadModelPreferences());
 	const prefs = controlledPreferences ?? localPrefs;
 	const catalog = useModelCatalog(isOpen);
+	const [loadedQuota, setLoadedQuota] = useState<MagpieQuotaReport | undefined>(undefined);
+	const hasConfiguredMagpie = useMemo(
+		() => providers.some((p) => p.providerId === "magpie" && p.configured),
+		[providers],
+	);
+
+	useEffect(() => {
+		if (
+			!isOpen ||
+			magpieQuota !== undefined ||
+			!hasConfiguredMagpie ||
+			!effectiveNodesClient ||
+			typeof effectiveNodesClient.fetchMagpieQuota !== "function" ||
+			typeof effectiveNodesClient.hasCapability !== "function"
+		) {
+			return;
+		}
+		const targetNodeId = nodeId
+			? effectiveNodesClient.hasCapability(nodeId, "magpie-quota")
+				? nodeId
+				: undefined
+			: typeof effectiveNodesClient.getSnapshot === "function"
+				? effectiveNodesClient
+						.getSnapshot()
+						.nodes.find((n) => n.link.kind === "ready" && effectiveNodesClient.hasCapability(n.info.id, "magpie-quota"))?.info.id
+				: undefined;
+		if (!targetNodeId) {
+			setLoadedQuota(undefined);
+			return;
+		}
+		const cached = typeof effectiveNodesClient.peekMagpieQuota === "function" ? effectiveNodesClient.peekMagpieQuota(targetNodeId) : undefined;
+		if (cached) setLoadedQuota(cached);
+		const controller = new AbortController();
+		void effectiveNodesClient
+			.fetchMagpieQuota(targetNodeId, { signal: controller.signal })
+			.then((report) => {
+				if (!controller.signal.aborted) setLoadedQuota(report);
+			})
+			.catch(() => {
+				// Degrade silently in the picker when Magpie is unconfigured, offline, or N-1.
+			});
+		return () => controller.abort();
+	}, [effectiveNodesClient, hasConfiguredMagpie, isOpen, magpieQuota, nodeId]);
+
+	const effectiveQuota = magpieQuota !== undefined ? (magpieQuota ?? undefined) : loadedQuota;
 
 	const [query, setQuery] = useState("");
 	const [unconfiguredOpen, setUnconfiguredOpen] = useState(false);
@@ -838,6 +897,7 @@ export function ModelPickerPopover({
 		const rowPriceIn = rowMetrics?.priceIn ?? row.model.cost?.input;
 		const rowPriceOut = rowMetrics?.priceOut ?? row.model.cost?.output;
 		const hasSubMeta = (rowPriceIn !== undefined && rowPriceOut !== undefined) || showProviderHint;
+		const rowQuota = row.providerId === "magpie" && row.configured ? resolveModelQuota(effectiveQuota, row.model.id) : undefined;
 
 		return (
 			<ComboboxItem
@@ -915,6 +975,26 @@ export function ModelPickerPopover({
 							<Sparkle size={11} {...PICKER_ICON} className="shrink-0" />
 						</span>
 					)}
+					{rowQuota && (
+						<span
+							data-model-quota=""
+							data-quota-uncertain={rowQuota.uncertain ? "true" : undefined}
+							data-quota-shared={rowQuota.shared ? "true" : undefined}
+							title={rowQuota.tooltip}
+							className={cx(
+								"inline-flex h-[20px] shrink-0 items-center rounded-[4px] px-1.5 font-mono text-[11px] font-medium tnum",
+								rowQuota.tone === "red"
+									? "bg-red-soft text-red"
+									: rowQuota.tone === "yellow"
+										? "bg-yellow-soft text-yellow"
+										: rowQuota.uncertain
+											? "text-subtle"
+											: "bg-soft text-muted",
+							)}
+						>
+							{rowQuota.badgeText}
+						</span>
+					)}
 					{cleaned.contextTag && (
 						<span className="font-mono text-[11px] text-subtle tnum" data-model-context="">
 							{cleaned.contextTag}
@@ -960,6 +1040,8 @@ export function ModelPickerPopover({
 		previewRow && headerCompany && previewRow.providerName.toLowerCase() !== headerCompany.toLowerCase()
 			? previewRow.providerName
 			: undefined;
+	const previewQuota =
+		previewRow?.providerId === "magpie" && previewRow.configured ? resolveModelQuota(effectiveQuota, previewRow.model.id) : undefined;
 	const tierTag = previewMetrics ? TIER_META[previewMetrics.tier].tag : "";
 	const inlineTierOptions: readonly ServiceTier[] =
 		previewCatalog && previewCatalog.tiers.length > 1 ? previewCatalog.tiers : SERVICE_TIERS;
@@ -1309,6 +1391,25 @@ export function ModelPickerPopover({
 									{previewCatalog.released && <span>Released {previewCatalog.released}</span>}
 									{headerClean.contextTag && <span>{headerClean.contextTag} context</span>}
 									{headerViaGateway && <span>via {headerViaGateway}</span>}
+									{previewQuota && (
+										<span
+											data-mc-quota=""
+											title={previewQuota.tooltip}
+											className={cx(
+												"inline-flex items-center gap-1 font-mono text-[11px] tnum",
+												previewQuota.tone === "red"
+													? "text-red"
+													: previewQuota.tone === "yellow"
+														? "text-yellow"
+														: previewQuota.uncertain
+															? "text-subtle"
+															: "text-muted",
+											)}
+										>
+											<span>{previewQuota.badgeText} quota</span>
+											{previewQuota.resetsLabel && <span className="opacity-80">({previewQuota.resetsLabel})</span>}
+										</span>
+									)}
 									{showHeaderModelId && <span className="truncate font-mono text-[11px] opacity-80">{headerModelId}</span>}
 								</div>
 							</div>

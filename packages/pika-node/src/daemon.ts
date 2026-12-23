@@ -822,6 +822,8 @@ export class Daemon {
 				return {};
 			case "models.sync_magpie":
 				return await this.models.syncMagpie(request);
+			case "magpie.quota":
+				return await this.models.magpieQuota(request);
 
 			// Node operational RPCs (RFC-004 §3.1.3 & RFC-006 §3.3)
 			case "node.diagnostics":

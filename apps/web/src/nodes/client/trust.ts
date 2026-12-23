@@ -48,6 +48,7 @@ export function createNodeEntry(): NodeEntry {
 		bootstrapQueues: new Map(),
 		prewarmInFlight: new Set(),
 		prewarmCooldownUntil: new Map(),
+		magpieQuotaCache: new Map(),
 		botRuns: new Map(),
 		botNeeds: new Map(),
 		epoch: 0,

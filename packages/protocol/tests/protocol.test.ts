@@ -6,7 +6,8 @@ import {
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
-	isCheckout, isCloneUrl, isConversationTools, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
+	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
+	isMagpieQuotaResult, isMagpieQuotaWindow, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
 	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
@@ -445,12 +446,12 @@ describe("checkouts", () => {
 		const maxListEnvelopeBytes = Math.ceil((LIMITS.maxListBytes + 256 + 16) * 4 / 3) + 256;
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
-			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search",
+			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
 		expect(isUnixMs("2026-01-01T00:00:00Z")).toBe(false);
-		for (const code of ["busy", "forbidden", "origin_unavailable", "busy_queued"]) expect(ERROR_CODES).toContain(code);
+		for (const code of ["busy", "forbidden", "origin_unavailable", "busy_queued", "magpie_unconfigured", "quota_unavailable"]) expect(ERROR_CODES).toContain(code);
 	});
 
 	it("supports outer WS v2 client-initiated ping, server pong, and required welcome transportVersion 2", () => {
@@ -676,6 +677,9 @@ describe("checkouts", () => {
 			{ type: "models.login_cancel", id: "m4", loginId: "l1" },
 			{ type: "models.logout", id: "m5", providerId: "openai" },
 			{ type: "models.sync_magpie", id: "m6", apiKey: "secret-key", baseUrl: "https://magpie.example/v1" },
+			{ type: "magpie.quota", id: "mq1" },
+			{ type: "magpie.quota", id: "mq2", selectedModelId: "anthropic/claude-opus-4-6@500k", refreshCatalog: true },
+			{ type: "magpie.quota", id: "mq3", selectedModelId: "~claude-opus-latest" },
 			...goodUrls.map(url => ({ type: "checkout.clone", id: "cl1", url, targetPath: "/w/repo", branch: "main" })),
 			{ type: "checkout.create", id: "cc1", targetPath: "/w/new-proj", name: "New Proj", initGit: true },
 			{ type: "node.upgrade", id: "u1" },
@@ -688,6 +692,8 @@ describe("checkouts", () => {
 			{ type: "models.login_respond", id: "m3", loginId: "l1", promptId: "p1", value: "x", cancelled: true },
 			{ type: "models.sync_magpie", id: "m6", apiKey: "   " },
 			{ type: "models.sync_magpie", id: "m6", apiKey: "k", baseUrl: "file:///etc/passwd" },
+			{ type: "magpie.quota", id: "mq-bad-1", selectedModelId: "../escape" },
+			{ type: "magpie.quota", id: "mq-bad-2", refreshCatalog: "yes" },
 			...badUrls.map(url => ({ type: "checkout.clone", id: "cl1", url, targetPath: "/w/repo" })),
 			{ type: "checkout.clone", id: "cl1", url: "https://github.com/org/repo.git", targetPath: "/w/repo", branch: "-evil" },
 			{ type: "checkout.clone", id: "cl1", url: "https://github.com/org/repo.git", targetPath: "rel/repo" },
@@ -863,6 +869,59 @@ describe("checkouts", () => {
 			{ authTypes: ["api_key"] }, { activeType: "api_key" }, { source: "stored" }, { expiresAt: 12345 },
 			{ apiKey: "sk-secret" }, { token: "tok-secret" }, { key: "k-secret" }, { secret: "s" }, { credentials: {} }, { env: { KEY: "v" } },
 		].map(forbidden => ({ ...validCatalog, ...forbidden })));
+
+		// Additive `magpie.quota` contract: tolerant readers + secret/PII rejection
+		expect(parseClientMessage({ type: "magpie.quota", id: "mq-tol", selectedModelId: "codex/gpt-5", futureOpt: true }))
+			.toEqual({ ok: true, message: { type: "magpie.quota", id: "mq-tol", selectedModelId: "codex/gpt-5" } });
+		expect(parseClientMessage({ type: "magpie.quota" }).ok).toBe(false);
+
+		const validWindow = { label: "5 hours", remaining: 73.5, resetsAt: now + 3_600_000, credits: true };
+		const unlimitedWindow = { label: "Weekly · Unlimited", unlimited: true };
+		expectPred(isMagpieQuotaWindow, [validWindow, unlimitedWindow, { ...validWindow, futureField: "ignored" }], [
+			{ label: "", remaining: 50 },
+			{ label: "5h", remaining: -1 },
+			{ label: "5h", remaining: 100.1 },
+			{ label: "5h", resetsAt: -5 },
+			{ ...validWindow, apiKey: "secret" },
+			{ ...validWindow, pin: "codex/acct-1" },
+		]);
+
+		const validCard = { label: "Subscription 1", windows: [validWindow, unlimitedWindow] };
+		expectPred(isMagpieQuotaCard, [validCard, { label: "Plan 1", windows: [], extra: 1 }], [
+			{ label: "   ", windows: [] },
+			{ ...validCard, email: "owner@example.com" },
+			{ ...validCard, user: "alice" },
+		]);
+
+		const validGroup = {
+			provider: "codex",
+			models: ["gpt-5"],
+			catalogModelIds: ["codex/gpt-5", "gpt-5"],
+			selected: true,
+			note: "Account quota shared across models.",
+			shared: true,
+			cards: [validCard],
+		};
+		expectPred(isMagpieQuotaGroup, [
+			validGroup,
+			{ provider: "anthropic", models: [], uncertain: true, cards: [], futureFlag: 1 },
+		], [
+			{ ...validGroup, provider: "" },
+			{ ...validGroup, note: "line1\nline2" },
+			{ ...validGroup, secret: "nope" },
+			{ ...validGroup, token: "nope" },
+		]);
+
+		const validReport = { fetchedAt: now, groups: [validGroup] };
+		expectPred(isMagpieQuotaReport, [validReport, { fetchedAt: now, groups: [], futureMeta: "ok" }], [
+			{ fetchedAt: -1, groups: [] },
+			{ ...validReport, credentials: {} },
+		]);
+		expectPred(isMagpieQuotaResult, [{ report: validReport, extra: true }], [
+			{ report: validReport, apiKey: "leaked" },
+			{ report: validReport, authorization: "Bearer x" },
+			{},
+		]);
 
 		expectPred(isAgentContextUsage, [
 			{ tokens: 0, contextWindow: 200_000, percent: 0 },
