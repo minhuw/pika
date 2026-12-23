@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import type { ReactNode } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { AccountSessionsSection } from "../src/components/settings/AccountSessionsSection";
+import { NodeUpgradeControl } from "../src/components/settings/NodeUpgradeControl";
 import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
 import type { NodeSummary } from "../src/lib/types";
 import { buildPinnedJoinTicket } from "../src/nodes/AddNodeModal";
@@ -74,8 +75,8 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		const dialog = await openAddNode(<NodesSettingsSection adminIdentity={{ spki: "AQIDBAUGBwg", spkiBytes, fingerprint: "ff".repeat(32) }} />, server.fetch);
 		fireEvent.change(within(dialog).getByLabelText("Optional node name"), { target: { value: "gpu-box" } });
 		clickSel("[data-mint-join-ticket]", dialog);
-		expect([(await waitEl("[data-pinned-join-ticket]", dialog)).textContent, q("[data-join-command]", dialog)!.textContent])
-			.toEqual([`pkt_FakeSecretTokenValueForTesting1234567890abc.${expectedHash}`, expect.stringContaining("pika-node join")]);
+		expect([(await waitEl("[data-pinned-join-ticket]", dialog)).textContent, q("[data-join-command]", dialog)!.textContent, q("[data-install-command]", dialog)!.textContent])
+			.toEqual([`pkt_FakeSecretTokenValueForTesting1234567890abc.${expectedHash}`, expect.stringContaining("pika-node join"), expect.stringContaining("node-stable/install.sh")]);
 		expect(server.mutations).toContainEqual(
 			expect.objectContaining({
 				method: "POST",
@@ -145,6 +146,70 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		expect((await waitEl<HTMLButtonElement>(`[data-allow-client='${fpB}']`)).disabled).toBe(true);
 		expect(q(`[data-remove-client='${fpA}']`)).toBeNull();
 		client.dispose();
+	});
+	it("checks updates, toggles idle auto-upgrade, triggers node.upgrade, and degrades cleanly on N-1 daemons", async () => {
+		const statusPayload = {
+			currentVersion: "0.6.0",
+			currentBuildNumber: 7,
+			managedRuntime: true,
+			autoUpgradeEnabled: false,
+			checkIntervalMinutes: 360,
+			state: "available",
+			availableVersion: "0.7.0",
+			availableBuildNumber: 8,
+		};
+		const { client, calls } = await connectedClient(
+			{
+				"node.upgrade_status": statusPayload,
+				"node.upgrade_config": { ...statusPayload, autoUpgradeEnabled: true },
+				"node.upgrade": { status: "upgrading", currentVersion: "0.6.0", targetVersion: "0.7.0", buildNumber: 8 },
+			},
+			["node.upgrade_status", "node.upgrade_config", "node.upgrade"],
+		);
+		const onFeedback = vi.fn();
+		const firstView = render(<NodeUpgradeControl nodeId="n1" nodeName="mac" currentVersion="0.6.0" client={client} onFeedback={onFeedback} />);
+		expect(await screen.findByText("v0.7.0 available")).toBeTruthy();
+
+		fireEvent.click(q("[data-node-upgrade-check='n1']")!);
+		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "node.upgrade_status", checkNow: true })));
+
+		fireEvent.click(screen.getByRole("switch", { name: "Auto-upgrade when idle on mac" }));
+		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "node.upgrade_config", autoUpgrade: true })));
+
+		fireEvent.click(q("[data-node-upgrade-now='n1']")!);
+		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "node.upgrade" })));
+		expect(onFeedback).toHaveBeenCalledWith(expect.stringContaining("Updating mac to v0.7.0"));
+		firstView.unmount();
+		client.dispose();
+
+		// N-1 daemon returning unsupported on `node.upgrade_status` still allows manual `Update now`.
+		const legacyFake = await FakeNode.create("n2");
+		const legacyCalls: ClientMessage[] = [];
+		const baseOnMsg = legacyFake.onMessage;
+		legacyFake.onMessage = (msg, node) => {
+			if ("id" in msg) {
+				if (msg.type === "node.upgrade_status") {
+					void node.send({ type: "reply", id: msg.id, error: { code: "unsupported", message: "unknown request node.upgrade_status" } });
+					return;
+				}
+				if (msg.type === "node.upgrade") {
+					legacyCalls.push(msg);
+					reply(node, msg.id, { status: "up_to_date", currentVersion: "0.6.0", targetVersion: "0.6.0", buildNumber: 7 });
+					return;
+				}
+			}
+			baseOnMsg(msg, node);
+		};
+		const { store: legacyStore } = await pinFakeNode(legacyFake);
+		const legacyClient = new NodesClient({ socketUrl: "ws://local", store: legacyStore, label: "admin", socket: { create: socketTo(legacyFake) } });
+		await legacyClient.start();
+		await waitFor(() => expect(legacyClient.channel("n2")).toBeDefined());
+		render(<NodeUpgradeControl nodeId="n2" nodeName="old-linux" currentVersion="0.6.0" client={legacyClient} />);
+		await waitFor(() => expect(q("[data-node-upgrade-check='n2']")).toBeNull());
+		expect(q("[data-node-auto-upgrade]")).toBeNull();
+		fireEvent.click(q("[data-node-upgrade-now='n2']")!);
+		await waitFor(() => expect(legacyCalls).toContainEqual(expect.objectContaining({ type: "node.upgrade" })));
+		legacyClient.dispose();
 	});
 	it("runs cancelable Models & Providers login flow (events + prompt + cancel)", async () => {
 		const { fake, client, calls } = await connectedClient({

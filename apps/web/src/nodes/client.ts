@@ -119,6 +119,7 @@ import {
 	type NodeDiagnosticsResult,
 	type NodeEvent,
 	type NodeUpgradeResult,
+	type NodeUpgradeStatusResult,
 	type Requests,
 	type RequestType,
 	type Results,
@@ -1342,6 +1343,12 @@ export class NodesClient {
 	}
 	upgradeNode(node: string, params: Requests["node.upgrade"] = {}): Promise<NodeUpgradeResult> {
 		return this.#ask(node, "node.upgrade", params);
+	}
+	nodeUpgradeStatus(node: string, checkNow = false): Promise<NodeUpgradeStatusResult> {
+		return this.#ask(node, "node.upgrade_status", checkNow ? { checkNow: true } : {});
+	}
+	setNodeUpgradeConfig(node: string, params: Requests["node.upgrade_config"]): Promise<NodeUpgradeStatusResult> {
+		return this.#ask(node, "node.upgrade_config", params);
 	}
 
 	async nodeDiagnostics(node: string, includeLogs = false): Promise<{ diagnostics: NodeDiagnosticsResult; requestId: string }> {

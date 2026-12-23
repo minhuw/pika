@@ -1345,6 +1345,11 @@ export class LspInstaller implements LspInstallerBridge {
 		return { serverId, state: "installing" };
 	}
 
+	/** Returns true while an LSP install job is actively running or promoting. */
+	hasActiveInstall(): boolean {
+		return this.#activeInstall !== undefined;
+	}
+
 	/** Waits for the currently active install job to settle (helpful for tests). */
 	async waitForActiveInstall(): Promise<void> {
 		if (this.#activeInstall?.donePromise) {

@@ -23,15 +23,16 @@ import {
 	openSync,
 	readFileSync,
 	readlinkSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	symlinkSync,
 } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { fromBase64Url, type NodeUpgradeResult } from "@pika/protocol/protocol";
+import { fromBase64Url, type NodeUpgradeLastResult, type NodeUpgradeResult } from "@pika/protocol/protocol";
 import { NodeError } from "./errors.ts";
 import { BUILD_NUMBER, type Paths, rotateLogIfOversizedSync, VERSION, writeAtomic } from "./paths.ts";
 import type { Config } from "./store.ts";
@@ -311,6 +312,208 @@ function rollbackRuntimeSymlink(linkPath: string, previousTarget: string | undef
 		/* best-effort rollback */
 	}
 	rmSafe(pendingUpgradePath);
+}
+
+export function readUpgradeResult(paths: Paths): NodeUpgradeLastResult | undefined {
+	if (!existsSync(paths.upgradeResult)) return undefined;
+	try {
+		const raw = JSON.parse(readFileSync(paths.upgradeResult, "utf8")) as Record<string, unknown>;
+		if (typeof raw.status !== "string" || !raw.status.trim()) return undefined;
+		return {
+			status: raw.status,
+			...(typeof raw.targetVersion === "string" ? { targetVersion: raw.targetVersion } : {}),
+			...(typeof raw.targetBuildNumber === "number" && Number.isSafeInteger(raw.targetBuildNumber)
+				? { targetBuildNumber: raw.targetBuildNumber }
+				: {}),
+			...(typeof raw.reason === "string" && raw.reason.trim() ? { reason: raw.reason.trim().slice(0, 512) } : {}),
+			...(typeof raw.at === "number" && Number.isFinite(raw.at) ? { at: Math.floor(raw.at) } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Returns true when the running `pika-node` entrypoint resides under `$PIKA_NODE_HOME/runtime/`
+ * (i.e. a managed `runtime/current` / `runtime/releases/*` install rather than a developer git checkout).
+ */
+export function isManagedRuntime(paths: Paths, currentEntryPath?: string): boolean {
+	try {
+		const entry = currentEntryPath ?? join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
+		if (!existsSync(entry)) return false;
+		const realEntry = realpathSync(entry);
+		const runtimeDir = dirname(paths.runtimeLink);
+		if (!existsSync(runtimeDir)) return false;
+		const realRuntime = realpathSync(runtimeDir);
+		if (realEntry === realRuntime || realEntry.startsWith(`${realRuntime}${sep}`)) {
+			return true;
+		}
+		if (existsSync(paths.runtimeLink)) {
+			const realCurrent = realpathSync(paths.runtimeLink);
+			if (realEntry === realCurrent || realEntry.startsWith(`${realCurrent}${sep}`)) {
+				return true;
+			}
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+export interface CheckedReleaseManifest {
+	notModified: boolean;
+	etag?: string;
+	manifest?: ReleaseManifest;
+	releaseUrl: string;
+}
+
+/**
+ * Fetches and Ed25519-verifies the independent release manifest without downloading any tarball.
+ * Supports conditional `If-None-Match` (`304 Not Modified`) for lightweight periodic checks.
+ */
+export async function checkReleaseManifest(options: {
+	config: Config;
+	releaseUrl?: string;
+	publisherPublicKey?: string;
+	etag?: string;
+	fetchFn?: typeof fetch;
+}): Promise<CheckedReleaseManifest> {
+	const releaseUrl = options.releaseUrl ?? process.env.PIKA_NODE_RELEASE_URL ?? options.config.releaseUrl ?? DEFAULT_RELEASE_URL;
+	const serverUrl = options.config.server?.url;
+	assertIndependentReleaseOrigin(releaseUrl, serverUrl);
+
+	const publisherKey =
+		options.publisherPublicKey ??
+		process.env.PIKA_NODE_PUBLISHER_KEY ??
+		options.config.publisherPublicKey ??
+		EMBEDDED_PUBLISHER_PUBLIC_KEY_PEM;
+
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	const headers: Record<string, string> = {};
+	if (options.etag) headers["if-none-match"] = options.etag;
+
+	const resp = await fetchFn(releaseUrl, Object.keys(headers).length > 0 ? { headers } : undefined);
+	if (resp.status === 304) {
+		return { notModified: true, etag: resp.headers.get("etag") ?? options.etag, releaseUrl };
+	}
+	if (!resp.ok) {
+		throw new NodeError("io", `failed to fetch release manifest: HTTP ${resp.status}`);
+	}
+	let rawEnvelope: unknown;
+	try {
+		rawEnvelope = (await resp.json()) as unknown;
+	} catch {
+		throw new NodeError("invalid", "release manifest response was not valid JSON");
+	}
+	const { manifest, manifestBytes, signature } = parseEnvelope(rawEnvelope);
+	if (!verifyManifestSignature(manifestBytes, signature, publisherKey)) {
+		throw new NodeError("permission_denied", "release manifest Ed25519 signature verification failed");
+	}
+	const nextEtag = resp.headers.get("etag") ?? undefined;
+	return { notModified: false, ...(nextEtag ? { etag: nextEtag } : {}), manifest, releaseUrl };
+}
+
+export interface StagedReleaseInfo {
+	releaseDir: string;
+	entry: string;
+	version: string;
+	buildNumber: number;
+	previousDir?: string;
+}
+
+/**
+ * Downloads, checksum-verifies, safely unpacks, and `--build-info`-probes a manifest release into
+ * `$PIKA_NODE_HOME/runtime/releases/b<build>-<version>` WITHOUT switching `runtime/current`.
+ * Safe to invoke in the background while sessions are active.
+ */
+export async function stageReleaseFromManifest(options: {
+	paths: Paths;
+	config: Config;
+	manifest: ReleaseManifest;
+	platformKey?: string;
+	runtimeDir?: string;
+	fetchFn?: typeof fetch;
+	log?: (line: string) => void;
+}): Promise<StagedReleaseInfo> {
+	const platformKey = options.platformKey ?? `${process.platform}-${process.arch}`;
+	const artifact = options.manifest.artifacts[platformKey];
+	if (!artifact || typeof artifact.url !== "string" || typeof artifact.sha256 !== "string" || !SHA256_HEX_RE.test(artifact.sha256)) {
+		throw new NodeError("not_found", `no valid release artifact for platform ${platformKey}`);
+	}
+	assertIndependentReleaseOrigin(artifact.url, options.config.server?.url);
+
+	const runtimeDir = options.runtimeDir ?? dirname(options.paths.runtimeLink);
+	const releasesRoot = join(runtimeDir, "releases");
+	const releaseDir = join(releasesRoot, `b${options.manifest.buildNumber}-${options.manifest.version}`);
+	const previousTarget = readSymlinkSafe(options.paths.runtimeLink);
+	const previousDir = previousTarget && previousTarget !== releaseDir ? previousTarget : undefined;
+
+	// Fast-path: reuse already unpacked & probed releaseDir if it still passes exact build-info verification.
+	const existingRunnable = resolveRunnableReleaseEntry(releaseDir);
+	if (existingRunnable) {
+		try {
+			const probedExisting = await probeUnpackedRuntimeBuild(releaseDir, existingRunnable);
+			if (probedExisting.version === options.manifest.version && probedExisting.buildNumber === options.manifest.buildNumber) {
+				return {
+					releaseDir,
+					entry: existingRunnable.entry,
+					version: options.manifest.version,
+					buildNumber: options.manifest.buildNumber,
+					...(previousDir ? { previousDir } : {}),
+				};
+			}
+		} catch {
+			// Fall through to clean re-download & unpack.
+		}
+	}
+
+	const fetchFn = options.fetchFn ?? globalThis.fetch;
+	options.log?.(`auto-upgrade: downloading artifact for ${platformKey} from ${artifact.url}`);
+	const artifactResponse = await fetchFn(artifact.url);
+	if (!artifactResponse.ok) {
+		throw new NodeError("io", `failed to fetch release artifact: HTTP ${artifactResponse.status}`);
+	}
+	const artifactBytes = Buffer.from(await artifactResponse.arrayBuffer());
+	if (artifact.size !== undefined && artifactBytes.length !== artifact.size) {
+		throw new NodeError("conflict", `artifact size mismatch: expected ${artifact.size} bytes, got ${artifactBytes.length}`);
+	}
+	const actualSha256 = createHash("sha256").update(artifactBytes).digest("hex");
+	if (actualSha256 !== artifact.sha256.toLowerCase()) {
+		throw new NodeError("conflict", `artifact SHA-256 mismatch: expected ${artifact.sha256.toLowerCase()}, got ${actualSha256}`);
+	}
+	if (!isGzipArchive(artifactBytes)) {
+		throw new NodeError("invalid", "release artifact must be a gzipped tar archive (.tar.gz) containing a runnable pika-node runtime");
+	}
+
+	await unpackTarGzSafely(artifactBytes, releaseDir, releasesRoot);
+	const runnable = resolveRunnableReleaseEntry(releaseDir);
+	if (!runnable) {
+		await rm(releaseDir, { recursive: true, force: true });
+		throw new NodeError(
+			"invalid",
+			`unpacked release ${options.manifest.version} (build ${options.manifest.buildNumber}) has no runnable pika-node entry point`,
+		);
+	}
+	const probed = await probeUnpackedRuntimeBuild(releaseDir, runnable);
+	if (probed.version && probed.version !== options.manifest.version) {
+		await rm(releaseDir, { recursive: true, force: true });
+		throw new NodeError("conflict", `unpacked runtime version ${probed.version} does not match manifest version ${options.manifest.version}`);
+	}
+	if (probed.buildNumber !== undefined && probed.buildNumber !== options.manifest.buildNumber) {
+		await rm(releaseDir, { recursive: true, force: true });
+		throw new NodeError(
+			"conflict",
+			`unpacked runtime buildNumber ${probed.buildNumber} does not match manifest buildNumber ${options.manifest.buildNumber}`,
+		);
+	}
+	await writeFile(join(releaseDir, "manifest.json"), `${JSON.stringify(options.manifest, null, 2)}\n`, { mode: 0o644 });
+	return {
+		releaseDir,
+		entry: runnable.entry,
+		version: options.manifest.version,
+		buildNumber: options.manifest.buildNumber,
+		...(previousDir ? { previousDir } : {}),
+	};
 }
 
 export function readPendingUpgrade(paths: Paths): PendingUpgradeRecord | undefined {

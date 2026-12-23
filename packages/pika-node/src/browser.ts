@@ -619,6 +619,11 @@ export class BrowserManager {
 		this.#log = options.log ?? (() => {});
 	}
 
+	/** Returns true while any BrowserTab viewer, connection attempt, or interactive lease is active. */
+	hasActiveSession(): boolean {
+		return this.#leases.size > 0 || this.#sessions.size > 0 || this.#connecting.size > 0;
+	}
+
 	async attach(
 		peer: BrowserPeer,
 		params: { agentId: string; maxWidth?: number; maxHeight?: number; quality?: number },

@@ -1503,6 +1503,29 @@ export interface NodeUpgradeResult {
 	status: "upgrading" | "up_to_date" | "drained" | "aborted";
 	currentVersion: string; targetVersion?: string; buildNumber?: number; activeRuns?: number; message?: string;
 }
+export interface NodeUpgradeLastResult {
+	status: string;
+	targetVersion?: string;
+	targetBuildNumber?: number;
+	reason?: string;
+	at?: number;
+}
+export interface NodeUpgradeStatusResult {
+	currentVersion: string;
+	currentBuildNumber: number;
+	managedRuntime: boolean;
+	autoUpgradeEnabled: boolean;
+	checkIntervalMinutes: number;
+	state: "idle" | "checking" | "available" | "staged" | "upgrading" | "error";
+	availableVersion?: string;
+	availableBuildNumber?: number;
+	stagedVersion?: string;
+	stagedBuildNumber?: number;
+	lastCheckedAt?: number;
+	lastError?: string;
+	lastFailedBuildNumber?: number;
+	lastResult?: NodeUpgradeLastResult;
+}
 
 // Browser & RTC
 const controlMode = s.lit("view_only", "interactive");
@@ -2102,6 +2125,8 @@ const requestSchemas = {
 	"models.logout": s.obj({ providerId: agentIdent }),
 	"models.sync_magpie": s.obj({ providerId: s.opt(agentIdent), apiKey: nonBlankString(16 * KiB), baseUrl: s.opt(httpUrl), env: s.opt(env) }),
 	"node.upgrade": s.obj({ version: s.opt(agentIdent), force: s.opt(s.bool), drainTimeoutSec: s.opt(int(0, 3_600)) }),
+	"node.upgrade_status": s.obj({ checkNow: s.opt(s.bool) }),
+	"node.upgrade_config": s.obj({ autoUpgrade: s.opt(s.bool), checkIntervalMinutes: s.opt(int(15, 10_080)) }),
 	"node.diagnostics": s.obj({ includeLogs: s.opt(s.bool) }),
 	"browser.attach": s.obj({ agentId: id, maxWidth: s.opt(int(64, 4_096)), maxHeight: s.opt(int(64, 4_096)), quality: s.opt(int(1, 100)) }),
 	"browser.detach": byAgentId,
@@ -2338,6 +2363,8 @@ export interface Results {
 	"models.logout": Empty;
 	"models.sync_magpie": { providerId: string; synced: boolean; modelCount?: number; effectiveBaseUrl?: string; error?: string };
 	"node.upgrade": NodeUpgradeResult;
+	"node.upgrade_status": NodeUpgradeStatusResult;
+	"node.upgrade_config": NodeUpgradeStatusResult;
 	"node.diagnostics": NodeDiagnosticsResult;
 	"browser.attach": {
 		agentId: string; attached: boolean; mode: ControlMode; width?: number; height?: number;

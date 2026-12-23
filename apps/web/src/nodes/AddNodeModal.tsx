@@ -37,6 +37,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 	const [pinnedTicket, setPinnedTicket] = useState<string | null>(null);
 	const [expiresAt, setExpiresAt] = useState<string | null>(null);
 	const { copied, copy } = useCopyFeedback();
+	const { copied: copiedInstall, copy: copyInstall } = useCopyFeedback();
 
 	const cleanServerUrl = serverUrl.trim().replace(/\/+$/, "");
 	const webNodesUrl = /^https?:\/\//i.test(cleanServerUrl) ? `${cleanServerUrl}/settings/nodes` : undefined;
@@ -77,6 +78,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 		}
 	};
 
+	const installCommand = "curl -fsSL https://github.com/minhuw/pika/releases/download/node-stable/install.sh | bash";
 	const joinCommand = `pika-node join ${serverUrl}`;
 
 	return (
@@ -137,11 +139,27 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 					</form>
 				) : (
 					<div className="space-y-3" data-join-ticket-result="">
-						<p className="text-muted">
-							Run this command on the machine you want to add, then paste the ticket when prompted:
-						</p>
-						<div className="rounded-sm border border-line bg-code px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
-							{joinCommand}
+						<div>
+							<div className="mb-1 text-[12px] text-muted">1. Install pika-node (first time on this Linux or macOS machine)</div>
+							<div className="flex items-stretch rounded-sm border border-line bg-code">
+								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] select-all" data-install-command="">
+									{installCommand}
+								</code>
+								<button
+									type="button"
+									className="shrink-0 border-l border-line px-3 text-[12px] text-muted hover:text-ink"
+									onClick={() => void copyInstall(installCommand)}
+									data-copy-install-command=""
+								>
+									{copiedInstall ? "Copied" : "Copy"}
+								</button>
+							</div>
+						</div>
+						<div>
+							<div className="mb-1 text-[12px] text-muted">2. Run this command and paste the ticket when prompted</div>
+							<div className="rounded-sm border border-line bg-code px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
+								{joinCommand}
+							</div>
 						</div>
 						<div>
 							<div className="mb-1 text-[12px] text-muted">One-time join ticket</div>

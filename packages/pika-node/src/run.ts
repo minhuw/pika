@@ -159,6 +159,9 @@ export async function runDaemon(
 		commitPendingUpgradeOnBoot(p, VERSION, BUILD_NUMBER, loadConfig, saveConfig, log);
 	}
 	link.start();
+	if (process.env.PIKA_NODE_DISABLE_AUTO_UPGRADE !== "1") {
+		daemon.autoUpgrade.start();
+	}
 	const logRotateTimer = setInterval(() => {
 		void rotateLogCopyTruncateAsync(p.daemonLog);
 	}, 5 * 60_000);

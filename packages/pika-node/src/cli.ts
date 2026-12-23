@@ -29,6 +29,10 @@ const USAGE = `pika-node ${VERSION}
   pika-node upgrade [--force]              download and verify a signed release from independent release origin
   pika-node config set desktop <off|view|control>
                                            configure opt-in remote desktop capability (default: off)
+  pika-node config set auto-upgrade <on|off>
+                                           enable or disable idle auto-upgrade for managed installs
+  pika-node config set auto-upgrade-interval <minutes>
+                                           set auto-upgrade check interval in minutes (15-10080)
   pika-node clients [list]                 allowed and pending client keys
   pika-node clients add <prefix>           allow the pending client whose fingerprint starts with <prefix> (≥ 20 hex)
   pika-node clients remove <prefix>
@@ -312,14 +316,50 @@ async function upgradeCmd(p: Paths, args: string[]): Promise<void> {
 
 function configCmd(p: Paths, args: string[]): void {
 	const [action, key, value] = args;
-	if (action !== "set" || key !== "desktop" || (value !== "off" && value !== "view" && value !== "control")) {
-		fail("usage: pika-node config set desktop <off|view|control>");
+	if (action !== "set") {
+		fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval> <value>");
 	}
 	ensureDirs(p);
 	const config = loadConfig(p);
-	config.desktop = value as DesktopCapability;
-	saveConfig(p, config);
-	process.stdout.write(`desktop capability set to ${config.desktop}\n`);
+	if (key === "desktop") {
+		if (value !== "off" && value !== "view" && value !== "control") {
+			fail("usage: pika-node config set desktop <off|view|control>");
+		}
+		config.desktop = value as DesktopCapability;
+		saveConfig(p, config);
+		process.stdout.write(`desktop capability set to ${config.desktop}\n`);
+		return;
+	}
+	if (key === "auto-upgrade") {
+		if (value !== "on" && value !== "off") {
+			fail("usage: pika-node config set auto-upgrade <on|off>");
+		}
+		const prevAuto =
+			config.autoUpgrade && typeof config.autoUpgrade === "object" && !Array.isArray(config.autoUpgrade)
+				? { ...config.autoUpgrade }
+				: {};
+		prevAuto.enabled = value === "on";
+		config.autoUpgrade = prevAuto;
+		saveConfig(p, config);
+		process.stdout.write(`idle auto-upgrade set to ${value}\n`);
+		return;
+	}
+	if (key === "auto-upgrade-interval") {
+		const parsed = value ? Number.parseInt(value, 10) : Number.NaN;
+		if (!Number.isSafeInteger(parsed) || parsed < 15 || parsed > 10_080) {
+			fail("usage: pika-node config set auto-upgrade-interval <15..10080>");
+		}
+		const prevAuto =
+			config.autoUpgrade && typeof config.autoUpgrade === "object" && !Array.isArray(config.autoUpgrade)
+				? { ...config.autoUpgrade }
+				: {};
+		prevAuto.checkIntervalMinutes = parsed;
+		config.autoUpgrade = prevAuto;
+		saveConfig(p, config);
+		process.stdout.write(`auto-upgrade check interval set to ${parsed} minutes\n`);
+		return;
+	}
+	fail("usage: pika-node config set <desktop|auto-upgrade|auto-upgrade-interval> <value>");
 }
 
 async function main(argv: string[]): Promise<void> {

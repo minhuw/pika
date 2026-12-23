@@ -6,6 +6,20 @@ The wire contract is [`docs/specs/NODE.md`](../../docs/specs/NODE.md); [`@pika/p
 
 ## Install & enroll (per user)
 
+### Recommended (Linux x64/arm64 & macOS arm64 — zero root, no git clone)
+
+```sh
+curl -fsSL https://github.com/minhuw/pika/releases/download/node-stable/install.sh | bash
+
+# Generate a Join Ticket in Pika Desktop or Web (Settings -> Nodes -> Add Node):
+pika-node join https://pika.example
+pika-node service install
+```
+
+`install.sh` automatically bootstraps a private `Node.js >= 22.19` runtime under `~/.pika-node/runtime/node` if the system lacks one, verifies the Ed25519 release signature and SHA-256 checksum, installs into `~/.pika-node/runtime/current` with a stable `~/.local/bin/pika-node` wrapper, and enables idle auto-upgrade by default (pass `--auto-upgrade off` to disable).
+
+### From source checkout (development)
+
 ```sh
 scripts/install.sh                        # pnpm workspace install, native preflight, records node's real path in .node-path
 
@@ -25,6 +39,7 @@ Other operational commands:
 bin/pika-node status                                  # running state, pid, version, link status
 bin/pika-node clients [list|add <prefix>|remove <prefix>]
 bin/pika-node config set desktop <off|view|control>   # opt-in Remote Desktop capability (default: off)
+bin/pika-node config set auto-upgrade <on|off>        # idle auto-upgrade for managed runtime/current installs
 bin/pika-node upgrade [--force]                       # Ed25519 + monotonic buildNumber upgrade from release origin
 ```
 
@@ -46,7 +61,7 @@ Node ≥ 22.19 runs the TypeScript directly (no build step). `$PIKA_NODE_HOME` (
 - `src/models.ts`: cancelable `ModelRuntime.login` bridge (`models.*`) into `0600` `$PIKA_NODE_HOME/agent/auth.json`.
 - `src/browser.ts`: ownership-verified loopback CDP `Page.startScreencast` (`<= 256 KiB` frames, multi-viewer non-blocking ack) and full-surface `Human Browser Lease`.
 - `src/rtc.ts`: parent-channel-bound `rtc.*` manager (`0 s` revocation fence, single-fingerprint DTLS pinning, `pika-term/1`, `Human Input Lease`) supervising `crates/pika-rtc-helper`.
-- `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/drain-probe.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment (`POST /api/node/join`), OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, fail-closed idle probes, and `admin`-redacted `<= 64 KiB` diagnostics.
+- `src/join.ts`, `src/service.ts`, `src/upgrade.ts`, `src/auto-upgrade.ts`, `src/drain-probe.ts`, `src/diagnostics.ts`: `pkt_` SHA-256-pinned enrollment (`POST /api/node/join`), OS service installation (`launchd`/`systemd --user` + `Linger` check/`schtasks`), Ed25519 monotonic upgrades, idle auto-upgrade scheduler (`node.upgrade_status` / `node.upgrade_config`), fail-closed idle probes, and redacted `<= 64 KiB` diagnostics.
 - `src/terminal.ts` & `src/snapshot.ts`: auxiliary PTY + headless `libghostty-vt` (`@gkoreli/ghostty-vt-js` WASM) screen (sole query answerer, seq/snapshot).
 - `src/socket.ts`: unix socket (`attach` and local idle-probe clients); `src/files.ts`: files (denying `$PIKA_NODE_HOME` except `uploads/`, and `~/.pi/agent`); `src/checkouts.ts` & `src/repository.ts`: checkouts, hardened `checkout.clone`/`create`, and worktrees; `src/store.ts`: `config.json` (`version: 1`), `identity.json`, and `node.sqlite`-backed allowlist (`PRAGMA data_version` live reload + `onClientsChanged`) and pending enrolments.
 

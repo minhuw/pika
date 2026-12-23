@@ -124,6 +124,7 @@ The protocol and the read API are specified in [`docs/specs/SPEC.md`](../../docs
    - **Recommended (Join Ticket):** open **Settings → Nodes → Add Node** in Pika Desktop or Web, generate a one-time `pkt_<secret>.<adminSpkiSha256>` Join Ticket (`POST /api/v1/nodes/join-tickets`, valid 10 minutes), and run on the machine:
 
      ```bash
+     curl -fsSL https://github.com/minhuw/pika/releases/download/node-stable/install.sh | bash
      pika-node join https://homelab.example/pika   # reads ticket from stdin, never argv
      pika-node service install                     # installs launchd / systemd --user / schtasks service
      ```

@@ -188,6 +188,13 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository for installer script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/install-node.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download signed pika-node release bundle
         uses: actions/download-artifact@v8
         with:
@@ -213,6 +220,8 @@ jobs:
           (cd "$desktop_dir" && sha256sum -c SHA256SUMS.txt)
 
           cp "$desktop_dir"/*.dmg "$desktop_dir"/*.zip "$unified_dir/"
+          cp scripts/install-node.sh "$unified_dir/install.sh"
+          chmod 755 "$unified_dir/install.sh"
           cp \
             "$node_dir"/pika-node-*.tar.gz \
             "$node_dir"/pika-node-manifest.json \
@@ -225,7 +234,7 @@ jobs:
 
           (
             cd "$unified_dir"
-            checksum_targets=(*.dmg *.zip pika-node-*.tar.gz manifest.json pika-node-manifest.json)
+            checksum_targets=(*.dmg *.zip install.sh pika-node-*.tar.gz manifest.json pika-node-manifest.json)
             sha256sum -- "${checksum_targets[@]}" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
@@ -248,6 +257,7 @@ jobs:
           assets=(
             *.dmg
             *.zip
+            install.sh
             pika-node-*.tar.gz
             pika-node-manifest.json
             manifest.json
@@ -265,7 +275,7 @@ jobs:
 
           # Update component-scoped `node-stable` channel pointer after the immutable `vX.Y.Z`
           # release tarballs are published so existing `pika-node` daemons self-upgrade seamlessly.
-          channel_assets=(pika-node-manifest.json manifest.json manifest.json.sig manifest.pub.pem)
+          channel_assets=(install.sh pika-node-manifest.json manifest.json manifest.json.sig manifest.pub.pem)
           if gh release view "node-stable" >/dev/null 2>&1; then
             gh release upload "node-stable" --clobber "${channel_assets[@]}"
             gh release edit "node-stable" \

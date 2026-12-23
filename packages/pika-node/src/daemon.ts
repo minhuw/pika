@@ -34,6 +34,7 @@ import {
 	type Worktree,
 } from "@pika/protocol/protocol";
 import { AgentManager, type AgentManagerOptions } from "./agent.ts";
+import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
 import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, place, type CheckoutList, type Placement } from "./checkouts.ts";
@@ -137,6 +138,7 @@ export interface DaemonOptions {
 	enableLsp?: boolean;
 	lspOptions?: Partial<LspManagerOptions>;
 	lspInstallerOptions?: Partial<LspInstallerOptions>;
+	autoUpgradeOptions?: Partial<AutoUpgradeManagerOptions>;
 	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
 	onUpgradeStaged?: (ctx: {
 		releaseDir: string;
@@ -183,6 +185,7 @@ export class Daemon {
 	readonly rtc: RtcManager;
 	readonly lsp: LspManager | undefined;
 	readonly lspInstaller: LspInstaller | undefined;
+	readonly autoUpgrade: AutoUpgradeManager;
 	#lspEnabled: boolean;
 	#terminals = new Map<string, Pty>();
 	#peers = new Set<Peer>();
@@ -349,6 +352,53 @@ export class Daemon {
 				this.lsp.setInstaller(this.lspInstaller);
 			}
 		}
+
+		this.autoUpgrade = new AutoUpgradeManager({
+			paths: this.paths,
+			config: () => this.config(),
+			saveConfig: (next) => saveConfig(this.paths, next),
+			currentVersion: VERSION,
+			currentBuildNumber: BUILD_NUMBER,
+			isIdleForAutoUpgrade: () =>
+				this.agents.activeRunCount() === 0 &&
+				this.liveTerminals === 0 &&
+				this.rtc.stats().activeCount === 0 &&
+				!this.browser.hasActiveSession() &&
+				!this.lspInstaller?.hasActiveInstall(),
+			isUpgradeInFlight: () => this.#upgradeInFlight,
+			acquireUpgradeLock: () => {
+				if (this.#upgradeInFlight) return false;
+				this.#upgradeInFlight = true;
+				return true;
+			},
+			releaseUpgradeLock: () => {
+				this.#upgradeInFlight = false;
+			},
+			onLaunchSupervisor: (ctx) => {
+				if (this.#options.onUpgradeStaged) {
+					this.#options.onUpgradeStaged(ctx);
+					return;
+				}
+				const cfg = this.config();
+				const currentBuildNumber = Math.max(BUILD_NUMBER, cfg.buildNumber ?? 0);
+				const currentCliEntry = join(dirname(fileURLToPath(import.meta.url)), "cli.ts");
+				spawnDetachedUpgradeSupervisor({
+					paths: this.paths,
+					supervisorScript: ctx.supervisorScript,
+					targetDir: ctx.releaseDir,
+					targetVersion: ctx.targetVersion,
+					targetBuildNumber: ctx.targetBuildNumber,
+					...(ctx.previousDir ? { previousDir: ctx.previousDir } : {}),
+					previousEntry: currentCliEntry,
+					previousPid: process.pid,
+					previousVersion: VERSION,
+					previousBuildNumber: currentBuildNumber,
+					delayMs: 250,
+				});
+			},
+			log: this.#log,
+			...options.autoUpgradeOptions,
+		});
 
 		this.checkouts.poke();
 		this.#scheduleCwdPoll(timing.foregroundPollMs);
@@ -793,11 +843,19 @@ export class Daemon {
 					},
 					{ includeLogs: request.includeLogs === true },
 				);
+			case "node.upgrade_status":
+				return await this.autoUpgrade.status({ checkNow: request.checkNow === true });
+			case "node.upgrade_config":
+				return await this.autoUpgrade.updateConfig({
+					...(request.autoUpgrade !== undefined ? { autoUpgrade: request.autoUpgrade } : {}),
+					...(request.checkIntervalMinutes !== undefined ? { checkIntervalMinutes: request.checkIntervalMinutes } : {}),
+				});
 			case "node.upgrade": {
 				if (this.#upgradeInFlight) {
 					throw new NodeError("conflict", "an upgrade is already in progress");
 				}
 				this.#upgradeInFlight = true;
+				this.autoUpgrade.onManualUpgradeStarted();
 				let handedOffToSupervisor = false;
 				try {
 					const cfg = this.config();
@@ -1521,6 +1579,7 @@ export class Daemon {
 
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
+		this.autoUpgrade.stop();
 		if (this.#cwdTimer) clearTimeout(this.#cwdTimer);
 		clearInterval(this.#pongCheckTimer);
 		this.checkouts.dispose();

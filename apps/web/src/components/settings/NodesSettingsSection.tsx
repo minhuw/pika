@@ -25,6 +25,7 @@ import { NodeDiagnosticsModal } from "../../nodes/NodeDiagnosticsModal";
 import { useOptionalWorkspaceRuntime } from "../../nodes/runtime";
 import { DismissibleNotice, errorMessage, SettingRow, SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
 import { NodeLspSettingsPanel } from "./NodeLspSettingsPanel";
+import { NodeUpgradeControl } from "./NodeUpgradeControl";
 import type { SettingsWorkspaceContext } from "./SettingsSections";
 import { Icon } from "../icons";
 import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
@@ -548,6 +549,17 @@ export function NodesSettingsSection({
 									)}
 								</SettingsDisclosure>
 							</div>
+
+							{activeConnected && client && (
+								<NodeUpgradeControl
+									key={activeNode.id}
+									nodeId={activeNode.id}
+									nodeName={activeNode.name}
+									{...(activeLive?.info.version ? { currentVersion: activeLive.info.version } : {})}
+									client={client}
+									{...(onFeedback ? { onFeedback } : {})}
+								/>
+							)}
 
 							{activeConnected && (
 								<SettingRow

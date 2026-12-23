@@ -127,7 +127,7 @@ jobs:
         run: pnpm run typecheck
 
       - name: Check script syntax
-        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/rotate-cloud-conv-secret.sh
+        run: bash -n scripts/e2e.sh scripts/perf.sh scripts/tf-edge.sh scripts/deploy-edge.sh scripts/rotate-cloud-conv-secret.sh scripts/install-node.sh
 
   agent-modules:
     name: Protocol, agent modules & headless gates

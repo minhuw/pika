@@ -122,6 +122,63 @@ export function effectiveLspConfig(config: Config): EffectiveLspConfig {
 	return { installPolicy, idleMinutes, maxServers, disabledServers, trustedRoots };
 }
 
+export interface NodeAutoUpgradeConfig {
+	enabled?: boolean;
+	/** Check interval in minutes (`360` = 6 hours default, clamped to `15..10080`). */
+	checkIntervalMinutes?: number;
+	/** Highest buildNumber where automatic activation rolled back/aborted; skipped by auto-upgrade until a newer build ships or manual upgrade runs. */
+	lastFailedBuildNumber?: number;
+	lastFailedAt?: number;
+	lastFailedError?: string;
+	[key: string]: unknown;
+}
+
+export interface EffectiveAutoUpgradeConfig {
+	enabled: boolean;
+	checkIntervalMinutes: number;
+	lastFailedBuildNumber?: number;
+	lastFailedAt?: number;
+	lastFailedError?: string;
+}
+
+export const DEFAULT_AUTO_UPGRADE_INTERVAL_MINUTES = 360;
+export const MIN_AUTO_UPGRADE_INTERVAL_MINUTES = 15;
+export const MAX_AUTO_UPGRADE_INTERVAL_MINUTES = 10_080;
+
+/** Derives clamped runtime auto-upgrade settings from raw `config.autoUpgrade` without throwing on unknown/malformed fields. */
+export function effectiveAutoUpgradeConfig(config: Config): EffectiveAutoUpgradeConfig {
+	const raw =
+		config.autoUpgrade && typeof config.autoUpgrade === "object" && !Array.isArray(config.autoUpgrade)
+			? config.autoUpgrade
+			: undefined;
+	const enabled = raw?.enabled === true;
+	const rawMinutes =
+		typeof raw?.checkIntervalMinutes === "number" && Number.isFinite(raw.checkIntervalMinutes)
+			? Math.floor(raw.checkIntervalMinutes)
+			: DEFAULT_AUTO_UPGRADE_INTERVAL_MINUTES;
+	const checkIntervalMinutes = Math.max(
+		MIN_AUTO_UPGRADE_INTERVAL_MINUTES,
+		Math.min(MAX_AUTO_UPGRADE_INTERVAL_MINUTES, rawMinutes),
+	);
+	const lastFailedBuildNumber =
+		typeof raw?.lastFailedBuildNumber === "number" &&
+		Number.isSafeInteger(raw.lastFailedBuildNumber) &&
+		raw.lastFailedBuildNumber > 0
+			? raw.lastFailedBuildNumber
+			: undefined;
+	const lastFailedAt =
+		typeof raw?.lastFailedAt === "number" && Number.isFinite(raw.lastFailedAt) ? Math.floor(raw.lastFailedAt) : undefined;
+	const lastFailedError =
+		typeof raw?.lastFailedError === "string" && raw.lastFailedError.trim().length > 0 ? raw.lastFailedError.trim().slice(0, 512) : undefined;
+	return {
+		enabled,
+		checkIntervalMinutes,
+		...(lastFailedBuildNumber !== undefined ? { lastFailedBuildNumber } : {}),
+		...(lastFailedAt !== undefined ? { lastFailedAt } : {}),
+		...(lastFailedError !== undefined ? { lastFailedError } : {}),
+	};
+}
+
 export interface Config {
 	version: 1;
 	server?: ServerConfig;
@@ -150,6 +207,8 @@ export interface Config {
 	publisherPublicKey?: string;
 	/** Monotonic build number of the currently installed runtime. */
 	buildNumber?: number;
+	/** Optional idle auto-upgrade policy and backoff state; unknown keys preserved round-trip. */
+	autoUpgrade?: NodeAutoUpgradeConfig;
 	/** Optional path to `pika-rtc-helper` binary. */
 	rtcHelperPath?: string;
 	/** Opt-in agent module names to load into `agent-host` workers (e.g. `["council"]`). */

@@ -288,6 +288,7 @@ export interface DaemonTestEnvOptions {
     modelsOptions?: DaemonOptions["modelsOptions"];
     browserOptions?: DaemonOptions["browserOptions"];
     rtcOptions?: DaemonOptions["rtcOptions"];
+    autoUpgradeOptions?: DaemonOptions["autoUpgradeOptions"];
     fpChar?: string;
 }
 
@@ -329,6 +330,7 @@ export function createDaemonTestEnv(options: DaemonTestEnvOptions = {}): DaemonT
             ...(opts.modelsOptions ? { modelsOptions: opts.modelsOptions } : {}),
             ...(opts.browserOptions ? { browserOptions: opts.browserOptions } : {}),
             ...(opts.rtcOptions ? { rtcOptions: opts.rtcOptions } : {}),
+            ...(opts.autoUpgradeOptions ? { autoUpgradeOptions: opts.autoUpgradeOptions } : {}),
         });
 
     let daemon = makeDaemon(options);
