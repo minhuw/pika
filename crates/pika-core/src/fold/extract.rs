@@ -481,12 +481,21 @@ fn decode_opt_str(raw: Option<&str>, max_bytes: usize) -> Option<String> {
     raw.and_then(|v| raw_str_prefix_str(v, max_bytes).map(|(s, _)| s))
 }
 
+fn decode_opt_tool_call_id_pair(raw: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(v041) = decode_opt_str(raw, redact::TOOL_CALL_ID_MAX_BYTES) else {
+        return (None, None);
+    };
+    let canon_len = redact::truncate_tool_call_id(&v041).len();
+    if v041.len() > canon_len {
+        let canon = v041[..canon_len].to_owned();
+        (Some(canon), Some(v041))
+    } else {
+        (Some(v041), None)
+    }
+}
+
 fn decode_opt_tool_call_id(raw: Option<&str>) -> Option<String> {
-    decode_opt_str(raw, redact::TOOL_CALL_ID_MAX_BYTES).map(|mut s| {
-        let keep = redact::truncate_tool_call_id(&s).len();
-        s.truncate(keep);
-        s
-    })
+    decode_opt_tool_call_id_pair(raw).0
 }
 
 fn decode_opt_int(raw: Option<&str>) -> Option<i64> {
@@ -672,9 +681,34 @@ enum ToolDocInput {
     },
 }
 
-fn has_nested_memory(details_raw: Option<&str>, nested_calls_raw: Option<&str>) -> bool {
-    let check_nc = |raw: &str| {
-        raw_small_value(raw, RAW_META_MAX_BYTES).is_some_and(|nc| calls_contain_memory_tool(&nc))
+const MAX_EXTRACTED_NESTED_CALL_IDS: usize = 64;
+
+fn extract_nested_memory_and_ids(
+    details_raw: Option<&str>,
+    nested_calls_raw: Option<&str>,
+) -> (bool, Vec<String>) {
+    let mut is_mem = false;
+    let mut ids: Vec<String> = Vec::new();
+    let mut inspect_nc = |raw: &str| {
+        let Some(nc) = raw_small_value(raw, RAW_META_MAX_BYTES) else {
+            return;
+        };
+        if calls_contain_memory_tool(&nc) {
+            is_mem = true;
+        }
+        if let Some(calls) = nc.get("calls").and_then(Value::as_array) {
+            for call in calls {
+                if ids.len() >= MAX_EXTRACTED_NESTED_CALL_IDS {
+                    break;
+                }
+                if let Some(raw_id) = call.get("id").and_then(Value::as_str) {
+                    let canon = redact::truncate_tool_call_id(raw_id);
+                    if !canon.is_empty() && !ids.iter().any(|existing| existing == canon) {
+                        ids.push(canon.to_owned());
+                    }
+                }
+            }
+        }
     };
     if let Some(details) = details_raw {
         let mut inner_nc: Option<&str> = None;
@@ -682,12 +716,15 @@ fn has_nested_memory(details_raw: Option<&str>, nested_calls_raw: Option<&str>) 
             if k == "nestedCalls" {
                 inner_nc = Some(v);
             }
-        }) && inner_nc.is_some_and(check_nc)
+        }) && let Some(raw_nc) = inner_nc
         {
-            return true;
+            inspect_nc(raw_nc);
         }
     }
-    nested_calls_raw.is_some_and(check_nc)
+    if let Some(raw_nc) = nested_calls_raw {
+        inspect_nc(raw_nc);
+    }
+    (is_mem, ids)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1089,7 +1126,7 @@ pub fn extract_line(
                                     None
                                 }
                             };
-                            let call_id = decode_opt_tool_call_id(bid);
+                            let (call_id, legacy_call_id) = decode_opt_tool_call_id_pair(bid);
                             let name = decode_opt_str(bname, 256);
                             let is_mem = name.as_deref().is_some_and(is_memory_tool);
 
@@ -1099,6 +1136,7 @@ pub fn extract_line(
                             if let Some(cid) = &call_id {
                                 let entry = ExtractedToolCall {
                                     call_id: cid.clone(),
+                                    legacy_call_id: legacy_call_id.clone(),
                                     name: name.clone(),
                                     arguments: None,
                                     part,
@@ -1146,6 +1184,7 @@ pub fn extract_line(
                                         tool_call_ids.push(cid.clone());
                                         tool_calls.push(ExtractedToolCall {
                                             call_id: cid.clone(),
+                                            legacy_call_id: legacy_call_id.clone(),
                                             name: name.clone(),
                                             arguments: args_str,
                                             part,
@@ -1336,14 +1375,15 @@ pub fn extract_line(
                     }
                 }
                 Some("toolResult") => {
-                    let call_id = decode_opt_tool_call_id(msg.tool_call_id);
+                    let (call_id, legacy_call_id) = decode_opt_tool_call_id_pair(msg.tool_call_id);
                     if let Some(cid) = &call_id {
                         tool_call_ids.push(cid.clone());
                     }
                     let tool_name = decode_opt_str(msg.tool_name, 256);
                     let is_error = decode_opt_bool(msg.is_error).unwrap_or(false);
                     let cscan = scan_raw_content(msg.content, TOOL_RESULT_BYTES + 1024);
-                    let is_nested_mem = has_nested_memory(msg.details, msg.nested_calls);
+                    let (is_nested_mem, nested_call_ids) =
+                        extract_nested_memory_and_ids(msg.details, msg.nested_calls);
                     if is_nested_mem {
                         custom_type = Some(MEMORY_CALLS_TYPE.to_owned());
                     }
@@ -1353,7 +1393,7 @@ pub fn extract_line(
                             &mut doc_drafts,
                             &mut drafts_json_bytes,
                             0,
-                            None,
+                            call_id.clone(),
                             SearchKind::ToolResult,
                             entry_id.as_deref(),
                             ts,
@@ -1362,11 +1402,13 @@ pub fn extract_line(
                     }
                     SessionLineFact::ToolResult {
                         call_id,
+                        legacy_call_id,
                         tool_name,
                         is_error,
                         output_size: cscan.content_size,
                         ts,
                         nested_memory: is_nested_mem,
+                        nested_call_ids,
                     }
                 }
                 _ => SessionLineFact::Other,
@@ -2007,6 +2049,7 @@ pub fn rehydrate_line_facts_for_pdx(
                         rebuilt_ids.push(call_id.clone());
                         rebuilt_calls.push(ExtractedToolCall {
                             call_id,
+                            legacy_call_id: None,
                             name,
                             arguments: args_str,
                             part,

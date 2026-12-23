@@ -24,7 +24,7 @@ mod wasm_do {
         CloudConvActivateRpcResp, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
         CloudConvCreateRpcResp, CloudConvDeleteRpcReq, CloudConvListRpcReq, CloudConvMetaRpcReq,
         CloudConvPatchRollbackRpcReq, CloudConvPatchRpcReq, CloudConvRepairBeginRpcReq,
-        CloudConvRepairCompleteRpcReq,
+        CloudConvRepairCompleteRpcReq, CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp,
         CloudConvSealRpcReq, CloudConvSyncPurgeDoneRpcReq, CloudMaintBeginRpcReq,
         CloudMaintCommitRpcReq, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq,
         CompactTombstonesPageReq, HerderRunDocReq, HerderRunPageReq, HerderRunPlanReq,
@@ -36,7 +36,7 @@ mod wasm_do {
         do_cloud_conv_get, do_cloud_conv_list, do_cloud_conv_memory_create,
         do_cloud_conv_memory_read, do_cloud_conv_meta, do_cloud_conv_patch,
         do_cloud_conv_patch_rollback, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
-        do_cloud_conv_seal,
+        do_cloud_conv_seal, do_cloud_conv_seal_begin,
         do_cloud_conv_sync_purge_done, do_cloud_freeze_bump, do_cloud_freeze_status,
         do_cloud_magpie_creds, do_cloud_maint_begin, do_cloud_maint_commit,
         do_cloud_maint_defer_disabled, do_cloud_model_sources, do_cloud_stage1_capability,
@@ -610,6 +610,20 @@ mod wasm_do {
                         Some(cached_default_model_catalog()),
                         &parsed,
                     );
+                    json_response(200, &resp)
+                }
+                "/__internal/cloud-conv-seal-begin" => {
+                    let parsed: CloudConvSealBeginRpcReq = parse_rpc!(&body);
+                    let now_ms = clock.now_ms();
+                    self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
+                        .await?;
+                    let resp = do_cloud_conv_seal_begin(meta, &clock, &parsed);
+                    if let Some(CloudConvSealBeginRpcResp::Pending {
+                        next_reconcile_at, ..
+                    }) = &resp.data
+                    {
+                        self.schedule_alarm_at(*next_reconcile_at).await?;
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-seal" => {

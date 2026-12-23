@@ -804,8 +804,7 @@ fn omit_section(message: &mut Map<String, Value>) {
 }
 
 fn is_memory_call_id(memory_calls: &BTreeSet<String>, id: &str) -> bool {
-    memory_calls.contains(crate::redact::truncate_tool_call_id(id))
-        || (id.len() > crate::redact::TOOL_CALL_ID_MAX_BYTES && memory_calls.contains(id))
+    crate::redact::memory_calls_contains_id(memory_calls, id)
 }
 
 fn omit_nested_calls(nc: &mut Value, memory_calls: &BTreeSet<String>) {

@@ -185,6 +185,8 @@ impl ParsedUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedToolCall {
     pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_call_id: Option<String>,
     pub name: Option<String>,
     pub arguments: Option<String>,
     pub part: Option<u16>,
@@ -231,11 +233,15 @@ pub enum SessionLineFact {
     },
     ToolResult {
         call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_call_id: Option<String>,
         tool_name: Option<String>,
         is_error: bool,
         output_size: i64,
         ts: Option<i64>,
         nested_memory: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nested_call_ids: Vec<String>,
     },
     UsageSummary {
         requests: i64,

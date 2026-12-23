@@ -33,6 +33,66 @@ pub fn truncate_tool_call_id(id: &str) -> &str {
     &id[..end]
 }
 
+/// Legacy `v0.4.1` truncation compatibility (`Astra P1-05`):
+/// In `v0.4.1`, `decode_json_string_chunk(..., 256)` stopped only once `out.len() >= 256` AFTER
+/// pushing the full UTF-8 scalar straddling byte 256 (e.g., 255 ASCII + 3-byte char -> 258 bytes;
+/// 255 ASCII + 4-byte char -> 259 bytes). Returns that exact historical prefix (`<= 259` bytes) so
+/// pre-upgrade persisted `stream_tool_calls` rows match cleanly alongside current `<= 256`-byte IDs.
+pub fn truncate_tool_call_id_legacy_v041(id: &str) -> &str {
+    if id.len() <= TOOL_CALL_ID_MAX_BYTES {
+        return id;
+    }
+    let mut end = TOOL_CALL_ID_MAX_BYTES;
+    while end < id.len() && !id.is_char_boundary(end) {
+        end += 1;
+    }
+    &id[..end]
+}
+
+/// Checks whether a decoded `toolCallId` matches `memory_calls`, tolerating BOTH current
+/// `<= 256`-byte canonical truncation AND legacy `v0.4.1` `257..=259`-byte Unicode overshoot
+/// truncation (`Astra P1-05`).
+pub fn memory_calls_contains_id(memory_calls: &BTreeSet<String>, id: &str) -> bool {
+    let canon = truncate_tool_call_id(id);
+    if memory_calls.contains(canon) {
+        return true;
+    }
+    if id.len() > TOOL_CALL_ID_MAX_BYTES {
+        let legacy = truncate_tool_call_id_legacy_v041(id);
+        if legacy.len() > canon.len() && memory_calls.contains(legacy) {
+            return true;
+        }
+        if memory_calls.contains(id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes a JSON string span `s[start..end]` and checks whether either its canonical `<= 256`-byte
+/// prefix OR its legacy `v0.4.1` (`257..=259`-byte) Unicode-straddling prefix is present in
+/// `memory_calls` (`Astra P1-05`).
+pub fn memory_calls_contains_json_span(
+    s: &str,
+    start: usize,
+    end: usize,
+    memory_calls: &BTreeSet<String>,
+) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'"') || end < start + 2 || bytes.get(end - 1) != Some(&b'"') {
+        return false;
+    }
+    let inner = &bytes[start + 1..end - 1];
+    let mut out = String::with_capacity(inner.len().min(TOOL_CALL_ID_MAX_BYTES + 4));
+    let mut pos = 0usize;
+    decode_json_string_chunk(inner, &mut pos, &mut out, TOOL_CALL_ID_MAX_BYTES);
+    let canon = truncate_tool_call_id(&out);
+    if memory_calls.contains(canon) {
+        return true;
+    }
+    out.len() > canon.len() && memory_calls.contains(&out)
+}
+
 /// Decodes a JSON string span `s[start..end]` into its canonical `<= 256`-byte UTF-8 char-boundary
 /// `toolCallId` prefix without failing when the raw JSON string exceeds 256 bytes (`Opus P2-14`).
 pub fn decode_json_tool_call_id(s: &str, start: usize, end: usize) -> Option<String> {
@@ -160,10 +220,7 @@ fn nested_calls_slice_has_memory(
                             found = true;
                             return false;
                         }
-                        if ck == "id"
-                            && let Some(id) = decode_json_tool_call_id(s, cs, ce)
-                            && memory_calls.contains(&id)
-                        {
+                        if ck == "id" && memory_calls_contains_json_span(s, cs, ce, memory_calls) {
                             found = true;
                             return false;
                         }
@@ -224,13 +281,17 @@ fn classify_message_state(
 ) -> PikaObjState {
     let mut role: Option<String> = None;
     let mut tool_name: Option<String> = None;
-    let mut tool_call_id: Option<String> = None;
+    let mut tool_call_is_memory = false;
     let mut nested_mem = false;
     for_each_obj_field(s, msg_start, |k, vs, ve| {
         match k {
             "role" => role = decode_small_json_string(s, vs, ve, 32),
             "toolName" => tool_name = decode_small_json_string(s, vs, ve, 128),
-            "toolCallId" => tool_call_id = decode_json_tool_call_id(s, vs, ve),
+            "toolCallId" => {
+                if memory_calls_contains_json_span(s, vs, ve, memory_calls) {
+                    tool_call_is_memory = true;
+                }
+            }
             "nestedCalls" if s.as_bytes().get(vs) == Some(&b'{') => {
                 if nested_calls_slice_has_memory(s, vs, memory_calls) {
                     nested_mem = true;
@@ -259,9 +320,7 @@ fn classify_message_state(
         Some("assistant") => PikaObjState::MessageAssistant,
         Some("toolResult")
             if tool_name.as_deref().is_some_and(is_memory_tool)
-                || tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| memory_calls.contains(id))
+                || tool_call_is_memory
                 || nested_mem =>
         {
             PikaObjState::MessageToolResultOmit { saw_content: false }
@@ -292,10 +351,7 @@ fn is_omitted_assistant_tool_call(
                     is_mem = true;
                 }
             }
-            "id" if decode_json_tool_call_id(s, vs, ve)
-                .as_deref()
-                .is_some_and(|id| memory_calls.contains(id)) =>
-            {
+            "id" if memory_calls_contains_json_span(s, vs, ve, memory_calls) => {
                 is_mem = true;
             }
             _ => {}
@@ -316,11 +372,7 @@ fn is_memory_nested_call(s: &str, call_start: usize, memory_calls: &BTreeSet<Str
             is_mem = true;
             return false;
         }
-        if k == "id"
-            && decode_json_tool_call_id(s, vs, ve)
-                .as_deref()
-                .is_some_and(|id| memory_calls.contains(id))
-        {
+        if k == "id" && memory_calls_contains_json_span(s, vs, ve, memory_calls) {
             is_mem = true;
             return false;
         }

@@ -193,6 +193,8 @@ pub fn fold_session_lines_with_prices(
             )));
         };
 
+        let mut suppress_tool_result_docs = false;
+
         match sf {
             SessionLineFact::Header {
                 cwd,
@@ -373,8 +375,15 @@ pub fn fold_session_lines_with_prices(
 
                 let mut pre_marked_memory_parts: BTreeSet<u16> = BTreeSet::new();
                 for tc in tool_calls {
-                    let prev = catalog::get_stream_tool_call(tx, stream_id, &tc.call_id)?;
-                    let already_memory = prev.as_ref().is_some_and(|p| p.is_memory);
+                    let prev = catalog::get_stream_tool_call_compat(
+                        tx,
+                        stream_id,
+                        &tc.call_id,
+                        tc.legacy_call_id.as_deref(),
+                    )?;
+                    let already_memory = prev.as_ref().is_some_and(|p| {
+                        p.is_memory || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                    });
                     if (tc.is_memory || already_memory)
                         && let Some(p) = tc.part
                     {
@@ -435,12 +444,41 @@ pub fn fold_session_lines_with_prices(
             }
             SessionLineFact::ToolResult {
                 call_id: Some(call_id),
+                legacy_call_id,
                 tool_name,
                 is_error,
                 nested_memory: is_nested_mem,
+                nested_call_ids,
                 ..
             } => {
-                let prev = catalog::get_stream_tool_call(tx, stream_id, call_id)?;
+                let prev = catalog::get_stream_tool_call_compat(
+                    tx,
+                    stream_id,
+                    call_id,
+                    legacy_call_id.as_deref(),
+                )?;
+                let mut nested_by_call_id = false;
+                for ncid in nested_call_ids {
+                    if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
+                        .is_some_and(|p| {
+                            p.is_memory
+                                || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                        })
+                    {
+                        nested_by_call_id = true;
+                        break;
+                    }
+                }
+                let own_is_memory = *is_nested_mem
+                    || nested_by_call_id
+                    || tool_name.as_deref().is_some_and(super::parse::is_memory_tool);
+                let prev_is_memory = prev.as_ref().is_some_and(|p| {
+                    p.is_memory || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                });
+                let effective_is_memory = own_is_memory || prev_is_memory;
+                if effective_is_memory {
+                    suppress_tool_result_docs = true;
+                }
                 let turn_idx = turn_state.cur_turn_idx();
                 catalog::upsert_stream_tool_call_result(
                     tx,
@@ -448,7 +486,7 @@ pub fn fold_session_lines_with_prices(
                     call_id,
                     turn_idx,
                     tool_name.as_deref(),
-                    *is_nested_mem,
+                    effective_is_memory,
                 )?;
                 if let Some(p) = &prev
                     && *is_error
@@ -467,7 +505,7 @@ pub fn fold_session_lines_with_prices(
                 if *is_error {
                     turn_state.apply_tool_error();
                 }
-                if *is_nested_mem
+                if own_is_memory
                     && let Some(p) = &prev
                     && let (Some(call_seq), Some(part)) = (p.call_seq, p.part)
                 {
@@ -478,7 +516,32 @@ pub fn fold_session_lines_with_prices(
                     });
                 }
             }
-            SessionLineFact::ToolResult { call_id: None, .. } => {}
+            SessionLineFact::ToolResult {
+                call_id: None,
+                tool_name,
+                nested_memory: is_nested_mem,
+                nested_call_ids,
+                ..
+            } => {
+                let mut nested_by_call_id = false;
+                for ncid in nested_call_ids {
+                    if catalog::get_stream_tool_call_compat(tx, stream_id, ncid, None)?
+                        .is_some_and(|p| {
+                            p.is_memory
+                                || p.name.as_deref().is_some_and(super::parse::is_memory_tool)
+                        })
+                    {
+                        nested_by_call_id = true;
+                        break;
+                    }
+                }
+                if *is_nested_mem
+                    || nested_by_call_id
+                    || tool_name.as_deref().is_some_and(super::parse::is_memory_tool)
+                {
+                    suppress_tool_result_docs = true;
+                }
+            }
             SessionLineFact::UsageSummary {
                 requests,
                 tokens,
@@ -690,10 +753,14 @@ pub fn fold_session_lines_with_prices(
 
         turn_state.finish_line(seq, ts);
 
-        // Index non-assistant SearchDocs (Title, User, ToolResult)
+        // Index non-assistant SearchDocs (Title, User, ToolResult), suppressing any ToolResult
+        // classified as memory via prior `stream_tool_calls` correlation (`Astra P1-05`).
         if !in_dream && !matches!(sf, SessionLineFact::Assistant { .. }) {
             let doc_at = ts.unwrap_or(turn_state.last_at);
             for d in &line.doc_drafts {
+                if suppress_tool_result_docs && d.kind == SearchKind::ToolResult {
+                    continue;
+                }
                 push_search_doc(&mut search_docs, d, sid_u32, seq, doc_at);
             }
         }

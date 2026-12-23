@@ -1017,7 +1017,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
     let mut non_mem_tool_by_seq: HashMap<u32, HashMap<String, String>> = HashMap::new();
     for tc in &asm.tool_calls {
         let is_mem = tc.name.as_deref().is_some_and(is_memory_tool)
-            || asm.pin.memory_calls.contains(&tc.call_id);
+            || pika_core::redact::memory_calls_contains_id(&asm.pin.memory_calls, &tc.call_id);
         if !is_mem && let Some(cs) = tc.call_seq {
             non_mem_tool_by_seq
                 .entry(cs)
@@ -1312,7 +1312,7 @@ async fn build_trace_payload_dto<'a, M: ReadPinMeta, O: Objects>(
             continue;
         };
         let is_mem = tc.name.as_deref().is_some_and(is_memory_tool)
-            || pin.memory_calls.contains(&tc.call_id);
+            || pika_core::redact::memory_calls_contains_id(&pin.memory_calls, &tc.call_id);
         let summary = if is_mem {
             String::new()
         } else {

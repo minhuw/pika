@@ -824,7 +824,11 @@ pub fn do_acquire_read_pin<M: Meta>(
             segments: col.segments,
             inline_tail: col.inline_tail,
             tail_chunks: col.tail_chunks,
-            memory_calls: col.memory_calls.into_iter().collect(),
+            memory_calls: col
+                .memory_calls
+                .into_iter()
+                .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
+                .collect(),
         };
 
         Ok(Ok(ReadPinRpcResp {
@@ -1056,7 +1060,11 @@ pub fn do_session_read_plan<M: Meta>(
             segments: col.segments,
             inline_tail: col.inline_tail,
             tail_chunks: col.tail_chunks,
-            memory_calls: col.memory_calls.into_iter().collect(),
+            memory_calls: col
+                .memory_calls
+                .into_iter()
+                .map(|cid| pika_core::redact::truncate_tool_call_id(&cid).to_owned())
+                .collect(),
         };
 
         Ok(Ok(SessionReadPlanResp {
@@ -1196,7 +1204,9 @@ impl PaginatedPinMerger {
             self.pin.tail_chunks.push(tc);
         }
         for cid in page.memory_calls {
-            self.pin.memory_calls.insert(cid);
+            self.pin
+                .memory_calls
+                .insert(pika_core::redact::truncate_tool_call_id(&cid).to_owned());
         }
         for (idx, b64) in page.priced_chunks_b64 {
             self.priced_chunks

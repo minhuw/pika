@@ -46,23 +46,26 @@ pub(crate) mod wasm {
         CloudConvListRpcResp, CloudConvMetaRpcReq, CloudConvPatchRollbackRpcReq,
         CloudConvPatchRollbackRpcResp, CloudConvPatchRpcReq, CloudConvPatchRpcResp,
         CloudConvRepairBeginRpcReq, CloudConvRepairBeginRpcResp, CloudConvRepairCompleteRpcReq,
-        CloudConvRepairCompleteRpcResp, CloudConvSealRpcReq, CloudConvSealRpcResp,
-        CloudConvSyncPurgeDoneRpcReq, CloudConvSyncPurgeDoneRpcResp, CloudCronBackend,
-        CloudCronListPage, CloudDoRpcResult, CloudMaintBeginRpcReq, CloudMaintCommitRpcReq,
-        CloudMemoryReadRpcReq, CloudModelSourcesResp, CloudStage1CapabilityResp,
-        MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, build_cloud_models_response,
-        check_config_sync_upstream_result, delete_cloud_active_tenant_marker_guarded,
-        is_cloud_purge_confirmed, list_cloud_tenants_page, merge_cloud_conv_status,
-        normalize_direct_provider_models_list, normalize_magpie_models_list,
-        parse_cloud_memory_create_body, parse_conv_do_upstream_error,
-        parse_conv_status_active_context_tokens, register_cloud_tenant_markers,
-        run_cloud_reconcile_cron_step, should_rollback_config_sync_error,
+        CloudConvRepairCompleteRpcResp, CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp,
+        CloudConvSealRpcReq, CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq,
+        CloudConvSyncPurgeDoneRpcResp, CloudCronBackend, CloudCronListPage, CloudDoRpcResult,
+        CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
+        CloudModelSourcesResp, CloudStage1CapabilityResp, MAX_CLOUD_MODEL_PROBE_CONCURRENCY,
+        ReconcileAlarmResp, SealReconcileProbeOutcome, build_cloud_models_response,
+        check_config_sync_upstream_result, classify_conv_status_for_seal_reconcile,
+        delete_cloud_active_tenant_marker_guarded, is_cloud_purge_confirmed,
+        list_cloud_tenants_page, merge_cloud_conv_status, normalize_direct_provider_models_list,
+        normalize_magpie_models_list, parse_cloud_memory_create_body,
+        parse_conv_do_upstream_error, parse_conv_status_active_context_tokens,
+        register_cloud_tenant_markers, run_cloud_reconcile_cron_step,
+        should_rollback_config_sync_error,
     };
     use pika_backend::vault::CloudDirectProviderPlain;
     use pika_backend::{ApiError, DoRpcError};
     use pika_core::catalog::{
         CloudFreezeStatus, CloudLifecycleState, CloudMaintenanceBegin,
         CloudMaintenanceCommitOutcome, CloudPurgeResult, CloudRepairResult, CloudSealManifest,
+        CloudSealReconcileResult,
     };
     use pika_core::traits::Clock;
     use serde_json::{Value, json};
@@ -1096,6 +1099,9 @@ pub(crate) mod wasm {
                     if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
                         return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
                     }
+                    if access.conversation.seal_pending {
+                        return api_err_resp(ApiError::new(409, "conversation_seal_pending"), req_id);
+                    }
                     if access.conversation.lifecycle_state != CloudLifecycleState::Active {
                         return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
                     }
@@ -1297,23 +1303,26 @@ pub(crate) mod wasm {
                     return api_err_resp(api, req_id);
                 }
 
-                let access: CloudConvAccessRpcResp = match call_do_cloud_rpc(
+                // Astra P0-01: Atomically persist recoverable `seal_pending` protection in PikaDO
+                // BEFORE calling `ConversationDO POST /__internal/seal`. Fails closed (404 -> 503)
+                // on N-1 PikaDO lacking the route so seal NEVER runs without durable pre-intent.
+                let seal_begin: CloudConvSealBeginRpcResp = match call_do_cloud_rpc(
                     stub,
                     uid,
                     req_id,
-                    "/__internal/cloud-conv-get",
-                    &CloudConvAccessRpcReq {
+                    "/__internal/cloud-conv-seal-begin",
+                    &CloudConvSealBeginRpcReq {
                         id: conv_id.to_owned(),
                     },
                     64 * 1024,
                 )
                 .await
                 {
-                    Ok(a) => a,
+                    Ok(v) => v,
                     Err(api) => return api_err_resp(api, req_id),
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Initializing {
-                    return api_err_resp(ApiError::new(409, "conversation_initializing"), req_id);
+                if let CloudConvSealBeginRpcResp::AlreadySealed { sealed } = seal_begin {
+                    return json_resp(200, req_id, Vec::new(), &sealed);
                 }
 
                 let (st, bytes) = match call_pika_conv_json(
@@ -1514,7 +1523,14 @@ pub(crate) mod wasm {
                     Err(api) => return api_err_resp(api, req_id),
                 };
                 match access.conversation.lifecycle_state {
-                    CloudLifecycleState::Active => {}
+                    CloudLifecycleState::Active => {
+                        if access.conversation.seal_pending {
+                            return api_err_resp(
+                                ApiError::new(409, "conversation_seal_pending"),
+                                req_id,
+                            );
+                        }
+                    }
                     CloudLifecycleState::Sealed => {
                         return api_err_resp(ApiError::new(409, "conversation_sealed"), req_id);
                     }
@@ -1574,6 +1590,12 @@ pub(crate) mod wasm {
                 };
                 match access.conversation.lifecycle_state {
                     CloudLifecycleState::Active => {
+                        if access.conversation.seal_pending {
+                            return api_err_resp(
+                                ApiError::new(409, "conversation_seal_pending"),
+                                req_id,
+                            );
+                        }
                         if cfg.cloud_conv_drain_mode && matches!(cmd_type, "compact" | "continue") {
                             return api_err_resp(
                                 ApiError::new(409, "cloud_conv_drain_mode").with_message(
@@ -2065,9 +2087,18 @@ pub(crate) mod wasm {
                         )?));
                     }
                 };
-                if access.conversation.lifecycle_state == CloudLifecycleState::Sealed {
+                if access.conversation.lifecycle_state == CloudLifecycleState::Sealed
+                    || access.conversation.seal_pending
+                {
                     return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                        ApiError::new(409, "conversation_sealed"),
+                        ApiError::new(
+                            409,
+                            if access.conversation.seal_pending {
+                                "conversation_seal_pending"
+                            } else {
+                                "conversation_sealed"
+                            },
+                        ),
                         req_id,
                     )?));
                 }
@@ -2448,9 +2479,117 @@ pub(crate) mod wasm {
                 .await
         };
 
+        let seal_reconcile_results: Vec<CloudSealReconcileResult> = if !conv_available {
+            begin
+                .seal_reconciles
+                .into_iter()
+                .map(|s| CloudSealReconcileResult::SkippedDisabled {
+                    conversation_id: s.conversation_id,
+                    generation: s.generation,
+                })
+                .collect()
+        } else {
+            stream::iter(begin.seal_reconciles)
+                .map(|s| async move {
+                    let status_res = call_pika_conv_json(
+                        env,
+                        cfg_ref,
+                        uid,
+                        &s.conversation_id,
+                        "GET",
+                        "/status",
+                        "",
+                        req_id,
+                        None,
+                        Some(CLOUD_MAINT_CALL_TIMEOUT),
+                        64 * 1024,
+                    )
+                    .await;
+                    let probe = match status_res {
+                        Ok((st, ref bytes)) => classify_conv_status_for_seal_reconcile(
+                            &s.conversation_id,
+                            Ok((st, bytes.as_slice())),
+                        ),
+                        Err(api) => {
+                            classify_conv_status_for_seal_reconcile(&s.conversation_id, Err(api))
+                        }
+                    };
+                    match probe {
+                        SealReconcileProbeOutcome::ConfirmedSealed(manifest) => {
+                            CloudSealReconcileResult::ConfirmedSealed {
+                                conversation_id: s.conversation_id,
+                                manifest,
+                            }
+                        }
+                        SealReconcileProbeOutcome::NeedsSealFallback => {
+                            match call_pika_conv_json(
+                                env,
+                                cfg_ref,
+                                uid,
+                                &s.conversation_id,
+                                "POST",
+                                "/__internal/seal",
+                                "",
+                                req_id,
+                                Some(&json!({})),
+                                Some(CLOUD_MAINT_CALL_TIMEOUT),
+                                64 * 1024,
+                            )
+                            .await
+                            {
+                                Ok((st, bytes)) if (200..300).contains(&st) => {
+                                    match serde_json::from_slice::<CloudSealManifest>(&bytes) {
+                                        Ok(manifest) => CloudSealReconcileResult::ConfirmedSealed {
+                                            conversation_id: s.conversation_id,
+                                            manifest,
+                                        },
+                                        Err(_) => CloudSealReconcileResult::Failed {
+                                            conversation_id: s.conversation_id,
+                                            generation: s.generation,
+                                            error: "invalid seal manifest during reconcile"
+                                                .to_owned(),
+                                        },
+                                    }
+                                }
+                                Ok((st, bytes)) => CloudSealReconcileResult::Failed {
+                                    conversation_id: s.conversation_id,
+                                    generation: s.generation,
+                                    error: format!(
+                                        "seal fallback HTTP {st}: {}",
+                                        String::from_utf8_lossy(&bytes)
+                                    ),
+                                },
+                                Err(api) => CloudSealReconcileResult::Failed {
+                                    conversation_id: s.conversation_id,
+                                    generation: s.generation,
+                                    error: format!("{}: {}", api.code, api.message),
+                                },
+                            }
+                        }
+                        SealReconcileProbeOutcome::ConfirmedNotSealed => {
+                            CloudSealReconcileResult::ConfirmedNotSealed {
+                                conversation_id: s.conversation_id,
+                                generation: s.generation,
+                            }
+                        }
+                        SealReconcileProbeOutcome::Ambiguous(error) => {
+                            CloudSealReconcileResult::Failed {
+                                conversation_id: s.conversation_id,
+                                generation: s.generation,
+                                error,
+                            }
+                        }
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await
+        };
+
         let commit_req = CloudMaintCommitRpcReq {
             repairs: repair_results,
             purges: purge_results,
+            seal_reconciles: seal_reconcile_results,
         };
         let Ok(outcome) = call_do_cloud_rpc::<_, CloudMaintenanceCommitOutcome>(
             stub,

@@ -1780,7 +1780,14 @@ pub fn commit_batch_for_caller(
                         conv.id
                     )));
                 }
-                CloudLifecycleState::Initializing | CloudLifecycleState::Active => {}
+                CloudLifecycleState::Initializing | CloudLifecycleState::Active => {
+                    if catalog::is_cloud_seal_pending(tx, &conv.id)? {
+                        return Err(CoreError::ConversationSealed(format!(
+                            "cloud conversation {} has a pending seal",
+                            conv.id
+                        )));
+                    }
+                }
             }
             if conv.session_id != cloud.session_id || conv.archive_epoch != cloud.archive_epoch {
                 return Err(CoreError::StaleArchiveEpoch(format!(

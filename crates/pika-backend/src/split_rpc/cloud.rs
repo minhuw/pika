@@ -5,13 +5,14 @@
 //! `EdgeWorker` translates to `503 cloud_conv_disabled`).
 
 use pika_core::catalog::{
-    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome, CLOUD_INIT_DEADLINE_MS,
-    CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState,
-    CloudConversationRow, CloudConversationStatus, CloudDataAccessMode, CloudDisabledDeferOutcome,
-    CloudFreezeStatus, CloudLifecycleState, CloudListCursor, CloudListOptions, CloudListOrder,
-    CloudMaintenanceBegin, CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback,
-    CloudMetaUpdateOutcome, CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState,
-    CloudSealManifest, CreateCloudConversationOutcome, CreateCloudConversationParams,
+    self, ActivateCloudConversationOutcome, BeginArchiveRepairOutcome,
+    BeginSealCloudConversationOutcome, CLOUD_INIT_DEADLINE_MS, CLOUD_MEMORY_MAX_SAVES_PER_HOUR,
+    CLOUD_MEMORY_RATE_WINDOW_MS, CloudArchiveState, CloudConversationRow, CloudConversationStatus,
+    CloudDataAccessMode, CloudDisabledDeferOutcome, CloudFreezeStatus, CloudLifecycleState,
+    CloudListCursor, CloudListOptions, CloudListOrder, CloudMaintenanceBegin,
+    CloudMaintenanceCommitOutcome, CloudMemorySaveRow, CloudMetaCallback, CloudMetaUpdateOutcome,
+    CloudNameSource, CloudPurgeResult, CloudRepairResult, CloudRepairState, CloudSealManifest,
+    CloudSealReconcileResult, CreateCloudConversationOutcome, CreateCloudConversationParams,
     DeleteCloudConversationOutcome, ExpectedSealedCondition, LatchDataAccessOutcome,
     MAX_CLOUD_ARCHIVAL_NOTES, NormalizeToolsModeError, PatchCloudConversation,
     PatchCloudConversationOutcome, SealCloudConversationOutcome, StoredCloudModelMetaHints,
@@ -147,7 +148,13 @@ pub fn merge_cloud_conv_status(detail: &mut Value, status_val: &Value) {
     {
         dst.insert("lastError".to_owned(), last_err.clone());
     }
-    for key in ["usage", "contextUsage", "pendingInboxCount"] {
+    for key in [
+        "usage",
+        "contextUsage",
+        "pendingInboxCount",
+        "activeContextTokens",
+        "activeContextBytes",
+    ] {
         if let Some(v) = src.get(key) {
             dst.insert(key.to_owned(), v.clone());
         }
@@ -190,9 +197,29 @@ pub fn resolve_cloud_maint_defer_alarm(
     Err((recovery, detail))
 }
 
-/// Extracts `contextUsage.tokens` from `ConversationDO GET /status` on model/provider `PATCH`,
-/// strictly failing closed with `503 cloud_conv_status_unavailable` if `/status` errors, returns
-/// non-2xx, or omits `contextUsage.tokens` (`P1-02` Bug 1a).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvStatusContextUsage {
+    #[serde(default)]
+    tokens: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvStatusContextSnapshot {
+    #[serde(default)]
+    active_context_tokens: Option<u64>,
+    #[serde(default)]
+    active_context_bytes: Option<u64>,
+    #[serde(default)]
+    context_usage: Option<ConvStatusContextUsage>,
+}
+
+/// Extracts active context tokens from `ConversationDO GET /status` on model/provider/hint `PATCH`,
+/// preferring `activeContextTokens` (`Opus P1-2`, image-aware `ceil(textBytes / 3) + images * 1600`),
+/// falling back to `contextUsage.tokens` or `activeContextBytes.div_ceil(3)` for `N/N-1`
+/// compatibility, and strictly failing closed with `503 cloud_conv_status_unavailable` if `/status`
+/// errors, returns non-2xx, or omits all token/byte metrics (`P1-02` Bug 1a).
 pub fn parse_conv_status_active_context_tokens(
     res: Result<(u16, &[u8]), ApiError>,
 ) -> Result<u64, ApiError> {
@@ -219,17 +246,94 @@ pub fn parse_conv_status_active_context_tokens(
             "ConversationDO /status returned HTTP {st}; refusing model switch without context usage"
         )));
     }
-    let val: Value = serde_json::from_slice(bytes)
+    let snap: ConvStatusContextSnapshot = serde_json::from_slice(bytes)
         .map_err(|_| unavailable("ConversationDO /status returned invalid JSON".to_owned()))?;
-    val.get("contextUsage")
-        .and_then(|cu| cu.get("tokens"))
-        .and_then(Value::as_u64)
+    snap.active_context_tokens
+        .or_else(|| snap.context_usage.and_then(|cu| cu.tokens))
+        .or_else(|| snap.active_context_bytes.map(|b| b.div_ceil(3)))
         .ok_or_else(|| {
             unavailable(
-                "ConversationDO /status omitted contextUsage.tokens; refusing model switch"
+                "ConversationDO /status omitted activeContextTokens, contextUsage.tokens, and activeContextBytes; refusing model switch"
                     .to_owned(),
             )
         })
+}
+
+/// Result of inspecting `ConversationDO GET /status` during `CloudMaintenance` reconciliation of a
+/// `seal_pending` intent (`Astra P0-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SealReconcileProbeOutcome {
+    /// `ConversationDO` authoritatively reported `sealed: true` with a complete valid manifest.
+    ConfirmedSealed(CloudSealManifest),
+    /// `ConversationDO` reported `sealed: true` without all 4 manifest fields; caller should invoke
+    /// idempotent `POST /__internal/seal` to retrieve the full manifest.
+    NeedsSealFallback,
+    /// `ConversationDO` authoritatively reported `sealed: false` for the matching conversation.
+    ConfirmedNotSealed,
+    /// Probe failed, returned non-2xx, mismatched `conversationId`, or omitted `sealed` boolean.
+    Ambiguous(String),
+}
+
+/// Classifies `ConversationDO GET /status` strictly fail-closed when reconciling `seal_pending`
+/// (`Astra P0-01`): ONLY an explicit `2xx` JSON response with matching `conversationId` and
+/// `"sealed": false` permits rolling back `seal_pending`!
+pub fn classify_conv_status_for_seal_reconcile(
+    expected_conv_id: &str,
+    res: Result<(u16, &[u8]), ApiError>,
+) -> SealReconcileProbeOutcome {
+    let (st, bytes) = match res {
+        Ok(pair) => pair,
+        Err(api) => {
+            return SealReconcileProbeOutcome::Ambiguous(format!("{}: {}", api.code, api.message));
+        }
+    };
+    if !(200..300).contains(&st) {
+        return SealReconcileProbeOutcome::Ambiguous(format!(
+            "ConversationDO /status returned HTTP {st}"
+        ));
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return SealReconcileProbeOutcome::Ambiguous(
+            "ConversationDO /status returned invalid JSON".to_owned(),
+        );
+    };
+    let Some(obj) = val.as_object() else {
+        return SealReconcileProbeOutcome::Ambiguous(
+            "ConversationDO /status returned non-object JSON".to_owned(),
+        );
+    };
+    if obj.get("conversationId").and_then(Value::as_str) != Some(expected_conv_id) {
+        return SealReconcileProbeOutcome::Ambiguous(
+            "ConversationDO /status conversationId mismatch".to_owned(),
+        );
+    }
+    match obj.get("sealed").and_then(Value::as_bool) {
+        Some(true) => {
+            let entry_id = obj.get("sealedEntryId").and_then(Value::as_i64);
+            let entry_count = obj.get("sealedEntryCount").and_then(Value::as_i64);
+            let inbox_count = obj.get("sealedInboxCount").and_then(Value::as_i64);
+            let sha256 = obj
+                .get("sealedSha256")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (entry_id, entry_count, inbox_count, sha256) {
+                (Some(eid), Some(ec), Some(ic), Some(sha)) if eid >= 0 && ec >= 0 && ic >= 0 => {
+                    SealReconcileProbeOutcome::ConfirmedSealed(CloudSealManifest {
+                        sealed_entry_id: eid,
+                        sealed_entry_count: ec,
+                        sealed_inbox_count: ic,
+                        sealed_sha256: sha.to_owned(),
+                    })
+                }
+                _ => SealReconcileProbeOutcome::NeedsSealFallback,
+            }
+        }
+        Some(false) => SealReconcileProbeOutcome::ConfirmedNotSealed,
+        None => SealReconcileProbeOutcome::Ambiguous(
+            "ConversationDO /status omitted sealed boolean".to_owned(),
+        ),
+    }
 }
 
 // ============================================================================
@@ -543,6 +647,8 @@ pub fn validate_idempotency_key(raw: Option<&str>) -> Result<Option<String>, Clo
 pub struct CloudConversationSummary {
     pub id: String,
     pub lifecycle_state: CloudLifecycleState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seal_pending: bool,
     pub config_revision: i64,
     pub archive_epoch: i64,
     pub repair_state: CloudRepairState,
@@ -579,6 +685,7 @@ impl CloudConversationSummary {
         Self {
             id: row.id.clone(),
             lifecycle_state: row.lifecycle_state,
+            seal_pending: false,
             config_revision: row.config_revision,
             archive_epoch: row.archive_epoch,
             repair_state: row.repair_state,
@@ -605,6 +712,11 @@ impl CloudConversationSummary {
             updated_at: row.updated_at,
             last_turn_at: row.last_turn_at,
         }
+    }
+
+    pub fn with_seal_pending(mut self, seal_pending: bool) -> Self {
+        self.seal_pending = seal_pending;
+        self
     }
 }
 
@@ -1640,15 +1752,15 @@ pub fn do_cloud_conv_get<M: Meta>(
     let lookup = meta.read(|r| {
         let rt = r.tagged(QueryTag::TraceMeta);
         let row = catalog::get_cloud_conversation(&rt, &req.id)?;
-        let del = if row.is_none() {
-            catalog::get_deleted_cloud_conversation(&rt, &req.id)?
+        let (del, seal_pending) = if row.is_some() {
+            (None, catalog::is_cloud_seal_pending(&rt, &req.id)?)
         } else {
-            None
+            (catalog::get_deleted_cloud_conversation(&rt, &req.id)?, false)
         };
-        Ok((row, del))
+        Ok((row, del, seal_pending))
     });
     match lookup {
-        Ok((Some(row), _)) => {
+        Ok((Some(row), _, seal_pending)) => {
             if row.lifecycle_state == CloudLifecycleState::Deleting {
                 return CloudDoRpcResult::err(
                     CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
@@ -1659,16 +1771,17 @@ pub fn do_cloud_conv_get<M: Meta>(
             }
             CloudDoRpcResult::ok(CloudConvAccessRpcResp {
                 init_nonce: row.init_nonce.clone(),
-                conversation: CloudConversationSummary::from_row(&row),
+                conversation: CloudConversationSummary::from_row(&row)
+                    .with_seal_pending(seal_pending),
             })
         }
-        Ok((None, Some(del))) => CloudDoRpcResult::err(
+        Ok((None, Some(del), _)) => CloudDoRpcResult::err(
             CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
                 "conversationId": del.conversation_id,
                 "initNonce": del.init_nonce,
             })),
         ),
-        Ok((None, None)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
+        Ok((None, None, _)) => CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found")),
         Err(e) => CloudDoRpcResult::err(
             CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
         ),
@@ -1749,9 +1862,11 @@ pub fn do_cloud_conv_list<M: Meta>(
         limit: req.limit.clamp(1, catalog::MAX_CLOUD_LIST_LIMIT),
         cursor,
     };
-    let page = match meta.read(|r| {
+    let (page, seal_pending_ids) = match meta.read(|r| {
         let rt = r.tagged(QueryTag::TraceMeta);
-        catalog::list_cloud_conversations(&rt, &opts)
+        let page = catalog::list_cloud_conversations(&rt, &opts)?;
+        let seal_pending_ids = catalog::list_cloud_seal_pending_ids(&rt)?;
+        Ok((page, seal_pending_ids))
     }) {
         Ok(p) => p,
         Err(e) => {
@@ -1769,7 +1884,8 @@ pub fn do_cloud_conv_list<M: Meta>(
     let mut running_bytes = r#"{"items":[]}"#.len();
 
     for row in &page.items {
-        let summary = CloudConversationSummary::from_row(row);
+        let summary = CloudConversationSummary::from_row(row)
+            .with_seal_pending(seal_pending_ids.contains(&row.id));
         let item_len = json_serialized_len(&summary);
         let sep = usize::from(!out_items.is_empty());
         if !out_items.is_empty()
@@ -1917,10 +2033,27 @@ pub struct CloudConvRollbackSnapshot {
     pub name: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_source: Option<CloudNameSource>,
+    /// Value of `name` committed by the failing PATCH, used for per-field CAS so rollback NEVER
+    /// clobbers a concurrent metadata PATCH (`Astra P1-01`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub committed_name: Option<Option<String>>,
+    /// Value of `name_source` committed by the failing PATCH (`Astra P1-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_name_source: Option<CloudNameSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    /// Value of `pinned` committed by the failing PATCH (`Astra P1-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_pinned: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// Value of `archived` committed by the failing PATCH (`Astra P1-01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2075,6 +2208,10 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 409,
                 "conversation_initializing",
             )));
+        }
+        if catalog::is_cloud_seal_pending(&t, &req.id)? {
+            return Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")
+                .with_message("conversation has a pending seal; configuration cannot be modified")));
         }
 
         // Normalize effective provider (`None`/empty -> `"magpie"`) and validate routability
@@ -2262,22 +2399,34 @@ pub fn do_cloud_conv_patch<M: Meta>(
                     "tools": CloudToolsConfig::parse_json(&row.tools_json),
                     "modelMeta": model_meta,
                 });
-                let previous_config = Some(CloudConvRollbackSnapshot {
-                    expected_config_revision: row.config_revision,
-                    committed_data_access_mode: row.data_access_mode,
-                    name: Some(cur.name),
-                    name_source: Some(cur.name_source),
-                    pinned: Some(cur.pinned),
-                    archived: Some(cur.archived),
-                    provider: cur.provider,
-                    model: cur.model,
-                    thinking: cur.thinking,
-                    service_tier: cur.service_tier,
-                    language: cur.language,
-                    tools_json: cur.tools_json,
-                    data_access_mode: cur.data_access_mode,
-                    model_meta_hints: cur_hints,
-                });
+                let previous_config = if needs_config_sync {
+                    let name_changed = patch.name.is_some()
+                        && (cur.name != row.name || cur.name_source != row.name_source);
+                    let pinned_changed = patch.pinned.is_some() && cur.pinned != row.pinned;
+                    let archived_changed = patch.archived.is_some() && cur.archived != row.archived;
+                    Some(CloudConvRollbackSnapshot {
+                        expected_config_revision: row.config_revision,
+                        committed_data_access_mode: row.data_access_mode,
+                        name: name_changed.then_some(cur.name),
+                        name_source: name_changed.then_some(cur.name_source),
+                        committed_name: name_changed.then_some(row.name.clone()),
+                        committed_name_source: name_changed.then_some(row.name_source),
+                        pinned: pinned_changed.then_some(cur.pinned),
+                        committed_pinned: pinned_changed.then_some(row.pinned),
+                        archived: archived_changed.then_some(cur.archived),
+                        committed_archived: archived_changed.then_some(row.archived),
+                        provider: cur.provider,
+                        model: cur.model,
+                        thinking: cur.thinking,
+                        service_tier: cur.service_tier,
+                        language: cur.language,
+                        tools_json: cur.tools_json,
+                        data_access_mode: cur.data_access_mode,
+                        model_meta_hints: cur_hints,
+                    })
+                } else {
+                    None
+                };
                 Ok(Ok(CloudConvPatchRpcResp {
                     conversation: CloudConversationSummary::from_row(&row),
                     config_sync,
@@ -2298,6 +2447,10 @@ pub fn do_cloud_conv_patch<M: Meta>(
                 })))),
             PatchCloudConversationOutcome::Sealed => {
                 Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
+            }
+            PatchCloudConversationOutcome::SealPending => {
+                Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")
+                    .with_message("conversation has a pending seal; configuration cannot be modified")))
             }
             PatchCloudConversationOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
                 409,
@@ -2369,6 +2522,7 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
         };
         if cur.lifecycle_state != CloudLifecycleState::Active
             || cur.config_revision != snap.expected_config_revision
+            || catalog::is_cloud_seal_pending(&t, &req.id)?
         {
             return Ok(None);
         }
@@ -2386,38 +2540,64 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
             restored_tools.mcp = false;
         }
         let restored_tools_json = restored_tools.to_json_string();
-        let restored_name = snap
-            .name
-            .as_ref()
-            .map_or(cur.name.as_deref(), |opt| opt.as_deref());
-        let restored_name_source = snap.name_source.unwrap_or(cur.name_source);
-        let restored_pinned = snap.pinned.unwrap_or(cur.pinned);
-        let restored_archived = snap.archived.unwrap_or(cur.archived);
+        // Astra P1-01: Per-field CAS for metadata columns (`name`, `name_source`, `pinned`,
+        // `archived`): NEVER overwrite a metadata column unless the failing PATCH actually changed
+        // it AND the row still holds the exact value written by that PATCH (preserving concurrent
+        // metadata PATCHes & auto-name updates even though they do not bump `config_revision`).
+        let (has_name_cas, written_name, written_name_source, prev_name, prev_name_source) =
+            match (
+                &snap.name,
+                snap.name_source,
+                &snap.committed_name,
+                snap.committed_name_source,
+            ) {
+                (Some(pn), Some(pns), Some(wn), Some(wns)) => {
+                    (1i64, wn.as_deref(), wns.as_str(), pn.as_deref(), pns.as_str())
+                }
+                _ => (0i64, None, "", None, ""),
+            };
+        let (has_pinned_cas, written_pinned, prev_pinned) =
+            match (snap.pinned, snap.committed_pinned) {
+                (Some(pp), Some(wp)) => (1i64, wp, pp),
+                _ => (0i64, false, false),
+            };
+        let (has_archived_cas, written_archived, prev_archived) =
+            match (snap.archived, snap.committed_archived) {
+                (Some(pa), Some(wa)) => (1i64, wa, pa),
+                _ => (0i64, false, false),
+            };
         let next_rev = cur.config_revision.saturating_add(1);
         let changed = t.execute(
             "UPDATE cloud_conversations \
              SET config_revision = ?2, \
                  data_access_mode = ?3, \
-                 name = ?4, \
-                 name_source = ?5, \
-                 pinned = ?6, \
-                 archived = ?7, \
-                 provider = ?8, \
-                 model = ?9, \
-                 thinking = ?10, \
-                 service_tier = ?11, \
-                 language = ?12, \
-                 tools_json = ?13, \
-                 updated_at = ?14 \
-             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?15",
+                 name = CASE WHEN ?4 = 1 AND name IS ?5 AND name_source = ?6 THEN ?7 ELSE name END, \
+                 name_source = CASE WHEN ?4 = 1 AND name IS ?5 AND name_source = ?6 THEN ?8 ELSE name_source END, \
+                 pinned = CASE WHEN ?9 = 1 AND pinned = ?10 THEN ?11 ELSE pinned END, \
+                 archived = CASE WHEN ?12 = 1 AND archived = ?13 THEN ?14 ELSE archived END, \
+                 provider = ?15, \
+                 model = ?16, \
+                 thinking = ?17, \
+                 service_tier = ?18, \
+                 language = ?19, \
+                 tools_json = ?20, \
+                 updated_at = ?21 \
+             WHERE id = ?1 AND lifecycle_state = 'active' AND config_revision = ?22",
             sql_params!(
                 &req.id,
                 next_rev,
                 restored_mode.as_str(),
-                restored_name,
-                restored_name_source.as_str(),
-                restored_pinned,
-                restored_archived,
+                has_name_cas,
+                written_name,
+                written_name_source,
+                prev_name,
+                prev_name_source,
+                has_pinned_cas,
+                written_pinned,
+                prev_pinned,
+                has_archived_cas,
+                written_archived,
+                prev_archived,
                 snap.provider.as_deref(),
                 snap.model.as_deref(),
                 snap.thinking.as_deref(),
@@ -2482,8 +2662,88 @@ pub fn do_cloud_conv_patch_rollback<M: Meta>(
 }
 
 // ============================================================================
-// 5. Seal (`active -> sealed`) RPC
+// 5. Pre-Intent Seal Begin & Irreversible Seal (`active -> sealed`) RPCs
 // ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConvSealBeginRpcReq {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CloudConvSealBeginRpcResp {
+    Pending {
+        conversation_id: String,
+        generation: u64,
+        next_reconcile_at: i64,
+    },
+    AlreadySealed {
+        sealed: CloudConvSealRpcResp,
+    },
+}
+
+/// Atomically persists the recoverable `seal_pending` protection intent in `PikaDO` BEFORE
+/// `EdgeWorker` calls `ConversationDO POST /__internal/seal` (`Astra P0-01`).
+pub fn do_cloud_conv_seal_begin<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    req: &CloudConvSealBeginRpcReq,
+) -> CloudDoRpcResult<CloudConvSealBeginRpcResp> {
+    if !validate_conversation_id(&req.id) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
+    }
+    let now_ms = clock.now_ms();
+    let outcome = match meta.tx(|tx| {
+        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+        catalog::begin_cloud_seal_tx(&mut t, &req.id, now_ms)
+    }) {
+        Ok(o) => o,
+        Err(e) => {
+            return CloudDoRpcResult::err(
+                CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+            );
+        }
+    };
+
+    match outcome {
+        BeginSealCloudConversationOutcome::Pending { entry, .. } => {
+            CloudDoRpcResult::ok(CloudConvSealBeginRpcResp::Pending {
+                conversation_id: entry.conversation_id,
+                generation: entry.generation,
+                next_reconcile_at: entry.next_reconcile_at,
+            })
+        }
+        BeginSealCloudConversationOutcome::AlreadySealed(row) => {
+            CloudDoRpcResult::ok(CloudConvSealBeginRpcResp::AlreadySealed {
+                sealed: CloudConvSealRpcResp {
+                    id: row.id,
+                    lifecycle_state: CloudLifecycleState::Sealed,
+                    sealed_entry_id: row.sealed_entry_id.unwrap_or(0),
+                    sealed_entry_count: row.sealed_entry_count.unwrap_or(0),
+                    sealed_inbox_count: row.sealed_inbox_count.unwrap_or(0),
+                    sealed_sha256: row.sealed_sha256.unwrap_or_default(),
+                },
+            })
+        }
+        BeginSealCloudConversationOutcome::InvalidLifecycle(_) => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
+        }
+        BeginSealCloudConversationOutcome::Deleted {
+            conversation_id,
+            init_nonce,
+        } => CloudDoRpcResult::err(
+            CloudDoRpcError::new(410, "conversation_deleted").with_details(json!({
+                "conversationId": conversation_id,
+                "initNonce": init_nonce,
+            })),
+        ),
+        BeginSealCloudConversationOutcome::NotFound => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(404, "not_found"))
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2632,6 +2892,10 @@ pub fn do_cloud_conv_repair_begin<M: Meta>(
         }
         BeginArchiveRepairOutcome::Sealed => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_sealed"))
+        }
+        BeginArchiveRepairOutcome::SealPending => {
+            CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_seal_pending")
+                .with_message("conversation has a pending seal; archive repair is blocked"))
         }
         BeginArchiveRepairOutcome::InvalidLifecycle(_) => {
             CloudDoRpcResult::err(CloudDoRpcError::new(409, "conversation_initializing"))
@@ -2803,6 +3067,11 @@ pub fn do_cloud_conv_delete<M: Meta>(
                 followup_alarm_ms: None,
             })
         }
+        DeleteCloudConversationOutcome::SealPending => CloudDoRpcResult::err(
+            CloudDoRpcError::new(409, "conversation_seal_pending").with_message(
+                "conversation has a pending seal; complete seal registration and retry delete with verified expectedSealedEntryId and expectedSealedSha256",
+            ),
+        ),
         DeleteCloudConversationOutcome::SealedConditionMismatch => CloudDoRpcResult::err(
             CloudDoRpcError::new(409, "sealed_condition_mismatch").with_message(
                 "sealed or drain-mode delete requires matching expectedSealedEntryId and expectedSealedSha256",
@@ -2848,6 +3117,7 @@ pub fn do_cloud_conv_sync_purge_done<M: Meta>(
                 sql_params!(&req.id),
             )?;
             catalog::delete_cloud_model_meta_hints(&mut t, &req.id)?;
+            catalog::delete_cloud_seal_pending(&mut t, &req.id)?;
         }
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&t)?;
         Ok(CloudConvSyncPurgeDoneRpcResp {
@@ -2941,21 +3211,32 @@ pub fn do_cloud_conv_config<M: Meta>(
     let needs_magpie_for_web =
         tools.web && row.data_access_mode != CloudDataAccessMode::PrivateMemory;
     let magpie_cloud = if is_magpie || needs_magpie_for_web {
-        resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid).ok()
+        match resolve_magpie_cloud_credentials(meta, worker_cfg, &req.uid) {
+            Ok(creds) => Some(creds),
+            Err(err) if err.code == "magpie_cloud_unconfigured" => None,
+            Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+        }
     } else {
         None
     };
     let direct_providers = if is_magpie {
         Vec::new()
     } else {
-        resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, Some(&effective_provider))
-            .unwrap_or_default()
+        match resolve_cloud_direct_providers(meta, worker_cfg, &req.uid, Some(&effective_provider))
+        {
+            Ok(list) => list,
+            Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+        }
     };
-    let remote_mcp_records = if tools.mcp && row.data_access_mode != CloudDataAccessMode::PrivateMemory {
-        resolve_cloud_mcp_servers(meta, worker_cfg, &req.uid).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let remote_mcp_records =
+        if tools.mcp && row.data_access_mode != CloudDataAccessMode::PrivateMemory {
+            match resolve_cloud_mcp_servers(meta, worker_cfg, &req.uid) {
+                Ok(list) => list,
+                Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+            }
+        } else {
+            Vec::new()
+        };
 
     let model_meta = resolve_cloud_model_meta_with_hints(
         Some(effective_provider.as_str()),
@@ -3168,6 +3449,9 @@ pub fn do_cloud_conv_memory_read<M: Meta>(
             LatchDataAccessOutcome::Sealed => {
                 Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")))
             }
+            LatchDataAccessOutcome::SealPending => {
+                Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")))
+            }
             LatchDataAccessOutcome::NotActive(_) => Ok(Err(CloudDoRpcError::new(
                 409,
                 "conversation_initializing",
@@ -3330,6 +3614,9 @@ pub fn do_cloud_conv_memory_create<M: Meta>(
             LatchDataAccessOutcome::Sealed => {
                 return Ok(Err(CloudDoRpcError::new(409, "conversation_sealed")));
             }
+            LatchDataAccessOutcome::SealPending => {
+                return Ok(Err(CloudDoRpcError::new(409, "conversation_seal_pending")));
+            }
             LatchDataAccessOutcome::NotActive(_) => {
                 return Ok(Err(CloudDoRpcError::new(
                     409,
@@ -3455,13 +3742,15 @@ pub fn do_cloud_maint_begin<M: Meta>(
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudMaintCommitRpcReq {
     #[serde(default)]
     pub repairs: Vec<CloudRepairResult>,
     #[serde(default)]
     pub purges: Vec<CloudPurgeResult>,
+    #[serde(default)]
+    pub seal_reconciles: Vec<CloudSealReconcileResult>,
 }
 
 pub fn do_cloud_maint_commit<M: Meta>(
@@ -3472,8 +3761,13 @@ pub fn do_cloud_maint_commit<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::GcSweep);
-        let outcome =
-            catalog::cloud_maintenance_commit_tx(&mut t, &req.repairs, &req.purges, now_ms)?;
+        let outcome = catalog::cloud_maintenance_commit_tx(
+            &mut t,
+            &req.repairs,
+            &req.purges,
+            &req.seal_reconciles,
+            now_ms,
+        )?;
         for conv_id in &outcome.alert_purge_conversation_ids {
             let _ = insert_telemetry_anomaly(
                 &mut t,
@@ -3617,8 +3911,9 @@ pub struct ReconcileAlarmResp {
     pub tenant_cloud_empty: bool,
 }
 
-/// Inspects pending cloud maintenance work for the 15-min Cron `/__internal/reconcile-alarm`
-/// sweep (`RFC-010` §4.1.3 item 7).
+/// Inspects pending cloud maintenance AND cloud-related GC (`cloud_idempotency_keys`,
+/// `retired_objects`, `object_intents`) work for the 15-min Cron `/__internal/reconcile-alarm`
+/// sweep (`RFC-010` §4.1.3 item 7, `Astra P2-04`).
 pub fn do_reconcile_alarm_inspect<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
@@ -3626,12 +3921,16 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
     let now_ms = clock.now_ms();
     let res = meta.read(|r| {
         let rt = r.tagged(QueryTag::GcSweep);
-        let deadlines = catalog::inspect_cloud_maintenance_deadlines(&rt, now_ms)?;
+        let maint_deadlines = catalog::inspect_cloud_maintenance_deadlines(&rt, now_ms)?;
+        let gc_deadlines = catalog::inspect_cloud_gc_deadlines(&rt, now_ms)?;
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&rt)?;
-        let next_alarm_ms = if deadlines.has_due {
+        let next_alarm_ms = if maint_deadlines.has_due || gc_deadlines.has_due {
             Some(now_ms.saturating_add(1_000))
         } else {
-            deadlines.next_future_ms
+            [maint_deadlines.next_future_ms, gc_deadlines.next_future_ms]
+                .into_iter()
+                .flatten()
+                .min()
         };
         Ok(ReconcileAlarmResp {
             alarm_armed: next_alarm_ms.is_some(),

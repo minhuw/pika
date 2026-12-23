@@ -1079,14 +1079,69 @@ async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintena
                 conversation_id: conv_id.clone(),
                 claim_token,
             }],
+            seal_reconciles: vec![],
         },
     )
     .into_result()
     .unwrap();
     assert_eq!(maint_commit.purges_completed, 1);
-    assert!(maint_commit.tenant_cloud_empty);
+    // Astra P2-04: Unexpired `cloud_idempotency_keys` ("idem-1") keeps tenant discoverable to
+    // 15-min Cron & arms followup alarm until `SweepGc` clears all remaining cloud GC rows!
+    assert!(!maint_commit.tenant_cloud_empty);
+    assert!(maint_commit.followup_alarm_ms.is_some());
 
-    // Cron reconcile confirms tenant is empty and no alarm needed
+    let rec_pending_gc = do_reconcile_alarm_inspect(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert!(!rec_pending_gc.tenant_cloud_empty);
+    assert!(rec_pending_gc.alarm_armed);
+
+    // Advance past 24h idempotency & retired-object grace TTL, run `SweepGc` to drain BOTH
+    // expired idempotency keys AND withdrawn archive retired objects, then verify Cron sees empty!
+    h.clock.advance(catalog::CLOUD_IDEMPOTENCY_TTL_MS + 1_000);
+    let sweep_msg = pika_backend::jobs::JobMessage::SweepGc {
+        uid: DEFAULT_UID.to_owned(),
+        req_id: None,
+    };
+    let JobBeginRpcResp::SweepGc {
+        expired_intents,
+        due,
+        has_more_sweeps,
+        ..
+    } = do_job_begin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        &h.prices,
+        &sweep_msg,
+    )
+    .unwrap()
+    else {
+        panic!("expected SweepGc");
+    };
+    assert!(
+        !due.is_empty(),
+        "withdrawn cloud archive retired objects must be swept before tenant_cloud_empty"
+    );
+    let sweep_permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
+    let sweep_out = worker_execute_sweep_gc(&h.objs, &h.clock, &sweep_permit, expired_intents, due)
+        .await
+        .unwrap();
+    let _ = do_job_commit(
+        &h.engine_cfg,
+        &h.meta,
+        &h.clock,
+        JobCommitRpcReq::SweepGc {
+            uid: DEFAULT_UID.to_owned(),
+            succeeded_retired_ids: sweep_out.succeeded_ids,
+            failed_retired_ids: sweep_out.failed_ids,
+            has_more_sweeps: has_more_sweeps || sweep_out.has_more,
+        },
+    )
+    .unwrap();
+
     let rec = do_reconcile_alarm_inspect(&h.meta, &h.clock)
         .into_result()
         .unwrap();
@@ -3865,6 +3920,7 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
         folded_initializing: 0,
         deferred_repairs: 1,
         deferred_purges: 0,
+        deferred_seal_reconciles: 0,
         next_alarm_ms: now + 300_000,
     });
     assert_eq!(
@@ -4361,4 +4417,978 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
         )
         .ok
     );
+}
+
+// ============================================================================
+// R4 Dual-Review Fixes: Astra P0-01, Astra P1-01, Opus P1-2, Astra P2-04, Opus P2-17
+// ============================================================================
+
+#[tokio::test]
+async fn astra_p0_01_seal_pending_fault_injection_and_reconcile_edge_rpc() {
+    use pika_backend::split_rpc::{
+        CloudConvSealBeginRpcReq, CloudConvSealBeginRpcResp, SealReconcileProbeOutcome,
+        classify_conv_status_for_seal_reconcile, do_cloud_conv_seal_begin, do_cloud_freeze_status,
+    };
+    use pika_core::catalog::{CLOUD_SEAL_RECONCILE_LEASE_MS, CloudSealReconcileResult};
+
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-seal-test".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert!(
+        do_cloud_conv_activate(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvActivateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: init_conv.id.clone(),
+                init_nonce: init_nonce.clone(),
+            },
+        )
+        .ok
+    );
+
+    // 1. Pre-intent `seal_pending` persisted BEFORE calling ConversationDO /seal.
+    let begin_resp = do_cloud_conv_seal_begin(
+        &h.meta,
+        &h.clock,
+        &CloudConvSealBeginRpcReq {
+            id: init_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    let CloudConvSealBeginRpcResp::Pending {
+        conversation_id,
+        generation,
+        next_reconcile_at,
+    } = begin_resp
+    else {
+        panic!("expected Pending");
+    };
+    assert_eq!(conversation_id, init_conv.id);
+    assert_eq!(generation, 1);
+    assert_eq!(next_reconcile_at, h.clock.now_ms() + CLOUD_SEAL_RECONCILE_LEASE_MS);
+
+    let got = do_cloud_conv_get(
+        &h.meta,
+        &CloudConvAccessRpcReq {
+            id: init_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(got.conversation.seal_pending);
+    assert_eq!(
+        do_cloud_freeze_status(&h.meta)
+            .into_result()
+            .unwrap()
+            .seal_pending_count,
+        1
+    );
+
+    // 2. Fault injection: ConversationDO committed seal, Edge crashed / lost response before
+    //    `/cloud-conv-seal`, and operator turned `drain_mode` OFF!
+    //    Plain DELETE MUST be unconditionally rejected with 409 `conversation_seal_pending`!
+    let del_err = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(del_err.status, 409);
+    assert_eq!(del_err.code, "conversation_seal_pending");
+
+    // PATCH, repair-begin, and memory read/write are also rejected while `seal_pending`.
+    let patch_err = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            name: Some(Some("blocked".to_owned())),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(patch_err.status, 409);
+    assert_eq!(patch_err.code, "conversation_seal_pending");
+
+    let repair_err = do_cloud_conv_repair_begin(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &h.id_gen,
+        &CloudConvRepairBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(repair_err.status, 409);
+    assert_eq!(repair_err.code, "conversation_seal_pending");
+
+    // 3. Verify `classify_conv_status_for_seal_reconcile` fail-closed truth table!
+    let sha = "c".repeat(64);
+    assert!(matches!(
+        classify_conv_status_for_seal_reconcile(&init_conv.id, Ok((500, b"{}"))),
+        SealReconcileProbeOutcome::Ambiguous(_)
+    ));
+    assert!(matches!(
+        classify_conv_status_for_seal_reconcile(
+            &init_conv.id,
+            Ok((200, br#"{"conversationId":"cc_other","sealed":false}"#))
+        ),
+        SealReconcileProbeOutcome::Ambiguous(_)
+    ));
+    assert_eq!(
+        classify_conv_status_for_seal_reconcile(
+            &init_conv.id,
+            Ok((
+                200,
+                format!(r#"{{"conversationId":"{}","sealed":true}}"#, init_conv.id).as_bytes()
+            ))
+        ),
+        SealReconcileProbeOutcome::NeedsSealFallback
+    );
+    assert_eq!(
+        classify_conv_status_for_seal_reconcile(
+            &init_conv.id,
+            Ok((
+                200,
+                format!(r#"{{"conversationId":"{}","sealed":false}}"#, init_conv.id).as_bytes()
+            ))
+        ),
+        SealReconcileProbeOutcome::ConfirmedNotSealed
+    );
+    let sealed_status_json = json!({
+        "conversationId": init_conv.id,
+        "sealed": true,
+        "sealedEntryId": 12,
+        "sealedEntryCount": 12,
+        "sealedInboxCount": 2,
+        "sealedSha256": sha,
+    })
+    .to_string();
+    let probe = classify_conv_status_for_seal_reconcile(
+        &init_conv.id,
+        Ok((200, sealed_status_json.as_bytes())),
+    );
+    let SealReconcileProbeOutcome::ConfirmedSealed(recovered_manifest) = probe else {
+        panic!("expected ConfirmedSealed, got {probe:?}");
+    };
+    assert_eq!(recovered_manifest.sealed_entry_id, 12);
+
+    // 4. Advance clock past reconcile lease -> CloudMaintenance claims & completes registration!
+    h.clock.advance(CLOUD_SEAL_RECONCILE_LEASE_MS + 100);
+    let maint_begin = do_cloud_maint_begin(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &h.id_gen,
+        &CloudMaintBeginRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(maint_begin.seal_reconciles.len(), 1);
+    assert_eq!(maint_begin.seal_reconciles[0].conversation_id, init_conv.id);
+
+    let maint_commit = do_cloud_maint_commit(
+        &h.meta,
+        &h.clock,
+        &CloudMaintCommitRpcReq {
+            repairs: vec![],
+            purges: vec![],
+            seal_reconciles: vec![CloudSealReconcileResult::ConfirmedSealed {
+                conversation_id: init_conv.id.clone(),
+                manifest: recovered_manifest.clone(),
+            }],
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(maint_commit.seals_completed, 1);
+
+    let after_reconcile = do_cloud_conv_get(
+        &h.meta,
+        &CloudConvAccessRpcReq {
+            id: init_conv.id.clone(),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        after_reconcile.conversation.lifecycle_state,
+        CloudLifecycleState::Sealed
+    );
+    assert!(!after_reconcile.conversation.seal_pending);
+
+    // 5. Even after reconciliation, plain DELETE without manifest still fails (409
+    //    sealed_condition_mismatch), and verified DELETE WITH matching manifest succeeds!
+    let unverified_del = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap_err();
+    assert_eq!(unverified_del.status, 409);
+    assert_eq!(unverified_del.code, "sealed_condition_mismatch");
+
+    let verified_del = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: Some(12),
+            expected_sealed_sha256: Some(sha),
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!verified_del.already_deleted);
+}
+
+#[test]
+fn astra_p1_01_patch_compensation_preserves_concurrent_metadata_edits() {
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-p1-01".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: init_conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            name: Some("Initial Title".to_owned()),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert!(
+        do_cloud_conv_activate(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvActivateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: init_conv.id.clone(),
+                init_nonce,
+            },
+        )
+        .ok
+    );
+
+    // Case 1: Interleave PATCH A (runtime model change only) -> PATCH B (metadata name + pinned +
+    // archived succeeds without bumping config_revision) -> PATCH A sync fails 4xx & compensates!
+    let patch_a = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            model: Some("gpt-4o".to_owned()),
+            active_context_tokens: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patch_a.conversation.config_revision, 2);
+    let snap_a = patch_a.previous_config.expect("snapshot for runtime patch");
+    assert!(snap_a.name.is_none());
+    assert!(snap_a.pinned.is_none());
+    assert!(snap_a.archived.is_none());
+
+    let patch_b = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            name: Some(Some("Concurrent Winner".to_owned())),
+            pinned: Some(true),
+            archived: Some(true),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!patch_b.needs_config_sync);
+    assert_eq!(patch_b.conversation.config_revision, 2);
+    assert!(patch_b.previous_config.is_none());
+
+    let rb_a = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            snapshot: snap_a,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb_a.rolled_back);
+    let after_a = rb_a.conversation.unwrap();
+    assert_eq!(after_a.config_revision, 3);
+    assert_eq!(after_a.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(after_a.name.as_deref(), Some("Concurrent Winner"));
+    assert_eq!(after_a.name_source, CloudNameSource::Owner);
+    assert!(after_a.pinned);
+    assert!(after_a.archived);
+
+    // Case 2: Combined PATCH C modifies model + name + pinned + archived; concurrent PATCH D
+    // modifies ONLY name -> PATCH C rollback reverts model, pinned, and archived while retaining
+    // PATCH D's name via per-field CAS!
+    let patch_c = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            model: Some("gpt-4o".to_owned()),
+            name: Some(Some("Patch C Name".to_owned())),
+            pinned: Some(false),
+            archived: Some(false),
+            active_context_tokens: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patch_c.conversation.config_revision, 4);
+    let snap_c = patch_c.previous_config.expect("snapshot for combined patch");
+
+    let patch_d = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            name: Some(Some("Patch D Winner".to_owned())),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(patch_d.conversation.config_revision, 4);
+
+    let rb_c = do_cloud_conv_patch_rollback(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRollbackRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: init_conv.id.clone(),
+            snapshot: snap_c,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(rb_c.rolled_back);
+    let after_c = rb_c.conversation.unwrap();
+    assert_eq!(after_c.config_revision, 5);
+    assert_eq!(after_c.model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(
+        after_c.name.as_deref(),
+        Some("Patch D Winner"),
+        "concurrent metadata edit to name must not be clobbered by combined PATCH rollback"
+    );
+    assert!(after_c.pinned, "untouched pinned field must revert cleanly");
+    assert!(after_c.archived, "untouched archived field must revert cleanly");
+}
+
+#[test]
+fn opus_p1_2_active_context_tokens_preferred_over_bytes_div_ceil_3() {
+    // 1. Prefer `activeContextTokens` over `activeContextBytes.div_ceil(3)` and `contextUsage.tokens`
+    //    (e.g., 2 x 512 KiB images => 1,500,000 bytes, raw bytes/3 = 500,000 tokens, image-aware
+    //    activeContextTokens = 3,200 tokens!).
+    let both_img = json!({
+        "activeContextTokens": 3_200,
+        "activeContextBytes": 1_500_000,
+        "contextUsage": { "tokens": 500_000, "contextWindow": 200_000, "percent": 100.0 }
+    })
+    .to_string();
+    assert_eq!(
+        parse_conv_status_active_context_tokens(Ok((200, both_img.as_bytes()))).unwrap(),
+        3_200
+    );
+
+    // 2. Fallback to `contextUsage.tokens` when `activeContextTokens` is absent (N-1 ConvDO).
+    let legacy_cu = json!({
+        "contextUsage": { "tokens": 12_345, "contextWindow": 200_000, "percent": 6.2 }
+    })
+    .to_string();
+    assert_eq!(
+        parse_conv_status_active_context_tokens(Ok((200, legacy_cu.as_bytes()))).unwrap(),
+        12_345
+    );
+
+    // 3. Fallback to `activeContextBytes.div_ceil(3)` when only `activeContextBytes` is present.
+    let bytes_only = json!({
+        "activeContextBytes": 10_000
+    })
+    .to_string();
+    assert_eq!(
+        parse_conv_status_active_context_tokens(Ok((200, bytes_only.as_bytes()))).unwrap(),
+        3_334
+    );
+
+    // 4. Still fails closed (503 cloud_conv_status_unavailable) when all three are absent.
+    let empty_err =
+        parse_conv_status_active_context_tokens(Ok((200, br#"{"status":"idle"}"#))).unwrap_err();
+    assert_eq!(empty_err.status, 503);
+    assert_eq!(empty_err.code, "cloud_conv_status_unavailable");
+
+    // 5. End-to-end PATCH window check accepts image-heavy conversation using `activeContextTokens`!
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-p1-2".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert!(
+        do_cloud_conv_activate(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvActivateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: conv.id.clone(),
+                init_nonce,
+            },
+        )
+        .ok
+    );
+    let parsed_tokens =
+        parse_conv_status_active_context_tokens(Ok((200, both_img.as_bytes()))).unwrap();
+    let switched = do_cloud_conv_patch(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        Some(&cat),
+        &CloudConvPatchRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv.id,
+            model: Some("gpt-4o".to_owned()),
+            active_context_tokens: Some(parsed_tokens),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(switched.conversation.model.as_deref(), Some("gpt-4o"));
+}
+
+#[tokio::test]
+async fn astra_p2_04_tenant_cron_gc_discoverability_after_last_conversation_deleted() {
+    use std::sync::Mutex;
+
+    struct SingleTenantCronBackend<'a> {
+        h: &'a WorkerHarness,
+        r2: Mutex<BTreeMap<String, String>>,
+    }
+
+    impl CloudCronBackend for SingleTenantCronBackend<'_> {
+        async fn get_text(&self, key: &str) -> Result<Option<String>, String> {
+            Ok(self.r2.lock().unwrap().get(key).cloned())
+        }
+        async fn put_text(&self, key: &str, body: String) -> Result<(), String> {
+            self.r2.lock().unwrap().insert(key.to_owned(), body);
+            Ok(())
+        }
+        async fn delete_key(&self, key: &str) -> Result<(), String> {
+            self.r2.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            _cursor: Option<&str>,
+            limit: usize,
+        ) -> Result<CloudCronListPage, String> {
+            let keys: Vec<String> = self
+                .r2
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(CloudCronListPage {
+                keys,
+                truncated: false,
+                cursor: None,
+            })
+        }
+        async fn reconcile_tenant(&self, _uid: &str) -> Result<ReconcileAlarmResp, String> {
+            do_reconcile_alarm_inspect(&self.h.meta, &self.h.clock)
+                .into_result()
+                .map_err(|e| e.code)
+        }
+        fn now_ms(&self) -> i64 {
+            self.h.clock.now_ms()
+        }
+    }
+
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-p2-04".to_owned()),
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    // Create & activate last cloud conversation (no idempotency key).
+    let CloudConvCreateRpcResp::NeedsInit {
+        conversation: conv,
+        init_nonce,
+        ..
+    } = do_cloud_conv_create(
+        &h.meta,
+        &h.worker_cfg,
+        &h.clock,
+        &h.id_gen,
+        Some(&cat),
+        &CloudConvCreateRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            model: Some("claude-sonnet-4-5".to_owned()),
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap()
+    else {
+        panic!("expected NeedsInit");
+    };
+    assert!(
+        do_cloud_conv_activate(
+            &h.meta,
+            &h.engine_cfg,
+            &h.clock,
+            &CloudConvActivateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                id: conv.id.clone(),
+                init_nonce: init_nonce.clone(),
+            },
+        )
+        .ok
+    );
+
+    // Seed active-tenant marker and a retired R2 object (simulating cloud archive withdrawal).
+    let active_key = cloud_active_tenant_key(DEFAULT_UID);
+    let retired_delete_after = h.clock.now_ms() + 900_000;
+    h.meta
+        .tx(|tx| {
+            catalog::insert_retired_object(
+                tx,
+                "u/default/sessions/cloud_withdrawn.pjl",
+                None,
+                false,
+                retired_delete_after,
+            )
+        })
+        .unwrap();
+
+    // Delete & synchronously purge the LAST cloud conversation (`cloud_conversations == 0`,
+    // `pending_cloud_purges == 0`), leaving ONLY `retired_objects`!
+    let del = do_cloud_conv_delete(
+        &h.meta,
+        &h.engine_cfg,
+        &h.clock,
+        &CloudConvDeleteRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            id: conv.id.clone(),
+            drain_mode: false,
+            expected_sealed_entry_id: None,
+            expected_sealed_sha256: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(!del.already_deleted);
+
+    let sync_done = do_cloud_conv_sync_purge_done(
+        &h.meta,
+        &CloudConvSyncPurgeDoneRpcReq {
+            id: conv.id.clone(),
+            init_nonce,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(sync_done.purged);
+    assert!(
+        !sync_done.tenant_cloud_empty,
+        "tenant must NOT be marked empty while retired_objects remain for SweepGc"
+    );
+
+    // Cron reconcile MUST keep active-tenant marker AND arm alarm for `retired_delete_after`!
+    let backend = SingleTenantCronBackend {
+        h: &h,
+        r2: Mutex::new(BTreeMap::from([(
+            active_key.clone(),
+            json!({ "uid": DEFAULT_UID, "updatedAt": h.clock.now_ms() }).to_string(),
+        )])),
+    };
+    let inspect_future = do_reconcile_alarm_inspect(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert!(!inspect_future.tenant_cloud_empty);
+    assert!(inspect_future.alarm_armed);
+    assert_eq!(inspect_future.next_alarm_ms, Some(retired_delete_after));
+
+    let stats1 = run_cloud_reconcile_cron_step(&backend).await.unwrap();
+    assert_eq!(stats1.processed, 1);
+    assert_eq!(stats1.markers_deleted, 0);
+    assert!(backend.r2.lock().unwrap().contains_key(&active_key));
+
+    // Advance clock past `delete_after`, verify reconcile sees due GC work, then run SweepGc.
+    h.clock.advance(901_000);
+    let inspect_due = do_reconcile_alarm_inspect(&h.meta, &h.clock)
+        .into_result()
+        .unwrap();
+    assert!(!inspect_due.tenant_cloud_empty);
+    assert!(inspect_due.alarm_armed);
+    assert_eq!(inspect_due.next_alarm_ms, Some(h.clock.now_ms() + 1_000));
+
+    let gc_msg = pika_backend::jobs::JobMessage::SweepGc {
+        uid: DEFAULT_UID.to_owned(),
+        req_id: None,
+    };
+    let begin = do_job_begin(
+        &h.engine_cfg,
+        &h.meta,
+        &h.codec,
+        &h.clock,
+        &h.id_gen,
+        &h.prices,
+        &gc_msg,
+    )
+    .unwrap();
+    let JobBeginRpcResp::SweepGc {
+        expired_intents,
+        due,
+        has_more_sweeps,
+        ..
+    } = begin
+    else {
+        panic!("expected SweepGc begin");
+    };
+    let permit = h.sems.try_acquire(MemOpClass::QueueSweepGc).unwrap();
+    let outcome = worker_execute_sweep_gc(&h.objs, &h.clock, &permit, expired_intents, due)
+        .await
+        .unwrap();
+    let _ = do_job_commit(
+        &h.engine_cfg,
+        &h.meta,
+        &h.clock,
+        JobCommitRpcReq::SweepGc {
+            uid: DEFAULT_UID.to_owned(),
+            succeeded_retired_ids: outcome.succeeded_ids,
+            failed_retired_ids: outcome.failed_ids,
+            has_more_sweeps: has_more_sweeps || outcome.has_more,
+        },
+    )
+    .unwrap();
+
+    // Now that retired objects are swept, tenant is truly empty and Cron deletes active marker!
+    let stats2 = run_cloud_reconcile_cron_step(&backend).await.unwrap();
+    assert_eq!(stats2.processed, 1);
+    assert_eq!(stats2.markers_deleted, 1);
+    assert!(!backend.r2.lock().unwrap().contains_key(&active_key));
+}
+
+#[test]
+fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
+    let h = WorkerHarness::new(cloud_cfg());
+    put_magpie_cloud_settings(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieCloudSettingsRequest {
+            base_url: Some("https://magpie.example.com".to_owned()),
+            api_key: Some("sk-magpie-real-key".to_owned()),
+        },
+    )
+    .unwrap();
+    put_cloud_providers(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudProvidersRequest {
+            providers: vec![PutCloudProviderInput {
+                id: "direct-1".to_owned(),
+                name: Some("Direct One".to_owned()),
+                api: Some("openai-completions".to_owned()),
+                base_url: "https://api.direct.example.com/v1".to_owned(),
+                api_key: Some("sk-direct-real-key".to_owned()),
+                enabled: true,
+                headers: BTreeMap::new(),
+                context_window: None,
+                max_tokens: None,
+            }],
+        },
+    )
+    .unwrap();
+    put_cloud_mcp(
+        &h.meta,
+        &h.clock,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutCloudMcpRequest {
+            servers: vec![PutCloudMcpServerInput {
+                id: "mcp-1".to_owned(),
+                name: Some("MCP One".to_owned()),
+                url: "https://mcp.example.com/rpc".to_owned(),
+                api_key: Some("sk-mcp-real-key".to_owned()),
+                clear_api_key: false,
+                enabled: true,
+                headers: BTreeMap::new(),
+                allowed_tools: None,
+            }],
+        },
+    )
+    .unwrap();
+    let cat = default_model_catalog();
+
+    // Create 3 conversations: Magpie, Direct Provider, and Direct+MCP.
+    let create_active = |provider: &str, enable_mcp: bool| -> String {
+        let CloudConvCreateRpcResp::NeedsInit {
+            conversation,
+            init_nonce,
+            ..
+        } = do_cloud_conv_create(
+            &h.meta,
+            &h.worker_cfg,
+            &h.clock,
+            &h.id_gen,
+            Some(&cat),
+            &CloudConvCreateRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                provider: Some(provider.to_owned()),
+                model: Some("gpt-4o".to_owned()),
+                tools: Some(CloudToolsPatch {
+                    memory: Some(!enable_mcp),
+                    web: Some(false),
+                    mcp: Some(enable_mcp),
+                    browser: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .into_result()
+        .unwrap()
+        else {
+            panic!("expected NeedsInit");
+        };
+        assert!(
+            do_cloud_conv_activate(
+                &h.meta,
+                &h.engine_cfg,
+                &h.clock,
+                &CloudConvActivateRpcReq {
+                    uid: DEFAULT_UID.to_owned(),
+                    id: conversation.id.clone(),
+                    init_nonce,
+                },
+            )
+            .ok
+        );
+        conversation.id
+    };
+
+    let conv_magpie = create_active("magpie", false);
+    let conv_direct = create_active("direct-1", false);
+    let conv_mcp = create_active("magpie", true);
+
+    // Wrong vault key MUST return 500 `vault_decrypt_failed` (NEVER Ok with null/empty!).
+    let mut wrong_key_cfg = h.worker_cfg.clone();
+    wrong_key_cfg.vault_key = Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".to_owned());
+
+    // Missing vault key MUST return 503 `vault_not_configured` (NEVER Ok with null/empty!).
+    let mut missing_key_cfg = h.worker_cfg.clone();
+    missing_key_cfg.vault_key = None;
+
+    for (label, cid) in [
+        ("magpie", &conv_magpie),
+        ("direct", &conv_direct),
+        ("mcp", &conv_mcp),
+    ] {
+        let wrong_err = do_cloud_conv_config(
+            &h.meta,
+            &wrong_key_cfg,
+            Some(&cat),
+            &CloudConvConfigRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                conversation_id: cid.clone(),
+            },
+        )
+        .into_result()
+        .unwrap_err();
+        assert_eq!(wrong_err.status, 500, "{label}: wrong key must fail 500");
+        assert_eq!(wrong_err.code, "vault_decrypt_failed", "{label}");
+
+        let missing_err = do_cloud_conv_config(
+            &h.meta,
+            &missing_key_cfg,
+            Some(&cat),
+            &CloudConvConfigRpcReq {
+                uid: DEFAULT_UID.to_owned(),
+                conversation_id: cid.clone(),
+            },
+        )
+        .into_result()
+        .unwrap_err();
+        assert_eq!(missing_err.status, 503, "{label}: missing key must fail 503");
+        assert_eq!(missing_err.code, "vault_not_configured", "{label}");
+    }
+
+    // Contrast: genuinely unconfigured tenant (vault records deleted, valid key) still returns Ok
+    // with `magpieCloud: null` / `directProviders: []` / `remoteMcpServers: []`.
+    pika_backend::vault::delete_magpie_cloud_settings(&h.meta, &h.clock, &h.worker_cfg).unwrap();
+    pika_backend::vault::delete_cloud_providers(&h.meta, &h.clock, &h.worker_cfg).unwrap();
+    pika_backend::vault::delete_cloud_mcp(&h.meta, &h.clock, &h.worker_cfg).unwrap();
+
+    let unconf_magpie = do_cloud_conv_config(
+        &h.meta,
+        &h.worker_cfg,
+        Some(&cat),
+        &CloudConvConfigRpcReq {
+            uid: DEFAULT_UID.to_owned(),
+            conversation_id: conv_magpie,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert!(unconf_magpie["magpieCloud"].is_null());
+    assert_eq!(unconf_magpie["directProviders"], json!([]));
+    assert_eq!(unconf_magpie["remoteMcpServers"], json!([]));
 }
