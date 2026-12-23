@@ -1,6 +1,6 @@
 {
 	"name": "@pika/conv",
-	"version": "0.7.0",
+	"version": "0.8.0",
 	"private": true,
 	"description": "Cloud-hosted durable conversations Cloudflare Worker for Pika (RFC-010).",
 	"type": "module",
