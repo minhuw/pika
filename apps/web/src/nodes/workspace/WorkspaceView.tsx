@@ -150,6 +150,7 @@ export interface WorkspaceViewProps {
 	onEditorSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	onFindInFiles?: (query: string) => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
 	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
@@ -689,6 +690,7 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 				onSelectionChange: view.onEditorSelectionChange,
 				onAddToChat: view.onAddToChat,
 				onAddToNewChat: view.onAddToNewChat,
+				onFindInFiles: view.onFindInFiles,
 				onAddReviewComment: view.onAddReviewComment,
 				onRefreshChanges: view.onRefreshChanges,
 			})}
@@ -995,7 +997,7 @@ export function tabMenuItems(
 	const others = group.tabOrder.some((id) => id !== tab.id && !ws.tabs[id]?.pinned);
 	const codeChat: MenuEntry[] =
 		onAddToChat && (tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target")
-			? [{ id: "add-to-chat", label: "Add to Chat", run: () => onAddToChat({ path: tab.path }) }, "separator"]
+			? [{ id: "add-to-chat", label: "Add to Chat", icon: "chatPlus", run: () => onAddToChat({ path: tab.path }) }, "separator"]
 			: [];
 	const own: MenuEntry[] = terminal
 		? [

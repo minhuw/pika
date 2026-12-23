@@ -1,7 +1,9 @@
 import { MessageSquarePlus, Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../components/icons";
+import { copyText } from "../lib/clipboard";
 import type { Theme } from "../lib/theme";
+import { type MenuEntry, menuAtPointer, useMenu } from "./chrome/Menu";
 import { type DiffTab, type EditorTab, type FileTab, isDirty, type LspTargetTab } from "./editor";
 import {
 	clearActiveEditorStatus,
@@ -138,6 +140,7 @@ const language = (path: string) => languageFor(path, monaco.languages.getLanguag
 
 const OPTIONS: monaco.editor.IEditorOptions = {
 	automaticLayout: true,
+	contextmenu: false,
 	// The terminal's fonts, with its Nerd Font icons for files that print them.
 	fontFamily: MONO_FONT_FAMILY,
 	fontSize: 13,
@@ -466,8 +469,6 @@ function attachEditorChatActions(
 			editor.addAction({
 				id: "pika.chat.addToChat",
 				label: "Add to Chat",
-				contextMenuGroupId: "1_modification",
-				contextMenuOrder: 0.1,
 				...(hasKeys
 					? {
 							keybindings: [
@@ -486,8 +487,6 @@ function attachEditorChatActions(
 			editor.addAction({
 				id: "pika.chat.addToNewChat",
 				label: "Add to New Chat",
-				contextMenuGroupId: "1_modification",
-				contextMenuOrder: 0.2,
 				run: () => {
 					const payload = readCurrent();
 					if (payload) getContext().onAddToNewChat?.(payload);
@@ -500,6 +499,272 @@ function attachEditorChatActions(
 			for (const d of disposables) d.dispose();
 		},
 	};
+}
+
+interface EditorContextMenuArgs {
+	editor: monaco.editor.IStandaloneCodeEditor;
+	model: monaco.editor.ITextModel;
+	scope: string;
+	path: string;
+	lineOffset?: number;
+	readOnly?: boolean;
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	onFindInFiles?: (query: string) => void;
+}
+
+/** Builds Pika's unified Graphite Flat Compact editor context menu (replacing Monaco's stock HTML menu). */
+export function buildEditorContextMenuItems(args: EditorContextMenuArgs): MenuEntry[] {
+	const { editor, model, scope, path, lineOffset = 0, readOnly = false, onAddToChat, onAddToNewChat, onFindInFiles } = args;
+	const rawSel = readEditorSelection(editor, model, path);
+	const sel: CodeEditorSelection | null = rawSel
+		? { ...rawSel, startLine: rawSel.startLine + lineOffset, endLine: rawSel.endLine + lineOffset }
+		: null;
+	const editorSelection = editor.getSelection();
+	const hasSelection = Boolean(editorSelection && !editorSelection.isEmpty());
+	const selectedRawText = hasSelection && editorSelection && !model.isDisposed() ? model.getValueInRange(editorSelection) : "";
+	const pos = editor.getPosition();
+	const realLine = Math.max(1, (pos?.lineNumber ?? 1) + lineOffset);
+	const wordUnderCursor = pos && !model.isDisposed() ? model.getWordAtPosition(pos)?.word : undefined;
+	const searchSeed =
+		sel && !sel.snippet.includes("\n") && sel.snippet.length <= 120
+			? sel.snippet
+			: wordUnderCursor;
+
+	const bridge = sharedLspBridge ?? getLspBridge();
+	const lspStatus = !readOnly && bridge ? bridge.getTabStatus(scope, path) : undefined;
+	const lspReady = Boolean(lspStatus && lspStatus.state === "ready" && lspStatus.inSync);
+	const hasLspIssues = Boolean(lspStatus && (lspStatus.errorCount > 0 || lspStatus.warningCount > 0));
+	const chatPayload: CodeContextSelection = sel ?? { path };
+
+	const items: MenuEntry[] = [];
+	const pushSection = (section: MenuEntry[]) => {
+		if (section.length === 0) return;
+		if (items.length > 0) items.push("separator");
+		items.push(...section);
+	};
+
+	// 1. AI / Chat actions
+	const aiSection: MenuEntry[] = [];
+	if (onAddToChat) {
+		aiSection.push({
+			id: "add-to-chat",
+			label: sel ? "Add Selection to Chat" : "Add File to Chat",
+			icon: "chatPlus",
+			shortcut: IS_MAC ? "⌘L" : "Ctrl+L",
+			run: () => onAddToChat(chatPayload),
+		});
+	}
+	if (onAddToNewChat) {
+		aiSection.push({
+			id: "add-to-new-chat",
+			label: "Add to New Chat",
+			icon: "plus",
+			run: () => onAddToNewChat(chatPayload),
+		});
+	}
+	if (hasLspIssues && bridge) {
+		aiSection.push({
+			id: "fix-with-agent",
+			label: "Fix with Agent",
+			icon: "sparkle",
+			run: () => bridge.triggerFixWithAgent(scope, path),
+		});
+	}
+	pushSection(aiSection);
+
+	// 2. Code Intelligence & Workspace Search
+	const navSection: MenuEntry[] = [];
+	if (lspReady) {
+		navSection.push(
+			{
+				id: "goto-definition",
+				label: "Go to Definition",
+				icon: "arrowRight",
+				shortcut: "F12",
+				run: () => {
+					editor.focus();
+					editor.trigger("pika", "editor.action.revealDefinition", null);
+				},
+			},
+			{
+				id: "peek-definition",
+				label: "Peek Definition",
+				icon: "eye",
+				shortcut: IS_MAC ? "⌥F12" : "Alt+F12",
+				run: () => {
+					editor.focus();
+					if (sharedLspBridge) void sharedLspBridge.openPikaLspDrawer(editor, "definition");
+					else editor.trigger("pika", "editor.action.peekDefinition", null);
+				},
+			},
+			{
+				id: "goto-references",
+				label: "Go to References",
+				icon: "sessions",
+				shortcut: IS_MAC ? "⇧F12" : "Shift+F12",
+				run: () => {
+					editor.focus();
+					if (sharedLspBridge) void sharedLspBridge.openPikaLspDrawer(editor, "references");
+					else editor.trigger("pika", "editor.action.goToReferences", null);
+				},
+			},
+			{
+				id: "quick-fix",
+				label: "Quick Fix…",
+				icon: "tool",
+				shortcut: IS_MAC ? "⌘." : "Ctrl+.",
+				run: () => {
+					editor.focus();
+					editor.trigger("pika", "editor.action.quickFix", null);
+				},
+			},
+		);
+	}
+	if (searchSeed && onFindInFiles) {
+		const shortSeed = searchSeed.length > 22 ? `${searchSeed.slice(0, 21)}…` : searchSeed;
+		navSection.push({
+			id: "find-in-files",
+			label: `Find "${shortSeed}" in Files`,
+			icon: "search",
+			shortcut: IS_MAC ? "⇧⌘F" : "Ctrl+Shift+S",
+			run: () => onFindInFiles(searchSeed),
+		});
+	}
+	pushSection(navSection);
+
+	// 3. Edit & Clipboard
+	const editSection: MenuEntry[] = [];
+	if (!readOnly) {
+		editSection.push({
+			id: "cut",
+			label: "Cut",
+			icon: "cut",
+			shortcut: IS_MAC ? "⌘X" : "Ctrl+X",
+			disabled: !hasSelection,
+			run: () => {
+				if (!editorSelection || editorSelection.isEmpty()) return;
+				void copyText(selectedRawText);
+				editor.pushUndoStop();
+				editor.executeEdits("pika-cut", [{ range: editorSelection, text: "" }]);
+				editor.pushUndoStop();
+				editor.focus();
+			},
+		});
+	}
+	editSection.push({
+		id: "copy",
+		label: "Copy",
+		icon: "copy",
+		shortcut: IS_MAC ? "⌘C" : "Ctrl+C",
+		disabled: !hasSelection,
+		run: () => {
+			if (!hasSelection) return;
+			void copyText(selectedRawText);
+		},
+	});
+	if (!readOnly) {
+		editSection.push({
+			id: "paste",
+			label: "Paste",
+			icon: "paste",
+			shortcut: IS_MAC ? "⌘V" : "Ctrl+V",
+			run: () => {
+				editor.focus();
+				const clip = navigator.clipboard?.readText?.();
+				if (clip && typeof clip.then === "function") {
+					void clip
+						.then((clipText) => {
+							if (!clipText || model.isDisposed()) return;
+							const targetSel = editor.getSelection();
+							if (!targetSel) return;
+							editor.pushUndoStop();
+							editor.executeEdits("pika-paste", [{ range: targetSel, text: clipText, forceMoveMarkers: true }]);
+							editor.pushUndoStop();
+						})
+						.catch(() => {
+							editor.trigger("pika", "editor.action.clipboardPasteAction", null);
+						});
+				} else {
+					editor.trigger("pika", "editor.action.clipboardPasteAction", null);
+				}
+			},
+		});
+		if (wordUnderCursor) {
+			editSection.push({
+				id: "change-all-occurrences",
+				label: "Change All Occurrences",
+				icon: "pencil",
+				shortcut: IS_MAC ? "⌘F2" : "Ctrl+F2",
+				run: () => {
+					editor.focus();
+					editor.trigger("pika", "editor.action.changeAll", null);
+				},
+			});
+		}
+	}
+	pushSection(editSection);
+
+	// 4. Reference Copy & Command Palette
+	const lineHint =
+		sel && sel.endLine > sel.startLine
+			? `:${sel.startLine}-${sel.endLine}`
+			: `:${sel ? sel.startLine : realLine}`;
+	pushSection([
+		{
+			id: "copy-path-line",
+			label: "Copy Path with Line",
+			icon: "link",
+			hint: lineHint,
+			run: () => void copyText(`${path}${lineHint}`),
+		},
+		{
+			id: "copy-path",
+			label: "Copy Path",
+			icon: "file",
+			run: () => void copyText(path),
+		},
+		{
+			id: "command-palette",
+			label: "Command Palette…",
+			icon: "command",
+			shortcut: "F1",
+			run: () => {
+				editor.focus();
+				editor.trigger("pika", "editor.action.quickCommand", null);
+			},
+		},
+	]);
+
+	return items;
+}
+
+function attachEditorContextMenu(
+	editor: monaco.editor.IStandaloneCodeEditor,
+	openMenu: ReturnType<typeof useMenu>["open"],
+	getArgs: () => Omit<EditorContextMenuArgs, "editor"> | null,
+): monaco.IDisposable {
+	if (typeof editor.onContextMenu !== "function") return { dispose() {} };
+	return editor.onContextMenu((event) => {
+		event.event.preventDefault();
+		event.event.stopPropagation();
+		const args = getArgs();
+		if (!args || args.model.isDisposed()) return;
+		const targetPos = event.target?.position;
+		if (targetPos) {
+			const curSel = editor.getSelection();
+			if (!curSel || curSel.isEmpty() || !curSel.containsPosition(targetPos)) {
+				editor.setPosition(targetPos);
+			}
+		}
+		const items = buildEditorContextMenuItems({ editor, ...args });
+		openMenu({
+			...menuAtPointer(event.event.browserEvent),
+			items,
+			label: "Editor",
+			attrs: { "data-editor-context-menu": args.path },
+		});
+	});
 }
 
 function FloatingSelectionChatBar({
@@ -568,6 +833,8 @@ export interface CodeEditorProps {
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	/** Cursor-style Add to New Chat (starts a fresh companion draft with context attached). */
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	/** Opens Workspace Search pre-filled with the word/selection under cursor. */
+	onFindInFiles?: (query: string) => void;
 	/** Diffs one column above the other. */
 	diffInline?: boolean;
 	/** The diff on screen's controls whenever Monaco computes it; null when it goes. */
@@ -593,6 +860,7 @@ export default function CodeEditor(props: CodeEditorProps) {
 				onSelectionChange={props.onSelectionChange}
 				onAddToChat={props.onAddToChat}
 				onAddToNewChat={props.onAddToNewChat}
+				onFindInFiles={props.onFindInFiles}
 			/>
 		) : tab.kind === "lsp-target" ? (
 			<LspTargetEditorView
@@ -604,6 +872,7 @@ export default function CodeEditor(props: CodeEditorProps) {
 				onSelectionChange={props.onSelectionChange}
 				onAddToChat={props.onAddToChat}
 				onAddToNewChat={props.onAddToNewChat}
+				onFindInFiles={props.onFindInFiles}
 			/>
 		) : tab.body.kind !== "text" ? null : tab.compare && tab.disk && tab.disk.kind !== "deleted" && tab.disk.text !== undefined ? (
 			<CompareView key={`compare:${scope}\0${tab.key}`} {...props} tab={tab} disk={tab.disk.text} />
@@ -660,6 +929,9 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 	const handlers = useHandlers(props);
 	const initialTheme = useRef(theme);
 	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
+	const contextMenu = useMenu();
+	const openContextMenuRef = useRef(contextMenu.open);
+	openContextMenuRef.current = contextMenu.open;
 	const text = tab.body.kind === "text" ? tab.body.text : "";
 
 	useEffect(() => {
@@ -675,6 +947,22 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			onAddToChat: handlers.current.onAddToChat,
 			onAddToNewChat: handlers.current.onAddToNewChat,
 		}));
+		const contextMenuSub = attachEditorContextMenu(
+			editor,
+			(req) => openContextMenuRef.current(req),
+			() => {
+				const active = current.current;
+				if (!active || active.scope !== handlers.current.scope) return null;
+				return {
+					model: active.model,
+					scope: active.scope,
+					path: handlers.current.tab.path,
+					onAddToChat: handlers.current.onAddToChat,
+					onAddToNewChat: handlers.current.onAddToNewChat,
+					onFindInFiles: handlers.current.onFindInFiles,
+				};
+			},
+		);
 		const changes = editor.onDidChangeModelContent(() => {
 			const active = current.current;
 			if (!active || active.reloading || active.scope !== handlers.current.scope) return;
@@ -738,6 +1026,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			modelSwapSub?.dispose();
 			scrollSub?.dispose();
 			selection?.dispose();
+			contextMenuSub.dispose();
 			chatActions.dispose();
 			changes.dispose();
 			editor.setModel(null);
@@ -819,6 +1108,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 				{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
 				{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
 			/>
+			{contextMenu.menu}
 		</div>
 	);
 }
@@ -906,6 +1196,7 @@ function DiffView({
 	onSelectionChange,
 	onAddToChat,
 	onAddToNewChat,
+	onFindInFiles,
 }: {
 	scope: string;
 	tab: DiffTab;
@@ -915,6 +1206,7 @@ function DiffView({
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	onFindInFiles?: (query: string) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
 	const diffRef = useRef<{
@@ -925,6 +1217,9 @@ function DiffView({
 	const initialTheme = useRef(theme);
 	const initialInline = useRef(inline);
 	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
+	const contextMenu = useMenu();
+	const openContextMenuRef = useRef(contextMenu.open);
+	openContextMenuRef.current = contextMenu.open;
 	const report = useRef(onDiff);
 	report.current = onDiff;
 	const reportSelection = useRef(onSelectionChange);
@@ -933,6 +1228,8 @@ function DiffView({
 	addToChatRef.current = onAddToChat;
 	const addToNewChatRef = useRef(onAddToNewChat);
 	addToNewChatRef.current = onAddToNewChat;
+	const findInFilesRef = useRef(onFindInFiles);
+	findInFilesRef.current = onFindInFiles;
 
 	useEffect(() => {
 		const id = language(tab.path);
@@ -978,6 +1275,19 @@ function DiffView({
 			onAddToChat: addToChatRef.current,
 			onAddToNewChat: addToNewChatRef.current,
 		}));
+		const contextMenuSub = attachEditorContextMenu(
+			modifiedEditor,
+			(req) => openContextMenuRef.current(req),
+			() => ({
+				model: modified,
+				scope,
+				path: tab.path,
+				readOnly: true,
+				onAddToChat: addToChatRef.current,
+				onAddToNewChat: addToNewChatRef.current,
+				onFindInFiles: findInFilesRef.current,
+			}),
+		);
 		const refreshSelectionPill = () => {
 			if (!addToChatRef.current) {
 				setSelectionPill(null);
@@ -1013,6 +1323,7 @@ function DiffView({
 			setSelectionPill(null);
 			scrollSub?.dispose();
 			selection?.dispose();
+			contextMenuSub.dispose();
 			chatActions.dispose();
 			statusFocus?.dispose();
 			statusModelOpts?.dispose();
@@ -1046,6 +1357,7 @@ function DiffView({
 				{...(onAddToChat ? { onAddToChat } : {})}
 				{...(onAddToNewChat ? { onAddToNewChat } : {})}
 			/>
+			{contextMenu.menu}
 		</div>
 	);
 }
@@ -1063,6 +1375,7 @@ function LspTargetEditorView({
 	onSelectionChange,
 	onAddToChat,
 	onAddToNewChat,
+	onFindInFiles,
 }: {
 	scope: string;
 	tab: LspTargetTab;
@@ -1071,12 +1384,16 @@ function LspTargetEditorView({
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	onFindInFiles?: (query: string) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
 	const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
 	const modelRef = useRef<monaco.editor.ITextModel | null>(null);
 	const initialTheme = useRef(theme);
 	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
+	const contextMenu = useMenu();
+	const openContextMenuRef = useRef(contextMenu.open);
+	openContextMenuRef.current = contextMenu.open;
 	const startLineRef = useRef(tab.startLine);
 	startLineRef.current = tab.startLine;
 	const clearRevealRef = useRef(onClearReveal);
@@ -1087,6 +1404,8 @@ function LspTargetEditorView({
 	addToChatRef.current = onAddToChat;
 	const addToNewChatRef = useRef(onAddToNewChat);
 	addToNewChatRef.current = onAddToNewChat;
+	const findInFilesRef = useRef(onFindInFiles);
+	findInFilesRef.current = onFindInFiles;
 
 	useEffect(() => {
 		const model = monaco.editor.createModel("", language(tab.path));
@@ -1106,6 +1425,20 @@ function LspTargetEditorView({
 			onAddToChat: addToChatRef.current,
 			onAddToNewChat: addToNewChatRef.current,
 		}));
+		const contextMenuSub = attachEditorContextMenu(
+			editor,
+			(req) => openContextMenuRef.current(req),
+			() => ({
+				model,
+				scope,
+				path: tab.path,
+				lineOffset: startLineRef.current - 1,
+				readOnly: true,
+				onAddToChat: addToChatRef.current,
+				onAddToNewChat: addToNewChatRef.current,
+				onFindInFiles: findInFilesRef.current,
+			}),
+		);
 		const publishStatus = () => {
 			setActiveEditorStatus(
 				readEditorStatus(editor, model, {
@@ -1153,6 +1486,7 @@ function LspTargetEditorView({
 			focusSub?.dispose();
 			scrollSub?.dispose();
 			selection?.dispose();
+			contextMenuSub.dispose();
 			chatActions.dispose();
 			editor.setModel(null);
 			editor.dispose();
@@ -1192,6 +1526,7 @@ function LspTargetEditorView({
 				{...(onAddToChat ? { onAddToChat } : {})}
 				{...(onAddToNewChat ? { onAddToNewChat } : {})}
 			/>
+			{contextMenu.menu}
 		</div>
 	);
 }

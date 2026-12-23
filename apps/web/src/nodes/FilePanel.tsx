@@ -239,7 +239,7 @@ export function Explorer(props: ExplorerProps) {
 				? { id: "toggle", label: treeView.expanded.has(path) ? "Collapse" : "Expand", icon: "fold", run: () => void activeTree?.toggle(path) }
 				: { id: "open", label: "Open", icon: "file", run: () => void openEntry(path, kind, "open") },
 			"separator",
-			...(props.onAddToChat ? [{ id: "add-to-chat", label: "Add to Chat", run: () => props.onAddToChat?.(path) }, "separator" as const] : []),
+			...(props.onAddToChat ? [{ id: "add-to-chat", label: "Add to Chat", icon: "chatPlus" as const, run: () => props.onAddToChat?.(path) }, "separator" as const] : []),
 			{ id: "copy-path", label: "Copy Path", icon: "copy", run: () => void copyText(path) },
 			{ id: "copy-relative", label: "Copy Relative Path", icon: "copy", run: () => void copyText(relative) },
 			...(folder ? (["separator", { id: "refresh", label: "Refresh", icon: "restart", run: () => void activeTree?.refresh(path) }] as MenuEntry[]) : []),
@@ -378,6 +378,8 @@ export interface EditorTabBodyProps {
 	onAddToChat?: (selection: CodeContextSelection) => void;
 	/** Explicit Cursor-style Add to New Chat. */
 	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	/** Opens Workspace Search pre-filled with the word/selection under cursor. */
+	onFindInFiles?: (query: string) => void;
 	/** Adds a batched inline review comment from a diff tab. */
 	onAddReviewComment?: (comment: ReviewComment) => void;
 	/** Refreshes git changes after a single-hunk revert writes to disk. */
@@ -755,6 +757,7 @@ function TabBody(
 				{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
 				{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
 				{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
+				{...(props.onFindInFiles ? { onFindInFiles: props.onFindInFiles } : {})}
 				diffInline={props.diffInline}
 				onDiff={props.onDiff}
 			/>

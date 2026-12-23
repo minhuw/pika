@@ -19,6 +19,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NodeLspSettingsPanel } from "../src/components/settings/NodeLspSettingsPanel";
 import {
+	buildEditorContextMenuItems,
 	buildNodeFileUri,
 	modelRegistry,
 	normalizeTextForModel,
@@ -2249,6 +2250,110 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		expect(screen.getByText("UTF-8 with BOM")).toBeTruthy();
 		expect(screen.getByText("CRLF")).toBeTruthy();
 		expect(screen.getByText("YAML")).toBeTruthy();
+
+		lsp.dispose();
+	});
+
+	it("builds unified Graphite editor context menu with AI, LSP navigation, Find in Files, edit, and Copy Path with Line", async () => {
+		const ch = new FakeLspChannel(["lsp"], (type) => {
+			if (type === "lsp.open") {
+				return {
+					promise: Promise.resolve({
+						status: "opened",
+						serverId: "vtsls",
+						projectRoot: "/repo",
+						canonicalFilePath: "/repo/app.ts",
+						docInstanceId: 1,
+						serverDocVersion: 1,
+						isOwner: true,
+						inSync: true,
+						state: "ready",
+					}),
+				};
+			}
+			return { promise: Promise.resolve({}) };
+		});
+		const fixed: unknown[] = [];
+		const lsp = new NodeLspClient(NODE_A, ch);
+		const bridge = createBridge({ onFixWithAgent: (chip) => fixed.push(chip) });
+		setLspBridge(bridge);
+		bridge.registerNode(NODE_A, lsp);
+
+		const entry = modelRegistry.modelFor(NODE_A, { key: "file:/repo/app.ts", path: "/repo/app.ts" }, "const verifyToken = 1;\n");
+		await bridge.syncFileModel(NODE_A, "/repo/app.ts", entry.model, {
+			modelIncarnation: entry.modelIncarnation,
+			visible: true,
+			localRevision: 1,
+		});
+		const docHash = await sha256TextHex(entry.model.getValue());
+		ch.emitEvent({
+			type: "lsp.diagnostics",
+			serverId: "vtsls",
+			projectRoot: "/repo",
+			filePath: "/repo/app.ts",
+			docInstanceId: 1,
+			serverDocVersion: 1,
+			diagPubSeq: 1,
+			docHash,
+			truncated: false,
+			totalCount: 1,
+			diagnostics: [
+				{
+					range: { start: { line: 0, character: 6 }, end: { line: 0, character: 17 } },
+					severity: 1,
+					message: "Type mismatch",
+				},
+			],
+		});
+
+		const ed = createFakeEditor(entry.model);
+		ed.editor.setPosition({ lineNumber: 1, column: 8 });
+		const fakeSelection = new monaco.Selection(1, 7, 1, 18);
+		const editorWithSel = Object.assign(ed.editor, { getSelection: () => fakeSelection });
+
+		const added: unknown[] = [];
+		const foundQueries: string[] = [];
+		const items = buildEditorContextMenuItems({
+			editor: editorWithSel,
+			model: entry.model,
+			scope: NODE_A,
+			path: "/repo/app.ts",
+			onAddToChat: (sel) => added.push(sel),
+			onAddToNewChat: (sel) => added.push({ new: true, sel }),
+			onFindInFiles: (q) => foundQueries.push(q),
+		});
+
+		const ids = items.filter((e): e is Extract<typeof e, { id: string }> => typeof e === "object" && "id" in e).map((e) => e.id);
+		expect(ids).toEqual([
+			"add-to-chat",
+			"add-to-new-chat",
+			"fix-with-agent",
+			"goto-definition",
+			"peek-definition",
+			"goto-references",
+			"quick-fix",
+			"find-in-files",
+			"cut",
+			"copy",
+			"paste",
+			"change-all-occurrences",
+			"copy-path-line",
+			"copy-path",
+			"command-palette",
+		]);
+
+		const findItem = items.find((e) => typeof e === "object" && "id" in e && e.id === "find-in-files");
+		expect(findItem && typeof findItem === "object" && "label" in findItem && findItem.label).toBe('Find "verifyToken" in Files');
+		if (findItem && typeof findItem === "object" && "run" in findItem) findItem.run?.();
+		expect(foundQueries).toEqual(["verifyToken"]);
+
+		const fixItem = items.find((e) => typeof e === "object" && "id" in e && e.id === "fix-with-agent");
+		if (fixItem && typeof fixItem === "object" && "run" in fixItem) fixItem.run?.();
+		expect(fixed).toHaveLength(1);
+
+		const addItem = items.find((e) => typeof e === "object" && "id" in e && e.id === "add-to-chat");
+		if (addItem && typeof addItem === "object" && "run" in addItem) addItem.run?.();
+		expect(added[0]).toMatchObject({ path: "/repo/app.ts", startLine: 1, endLine: 1, snippet: "verifyToken" });
 
 		lsp.dispose();
 	});

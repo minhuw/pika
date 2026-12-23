@@ -14,6 +14,7 @@ import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
 import type { Renderer } from "../../nodes/renderer";
+import { requestSearchFocus } from "../../nodes/search-helpers";
 import { resolveSlashCommands } from "../../nodes/slash-commands";
 import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
@@ -596,6 +597,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									}));
 									agentCtrl.setCompanionDraft(true);
 									surfaces.addCodeSelectionToChat(selection);
+								}}
+								onFindInFiles={(query: string) => {
+									shell.setDomain("agents");
+									shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar: "search" });
+									requestSearchFocus({ replace: false, query });
 								}}
 								surfaceChips={surfaces.activeSurfaceChips}
 								onDismissSurfaceChip={surfaces.dismissSurfaceChip}
