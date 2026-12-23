@@ -281,6 +281,7 @@ const MORE_ROUTES: readonly MoreRoute[] = [
 	{ to: "/chatrooms", label: "Chatrooms", icon: "message", within: ["/chatrooms/"] },
 	{ to: "/memory", label: "Memory", icon: "memory" },
 	{ to: "/extensions", label: "Extensions", icon: "tool" },
+	{ to: "/arena", label: "Arena", icon: "arena" },
 	{ to: "/docs", label: "Documentation", icon: "file", within: ["/docs/"], group: "admin" },
 	{ to: "/settings", label: "Settings", icon: "settings", within: ["/settings/"], group: "admin" },
 ];

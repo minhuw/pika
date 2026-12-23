@@ -114,6 +114,75 @@ export interface CommandUsage {
 	lastAt: number | null;
 }
 
+/** A model that took part in an Arena match. */
+export interface ArenaIdentity {
+	provider: string;
+	modelId: string;
+	/** The thinking level it ran at, as pi reports it. */
+	thinking?: string;
+}
+
+/** One side of an Arena match: its model, and what it produced. Sent only once the match has a verdict. */
+export interface ArenaCandidate extends ArenaIdentity {
+	durationMs?: number;
+	tokens?: number;
+	sessionId?: string;
+	commit?: string;
+}
+
+/**
+ * Where a match stands: `dispatch` (the workers are running), `ready` (both finished and the judge has the blind
+ * report), `failed` (no verdict is due), `verdict` (the judge voted), `adoption` (what was integrated is recorded).
+ */
+export type ArenaPhase = "dispatch" | "ready" | "failed" | "verdict" | "adoption";
+
+export type ArenaFailure = "quota" | "timeout" | "cancelled" | "error";
+
+/** The judge's blind pick: a side, or no side at all. */
+export type ArenaVerdict = "A" | "B" | "tie" | "neither" | "inconclusive";
+
+/** What the coordinator actually integrated after the reveal. */
+export type ArenaAdoption = "A" | "B" | "both" | "neither";
+
+/**
+ * A Foreman Arena match (`GET /api/v1/arena/matches`, owner only): two workers solved one task and a judge compared
+ * them blind. `judge`, `workers`, `verdict`, and `reason` come only with the `verdict` and `adoption` phases, and
+ * `adopted` and `repaired` only with `adoption`. No prompts, previews, or branch names are sent.
+ */
+export interface ArenaMatch {
+	matchId: string;
+	/** The coordinator session that ran the match. */
+	sessionId: string;
+	project: string | null;
+	/** When the match was dispatched, as an ISO timestamp. */
+	startedAt: string;
+	description: string;
+	category: string;
+	phase: ArenaPhase;
+	judge?: ArenaIdentity;
+	workers?: { A: ArenaCandidate; B: ArenaCandidate };
+	failure?: ArenaFailure;
+	verdict?: ArenaVerdict;
+	reason?: string;
+	adopted?: ArenaAdoption;
+	repaired?: boolean;
+}
+
+/** A worker's record across all rated Arena matches, grouped by exact provider and model id. */
+export interface ArenaRanking {
+	provider: string;
+	modelId: string;
+	elo: number;
+	wins: number;
+	draws: number;
+	losses: number;
+}
+
+export interface ArenaMatchPage extends Page<ArenaMatch> {
+	/** The first page alone includes the overall rankings, in descending Elo order. */
+	rankings?: ArenaRanking[];
+}
+
 export interface HerderLink {
 	runId: string;
 	stepKey: string;

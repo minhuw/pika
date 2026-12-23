@@ -42,7 +42,7 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 		const nav = await screen.findByRole("navigation", { name: "Main" }, firstRender);
 		await within(nav).findByRole("link", { name: "Active sessions" });
 		fireEvent.click(within(nav).getByRole("button", { name: "More" }));
-		expect((await screen.findAllByRole("menuitem")).map((el) => el.textContent)).toEqual(["Chatrooms", "Memory", "Extensions", "Documentation", "Settings"]);
+		expect((await screen.findAllByRole("menuitem")).map((el) => el.textContent)).toEqual(["Chatrooms", "Memory", "Extensions", "Arena", "Documentation", "Settings"]);
 		fireEvent.click(screen.getByRole("menuitem", { name: "Settings" }));
 		await waitEl("[data-client-settings='general']", document, firstRender);
 		view.unmount();

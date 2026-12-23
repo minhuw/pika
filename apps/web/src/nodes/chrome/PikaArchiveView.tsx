@@ -3,7 +3,7 @@
  * (`docs/specs/DESIGN.workspace.v2.md` §1.1, §2.1–§2.2).
  *
  * Keeps the user inside the inset desktop canvas while browsing historical & analytics views:
- * Sessions, Herder runs, Memory, Statistics (including owner-only Visitors), Extensions,
+ * Sessions, Herder runs, Memory, Statistics (including owner-only Visitors), Extensions, Arena,
  * and Search. Live fleet telemetry lives in the dedicated `Fleet` domain (`FleetView.tsx`),
  * and configuration surfaces (Appearance, Nodes, Publishing, Models) live in Settings.
  */
@@ -19,6 +19,7 @@ import { SearchPage } from "../../pages/Search";
 import { SessionListPage } from "../../pages/SessionList";
 import { tip } from "./Tooltips";
 
+const ArenaPage = lazy(() => import("../../pages/Arena").then((module) => ({ default: module.ArenaPage })));
 const StatisticsPage = lazy(() => import("../../pages/Statistics").then((module) => ({ default: module.StatisticsPage })));
 
 export type PikaArchiveSection =
@@ -27,6 +28,7 @@ export type PikaArchiveSection =
 	| "memory"
 	| "statistics"
 	| "extensions"
+	| "arena"
 	| "search";
 
 export interface PikaArchiveSectionMeta {
@@ -42,6 +44,7 @@ export const PIKA_ARCHIVE_SECTIONS: readonly PikaArchiveSectionMeta[] = [
 	{ id: "memory", label: "Memory", icon: "memory", group: "archive" },
 	{ id: "statistics", label: "Statistics", icon: "statistics", group: "archive" },
 	{ id: "extensions", label: "Extensions", icon: "tool", group: "archive" },
+	{ id: "arena", label: "Arena", icon: "arena", group: "archive" },
 	{ id: "search", label: "Search", icon: "search", group: "archive" },
 ] as const;
 
@@ -183,6 +186,10 @@ export function PikaArchiveCanvas({ section, className }: PikaArchiveCanvasProps
 					</Suspense>
 				) : section === "extensions" ? (
 					<ExtensionsPage />
+				) : section === "arena" ? (
+					<Suspense fallback={<ArchiveSectionLoading />}>
+						<ArenaPage />
+					</Suspense>
 				) : (
 					<SearchPage />
 				)}

@@ -3,6 +3,8 @@ import { withBase } from "../../src/lib/base";
 import { findMentions } from "../../src/lib/mentions";
 import { bareModel, bareModelOf } from "../../src/lib/model";
 import type {
+	ArenaMatch,
+	ArenaRanking,
 	AuthMode,
 	SwarmBoard,
 	BrowserSession,
@@ -331,6 +333,9 @@ export function createFakeServer({
 	runs = [],
 	herderEventLimit,
 	hits = [],
+	arenaMatches = [],
+	arenaRankings = [],
+	arena = true,
 	password,
 	authMode,
 	authenticated = false,
@@ -360,6 +365,11 @@ export function createFakeServer({
 	herderEventLimit?: number;
 	/** Search hits; the fake matches `q` against the snippet text and applies device/project via the sessions. */
 	hits?: SearchHit[];
+	/** Arena matches, newest first, as `GET arena/matches` pages them: 50 by default, 100 at most. */
+	arenaMatches?: ArenaMatch[];
+	arenaRankings?: ArenaRanking[];
+	/** Serves `GET arena/matches`; set `false` to simulate an N-1 server returning 404. */
+	arena?: boolean;
 	/** Requires a login cookie for everything but `me` and `login`. */
 	password?: string;
 	/** Defaults to `password` with a password and `none` without one. */
@@ -1019,6 +1029,18 @@ export function createFakeServer({
 				totalEvents,
 				...(truncated ? { truncated: true } : {}),
 				...(nextFrom !== undefined ? { nextFrom } : {}),
+			});
+		}
+		if (parts[0] === "arena" && parts[1] === "matches") {
+			// Owner only, like every route under `api/v1/`; there is no public Arena route.
+			if (!arena) return json(404, { error: "not_found" });
+			if (parts.length !== 2 || method !== "GET") return json(405, { error: "method not allowed" });
+			const start = Math.max(Number(params.get("cursor") ?? 0) || 0, 0);
+			const limit = Math.min(Math.max(Number(params.get("limit") ?? 50) || 50, 1), 100);
+			return json(200, {
+				...(start === 0 && { rankings: arenaRankings }),
+				items: arenaMatches.slice(start, start + limit),
+				nextCursor: start + limit < arenaMatches.length ? String(start + limit) : null,
 			});
 		}
 		if (parts[0] === "memory" && method === "GET") {

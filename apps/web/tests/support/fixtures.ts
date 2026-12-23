@@ -1,5 +1,5 @@
 // Fixtures shaped like pi session JSONL lines (session-format.md, message-types.md).
-import type { BrowserSession, Entry, OnlineSession, RawEntry, RelayEvent, SessionDetail, Turn } from "../../src/lib/types";
+import type { ArenaMatch, BrowserSession, Entry, OnlineSession, RawEntry, RelayEvent, SessionDetail, Turn } from "../../src/lib/types";
 
 const T0 = Date.parse("2026-10-20T09:00:00.000Z");
 
@@ -141,6 +141,20 @@ export function turn(index: number, startSeq: number, endSeq: number, extra: Par
 		cost: 0.31,
 		tokens: { input: 1000, output: 200, cacheRead: 5000, cacheWrite: 0 },
 		finalText: `Final answer ${index + 1}`,
+		...extra,
+	};
+}
+
+/** An Arena match as `GET arena/matches` lists it; `extra` carries the phase and whatever that phase reveals. */
+export function arenaMatch(matchId: string, extra: Partial<ArenaMatch> = {}): ArenaMatch {
+	return {
+		matchId,
+		sessionId: "s-main",
+		project: "pika",
+		startedAt: iso(0),
+		description: `Task ${matchId}`,
+		category: "bugfix",
+		phase: "dispatch",
 		...extra,
 	};
 }

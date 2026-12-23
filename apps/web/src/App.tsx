@@ -17,6 +17,7 @@ import { NotFoundPage } from "./pages/NotFound";
 
 // Route-level code splitting: every primary page loads on demand so the initial `index.js` entry stays lean.
 const ActiveSessionsPage = lazy(() => import("./pages/ActiveSessions").then((module) => ({ default: module.ActiveSessionsPage })));
+const ArenaPage = lazy(() => import("./pages/Arena").then((module) => ({ default: module.ArenaPage })));
 const ChatroomsPage = lazy(() => import("./pages/Chatrooms").then((module) => ({ default: module.ChatroomsPage })));
 const DocsPage = lazy(() => import("./pages/Docs").then((module) => ({ default: module.DocsPage })));
 const ExtensionsPage = lazy(() => import("./pages/Extensions").then((module) => ({ default: module.ExtensionsPage })));
@@ -317,6 +318,7 @@ export function AppRoutes() {
 						/>
 						<Route path="statistics" element={<Suspense fallback={<SessionPageLoading />}><StatisticsPage /></Suspense>} />
 						<Route path="extensions" element={<Suspense fallback={<PageLoading />}><ExtensionsPage /></Suspense>} />
+						<Route path="arena" element={<Suspense fallback={<PageLoading />}><ArenaPage /></Suspense>} />
 						<Route path="runs" element={<Suspense fallback={<PageLoading />}><HerderRunsPage /></Suspense>} />
 						<Route path="runs/:id" element={<Suspense fallback={<PageLoading />}><HerderRunPage /></Suspense>} />
 						<Route path="active" element={<Suspense fallback={<PageLoading />}><ActiveSessionsPage /></Suspense>} />

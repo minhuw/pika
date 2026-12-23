@@ -208,11 +208,11 @@ describe("FleetCanvas", () => {
 });
 
 describe("PikaArchiveView", () => {
-	it("renders PikaArchiveSidebar with all 6 pure archive sections and excludes live Active fleet", () => {
-		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "herder", "memory", "statistics", "extensions", "search"]);
-		for (const ok of ["sessions", "search"]) expect(isPikaArchiveSection(ok)).toBe(true);
+	it("renders PikaArchiveSidebar with all 7 pure archive sections and excludes live Active fleet", () => {
+		expect(PIKA_ARCHIVE_SECTIONS.map((s) => s.id)).toEqual(["sessions", "herder", "memory", "statistics", "extensions", "arena", "search"]);
+		for (const ok of ["sessions", "arena", "search"]) expect(isPikaArchiveSection(ok)).toBe(true);
 		for (const bad of ["active", "devices", "publishing", "settings", "unknown"]) expect(isPikaArchiveSection(bad)).toBe(false);
-		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("search")]).toEqual(["Sessions", "Search"]);
+		expect([getPikaArchiveSectionLabel("sessions"), getPikaArchiveSectionLabel("arena"), getPikaArchiveSectionLabel("search")]).toEqual(["Sessions", "Arena", "Search"]);
 
 		const [onSelectSection, onCollapse] = [vi.fn(), vi.fn()];
 		const { container, rerender } = render(<PikaArchiveSidebar section="sessions" onSelectSection={onSelectSection} onCollapse={onCollapse} />);
@@ -238,7 +238,7 @@ describe("PikaArchiveView", () => {
 		const server = createFakeServer({ features: ["relay", "nodes"] });
 		const cases: readonly [PikaArchiveSection, RegExp][] = [
 			["sessions", /^Sessions$/i], ["herder", /^Herder runs$/i],
-			["memory", /^Memory$/i], ["statistics", /^Statistics$/i], ["extensions", /^Extensions$/i], ["search", /^Search$/i],
+			["memory", /^Memory$/i], ["statistics", /^Statistics$/i], ["extensions", /^Extensions$/i], ["arena", /^Arena$/i], ["search", /^Search$/i],
 		];
 
 		for (const [section, heading] of cases) {
