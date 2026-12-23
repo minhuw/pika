@@ -14,7 +14,7 @@ use crate::query::{
 use crate::ws_hub::{
     AssignAgentWorkspaceInput, CreateRelayRoomInput, DeckProjectInput, PostRelayMessageInput,
     RoomMemberActionInput, WS_CLOSE_UNAUTHORIZED, WS_HELLO_TIMEOUT_MS, WorkspaceCreateInput,
-    WorkspacePatchInput, WsAttachment, WsKind, broadcast_nodes_to_browsers,
+    WorkspacePatchInput, WsAttachment, WsKind, backfill_relay_handles, broadcast_nodes_to_browsers,
     build_cloud_browser_initial_frames, build_node_browser_initial_frames, close_conns_by_tag,
     http_agents_list,
     http_deck_project_create, http_deck_project_delete, http_deck_project_keys,
@@ -259,6 +259,12 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
+    if subpath.starts_with("/relay/")
+        && let Err(e) = backfill_relay_handles(env.meta, env.id_gen, env.clock.now_ms())
+    {
+        return Some(map_hub_err(crate::ws_hub::HubHttpError::from_err(e)));
+    }
+
     if let Some(rest) = subpath.strip_prefix("/relay/rooms/") {
         if let Some(name_raw) = rest.strip_suffix("/members") {
             let name = pct_decode(name_raw);
@@ -274,6 +280,7 @@ where
                     env.meta,
                     env.ws_transport,
                     env.clock,
+                    env.id_gen,
                     &name,
                     body,
                 )));
@@ -353,7 +360,9 @@ where
         }
         ("POST", "/relay/rooms") => {
             let body: CreateRelayRoomInput = or_ret_some!(parse_json_body(req));
-            Some(resp_hub(http_relay_room_create(env.meta, env.clock, body)))
+            Some(resp_hub(http_relay_room_create(
+                env.meta, env.clock, env.id_gen, body,
+            )))
         }
         ("GET", "/workspaces") => Some(resp_hub(http_workspaces_list(env.meta))),
         ("POST", "/workspaces") => {
@@ -377,6 +386,7 @@ where
                 env.meta,
                 env.ws_transport,
                 env.clock,
+                env.id_gen,
                 &pct_decode(node_raw),
                 &pct_decode(agent_raw),
                 body,

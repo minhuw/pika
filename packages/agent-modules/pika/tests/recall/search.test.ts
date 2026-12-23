@@ -48,6 +48,10 @@ it("passes sort and limit, says when nothing matches, and rejects limits outside
 	expect(result).toMatchObject({ isError: false, text: `${PREAMBLE}\nNo past session matches "nothing" in every project.` });
 	expect((await env.call("recall_search", { query: "x", limit: 50 }, h)).isError).toBe(true);
 	expect(env.pika.requests).toHaveLength(1);
+
+	const blankOpts = await env.call("recall_search", { query: "nothing", scope: "", project: " ", sort: "", limit: 0 }, h);
+	expect(blankOpts.isError).toBe(false);
+	expect(Object.fromEntries(env.pika.requestsTo("search")[1]!.query)).toMatchObject({ sort: "relevance", limit: "8" });
 });
 
 it("resolves scope project via git project identity (explicit project wins) and falls back to cwd basename", async () => {

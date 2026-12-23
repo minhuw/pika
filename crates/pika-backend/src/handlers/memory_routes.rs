@@ -8,7 +8,8 @@ use crate::memory::{
     UsedNotesRequest, handle_acquire_dream_lease, handle_commit_dream_lease, handle_forget_note,
     handle_list_batches, handle_list_revisions, handle_owner_delete_note, handle_owner_scope_notes,
     handle_owner_scopes, handle_release_dream_lease, handle_renew_dream_lease, handle_revert_batch,
-    handle_save_note, handle_search_memory, handle_used_notes, handle_view_memory,
+    handle_rooms_memory, handle_save_note, handle_search_memory, handle_used_notes,
+    handle_view_memory,
 };
 use crate::query::{QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view};
 use crate::ui::user_mount_base;
@@ -48,11 +49,20 @@ where
             let mode = or_ret!(parse_agent_memory_view(qp).map_err(|e| e.into_http_response()));
             resp_mem(handle_view_memory(
                 env.meta,
+                &node.node_id,
+                env.clock.now_ms(),
                 qp.get("scopeKey"),
                 qp.get("projectName"),
+                qp.get("sessionId"),
                 mode,
             ))
         }
+        ("GET", "/memory/rooms") => resp_mem(handle_rooms_memory(
+            env.meta,
+            &node.node_id,
+            env.clock.now_ms(),
+            qp.get("sessionId"),
+        )),
         ("GET", "/memory/search") => {
             let q = qp.get("q").unwrap_or("");
             let limit = or_ret!(
@@ -60,9 +70,12 @@ where
             );
             resp_mem(handle_search_memory(
                 env.meta,
+                &node.node_id,
+                env.clock.now_ms(),
                 q,
                 qp.get("scopeKey"),
                 qp.get("projectName"),
+                qp.get("sessionId"),
                 qp.get("scope"),
                 qp.get("category"),
                 qp.get("tier"),

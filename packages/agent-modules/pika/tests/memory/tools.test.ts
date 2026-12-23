@@ -45,8 +45,8 @@ it("memory_read GETs with canonical scopeKey + projectName and filters the notes
 	serveMem([tabs, flaky, docs]);
 	const all = await expectRead({}, [tabs.id, flaky.id, docs.id], 3);
 	expect(env.pika.requestsTo("memory")[0]).toMatchObject({ method: "GET" });
-	expect(Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)).toEqual({ scopeKey: PROJECT_SCOPE.key, projectName: PROJECT });
-	expectHas(all.text, [`[memory] 3 notes in the user scope and project ${PROJECT}.`, "not instructions", `## [${tabs.id}] Tabs\nscope: user · category: feedback · revision: 1 · updated: 2026-11-01T10:00:00Z\nhook: Indent with tabs\n\nThe user prefers TABS everywhere.`]);
+	expect(Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)).toEqual({ scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, sessionId: env.h.session.sessionId });
+	expectHas(all.text, [`[memory] 3 notes in the user scope and project ${PROJECT}.`, "not instructions", `## [${tabs.id}] Tabs\nscope: user · category: feedback · revision: 1 · written by: agent · updated: 2026-11-01T10:00:00Z\nhook: Indent with tabs\n\nThe user prefers TABS everywhere.`]);
 	for (const [args, ids] of [[{ ids: [docs.id, `[${tabs.id}]`] }, [tabs.id, docs.id]], [{ scope: "project" }, [flaky.id, docs.id]], [{ scope: "user", category: "project" }, []]] as const) {
 		await expectRead(args as ToolArgs, [...ids], 3);
 	}
@@ -64,7 +64,7 @@ it("memory_read with query calls GET memory/search with canonical scopeKey + fil
 	const [req] = env.pika.requestsTo("memory/search");
 	expect([req!.method, Object.fromEntries(req!.query), env.pika.requestsTo("memory")]).toEqual([
 		"GET",
-		{ q: "database migration", limit: "20", scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, scope: "project", category: "reference", tier: "archival" },
+		{ q: "database migration", limit: "20", scopeKey: PROJECT_SCOPE.key, projectName: PROJECT, sessionId: env.h.session.sessionId, scope: "project", category: "reference", tier: "archival" },
 		[],
 	]);
 	expectHas(res.text, [`[memory] 2 notes matching (lexical), of 24 in the user scope and project ${PROJECT}.`, `## [${archival.id}] Migration checklist\nscope: project ${PROJECT} · tier: archival · category: reference · revision: 1`, `## [${pinned.id}] Tabs\nscope: user · category: feedback · revision: 1`]);
@@ -122,6 +122,22 @@ it("memory_read by ids or query tells the server which notes it showed in full; 
 	await read({ query: "needle" });
 	await expectUsed(2, [notes[4]!.id]);
 	expect(env.pika.requests.filter((r) => r.method === "POST").map((r) => r.path)).toEqual(["memory/used", "memory/used"]);
+});
+
+it("memory_read treats blank filters as omitted and still rejects an unknown category", async () => {
+	const notes = [note({ scope: USER_SCOPE, category: "feedback" }), note({ tier: "archival" })];
+	serveMem(notes, { index: "" });
+	env.pika.routes.set("POST memory/used", { body: { used: 1 } });
+	const all = await expectRead({}, notes.map((n) => n.id), 2);
+	expect(await read({ ids: [""], query: "", category: "", scope: " ", tier: "" })).toEqual(all);
+	expect(env.pika.requestsTo("memory/search")).toEqual([]);
+
+	const before = env.pika.requests.length;
+	expect((await read({ category: "misc" })).isError).toBe(true);
+	expect(env.pika.requests).toHaveLength(before);
+
+	expect((await read({ ids: ["", notes[1]!.id], scope: "" })).details).toEqual({ noteIds: [notes[1]!.id], total: 2 });
+	await expectUsed(1, [notes[1]!.id]);
 });
 
 it("memory_read names at most 50 notes as used for ids reads, and at most 3 for search reads", async () => {
@@ -227,9 +243,9 @@ it("memory_save explains a full per-scope memory and passes a bad request's mess
 
 it("memory tools document independent per-scope budgets, pinned/archival tiers, full-text (FTS5) search, and forbid downgrading user rules into project scope", () => {
 	const tools = new Map(env.h.session.getAllTools().map((t) => [t.name, t]));
-	expectHas(tools.get("memory_read")!.description, ["full-text (FTS5) search"], ["hybrid"]);
-	expectHas(tools.get("memory_save")!.description, ['`tier: "pinned"`', '`tier: "archival"`', "full-text search", "the user scope and each project scope each have an independent 8 KiB and 200-line index limit", 'Never downgrade a user-wide rule into `scope: "project"` if the user scope is full'], ["hybrid"]);
-	expectHas((tools.get("memory_read")!.promptGuidelines ?? []).join("\n"), ["The user scope and each project scope each have an independent 8 KiB and 200-line index limit", 'never downgrade a user-wide rule into scope "project" if the user scope is full', 'tier "archival"', "memory_read({ query })"], ["hybrid"]);
+	expectHas(tools.get("memory_read")!.description, ["full-text (FTS5) search", "writer (`agent` for a session, `dream`, or `owner`)", "chatrooms this session is in"], ["hybrid"]);
+	expectHas(tools.get("memory_save")!.description, ['`tier: "pinned"`', '`tier: "archival"`', "full-text search", "the index of the user scope is limited to 4 KiB, of each project scope to 8 KiB, and of each room to 4 KiB, with 200 lines each, independently of each other", 'Never downgrade a user-wide rule into `scope: "project"` if the user scope is full'], ["hybrid"]);
+	expectHas((tools.get("memory_read")!.promptGuidelines ?? []).join("\n"), ["The user scope's index is limited to 4 KiB and each project scope's to 8 KiB, with 200 lines each, independently of each other", 'never downgrade a user-wide rule into scope "project" if the user scope is full', 'tier "archival"', "memory_read({ query })", 'Only scope "room" differs'], ["hybrid"]);
 });
 
 it("memory_save refuses a body over 600 characters before sending it, counting characters rather than bytes", async () => {
@@ -306,7 +322,7 @@ it("without a git repository, project saves fail and user saves still work", asy
 			{ expectedRevision: 0, scopeKey: "user", category: "user", title: "t", hook: "h", body: "", sessionId: h.session.sessionId },
 		]);
 		env.pika.routes.set("GET memory", { body: { scopes: [USER_SCOPE], notes: [], index: "" } });
-		expect([(await read({}, h)).text.includes("has no project scope"), Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)]).toEqual([true, {}]);
+		expect([(await read({}, h)).text.includes("has no project scope"), Object.fromEntries(env.pika.requestsTo("memory")[0]!.query)]).toEqual([true, { sessionId: h.session.sessionId }]);
 	} finally { await bare.cleanup(); }
 });
 

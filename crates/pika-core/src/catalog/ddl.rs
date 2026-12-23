@@ -23,6 +23,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "relay_events",
     "relay_mailbox",
     "relay_boards",
+    "relay_handles",
     "projects",
     "visitor_views",
     "owner_tokens",
@@ -70,7 +71,7 @@ pub const REINDEX_CLEAR_TABLES: &[&str] = &[
 
 pub const CATALOG_SCHEMA_SQL: &str = r#"
 -- ============================================================================
--- A. Non-Derived State Tables (42 tables)
+-- A. Non-Derived State Tables (43 tables)
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -314,6 +315,12 @@ CREATE TABLE IF NOT EXISTS relay_boards (
     updated_at INTEGER NOT NULL,
     received_at INTEGER NOT NULL,
     cards_json TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS relay_handles (
+    handle TEXT PRIMARY KEY COLLATE NOCASE,
+    session_id TEXT NOT NULL UNIQUE,
+    assigned_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS projects (

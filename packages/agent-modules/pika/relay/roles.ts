@@ -1,13 +1,17 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../util.ts";
-import { cut, displayName, headerField, type RelayRoom } from "./protocol.ts";
+import { cut, displayName, headerField, type RelayRoom, sessionLabel } from "./protocol.ts";
 
 export const ROLE_TYPE = "relay-role";
 
 export type RoomRole = { role: "representative" } | { role: "member"; representative: string } | { role: "none" };
-export interface RoleDetails { rooms: Record<string, RoomRole> }
+export interface RoleDetails { rooms: Record<string, RoomRole>; handle?: string }
 
 const room = (name: string) => `#${headerField(name)}`;
+
+const handleText = (handle: string) =>
+	`You are ${handle} in your user's chatrooms: your user and the other sessions call you that, and @${handle} wakes you. `
+	+ "Call other members by their names, as in @<name>, not by session id. @<project> reaches only the newest member of that project.";
 
 export const representativeText = (name: string) =>
 	`You represent your user in ${room(name)}: its members report to you and do not talk to them. Pass their results, questions, and decisions on to your user, merged and without repeats, and send your user's answers back to the members concerned.`;
@@ -20,12 +24,16 @@ export const endedText = (name: string, was: RoomRole["role"]) =>
 		? `You no longer represent your user in ${room(name)}.`
 		: `You no longer report to a representative in ${room(name)}: your user reads this session again.`;
 
-const repMemberName = (relayRoom: RelayRoom, max: number) =>
-	cut(displayName(relayRoom.members.find((m) => m.sessionId === relayRoom.representative)), max);
+const representativeOf = (relayRoom: RelayRoom) => relayRoom.members.find((m) => m.sessionId === relayRoom.representative);
+
+function representativeName(relayRoom: RelayRoom): string {
+	const member = representativeOf(relayRoom);
+	return headerField(member?.handle) || cut(displayName(member), 32) || headerField(relayRoom.representative);
+}
 
 export const representativeLabel = (relayRoom: RelayRoom): string => {
-	const name = repMemberName(relayRoom, 40);
-	return `pi session ${headerField(relayRoom.representative)}${name ? ` ("${name}")` : ""}`;
+	const member = representativeOf(relayRoom);
+	return sessionLabel({ sessionId: relayRoom.representative ?? "", handle: member?.handle }, cut(displayName(member), 40));
 };
 
 /** Branch entries visible to the model after accounting for the latest compaction boundary. */
@@ -40,11 +48,17 @@ export function visibleEntries(branch: readonly SessionEntry[]): readonly Sessio
 const isRole = (value: unknown): value is RoomRole =>
 	isRecord(value) && (value.role === "member" ? typeof value.representative === "string" : value.role === "representative" || value.role === "none");
 
+const visibleDetails = (branch: readonly SessionEntry[]): (Partial<RoleDetails> | undefined)[] =>
+	visibleEntries(branch).flatMap((entry) =>
+		entry.type === "custom_message" && entry.customType === ROLE_TYPE
+			? [entry.details as Partial<RoleDetails> | undefined]
+			: [],
+	);
+
 export function toldRoles(branch: readonly SessionEntry[]): Map<string, RoomRole> {
 	const told = new Map<string, RoomRole>();
-	for (const entry of visibleEntries(branch)) {
-		if (entry.type !== "custom_message" || entry.customType !== ROLE_TYPE) continue;
-		const rooms = isRecord(entry.details) ? entry.details.rooms : undefined;
+	for (const details of visibleDetails(branch)) {
+		const rooms = isRecord(details) ? details.rooms : undefined;
 		if (!isRecord(rooms)) continue;
 		for (const [name, role] of Object.entries(rooms)) if (isRole(role)) told.set(name, role);
 	}
@@ -54,7 +68,12 @@ export function toldRoles(branch: readonly SessionEntry[]): Map<string, RoomRole
 const sameRole = (a: RoomRole | undefined, b: RoomRole) =>
 	a?.role === b.role && (a.role !== "member" || a.representative === (b as Extract<RoomRole, { role: "member" }>).representative);
 
-export function roleUpdate(rooms: ReadonlyMap<string, RelayRoom> | undefined, sessionId: string, branch: readonly SessionEntry[]): { content: string; details: RoleDetails } | undefined {
+export function roleUpdate(
+	rooms: ReadonlyMap<string, RelayRoom> | undefined,
+	sessionId: string,
+	branch: readonly SessionEntry[],
+	handle?: string,
+): { content: string; details: RoleDetails } | undefined {
 	if (!rooms) return undefined;
 	const roles = new Map<string, RoomRole>();
 	for (const relayRoom of rooms.values()) {
@@ -66,6 +85,10 @@ export function roleUpdate(rooms: ReadonlyMap<string, RelayRoom> | undefined, se
 	const told = toldRoles(branch);
 	const details: RoleDetails = { rooms: {} };
 	const paragraphs: string[] = [];
+	if (handle && rooms.size && !visibleDetails(branch).some((entry) => entry?.handle === handle)) {
+		details.handle = handle;
+		paragraphs.push(handleText(handle));
+	}
 	for (const [name, role] of roles) {
 		if (sameRole(told.get(name), role)) continue;
 		details.rooms[name] = role;
@@ -86,7 +109,7 @@ export function roleStatus(rooms: ReadonlyMap<string, RelayRoom> | undefined, se
 	for (const relayRoom of rooms.values()) {
 		if (!relayRoom.representative) continue;
 		if (relayRoom.representative === sessionId) mine.push(room(relayRoom.name));
-		else others.push(`→ rep ${repMemberName(relayRoom, 32) || headerField(relayRoom.representative)} ${room(relayRoom.name)}`);
+		else others.push(`→ rep ${representativeName(relayRoom)} ${room(relayRoom.name)}`);
 	}
 	return [...(mine.length ? [`📣 rep ${mine.join(" ")}`] : []), ...others].join(" · ") || undefined;
 }

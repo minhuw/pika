@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
@@ -7,7 +7,10 @@ use pika_core::util::cut_bytes as cut_utf8_bytes;
 use serde_json::{Value, json};
 
 use super::WsTransport;
-use super::helpers::{load_device_names, send_json, set_opt, val_str};
+use super::handles::{handle_of_tx, load_session_handles_tx, session_by_handle_tx};
+use super::helpers::{enrich_labels, load_device_names, send_json, set_opt, val_str};
+
+const MIN_PREFIX_CHARS: usize = 8;
 
 pub(super) struct MailboxRow {
     id: String,
@@ -57,9 +60,12 @@ pub(super) fn send_mailbox_item(
     conn_id: &str,
     to_sid: &str,
     item: MailboxRow,
+    dev_names: &BTreeMap<String, String>,
+    handles: &HashMap<String, String>,
 ) {
-    let from_val =
+    let mut from_val =
         serde_json::from_str::<Value>(&item.from_json).unwrap_or(Value::String(item.from_json));
+    enrich_labels(&mut from_val, dev_names, handles);
     let mentions: Vec<String> = serde_json::from_str(&item.mentions_json).unwrap_or_default();
     let mut msg = json!({
         "type": "message",
@@ -73,6 +79,7 @@ pub(super) fn send_mailbox_item(
         "sentAt": item.sent_at,
     });
     set_opt(&mut msg, "room", item.room);
+    set_opt(&mut msg, "toHandle", handles.get(to_sid).map(String::as_str));
     if !mentions.is_empty() {
         msg["mentions"] = json!(mentions);
     }
@@ -114,7 +121,10 @@ pub(super) fn handle_relay_ack<M: Meta>(
             return Ok(None);
         };
         let from_val: Value = serde_json::from_str(r.get_str(0)?).unwrap_or(Value::Null);
-        let to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+        let mut to_val: Value = serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
+        let dev_names = load_device_names(tx)?;
+        let handles = load_session_handles_tx(tx)?;
+        enrich_labels(&mut to_val, &dev_names, &handles);
         let sender_conns = if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
             tx.query_col::<String>(
                 "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL LIMIT 64",
@@ -257,92 +267,142 @@ pub(super) fn record_rejected_relay_event<M: Meta>(
     })
 }
 
+/// The `@token`s in message text, each once. An `@` starts one unless an ASCII letter or digit or
+/// one of `._-+/@=` or a backtick is before it; the token is the longest run of at most 128
+/// characters of `[A-Za-z0-9._-]` after it, without its trailing `.`, `_`, and `-`.
 pub(super) fn extract_mentions(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let boundary = i == 0 || {
-                let prev = bytes[i - 1];
-                prev.is_ascii_whitespace()
-                    || matches!(prev, b'(' | b'[' | b'{' | b',' | b':' | b';' | b'"' | b'\'')
-            };
-            if boundary {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || matches!(bytes[end], b'.' | b'_' | b'-'))
-                {
-                    end += 1;
-                }
-                let len = end - start;
-                if (1..=128).contains(&len) {
-                    let token = &text[start..end];
-                    if !found
-                        .iter()
-                        .any(|existing: &String| existing.eq_ignore_ascii_case(token))
-                    {
-                        found.push(token.to_owned());
-                    }
-                }
-                i = end;
-                continue;
-            }
+    let in_token = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let before = at.checked_sub(1).map(|i| text.as_bytes()[i]);
+        if before.is_some_and(|b| in_token(b) || matches!(b, b'+' | b'/' | b'@' | b'=' | b'`')) {
+            continue;
         }
-        i += 1;
+        let rest = &text[at + 1..];
+        let run = rest
+            .bytes()
+            .take(128)
+            .take_while(|b| in_token(*b))
+            .count();
+        let token = rest[..run].trim_end_matches(['.', '_', '-']);
+        if !token.is_empty() && !found.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+            found.push(token.to_owned());
+        }
     }
     found
 }
 
-fn matches_mention(
-    token: &str,
-    session_id: &str,
-    name: Option<&str>,
-    title: Option<&str>,
-    project: Option<&str>,
-) -> bool {
-    let lower = token.to_ascii_lowercase();
-    if session_id.eq_ignore_ascii_case(token)
-        || (lower.len() >= 8 && session_id.to_ascii_lowercase().starts_with(&lower))
-    {
-        return true;
-    }
-    let slug = |s: &str| {
-        s.trim()
-            .chars()
-            .map(|c| {
-                if c.is_whitespace() {
-                    '-'
-                } else {
-                    c.to_ascii_lowercase()
-                }
-            })
-            .collect::<String>()
+fn in_project(project: Option<&str>, token: &str) -> bool {
+    let Some(project) = project.filter(|p| !p.is_empty()) else {
+        return false;
     };
-    let check_field = |val: Option<&str>| -> bool {
-        let Some(v) = val else { return false };
-        v.eq_ignore_ascii_case(token) || slug(v) == lower || v.replace(' ', "_") == token
-    };
-    check_field(name) || check_field(title) || check_field(project)
+    let slug: String = project
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() {
+                '-'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    project.eq_ignore_ascii_case(token)
+        || slug == token.to_ascii_lowercase()
+        || project.replace(' ', "_") == token
 }
 
 struct RoomMemberCandidate {
     session_id: String,
+    handle: Option<String>,
     device: Option<String>,
     name: Option<String>,
     title: Option<String>,
     project: Option<String>,
     conn_id: Option<String>,
+    joined_at: i64,
+}
+
+impl RoomMemberCandidate {
+    fn target_json(&self, dev_names: &BTreeMap<String, String>) -> Value {
+        let mut target = json!({ "sessionId": self.session_id });
+        set_opt(&mut target, "handle", self.handle.as_deref());
+        if let Some(ref d) = self.device {
+            target["device"] = json!(d);
+            target["deviceName"] =
+                json!(dev_names.get(d).map(String::as_str).unwrap_or(d.as_str()));
+        }
+        set_opt(&mut target, "name", self.name.as_deref());
+        set_opt(&mut target, "title", self.title.as_deref());
+        set_opt(
+            &mut target,
+            "project",
+            self.project.as_deref().filter(|p| !p.is_empty()),
+        );
+        target
+    }
+}
+
+enum MentionMatch<'a> {
+    Everyone,
+    Member(&'a RoomMemberCandidate),
+    Ambiguous(Vec<&'a RoomMemberCandidate>),
+    Nobody,
+}
+
+/// What `token` names among `members`, by the first rule that matches: everyone, handle, exact
+/// session id, project (newest member only), or `>= 8`-char session id prefix (unique or
+/// ambiguous).
+fn match_room_mention<'a>(
+    token: &str,
+    members: &'a [RoomMemberCandidate],
+) -> MentionMatch<'a> {
+    if token == "*"
+        || token.eq_ignore_ascii_case("all")
+        || token.eq_ignore_ascii_case("everyone")
+    {
+        return MentionMatch::Everyone;
+    }
+    let by_handle = members.iter().find(|m| {
+        m.handle
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(token))
+    });
+    let by_id = || members.iter().find(|m| m.session_id.eq_ignore_ascii_case(token));
+    let by_project = || {
+        members
+            .iter()
+            .filter(|m| in_project(m.project.as_deref(), token))
+            .max_by_key(|m| (m.joined_at, &m.session_id))
+    };
+    if let Some(member) = by_handle.or_else(by_id).or_else(by_project) {
+        return MentionMatch::Member(member);
+    }
+    if token.len() < MIN_PREFIX_CHARS {
+        return MentionMatch::Nobody;
+    }
+    let matched: Vec<&RoomMemberCandidate> = members
+        .iter()
+        .filter(|m| {
+            m.session_id
+                .get(..token.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(token))
+        })
+        .collect();
+    match matched.as_slice() {
+        [] => MentionMatch::Nobody,
+        [single] => MentionMatch::Member(single),
+        _ => MentionMatch::Ambiguous(matched),
+    }
 }
 
 struct ResolvedMentions {
     resolved_ids: Vec<String>,
     notified_targets: Vec<Value>,
-    online_conns: Vec<(String, String)>,
+    online_conns: Vec<(String, String, Option<String>)>,
     offline_sessions: Vec<String>,
     unmatched: Vec<String>,
+    ambiguous: Vec<Value>,
 }
 
 fn resolve_room_mentions(
@@ -351,64 +411,46 @@ fn resolve_room_mentions(
     sender_sid: Option<&str>,
     dev_names: &BTreeMap<String, String>,
 ) -> ResolvedMentions {
-    let everyone =
-        |t: &str| t.eq_ignore_ascii_case("all") || t.eq_ignore_ascii_case("everyone") || t == "*";
-    let mention_all = tokens.iter().any(|t| everyone(t));
-    let mut named = vec![false; tokens.len()];
+    let mut mention_all = false;
+    let mut named: HashSet<&str> = HashSet::new();
+    let mut unmatched = Vec::new();
+    let mut ambiguous = Vec::new();
+
+    for token in tokens {
+        match match_room_mention(token, members) {
+            MentionMatch::Everyone => mention_all = true,
+            MentionMatch::Member(member) => {
+                named.insert(member.session_id.as_str());
+            }
+            MentionMatch::Ambiguous(matched) => {
+                let amb_members: Vec<Value> =
+                    matched.iter().map(|m| m.target_json(dev_names)).collect();
+                ambiguous.push(json!({ "token": token, "members": amb_members }));
+                unmatched.push(token.clone());
+            }
+            MentionMatch::Nobody => unmatched.push(token.clone()),
+        }
+    }
+
     let mut resolved_ids = Vec::new();
     let mut notified_targets = Vec::new();
     let mut online_conns = Vec::new();
     let mut offline_sessions = Vec::new();
 
     for member in members {
-        let mut matched = mention_all;
-        for (token, is_named) in tokens.iter().zip(named.iter_mut()) {
-            if !everyone(token)
-                && matches_mention(
-                    token,
-                    &member.session_id,
-                    member.name.as_deref(),
-                    member.title.as_deref(),
-                    member.project.as_deref(),
-                )
-            {
-                *is_named = true;
-                matched = true;
-            }
-        }
-        if sender_sid == Some(member.session_id.as_str()) {
+        if sender_sid == Some(member.session_id.as_str())
+            || !(mention_all || named.contains(member.session_id.as_str()))
+        {
             continue;
         }
-        if matched {
-            resolved_ids.push(member.session_id.clone());
-            let mut target = json!({ "sessionId": member.session_id });
-            if let Some(ref d) = member.device {
-                target["device"] = json!(d);
-                target["deviceName"] =
-                    json!(dev_names.get(d).map(String::as_str).unwrap_or(d.as_str()));
-            }
-            set_opt(&mut target, "name", member.name.as_deref());
-            set_opt(&mut target, "title", member.title.as_deref());
-            set_opt(
-                &mut target,
-                "project",
-                member.project.as_deref().filter(|p| !p.is_empty()),
-            );
-            notified_targets.push(target);
-            if let Some(ref cid) = member.conn_id {
-                online_conns.push((member.session_id.clone(), cid.clone()));
-            } else {
-                offline_sessions.push(member.session_id.clone());
-            }
+        resolved_ids.push(member.session_id.clone());
+        notified_targets.push(member.target_json(dev_names));
+        if let Some(ref cid) = member.conn_id {
+            online_conns.push((member.session_id.clone(), cid.clone(), member.handle.clone()));
+        } else {
+            offline_sessions.push(member.session_id.clone());
         }
     }
-
-    let unmatched = tokens
-        .iter()
-        .zip(named)
-        .filter(|(t, is_named)| !*is_named && !everyone(t))
-        .map(|(t, _)| t.clone())
-        .collect();
 
     ResolvedMentions {
         resolved_ids,
@@ -416,6 +458,7 @@ fn resolve_room_mentions(
         online_conns,
         offline_sessions,
         unmatched,
+        ambiguous,
     }
 }
 
@@ -445,6 +488,7 @@ pub(super) enum RoomSendOutcome {
     Delivered {
         notified: Vec<Value>,
         unmatched: Vec<String>,
+        ambiguous: Vec<Value>,
     },
 }
 
@@ -504,21 +548,24 @@ pub(super) fn deliver_room_message<M: Meta>(
 
         let dev_names = load_device_names(tx)?;
         let members = tx.query_map(
-            "SELECT m.session_id, COALESCE(o.node_id, m.node_id), COALESCE(o.name, m.name), \
-             COALESCE(o.title, m.title), COALESCE(o.project, m.project), o.conn_id \
+            "SELECT m.session_id, h.handle, COALESCE(o.node_id, m.node_id), COALESCE(o.name, m.name), \
+             COALESCE(o.title, m.title), COALESCE(o.project, m.project), o.conn_id, m.joined_at \
              FROM relay_room_members m \
              LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
+             LEFT JOIN relay_handles h ON h.session_id = m.session_id \
              WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
             sql_params!(target.room),
             |mr| {
                 let mut c = mr.cursor();
                 Ok(RoomMemberCandidate {
                     session_id: c.take()?,
+                    handle: c.take()?,
                     device: c.take()?,
                     name: c.take()?,
                     title: c.take()?,
                     project: c.take()?,
                     conn_id: c.take()?,
+                    joined_at: c.take()?,
                 })
             },
         )?;
@@ -579,10 +626,10 @@ pub(super) fn deliver_room_message<M: Meta>(
             serde_json::to_string(&resolved.resolved_ids).unwrap_or_else(|_| "[]".to_owned());
         // RFC-004 §3.2.4: persist EVERY notified recipient into `relay_mailbox` first so un-ACKed
         // room `@mentions` survive daemon restart or `MAX_ACTIVE_RUNS` backpressure until `ack`.
-        let mut online_envelopes: Vec<(String, String, String)> =
+        let mut online_envelopes: Vec<(String, String, String, Option<String>)> =
             Vec::with_capacity(resolved.online_conns.len());
         meta.tx(|tx| {
-            for (msid, mcid) in &resolved.online_conns {
+            for (msid, mcid, mhandle) in &resolved.online_conns {
                 let mb_id = id_gen.next_ulid(msg.now);
                 let mb_to = json!({ "sessionId": msid }).to_string();
                 insert_relay_mailbox_tx(
@@ -601,7 +648,7 @@ pub(super) fn deliver_room_message<M: Meta>(
                         sent_at: msg.now,
                     },
                 )?;
-                online_envelopes.push((msid.clone(), mcid.clone(), mb_id));
+                online_envelopes.push((msid.clone(), mcid.clone(), mb_id, mhandle.clone()));
             }
             for msid in &resolved.offline_sessions {
                 let mb_id = id_gen.next_ulid(msg.now);
@@ -626,7 +673,7 @@ pub(super) fn deliver_room_message<M: Meta>(
             Ok(())
         })?;
 
-        for (msid, mcid, mb_id) in online_envelopes {
+        for (msid, mcid, mb_id, mhandle) in online_envelopes {
             let mut push_frame = json!({
                 "type": "message",
                 "toSessionId": msid,
@@ -639,6 +686,7 @@ pub(super) fn deliver_room_message<M: Meta>(
                 "hops": msg.hops,
                 "sentAt": msg.now,
             });
+            set_opt(&mut push_frame, "toHandle", mhandle.as_deref());
             if !resolved.resolved_ids.is_empty() {
                 push_frame["mentions"] = json!(resolved.resolved_ids);
             }
@@ -650,6 +698,7 @@ pub(super) fn deliver_room_message<M: Meta>(
     Ok(RoomSendOutcome::Delivered {
         notified: resolved.notified_targets,
         unmatched: resolved.unmatched,
+        ambiguous: resolved.ambiguous,
     })
 }
 
@@ -658,18 +707,20 @@ pub(super) fn resolve_direct_target_tx(
     target: &str,
 ) -> anyhow::Result<Option<Value>> {
     let row = tx.query_opt(
-        "SELECT p.node_id, COALESCE(d.name, p.node_id), p.name, p.title, NULLIF(p.project, '') \
+        "SELECT p.node_id, COALESCE(d.name, p.node_id), p.name, p.title, NULLIF(p.project, ''), h.handle \
          FROM relay_presence p \
          LEFT JOIN nodes d ON d.id = p.node_id \
+         LEFT JOIN relay_handles h ON h.session_id = p.session_id \
          WHERE p.session_id = ?1 AND p.node_id != ?2",
         sql_params!(target, pika_core::CLOUD_NODE_ID),
     )?;
     let row = match row {
         Some(r) => Some(r),
         None => tx.query_opt(
-            "SELECT s.node_id, COALESCE(d.name, s.node_id), s.name, s.title, NULLIF(s.project, '') \
+            "SELECT s.node_id, COALESCE(d.name, s.node_id), s.name, s.title, NULLIF(s.project, ''), h.handle \
              FROM sessions s \
              LEFT JOIN nodes d ON d.id = s.node_id \
+             LEFT JOIN relay_handles h ON h.session_id = s.id \
              WHERE s.id = ?1 AND s.node_id != ?2",
             sql_params!(target, pika_core::CLOUD_NODE_ID),
         )?,
@@ -679,16 +730,35 @@ pub(super) fn resolve_direct_target_tx(
     };
     let mut c = r.cursor();
     let (device, device_name): (String, String) = (c.take()?, c.take()?);
-    let (name, title, project) = (c.opt_str()?, c.opt_str()?, c.opt_str()?);
+    let (name, title, project, handle) = (c.opt_str()?, c.opt_str()?, c.opt_str()?, c.opt_str()?);
     let mut obj = json!({
         "sessionId": target,
         "device": device,
         "deviceName": device_name,
     });
+    set_opt(&mut obj, "handle", handle);
     set_opt(&mut obj, "name", name);
     set_opt(&mut obj, "title", title);
     set_opt(&mut obj, "project", project);
     Ok(Some(obj))
+}
+
+/// Resolves a 1:1 target by exact session id first, falling back to a case-insensitive chatroom
+/// handle lookup when `raw_to` is not an online or recorded session id.
+pub(super) fn resolve_direct_target_or_handle_tx(
+    tx: &dyn MetaRead,
+    raw_to: &str,
+) -> anyhow::Result<Option<(String, Value)>> {
+    if let Some(found) = resolve_direct_target_tx(tx, raw_to)? {
+        return Ok(Some((raw_to.to_owned(), found)));
+    }
+    let Some(sid) = session_by_handle_tx(tx, raw_to)? else {
+        return Ok(None);
+    };
+    let Some(found) = resolve_direct_target_tx(tx, &sid)? else {
+        return Ok(None);
+    };
+    Ok(Some((sid, found)))
 }
 
 pub(super) fn expire_relay_mailbox<M: Meta>(
@@ -725,6 +795,11 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
 
         let mut pending_notices: Vec<(String, String, Value)> = Vec::new();
         let mut sender_sids: BTreeSet<String> = BTreeSet::new();
+        let (dev_names, handles) = if notify_senders {
+            (load_device_names(tx)?, load_session_handles_tx(tx)?)
+        } else {
+            (BTreeMap::new(), HashMap::new())
+        };
 
         for chunk in chunk_params(&expired_ids, 0, 1) {
             let ph = placeholders(1, chunk.len());
@@ -737,8 +812,9 @@ pub(super) fn expire_relay_mailbox<M: Meta>(
                     let msg_id = r.get_str(0)?.to_owned();
                     let from_val: Value =
                         serde_json::from_str(r.get_str(1)?).unwrap_or(Value::Null);
-                    let to_val: Value =
+                    let mut to_val: Value =
                         serde_json::from_str(r.get_str(2)?).unwrap_or(Value::Null);
+                    enrich_labels(&mut to_val, &dev_names, &handles);
                     if let Some(s_sid) = val_str(&from_val, &["sessionId"]) {
                         sender_sids.insert(s_sid.to_owned());
                         pending_notices.push((s_sid.to_owned(), msg_id, to_val));
@@ -810,7 +886,7 @@ pub(super) fn deliver_direct_message<M: Meta>(
     payload: Option<&Value>,
     msg: &RelayMessageSpec<'_>,
 ) -> anyhow::Result<bool> {
-    let targets = meta.tx(|tx| {
+    let (targets, to_handle) = meta.tx(|tx| {
         insert_relay_event_tx(
             tx,
             &RelayEventInsert {
@@ -845,10 +921,12 @@ pub(super) fn deliver_direct_message<M: Meta>(
                 sent_at: msg.now,
             },
         )?;
-        tx.query_col::<String>(
+        let conns = tx.query_col::<String>(
             "SELECT conn_id FROM relay_presence WHERE session_id = ?1 AND conn_id IS NOT NULL",
             sql_params!(target),
-        )
+        )?;
+        let handle = handle_of_tx(tx, target)?;
+        Ok((conns, handle))
     })?;
 
     let mut out_frame = json!({
@@ -862,6 +940,7 @@ pub(super) fn deliver_direct_message<M: Meta>(
         "hops": msg.hops,
         "sentAt": msg.now,
     });
+    set_opt(&mut out_frame, "toHandle", to_handle.as_deref());
     set_opt(&mut out_frame, "replyTo", msg.reply_to);
     set_opt(&mut out_frame, "payload", payload);
     let out_str = out_frame.to_string();
@@ -873,4 +952,103 @@ pub(super) fn deliver_direct_message<M: Meta>(
         }
     }
     Ok(pushed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_in_text_boundary_and_trimming() {
+        for (text, tokens) in [
+            ("@Milo", vec!["Milo"]),
+            ("请@Milo看一下", vec!["Milo"]),
+            ("，@Milo", vec!["Milo"]),
+            ("**@Milo** and _@Nora_", vec!["Milo"]),
+            (
+                "(@Milo) >@Nora \"@Otto\" #@Vera",
+                vec!["Milo", "Nora", "Otto", "Vera"],
+            ),
+            ("line\n@Milo\t@Nora", vec!["Milo", "Nora"]),
+            ("thanks @Milo.", vec!["Milo"]),
+            (
+                "@Milo-2, @web_app... @v1.2-",
+                vec!["Milo-2", "web_app", "v1.2"],
+            ),
+            ("@Milo @milo @MILO", vec!["Milo"]),
+            ("me@milo.dev", vec![]),
+            ("https://x.dev/@milo", vec![]),
+            ("`@Milo` but '@Nora'", vec!["Nora"]),
+            ("a.@b a_@b a-@b a+@b a=@b 1@b", vec![]),
+            ("@@Milo @Nora@Otto", vec!["Nora"]),
+            ("@ @. @-_- @", vec![]),
+            ("@é @*", vec![]),
+        ] {
+            assert_eq!(extract_mentions(text), tokens, "{text}");
+        }
+        let long = "x".repeat(128);
+        assert_eq!(extract_mentions(&format!("@{long}yz")), [long.as_str()]);
+    }
+
+    #[test]
+    fn mention_resolution_precedence_project_newest_and_ambiguous_prefix() {
+        let member = |id: &str, handle: Option<&str>, project: &str, joined_at: i64| {
+            RoomMemberCandidate {
+                session_id: id.to_owned(),
+                handle: handle.map(str::to_owned),
+                device: Some("laptop".to_owned()),
+                name: Some("worker".to_owned()),
+                title: Some("Build".to_owned()),
+                project: Some(project.to_owned()),
+                conn_id: None,
+                joined_at,
+            }
+        };
+        let members = vec![
+            member("01a29ef4-7a5c", Some("Vera"), "My App", 3),
+            member("01a29ef4-8f8a", Some("Otto"), "my app", 2),
+            member("01a29ef4-9b59", Some("Hugo"), "Milo", 1),
+            member("0b000000-0001", Some("Milo"), "01a29ef4-8f8a", 9),
+            member("0b000000-0002", Some("Alan"), "same-time", 5),
+            member("0b000000-0003", Some("Beth"), "same-time", 5),
+            member("nora", None, "docs", 1),
+        ];
+        let dev_names = BTreeMap::from([("laptop".to_owned(), "Laptop".to_owned())]);
+
+        // Handle beats project ("Milo" is both 0b000000-0001's handle and 01a29ef4-9b59's project).
+        let r = resolve_room_mentions(&["milo".into()], &members, None, &dev_names);
+        assert_eq!(r.resolved_ids, ["0b000000-0001"]);
+        assert!(r.unmatched.is_empty() && r.ambiguous.is_empty());
+
+        // Exact session id beats project ("01a29ef4-8f8a").
+        let r = resolve_room_mentions(&["01a29ef4-8f8a".into()], &members, None, &dev_names);
+        assert_eq!(r.resolved_ids, ["01a29ef4-8f8a"]);
+
+        // Project wakes only newest member (by joined_at, then session_id).
+        let r = resolve_room_mentions(&["my-app".into()], &members, None, &dev_names);
+        assert_eq!(r.resolved_ids, ["01a29ef4-7a5c"]);
+        let r = resolve_room_mentions(&["same-time".into()], &members, None, &dev_names);
+        assert_eq!(r.resolved_ids, ["0b000000-0003"]);
+
+        // Session name/title no longer match.
+        let r = resolve_room_mentions(&["worker".into(), "Build".into()], &members, None, &dev_names);
+        assert!(r.resolved_ids.is_empty());
+        assert_eq!(r.unmatched, ["worker", "Build"]);
+
+        // Unique 8+ prefix matches; ambiguous 8+ prefix wakes nobody and reports in ambiguous + unmatched.
+        let r = resolve_room_mentions(&["01a29ef4-7".into()], &members, None, &dev_names);
+        assert_eq!(r.resolved_ids, ["01a29ef4-7a5c"]);
+        let r = resolve_room_mentions(&["01a29ef4".into()], &members, None, &dev_names);
+        assert!(r.resolved_ids.is_empty());
+        assert_eq!(r.unmatched, ["01a29ef4"]);
+        assert_eq!(r.ambiguous.len(), 1);
+        assert_eq!(r.ambiguous[0]["token"], "01a29ef4");
+        assert_eq!(r.ambiguous[0]["members"].as_array().unwrap().len(), 3);
+
+        // Short (<8) prefix does not match.
+        let r = resolve_room_mentions(&["01a29ef".into()], &members, None, &dev_names);
+        assert!(r.resolved_ids.is_empty());
+        assert_eq!(r.unmatched, ["01a29ef"]);
+        assert!(r.ambiguous.is_empty());
+    }
 }

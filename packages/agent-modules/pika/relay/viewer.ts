@@ -11,7 +11,7 @@ export interface LogItem extends LogBase { incoming: boolean; peer: string; stat
 export function peerLabel(peer: Partial<Record<keyof Target, unknown>> | undefined): string {
 	const device = deviceLabel(peer);
 	const project = headerField(peer?.project);
-	return `${displayName(peer) || headerField(peer?.sessionId) || "an unknown session"}${device ? ` on ${device}` : ""}${project ? ` · ${project}` : ""}`;
+	return `${headerField(peer?.handle) || displayName(peer) || headerField(peer?.sessionId) || "an unknown session"}${device ? ` on ${device}` : ""}${project ? ` · ${project}` : ""}`;
 }
 
 export const senderLabel = (sender: { kind?: unknown } | undefined): string =>

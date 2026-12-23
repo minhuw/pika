@@ -95,6 +95,7 @@ pub enum RouteId {
     AgentHerderRuns,
     AgentHerderRun,
     AgentMemory,
+    AgentMemoryRooms,
     AgentMemorySearch,
     AgentMemoryNotes,
     AgentMemoryNoteForget,
@@ -336,6 +337,7 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/node/agent/herder/runs", RouteId::AgentHerderRuns),
         ("/api/node/agent/herder/runs/:runId", RouteId::AgentHerderRun),
         ("/api/node/agent/memory", RouteId::AgentMemory),
+        ("/api/node/agent/memory/rooms", RouteId::AgentMemoryRooms),
         ("/api/node/agent/memory/search", RouteId::AgentMemorySearch),
         ("/api/node/agent/memory/notes", RouteId::AgentMemoryNotes),
         (
@@ -702,6 +704,7 @@ impl RouteId {
             | Self::AgentHerderRuns
             | Self::AgentHerderRun
             | Self::AgentMemory
+            | Self::AgentMemoryRooms
             | Self::AgentMemorySearch
             | Self::PublicSessions
             | Self::PublicSession
@@ -965,6 +968,7 @@ impl RouteId {
             | Self::AgentHerderRuns
             | Self::AgentHerderRun
             | Self::AgentMemory
+            | Self::AgentMemoryRooms
             | Self::AgentMemorySearch
             | Self::AgentMemoryNotes
             | Self::AgentMemoryNoteForget
@@ -1033,6 +1037,7 @@ impl RouteId {
             | Self::AgentHerderRuns
             | Self::AgentHerderRun
             | Self::AgentMemory
+            | Self::AgentMemoryRooms
             | Self::AgentMemorySearch
             | Self::AgentMemoryNotes
             | Self::AgentMemoryNoteForget

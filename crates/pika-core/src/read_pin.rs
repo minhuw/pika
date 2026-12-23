@@ -8,7 +8,8 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{self, SegmentRow};
 use crate::fold::{
-    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, SUMMARY_CHARS, TITLE_CHARS,
+    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, ROOM_MEMORY_CUSTOM_TYPE, SUMMARY_CHARS,
+    TITLE_CHARS,
     USER_TEXT_CHARS, is_memory_tool, nested_memory,
 };
 use crate::mem_cap::MemPermit;
@@ -851,9 +852,10 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
         *line = omitted_marker();
         return;
     };
-    let custom = entry.get("customType").and_then(Value::as_str) == Some(MEMORY_CUSTOM_TYPE);
-    let context_snapshot =
-        entry.get("customType").and_then(Value::as_str) == Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE);
+    let custom_type = entry.get("customType").and_then(Value::as_str);
+    let custom = custom_type == Some(MEMORY_CUSTOM_TYPE);
+    let context_snapshot = custom_type == Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE);
+    let room_memory = custom_type == Some(ROOM_MEMORY_CUSTOM_TYPE);
     match entry.get("type").and_then(Value::as_str) {
         Some("custom") if custom => {
             entry.insert("data".into(), omitted_marker());
@@ -862,6 +864,10 @@ pub fn omit_memory(line: &mut Value, memory_calls: &BTreeSet<String>) {
             if let Some(data) = entry.get_mut("data").and_then(Value::as_object_mut) {
                 omit_section(data);
             }
+        }
+        Some("custom_message") if room_memory => {
+            entry.insert("content".into(), OMITTED_SECTION.into());
+            entry.insert("details".into(), omitted_marker());
         }
         Some("compaction") => {
             if let Some(system) = entry.get_mut("systemMessage").and_then(Value::as_object_mut) {

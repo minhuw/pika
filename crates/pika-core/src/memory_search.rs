@@ -21,6 +21,10 @@ pub const ARCHIVAL: &str = "archival";
 pub const SEARCH_DEFAULT_LIMIT: usize = 20;
 pub const SEARCH_MAX_LIMIT: usize = 100;
 pub const USER_SCOPE_KEY: &str = "user";
+pub const ROOM_SCOPE_KIND: &str = "room";
+pub const USER_LIMIT_BYTES: usize = 4096;
+pub const PROJECT_LIMIT_BYTES: usize = 8192;
+pub const ROOM_LIMIT_BYTES: usize = 4096;
 
 fn iso<S: Serializer>(ms: &i64, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&format_iso_ms(*ms))
@@ -46,6 +50,22 @@ impl MemoryScope {
             key: USER_SCOPE_KEY.to_owned(),
             kind: "user".to_owned(),
             label: USER_SCOPE_KEY.to_owned(),
+        }
+    }
+
+    pub fn room(name: &str) -> Self {
+        Self {
+            key: format!("room:{name}"),
+            kind: ROOM_SCOPE_KIND.to_owned(),
+            label: name.to_owned(),
+        }
+    }
+
+    pub fn limit_bytes(&self) -> usize {
+        match self.kind.as_str() {
+            USER_SCOPE_KEY => USER_LIMIT_BYTES,
+            ROOM_SCOPE_KIND => ROOM_LIMIT_BYTES,
+            _ => PROJECT_LIMIT_BYTES,
         }
     }
 }
@@ -177,8 +197,12 @@ pub fn validate_memory_query<'a>(
     }
     let scope = match query.scope.filter(|s| !s.is_empty()) {
         None => None,
-        Some(s @ ("user" | "project")) => Some(s),
-        Some(_) => return Err(CoreError::BadRequest("scope must be user or project".to_owned())),
+        Some(s @ ("user" | "project" | "room")) => Some(s),
+        Some(_) => {
+            return Err(CoreError::BadRequest(
+                "scope must be user, project, or room".to_owned(),
+            ));
+        }
     };
     let category = match query.category.filter(|c| !c.is_empty()) {
         None => None,
@@ -241,12 +265,24 @@ pub fn load_memory_search_inputs(
     scope_key: Option<&str>,
     project_name: Option<&str>,
 ) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
+    load_memory_search_inputs_with_extra(r, scope_key, project_name, &[])
+}
+
+pub fn load_memory_search_inputs_with_extra(
+    r: &dyn MetaRead,
+    scope_key: Option<&str>,
+    project_name: Option<&str>,
+    extra_scopes: &[MemoryScope],
+) -> CoreResult<(Vec<MemoryScope>, Vec<MemoryNote>)> {
     let proj = project_scope_from_key(scope_key, project_name)?;
-    let mut scopes = Vec::with_capacity(2);
+    let mut scopes = Vec::with_capacity(2 + extra_scopes.len());
     scopes.push(stored_scope(r, MemoryScope::user())?);
     if let Some(mut p) = proj {
         p.key = catalog::resolve_project_key_rebind(r, &p.key)?;
         scopes.push(stored_scope(r, p)?);
+    }
+    for extra in extra_scopes {
+        scopes.push(stored_scope(r, extra.clone())?);
     }
 
     let sql = format!(
@@ -475,8 +511,17 @@ pub fn search_memory(
     r: &dyn MetaRead,
     query: &MemorySearchQuery<'_>,
 ) -> CoreResult<MemorySearchView> {
+    search_memory_with_extra(r, query, &[])
+}
+
+pub fn search_memory_with_extra(
+    r: &dyn MetaRead,
+    query: &MemorySearchQuery<'_>,
+    extra_scopes: &[MemoryScope],
+) -> CoreResult<MemorySearchView> {
     let _ = validate_memory_query(query)?;
-    let (scopes, notes) = load_memory_search_inputs(r, query.scope_key, query.project_name)?;
+    let (scopes, notes) =
+        load_memory_search_inputs_with_extra(r, query.scope_key, query.project_name, extra_scopes)?;
     search_memory_in_ram(scopes, notes, query)
 }
 

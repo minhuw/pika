@@ -16,7 +16,8 @@ use super::parse::{
     FACTS_TOOL_CALL_COUNT_INLINE_LIMIT, FOLD_TEXT_INLINE_LIMIT, LINK_CUSTOM_TYPE,
     LineFactPayload, MAX_ASSISTANT_TOOL_CALLS_JSON_BYTES, MAX_ASSISTANT_TOOL_CALLS_PER_LINE,
     MAX_ENTRY_DOC_DRAFTS_JSON_BYTES, MAX_MEMORY_TOOL_CALLS_PER_LINE, MAX_PDX_LINE_TOOL_ARGS_BYTES,
-    MEMORY_CALLS_TYPE, ParsedUsage, SESSION_KIND_CUSTOM_TYPE, SPOKESMAN_CUSTOM_TYPE,
+    MEMORY_CALLS_TYPE, ParsedUsage, ROOM_MEMORY_CUSTOM_TYPE, SESSION_KIND_CUSTOM_TYPE,
+    SPOKESMAN_CUSTOM_TYPE,
     SUMMARY_CHARS, SessionLineFact, TEXT_BYTES, TIMING_CUSTOM_TYPE, TOOL_CALL_BYTES,
     TOOL_RESULT_BYTES, TailLineFacts, USER_TEXT_CHARS, append_tool_args_doc, build_user_fact,
     calls_contain_memory_tool, cut_to, encode_tail_facts, is_memory_tool, pricing_state_for,
@@ -1728,7 +1729,9 @@ pub fn extract_line(
         }
         "custom_message" => {
             custom_type = decode_opt_str(top.custom_type, 256);
-            let display = decode_opt_bool(top.display).unwrap_or(false);
+            // Room memory is never a turn prompt, as turns show their prompts in every namespace.
+            let display = custom_type.as_deref() != Some(ROOM_MEMORY_CUSTOM_TYPE)
+                && decode_opt_bool(top.display).unwrap_or(false);
             let text = if display {
                 let cscan = scan_raw_content(top.content, FACTS_ARGUMENTS_INLINE_LIMIT + 1024);
                 if cscan.text_truncated

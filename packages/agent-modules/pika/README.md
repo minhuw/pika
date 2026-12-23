@@ -47,6 +47,7 @@ Each `exclude` entry is matched against the session's working directory:
 - A pattern with `*`, `**`, or `?` excludes a cwd when the pattern matches the cwd or one of its ancestors. `*` and `?` stay within one path segment, and `**` crosses segments: `"/home/me/scratch/*"` excludes every directory under `/home/me/scratch`, and `"**/secret-*"` excludes any directory below one whose name starts with `secret-`.
 - `~` and `~/…` expand to the home directory, and absolute patterns are used as written.
 - Relative patterns, plain or glob, resolve against the directory pi was started in: started in `/home/me`, `"scratch/*"` means `/home/me/scratch/*`. Patterns that start with `**` are the exception and match at any depth. Prefer absolute or `~/` patterns, since pi's start directory changes.
+- Symbolic links are followed in the working directory, in plain paths, and in the part of a pattern before its first wildcard segment, so `"~/work/client"` also excludes the directory it names when `~/work` is a link.
 
 An excluded session's child sessions and Herder runs are skipped too, wherever they run. A child counts as the session's child when its `parentSession` header names the session file, or when its `pi-extensions.session-link` entry names the session id or file. A Herder run is also skipped when its run directory is excluded.
 

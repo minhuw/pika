@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pika_core::catalog::{
     consume_rate_limit, delete_node_channels_for_conn, mark_relay_conn_offline,
 };
 use pika_core::sql_params;
 use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx};
+pub(super) use pika_core::util::{normalize_room_name, valid_room_name};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -165,19 +166,6 @@ pub(super) fn valid_node_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub(super) fn normalize_room_name(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed.strip_prefix('#').unwrap_or(trimmed)
-}
-
-pub(super) fn valid_room_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 pub fn is_reserved_room_prefix(name: &str) -> bool {
     name.starts_with("ws-") || name.starts_with("proj-")
 }
@@ -217,25 +205,42 @@ pub(super) fn load_device_names(tx: &dyn MetaRead) -> anyhow::Result<BTreeMap<St
     Ok(map)
 }
 
-pub(super) fn enrich_device_name(val: &mut Value, dev_names: &BTreeMap<String, String>) {
-    if let Some(obj) = val.as_object_mut()
-        && let Some(dev) = obj
+pub(super) fn enrich_labels(
+    val: &mut Value,
+    dev_names: &BTreeMap<String, String>,
+    handles: &HashMap<String, String>,
+) {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(dev) = obj
             .get("device")
             .and_then(Value::as_str)
             .map(str::to_owned)
-    {
-        let name = dev_names
-            .get(&dev)
-            .map(String::as_str)
-            .unwrap_or(dev.as_str());
-        obj.insert("deviceName".to_owned(), json!(name));
+        {
+            let name = dev_names
+                .get(&dev)
+                .map(String::as_str)
+                .unwrap_or(dev.as_str());
+            obj.insert("deviceName".to_owned(), json!(name));
+        }
+        if let Some(sid) = obj
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.starts_with('#'))
+            && let Some(handle) = handles.get(sid)
+        {
+            obj.insert("handle".to_owned(), json!(handle));
+        }
     }
 }
 
-pub(super) fn enrich_targets_array(val: &mut Value, dev_names: &BTreeMap<String, String>) {
+pub(super) fn enrich_targets_labels(
+    val: &mut Value,
+    dev_names: &BTreeMap<String, String>,
+    handles: &HashMap<String, String>,
+) {
     if let Some(arr) = val.as_array_mut() {
         for item in arr {
-            enrich_device_name(item, dev_names);
+            enrich_labels(item, dev_names, handles);
         }
     }
 }
@@ -312,6 +317,17 @@ pub(super) fn resolve_session_owner_tx(
     member_device: Option<&str>,
     now_ms: i64,
 ) -> anyhow::Result<Option<String>> {
+    let presence = tx.query_opt(
+        "SELECT node_id, conn_id, remembered_until_ms FROM relay_presence WHERE session_id = ?1",
+        sql_params!(sid),
+    )?;
+    if let Some(ref row) = presence {
+        let dev = row.get_str(0)?;
+        let is_online = row.get_opt_str(1)?.is_some();
+        if !dev.is_empty() && is_online {
+            return Ok(Some(dev.to_owned()));
+        }
+    }
     if let Some(dev) = tx
         .query_scalar::<Option<String>>("SELECT node_id FROM sessions WHERE id = ?1", sql_params!(sid))?
         .flatten()
@@ -322,16 +338,11 @@ pub(super) fn resolve_session_owner_tx(
     if let Some(mdev) = member_device.filter(|d| !d.is_empty()) {
         return Ok(Some(mdev.to_owned()));
     }
-    if let Some(row) = tx.query_opt(
-        "SELECT node_id, conn_id, remembered_until_ms FROM relay_presence WHERE session_id = ?1",
-        sql_params!(sid),
-    )? {
+    if let Some(row) = presence {
         let dev = row.get_str(0)?.to_owned();
-        let is_online = row.get_opt_str(1)?.is_some();
         let until_ms = row.get_i64(2)?;
         if !dev.is_empty()
-            && (is_online
-                || until_ms > now_ms
+            && (until_ms > now_ms
                 || tx.exists(
                     "SELECT 1 FROM relay_mailbox WHERE session_id = ?1 LIMIT 1",
                     sql_params!(sid),

@@ -65,6 +65,13 @@ it("lists runs, newest first, with the current project's filter and a hint at ol
 	expect(env.pika.requestsTo("herder/runs").slice(1).map((r) => Object.fromEntries(r.query))).toEqual([{ limit: "10", repo: "gadgets" }, { limit: "10" }]);
 });
 
+it("lists 10 runs of every project when every optional argument is blank or zero", async () => {
+	env.pika.routes.set("herder/runs", { body: { items: [SUMMARY], nextCursor: null } });
+	const result = await env.call("recall_herder", { runId: "", fromEvent: "", scope: "", project: "", limit: 0 });
+	expect(result).toMatchObject({ isError: false, details: { limit: 10, runIds: [RUN] } });
+	expect(env.pika.requestsTo("herder/runs").map((r) => Object.fromEntries(r.query))).toEqual([{ limit: "10" }]);
+});
+
 it("reads a run: goal, plan, steps, and every kind of journal event", async () => {
 	env.pika.routes.set(`herder/runs/${RUN}`, { body: { run: SUMMARY, goal: "# Goal\nPaginate.", plan: "# Plan\n- T1", events: journal(), steps: STEPS } });
 	const result = await env.call("recall_herder", { runId: ` ${RUN} ` });

@@ -508,7 +508,12 @@ pub fn plan_project_by_key(r: &dyn MetaRead, project_key: &str) -> CoreResult<De
     })
 }
 
-fn delete_memory_scopes(tx: &mut dyn MetaTx, scope_keys: &[String]) -> CoreResult<()> {
+pub fn delete_room_memory_scope(tx: &mut dyn MetaTx, room: &str) -> CoreResult<()> {
+    let key = format!("room:{room}");
+    delete_memory_scopes(tx, &[key])
+}
+
+pub fn delete_memory_scopes(tx: &mut dyn MetaTx, scope_keys: &[String]) -> CoreResult<()> {
     for chunk in chunk_params(scope_keys, 0, 1) {
         let ph = placeholders(1, chunk.len());
         let params: Vec<SqlVal> = chunk.iter().map(|s| SqlVal::Text(s.clone())).collect();

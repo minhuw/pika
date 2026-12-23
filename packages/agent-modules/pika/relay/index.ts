@@ -13,10 +13,16 @@ import { cut, type HelloSession, MESSAGE_TYPE, RECEIVED_TYPE, RELAY_VERSION, tim
 import { ROLE_TYPE, roleUpdate } from "./roles.ts";
 import { createRoomManager } from "./rooms.ts";
 import { join, leave, shared, syncHook } from "./shared.ts";
-import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, SEEN_KEPT, supportedMode } from "./state.ts";
+import { blocked, createRelayState, cwdOf, describe, guard, offlineReason, ownHandle, SEEN_KEPT, supportedMode } from "./state.ts";
 import { createTools } from "./tools.ts";
 
 export type { RelayMessageDetails, RelayNoticeDetails } from "./state.ts";
+
+/** What the rest of pika asks of relay. */
+export interface Relay {
+	/** Whether the session is in a chatroom, as the server last listed them; undefined until relay has a list. */
+	inRoom(): boolean | undefined;
+}
 
 const tryNotice = <T>(fn: () => T | undefined): T | undefined => { try { return fn(); } catch { return undefined; } };
 const hiddenNotice = <D>(customType: string, notice: { content: string; details: D } | undefined) =>
@@ -24,7 +30,7 @@ const hiddenNotice = <D>(customType: string, notice: { content: string; details:
 const guarded = <T>(fn: (arg: T) => void) => (arg: T) => guard(() => fn(arg));
 
 /** relay: send text messages between running pi sessions through the pika-node daemon's multiplexed `/api/node/ws`. */
-export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): void {
+export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext = createAgentHostContext()): Relay {
 	const state = createRelayState(host);
 	const rooms = createRoomManager(state);
 	const messaging = createMessaging(pi, state, { refreshRooms: rooms.refreshRooms, evaluate });
@@ -114,9 +120,8 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 	function disconnect(): void {
 		state.connection?.close();
 		state.connection = undefined;
+		// The next connection gets every unacknowledged message pushed again, but no expiry: `settleTimer` stays for the held ones.
 		state.missed = false;
-		clearTimeout(state.settleTimer);
-		state.settleTimer = undefined;
 	}
 
 	function evaluate(restart = false): void {
@@ -149,6 +154,9 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 	function resetSessionState(): void {
 		clearTimeout(state.unrepresentTimer);
 		state.unrepresentTimer = undefined;
+		clearTimeout(state.settleTimer);
+		state.settleTimer = undefined;
+		state.heldNotices.length = 0;
 		state.rooms = undefined;
 		state.roomsGeneration++;
 		state.device = undefined;
@@ -197,7 +205,7 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 	pi.on("session_tree", () => { state.summarizing = false; });
 
 	pi.on("before_agent_start", (event, context) => {
-		const result = hiddenNotice(ROLE_TYPE, state.sessionId ? tryNotice(() => roleUpdate(state.rooms, state.sessionId!, context.sessionManager.getBranch())) : undefined);
+		const result = hiddenNotice(ROLE_TYPE, state.sessionId ? tryNotice(() => roleUpdate(state.rooms, state.sessionId!, context.sessionManager.getBranch(), ownHandle(state))) : undefined);
 		if (event.messageType !== "user") return result;
 		state.runHops = 0;
 		guard(stay);
@@ -240,10 +248,12 @@ export default function relayExtension(pi: ExtensionAPI, host: AgentHostContext 
 		clearTimeout(state.fallback);
 		clearTimeout(state.leaveTimer);
 		state.leaveTimer = undefined;
+		state.handles.clear();
 		disconnect();
 		leave(host, state.self);
 		state.ctx = undefined;
 	}));
 
 	registerRelayCommand(pi, state, { rooms, scheduler: messaging.scheduler, send: messaging.send, stay, evaluate });
+	return { inRoom: () => state.rooms && state.rooms.size > 0 };
 }

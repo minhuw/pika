@@ -106,7 +106,7 @@ fn user_msg(id: &str, text: &str) -> String {
 #[test]
 fn ddl_manifest_and_lifecycle_check_constraints() {
     let meta = RusqliteMeta::in_memory_initialized().unwrap();
-    assert_eq!(NON_DERIVED_TABLES.len(), 42);
+    assert_eq!(NON_DERIVED_TABLES.len(), 43);
     let non_derived: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     let derived: BTreeSet<&str> = REINDEX_CLEAR_TABLES.iter().copied().collect();
     assert!(non_derived.is_disjoint(&derived));

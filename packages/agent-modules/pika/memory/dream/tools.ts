@@ -4,9 +4,9 @@ import { Type } from "typebox";
 import { recallReadTool, recallSearchTool } from "../../recall/index.ts";
 import { errorText, isRecord, omitUndefined, plural, singleLine } from "../../util.ts";
 import { MemoryServerError } from "../client.ts";
-import { BODY_LIMIT, bodyTooLong, type Category, formatFull, formatNote, type FullAnswer, type Note, type ScopeKind, type Tier } from "../format.ts";
+import { BODY_LIMIT, bodyTooLong, type Category, formatFull, formatNote, type FullAnswer, LIMIT_LINES, limitSize, type Note, type Tier } from "../format.ts";
 import { failure, FORGET_NOTE_FIELDS, memoryReadTool, noteId, SAVE_NOTE_FIELDS } from "../tools.ts";
-import { type Change, type CommitAnswer, type CommitBody, type DreamRun, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
+import { type Change, type CommitAnswer, type CommitBody, type DreamRun, type DreamScope, MAX_CHANGES, MAX_SOURCES, type Source } from "./run.ts";
 import { outcomeUnknown, send } from "./server.ts";
 
 export const DREAM_TOOLS = ["dream_save", "dream_forget", "dream_commit"];
@@ -34,7 +34,7 @@ export function dreamTools(run: DreamRun): ToolDefinition[] {
 	return [
 		recallSearchTool(host),
 		recallReadTool(host),
-		memoryReadTool(host, { recordUse: false }),
+		memoryReadTool(host, { dream: true }),
 		dreamSaveTool(run),
 		dreamForgetTool(run),
 		dreamCommitTool(run),
@@ -55,7 +55,7 @@ function dreamSaveTool(run: DreamRun) {
 			+ '`scope: "user"` applies to every project and needs no project\'s context to understand, `scope: "project"` to the dream\'s project. '
 			+ '`tier: "pinned"` (default on create) puts the note in every session\'s `<memory>` index and counts toward its scope\'s index budget; `tier: "archival"` excludes it from `<memory>` and uses no index budget, remaining searchable via `memory_read({ query })` full-text search (omitting `tier` on update preserves the note\'s existing tier). '
 			+ `Every note needs \`sources\`: 1 to ${MAX_SOURCES} session entries ({ sessionId, seq }) that support it. `
-			+ `Limits: title up to 120 characters, hook one line up to 150, body up to ${BODY_LIMIT} characters; the user scope and the project scope each have an independent 8 KiB and 200-line index limit. `
+			+ `Limits: title up to 120 characters, hook one line up to 150, body up to ${BODY_LIMIT} characters; the user scope's index is limited to ${limitSize("user")} and the project scope's to ${limitSize("project")}, with ${LIMIT_LINES} lines each, independently of each other. `
 			+ `Never downgrade a user-wide rule into \`scope: "project"\` if the user scope is full. ${UNSAVED}`,
 		parameters: Type.Object({ ...SAVE_NOTE_FIELDS, sources: SOURCES(1) }),
 		async execute(_id, params): Promise<AgentToolResult<StageDetails>> {
@@ -66,7 +66,7 @@ function dreamSaveTool(run: DreamRun) {
 			if (long) return stageFail(run, long);
 			const id = params.id ? noteId(params.id) : "";
 			const position = run.stage(omitUndefined({
-				op: "save" as const, id: id || undefined, expectedRevision: params.expectedRevision, scope: params.scope as ScopeKind,
+				op: "save" as const, id: id || undefined, expectedRevision: params.expectedRevision, scope: params.scope as DreamScope,
 				category: params.category as Category, tier: (params.tier as Tier) || undefined, title: params.title, hook: params.hook,
 				body: params.body, reason: params.reason || undefined, sources: params.sources as Source[],
 			}));

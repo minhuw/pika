@@ -30,6 +30,7 @@ fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
     let (name, title) = (c.opt_str()?, c.opt_str()?);
     let project = c.opt_str()?.filter(|s| !s.is_empty());
     let online = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
+    let handle = c.opt_str()?.filter(|s| !s.is_empty());
 
     let mut obj = json!({
         "sessionId": session_id,
@@ -39,6 +40,7 @@ fn parse_board_row(r: &SqlRow, include_online: bool) -> anyhow::Result<Value> {
         "receivedAt": format_iso_ms(received_at),
         "cards": cards,
     });
+    set_opt(&mut obj, "handle", handle);
     set_opt(&mut obj, "name", name);
     set_opt(&mut obj, "title", title);
     set_opt(&mut obj, "project", project);
@@ -63,12 +65,13 @@ pub fn http_relay_room_boards<M: Meta>(meta: &M, name: &str) -> Result<Option<Va
              b.updated_at, b.received_at, b.cards_json, \
              COALESCE(o.name, m.name), COALESCE(o.title, COALESCE(s.title, m.title)), \
              COALESCE(o.project, COALESCE(s.project, m.project)), \
-             (o.conn_id IS NOT NULL) \
+             (o.conn_id IS NOT NULL), h.handle \
              FROM relay_boards b \
              JOIN relay_room_members m ON m.session_id = b.session_id \
              LEFT JOIN relay_presence o ON o.session_id = b.session_id AND o.conn_id IS NOT NULL \
              LEFT JOIN sessions s ON s.id = b.session_id \
              LEFT JOIN nodes d ON d.id = b.node_id \
+             LEFT JOIN relay_handles h ON h.session_id = b.session_id \
              WHERE m.room = ?1 ORDER BY b.updated_at DESC",
             sql_params!(&rname),
             |r| parse_board_row(r, true),
@@ -87,11 +90,12 @@ pub fn http_relay_board_detail<M: Meta>(
             "SELECT b.session_id, b.node_id, COALESCE(d.name, b.node_id), \
              b.updated_at, b.received_at, b.cards_json, \
              o.name, COALESCE(o.title, s.title), COALESCE(o.project, s.project), \
-             (o.conn_id IS NOT NULL) \
+             (o.conn_id IS NOT NULL), h.handle \
              FROM relay_boards b \
              LEFT JOIN relay_presence o ON o.session_id = b.session_id AND o.conn_id IS NOT NULL \
              LEFT JOIN sessions s ON s.id = b.session_id \
              LEFT JOIN nodes d ON d.id = b.node_id \
+             LEFT JOIN relay_handles h ON h.session_id = b.session_id \
              WHERE b.session_id = ?1",
             sql_params!(session_id),
             |r| parse_board_row(r, false),

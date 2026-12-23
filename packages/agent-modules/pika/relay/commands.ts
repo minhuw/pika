@@ -4,10 +4,10 @@ import { hasMode } from "./modes.ts";
 import { deviceLabel, headerField, roomLine, sessionLine } from "./protocol.ts";
 import type { RoomManager } from "./rooms.ts";
 import type { SideScheduler } from "./side.ts";
-import { blocked, errorText, guard, offlineReason, type RelayState, roomKey, type SendFn, sideSettings, SWARM } from "./state.ts";
+import { blocked, errorText, guard, offlineReason, ownHandle, type RelayState, roomKey, type SendFn, sideSettings, SWARM } from "./state.ts";
 import { logItems, showRelayLog } from "./viewer.ts";
 
-const USAGE = "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
+const USAGE = "Usage: /relay [status|send <name|sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]";
 const SUBCOMMANDS = ["status", "send", "join", "leave", "represent", "rooms", "log", "side", "off", "on"];
 
 export interface CommandDeps { rooms: RoomManager; scheduler: SideScheduler; send: SendFn; stay(): void; evaluate(restart?: boolean): void }
@@ -21,28 +21,31 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 		runNotifying(context, async () => {
 			const detail = await deps.rooms.updateRoomMembership(room, action, topic);
 			guard(() => deps.rooms.learnRoom(detail.room));
-			context.ui.notify(`${verb} room #${headerField(detail.room.name)}.`, "info");
+			const handle = action === "join" ? ownHandle(state) : undefined;
+			context.ui.notify(`${verb} room #${headerField(detail.room.name)}${handle ? ` as ${handle}` : ""}.`, "info");
 		});
 
 	async function statusCommand(context: ExtensionCommandContext): Promise<void> {
 		const serverUrl = state.host.config.serverUrl;
 		const reason = offlineReason(state);
 		const connState = state.connection?.state;
+		let sessions: string | undefined;
+		if (!reason) {
+			try { const items = await deps.rooms.relayRooms(); guard(() => deps.rooms.learnRooms(items)); } catch { /* cached rooms */ }
+			try {
+				const others = (await deps.rooms.onlineSessions()).filter((s) => s.id !== state.sessionId);
+				sessions = others.length ? `Online sessions:\n${others.map((s) => `  ${sessionLine(s)}`).join("\n")}` : "No other pi session is online.";
+			} catch (error) { sessions = `Online sessions: ${errorText(error)}`; }
+		}
+		const id = state.sessionId ?? context.sessionManager.getSessionId();
+		const handle = ownHandle(state);
 		const lines = [
 			reason ? `Relay is offline: ${reason}.` : `Relay is online${connState?.kind === "online" ? ` as device ${deviceLabel(connState.welcome)}` : ""}.`,
 			`Server: ${state.host.daemon?.relay ? (serverUrl ?? "connected via pika-node") : "none (pika is not configured)"}`,
-			`This session: ${state.sessionId ?? context.sessionManager.getSessionId()}`,
+			`This session: ${handle ? `${handle} (${id})` : id}`,
+			...deps.rooms.roleLines(),
+			...(sessions ? [sessions] : []),
 		];
-		if (!reason) {
-			try { const items = await deps.rooms.relayRooms(); guard(() => deps.rooms.learnRooms(items)); } catch { /* cached rooms */ }
-		}
-		lines.push(...deps.rooms.roleLines());
-		if (!reason) {
-			try {
-				const others = (await deps.rooms.onlineSessions()).filter((s) => s.id !== state.sessionId);
-				lines.push(others.length ? `Online sessions:\n${others.map((s) => `  ${sessionLine(s)}`).join("\n")}` : "No other pi session is online.");
-			} catch (error) { lines.push(`Online sessions: ${errorText(error)}`); }
-		}
 		context.ui.notify(lines.join("\n"), "info");
 	}
 
@@ -53,7 +56,8 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 				if (!hasMode(state.host, id, SWARM)) { context.ui.notify("Turn on /swarm first: a representative must stay responsive.", "warning"); return; }
 				const detail = await deps.rooms.updateRoomMembership(rest[0]!, "represent");
 				deps.rooms.learnRoom(detail.room);
-				context.ui.notify(`This session now represents you in #${headerField(detail.room.name)}: the room's other members report to it.`, "info");
+				const handle = ownHandle(state);
+				context.ui.notify(`This session${handle ? ` (${handle})` : ""} now represents you in #${headerField(detail.room.name)}: the room's other members report to it.`, "info");
 				return;
 			}
 			if (!state.rooms) deps.rooms.learnRooms(await deps.rooms.relayRooms());
@@ -83,7 +87,7 @@ export function registerRelayCommand(pi: ExtensionAPI, state: RelayState, deps: 
 			if (command === "status" && !rest.length) await statusCommand(context);
 			else if (command === "send") {
 				const match = /^(\S+)\s+([\s\S]+)$/.exec(trimmed.slice(4).trim());
-				if (!match) context.ui.notify("Usage: /relay send <sessionId> <text>", "error");
+				if (!match) context.ui.notify("Usage: /relay send <name|sessionId> <text>", "error");
 				else await runNotifying(context, async () => context.ui.notify((await deps.send(match[1]!, match[2]!.trim(), { hops: 1 })).text, "info"));
 			} else if (command === "log" && !rest.length) {
 				await showRelayLog(context, logItems(context.sessionManager.getBranch(), (id) => state.sent.find((r) => r.id === id)?.status));

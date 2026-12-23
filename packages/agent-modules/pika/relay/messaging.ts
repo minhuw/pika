@@ -6,7 +6,7 @@ import {
 } from "./protocol.ts";
 import { answerText, askSide, automatic, busyText, SIDE_TYPE, type SideDetails, type SideJob, sideNote, type SideOutcome, sideRequest, SideScheduler } from "./side.ts";
 import {
-	errorText, guard, offlineReason, peerOf, type RelayMessageDetails, type RelayNoticeDetails, type RelayState, reportsIn, resolveRoom, roomKey, SENT_KEPT, type SendOptions, type SentRecord, type SentStatus, sideSettings, talking, unreadText, waiting,
+	errorText, guard, learnHandle, offlineReason, peerOf, type RelayMessageDetails, type RelayNoticeDetails, type RelayState, reportsIn, resolveRoom, resolveSession, roomKey, SENT_KEPT, type SendOptions, type SentRecord, type SentStatus, sideSettings, talking, unreadText, waiting,
 } from "./state.ts";
 import { peerLabel, type RelaySentData, SENT_TYPE } from "./viewer.ts";
 
@@ -28,8 +28,11 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		if (state.settleTimer) return;
 		state.settleTimer = unrefTimer(setTimeout(() => guard(() => {
 			state.settleTimer = undefined;
+			if (!state.missed && !state.heldNotices.length) return;
+			// A session being replaced must not start a run; its notices wait in case the replacement does not happen.
+			if (state.leaving || isSummarizing()) { settle(); return; }
+			for (const frame of state.heldNotices.splice(0)) guard(() => notifyExpired(frame));
 			if (!state.missed) return;
-			if (isSummarizing()) { settle(); return; }
 			state.missed = false;
 			deps.evaluate(true);
 		}), timing.settlePollMs));
@@ -50,6 +53,8 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 			id: frame.id, from: frame.from, text: frame.text, urgent, hops, sentAt: frame.sentAt,
 			room: frame.room || undefined, mentions: frame.mentions?.length ? frame.mentions : undefined, replyTo: frame.replyTo || undefined,
 		});
+		if (frame.from.kind === "session") learnHandle(state, frame.from.sessionId, frame.from.handle);
+		if (frame.toHandle && state.sessionId) learnHandle(state, state.sessionId, frame.toHandle);
 		const label = frame.room ? `room #${headerField(frame.room)}` : targetLabel(frame.from as Target);
 		if (frame.room && state.rooms && !state.rooms.has(roomKey(frame.room))) guard(deps.refreshRooms);
 		const unanswered = !steer && !(frame.room && reportsIn(state, frame.room));
@@ -95,6 +100,14 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		pi.sendMessage<SideDetails>({ customType: SIDE_TYPE, content: sideNote(details), display: true, details }, context.isIdle() ? {} : { deliverAs: "steer", triggerTurn: true });
 	}
 
+	function notifyExpired(frame: StatusFrame): void {
+		const label = state.sent.find((item) => item.id === frame.id)?.label ?? targetLabel(frame.to);
+		pi.sendMessage<RelayNoticeDetails>(
+			{ customType: NOTICE_TYPE, content: expiredContent(frame.id, label, state.ttlSeconds, state.ctx?.isIdle() === true), display: true, details: { id: frame.id, to: frame.to, status: "expired", at: frame.at } },
+			{ deliverAs: "steer", triggerTurn: true },
+		);
+	}
+
 	function status(frame: StatusFrame): void {
 		if (frame.status === "expired" && state.notified.has(frame.id)) return;
 		const record = state.sent.find((item) => item.id === frame.id);
@@ -103,10 +116,9 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		if (frame.status !== "expired") return;
 		state.notified.add(frame.id);
 		if (record) record.status = "expired";
-		pi.sendMessage<RelayNoticeDetails>(
-			{ customType: NOTICE_TYPE, content: expiredContent(frame.id, record?.label ?? targetLabel(frame.to), state.ttlSeconds, state.ctx?.isIdle() === true), display: true, details: { id: frame.id, to: frame.to, status: "expired", at: frame.at } },
-			{ deliverAs: "steer", triggerTurn: true },
-		);
+		// As in `receive`, pi would start a run for it. A later notice also waits for the ones still held.
+		if (state.heldNotices.length || isSummarizing()) { state.heldNotices.push(frame); settle(); return; }
+		notifyExpired(frame);
 	}
 
 	async function send(to: string, text: string, options: SendOptions, signal?: AbortSignal): Promise<{ text: string; answer: SentFrame }> {
@@ -115,7 +127,8 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		if (reason || !current) throw new Error(`This session is not connected to pika relay: ${reason ?? "it is not connected"}.`);
 		const cleanTo = to.trim();
 		const room = resolveRoom(cleanTo, options.room);
-		const targetTo = room ? "" : cleanTo;
+		// What this session keeps of a peer goes by its session id, whichever way the model names it.
+		const targetTo = room ? "" : resolveSession(state, cleanTo);
 		const targetKey = room ? `#${room}` : targetTo;
 		const mentions = options.mentions?.map((item) => item.trim()).filter(Boolean);
 		const replyTo = options.replyTo?.trim() || undefined;
@@ -125,7 +138,7 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 			state.exchanged.set(targetKey, Date.now());
 			throw new Error(unreadText(missed.map(([id]) => id), missed[0]![1].label, missed.every(([, entry]) => entry.soon)));
 		}
-		const record: SentRecord = { to: targetKey, label: targetLabel(undefined, targetKey), status: "queued", at: Date.now(), text };
+		const record: SentRecord = { to: targetKey, label: targetLabel({ sessionId: targetKey, handle: state.handles.get(targetKey) }), status: "queued", at: Date.now(), text };
 		const remember = () => { state.sent.push(record); if (state.sent.length > SENT_KEPT) state.sent.splice(0, state.sent.length - SENT_KEPT); };
 		function fail(failStatus: SentStatus, failReason: string, message: string): never {
 			record.status = failStatus; record.reason = failReason; remember(); throw new Error(message);
@@ -146,7 +159,12 @@ export function createMessaging(pi: ExtensionAPI, state: RelayState, deps: Messa
 		state.exchanged.set(targetKey, now);
 		if (answer.room && state.rooms && !state.rooms.has(answer.room)) guard(deps.refreshRooms);
 		if (answer.room) state.exchanged.set(`#${answer.room}`, now);
-		else if (answer.to?.sessionId) state.exchanged.set(answer.to.sessionId, now);
+		else if (answer.to?.sessionId) {
+			// The server resolved a handle this session did not know.
+			record.to = answer.to.sessionId;
+			state.exchanged.set(record.to, now);
+			learnHandle(state, record.to, answer.to.handle);
+		}
 		record.id = answer.id;
 		record.label = answer.room ? `room #${headerField(answer.room)}` : targetLabel(answer.to, targetTo);
 		record.status = answer.status;

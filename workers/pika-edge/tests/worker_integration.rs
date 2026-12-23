@@ -1659,11 +1659,13 @@ async fn group12_spec_contract_parity_regressions() {
 
     let rm_items = json_body(&h.get_cookie("/api/v1/relay/rooms/eng-room/members", &cookie).await)["items"].as_array().unwrap().clone();
     assert_eq!(rm_items.len(), 2);
-    assert_eq!((&rm_items.iter().find(|m| m["sessionId"] == "sess-p12").unwrap()["deviceName"], &rm_items.iter().find(|m| m["sessionId"] == "sess-p12").unwrap()["state"]), (&json!("Work MBP Updated"), &json!("idle")));
+    let p12_member = rm_items.iter().find(|m| m["sessionId"] == "sess-p12").unwrap();
+    let p12_handle = p12_member["handle"].as_str().expect("sess-p12 handle").to_owned();
+    assert_eq!((&p12_member["deviceName"], &p12_member["state"]), (&json!("Work MBP Updated"), &json!("idle")));
     assert_eq!(rm_items.iter().find(|m| m["sessionId"] == "sess-offline").unwrap()["state"], "offline");
 
     let r_boards = json_body(&h.get_cookie("/api/v1/relay/rooms/eng-room/boards", &cookie).await);
-    assert_eq!((&r_boards["room"], &r_boards["items"][0]["sessionId"], &r_boards["items"][0]["deviceName"]), (&json!("eng-room"), &json!("sess-p12"), &json!("Work MBP Updated")));
+    assert_eq!((&r_boards["room"], &r_boards["items"][0]["sessionId"], &r_boards["items"][0]["deviceName"], &r_boards["items"][0]["handle"]), (&json!("eng-room"), &json!("sess-p12"), &json!("Work MBP Updated"), &json!(p12_handle)));
     assert_eq!(json_body(&h.get_cookie("/api/v1/relay/boards/sess-p12", &cookie).await)["deviceName"], "Work MBP Updated");
 
     // Room post WITHOUT mentions -> notified: [] and ZERO WS frames / mailbox entries
@@ -1677,14 +1679,15 @@ async fn group12_spec_contract_parity_regressions() {
     let rd_after = json_body(&h.get_cookie("/api/v1/relay/rooms/eng-room", &cookie).await);
     assert_eq!((&rd_after["messages"][0]["room"], &rd_after["messages"][0]["hops"], &rd_after["messages"][0]["notified"], &rd_after["room"]["lastMessage"]["room"]), (&json!("eng-room"), &json!(0), &json!([]), &json!("eng-room")));
 
-    // Room post WITH mention -> notifies mentioned online member with hops: 0
-    let pm = json_body(&h.post_json("/api/v1/relay/messages", ck(), json!({"room": "eng-room", "text": "ping @agent-1", "mentions": ["agent-1"]})).await);
-    assert_eq!((pm["notified"].as_array().unwrap().len(), &pm["notified"][0]["sessionId"], &pm["notified"][0]["deviceName"]), (1, &json!("sess-p12"), &json!("Work MBP Updated")));
+    // Room post WITH handle mention -> notifies mentioned online member with hops: 0
+    let ping_text = format!("ping @{p12_handle}");
+    let pm = json_body(&h.post_json("/api/v1/relay/messages", ck(), json!({"room": "eng-room", "text": ping_text, "mentions": [p12_handle]})).await);
+    assert_eq!((pm["notified"].as_array().unwrap().len(), &pm["notified"][0]["sessionId"], &pm["notified"][0]["deviceName"], &pm["notified"][0]["handle"]), (1, &json!("sess-p12"), &json!("Work MBP Updated"), &json!(p12_handle)));
     let pushed = h.ws.take_inbox_json(&r_cid);
-    assert_eq!((pushed.len(), &pushed[0]["room"], &pushed[0]["hops"]), (1, &json!("eng-room"), &json!(0)));
+    assert_eq!((pushed.len(), &pushed[0]["room"], &pushed[0]["hops"], &pushed[0]["toHandle"]), (1, &json!("eng-room"), &json!(0), &json!(p12_handle)));
 
     let r_evs = json_body(&h.get_cookie("/api/v1/relay/events?limit=10", &cookie).await);
-    assert_eq!((&r_evs["items"][0]["text"], &r_evs["items"][0]["hops"]), (&json!("ping @agent-1"), &json!(0)));
+    assert_eq!((&r_evs["items"][0]["text"], &r_evs["items"][0]["hops"]), (&json!(ping_text), &json!(0)));
     assert_eq!(h.delete_hdrs("/api/v1/relay/rooms/eng-room", ck()).await.status, 204);
 
     // 6. Nodes & Deck routes
@@ -1831,16 +1834,26 @@ async fn group13_tier5_iteration6_gaps_remediation() {
     assert_eq!(auto_add.status, 200);
     assert_eq!(json_body(&auto_add)["room"]["name"], "r-auto");
 
-    assert_eq!(h.post_json("/api/v1/relay/rooms/r1/members", ck(), json!({"sessionId": "s2", "action": "add"})).await.status, 200);
+    let add_s2 = h.post_json("/api/v1/relay/rooms/r1/members", ck(), json!({"sessionId": "s2", "action": "add"})).await;
+    assert_eq!(add_s2.status, 200);
+    let s2_handle = json_body(&add_s2)["room"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sessionId"] == "s2")
+        .and_then(|m| m["handle"].as_str())
+        .expect("s2 handle")
+        .to_owned();
     let _ = (h.ws.take_inbox(&cid1), h.ws.take_inbox(&cid2));
 
-    let s1_inbox = h.send_ws(&cid1, json!({"type": "send", "fromSessionId": "s1", "clientId": "cid-r1", "room": "r1", "text": "hi @beta @nobody"}));
+    let msg_text = format!("hi @{s2_handle} @nobody");
+    let s1_inbox = h.send_ws(&cid1, json!({"type": "send", "fromSessionId": "s1", "clientId": "cid-r1", "room": "r1", "text": msg_text}));
     let sent = s1_inbox.iter().find(|v| v["type"] == "sent").unwrap();
     assert_eq!((&sent["status"], &sent["room"], &sent["unmatched"]), (&json!("delivered"), &json!("r1"), &json!(["nobody"])));
     let _ = h.ws.take_inbox(&cid2);
 
     let ev_items = json_body(&h.get_cookie("/api/v1/relay/events?limit=10", &cookie).await)["items"].as_array().unwrap().clone();
-    assert!(ev_items.iter().any(|e| e["room"] == "r1" && e["status"] == "delivered" && e["hops"] == 1 && e["text"] == "hi @beta @nobody" && e["deliveredAt"].is_string()));
+    assert!(ev_items.iter().any(|e| e["room"] == "r1" && e["status"] == "delivered" && e["hops"] == 1 && e["text"] == msg_text && e["deliveredAt"].is_string()));
 
     // WS sends WITHOUT clientId -> record rejected events & do not mutate room
     h.send_ws_raw(&cid1, &json!({"type": "send", "fromSessionId": "s1", "room": "missing-room", "text": "nope"}).to_string());

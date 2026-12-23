@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import type { DaemonAgentHttpResponse, DaemonRelayIpcBridge } from "../../../host-context.ts";
 import { relayHttpFetch } from "../../relay/connection.ts";
 import {
-	BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, preview, roomLine, roomMessageLine, sanitize, sendResult, sessionLine, targetLabel, unmatchedOf,
+	ambiguousOf, BASE_REJECTIONS, expiredContent, headerField, memberLabel, messageContent, originLabel, preview, roomHeader, roomLine, roomMessageLine, sanitize, sendResult, sessionLabel, sessionLine, targetLabel, unmatchedOf,
 } from "../../relay/protocol.ts";
 
 it.each([
@@ -97,4 +97,56 @@ it("maps daemon relay HTTP responses and errors in relayHttpFetch with optional 
 		next = resp;
 		await expect(relayHttpFetch(bridge, { path, ...extra })).rejects.toThrow(expected);
 	}
+});
+
+it("formats chatroom handles, toHandle, compact roomHeader, notified handles, and ambiguous mentions", () => {
+	const now = Date.now();
+	const milo = { sessionId: "s-1", handle: "Milo", name: "Builder", project: "pika", state: "idle" as const, online: true, joinedAt: now };
+	const legacy = { sessionId: "s-2", name: "Reviewer", project: "api", state: "busy" as const, online: true, joinedAt: now };
+	const room = { name: "ops", topic: "ship", createdAt: now, updatedAt: now, messageCount: 2, members: [milo, legacy] };
+
+	expect(sessionLabel({ sessionId: "s-1", handle: "Milo", name: "Builder" })).toBe('Milo (pi session s-1, "Builder")');
+	expect(originLabel({ kind: "session", sessionId: "s-1", handle: "Milo", device: "laptop", project: "pika" })).toBe("Milo (pi session s-1) on laptop, project pika");
+	expect(sessionLine({ id: "s-1", handle: "Milo", device: "dev-1", deviceName: "MacBook", host: "mbp", name: "Builder", cwd: "/repo", project: "pika", model: "claude", state: "idle", connectedAt: now - 60_000, stateSince: now, lastSeenAt: now, recorded: true }))
+		.toBe('Milo · s-1 · MacBook · project pika · "Builder" · idle · claude · online 1m');
+	expect(memberLabel(milo)).toBe('Milo (pika, idle) "Builder" [s-1]');
+	expect(roomLine(room)).toBe('#ops — ship · 2 msgs · members: Milo (pika, idle) "Builder" [s-1], Reviewer (api) [s-2, busy]');
+	expect(roomHeader(room)).toBe("#ops — ship · 2 msgs · members: Milo (pika, idle), Reviewer (api) [s-2, busy]");
+
+	const roomMsg = messageContent({
+		type: "message", id: "m-1", room: "ops", toHandle: "Nora", text: "please check", urgent: false, hops: 1, sentAt: "",
+		from: { kind: "session", sessionId: "s-1", handle: "Milo", device: "laptop", project: "pika" },
+	});
+	expect(roomMsg).toContain("from Milo (pi session s-1) on laptop, project pika:");
+	expect(roomMsg).toContain('You (Nora) were @mentioned in room #ops.');
+	expect(roomMsg).toContain('mentions ["Milo"]');
+
+	const webRoomMsg = messageContent({
+		type: "message", id: "m-2", room: "ops", toHandle: "Nora", text: "deploy?", urgent: false, hops: 0, sentAt: "",
+		from: { kind: "web" },
+	});
+	expect(webRoomMsg).toContain("You (Nora) were @mentioned in room #ops.");
+
+	const dmMsg = messageContent({
+		type: "message", id: "m-3", text: "ping", urgent: false, hops: 1, sentAt: "",
+		from: { kind: "session", sessionId: "s-1", handle: "Milo", device: "laptop" },
+	});
+	expect(dmMsg).toContain('call relay_send with to "Milo" and replyTo "m-3"');
+
+	expect(roomMessageLine({
+		id: "m-4", seq: 4, room: "ops", from: { kind: "session", sessionId: "s-1", handle: "Milo", name: "Builder", device: "laptop", project: "pika" },
+		text: "hello", mentions: ["s-2", "s-3"], notified: [{ sessionId: "s-2", handle: "Nora" }], urgent: false, hops: 1, at: now - 5_000,
+	})).toBe("[#4 · m-4 · 5s ago] Milo (pika) [notified: Nora, s-3]: hello");
+
+	const frame = {
+		type: "sent" as const, clientId: "c-1", id: "m-5", status: "delivered" as const, to: { sessionId: "#ops" }, room: "ops",
+		notified: [{ sessionId: "s-1", handle: "Milo" }],
+		unmatched: ["abcd1234", "ghost"],
+		ambiguous: [{ token: "abcd1234", members: [{ sessionId: "s-1", handle: "Milo" }, { sessionId: "s-2", handle: "Nora" }] }],
+	};
+	expect(ambiguousOf(frame)).toEqual(["abcd1234 (Milo, Nora)"]);
+	expect(unmatchedOf(frame)).toEqual(["ghost"]);
+	expect(sendResult(frame, "room #ops", 300)).toBe(
+		"Posted message m-5 to room #ops (notified Milo). Mentions that reached nobody (not members): ghost. Mentions that reached nobody (several members match; name the one you mean): abcd1234 (Milo, Nora).",
+	);
 });

@@ -62,9 +62,12 @@ export interface RelayState {
 	reported: Partial<Pick<HelloSession, "state" | "name" | "title" | "model">>;
 	readonly seen: Set<string>;
 	readonly notified: Set<string>;
+	readonly heldNotices: StatusFrame[];
 	readonly sent: SentRecord[];
 	readonly exchanged: Map<string, number>;
 	readonly unread: Map<string, Unread>;
+	/** The handle of every session this one has heard of, itself included, by session id; empty for one without. */
+	readonly handles: Map<string, string>;
 	readonly transcript: Transcript;
 	readonly running: Map<string, Running>;
 	turnStartedAt?: number;
@@ -80,7 +83,7 @@ export function createRelayState(host: AgentHostContext = createAgentHostContext
 	return {
 		self: {}, host, started: false, decided: false, child: false, off: false, leaving: false, summarizing: false, missed: false,
 		busy: false, toolsRegistered: false, runHops: 0, ttlSeconds: 300, maxTextBytes: 32 * 1024, reported: {},
-		seen: new BoundedSet(SEEN_KEPT), notified: new BoundedSet(NOTIFIED_KEPT), sent: [], exchanged: new Map(), unread: new Map(), transcript: new Transcript(),
+		seen: new BoundedSet(SEEN_KEPT), notified: new BoundedSet(NOTIFIED_KEPT), heldNotices: [], sent: [], exchanged: new Map(), unread: new Map(), handles: new Map(), transcript: new Transcript(),
 		running: new Map(), sideAnswers: [], sideGeneration: 0, roomsGeneration: 0,
 	};
 }
@@ -95,6 +98,22 @@ export const selfPeer = (state: RelayState): PeerIdentity | undefined =>
 	state.device && state.sessionId && state.ctx ? { sessionId: state.sessionId, device: state.device, cwd: cwdOf(state.ctx) } : undefined;
 export const peerOf = (frame: MessageFrame): string | undefined =>
 	frame.room ? `#${frame.room}` : frame.from.kind === "session" ? frame.from.sessionId : undefined;
+
+/** Remembers a session's handle, which never changes once it has one. */
+export function learnHandle(state: RelayState, sessionId: string, handle: string | undefined): void {
+	const known = headerField(handle);
+	if (known || !state.handles.has(sessionId)) state.handles.set(sessionId, known);
+}
+
+/** This session's own handle, once it was in a room. */
+export const ownHandle = (state: RelayState): string | undefined => (state.sessionId && state.handles.get(state.sessionId)) || undefined;
+
+/** The session id `to` stands for: itself when it is one, else that of the session with this handle; `to` as given when none is known. */
+export function resolveSession(state: RelayState, to: string): string {
+	if (state.handles.has(to)) return to;
+	const handle = to.toLowerCase();
+	return [...state.handles].find(([, known]) => known.toLowerCase() === handle)?.[0] ?? to;
+}
 
 export const talking = (state: RelayState, peer: string): boolean => {
 	const at = state.exchanged.get(peer);

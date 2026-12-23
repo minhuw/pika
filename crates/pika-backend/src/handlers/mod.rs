@@ -232,6 +232,7 @@ pub fn preflight_http_request<M: Meta>(
         | RouteId::AgentHerderRuns
         | RouteId::AgentHerderRun
         | RouteId::AgentMemory
+        | RouteId::AgentMemoryRooms
         | RouteId::AgentMemorySearch
         | RouteId::AgentMemoryNotes
         | RouteId::AgentMemoryNoteForget
@@ -841,6 +842,7 @@ where
         | RouteId::AgentHerderRuns
         | RouteId::AgentHerderRun
         | RouteId::AgentMemory
+        | RouteId::AgentMemoryRooms
         | RouteId::AgentMemorySearch
         | RouteId::AgentMemoryNotes
         | RouteId::AgentMemoryNoteForget

@@ -14,6 +14,9 @@ export class MemoryServerError extends Error {
 	}
 }
 
+/** No answer came: the server could not be reached, did not answer in time, or sent an unreadable 200. */
+export class NoAnswer extends Error {}
+
 export interface MemoryRequestOptions {
 	query?: Record<string, string | number | boolean | undefined>;
 	body?: unknown;
@@ -67,7 +70,7 @@ export async function request<T>(
 		timeoutMs: options.timeoutMs ?? timing.httpTimeoutMs,
 	});
 	if (res.ok) return res.data as T;
-	if (res.status === 0) throw new Error(formatMemoryTransportError(res, serverUrl, "memory"));
+	if (res.status === 0) throw new NoAnswer(formatMemoryTransportError(res, serverUrl, "memory"));
 	const authError = mapMemoryAuthError(res, serverUrl, true);
 	if (authError) throw new Error(authError);
 	const code = res.code ?? (typeof res.body?.error === "string" ? res.body.error : undefined);

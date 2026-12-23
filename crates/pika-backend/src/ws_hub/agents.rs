@@ -2,10 +2,11 @@ use std::collections::{BTreeSet, HashSet};
 
 use pika_core::catalog;
 use pika_core::sql_params;
-use pika_core::traits::{Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
+use pika_core::traits::{IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlVal};
 use pika_core::util::{self, format_iso_ms};
 use serde_json::{Value, json};
 
+use super::handles::assign_handles_tx;
 use super::helpers::{
     lookup_online_or_session_tx, val_bool, val_str, val_str_cap, valid_session_id,
 };
@@ -104,6 +105,7 @@ pub(super) fn list_agent_rooms_tx(
 /// ambient `#proj-<slug>` peer rooms atomically inside `Meta::tx` (RFC-008 §4.2.3).
 pub(super) fn reconcile_project_room_tx(
     tx: &mut dyn MetaTx,
+    id_gen: &dyn IdGen,
     project_key: &str,
     now_ms: i64,
 ) -> anyhow::Result<()> {
@@ -162,6 +164,7 @@ pub(super) fn reconcile_project_room_tx(
                 "DELETE FROM relay_rooms WHERE name = ?1",
                 sql_params!(&room_name),
             )?;
+            pika_core::gc::delete_room_memory_scope(tx, &room_name)?;
         } else {
             tx.execute(
                 "UPDATE relay_rooms \
@@ -267,6 +270,14 @@ pub(super) fn reconcile_project_room_tx(
             )?;
         }
     }
+    assign_handles_tx(
+        tx,
+        id_gen,
+        active_agents
+            .iter()
+            .filter_map(|a| a.current_session_id.as_deref()),
+        now_ms,
+    )?;
     if touch_updated {
         tx.execute(
             "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",
@@ -278,6 +289,7 @@ pub(super) fn reconcile_project_room_tx(
 
 pub(super) fn reconcile_node_agent_tx(
     tx: &mut dyn MetaTx,
+    id_gen: &dyn IdGen,
     node_id: &str,
     item: &Value,
     now_ms: i64,
@@ -455,6 +467,7 @@ pub(super) fn reconcile_node_agent_tx(
                 },
                 now_ms,
             )?;
+            assign_handles_tx(tx, id_gen, [cur_sid.as_str()], now_ms)?;
             if rep_removed {
                 tx.execute(
                     "UPDATE relay_rooms SET representative = ?1, updated_at = ?2 WHERE name = ?3",
@@ -491,6 +504,7 @@ pub(super) fn reconcile_node_agent_tx(
 
 pub(super) fn remove_node_agent_tx(
     tx: &mut dyn MetaTx,
+    id_gen: &dyn IdGen,
     node_id: &str,
     agent_id: &str,
     now_ms: i64,
@@ -515,7 +529,7 @@ pub(super) fn remove_node_agent_tx(
         sql_params!(node_id, agent_id),
     )?;
     if let Some(pk) = project_key {
-        reconcile_project_room_tx(tx, &pk, now_ms)?;
+        reconcile_project_room_tx(tx, id_gen, &pk, now_ms)?;
     }
     Ok(true)
 }

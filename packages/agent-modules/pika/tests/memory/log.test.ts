@@ -42,6 +42,11 @@ describe("memoryLogItems & formatMemoryLog", () => {
 			{ kind: "dream", at: "2026-11-10T09:14:00.000Z", dream: { leaseId: "", mode: "", outcome: "failed", reason: "", startedAt: "", endedAt: "", sessions: ["s-1"], batches: 0, notesChanged: 0, discarded: 0, uncertain: 0, turns: 0, tokens: 0, model: "", changes: [{ noteId: "n-9", revision: 0, action: "save", created: false }] } as unknown as DreamRecord },
 		]);
 		expectHas(formatMemoryLog(items), ["session start: 3 notes", 'memory_read "npm" -> 1 note', "memory_save Pitfall (project) -> error: refused", "dream completed: 2 notes changed"]);
+		const roomCall = memoryLogItems([
+			assistant({ id: "c-room", name: "memory_save", arguments: { ...SAVE_ARGS, scope: "room", room: "ops", title: "Room rule" } }),
+			result("c-room", "Created", { details: { note: { revision: 1, scope: { key: "room:ops", kind: "room", label: "ops" } } } }),
+		]);
+		expect(formatMemoryLog(roomCall)).toContain("memory_save Room rule (room #ops) -> created · rev 1 · room #ops");
 	});
 	it("counts one note for every `- ` line of the index, not its headings", () => {
 		expect([indexNotes(INDEX), indexNotes(""), indexNotes("# User memory\n## user\n-not a note\n- Role — who [a]")]).toEqual([3, 0, 1]);

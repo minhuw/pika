@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use pika_core::catalog;
 use pika_core::memory_search::{
     ARCHIVAL, CATEGORIES, MemoryNote, MemoryScope, MemorySearchQuery, MemorySource, PINNED,
-    TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_from_key, resolve_target_scope,
-    search_memory,
+    ROOM_SCOPE_KIND, TIERS, USER_SCOPE_KEY, normalize_repository, project_scope_from_key,
+    resolve_target_scope, search_memory, search_memory_with_extra,
 };
 use pika_core::redact::{scrub_cut_text, scrub_text};
 use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, RowCursor, SqlRow, SqlVal};
@@ -14,11 +14,14 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::api_error::ApiError;
+use crate::ws_hub::{RoomMemberError, check_room_member_tx, member_rooms_tx};
 
-
-pub const LIMIT_BYTES: usize = 8192;
 pub const LIMIT_LINES: usize = 200;
 pub const MAX_ARCHIVAL_NOTES_PER_SCOPE: usize = 500;
+pub use pika_core::memory_search::{
+    PROJECT_LIMIT_BYTES as PROJECT_MEMORY_LIMIT_BYTES, ROOM_LIMIT_BYTES as ROOM_MEMORY_LIMIT_BYTES,
+    USER_LIMIT_BYTES as USER_MEMORY_LIMIT_BYTES,
+};
 const MAX_TITLE: usize = 120;
 const MAX_HOOK: usize = 150;
 const MAX_BODY: usize = 8192;
@@ -95,14 +98,20 @@ impl MemoryError {
     }
 
     pub fn memory_full(full: &Overfull) -> Self {
-        Self::from_api(ApiError::new(422, "memory_full").with_details(json!({
+        let mut details = json!({
             "budget": "per_scope",
             "indexBytes": full.bytes,
             "indexLines": full.lines,
-            "limitBytes": LIMIT_BYTES,
+            "limitBytes": full.scope.limit_bytes(),
             "limitLines": LIMIT_LINES,
-            "project": full.project,
-        })))
+            "scope": full.scope,
+        });
+        match full.scope.kind.as_str() {
+            USER_SCOPE_KEY => details["project"] = Value::Null,
+            ROOM_SCOPE_KIND => {}
+            _ => details["project"] = json!(full.scope),
+        }
+        Self::from_api(ApiError::new(422, "memory_full").with_details(details))
     }
 
     pub fn dream_busy(expires_at: i64) -> Self {
@@ -140,7 +149,7 @@ impl MemoryError {
 pub struct Overfull {
     pub bytes: usize,
     pub lines: usize,
-    pub project: Option<MemoryScope>,
+    pub scope: MemoryScope,
 }
 
 fn to_json_value<T: Serialize>(val: &T) -> Result<Value, MemoryError> {
@@ -174,6 +183,7 @@ pub enum ViewMode {
 pub struct ArchivalCounts {
     pub user: usize,
     pub project: usize,
+    pub room: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -205,6 +215,28 @@ pub struct View {
     pub tiers: bool,
     pub archival_count: usize,
     pub archival_counts: ArchivalCounts,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedNote {
+    pub id: String,
+    pub revision: i64,
+    pub category: String,
+    pub title: String,
+    pub hook: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomView {
+    pub scope: MemoryScope,
+    #[serde(flatten)]
+    pub index: Index,
+    pub limit_bytes: usize,
+    pub limit_lines: usize,
+    pub archival_count: usize,
+    pub notes: Vec<PinnedNote>,
 }
 
 #[derive(Debug, Serialize)]
@@ -258,7 +290,12 @@ pub struct Revision {
 pub struct SaveNoteRequest {
     pub id: Option<String>,
     pub expected_revision: i64,
-    pub scope_key: String,
+    #[serde(default)]
+    pub scope_key: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub room: Option<String>,
     #[serde(default)]
     pub project_name: Option<String>,
     pub session_id: Option<String>,
@@ -477,10 +514,10 @@ pub fn render_index(groups: &[(MemoryScope, Vec<MemoryNote>)]) -> String {
                 &b.id,
             ))
         });
-        if scope.kind == USER_SCOPE_KEY {
-            out.push_str("# User memory\n");
-        } else {
-            out.push_str(&format!("# Project memory: {}\n", one_line(&scope.label)));
+        match scope.kind.as_str() {
+            USER_SCOPE_KEY => out.push_str("# User memory\n"),
+            ROOM_SCOPE_KIND => out.push_str(&format!("# Room memory: {}\n", one_line(&scope.label))),
+            _ => out.push_str(&format!("# Project memory: {}\n", one_line(&scope.label))),
         }
         let mut category = None;
         for note in notes {
@@ -527,6 +564,81 @@ fn request_scopes(
         out.push(stored_scope(r, p)?);
     }
     Ok(out)
+}
+
+fn room_scopes(
+    r: &dyn MetaRead,
+    device_id: &str,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> anyhow::Result<Vec<MemoryScope>> {
+    let Some(sid) = session_id else {
+        return Ok(Vec::new());
+    };
+    let rooms = member_rooms_tx(r, sid, device_id, now_ms)?.unwrap_or_default();
+    rooms
+        .into_iter()
+        .map(|name| stored_scope(r, MemoryScope::room(&name)))
+        .collect()
+}
+
+fn reached_scopes(
+    r: &dyn MetaRead,
+    device_id: &str,
+    project: Option<MemoryScope>,
+    session_id: Option<&str>,
+    now_ms: i64,
+) -> anyhow::Result<Vec<MemoryScope>> {
+    let mut scopes = request_scopes(r, project)?;
+    scopes.extend(room_scopes(r, device_id, session_id, now_ms)?);
+    Ok(scopes)
+}
+
+fn resolve_agent_room_target(
+    r: &dyn MetaRead,
+    device_id: &str,
+    session_id: Option<&str>,
+    room: Option<&str>,
+    now_ms: i64,
+) -> anyhow::Result<MemoryScope> {
+    let Some(session) = session_id else {
+        return Err(MemoryError::bad_request("scope room needs sessionId").into());
+    };
+    let not_owner = || MemoryError::bad_request(format!("session {session} belongs to another device"));
+    let Some(room) = room else {
+        let rooms = match member_rooms_tx(r, session, device_id, now_ms)? {
+            Ok(rooms) => rooms,
+            Err(_) => return Err(not_owner().into()),
+        };
+        return match rooms.as_slice() {
+            [] => Err(MemoryError::bad_request(format!(
+                "session {session} is not a member of any room"
+            ))
+            .into()),
+            [name] => Ok(MemoryScope::room(name)),
+            _ => Err(MemoryError::bad_request(format!(
+                "session {session} is in several rooms; name one of them in room: {}",
+                rooms.join(", ")
+            ))
+            .into()),
+        };
+    };
+    let Some(name) = util::room_name(room) else {
+        return Err(
+            MemoryError::bad_request("room must be 1 to 64 characters of [A-Za-z0-9._-]").into(),
+        );
+    };
+    match check_room_member_tx(r, name, session, device_id, now_ms)? {
+        Ok(()) => Ok(MemoryScope::room(name)),
+        Err(RoomMemberError::UnknownRoom) => {
+            Err(MemoryError::bad_request(format!("there is no room {name}")).into())
+        }
+        Err(RoomMemberError::NotMember) => Err(MemoryError::bad_request(format!(
+            "session {session} is not a member of room {name}"
+        ))
+        .into()),
+        Err(RoomMemberError::NotOwner) => Err(not_owner().into()),
+    }
 }
 
 const NOTE_SELECT: &str = "SELECT n.id, n.category, n.title, n.hook, n.body, n.provenance, n.revision,
@@ -802,8 +914,8 @@ struct Size {
 }
 
 impl Size {
-    fn overgrown(self, before: Size) -> bool {
-        (self.bytes > LIMIT_BYTES && self.bytes > before.bytes)
+    fn overgrown(self, before: Size, limit_bytes: usize) -> bool {
+        (self.bytes > limit_bytes && self.bytes > before.bytes)
             || (self.lines > LIMIT_LINES && self.lines > before.lines)
     }
 }
@@ -816,60 +928,56 @@ fn scope_part_size(r: &dyn MetaRead, scope: &MemoryScope) -> anyhow::Result<Size
     })
 }
 
-struct Budget {
-    project: Option<MemoryScope>,
-    user: Size,
-    own: Size,
-    user_archival: usize,
-    own_archival: usize,
+struct Measured {
+    scope: MemoryScope,
+    size: Size,
+    archival: usize,
 }
 
+struct Budget(Vec<Measured>);
+
 impl Budget {
-    fn measure(r: &dyn MetaRead, project: Option<MemoryScope>) -> anyhow::Result<Self> {
-        let user = scope_part_size(r, &MemoryScope::user())?;
-        let own = project
-            .as_ref()
-            .map(|p| scope_part_size(r, p))
-            .transpose()?
-            .unwrap_or_default();
-        let user_archival = archival_count(r, USER_SCOPE_KEY)?;
-        let own_archival = project
-            .as_ref()
-            .map(|p| archival_count(r, &p.key))
-            .transpose()?
-            .unwrap_or(0);
-        Ok(Self {
-            project,
-            user,
-            own,
-            user_archival,
-            own_archival,
-        })
+    fn measure(r: &dyn MetaRead, scopes: Vec<MemoryScope>) -> anyhow::Result<Self> {
+        scopes
+            .into_iter()
+            .map(|scope| {
+                let size = scope_part_size(r, &scope)?;
+                let archival = archival_count(r, &scope.key)?;
+                Ok(Measured {
+                    scope,
+                    size,
+                    archival,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map(Self)
     }
 
     fn check(&self, r: &dyn MetaRead) -> anyhow::Result<()> {
-        let user_scope = MemoryScope::user();
-        let checks = [
-            (&user_scope, self.user, self.user_archival, None),
-        ];
-        let mut all_checks: Vec<(&MemoryScope, Size, usize, Option<MemoryScope>)> = checks.to_vec();
-        if let Some(project) = &self.project {
-            all_checks.push((project, self.own, self.own_archival, Some(project.clone())));
-        }
-        for &(scope, before, _, ref overfull_proj) in &all_checks {
+        for Measured {
+            scope,
+            size: before,
+            ..
+        } in &self.0
+        {
             let now_sz = scope_part_size(r, scope)?;
-            if now_sz.overgrown(before) {
+            if now_sz.overgrown(*before, scope.limit_bytes()) {
                 return Err(MemoryError::memory_full(&Overfull {
                     bytes: now_sz.bytes,
                     lines: now_sz.lines,
-                    project: overfull_proj.clone(),
+                    scope: scope.clone(),
                 })
                 .into());
             }
         }
-        for &(scope, _, before_archival, _) in &all_checks {
+        for Measured {
+            scope,
+            archival: before_archival,
+            ..
+        } in &self.0
+        {
             let cur = archival_count(r, &scope.key)?;
-            if cur > MAX_ARCHIVAL_NOTES_PER_SCOPE && cur > before_archival {
+            if cur > MAX_ARCHIVAL_NOTES_PER_SCOPE && cur > *before_archival {
                 return Err(MemoryError::bad_request(format!(
                     "archival limit reached ({MAX_ARCHIVAL_NOTES_PER_SCOPE} notes per scope); forget obsolete archival notes first"
                 ))
@@ -885,7 +993,12 @@ fn written_response(
     note: MemoryNote,
     project: Option<MemoryScope>,
 ) -> anyhow::Result<Written> {
-    let groups = load_groups(tx, request_scopes(tx, project)?, true)?;
+    let scopes = if note.scope.kind == ROOM_SCOPE_KIND {
+        vec![note.scope.clone()]
+    } else {
+        request_scopes(tx, project)?
+    };
+    let groups = load_groups(tx, scopes, true)?;
     let index = Index::new(&groups);
     let scope_size = groups
         .iter()
@@ -974,14 +1087,12 @@ fn remove_note(
     tx: &mut dyn MetaTx,
     id: &str,
     expected: i64,
-    project: Option<&MemoryScope>,
+    scopes: &[MemoryScope],
     author: &Author<'_>,
 ) -> anyhow::Result<MemoryNote> {
     let Some(current) = get_note(tx, id)?
         .filter(|n| n.deleted_at.is_none())
-        .filter(|n| {
-            n.scope.key == USER_SCOPE_KEY || project.is_some_and(|p| p.key == n.scope.key)
-        })
+        .filter(|n| scopes.iter().any(|s| s.key == n.scope.key))
     else {
         return Err(MemoryError::not_found().into());
     };
@@ -1006,47 +1117,43 @@ fn remove_note(
 // Public handlers (Agent + Owner)
 // =========================================================================
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_view_memory<M: Meta>(
     meta: &M,
+    device_id: &str,
+    now_ms: i64,
     scope_key: Option<&str>,
     project_name: Option<&str>,
+    session_id: Option<&str>,
     mode: ViewMode,
 ) -> Result<Value, MemoryError> {
     let project_opt = project_scope_from_key(scope_key, project_name).map_err(map_core_err)?;
+    let session = validate_session_id(session_id)?;
     let view = meta
         .read(|r| {
-            let scopes = request_scopes(r, project_opt)?;
-            let (notes, index, archival_counts) = match mode {
+            let mut scopes = request_scopes(r, project_opt)?;
+            let rooms = room_scopes(r, device_id, session.as_deref(), now_ms)?;
+            let (notes, index) = match mode {
                 ViewMode::Full => {
-                    let groups = load_groups(r, scopes.clone(), false)?;
+                    let mut groups = load_groups(r, scopes.clone(), false)?;
                     let index = Index::new(&groups);
-                    let mut counts = ArchivalCounts::default();
-                    for (scope, scope_notes) in &groups {
-                        let count = scope_notes.iter().filter(|n| n.tier == ARCHIVAL).count();
-                        if scope.kind == USER_SCOPE_KEY {
-                            counts.user = count;
-                        } else {
-                            counts.project = count;
-                        }
-                    }
-                    (groups.into_iter().flat_map(|(_, notes)| notes).collect(), index, counts)
+                    groups.extend(load_groups(r, rooms.clone(), false)?);
+                    (groups.into_iter().flat_map(|(_, notes)| notes).collect(), index)
                 }
-                ViewMode::Index => {
-                    let groups = load_groups(r, scopes.clone(), true)?;
-                    let index = Index::new(&groups);
-                    let mut counts = ArchivalCounts::default();
-                    for scope in &scopes {
-                        let count = archival_count(r, &scope.key)?;
-                        if scope.kind == USER_SCOPE_KEY {
-                            counts.user = count;
-                        } else {
-                            counts.project = count;
-                        }
-                    }
-                    (Vec::new(), index, counts)
-                }
+                ViewMode::Index => (Vec::new(), Index::new(&load_groups(r, scopes.clone(), true)?)),
             };
-            let archival_count = archival_counts.user + archival_counts.project;
+            scopes.extend(rooms);
+            let mut archival_counts = ArchivalCounts::default();
+            for scope in &scopes {
+                let count = archival_count(r, &scope.key)?;
+                match scope.kind.as_str() {
+                    USER_SCOPE_KEY => archival_counts.user = count,
+                    ROOM_SCOPE_KIND => archival_counts.room += count,
+                    _ => archival_counts.project = count,
+                }
+            }
+            let archival_count =
+                archival_counts.user + archival_counts.project + archival_counts.room;
             Ok(View {
                 scopes,
                 notes,
@@ -1060,17 +1167,61 @@ pub fn handle_view_memory<M: Meta>(
     to_json_value(&view)
 }
 
+pub fn handle_rooms_memory<M: Meta>(
+    meta: &M,
+    device_id: &str,
+    now_ms: i64,
+    session_id: Option<&str>,
+) -> Result<Value, MemoryError> {
+    let session = validate_session_id(session_id)?
+        .ok_or_else(|| MemoryError::bad_request("sessionId is required"))?;
+    let rooms = meta
+        .read(|r| {
+            let room_list = room_scopes(r, device_id, Some(&session), now_ms)?;
+            let groups = load_groups(r, room_list, true)?;
+            let mut out = Vec::with_capacity(groups.len());
+            for group in groups {
+                let index = Index::new(std::slice::from_ref(&group));
+                let (scope, notes) = group;
+                out.push(RoomView {
+                    limit_bytes: scope.limit_bytes(),
+                    limit_lines: LIMIT_LINES,
+                    archival_count: archival_count(r, &scope.key)?,
+                    notes: notes
+                        .into_iter()
+                        .map(|n| PinnedNote {
+                            id: n.id,
+                            revision: n.revision,
+                            category: n.category,
+                            title: n.title,
+                            hook: n.hook,
+                        })
+                        .collect(),
+                    scope,
+                    index,
+                });
+            }
+            Ok(out)
+        })
+        .map_err(MemoryError::from_err)?;
+    Ok(json!({ "rooms": rooms }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_search_memory<M: Meta>(
     meta: &M,
+    device_id: &str,
+    now_ms: i64,
     query_str: &str,
     scope_key: Option<&str>,
     project_name: Option<&str>,
+    session_id: Option<&str>,
     scope: Option<&str>,
     category: Option<&str>,
     tier: Option<&str>,
     limit: Option<usize>,
 ) -> Result<Value, MemoryError> {
+    let session = validate_session_id(session_id)?;
     let q = MemorySearchQuery {
         q: query_str,
         scope_key,
@@ -1081,7 +1232,10 @@ pub fn handle_search_memory<M: Meta>(
         limit,
     };
     let res = meta
-        .read(|r| Ok(search_memory(r, &q)))
+        .read(|r| {
+            let extra = room_scopes(r, device_id, session.as_deref(), now_ms)?;
+            Ok(search_memory_with_extra(r, &q, &extra))
+        })
         .map_err(MemoryError::from_err)?
         .map_err(map_core_err)?;
     to_json_value(&res)
@@ -1105,16 +1259,90 @@ pub fn handle_save_note<M: Meta>(
     )?;
     let reason = validate_reason(req.reason.as_deref())?;
     let session_id = validate_session_id(req.session_id.as_deref())?;
-    let target_raw =
-        resolve_target_scope(&req.scope_key, req.project_name.as_deref()).map_err(map_core_err)?;
-    let project_opt = (target_raw.kind != USER_SCOPE_KEY).then(|| target_raw.clone());
+
+    let req_scope = req.scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let req_scope_key = req
+        .scope_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_room = req.room.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_room = req_scope == Some(ROOM_SCOPE_KIND)
+        || req_scope_key == Some(ROOM_SCOPE_KIND)
+        || req_scope_key.is_some_and(|k| k.starts_with("room:"));
+
+    if req_room.is_some() && !is_room {
+        return Err(MemoryError::bad_request("only scope room takes room"));
+    }
+
+    let (non_room_target, room_arg) = if is_room {
+        if req_scope.is_some_and(|s| s != ROOM_SCOPE_KIND) {
+            return Err(MemoryError::bad_request(
+                "scope must be user, project, or room",
+            ));
+        }
+        let key_room = match req_scope_key.and_then(|k| k.strip_prefix("room:")) {
+            Some("") => return Err(MemoryError::bad_request("invalid scopeKey")),
+            other => other,
+        };
+        if let (Some(kr), Some(rr)) = (key_room, req_room)
+            && util::normalize_room_name(kr) != util::normalize_room_name(rr)
+        {
+            return Err(MemoryError::bad_request("room and scopeKey disagree"));
+        }
+        (None, req_room.or(key_room).map(str::to_owned))
+    } else {
+        if req_scope.is_some_and(|s| s != USER_SCOPE_KEY && s != "project") {
+            return Err(MemoryError::bad_request(
+                "scope must be user, project, or room",
+            ));
+        }
+        let target_raw = if req_scope == Some(USER_SCOPE_KEY) && req_scope_key.is_none() {
+            let _ = project_scope_from_key(None, req.project_name.as_deref())
+                .map_err(map_core_err)?;
+            MemoryScope::user()
+        } else {
+            let sk = req_scope_key
+                .ok_or_else(|| MemoryError::bad_request("scopeKey is required"))?;
+            resolve_target_scope(sk, req.project_name.as_deref()).map_err(map_core_err)?
+        };
+        (Some(target_raw), None)
+    };
 
     let now = clock.now_ms();
     let written = meta
         .tx(|tx| {
+            let (target_raw, project_opt) = match non_room_target {
+                Some(t) => {
+                    let proj = (t.kind != USER_SCOPE_KEY).then(|| t.clone());
+                    (t, proj)
+                }
+                None => {
+                    let target_room = if provenance == OWNER {
+                        let raw = room_arg.as_deref().ok_or_else(|| {
+                            anyhow::Error::from(MemoryError::bad_request("room is required"))
+                        })?;
+                        let name = util::room_name(raw).ok_or_else(|| {
+                            anyhow::Error::from(MemoryError::bad_request(
+                                "room must be 1 to 64 characters of [A-Za-z0-9._-]",
+                            ))
+                        })?;
+                        MemoryScope::room(name)
+                    } else {
+                        resolve_agent_room_target(
+                            tx,
+                            device_id,
+                            session_id.as_deref(),
+                            room_arg.as_deref(),
+                            now,
+                        )?
+                    };
+                    (target_room, None)
+                }
+            };
             let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
             let target = stored_scope(tx, target_raw)?;
-            let budget = Budget::measure(tx, project.clone())?;
+            let budget = Budget::measure(tx, vec![target.clone()])?;
             let author = Author {
                 device: Some(device_id),
                 session_id,
@@ -1158,6 +1386,8 @@ pub fn handle_forget_note<M: Meta>(
     let written = meta
         .tx(|tx| {
             let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
+            let scopes =
+                reached_scopes(tx, device_id, project.clone(), session_id.as_deref(), now)?;
             let author = Author {
                 device: Some(device_id),
                 session_id,
@@ -1167,7 +1397,7 @@ pub fn handle_forget_note<M: Meta>(
                 reason,
                 now,
             };
-            let note = remove_note(tx, id, req.expected_revision, project.as_ref(), &author)?;
+            let note = remove_note(tx, id, req.expected_revision, &scopes, &author)?;
             written_response(tx, note, project)
         })
         .map_err(MemoryError::from_tx)?;
@@ -1219,7 +1449,7 @@ pub fn handle_owner_delete_note<M: Meta>(
 pub fn handle_used_notes<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
-    _device_id: &str,
+    device_id: &str,
     req: UsedNotesRequest,
 ) -> Result<Value, MemoryError> {
     if req.ids.len() > MAX_USED {
@@ -1227,7 +1457,7 @@ pub fn handle_used_notes<M: Meta>(
             "ids must hold at most {MAX_USED} note ids"
         )));
     }
-    validate_session_id(req.session_id.as_deref())?;
+    let session_id = validate_session_id(req.session_id.as_deref())?;
     let project_opt =
         project_scope_from_key(req.scope_key.as_deref(), req.project_name.as_deref())
             .map_err(map_core_err)?;
@@ -1237,17 +1467,18 @@ pub fn handle_used_notes<M: Meta>(
     let used = meta
         .tx(|tx| {
             let project = project_opt.map(|p| stored_scope(tx, p)).transpose()?;
-            let project_key: SqlVal = project.as_ref().map(|p| p.key.clone()).into();
+            let scopes = reached_scopes(tx, device_id, project, session_id.as_deref(), now)?;
+            let keys: Vec<&str> = scopes.iter().map(|s| s.key.as_str()).collect();
+            let keys_json = serde_json::to_string(&keys)?;
             let mut count = 0usize;
             for id in distinct {
                 count += tx.execute(
                     "UPDATE memory_notes SET last_used_at = ?2
-                     WHERE id = ?1 AND deleted_at IS NULL AND (scope_key = ?3 OR scope_key IS ?4)",
+                     WHERE id = ?1 AND deleted_at IS NULL AND scope_key IN (SELECT value FROM json_each(?3))",
                     &[
                         SqlVal::Text(id),
                         SqlVal::Int(now),
-                        SqlVal::Text(USER_SCOPE_KEY.to_owned()),
-                        project_key.clone(),
+                        SqlVal::Text(keys_json.clone()),
                     ],
                 )?;
             }
@@ -1820,7 +2051,8 @@ pub fn handle_commit_dream_lease<M: Meta>(
 
             let batch_id = new_dream_id(tx, id_gen, "memory_dream_batches")?;
             let project = stored_scope(tx, lease.scope.clone())?;
-            let budget = Budget::measure(tx, Some(project.clone()))?;
+            let scopes = request_scopes(tx, Some(project.clone()))?;
+            let budget = Budget::measure(tx, scopes.clone())?;
             let mut changes = Vec::new();
 
             for (i, change) in req.changes.into_iter().enumerate() {
@@ -1886,7 +2118,7 @@ pub fn handle_commit_dream_lease<M: Meta>(
                             tx,
                             &forget.id,
                             forget.expected_revision,
-                            Some(&project),
+                            &scopes,
                             &author,
                         )
                         .map_err(|e| map_dream_note_err(tx, Some(&forget.id), i, e))?
@@ -1908,11 +2140,7 @@ pub fn handle_commit_dream_lease<M: Meta>(
             }
 
             budget.check(tx)?;
-            let index = Index::new(&load_groups(
-                tx,
-                request_scopes(tx, Some(project.clone()))?,
-                true,
-            )?);
+            let index = Index::new(&load_groups(tx, scopes, true)?);
 
             let mut kept = Vec::new();
             for leased in sessions {
@@ -1980,7 +2208,7 @@ pub fn handle_owner_scopes<M: Meta>(meta: &M) -> Result<Value, MemoryError> {
         .read(|r| {
             let rows = r.query(
                 "SELECT s.key, s.kind, s.label, s.updated_at
-                 FROM memory_scopes s ORDER BY s.kind != 'user', s.label, s.key",
+                 FROM memory_scopes s ORDER BY s.kind != 'user', s.kind = 'room', s.label, s.key",
                 &[],
             )?;
             if rows.is_empty() {
@@ -2020,13 +2248,13 @@ pub fn handle_owner_scopes<M: Meta>(meta: &M) -> Result<Value, MemoryError> {
                 let note_count = pinned_count + archival_count;
                 let rendered = render_index(&[(scope.clone(), pinned)]);
                 out.push(ScopeSummary {
+                    limit_bytes: scope.limit_bytes(),
                     scope,
                     note_count,
                     pinned_count,
                     archival_count,
                     index_bytes: rendered.len(),
                     index_lines: rendered.lines().count(),
-                    limit_bytes: LIMIT_BYTES,
                     limit_lines: LIMIT_LINES,
                     updated_at,
                 });

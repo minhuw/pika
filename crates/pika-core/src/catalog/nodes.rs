@@ -418,6 +418,7 @@ pub fn sweep_expired_archived_project_rooms_bounded(
         tx.execute("DELETE FROM relay_room_messages WHERE room = ?1", p)?;
         tx.execute("DELETE FROM relay_room_members WHERE room = ?1", p)?;
         deleted += tx.execute("DELETE FROM relay_rooms WHERE name = ?1", p)?;
+        crate::gc::delete_room_memory_scope(tx, &name)?;
     }
     Ok(BoundedSweepResult {
         count: deleted,

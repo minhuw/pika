@@ -69,7 +69,7 @@ export async function startSession(options: SessionOptions): Promise<Harness> {
 		models: ["test", "other"],
 		extensions: [
 			...(options.extensionsBefore ?? []),
-			...(options.noRelay ? [] : [(pi: ExtensionAPI) => relayExtension(spying(pi, sent, options.failSend), host)]),
+			...(options.noRelay ? [] : [(pi: ExtensionAPI) => { relayExtension(spying(pi, sent, options.failSend), host); }]),
 			...(options.extensions ?? []),
 		],
 	});

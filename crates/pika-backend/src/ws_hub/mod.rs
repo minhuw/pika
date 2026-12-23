@@ -6,6 +6,7 @@ mod alarms;
 mod boards;
 mod deck;
 mod delivery;
+mod handles;
 mod helpers;
 mod lifecycle;
 mod nodes;
@@ -145,6 +146,7 @@ pub use deck::{
     DeckProjectInput, deck_project_key, http_deck_project_create, http_deck_project_delete,
     http_deck_project_keys, http_deck_project_patch, http_deck_projects_list, valid_deck_key,
 };
+pub use handles::backfill_relay_handles;
 pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
@@ -157,6 +159,7 @@ pub use relay_http::{
     PostRelayMessageInput, http_relay_events, http_relay_post_message, http_relay_remembered,
     http_relay_sessions,
 };
+pub(crate) use rooms::{RoomMemberError, check_room_member_tx, member_rooms_tx};
 pub use rooms::{
     CreateRelayRoomInput, RoomMemberActionInput, http_relay_room_create, http_relay_room_delete,
     http_relay_room_detail, http_relay_room_member_apply, http_relay_room_members_list,

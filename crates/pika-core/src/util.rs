@@ -18,6 +18,23 @@ pub fn is_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub fn normalize_room_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('#').unwrap_or(trimmed)
+}
+
+pub fn valid_room_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn room_name(raw: &str) -> Option<&str> {
+    Some(normalize_room_name(raw)).filter(|name| valid_room_name(name))
+}
+
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

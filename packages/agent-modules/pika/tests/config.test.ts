@@ -1,4 +1,5 @@
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { type AgentHostConfig, createAgentHostContext, type DaemonIpcBridge } from "../../host-context.ts";
@@ -90,4 +91,42 @@ it("excludes cwd prefixes, globs, relative paths, ~ paths, and **/ at any depth,
 		statusText({ enabled: false, reason: "PIKA_DISABLED=1 is set" }, false, undefined, undefined),
 		statusText({ enabled: true, config: { serverUrl: "http://h/pika", exclude: [] } }, true, "abc", "/w is excluded"),
 	]).toEqual(["pika is disabled: PIKA_DISABLED=1 is set.", expect.stringContaining("This session: not captured, /w is excluded")]);
+});
+
+it("matches exclude entries and the cwd through symbolic links", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "pi-pika-exclude-")));
+	const work = join(root, "disk", "work");
+	const link = join(root, "link");
+	try {
+		for (const name of ["client/app", "client2", "odd*name/app", "oddXname/app"]) await mkdir(join(work, name), { recursive: true });
+		await symlink(work, link);
+		await symlink(join(work, "odd*name"), join(root, "odd"));
+		await symlink(join(root, "gone"), join(root, "dangling"));
+
+		// A link in the pattern, as the entry's last directory or above it.
+		expect(isExcluded(join(work, "client", "app"), [link])).toBe(true);
+		expect(isExcluded(join(work, "client"), [join(link, "client")])).toBe(true);
+		expect(isExcluded(join(work, "client", "app"), [join(link, "client")])).toBe(true);
+		expect(isExcluded(join(work, "client2"), [join(link, "client")])).toBe(false);
+		expect(isExcluded(join(root, "disk"), [link])).toBe(false);
+
+		// A link in the cwd.
+		expect(isExcluded(join(link, "client", "app"), [join(work, "client")])).toBe(true);
+		expect(isExcluded(join(link, "client", "app"), [join(link, "client")])).toBe(true);
+		expect(isExcluded(join(link, "client2"), [join(work, "client")])).toBe(false);
+		expect(isExcluded(join(link, "client"), ["**/disk/work"])).toBe(true);
+
+		// A glob below a linked directory, whose real name is matched literally.
+		expect(isExcluded(join(work, "client", "app"), [join(link, "cl*t")])).toBe(true);
+		expect(isExcluded(join(work, "client2"), [join(link, "cl*t")])).toBe(false);
+		expect(isExcluded(work, [join(link, "*")])).toBe(false);
+		expect(isExcluded(join(work, "odd*name", "app"), [join(root, "odd", "*")])).toBe(true);
+		expect(isExcluded(join(work, "oddXname", "app"), [join(root, "odd", "*")])).toBe(false);
+
+		// Missing paths resolve as far as they exist.
+		expect(isExcluded(join(work, "new", "app"), [join(link, "new")])).toBe(true);
+		expect(isExcluded(join(work, "new", "app"), [join(link, "new", "*")])).toBe(true);
+		expect(isExcluded(join(work, "new"), [join(root, "missing", "new"), join(root, "missing", "*"), join(root, "dangling")])).toBe(false);
+		expect(isExcluded(join(root, "dangling", "app"), [join(root, "dangling")])).toBe(true);
+	} finally { await rm(root, { recursive: true, force: true }); }
 });

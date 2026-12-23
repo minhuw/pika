@@ -428,15 +428,26 @@ async fn adversarial_relay_v2_120_session_batching_mentions_and_atomic_delete() 
     let last_ack = upsert_acks.last().unwrap();
     assert_eq!((&last_ack["type"], &last_ack["total"]), (&json!("session.upsert.ok"), &json!(120)));
 
-    // Room @mention delivery + mailbox ack
-    assert_eq!(h.post_json("/api/v1/relay/rooms", vec![], json!({ "name": "ops", "members": ["s-000", "s-001"] })).await.status, 200);
+    // Room @mention delivery + mailbox ack (mentions match assigned handle, not session name)
+    let room_resp = h.post_json("/api/v1/relay/rooms", vec![], json!({ "name": "ops", "members": ["s-000", "s-001"] })).await;
+    assert_eq!(room_resp.status, 200);
+    let room_json: Value = serde_json::from_slice(&room_resp.body).unwrap();
+    let s001_handle = room_json["room"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["sessionId"] == "s-001")
+        .and_then(|m| m["handle"].as_str())
+        .expect("s-001 handle")
+        .to_owned();
     let _ = h.ws.take_inbox(&relay_cid);
 
     let inbox = h.send_ws(
         &relay_cid,
-        json!({ "type": "send", "clientId": "c-room-1", "fromSessionId": "s-000", "room": "ops", "text": "ping @worker-001" }),
+        json!({ "type": "send", "clientId": "c-room-1", "fromSessionId": "s-000", "room": "ops", "text": format!("ping @{s001_handle}") }),
     );
     let delivered = inbox.iter().find(|v| v["type"] == "message" && v["toSessionId"] == "s-001").expect("message for s-001");
+    assert_eq!(delivered["toHandle"], json!(s001_handle));
     let mid = delivered["messageId"].as_str().unwrap().to_owned();
 
     assert_eq!(h.query_i64("SELECT COUNT(*) FROM relay_mailbox WHERE id = ?1", &[SqlVal::Text(mid.clone())]), 1);

@@ -109,6 +109,12 @@ it("uses zero-filled optional arguments to read and page the overview, then insp
 	const conflictFromSeqTurn = await env.call("recall_read", { sessionId: "s-1", fromSeq: 5, fromTurn: 2 });
 	expect(conflictFromSeqTurn.isError).toBe(true);
 	expect(env.pika.requests).toHaveLength(before);
+
+	// Blank strings for optional range parameters are omitted before validation.
+	const blankRange = await env.call("recall_read", { sessionId: "s-1", seq: "", fromSeq: " ", fromTurn: "" });
+	expect(blankRange.isError).toBe(false);
+	expect(blankRange.text).toContain("## Turn 0 ·");
+	expect(blankRange.text).not.toContain("placeholder");
 });
 
 it("stops an overview at the budget, cuts single oversized turns, and pages through turns with cursors", async () => {

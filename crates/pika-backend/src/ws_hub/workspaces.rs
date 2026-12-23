@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use super::agents::{
     ManagedMemberInput, list_agent_rooms_tx, parse_session_ids_json, upsert_managed_room_member_tx,
 };
+use super::handles::assign_handles_tx;
 use super::helpers::{send_to_node_conns, slugify_ascii};
 use super::rooms::{allocate_managed_room_name, delete_room_cascade_tx, room_rep_tx};
 use super::{HubHttpError, MAX_ROOMS_PER_KIND, WsKind, WsTransport};
@@ -380,10 +381,12 @@ pub fn http_workspace_delete<M: Meta>(
 /// ungrouped (`None`), swapping all linked `session_ids_json` IDs out of the old `#ws-*` room,
 /// enrolling `current_session_id` into the new `#ws-*` room (if active), and pushing
 /// `workspace.sync` over unified `/api/node/ws` post-commit (RFC-008 §4.2.2).
+#[allow(clippy::too_many_arguments)]
 pub fn http_workspace_assign_agent<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     clock: &dyn Clock,
+    id_gen: &dyn IdGen,
     node_id: &str,
     agent_id: &str,
     input: AssignAgentWorkspaceInput,
@@ -497,6 +500,7 @@ pub fn http_workspace_assign_agent<M: Meta>(
                         },
                         now,
                     )?;
+                    assign_handles_tx(tx, id_gen, [cur_sid], now)?;
                 }
                 tx.execute(
                     "UPDATE relay_rooms SET updated_at = ?1 WHERE name = ?2",

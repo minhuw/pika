@@ -1,6 +1,6 @@
 import type { AgentHostContext, DaemonIpcBridge } from "../../../host-context.ts";
 import { withoutCredentials } from "../../util.ts";
-import { formatMemoryTransportError, mapMemoryAuthError, MemoryServerError, timing } from "../client.ts";
+import { formatMemoryTransportError, mapMemoryAuthError, MemoryServerError, NoAnswer, timing } from "../client.ts";
 
 /** Daemon IPC bridge + display URL bound when the dream lease was granted. */
 export interface LeaseServer {
@@ -8,8 +8,6 @@ export interface LeaseServer {
 	serverUrl: string;
 	cwd: string;
 }
-
-class NoAnswer extends Error {}
 
 export function leaseServerFromHost(host: AgentHostContext, cwd: string): LeaseServer | undefined {
 	if (!host.daemon) return undefined;

@@ -16,6 +16,7 @@ pub const MEMORY_TOOL_NAMES: [&str; 6] = [
     "dream_commit",
 ];
 pub const MEMORY_CUSTOM_TYPE: &str = "pika-memory";
+pub const ROOM_MEMORY_CUSTOM_TYPE: &str = "pika-room-memory";
 pub const CONTEXT_SNAPSHOT_CUSTOM_TYPE: &str = "pi-extensions.context-snapshot";
 pub const MEMORY_DREAM_AGENT_TYPE: &str = "memory-dream";
 pub const MEMORY_CALLS_TYPE: &str = "pika-memory-calls";

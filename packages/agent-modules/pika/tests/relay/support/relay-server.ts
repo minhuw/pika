@@ -10,7 +10,10 @@ import { waitFor } from "../../support/runtime.ts";
 export const TOKEN = "relay-test-token";
 type Frame = { type: string; [key: string]: unknown };
 export type SentAnswer =
-	| { status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[] }
+	| {
+		status: "delivered" | "queued"; id: string; to: Target; room?: string; notified?: Target[]; unmatched?: string[];
+		ambiguous?: { token: string; members: Target[] }[];
+	}
 	| { status: "rejected"; reason: string };
 export interface VirtualSocket {
 	readyState: number;
@@ -30,7 +33,7 @@ export interface Connection {
 	closed?: { code: number; reason: string };
 	welcomed: boolean;
 }
-export type PushedMessage = Partial<{ id: string; room: string; from: unknown; text: string; urgent: boolean; replyTo: string; hops: number; sentAt: string }>;
+export type PushedMessage = Partial<{ id: string; toHandle: string; room: string; from: unknown; text: string; urgent: boolean; replyTo: string; hops: number; sentAt: string }>;
 export interface Routed { id: string; from: string; to: string; text: string; hops: number; urgent: boolean; replyTo?: string }
 interface RoomState { name: string; topic?: string; createdAt: string; updatedAt: string; members: Set<string>; messages: RoomMessage[]; representative?: string }
 
@@ -54,6 +57,7 @@ export class FakeRelay {
 	includeMemberCwd = false;
 	limits = { ttlSeconds: 300, heartbeatSeconds: 20, maxTextBytes: 32 * 1024 };
 	readonly recorded = new Set<string>();
+	readonly handles = new Map<string, string>();
 	readonly upgrades: { at: number; path: string }[] = [];
 	readonly connections: Connection[] = [];
 	readonly routed: Routed[] = [];
@@ -204,14 +208,26 @@ export class FakeRelay {
 		}
 	}
 
-	private targetOf(c: Connection) { const s = c.session!; return { sessionId: s.id, ...named(c), ...truthy({ name: s.name, title: s.title }), project: s.project }; }
-	private target(id: string): Target { const c = this.online(id); return c?.session ? this.targetOf(c) : { sessionId: id }; }
+	private targetOf(c: Connection) {
+		const s = c.session!;
+		return { sessionId: s.id, ...truthy({ handle: this.handles.get(s.id) }), ...named(c), ...truthy({ name: s.name, title: s.title }), project: s.project };
+	}
+	private target(id: string): Target {
+		const c = this.online(id);
+		return c?.session ? this.targetOf(c) : { sessionId: id, ...truthy({ handle: this.handles.get(id) }) };
+	}
+	private resolveHandle(token: string): string {
+		if (this.online(token) || this.recorded.has(token)) return token;
+		const low = token.toLowerCase();
+		for (const [sid, handle] of this.handles) if (handle.toLowerCase() === low) return sid;
+		return token;
+	}
 	private roomSummary(name: string): RelayRoom {
 		const room = this.rooms.get(name)!;
 		const members: RoomMember[] = [...room.members].map((sid) => {
 			const c = this.online(sid);
 			const s = c?.session;
-			return { sessionId: sid, ...(c ? named(c) : {}), ...truthy({ name: s?.name, title: s?.title, project: s?.project, cwd: this.includeMemberCwd ? s?.cwd : undefined, model: s?.model }), state: s ? s.state : "offline", online: Boolean(c), joinedAt: room.createdAt };
+			return { sessionId: sid, ...truthy({ handle: this.handles.get(sid) }), ...(c ? named(c) : {}), ...truthy({ name: s?.name, title: s?.title, project: s?.project, cwd: this.includeMemberCwd ? s?.cwd : undefined, model: s?.model }), state: s ? s.state : "offline", online: Boolean(c), joinedAt: room.createdAt };
 		});
 		return { name: room.name, createdAt: room.createdAt, updatedAt: room.updatedAt, messageCount: room.messages.length, members, ...truthy({ topic: room.topic, lastMessage: room.messages.at(-1), representative: room.representative }) };
 	}
@@ -244,24 +260,25 @@ export class FakeRelay {
 			const raw: string[] = [];
 			for (const tok of [...(Array.isArray(frame.mentions) ? frame.mentions.map((m) => String(m).replace(/^@/, "")) : []), ...[...text.matchAll(/(?:^|[\s([{"',:;])@([A-Za-z0-9._-]+)/g)].map((m) => m[1]!)]) if (tok && !raw.some((seen) => seen.toLowerCase() === tok.toLowerCase())) raw.push(tok);
 			const isAll = (m: string) => ["all", "everyone", "*"].includes(m.toLowerCase());
-			const matches = (sid: string, tok: string) => { const [s, low] = [this.online(sid)?.session, tok.toLowerCase()]; return sid.toLowerCase() === low || (low.length >= 8 && sid.toLowerCase().startsWith(low)) || [s?.name, s?.title, s?.project].some((v) => v?.toLowerCase() === low); };
+			const matches = (sid: string, tok: string) => { const [s, low] = [this.online(sid)?.session, tok.toLowerCase()]; return sid.toLowerCase() === low || this.handles.get(sid)?.toLowerCase() === low || (low.length >= 8 && sid.toLowerCase().startsWith(low)) || [s?.name, s?.title, s?.project].some((v) => v?.toLowerCase() === low); };
 			const notifiedIds = [...room.members].filter((sid) => sid !== from.session!.id && (raw.some(isAll) || raw.some((t) => matches(sid, t))));
 			const unmatched = raw.filter((t) => !isAll(t) && ![...room.members].some((sid) => matches(sid, t)));
 			const [id, notified] = [this.nextId(), notifiedIds.map((sid) => this.target(sid))];
 			room.messages.push({ id, seq: room.messages.length + 1, room: roomName, from: senderInfo, text, mentions: notifiedIds, notified, urgent: frame.urgent === true, ...replyOpt, hops, at: now });
 			room.updatedAt = now;
-			for (const [i, sid] of notifiedIds.entries()) { const tc = this.online(sid); if (tc) this.sendTo(tc, { type: "message", id: i === 0 ? id : this.nextId(), room: roomName, mentions: notifiedIds, text, urgent: frame.urgent === true, hops, sentAt: now, from: senderInfo, ...replyOpt }); }
+			for (const [i, sid] of notifiedIds.entries()) { const tc = this.online(sid); if (tc) this.sendTo(tc, { type: "message", id: i === 0 ? id : this.nextId(), ...truthy({ toHandle: this.handles.get(sid) }), room: roomName, mentions: notifiedIds, text, urgent: frame.urgent === true, hops, sentAt: now, from: senderInfo, ...replyOpt }); }
 			return { status: "delivered", id, room: roomName, notified, ...(unmatched.length ? { unmatched } : {}), to: { sessionId: `#${roomName}`, name: `#${roomName}` } };
 		}
-		const to = typeof frame.to === "string" ? frame.to : "";
-		if (!/^[A-Za-z0-9._-]{1,128}$/.test(to) || !String(frame.text ?? "") || !Number.isInteger(hops) || hops < 1) return reject("invalid");
+		const rawTo = typeof frame.to === "string" ? frame.to : "";
+		if (!/^[A-Za-z0-9._-]{1,128}$/.test(rawTo) || !String(frame.text ?? "") || !Number.isInteger(hops) || hops < 1) return reject("invalid");
+		const to = this.resolveHandle(rawTo);
 		if (to === from.session?.id) return reject("self");
 		const target = this.online(to);
 		if (!target && !this.recorded.has(to)) return reject("unknown_session");
 		const id = this.nextId();
 		this.routed.push({ id, from: from.session!.id, to, text: String(frame.text), hops, urgent: frame.urgent === true, ...replyOpt });
 		if (!target) return { status: "queued", id, to: this.target(to) };
-		this.sendTo(target, { type: "message", id, text: frame.text, urgent: frame.urgent === true, hops, sentAt: now, from: senderInfo, ...replyOpt });
+		this.sendTo(target, { type: "message", id, ...truthy({ toHandle: this.handles.get(to) }), text: frame.text, urgent: frame.urgent === true, hops, sentAt: now, from: senderInfo, ...replyOpt });
 		return { status: await this.waitForAck(to, id, this.ackWaitMs).then(() => "delivered" as const, () => "queued" as const), id, to: this.target(to) };
 	}
 
@@ -272,7 +289,7 @@ export class FakeRelay {
 	onlineSessions(): OnlineSession[] {
 		return this.connections.filter((c) => c.welcomed && !c.closed && c.session).map((c) => {
 			const [s, opened] = [c.session!, iso(c.openedAt)];
-			return { id: s.id, ...named(c), host: s.host, cwd: s.cwd, project: s.project, state: s.state, ...truthy({ name: s.name, title: s.title, model: s.model, piVersion: s.piVersion }), connectedAt: opened, stateSince: opened, lastSeenAt: iso(), recorded: this.recorded.has(s.id) };
+			return { id: s.id, ...truthy({ handle: this.handles.get(s.id) }), ...named(c), host: s.host, cwd: s.cwd, project: s.project, state: s.state, ...truthy({ name: s.name, title: s.title, model: s.model, piVersion: s.piVersion }), connectedAt: opened, stateSince: opened, lastSeenAt: iso(), recorded: this.recorded.has(s.id) };
 		});
 	}
 	hellos(id?: string): HelloSession[] { return this.connections.flatMap((c) => c.hello && (!id || c.hello.id === id) ? [c.hello] : []); }

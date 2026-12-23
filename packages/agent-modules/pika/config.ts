@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AgentHostConfig, AgentHostContext, DaemonIpcBridge } from "../host-context.ts";
 import { isRecord, omitUndefined, withoutCredentials } from "./util.ts";
 
@@ -99,8 +100,19 @@ export function loadRelaySettings(host?: AgentHostContext): RelaySettings {
 
 const expandHome = (p: string) => (p === "~" ? homedir() : p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 
-function globToRegExp(glob: string): RegExp {
-	let source = "";
+/** `path` with its symbolic links resolved, as far as it exists. */
+function realPath(path: string): string {
+	try { return realpathSync.native(path); } catch {
+		const parent = dirname(path);
+		return parent === path ? path : join(realPath(parent), basename(path));
+	}
+}
+
+const withSep = (dir: string) => (dir.endsWith(sep) ? dir : dir + sep);
+
+/** Matches `glob` below `directory`, whose own characters are all literal. */
+function globToRegExp(glob: string, directory = ""): RegExp {
+	let source = directory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 	for (let i = 0; i < glob.length; i++) {
 		const c = glob[i]!;
 		if (c === "*" && glob[i + 1] === "*") { source += ".*"; i++; }
@@ -111,24 +123,34 @@ function globToRegExp(glob: string): RegExp {
 	return new RegExp(`^${source}$`);
 }
 
-/** True when `cwd` is under a plain prefix pattern or `cwd`/an ancestor matches a glob pattern. */
+function matchesSelfOrAncestor(path: string, regexp: RegExp): boolean {
+	for (let dir = path; ; ) {
+		if (regexp.test(dir)) return true;
+		const parent = resolve(dir, "..");
+		if (parent === dir) return false;
+		dir = parent;
+	}
+}
+
+/**
+ * True when `cwd` is under a plain prefix pattern or `cwd`/an ancestor matches a glob pattern.
+ * Both are compared as written and with symbolic links resolved (for globs, the literal prefix before the first wildcard).
+ */
 export function isExcluded(cwd: string, patterns: readonly string[]): boolean {
 	const target = resolve(cwd);
+	const realTarget = realPath(target);
 	for (const raw of patterns) {
 		const pattern = expandHome(raw.trim());
 		if (!pattern) continue;
 		if (/[*?]/.test(pattern)) {
-			const regexp = globToRegExp(pattern.startsWith("**") || isAbsolute(pattern) ? pattern : resolve(pattern));
-			for (let dir = target; ; ) {
-				if (regexp.test(dir)) return true;
-				const parent = resolve(dir, "..");
-				if (parent === dir) break;
-				dir = parent;
-			}
+			const glob = pattern.startsWith("**") || isAbsolute(pattern) ? pattern : resolve(pattern);
+			if (matchesSelfOrAncestor(target, globToRegExp(glob))) return true;
+			const lead = glob.slice(0, glob.lastIndexOf(sep, glob.search(/[*?]/)) + 1);
+			if (matchesSelfOrAncestor(realTarget, globToRegExp(glob.slice(lead.length), lead && withSep(realPath(lead))))) return true;
 			continue;
 		}
 		const prefix = resolve(pattern);
-		if (target === prefix || target.startsWith(prefix.endsWith(sep) ? prefix : prefix + sep)) return true;
+		if (withSep(target).startsWith(withSep(prefix)) || withSep(realTarget).startsWith(withSep(realPath(prefix)))) return true;
 	}
 	return false;
 }

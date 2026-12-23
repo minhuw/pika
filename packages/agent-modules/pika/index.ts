@@ -72,9 +72,9 @@ export function createModule(host: AgentHostContext = createAgentHostContext()):
 	return function pikaExtension(pi: ExtensionAPI): void {
 		const capture = captureExtension(pi, host);
 		projectExtension(pi, capture.refresh, host);
-		relayExtension(pi, host);
+		const relay = relayExtension(pi, host);
 		recallExtension(pi, host);
-		memoryExtension(pi, host);
+		memoryExtension(pi, host, relay);
 		usageExtension(pi);
 	};
 }

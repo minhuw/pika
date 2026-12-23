@@ -42,8 +42,8 @@ it("reports every outcome of relay_send and keeps them for relay_status", async 
 	await waitReply(b, "b got it");
 	expect(await send(a, { to: "offline-session", text: "later" }, "queue one")).toEqual({ text: `Queued message msg-2 for pi session offline-session: it has not been delivered yet. If it is not delivered within 5 minutes it is dropped and you will get a notice. ${ANSWER_HINT}`, isError: false });
 	for (const [args, prompt, onSend, text] of [
-		[{ to: "nobody", text: "hi" }, "unknown", undefined, "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions."],
-		[{ to: a.id, text: "me" }, "self", undefined, "relay rejected the message (self): that is this session's own id."],
+		[{ to: "nobody", text: "hi" }, "unknown", undefined, "relay rejected the message (unknown_session): no online or recorded pi session has that name or id; call relay_list for the online sessions."],
+		[{ to: a.id, text: "me" }, "self", undefined, "relay rejected the message (self): that is this session's own name or id."],
 		[{ to: b.id, text: "spam" }, "rate", () => ({ status: "rejected", reason: "rate_limited" }), "relay rejected the message (rate_limited): this session sent too many messages in the last minute; wait before sending more."],
 		[{ to: b.id, text: "lost" }, "timeout", () => "none", "relay_send failed: the server did not answer within 1 s; the message may or may not have been accepted."],
 		[{ to: b.id, text: "x".repeat(32 * 1024 + 1) }, "too large", undefined, "relay rejected the message (too_large): the text is 32769 bytes, and the limit is 32768."],
@@ -171,7 +171,7 @@ it("treats blank or zero placeholder optional arguments as omitted across relay 
 	const blank = await send(a, { to: "  ", room: " # ", text: "nowhere" }, "blank");
 	const hist = await room(b, { action: "history", room: "ops", limit: 0, after: 0, mentions: [], replyTo: "", text: "", urgent: false }, "history");
 	expect([viaTo.isError, viaTo.text, blank, s.relay.frames(a.id, "send").length, hist.isError, hist.text, (await list(a, { device: " ", project: "", query: " " })).text.split("\n")[0], (await runTool(a, "relay_status", { id: " " }, "status")).text]).toEqual([
-		false, expect.stringContaining("Posted message msg-2 to room #ops"), { text: "relay_send requires either `to` (a session id) or `room` (a chatroom name).", isError: true },
+		false, expect.stringContaining("Posted message msg-2 to room #ops"), { text: "relay_send requires either `to` (a name or session id) or `room` (a chatroom name).", isError: true },
 		before, false, expect.stringContaining("room via to"), "1 online pi session:", expect.stringContaining("msg-2 to room #ops: delivered"),
 	]);
 });

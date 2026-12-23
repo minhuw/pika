@@ -109,7 +109,7 @@ export function formatMemoryLog(items: readonly MemoryLogItem[]): string {
 				ids: Array.isArray(args.ids) ? args.ids.filter(isString).map(headerField).filter(Boolean) : [],
 				query: one("query"), category: one("category"), scope: one("scope"), tier: one("tier"),
 			}) || "all notes"
-			: tool === "memory_save" ? `${one("title")} (${one("scope") || "?"})` : one("id");
+			: tool === "memory_save" ? `${one("title")} (${one("scope") === "room" && one("room") ? `room #${one("room")}` : one("scope") || "?"})` : one("id");
 		return `[${item.at}] ${tool} ${detail} -> ${formatCallOutcome(item)}`;
 	}).join("\n");
 }

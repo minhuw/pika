@@ -114,7 +114,9 @@ const STREAM_SMALL_STRING_BYTES: usize = 256 * 1024;
 /// memory omission is active (`RFC-010` §4.3.3 item 5).
 pub const OMITTED_MEMORY_LINE_STR: &str = r#"{"omitted":"memory"}"#;
 pub const OMITTED_MEMORY_LINE_JSON: &[u8] = OMITTED_MEMORY_LINE_STR.as_bytes();
-use crate::fold::{CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, is_memory_tool};
+use crate::fold::{
+    CONTEXT_SNAPSHOT_CUSTOM_TYPE, MEMORY_CUSTOM_TYPE, ROOM_MEMORY_CUSTOM_TYPE, is_memory_tool,
+};
 use crate::read_pin::{OMITTED_RESULT, OMITTED_SECTION};
 use crate::{CoreError, CoreResult};
 
@@ -389,6 +391,10 @@ pub enum PikaObjState {
     TopCustomMemory {
         saw_data: bool,
     },
+    TopRoomMemory {
+        saw_content: bool,
+        saw_details: bool,
+    },
     TopContextSnapshot,
     TopCompaction,
     TopMessage,
@@ -509,6 +515,12 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
             (Some("custom"), Some(MEMORY_CUSTOM_TYPE)) => {
                 PikaObjState::TopCustomMemory { saw_data: false }
             }
+            (Some("custom_message"), Some(ROOM_MEMORY_CUSTOM_TYPE)) => {
+                PikaObjState::TopRoomMemory {
+                    saw_content: false,
+                    saw_details: false,
+                }
+            }
             (Some("custom"), Some(CONTEXT_SNAPSHOT_CUSTOM_TYPE)) => {
                 PikaObjState::TopContextSnapshot
             }
@@ -580,6 +592,22 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
             PikaObjState::TopCustomMemory { saw_data } if key == "data" => {
                 *saw_data = true;
                 FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+            }
+            PikaObjState::TopRoomMemory { saw_content, .. } if key == "content" => {
+                if *saw_content {
+                    FieldAction::OmitField
+                } else {
+                    *saw_content = true;
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(br#""[memory omitted]""#))
+                }
+            }
+            PikaObjState::TopRoomMemory { saw_details, .. } if key == "details" => {
+                if *saw_details {
+                    FieldAction::OmitField
+                } else {
+                    *saw_details = true;
+                    FieldAction::ReplaceLiteral(Cow::Borrowed(br#"{"omitted":"memory"}"#))
+                }
             }
             PikaObjState::TopContextSnapshot if key == "data" && val_first == Some(b'{') => {
                 FieldAction::Recurse {
@@ -748,6 +776,20 @@ impl JsonStreamHook for PikaOmitMemoryHook<'_> {
             PikaObjState::TopCustomMemory { saw_data: false } => {
                 Some(Cow::Borrowed(br#""data":{"omitted":"memory"}"#))
             }
+            PikaObjState::TopRoomMemory {
+                saw_content: false,
+                saw_details: false,
+            } => Some(Cow::Borrowed(
+                br#""content":"[memory omitted]","details":{"omitted":"memory"}"#,
+            )),
+            PikaObjState::TopRoomMemory {
+                saw_content: false,
+                saw_details: true,
+            } => Some(Cow::Borrowed(br#""content":"[memory omitted]""#)),
+            PikaObjState::TopRoomMemory {
+                saw_content: true,
+                saw_details: false,
+            } => Some(Cow::Borrowed(br#""details":{"omitted":"memory"}"#)),
             PikaObjState::MessageToolResultOmit { saw_content: false } => {
                 Some(Cow::Borrowed(&OMITTED_RESULT_FIELD_JSON))
             }
@@ -1621,6 +1663,43 @@ mod tests {
                     needle.len()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn room_memory_custom_message_streaming_and_dom_parity() {
+        let mem_calls = BTreeSet::new();
+        let hook = PikaOmitMemoryHook::new(&mem_calls);
+        let cases = [
+            format!(
+                r#"{{"type":"custom_message","customType":"{ROOM_MEMORY_CUSTOM_TYPE}","content":"Room #ops secret notes","display":false,"details":{{"full":{{"ops":{{"n1":1}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"custom_message","customType":"{ROOM_MEMORY_CUSTOM_TYPE}","display":false,"details":{{"changed":{{"ops":{{"n1":2}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"custom_message","customType":"{ROOM_MEMORY_CUSTOM_TYPE}","content":"only content"}}"#
+            ),
+            format!(
+                r#"{{"type":"custom_message","customType":"{ROOM_MEMORY_CUSTOM_TYPE}"}}"#
+            ),
+            // Other custom_message types stay untouched
+            r#"{"type":"custom_message","customType":"relay-message","content":"hello","display":true,"details":{"id":"m1"}}"#.to_owned(),
+        ];
+        for line in &cases {
+            let mut dom_val: serde_json::Value = serde_json::from_str(line).unwrap();
+            crate::read_pin::omit_memory(&mut dom_val, &mem_calls);
+
+            let mut out = Vec::new();
+            omit_memory_line_streaming(line, &mem_calls, &mut out).unwrap();
+            let stream_val: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(stream_val, dom_val, "streaming vs DOM mismatch for {line}");
+
+            let mut scope = PikaScope::new();
+            scope.discover(line).unwrap();
+            let cursor_bytes = drain_pika_cursor(&scope, line, &hook, true, 64).unwrap();
+            let cursor_val: serde_json::Value = serde_json::from_slice(&cursor_bytes).unwrap();
+            assert_eq!(cursor_val, dom_val, "cursor vs DOM mismatch for {line}");
         }
     }
 

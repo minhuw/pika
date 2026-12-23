@@ -34,8 +34,8 @@ it("/relay send sends as the user and reports the outcome", async () => {
 	]);
 	await waitReply(b, "received");
 	expect([await a.note("/relay send nobody hi"), await a.note("/relay send onlyanid"), texts(a.session, "assistant")]).toEqual([
-		{ type: "error", message: "relay rejected the message (unknown_session): no online or recorded pi session has that id; call relay_list for the online sessions." },
-		{ type: "error", message: "Usage: /relay send <sessionId> <text>" }, [],
+		{ type: "error", message: "relay rejected the message (unknown_session): no online or recorded pi session has that name or id; call relay_list for the online sessions." },
+		{ type: "error", message: "Usage: /relay send <name|sessionId> <text>" }, [],
 	]);
 });
 
@@ -58,7 +58,7 @@ it("/relay on says why a session stays offline, and unknown subcommands show the
 	s.workspace.disableDaemon();
 	const h = await s.noted({ waitOnline: false });
 	expect(await h.note("/relay on")).toEqual({ type: "warning", message: "Relay stays offline: pika is not configured or is disabled." });
-	const usage = { type: "error", message: "Usage: /relay [status|send <sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]" };
+	const usage = { type: "error", message: "Usage: /relay [status|send <name|sessionId> <text>|rooms|join <room> [topic]|leave <room>|represent <room>|represent off [<room>]|log|side [on|off]|off|on]" };
 	for (const text of ["/relay bogus", "/relay off now", "/relay status now", "/relay log now", "/relay represent", "/relay represent a b"]) expect(await h.note(text)).toEqual(usage);
 	const cmd = h.session.extensionRunner.getCommand("relay")!;
 	expect([await cmd.getArgumentCompletions!("o"), await cmd.getArgumentCompletions!("l"), (await cmd.getArgumentCompletions!(""))!.map((i) => i.value), await cmd.getArgumentCompletions!("off")]).toEqual([

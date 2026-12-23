@@ -4,8 +4,8 @@ use anyhow::anyhow;
 use serde_json::Value;
 
 use super::parse::{
-    ExtractedLine, LineFactPayload, MEMORY_DREAM_AGENT_TYPE, SessionLineFact,
-    session_id_from_file, str_field, string_field, utc_day_ms,
+    ExtractedLine, LineFactPayload, MEMORY_DREAM_AGENT_TYPE, ROOM_MEMORY_CUSTOM_TYPE,
+    SessionLineFact, session_id_from_file, str_field, string_field, utc_day_ms,
 };
 use super::reducer::{SessionTurnState, TurnSpillMode};
 use super::rollup::{
@@ -734,7 +734,7 @@ pub fn fold_session_lines_with_prices(
                 custom_type,
                 text,
             } => {
-                if *display {
+                if *display && custom_type.as_deref() != Some(ROOM_MEMORY_CUSTOM_TYPE) {
                     let _ = turn_state.start_turn(
                         seq,
                         f.offset,

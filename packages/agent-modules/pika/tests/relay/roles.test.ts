@@ -61,3 +61,25 @@ it("shows the representative status in the representative and in the other membe
 	expect([roleStatus(undefined, ME), roleStatus(rooms(room("misc", undefined, [member(ME)])), ME), roleStatus(rooms(auth), ME), roleStatus(rooms(ops), ME), roleStatus(rooms(docs), ME), roleStatus(rooms(auth, room("api", ME, [member(ME)]), ops), ME)])
 		.toEqual([undefined, undefined, "📣 rep #auth", "→ rep Lead #ops", `→ rep ${LEAD} #docs`, "📣 rep #auth #api · → rep Lead #ops"]);
 });
+
+it("announces the session's handle once per visible context while in a room, and prefers handles for representatives", () => {
+	const withHandle = (sessionId: string, handle: string, name?: string): RoomMember => ({ ...member(sessionId, name), handle });
+	const joined = rooms(room("ops", LEAD, [withHandle(ME, "Milo"), withHandle(LEAD, "Nora", "Lead")]));
+	const first = roleUpdate(joined, ME, [fakeEntries.user()], "Milo")!;
+	expect(first.details.handle).toBe("Milo");
+	expect(first.content).toContain("You are Milo in your user's chatrooms");
+	expect(first.content).toContain(`Nora (pi session ${LEAD}, "Lead") represents them in #ops`);
+
+	// Not repeated while still visible, and re-announced after compaction.
+	const branch = [fakeEntries.user(), role(first.details)];
+	expect(roleUpdate(joined, ME, branch, "Milo")).toBeUndefined();
+	const afterCompact = roleUpdate(joined, ME, [...branch, fakeEntries.compaction("elsewhere"), fakeEntries.user()], "Milo")!;
+	expect(afterCompact.details.handle).toBe("Milo");
+
+	// Not announced when in no rooms.
+	expect(roleUpdate(rooms(), ME, [], "Milo")).toBeUndefined();
+
+	// Footer status prefers representative's handle over name or id.
+	expect(roleStatus(joined, ME)).toBe("→ rep Nora #ops");
+	expect(representativeLabel(joined.get("ops")!)).toBe(`Nora (pi session ${LEAD}, "Lead")`);
+});

@@ -3,8 +3,9 @@ import { afterEach, beforeEach, expect } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, ExtensionUIContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { timing } from "../../../memory/client.ts";
-import memoryExtension from "../../../memory/index.ts";
 import type { Note } from "../../../memory/format.ts";
+import memoryExtension from "../../../memory/index.ts";
+import type { Relay } from "../../../relay/index.ts";
 import { FakePika, type Route } from "../../support/pika-server.ts";
 import { callTool, recordSystem, startSession as startBaseSession, Workspace as BaseWorkspace, type Harness as BaseHarness, type ToolResult, type WorkspaceOptions } from "../../support/runtime.ts";
 
@@ -25,14 +26,14 @@ export class Workspace extends BaseWorkspace {
 	}
 }
 export interface Harness extends BaseHarness { systems: string[]; run(prompt: string): Promise<string>; pins(): unknown[] }
-export interface MemorySessionOptions { cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean; ui?: ExtensionUIContext; models?: string[] }
+export interface MemorySessionOptions { cwd?: string; mode?: ExtensionContext["mode"]; sessionManager?: SessionManager; extensions?: ExtensionFactory[]; bindAsChild?: boolean; memory?: boolean; relay?: Relay; ui?: ExtensionUIContext; models?: string[] }
 
 export async function startSession(options: MemorySessionOptions & { workspace: Workspace }): Promise<Harness> {
 	const base = await startBaseSession({
 		...options,
 		provider: "memory-test",
 		extensions: [
-			...(options.memory === false ? [] : [(pi: ExtensionAPI) => memoryExtension(pi, options.workspace.host)]),
+			...(options.memory === false ? [] : [(pi: ExtensionAPI) => memoryExtension(pi, options.workspace.host, options.relay)]),
 			...(options.extensions ?? []),
 		],
 	});

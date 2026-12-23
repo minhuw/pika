@@ -665,7 +665,7 @@ pub fn http_node_delete_at<M: Meta>(
             sql_params!(node_id),
         )?;
         for pk in &affected_pks {
-            reconcile_project_room_tx(tx, pk, now_ms)?;
+            reconcile_project_room_tx(tx, &crate::platform::CryptoIdGen, pk, now_ms)?;
         }
         tx.execute("DELETE FROM nodes WHERE id = ?1", sql_params!(node_id))?;
         Ok(Some(hash))

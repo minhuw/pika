@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pika_core::catalog::{chunk_params, placeholders};
 use pika_core::sql_params;
-use pika_core::traits::{Clock, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
+use pika_core::traits::{Clock, IdGen, Meta, MetaRead, MetaReadExt, MetaTx, SqlRow};
 use pika_core::util::{self, format_iso_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::handles::{assign_handles_tx, load_session_handles_tx};
 use super::helpers::{
-    SessionMetaLookup, enrich_device_name, enrich_targets_array, is_managed_room_kind,
+    SessionMetaLookup, enrich_labels, enrich_targets_labels, is_managed_room_kind,
     is_reserved_room_prefix, load_device_names, lookup_online_or_session_tx,
     normalize_room_name, parse_json_arr, resolve_session_owner_tx, set_opt, slugify_ascii,
     valid_room_name, valid_session_id,
@@ -53,7 +54,88 @@ pub(super) fn delete_room_cascade_tx(tx: &mut dyn MetaTx, room: &str) -> anyhow:
         "DELETE FROM relay_room_members WHERE room = ?1",
         sql_params!(room),
     )?;
-    tx.execute("DELETE FROM relay_rooms WHERE name = ?1", sql_params!(room))
+    let deleted = tx.execute("DELETE FROM relay_rooms WHERE name = ?1", sql_params!(room))?;
+    pika_core::gc::delete_room_memory_scope(tx, room)?;
+    Ok(deleted)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoomMemberError {
+    UnknownRoom,
+    NotMember,
+    NotOwner,
+}
+
+/// Verifies that `room` exists (and is not archived), `session_id` is a member of it, and
+/// `device_id` owns `session_id` there by relay's ownership rule.
+pub(crate) fn check_room_member_tx(
+    tx: &dyn MetaRead,
+    room: &str,
+    session_id: &str,
+    device_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<Result<(), RoomMemberError>> {
+    let Some(room_row) = tx.query_opt(
+        "SELECT archived_at FROM relay_rooms WHERE name = ?1",
+        sql_params!(room),
+    )?
+    else {
+        return Ok(Err(RoomMemberError::UnknownRoom));
+    };
+    if room_row.get_opt_i64(0)?.is_some() {
+        return Ok(Err(RoomMemberError::UnknownRoom));
+    }
+    let Some(mem_row) = tx.query_opt(
+        "SELECT node_id FROM relay_room_members WHERE room = ?1 AND session_id = ?2",
+        sql_params!(room, session_id),
+    )?
+    else {
+        return Ok(Err(RoomMemberError::NotMember));
+    };
+    let member_dev = mem_row.get_opt_str(0)?.map(str::to_owned);
+    if resolve_session_owner_tx(tx, session_id, member_dev.as_deref(), now_ms)?.as_deref()
+        != Some(device_id)
+    {
+        return Ok(Err(RoomMemberError::NotOwner));
+    }
+    Ok(Ok(()))
+}
+
+/// Lists the non-archived rooms that `session_id` is a member of and where `device_id` owns it,
+/// ordered by room name ascending. Returns `Err(NotOwner)` when `session_id` belongs to rooms but
+/// `device_id` owns it in none of them.
+pub(crate) fn member_rooms_tx(
+    tx: &dyn MetaRead,
+    session_id: &str,
+    device_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<Result<Vec<String>, RoomMemberError>> {
+    let rows = tx.query(
+        "SELECT m.room, m.node_id \
+         FROM relay_room_members m \
+         JOIN relay_rooms r ON r.name = m.room \
+         WHERE m.session_id = ?1 AND r.archived_at IS NULL \
+         ORDER BY m.room ASC",
+        sql_params!(session_id),
+    )?;
+    let mut rooms = Vec::new();
+    let mut refused = false;
+    for r in rows {
+        let room_name = r.get_str(0)?.to_owned();
+        let member_dev = r.get_opt_str(1)?.map(str::to_owned);
+        if resolve_session_owner_tx(tx, session_id, member_dev.as_deref(), now_ms)?.as_deref()
+            == Some(device_id)
+        {
+            rooms.push(room_name);
+        } else {
+            refused = true;
+        }
+    }
+    if rooms.is_empty() && refused {
+        Ok(Err(RoomMemberError::NotOwner))
+    } else {
+        Ok(Ok(rooms))
+    }
 }
 
 pub(super) fn upsert_room_member_tx(
@@ -215,6 +297,7 @@ fn parse_room_member_row(r: &SqlRow) -> anyhow::Result<Value> {
     let joined_at: i64 = c.take()?;
     let busy_opt: Option<i64> = c.take()?;
     let cwd = c.opt_str()?.filter(|s| !s.is_empty());
+    let handle = c.opt_str()?.filter(|s| !s.is_empty());
     let state = match busy_opt {
         Some(busy) if busy != 0 => "busy",
         Some(_) => "idle",
@@ -227,6 +310,7 @@ fn parse_room_member_row(r: &SqlRow) -> anyhow::Result<Value> {
         "online": busy_opt.is_some(),
         "joinedAt": format_iso_ms(joined_at),
     });
+    set_opt(&mut obj, "handle", handle);
     if let Some(v) = device {
         obj["device"] = json!(v);
         obj["deviceName"] = json!(device_name.unwrap_or(v));
@@ -243,15 +327,16 @@ fn parse_room_message_row(
     r: &SqlRow,
     room_name: &str,
     dev_names: &BTreeMap<String, String>,
+    handles: &HashMap<String, String>,
 ) -> anyhow::Result<Value> {
     let mut c = r.cursor();
     let (id, seq) = (c.str()?, c.take::<i64>()?);
     let mut from_val: Value = c.opt_json_or_default()?;
-    enrich_device_name(&mut from_val, dev_names);
+    enrich_labels(&mut from_val, dev_names, handles);
     let text = c.str()?;
     let mentions = parse_json_arr(c.opt_str()?);
     let mut notified = parse_json_arr(c.opt_str()?);
-    enrich_targets_array(&mut notified, dev_names);
+    enrich_targets_labels(&mut notified, dev_names, handles);
     let urgent = c.take::<Option<i64>>()?.unwrap_or(0) != 0;
     let reply_to = c.opt_str()?;
     let hops = c.take::<Option<i64>>()?.unwrap_or(0);
@@ -278,10 +363,11 @@ fn query_room_members_json_tx(tx: &dyn MetaRead, room: &str) -> anyhow::Result<V
          COALESCE(d.name, COALESCE(o.node_id, m.node_id)), \
          COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
          COALESCE(o.project, m.project), COALESCE(o.model, m.model), \
-         m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')) \
+         m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')), h.handle \
          FROM relay_room_members m \
          LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
          LEFT JOIN nodes d ON d.id = COALESCE(o.node_id, m.node_id) \
+         LEFT JOIN relay_handles h ON h.session_id = m.session_id \
          WHERE m.room = ?1 ORDER BY m.joined_at ASC, m.session_id ASC",
         sql_params!(room),
         parse_room_member_row,
@@ -292,6 +378,7 @@ pub(super) fn build_room_summary_from_row_tx(
     tx: &dyn MetaRead,
     r: &SqlRow,
     dev_names: &BTreeMap<String, String>,
+    handles: &HashMap<String, String>,
 ) -> anyhow::Result<Value> {
     let mut c = r.cursor();
     let (rname, topic, representative) = (c.str()?, c.opt_str()?, c.opt_str()?);
@@ -306,7 +393,7 @@ pub(super) fn build_room_summary_from_row_tx(
         "SELECT id, seq, from_json, text, mentions_json, notified_json, urgent, reply_to, hops, at \
          FROM relay_room_messages WHERE room = ?1 ORDER BY seq DESC LIMIT 1",
         sql_params!(rname),
-        |mr| parse_room_message_row(mr, rname, dev_names),
+        |mr| parse_room_message_row(mr, rname, dev_names, handles),
     )?;
 
     let mut obj = json!({
@@ -349,6 +436,7 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
 
     meta.read(|tx| {
         let dev_names = load_device_names(tx)?;
+        let handles = load_session_handles_tx(tx)?;
         let where_clause = if include_archived {
             ""
         } else {
@@ -398,15 +486,16 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
                  COALESCE(o.name, m.name), COALESCE(o.title, m.title), \
                  COALESCE(o.project, m.project), COALESCE(o.model, m.model), \
                  m.joined_at, o.busy, COALESCE(NULLIF(o.cwd, ''), NULLIF(m.cwd, '')), \
-                 m.room \
+                 h.handle, m.room \
                  FROM relay_room_members m \
                  LEFT JOIN relay_presence o ON o.session_id = m.session_id AND o.conn_id IS NOT NULL \
                  LEFT JOIN nodes d ON d.id = COALESCE(o.node_id, m.node_id) \
+                 LEFT JOIN relay_handles h ON h.session_id = m.session_id \
                  WHERE m.room IN ({ph}) \
                  ORDER BY m.room ASC, m.joined_at ASC, m.session_id ASC"
             );
             for mr in tx.query(&mem_sql, &params)? {
-                let rname = mr.get_str(10)?.to_owned();
+                let rname = mr.get_str(11)?.to_owned();
                 let val = parse_room_member_row(&mr)?;
                 members_by_room.entry(rname).or_default().push(val);
             }
@@ -424,7 +513,7 @@ pub fn http_relay_rooms_list_with_options<M: Meta>(
             );
             for mr in tx.query(&msg_sql, &params)? {
                 let rname = mr.get_str(10)?.to_owned();
-                let val = parse_room_message_row(&mr, &rname, &dev_names)?;
+                let val = parse_room_message_row(&mr, &rname, &dev_names, &handles)?;
                 last_msg_by_room.insert(rname, val);
             }
         }
@@ -471,7 +560,8 @@ fn read_room_detail_tx(
     };
     let rname = room_row.get_str(0)?.to_owned();
     let dev_names = load_device_names(tx)?;
-    let room_summary = build_room_summary_from_row_tx(tx, &room_row, &dev_names)?;
+    let handles = load_session_handles_tx(tx)?;
+    let room_summary = build_room_summary_from_row_tx(tx, &room_row, &dev_names, &handles)?;
 
     let clamped_limit = limit.clamp(1, 200) as i64;
     let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
@@ -483,7 +573,7 @@ fn read_room_detail_tx(
     let messages: Vec<Value> = msg_rows
         .iter()
         .rev()
-        .map(|mr| parse_room_message_row(mr, &rname, &dev_names))
+        .map(|mr| parse_room_message_row(mr, &rname, &dev_names, &handles))
         .collect::<anyhow::Result<_>>()?;
 
     Ok(Some(
@@ -513,6 +603,7 @@ pub struct CreateRelayRoomInput {
 pub fn http_relay_room_create<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
+    id_gen: &dyn IdGen,
     input: CreateRelayRoomInput,
 ) -> Result<Value, HubHttpError> {
     let clean = normalize_room_name(&input.name).to_owned();
@@ -605,6 +696,7 @@ pub fn http_relay_room_create<M: Meta>(
                 sql_params!(new_topic, &clean),
             )?;
         }
+        let mut assigned_sids = Vec::with_capacity(resolved_members.len());
         for (sid, m) in resolved_members {
             upsert_room_member_tx(
                 tx,
@@ -621,7 +713,9 @@ pub fn http_relay_room_create<M: Meta>(
                     update_on_conflict: false,
                 },
             )?;
+            assigned_sids.push(sid);
         }
+        assign_handles_tx(tx, id_gen, assigned_sids.iter().map(String::as_str), now)?;
         match read_room_detail_tx(tx, &clean, 200, 0)? {
             Some(v) => Ok(Ok(v)),
             None => Ok(Err(HubHttpError::new(500, "internal_error"))),
@@ -745,6 +839,7 @@ pub fn http_relay_room_member_apply<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     clock: &dyn Clock,
+    id_gen: &dyn IdGen,
     room: &str,
     input: RoomMemberActionInput,
 ) -> Result<Value, HubHttpError> {
@@ -878,6 +973,7 @@ pub fn http_relay_room_member_apply<M: Meta>(
                                 update_on_conflict: true,
                             },
                         )?;
+                        assign_handles_tx(tx, id_gen, [sid.as_str()], now)?;
                     }
                     if parsed_action == WorkerRoomAction::Represent {
                         tx.execute(
