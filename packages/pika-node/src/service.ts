@@ -35,6 +35,10 @@ export interface ServiceSpec {
 	commands: string[];
 	lingerStatus: LingerStatus;
 	lingerGuidance?: string;
+	/** Set by `installService()` when `!dryRun`: whether the OS service manager accepted/started the service. */
+	activated?: boolean;
+	/** Underlying service manager error when `activated === false` on a supported OS service platform. */
+	activationError?: string;
 }
 
 const defaultExec: ServiceExecFn = (cmd, args) => {
@@ -44,6 +48,63 @@ const defaultExec: ServiceExecFn = (cmd, args) => {
 		return undefined;
 	}
 };
+
+function buildSystemdUserEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	if (env.XDG_RUNTIME_DIR && env.DBUS_SESSION_BUS_ADDRESS) return env;
+	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	if (uid === undefined) return env;
+	const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+	if (!existsSync(runtimeDir)) return env;
+	const next: NodeJS.ProcessEnv = { ...env, XDG_RUNTIME_DIR: runtimeDir };
+	if (!next.DBUS_SESSION_BUS_ADDRESS) {
+		const busPath = join(runtimeDir, "bus");
+		if (existsSync(busPath)) {
+			next.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath}`;
+		}
+	}
+	return next;
+}
+
+interface ExecResult {
+	ok: boolean;
+	output: string;
+	error?: string;
+}
+
+function formatExecFailure(cmd: string, args: string[], error: unknown): string {
+	const err = error as { stderr?: string | Buffer; stdout?: string | Buffer; message?: string; code?: string };
+	const stderr =
+		typeof err.stderr === "string" ? err.stderr.trim() : Buffer.isBuffer(err.stderr) ? err.stderr.toString("utf8").trim() : "";
+	const stdout =
+		typeof err.stdout === "string" ? err.stdout.trim() : Buffer.isBuffer(err.stdout) ? err.stdout.toString("utf8").trim() : "";
+	const detail = stderr || stdout || err.message || err.code || String(error);
+	return `${cmd} ${args.join(" ")} failed: ${detail}`;
+}
+
+function runServiceCommand(
+	cmd: string,
+	args: string[],
+	options: { execFn?: ServiceExecFn; env?: NodeJS.ProcessEnv } = {},
+): ExecResult {
+	if (options.execFn) {
+		const out = options.execFn(cmd, args);
+		if (out === undefined) {
+			return { ok: false, output: "", error: `${cmd} ${args.join(" ")} failed` };
+		}
+		return { ok: true, output: out };
+	}
+	try {
+		const out = execFileSync(cmd, args, {
+			encoding: "utf8",
+			timeout: 10_000,
+			stdio: ["ignore", "pipe", "pipe"],
+			...(options.env ? { env: options.env } : {}),
+		});
+		return { ok: true, output: out };
+	} catch (error) {
+		return { ok: false, output: "", error: formatExecFailure(cmd, args, error) };
+	}
+}
 
 export function escapeXml(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
@@ -205,13 +266,23 @@ ${envEntries.map(([k, v]) => `\t\t<key>${escapeXml(k)}</key>\n\t\t<string>${esca
 /**
  * Renders the Linux `systemd --user` unit file (`pika-node.service`).
  */
-export function renderSystemdUnit(options: { paths: Pick<Paths, "home">; binPath: string; nodePath?: string }): string {
+export function renderSystemdUnit(options: {
+	paths: Pick<Paths, "home">;
+	binPath: string;
+	nodePath?: string;
+	homeDir?: string;
+	pathEnv?: string;
+}): string {
 	const execParts = options.nodePath
 		? [quoteSystemdArg(options.nodePath), quoteSystemdArg(options.binPath), "run"]
 		: [quoteSystemdArg(options.binPath), "run"];
 	const envLine = options.paths.home.includes(" ")
 		? `Environment="PIKA_NODE_HOME=${options.paths.home.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
 		: `Environment=PIKA_NODE_HOME=${options.paths.home}`;
+	const resolvedPath =
+		options.pathEnv ??
+		buildServicePathEnv({ homeDir: options.homeDir ?? homedir(), nodePath: options.nodePath, platform: "linux" });
+	const pathLine = resolvedPath ? `\nEnvironment="PATH=${resolvedPath.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : "";
 	return `[Unit]
 Description=Pika Node Daemon
 After=network-online.target
@@ -221,7 +292,7 @@ Type=simple
 ExecStart=${execParts.join(" ")}
 Restart=always
 RestartSec=2
-${envLine}
+${envLine}${pathLine}
 
 [Install]
 WantedBy=default.target
@@ -277,8 +348,23 @@ export function buildServiceSpec(options: {
 		return {
 			platform: "linux",
 			targetPath,
-			content: renderSystemdUnit(options),
-			commands: ["systemctl --user daemon-reload", `systemctl --user enable --now ${SYSTEMD_UNIT_NAME}`],
+			content: renderSystemdUnit({
+				paths: options.paths,
+				binPath: options.binPath,
+				nodePath: options.nodePath,
+				homeDir: resolvedHome,
+				pathEnv: buildServicePathEnv({
+					homeDir: resolvedHome,
+					nodePath: options.nodePath,
+					envPath: options.env?.PATH,
+					platform: "linux",
+				}),
+			}),
+			commands: [
+				"systemctl --user daemon-reload",
+				`systemctl --user enable ${SYSTEMD_UNIT_NAME}`,
+				`systemctl --user restart ${SYSTEMD_UNIT_NAME}`,
+			],
 			lingerStatus: linger.status,
 			...(linger.guidance ? { lingerGuidance: linger.guidance } : {}),
 		};
@@ -325,21 +411,56 @@ export async function installService(options: {
 		return spec;
 	}
 
-	const run = options.execFn ?? defaultExec;
-
 	if (spec.platform === "darwin" && spec.targetPath) {
 		mkdirSync(dirname(spec.targetPath), { recursive: true });
 		writeFileSync(spec.targetPath, spec.content, { mode: 0o644 });
-		run("launchctl", ["unload", spec.targetPath]);
-		run("launchctl", ["load", "-w", spec.targetPath]);
-	} else if (spec.platform === "linux" && spec.targetPath) {
-		mkdirSync(dirname(spec.targetPath), { recursive: true });
-		writeFileSync(spec.targetPath, spec.content, { mode: 0o644 });
-		run("systemctl", ["--user", "daemon-reload"]);
-		run("systemctl", ["--user", "enable", "--now", SYSTEMD_UNIT_NAME]);
-	} else if (spec.platform === "win32") {
-		run("schtasks", renderWindowsSchtasksArgs(options));
+		runServiceCommand("launchctl", ["unload", spec.targetPath], { execFn: options.execFn });
+		const loaded = runServiceCommand("launchctl", ["load", "-w", spec.targetPath], { execFn: options.execFn });
+		if (loaded.ok) {
+			return { ...spec, activated: true };
+		}
+		const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		if (uid !== undefined) {
+			runServiceCommand("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { execFn: options.execFn });
+			const boot = runServiceCommand("launchctl", ["bootstrap", `gui/${uid}`, spec.targetPath], { execFn: options.execFn });
+			if (boot.ok) {
+				runServiceCommand("launchctl", ["kickstart", "-k", `gui/${uid}/${LAUNCHD_LABEL}`], { execFn: options.execFn });
+				return { ...spec, activated: true };
+			}
+			return { ...spec, activated: false, activationError: boot.error ?? loaded.error };
+		}
+		return { ...spec, activated: false, activationError: loaded.error };
 	}
 
-	return spec;
+	if (spec.platform === "linux" && spec.targetPath) {
+		mkdirSync(dirname(spec.targetPath), { recursive: true });
+		writeFileSync(spec.targetPath, spec.content, { mode: 0o644 });
+		const systemdEnv = buildSystemdUserEnv(options.env);
+		const reload = runServiceCommand("systemctl", ["--user", "daemon-reload"], { execFn: options.execFn, env: systemdEnv });
+		if (!reload.ok) {
+			return { ...spec, activated: false, activationError: reload.error };
+		}
+		const enable = runServiceCommand("systemctl", ["--user", "enable", SYSTEMD_UNIT_NAME], {
+			execFn: options.execFn,
+			env: systemdEnv,
+		});
+		const restart = runServiceCommand("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME], {
+			execFn: options.execFn,
+			env: systemdEnv,
+		});
+		if (!restart.ok) {
+			return { ...spec, activated: false, activationError: restart.error };
+		}
+		if (!enable.ok) {
+			return { ...spec, activated: true, activationError: enable.error };
+		}
+		return { ...spec, activated: true };
+	}
+
+	if (spec.platform === "win32") {
+		const res = runServiceCommand("schtasks", renderWindowsSchtasksArgs(options), { execFn: options.execFn });
+		return { ...spec, activated: res.ok, ...(res.error ? { activationError: res.error } : {}) };
+	}
+
+	return { ...spec, activated: false };
 }

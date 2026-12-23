@@ -13,7 +13,7 @@ import { NodeError } from "./errors.ts";
 import { joinNode } from "./join.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogIfOversizedSync, VERSION, type Paths } from "./paths.ts";
 import { runDaemon } from "./run.ts";
-import { installService } from "./service.ts";
+import { installService, type ServiceSpec } from "./service.ts";
 import { alive } from "./socket.ts";
 import { allowPending, CREDENTIAL, loadConfig, loadIdentity, readClients, readPending, removeClient, saveConfig } from "./store.ts";
 import { performUpgrade } from "./upgrade.ts";
@@ -26,7 +26,7 @@ const USAGE = `pika-node ${VERSION}
   pika-node status                         daemon, server link, and terminals
   pika-node run                            run the daemon in the foreground
   pika-node attach                         speak the inner protocol on stdio (ssh fallback); starts the daemon if needed
-  pika-node join <url>                     enroll with a hub using a pkt_<secret>.<adminSpkiSha256> ticket on stdin
+  pika-node join <url> [--no-service]      enroll with a hub (ticket on stdin), install background service, and start daemon
   pika-node service install [--dry-run]    install user-level OS background service (launchd/systemd/schtasks)
   pika-node upgrade [--force]              download and verify a signed release from independent release origin
   pika-node config set desktop <off|view|control>
@@ -193,16 +193,16 @@ async function start(p: Paths, quiet = false): Promise<number> {
 	return fail(`the daemon did not start${exited !== undefined ? ` (exit ${exited})` : ""}; ${p.daemonLog}:\n${tail}`);
 }
 
-async function stop(p: Paths): Promise<void> {
+async function stop(p: Paths, quiet = false): Promise<void> {
 	const pid = readPid(p);
 	if (!pid || !processAlive(pid)) {
-		process.stdout.write("pika-node daemon is not running\n");
+		if (!quiet) process.stdout.write("pika-node daemon is not running\n");
 		return;
 	}
 	process.kill(pid, "SIGTERM");
 	for (let waited = 0; waited < 10_000; waited += 100) {
 		if (!processAlive(pid)) {
-			process.stdout.write(`pika-node daemon ${pid} stopped\n`);
+			if (!quiet) process.stdout.write(`pika-node daemon ${pid} stopped\n`);
 			return;
 		}
 		await sleep(100);
@@ -310,14 +310,168 @@ async function server(p: Paths, args: string[]): Promise<void> {
 	process.stdout.write(`server set to ${config.server.url}; a running daemon connects within 5 s or at its next retry\n`);
 }
 
-async function joinCmd(p: Paths, args: string[]): Promise<void> {
-	const [url, ...rest] = args;
-	if (!url || url.startsWith("pkt_")) {
-		return fail("usage: pika-node join <PIKA_URL> (join ticket is read strictly from prompt/stdin, never argv)");
+function resolveServiceBinPath(p: Paths): string {
+	// Prefer the stable `$PIKA_NODE_HOME/runtime/current/...` symlink when present so OS service restarts
+	// follow future self-upgrades instead of remaining pinned to an old `runtime/releases/b<N>-<ver>/` path.
+	const stableCli = join(p.runtimeLink, "packages", "pika-node", "src", "cli.ts");
+	return existsSync(stableCli) ? stableCli : fileURLToPath(import.meta.url);
+}
+
+async function waitForDaemonSocket(p: Paths, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await alive(p.socket)) return true;
+		await sleep(100);
 	}
-	// Reject tickets accidentally passed in argv!
-	if (rest.some((arg) => arg.includes("pkt_"))) {
+	return alive(p.socket);
+}
+
+export interface JoinLinkSnapshot {
+	state: string;
+	url?: string;
+	node?: string;
+	nodeName?: string;
+	error?: string;
+}
+
+async function waitForLinkStatus(p: Paths, expectedUrl: string, timeoutMs: number): Promise<JoinLinkSnapshot | undefined> {
+	const normalizedExpected = expectedUrl.replace(/\/+$/, "");
+	const deadline = Date.now() + timeoutMs;
+	let latest: JoinLinkSnapshot | undefined;
+	while (Date.now() < deadline) {
+		try {
+			const parsed = JSON.parse(readFileSync(p.state, "utf8")) as { link?: JoinLinkSnapshot };
+			if (parsed.link) {
+				latest = parsed.link;
+				const matchesUrl = !parsed.link.url || parsed.link.url.replace(/\/+$/, "") === normalizedExpected;
+				if (matchesUrl && (parsed.link.state === "online" || (parsed.link.state === "offline" && parsed.link.error))) {
+					return parsed.link;
+				}
+			}
+		} catch {
+			/* state.json not written yet */
+		}
+		await sleep(150);
+	}
+	return latest;
+}
+
+export interface JoinActivationResult {
+	serviceSpec: ServiceSpec;
+	startedDirectly: boolean;
+	daemonRunning: boolean;
+	linkState?: JoinLinkSnapshot;
+}
+
+/**
+ * Installs the user-level OS background service and ensures the daemon is running and connecting
+ * right after `pika-node join` succeeds. Falls back cleanly to `pika-node start` when the OS service
+ * manager is unavailable (e.g. containers or headless SSH sessions without systemd user bus).
+ */
+export async function activateJoinedNode(
+	p: Paths,
+	serverUrl: string,
+	deps: {
+		installServiceFn?: typeof installService;
+		startFn?: (paths: Paths, quiet?: boolean) => Promise<number>;
+		stopFn?: (paths: Paths, quiet?: boolean) => Promise<void>;
+		aliveFn?: (socketPath: string) => Promise<boolean>;
+		waitForSocketFn?: (paths: Paths, timeoutMs: number) => Promise<boolean>;
+		waitForLinkFn?: (paths: Paths, expectedUrl: string, timeoutMs: number) => Promise<JoinLinkSnapshot | undefined>;
+		binPath?: string;
+		nodePath?: string;
+		stdout?: Pick<NodeJS.WritableStream, "write">;
+		stderr?: Pick<NodeJS.WritableStream, "write">;
+	} = {},
+): Promise<JoinActivationResult> {
+	const aliveFn = deps.aliveFn ?? alive;
+	const stopFn = deps.stopFn ?? ((paths, quiet) => stop(paths, quiet));
+	const startFn = deps.startFn ?? ((paths, quiet) => start(paths, quiet));
+	const installServiceFn = deps.installServiceFn ?? installService;
+	const waitForSocketFn = deps.waitForSocketFn ?? waitForDaemonSocket;
+	const waitForLinkFn = deps.waitForLinkFn ?? waitForLinkStatus;
+	const stdout = deps.stdout ?? process.stdout;
+	const stderr = deps.stderr ?? process.stderr;
+
+	// If an older daemon is already holding the socket, stop it so the OS service (or fresh daemon)
+	// cleanly takes ownership and connects immediately with the newly enrolled credential.
+	if (await aliveFn(p.socket)) {
+		try {
+			await stopFn(p, true);
+		} catch {
+			/* continue and let service restart / start recover */
+		}
+	}
+
+	const spec = await installServiceFn({
+		paths: p,
+		binPath: deps.binPath ?? resolveServiceBinPath(p),
+		nodePath: deps.nodePath ?? process.execPath,
+	});
+
+	let startedDirectly = false;
+	let daemonRunning = false;
+
+	if (spec.platform !== "container" && spec.activated !== false) {
+		stdout.write(`service (${spec.platform}): ${spec.targetPath ?? spec.platform}\n`);
+		if (spec.lingerGuidance) {
+			stdout.write(`note: systemd user lingering is disabled — ${spec.lingerGuidance} (keeps pika-node online after logout)\n`);
+		}
+		if (spec.activationError) {
+			stderr.write(`pika-node: warning: ${spec.activationError}\n`);
+		}
+		daemonRunning = await waitForSocketFn(p, 5_000);
+		if (!daemonRunning) {
+			stderr.write(`pika-node: background service did not answer on ${p.socket}; starting daemon directly...\n`);
+			await startFn(p, true);
+			startedDirectly = true;
+			daemonRunning = await aliveFn(p.socket);
+		}
+	} else {
+		if (spec.activationError) {
+			stderr.write(`pika-node: could not activate ${spec.platform} background service (${spec.activationError}); starting daemon directly...\n`);
+		}
+		await startFn(p, true);
+		startedDirectly = true;
+		daemonRunning = await aliveFn(p.socket);
+	}
+
+	const linkState = daemonRunning ? await waitForLinkFn(p, serverUrl, 5_000) : undefined;
+	if (linkState?.state === "online") {
+		stdout.write(`daemon: online (${serverUrl})\n`);
+	} else if (linkState?.error) {
+		stderr.write(`pika-node: daemon started, but server link is ${linkState.state} (${linkState.error}); run 'pika-node status' to inspect\n`);
+	} else if (daemonRunning) {
+		stdout.write(`daemon: running (connecting to ${serverUrl}; run 'pika-node status' to verify)\n`);
+	}
+
+	return {
+		serviceSpec: spec,
+		startedDirectly,
+		daemonRunning,
+		linkState,
+	};
+}
+
+async function joinCmd(p: Paths, args: string[]): Promise<void> {
+	// Reject tickets accidentally passed anywhere in argv!
+	if (args.some((arg) => arg.includes("pkt_"))) {
 		return fail("join ticket must be provided via prompt/stdin, never in argv");
+	}
+	let skipService = false;
+	const positional: string[] = [];
+	for (const arg of args) {
+		if (arg === "--no-service" || arg === "--skip-service") {
+			skipService = true;
+		} else if (arg.startsWith("-")) {
+			return fail(`unknown option for join: ${arg}`);
+		} else {
+			positional.push(arg);
+		}
+	}
+	const [url] = positional;
+	if (!url || positional.length > 1) {
+		return fail("usage: pika-node join <PIKA_URL> [--no-service] (join ticket is read strictly from prompt/stdin, never argv)");
 	}
 	const ticket = await readStdin("join ticket (pkt_<secret>.<adminSpkiSha256>): ");
 	if (!ticket) {
@@ -337,20 +491,23 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 		if (error instanceof NodeError) return fail(error.message);
 		throw error;
 	}
+	if (!skipService) {
+		await activateJoinedNode(p, url);
+	}
 }
 
 async function serviceCmd(p: Paths, args: string[]): Promise<void> {
 	const [action = "install", ...rest] = args;
 	if (action !== "install") fail("usage: pika-node service install [--dry-run]");
 	const dryRun = rest.includes("--dry-run");
-	// Prefer the stable `$PIKA_NODE_HOME/runtime/current/...` symlink when present so OS service restarts
-	// follow future self-upgrades instead of remaining pinned to an old `runtime/releases/b<N>-<ver>/` path.
-	const stableCli = join(p.runtimeLink, "packages", "pika-node", "src", "cli.ts");
-	const binPath = existsSync(stableCli) ? stableCli : fileURLToPath(import.meta.url);
+	const binPath = resolveServiceBinPath(p);
 	const spec = await installService({ paths: p, binPath, nodePath: process.execPath, dryRun });
 	process.stdout.write(`service (${spec.platform}): ${spec.targetPath ?? "container"}\n`);
 	if (spec.lingerGuidance) {
 		process.stdout.write(`${spec.lingerGuidance}\n`);
+	}
+	if (!dryRun && spec.activated === false && spec.activationError) {
+		fail(`failed to activate ${spec.platform} service: ${spec.activationError}`);
 	}
 }
 

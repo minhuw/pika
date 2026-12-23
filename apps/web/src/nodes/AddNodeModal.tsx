@@ -38,6 +38,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 	const [expiresAt, setExpiresAt] = useState<string | null>(null);
 	const { copied, copy } = useCopyFeedback();
 	const { copied: copiedInstall, copy: copyInstall } = useCopyFeedback();
+	const { copied: copiedJoin, copy: copyJoin } = useCopyFeedback();
 
 	const cleanServerUrl = serverUrl.trim().replace(/\/+$/, "");
 	const webNodesUrl = /^https?:\/\//i.test(cleanServerUrl) ? `${cleanServerUrl}/settings/nodes` : undefined;
@@ -156,9 +157,21 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 							</div>
 						</div>
 						<div>
-							<div className="mb-1 text-[12px] text-muted">2. Run this command and paste the ticket when prompted</div>
-							<div className="rounded-sm border border-line bg-code px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
-								{joinCommand}
+							<div className="mb-1 text-[12px] text-muted">
+								2. Run this command and paste the ticket when prompted (installs the background service and starts the node automatically)
+							</div>
+							<div className="flex items-stretch rounded-sm border border-line bg-code">
+								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
+									{joinCommand}
+								</code>
+								<button
+									type="button"
+									className="shrink-0 border-l border-line px-3 text-[12px] text-muted hover:text-ink"
+									onClick={() => void copyJoin(joinCommand)}
+									data-copy-join-command=""
+								>
+									{copiedJoin ? "Copied" : "Copy"}
+								</button>
 							</div>
 						</div>
 						<div>

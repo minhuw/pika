@@ -511,23 +511,22 @@ esac
 
 if [[ -n "$JOIN_URL" ]]; then
   log "enrolling with ${JOIN_URL}..."
-  if [[ -r /dev/tty && ! -t 0 ]]; then
-    PIKA_NODE_HOME="$PIKA_HOME" "$WRAPPER_PATH" join "$JOIN_URL" </dev/tty
-  else
-    PIKA_NODE_HOME="$PIKA_HOME" "$WRAPPER_PATH" join "$JOIN_URL"
+  JOIN_ARGS=("join" "$JOIN_URL")
+  if (( SKIP_SERVICE != 0 )); then
+    JOIN_ARGS+=("--no-service")
   fi
-  if (( SKIP_SERVICE == 0 )); then
-    log "installing background service..."
-    PIKA_NODE_HOME="$PIKA_HOME" "$WRAPPER_PATH" service install
+  if [[ -r /dev/tty && ! -t 0 ]]; then
+    PIKA_NODE_HOME="$PIKA_HOME" "$WRAPPER_PATH" "${JOIN_ARGS[@]}" </dev/tty
+  else
+    PIKA_NODE_HOME="$PIKA_HOME" "$WRAPPER_PATH" "${JOIN_ARGS[@]}"
   fi
 elif [[ "$ALREADY_ENROLLED" == "0" ]]; then
   cat >&2 <<EOF
 
 Next steps:
   1. In Pika Desktop or Web, open Settings -> Nodes -> Add Node and generate a Join Ticket.
-  2. Run on this machine and paste the ticket when prompted:
+  2. Run on this machine and paste the ticket when prompted (automatically installs the background service and starts the daemon):
        ${WRAPPER_PATH} join https://<your-pika-host>
-       ${WRAPPER_PATH} service install
 EOF
 else
   log "existing enrollment preserved at ${PIKA_HOME}/config.json"

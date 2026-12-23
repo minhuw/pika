@@ -14,7 +14,7 @@ import { generateIdentity } from "@pika/protocol/crypto";
 import { fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentManager } from "../src/agent.ts";
-import { readStdin } from "../src/cli.ts";
+import { activateJoinedNode, readStdin } from "../src/cli.ts";
 import {
 	collectDiagnostics,
 	MAX_DIAGNOSTICS_LOG_BYTES,
@@ -480,17 +480,28 @@ describe("service (RFC-004 §3.1.3)", () => {
 		expect(spec.lingerStatus).toBe("not_applicable");
 	});
 
-	it("renders Linux systemd user unit and checks loginctl linger status", () => {
+	it("renders Linux systemd user unit with PATH and checks loginctl linger status", () => {
 		const home = makeTempHome();
 		const unit = renderSystemdUnit({
 			paths: home,
 			binPath: "/usr/local/bin/pika-node",
+			nodePath: "/home/alice/.pika-node/runtime/node/bin/node",
+			homeDir: "/home/alice",
 		});
 
 		expect(unit).toContain("Restart=always");
 		expect(unit).toContain("RestartSec=2");
 		expect(unit).toContain(`Environment=PIKA_NODE_HOME=${home.home}`);
-		expect(unit).toContain("ExecStart=/usr/local/bin/pika-node run");
+		expect(unit).toContain('Environment="PATH=');
+		expect(unit).toContain("/home/alice/.pika-node/runtime/node/bin");
+		expect(unit).toContain("/home/alice/.local/bin");
+		expect(unit).toContain("ExecStart=/home/alice/.pika-node/runtime/node/bin/node /usr/local/bin/pika-node run");
+
+		const bareUnit = renderSystemdUnit({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+		});
+		expect(bareUnit).toContain("ExecStart=/usr/local/bin/pika-node run");
 
 		expect(checkLinuxLinger("alice", () => "Linger=yes\n")).toEqual({ status: "enabled" });
 		expect(checkLinuxLinger("alice", () => "Linger=no\n")).toEqual({
@@ -563,6 +574,127 @@ describe("service (RFC-004 §3.1.3)", () => {
 		expect(spec.lingerStatus).toBe("not_applicable");
 		expect(spec.commands[0]).toContain("pika-node run");
 		expect(executed).toHaveLength(0);
+	});
+
+	it("installService activates Linux systemd unit via daemon-reload/enable/restart and surfaces failures explicitly", async () => {
+		const home = makeTempHome();
+		const fakeHome = makeTempDir();
+		const calls: Array<[string, string[]]> = [];
+
+		const okSpec = await installService({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			nodePath: "/usr/local/bin/node",
+			homeDir: fakeHome,
+			platform: "linux",
+			user: "alice",
+			env: {},
+			execFn: (cmd, args) => {
+				calls.push([cmd, args]);
+				if (cmd === "loginctl") return "Linger=no\n";
+				return "";
+			},
+		});
+
+		expect(okSpec.activated).toBe(true);
+		expect(okSpec.activationError).toBeUndefined();
+		expect(okSpec.targetPath).toBe(join(fakeHome, ".config", "systemd", "user", "pika-node.service"));
+		expect(existsSync(okSpec.targetPath!)).toBe(true);
+		expect(calls).toContainEqual(["systemctl", ["--user", "daemon-reload"]]);
+		expect(calls).toContainEqual(["systemctl", ["--user", "enable", "pika-node.service"]]);
+		expect(calls).toContainEqual(["systemctl", ["--user", "restart", "pika-node.service"]]);
+
+		const failedSpec = await installService({
+			paths: home,
+			binPath: "/usr/local/bin/pika-node",
+			homeDir: fakeHome,
+			platform: "linux",
+			user: "alice",
+			env: {},
+			execFn: (cmd) => {
+				if (cmd === "loginctl") return "Linger=yes\n";
+				return undefined;
+			},
+		});
+		expect(failedSpec.activated).toBe(false);
+		expect(failedSpec.activationError).toContain("systemctl --user daemon-reload failed");
+	});
+
+	it("activateJoinedNode installs service, restarts stale daemon, and falls back to direct start when service manager is unavailable", async () => {
+		const home = makeTempHome();
+
+		// 1. Happy path: existing daemon stopped, service activated, daemon answers on socket, link online.
+		const events: string[] = [];
+		let outText = "";
+		let errText = "";
+		const happy = await activateJoinedNode(home, "https://pika.example", {
+			aliveFn: async () => true,
+			stopFn: async () => {
+				events.push("stop");
+			},
+			installServiceFn: async () => {
+				events.push("installService");
+				return {
+					platform: "linux",
+					targetPath: "/home/alice/.config/systemd/user/pika-node.service",
+					content: "",
+					commands: [],
+					lingerStatus: "disabled",
+					lingerGuidance: "Run: loginctl enable-linger alice",
+					activated: true,
+				};
+			},
+			waitForSocketFn: async () => {
+				events.push("waitForSocket");
+				return true;
+			},
+			startFn: async () => {
+				events.push("start");
+				return 1234;
+			},
+			waitForLinkFn: async () => ({ state: "online", url: "https://pika.example", node: "n1", nodeName: "homelab" }),
+			stdout: { write: (s: string) => ((outText += s), true) },
+			stderr: { write: (s: string) => ((errText += s), true) },
+		});
+
+		expect(events).toEqual(["stop", "installService", "waitForSocket"]);
+		expect(happy.startedDirectly).toBe(false);
+		expect(happy.daemonRunning).toBe(true);
+		expect(happy.linkState?.state).toBe("online");
+		expect(outText).toContain("service (linux): /home/alice/.config/systemd/user/pika-node.service");
+		expect(outText).toContain("loginctl enable-linger alice");
+		expect(outText).toContain("daemon: online (https://pika.example)");
+		expect(errText).toBe("");
+
+		// 2. Fallback path: systemd --user unavailable -> warns and starts daemon directly.
+		let fallbackOut = "";
+		let fallbackErr = "";
+		let running = false;
+		const fallback = await activateJoinedNode(home, "https://pika.example", {
+			aliveFn: async () => running,
+			installServiceFn: async () => ({
+				platform: "linux",
+				targetPath: "/home/alice/.config/systemd/user/pika-node.service",
+				content: "",
+				commands: [],
+				lingerStatus: "unknown",
+				activated: false,
+				activationError: "systemctl --user daemon-reload failed: Failed to connect to bus",
+			}),
+			startFn: async () => {
+				running = true;
+				return 5678;
+			},
+			waitForLinkFn: async () => ({ state: "online", url: "https://pika.example" }),
+			stdout: { write: (s: string) => ((fallbackOut += s), true) },
+			stderr: { write: (s: string) => ((fallbackErr += s), true) },
+		});
+
+		expect(fallback.startedDirectly).toBe(true);
+		expect(fallback.daemonRunning).toBe(true);
+		expect(fallbackErr).toContain("could not activate linux background service");
+		expect(fallbackErr).toContain("starting daemon directly");
+		expect(fallbackOut).toContain("daemon: online (https://pika.example)");
 	});
 });
 
