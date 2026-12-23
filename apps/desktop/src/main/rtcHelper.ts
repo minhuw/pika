@@ -9,7 +9,7 @@ export { escapeXml, writeAtomicFile };
 export const RTC_HELPER_BUNDLE_NAME = "PikaRtcHelper.app";
 export const RTC_HELPER_BUNDLE_ID = "dev.pika.rtc-helper";
 export const RTC_HELPER_EXECUTABLE_NAME = "pika-rtc-helper";
-export const DEFAULT_RTC_HELPER_VERSION = "0.4.1";
+export const DEFAULT_RTC_HELPER_VERSION = "0.5.0";
 
 export const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
