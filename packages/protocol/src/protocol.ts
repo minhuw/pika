@@ -31,6 +31,11 @@ export const LIMITS = {
 	/** `fs.list` / `git.status`: at most this many paths, whose UTF-8 bytes together stay under `maxListBytes` so the encrypted base64url WS frame stays under the 1 MiB server cap. */
 	maxListEntries: 50_000,
 	maxListBytes: 512 * KiB,
+	/** `fs.search`: hard caps on matched lines and matched files per request. */
+	maxSearchResults: 5_000,
+	maxSearchFiles: 1_000,
+	/** `fs.replace`: maximum explicit file paths or skip paths per request. */
+	maxReplacePaths: 1_000,
 	/** `git.status`: at most this many entries, tracked changes before untracked files. */
 	maxStatusEntries: 5_000,
 	/** `checkouts.list` and `checkouts.changed`: at most this many checkouts, each with at most `maxWorktrees`. */
@@ -128,10 +133,10 @@ export type ErrorCode = typeof ERROR_CODES[number];
 
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
- * (`bots`, `browser`, `desktop`, `rtc`, `lsp`) capability flags.
+ * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`) capability flags.
  */
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp",
+	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search",
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -1707,6 +1712,75 @@ export function parseLspMethodResult<M extends LspRequestMethod>(
 	return { ok: true, value: value as LspMethodResults[M] };
 }
 
+export interface FsSearchSubmatch {
+	/** 0-based UTF-16 offset within `lineText`. */
+	start: number;
+	/** 0-based exclusive UTF-16 end offset within `lineText`. */
+	end: number;
+	/** Exact matched text (UTF-16 string). */
+	match: string;
+}
+
+export interface FsSearchLineMatch {
+	/** 1-based line number. */
+	line: number;
+	/** 1-based UTF-16 column of the first match on this line. */
+	column: number;
+	/** Display snippet of the line (bounded for minified lines). */
+	lineText: string;
+	/** UTF-16 character offset sliced off the left of the original line (0 when not windowed). */
+	lineOffset: number;
+	/** All submatches within `lineText` (0-based UTF-16 offsets relative to `lineText`). */
+	submatches: FsSearchSubmatch[];
+}
+
+export interface FsSearchFileResult {
+	/** Absolute path on the node. */
+	path: string;
+	/** Path relative to `root` (POSIX `/`-separated). */
+	relativePath: string;
+	/** Matching lines in ascending line order. */
+	matches: FsSearchLineMatch[];
+	/** Total matches in this file included in the result. */
+	matchCount: number;
+}
+
+export type FsSearchEngine = "rg" | "fff" | "walk";
+
+export interface FsSearchResult {
+	files: FsSearchFileResult[];
+	totalMatches: number;
+	totalFiles: number;
+	truncated: boolean;
+	engine: FsSearchEngine;
+	durationMs: number;
+}
+
+export interface FsReplaceFileSummary {
+	path: string;
+	replacements: number;
+}
+
+export interface FsReplaceSkipped {
+	path: string;
+	reason: string;
+}
+
+export interface FsReplaceResult {
+	files: FsReplaceFileSummary[];
+	totalReplacements: number;
+	totalFiles: number;
+	skipped: FsReplaceSkipped[];
+}
+
+const fsReplaceTargetSchema = s.obj({
+	path: absPath,
+	line: int(1),
+	column: int(1),
+	length: int(0, 16 * KiB),
+});
+export type FsReplaceTarget = Infer<typeof fsReplaceTargetSchema>;
+
 const lspStatusResultSchema = s.obj({
 	provisioningSupported: s.bool,
 	supportedMethods: s.arr(label(64), 32),
@@ -1977,6 +2051,35 @@ const requestSchemas = {
 	"fs.unwatch": s.obj({ watch: id }),
 	"fs.gitShow": s.obj({ path: absPath, ref: gitRefSchema }),
 	"fs.list": s.obj({ root: absPath, limit: s.opt(int(1, LIMITS.maxListEntries)) }),
+	"fs.search": s.obj({
+		root: absPath,
+		query: nonEmptyBounded(4 * KiB),
+		caseSensitive: s.opt(s.bool),
+		wholeWord: s.opt(s.bool),
+		regex: s.opt(s.bool),
+		include: s.opt(str(2 * KiB)),
+		exclude: s.opt(str(2 * KiB)),
+		useIgnoreFiles: s.opt(s.bool),
+		hidden: s.opt(s.bool),
+		maxResults: s.opt(int(1, LIMITS.maxSearchResults)),
+		maxFiles: s.opt(int(1, LIMITS.maxSearchFiles)),
+	}),
+	"fs.replace": s.obj({
+		root: absPath,
+		query: nonEmptyBounded(4 * KiB),
+		replacement: str(16 * KiB),
+		caseSensitive: s.opt(s.bool),
+		wholeWord: s.opt(s.bool),
+		regex: s.opt(s.bool),
+		preserveCase: s.opt(s.bool),
+		include: s.opt(str(2 * KiB)),
+		exclude: s.opt(str(2 * KiB)),
+		useIgnoreFiles: s.opt(s.bool),
+		hidden: s.opt(s.bool),
+		paths: s.opt(s.arr(absPath, LIMITS.maxReplacePaths)),
+		excludePaths: s.opt(s.arr(absPath, LIMITS.maxReplacePaths)),
+		target: s.opt(fsReplaceTargetSchema),
+	}),
 	"git.status": s.obj({ root: absPath }),
 	"fs.uploadStart": s.obj({ name: baseName, size: int(0, LIMITS.maxUploadBytes), dir: s.opt(absPath) }),
 	"fs.uploadChunk": s.obj({ upload: id, offset: int(0, LIMITS.maxUploadBytes), data: b64url(1, LIMITS.maxUploadChunkBytes) }),
@@ -2183,6 +2286,8 @@ export interface Results {
 	"fs.unwatch": Empty;
 	"fs.gitShow": { encoding: Encoding; data: string };
 	"fs.list": { paths: string[]; truncated: boolean; source: "git" | "walk" };
+	"fs.search": FsSearchResult;
+	"fs.replace": FsReplaceResult;
 	"git.status": GitStatus;
 	"fs.uploadStart": { upload: string; path: string };
 	"fs.uploadChunk": { received: number };

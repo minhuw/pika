@@ -235,11 +235,14 @@ export class Daemon {
 				options.agentOptions?.memoryProvider ? { memoryProvider: options.agentOptions.memoryProvider } : {},
 			);
 
+		this.fffHost = new FffHost({ log: this.#log });
+
 		this.files = new Files({
 			uploads: this.paths.uploads,
 			nodeHome: this.paths.home,
 			userHome: this.account.home,
 			maxJsonBytes: (peer) => this.effectiveProducerBudget(peer),
+			fffHost: this.fffHost,
 			...(this.#lspEnabled ? { onFileWritten: (writtenPath: string) => this.lsp?.onFileWritten(writtenPath) } : {}),
 			log: this.#log,
 		});
@@ -255,8 +258,6 @@ export class Daemon {
 			maxJsonBytes: () => this.effectiveProducerBudget(),
 			log: this.#log,
 		});
-
-		this.fffHost = new FffHost({ log: this.#log });
 
 		this.models = new ModelsManager({
 			paths: this.paths,

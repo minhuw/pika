@@ -445,7 +445,7 @@ describe("checkouts", () => {
 		const maxListEnvelopeBytes = Math.ceil((LIMITS.maxListBytes + 256 + 16) * 4 / 3) + 256;
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
-			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp",
+			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -1955,5 +1955,43 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 		expect(parseLspMethodResult("codeAction", {
 			actions: [{ title: "Fix spelling", kind: "quickfix", isPreferred: true, edits: [{ range, newText: "toString" }] }],
 		}).ok).toBe(true);
+	});
+
+	it("validates additive fs.search and fs.replace requests", () => {
+		expectParsed(parseClientMessage, [
+			{
+				type: "fs.search",
+				id: "s1",
+				root: "/repo",
+				query: "useState",
+				caseSensitive: true,
+				wholeWord: true,
+				regex: false,
+				include: "src/**/*.ts, *.tsx",
+				exclude: "dist/**",
+				useIgnoreFiles: true,
+				hidden: false,
+				maxResults: 500,
+				maxFiles: 100,
+			},
+			{
+				type: "fs.replace",
+				id: "r1",
+				root: "/repo",
+				query: "foo",
+				replacement: "bar",
+				preserveCase: true,
+				paths: ["/repo/a.ts"],
+				excludePaths: ["/repo/dirty.ts"],
+				target: { path: "/repo/a.ts", line: 10, column: 5, length: 3 },
+			},
+		], [
+			// Empty query rejected
+			{ type: "fs.search", id: "s2", root: "/repo", query: "" },
+			// Relative root rejected
+			{ type: "fs.search", id: "s3", root: "repo", query: "foo" },
+			// Negative line in target rejected
+			{ type: "fs.replace", id: "r2", root: "/repo", query: "foo", replacement: "bar", target: { path: "/repo/a.ts", line: 0, column: 1, length: 3 } },
+		]);
 	});
 });

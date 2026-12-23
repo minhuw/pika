@@ -10,6 +10,8 @@ import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { execGit, gitEnv } from "./checkouts.ts";
 import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
+import type { FffHost } from "./fff-host.ts";
+import { replaceInFiles, searchFiles } from "./search.ts";
 import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
 import {
     fromBase64Url, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
@@ -39,6 +41,10 @@ export interface FilesOptions {
     maxJsonBytes?: (peer?: Peer) => number;
     /** Optional callback fired after a successful `fs.write` (used by LSP symlink-chain revalidation). */
     onFileWritten?: (requestedPath: string) => void;
+    /** Optional shared daemon `FffHost` used as a built-in Rust search fallback when host `rg` is absent. */
+    fffHost?: FffHost;
+    /** Optional override for ripgrep binary path (`null` skips `rg`, useful in tests). */
+    rgPath?: string | null;
     /** Optional test overrides for deterministic watch concurrency & rename-rearm testing. */
     statFn?: typeof stat;
     watchFn?: typeof watchPath;
@@ -323,6 +329,7 @@ export class Files {
     #closedPeers = new WeakSet<Peer>();
     #disposed = false;
     #uploads = new Map<string, Upload>();
+    #searches = new Map<Peer, Set<AbortController>>();
 
     constructor(options: FilesOptions) { this.#options = options; }
 
@@ -352,6 +359,25 @@ export class Files {
             case "fs.watch": return { watch: await this.watch(peer, request.path) };
             case "fs.gitShow": return this.gitShow(request.path, request.ref, budget);
             case "fs.list": return this.list(request.root, request.limit ?? LIST_DEFAULT, budget);
+            case "fs.search": return this.#runPeerSearch(peer, (signal) =>
+                searchFiles(request, {
+                    assertAllowed: (p) => this.#assertAllowed(p),
+                    ...(this.#options.fffHost ? { fffHost: this.#options.fffHost } : {}),
+                    ...(this.#options.rgPath !== undefined ? { rgPath: this.#options.rgPath } : {}),
+                    signal,
+                    maxJsonBytes: budget,
+                }),
+            );
+            case "fs.replace": return this.#runPeerSearch(peer, (signal) =>
+                replaceInFiles(request, {
+                    assertAllowed: (p) => this.#assertAllowed(p),
+                    ...(this.#options.fffHost ? { fffHost: this.#options.fffHost } : {}),
+                    ...(this.#options.onFileWritten ? { onFileWritten: this.#options.onFileWritten } : {}),
+                    ...(this.#options.rgPath !== undefined ? { rgPath: this.#options.rgPath } : {}),
+                    signal,
+                    maxJsonBytes: budget,
+                }),
+            );
             case "git.status": return this.gitStatus(request.root, budget);
             case "fs.unwatch": {
                 const watch = this.#watches.get(request.watch);
@@ -787,15 +813,41 @@ export class Files {
         } catch (error) { this.#options.log(`upload ${upload.id}: cleanup failed: ${asNodeError(error).message}`); }
     }
 
+    async #runPeerSearch<T>(peer: Peer, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+        let active = this.#searches.get(peer);
+        if (!active) {
+            active = new Set();
+            this.#searches.set(peer, active);
+        }
+        if (active.size >= 8) throw new NodeError("busy", "too many concurrent searches");
+        const controller = new AbortController();
+        active.add(controller);
+        try {
+            return await run(controller.signal);
+        } finally {
+            active.delete(controller);
+            if (active.size === 0) this.#searches.delete(peer);
+        }
+    }
+
     /** A channel closed: its watches end and its uploads are deleted. */
     closePeer(peer: Peer): void {
         this.#closedPeers.add(peer);
+        const active = this.#searches.get(peer);
+        if (active) {
+            for (const ctrl of active) ctrl.abort();
+            this.#searches.delete(peer);
+        }
         for (const watch of [...this.#watches.values()]) if (watch.peer === peer) this.#endWatch(watch);
         for (const upload of [...this.#uploads.values()]) if (upload.peer === peer) void this.#cancelUpload(upload);
     }
 
     shutdown(): void {
         this.#disposed = true;
+        for (const active of this.#searches.values()) {
+            for (const ctrl of active) ctrl.abort();
+        }
+        this.#searches.clear();
         for (const watch of [...this.#watches.values()]) this.#endWatch(watch);
         for (const upload of [...this.#uploads.values()]) void this.#cancelUpload(upload);
     }
