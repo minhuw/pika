@@ -6,8 +6,10 @@ import { closeSync, existsSync, openSync, readFileSync, realpathSync } from "nod
 import { connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { StringDecoder } from "node:string_decoder";
 import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type DesktopCapability } from "@pika/protocol/protocol";
 import { confirmDaemonIdle } from "./drain-probe.ts";
+import { NodeError } from "./errors.ts";
 import { joinNode } from "./join.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogIfOversizedSync, VERSION, type Paths } from "./paths.ts";
 import { runDaemon } from "./run.ts";
@@ -67,11 +69,89 @@ const processAlive = (pid: number): boolean => {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function readStdin(promptText: string): Promise<string> {
-	let text = "";
-	if (process.stdin.isTTY) process.stderr.write(promptText);
-	for await (const chunk of process.stdin) text += String(chunk);
-	return text.trim();
+export interface StdinIo {
+	input?: NodeJS.ReadableStream & {
+		isTTY?: boolean;
+		readableEnded?: boolean;
+		pause?: () => unknown;
+		resume?: () => unknown;
+		unref?: () => unknown;
+	};
+	output?: NodeJS.WritableStream;
+}
+
+/**
+ * Reads a single non-empty line from stdin (or returns `""` on empty TTY Enter / EOF).
+ * Resolves on the first newline instead of waiting for Ctrl+D (EOF), and pauses/unrefs
+ * stdin so the CLI exits cleanly after the command completes.
+ */
+export async function readStdin(promptText: string, io: StdinIo = {}): Promise<string> {
+	const input = io.input ?? process.stdin;
+	const output = io.output ?? process.stderr;
+	const isTTY = Boolean(input.isTTY);
+	if (isTTY) output.write(promptText);
+	if (input.readableEnded) return "";
+
+	return await new Promise<string>((resolve, reject) => {
+		const decoder = new StringDecoder("utf8");
+		let buffer = "";
+		let settled = false;
+
+		const cleanup = () => {
+			input.off("data", onData);
+			input.off("end", onEnd);
+			input.off("close", onEnd);
+			input.off("error", onError);
+			input.pause?.();
+			input.unref?.();
+		};
+
+		const finish = (value: string) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve(value);
+		};
+
+		const onData = (chunk: string | Buffer) => {
+			buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+			const lines = buffer.split(/\r?\n/);
+			if (lines.length <= 1) return;
+			const completeLines = lines.slice(0, -1);
+			const firstNonEmpty = completeLines.find((line) => line.trim().length > 0);
+			if (firstNonEmpty !== undefined) {
+				finish(firstNonEmpty.trim());
+				return;
+			}
+			if (isTTY) {
+				finish("");
+				return;
+			}
+			buffer = lines[lines.length - 1] ?? "";
+		};
+
+		const onEnd = () => {
+			buffer += decoder.end();
+			const firstNonEmpty = buffer
+				.split(/\r?\n/)
+				.map((line) => line.trim())
+				.find((line) => line.length > 0);
+			finish(firstNonEmpty ?? "");
+		};
+
+		const onError = (error: Error) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(error);
+		};
+
+		input.on("data", onData);
+		input.once("end", onEnd);
+		input.once("close", onEnd);
+		input.once("error", onError);
+		input.resume?.();
+	});
 }
 
 /** Starts the daemon detached unless one answers already; resolves with its pid. */
@@ -240,8 +320,23 @@ async function joinCmd(p: Paths, args: string[]): Promise<void> {
 		return fail("join ticket must be provided via prompt/stdin, never in argv");
 	}
 	const ticket = await readStdin("join ticket (pkt_<secret>.<adminSpkiSha256>): ");
-	const result = await joinNode({ paths: p, serverUrl: url, ticket });
-	process.stdout.write(`joined ${url} as ${result.nodeName} (${result.nodeId})\n`);
+	if (!ticket) {
+		return fail("empty join ticket; paste pkt_<secret>.<adminSpkiSha256> and press Enter");
+	}
+	try {
+		const result = await joinNode({
+			paths: p,
+			serverUrl: url,
+			ticket,
+			onRetry: ({ attempt, maxAttempts, error, delayMs }) => {
+				process.stderr.write(`pika-node: join attempt ${attempt}/${maxAttempts} failed (${error}); retrying in ${delayMs}ms...\n`);
+			},
+		});
+		process.stdout.write(`joined ${url} as ${result.nodeName} (${result.nodeId})\n`);
+	} catch (error) {
+		if (error instanceof NodeError) return fail(error.message);
+		throw error;
+	}
 }
 
 async function serviceCmd(p: Paths, args: string[]): Promise<void> {

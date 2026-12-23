@@ -16,6 +16,29 @@ const JOIN_TICKET_RE = /^(pkt_[A-Za-z0-9_-]{16,128})\.([0-9a-fA-F]{64})$/;
 const JOIN_RETRY_WINDOW_MS = 60_000;
 const DEFAULT_RETRY_DELAY_MS = 500;
 const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_JOIN_REQUEST_TIMEOUT_MS = 15_000;
+
+export interface JoinRetryInfo {
+	attempt: number;
+	maxAttempts: number;
+	error: string;
+	delayMs: number;
+}
+
+function formatFetchError(error: unknown): string {
+	if (!(error instanceof Error)) return String(error);
+	const cause = (error as Error & { cause?: unknown }).cause;
+	if (cause instanceof Error) {
+		const code = (cause as NodeJS.ErrnoException).code;
+		return code && !cause.message.includes(code)
+			? `${error.message} (${code}: ${cause.message})`
+			: `${error.message} (${cause.message})`;
+	}
+	if (cause !== undefined) {
+		return `${error.message} (${String(cause)})`;
+	}
+	return error.message;
+}
 
 export interface ParsedJoinTicket {
 	secret: string;
@@ -60,7 +83,8 @@ export async function signJoinTicket(identity: Pick<Identity, "privateKey" | "sp
 }
 
 /**
- * Posts a signed join request to `/api/node/join` with idempotent retry on 5xx / transient network errors.
+ * Posts a signed join request to `/api/node/join` with per-attempt timeout and idempotent retry
+ * on 5xx / transient network errors.
  */
 export async function postJoinRequest(options: {
 	endpoint: string;
@@ -68,48 +92,87 @@ export async function postJoinRequest(options: {
 	fetchFn?: typeof fetch;
 	retryDelayMs?: number;
 	maxRetries?: number;
+	requestTimeoutMs?: number;
+	retryWindowMs?: number;
+	onRetry?: (info: JoinRetryInfo) => void;
 	headers?: Record<string, string>;
 }): Promise<Response> {
 	const fetchFn = options.fetchFn ?? globalThis.fetch;
 	const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-	const deadline = Date.now() + JOIN_RETRY_WINDOW_MS;
+	const requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? DEFAULT_JOIN_REQUEST_TIMEOUT_MS);
+	const retryWindowMs = Math.max(1, options.retryWindowMs ?? JOIN_RETRY_WINDOW_MS);
+	const maxAttempts = maxRetries + 1;
+	const deadline = Date.now() + retryWindowMs;
 	const headers = { "content-type": "application/json", ...options.headers };
 
 	let lastError: unknown;
 	for (let attempt = 0; attempt <= maxRetries; attempt++) {
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			break;
+		}
+		const attemptTimeoutMs = Math.max(1, Math.min(requestTimeoutMs, remainingMs));
+		const controller = new AbortController();
+		const timer = setTimeout(() => {
+			controller.abort(new NodeError("io", `join request timed out after ${attemptTimeoutMs}ms (${options.endpoint})`));
+		}, attemptTimeoutMs);
+		timer.unref?.();
+
 		try {
 			const candidate = await fetchFn(options.endpoint, {
 				method: "POST",
 				headers,
 				body: options.body,
+				signal: controller.signal,
 			});
+			clearTimeout(timer);
 			if (candidate.status >= 500 && candidate.status < 600) {
-				lastError = new NodeError("io", `join request failed with HTTP ${candidate.status}`);
-				if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
+				const statusError = new NodeError("io", `join request failed with HTTP ${candidate.status}`);
+				lastError = statusError;
+				if (attempt < maxRetries && Date.now() + retryDelayMs < deadline) {
+					options.onRetry?.({
+						attempt: attempt + 1,
+						maxAttempts,
+						error: statusError.message,
+						delayMs: retryDelayMs,
+					});
 					await sleep(retryDelayMs);
 					continue;
 				}
-				throw lastError;
+				throw statusError;
 			}
 			return candidate;
 		} catch (error) {
+			clearTimeout(timer);
 			if (error instanceof NodeError && error.code !== "io") {
 				throw error;
 			}
-			lastError = error;
-			if (attempt < maxRetries && Date.now() + retryDelayMs <= deadline) {
+			const normalized = controller.signal.aborted
+				? controller.signal.reason instanceof NodeError
+					? controller.signal.reason
+					: new NodeError("io", `join request timed out after ${attemptTimeoutMs}ms (${options.endpoint})`)
+				: error instanceof NodeError
+					? error
+					: new NodeError("io", `join request failed: ${formatFetchError(error)}`);
+			lastError = normalized;
+			if (attempt < maxRetries && Date.now() + retryDelayMs < deadline) {
+				options.onRetry?.({
+					attempt: attempt + 1,
+					maxAttempts,
+					error: normalized.message,
+					delayMs: retryDelayMs,
+				});
 				await sleep(retryDelayMs);
 				continue;
 			}
-			if (error instanceof NodeError) throw error;
-			throw new NodeError("io", `join request failed: ${(error as Error).message}`);
+			throw normalized;
 		}
 	}
 
 	throw lastError instanceof NodeError
 		? lastError
-		: new NodeError("io", `join request failed: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+		: new NodeError("io", `join request failed: ${formatFetchError(lastError)}`);
 }
 
 export interface JoinOptions {
@@ -120,6 +183,9 @@ export interface JoinOptions {
 	fetchFn?: typeof fetch;
 	retryDelayMs?: number;
 	maxRetries?: number;
+	requestTimeoutMs?: number;
+	retryWindowMs?: number;
+	onRetry?: (info: JoinRetryInfo) => void;
 	/** Optional test override for LSP capability projection (still gated by POSIX platform support). */
 	enableLsp?: boolean;
 }
@@ -145,6 +211,24 @@ interface RawJoinResponse {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function readJsonWithTimeout<T>(response: Response, timeoutMs: number, endpoint: string): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			response.json() as Promise<T>,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					void response.body?.cancel?.().catch(() => {});
+					reject(new NodeError("io", `join response body timed out after ${timeoutMs}ms (${endpoint})`));
+				}, timeoutMs);
+				timer.unref?.();
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
 
 function validateServerUrl(raw: string): string {
 	let parsed: URL;
@@ -194,18 +278,24 @@ export async function joinNode(options: JoinOptions): Promise<JoinResult> {
 		version: VERSION,
 	});
 
+	const requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? DEFAULT_JOIN_REQUEST_TIMEOUT_MS);
+	const endpoint = `${baseUrl}/api/node/join`;
 	const response = await postJoinRequest({
-		endpoint: `${baseUrl}/api/node/join`,
+		endpoint,
 		body: requestBody,
 		fetchFn: options.fetchFn,
 		retryDelayMs: options.retryDelayMs,
 		maxRetries: options.maxRetries,
+		requestTimeoutMs,
+		retryWindowMs: options.retryWindowMs,
+		onRetry: options.onRetry,
 	});
 
 	let rawData: RawJoinResponse;
 	try {
-		rawData = (await response.json()) as RawJoinResponse;
-	} catch {
+		rawData = await readJsonWithTimeout<RawJoinResponse>(response, requestTimeoutMs, endpoint);
+	} catch (error) {
+		if (error instanceof NodeError) throw error;
 		if (!response.ok) {
 			throw new NodeError(httpErrorCode(response.status), `join request rejected with HTTP ${response.status}`);
 		}

@@ -9,10 +9,12 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import { generateIdentity } from "@pika/protocol/crypto";
 import { fromBase64Url, toBase64Url } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentManager } from "../src/agent.ts";
+import { readStdin } from "../src/cli.ts";
 import {
 	collectDiagnostics,
 	MAX_DIAGNOSTICS_LOG_BYTES,
@@ -22,7 +24,7 @@ import {
 } from "../src/diagnostics.ts";
 import { confirmDaemonIdle } from "../src/drain-probe.ts";
 import { NodeError } from "../src/errors.ts";
-import { buildJoinSigningPayload, joinNode, parseJoinTicket } from "../src/join.ts";
+import { buildJoinSigningPayload, joinNode, parseJoinTicket, postJoinRequest } from "../src/join.ts";
 import {
 	buildServiceSpec,
 	checkLinuxLinger,
@@ -300,6 +302,139 @@ describe("join (RFC-004 §3.1.2)", () => {
 		expect(seenBodies[1]).toBe(seenBodies[2]);
 		expect(result.nodeId).toBe("node-retried");
 		expect(loadConfig(home).server?.credential).toBe(VALID_CREDENTIAL);
+	});
+
+	it("aborts stalled join requests via per-attempt timeout, notifies onRetry, and includes underlying cause", async () => {
+		const retryNotices: Array<{ attempt: number; maxAttempts: number; error: string; delayMs: number }> = [];
+		let attempts = 0;
+
+		const stalledFetch: typeof fetch = async (_input, init) => {
+			attempts++;
+			return await new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener(
+					"abort",
+					() => reject(init.signal?.reason ?? new DOMException("aborted", "AbortError")),
+					{ once: true },
+				);
+			});
+		};
+
+		await expect(
+			postJoinRequest({
+				endpoint: "https://pika.example.com/api/node/join",
+				body: "{}",
+				fetchFn: stalledFetch,
+				requestTimeoutMs: 25,
+				retryDelayMs: 5,
+				maxRetries: 2,
+				retryWindowMs: 5_000,
+				onRetry: (info) => retryNotices.push(info),
+			}),
+		).rejects.toMatchObject({
+			code: "io",
+			message: expect.stringContaining("timed out after 25ms"),
+		});
+
+		expect(attempts).toBe(3);
+		expect(retryNotices).toHaveLength(2);
+		expect(retryNotices[0]).toMatchObject({ attempt: 1, maxAttempts: 3, delayMs: 5 });
+		expect(retryNotices[1]).toMatchObject({ attempt: 2, maxAttempts: 3, delayMs: 5 });
+
+		// Verify undici-style TypeError("fetch failed", { cause }) surfaces the errno code + cause message.
+		const connRefused = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:443"), { code: "ECONNREFUSED" });
+		const causeFetch: typeof fetch = async () => {
+			throw new TypeError("fetch failed", { cause: connRefused });
+		};
+		await expect(
+			postJoinRequest({
+				endpoint: "https://pika.example.com/api/node/join",
+				body: "{}",
+				fetchFn: causeFetch,
+				maxRetries: 0,
+			}),
+		).rejects.toMatchObject({
+			code: "io",
+			message: expect.stringContaining("ECONNREFUSED"),
+		});
+	});
+
+	it("aborts joinNode when response body stalls after headers", async () => {
+		const home = makeTempHome();
+		const adminIdentity = await generateIdentity();
+		const adminHash = createHash("sha256").update(adminIdentity.spki).digest("hex");
+		const ticket = `${VALID_SECRET}.${adminHash}`;
+
+		const hangingBodyFetch: typeof fetch = async () =>
+			new Response(
+				new ReadableStream({
+					start() {
+						// Intentionally never enqueue or close.
+					},
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+
+		await expect(
+			joinNode({
+				paths: home,
+				serverUrl: "https://pika.example.com",
+				ticket,
+				fetchFn: hangingBodyFetch,
+				requestTimeoutMs: 30,
+				maxRetries: 0,
+			}),
+		).rejects.toMatchObject({
+			code: "io",
+			message: expect.stringContaining("response body timed out"),
+		});
+	});
+
+	it("readStdin resolves immediately on Enter in TTY mode without waiting for EOF and supports piped inputs", async () => {
+		// 1. Interactive TTY: resolves on Enter without closing stream, writes prompt, and unrefs stdin.
+		const ttyInput = Object.assign(new PassThrough(), {
+			isTTY: true,
+			unrefCalled: false,
+			unref() {
+				this.unrefCalled = true;
+			},
+		});
+		const ttyOutput = new PassThrough();
+		let promptWritten = "";
+		ttyOutput.on("data", (chunk) => {
+			promptWritten += String(chunk);
+		});
+
+		const pendingTty = readStdin("join ticket: ", { input: ttyInput, output: ttyOutput });
+		ttyInput.write("  pkt_chunk1");
+		ttyInput.write("_chunk2.deadbeef\r\n");
+		// Intentionally do NOT call ttyInput.end() — must resolve without Ctrl+D!
+		await expect(pendingTty).resolves.toBe("pkt_chunk1_chunk2.deadbeef");
+		expect(promptWritten).toBe("join ticket: ");
+		expect(ttyInput.unrefCalled).toBe(true);
+
+		// 2. Interactive TTY: pressing Enter on an empty line returns "" immediately.
+		const emptyTty = Object.assign(new PassThrough(), { isTTY: true });
+		const pendingEmpty = readStdin("join ticket: ", { input: emptyTty, output: new PassThrough() });
+		emptyTty.write("\n");
+		await expect(pendingEmpty).resolves.toBe("");
+
+		// 3. Non-TTY pipe without trailing newline (e.g. `printf '%s' "$TICKET" | pika-node join <url>`).
+		const noNewlinePipe = new PassThrough();
+		let pipedPrompt = "";
+		const pipedOut = new PassThrough();
+		pipedOut.on("data", (chunk) => {
+			pipedPrompt += String(chunk);
+		});
+		const pendingNoNl = readStdin("join ticket: ", { input: noNewlinePipe, output: pipedOut });
+		noNewlinePipe.end("pkt_no_newline.abcd");
+		await expect(pendingNoNl).resolves.toBe("pkt_no_newline.abcd");
+		expect(pipedPrompt).toBe("");
+
+		// 4. Non-TTY pipe with leading blank lines and trailing newline (without closing).
+		const blankPipe = new PassThrough();
+		const pendingBlank = readStdin("join ticket: ", { input: blankPipe, output: new PassThrough() });
+		blankPipe.write("\n  \npkt_after_blanks.1234\n");
+		await expect(pendingBlank).resolves.toBe("pkt_after_blanks.1234");
 	});
 });
 
@@ -1156,11 +1291,11 @@ process.on("SIGINT", stop);
 		expect(savedClients.find((c) => c.fingerprint === "a".repeat(64))?.futureClientTag).toBe("keep-entry");
 		expect(savedClients.find((c) => c.fingerprint === "b".repeat(64))?.role).toBe("admin");
 
-		// 3. Load unified sessions table with AgentManager, mutate known fields on agent & conversation, and verify persistence.
+		// 3. Load unified sessions table with AgentManager: coding agents mutate/persist cleanly while legacy conversation rows are tolerated and untouched on disk.
 		const manager = makeTestAgentManager(home, wsDir, { config: () => loadConfig(home) });
 		try {
+			expect(manager.list({ includeArchived: true }).agents.map((a) => a.agentId)).toEqual(["a_keep_1"]);
 			await manager.archive({ agentId: "a_keep_1", archived: true, pinned: true });
-			await manager.archive({ agentId: "c_keep_1", archived: false, pinned: true });
 
 			const rows = readSessionRows(home);
 			const savedAgent = rows.find((r) => r.agent_id === "a_keep_1");
@@ -1170,7 +1305,6 @@ process.on("SIGINT", stop);
 
 			const savedConv = rows.find((r) => r.agent_id === "c_keep_1");
 			expect(savedConv?.kind).toBe("conversation");
-			expect(savedConv?.pinned).toBe(1);
 
 			const savedIdx = readSessionIndexRows(home);
 			expect(savedIdx.sess_keep_1?.agentId).toBe("a_keep_1");
