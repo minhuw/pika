@@ -42,8 +42,9 @@ use pika_backend::split_rpc::{
 };
 use pika_backend::vault::{
     PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
-    PutMagpieCloudSettingsRequest, PutMagpieSettingsRequest, put_cloud_mcp, put_cloud_providers,
-    put_magpie_cloud_settings, put_magpie_settings, resolve_magpie_cloud_credentials,
+    PutMagpieCloudSettingsRequest, PutMagpieSettingsRequest, delete_magpie_settings,
+    get_magpie_cloud_settings_view, put_cloud_mcp, put_cloud_providers, put_magpie_cloud_settings,
+    put_magpie_settings, resolve_magpie_cloud_credentials,
 };
 use pika_backend::ws_hub::{WsKind, on_ws_message};
 use pika_core::catalog::{
@@ -240,29 +241,80 @@ fn hmac_utf8_lengths_rotation_skew_and_origin_validation() {
 }
 
 #[test]
-fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
+fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
     let h = WorkerHarness::new(cloud_cfg());
 
-    // Configure legacy `vault:magpie` first — MUST NOT satisfy `vault:magpie_cloud`!
-    put_magpie_settings(
+    // 1. Local/loopback `vault:magpie` MUST remain blocked from Cloud egress (SSRF protection).
+    let (_, local_view) = put_magpie_settings(
         &h.meta,
         &h.clock,
         &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
         PutMagpieSettingsRequest {
-            base_url: Some("https://legacy.example.com".to_owned()),
-            api_key: Some("legacy-key-123456".to_owned()),
+            base_url: Some("http://127.0.0.1:3425".to_owned()),
+            api_key: Some("local-key-123456".to_owned()),
             clear_api_key: false,
             node_overrides: None,
         },
     )
     .unwrap();
+    assert_eq!(local_view["configured"], true);
+    assert_eq!(local_view["cloudReady"], false);
+    assert!(local_view["cloudIssue"].as_str().is_some());
     let err = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "magpie_cloud_unconfigured");
 
-    // Creating `vault:magpie_cloud` with empty/missing apiKey -> 400 api_key_required_on_origin_change
+    // 2. Public HTTPS `vault:magpie` WITHOUT an API key MUST NOT satisfy Cloud egress.
+    let (_, keyless_view) = put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://unified.example.com".to_owned()),
+            api_key: None,
+            clear_api_key: true,
+            node_overrides: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(keyless_view["cloudReady"], false);
+    let err = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "magpie_cloud_unconfigured");
+
+    // 3. Public HTTPS `vault:magpie` WITH an API key automatically satisfies Cloud Conversations!
+    let (_, unified_view) = put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://unified.example.com/v1".to_owned()),
+            api_key: Some("unified-key-123456".to_owned()),
+            clear_api_key: false,
+            node_overrides: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(unified_view["configured"], true);
+    assert_eq!(unified_view["cloudReady"], true);
+    assert!(unified_view["cloudIssue"].is_null());
+    let unified_creds =
+        resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap();
+    assert_eq!(unified_creds.base_url, "https://unified.example.com");
+    assert_eq!(unified_creds.api_key, "unified-key-123456");
+
+    // N-1 GET /api/v1/settings/magpie-cloud reflects the unified config when legacy key is empty.
+    let compat_view = get_magpie_cloud_settings_view(&h.meta, &h.worker_cfg).unwrap();
+    assert_eq!(compat_view["configured"], true);
+    assert_eq!(compat_view["baseUrl"], "https://unified.example.com");
+
+    // 4. Legacy `put_magpie_cloud_settings` keeps origin-change key enforcement for N-1 clients.
     let err = put_magpie_cloud_settings(
         &h.meta,
         &h.clock,
@@ -277,7 +329,7 @@ fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "api_key_required_on_origin_change");
 
-    // Valid creation succeeds
+    // Valid legacy creation succeeds and takes precedence until unified Magpie is saved/cleared.
     let (_, view) = put_magpie_cloud_settings(
         &h.meta,
         &h.clock,
@@ -305,6 +357,7 @@ fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
     )
     .unwrap();
     let creds = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap();
+    assert_eq!(creds.base_url, "https://cloud-a.example.com");
     assert_eq!(creds.api_key, "sk-cloud-secret-1111");
 
     // Changing origin without a new non-empty apiKey -> 400 api_key_required_on_origin_change!
@@ -321,6 +374,31 @@ fn vault_magpie_cloud_zero_fallback_and_origin_change_key_requirement() {
     .unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "api_key_required_on_origin_change");
+
+    // 5. Updating or clearing unified `vault:magpie` clears stale legacy `vault:magpie_cloud`.
+    put_magpie_settings(
+        &h.meta,
+        &h.clock,
+        &h.ws,
+        &h.worker_cfg,
+        DEFAULT_UID,
+        PutMagpieSettingsRequest {
+            base_url: Some("https://final-unified.example.com".to_owned()),
+            api_key: Some("sk-final-unified-2222".to_owned()),
+            clear_api_key: false,
+            node_overrides: None,
+        },
+    )
+    .unwrap();
+    let after_save =
+        resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap();
+    assert_eq!(after_save.base_url, "https://final-unified.example.com");
+    assert_eq!(after_save.api_key, "sk-final-unified-2222");
+
+    delete_magpie_settings(&h.meta, &h.clock, &h.ws, &h.worker_cfg).unwrap();
+    let err = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap_err();
+    assert_eq!(err.status, 400);
+    assert_eq!(err.code, "magpie_cloud_unconfigured");
 
     // Stage 4 direct providers & remote MCP
     put_cloud_providers(

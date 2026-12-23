@@ -17,7 +17,6 @@ import {
 	RefreshCw,
 	Search,
 	Settings,
-	ShieldAlert,
 	Square,
 	Wrench,
 	X,
@@ -399,45 +398,6 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 					</div>
 				)
 			)}
-		</div>
-	);
-}
-
-function DataAccessLockNotice({ mode, tools, isDraft }: { mode: CloudDataAccessMode; tools: CloudConversationTools; isDraft: boolean }) {
-	if (mode === "private_memory") {
-		return (
-			<div className="flex items-center gap-1.5 px-1 text-[11px] text-subtle" data-cloud-access-lock="private_memory">
-				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
-				<span>
-					Locked to <strong className="font-medium text-ink">Private Memory</strong> — Web &amp; MCP are disabled for this conversation to
-					prevent data exfiltration.
-				</span>
-			</div>
-		);
-	}
-	if (mode === "external_tools") {
-		return (
-			<div className="flex items-center gap-1.5 px-1 text-[11px] text-subtle" data-cloud-access-lock="external_tools">
-				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
-				<span>
-					Locked to <strong className="font-medium text-ink">External Tools</strong> — Memory is disabled for this conversation to protect
-					private notes.
-				</span>
-			</div>
-		);
-	}
-	const externalSelectedInDraft = isDraft && (tools.web || tools.mcp);
-	return (
-		<div
-			className={cx("flex items-center gap-1.5 px-1 text-[11px]", externalSelectedInDraft ? "text-yellow" : "text-subtle")}
-			data-cloud-access-lock="unrestricted"
-		>
-			<ShieldAlert size={11} {...ICON} className="shrink-0" />
-			<span>
-				{externalSelectedInDraft
-					? "Creating this conversation with Web or MCP enabled immediately locks it to External Tools and permanently disables Private Memory."
-					: "Irreversible tool isolation: enabling Web or MCP immediately locks this conversation to External Tools and disables Private Memory; first Memory use permanently locks out Web/MCP."}
-			</span>
 		</div>
 	);
 }
@@ -982,7 +942,7 @@ export function CloudConversationCanvas({
 			: "New Conversation";
 	const showCloudMagpieCta =
 		ctrl.actionErrorCode === "magpie_cloud_unconfigured" ||
-		Boolean(ctrl.actionError && /magpie_cloud_unconfigured|cloud magpie/i.test(ctrl.actionError));
+		Boolean(ctrl.actionError && /magpie_cloud_unconfigured|cloud magpie|magpie gateway/i.test(ctrl.actionError));
 
 	return (
 		<section
@@ -1293,7 +1253,7 @@ export function CloudConversationCanvas({
 							{!isDrainMode && !ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
 								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
 									<Settings size={13} {...ICON} />
-									<span>Configure Cloud Magpie</span>
+									<span>Configure Magpie Gateway</span>
 								</Button>
 							)}
 						</div>
@@ -1404,7 +1364,7 @@ export function CloudConversationCanvas({
 								<div className="flex justify-end">
 									<Button type="button" size="sm" variant="outline" onClick={onOpenCloudSettings} data-cloud-error-settings="">
 										<Settings size={12} {...ICON} />
-										<span>Open Cloud Magpie Settings</span>
+										<span>Open Model Settings</span>
 									</Button>
 								</div>
 							)}
@@ -1771,8 +1731,6 @@ export function CloudConversationCanvas({
 									</div>
 								</div>
 							</div>
-
-							<DataAccessLockNotice mode={dataAccessMode} tools={activeTools} isDraft={isDraft} />
 						</>
 					)}
 				</div>

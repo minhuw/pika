@@ -653,8 +653,9 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 			exportConversation,
 		});
 		const { rerender } = render(<CloudConversationCanvas ctrl={privateCtrl} />);
-		expect(document.querySelector("[data-cloud-access-lock='private_memory']")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.disabled).toBe(true);
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='mcp']")!.disabled).toBe(true);
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(false);
 		expect(document.querySelector("[data-cloud-attach-image]")).not.toBeNull();
@@ -672,8 +673,9 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 			messages,
 		});
 		rerender(<CloudConversationCanvas ctrl={externalCtrl} />);
-		expect(document.querySelector("[data-cloud-access-lock='external_tools']")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.disabled).toBe(true);
+		expect(document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!.getAttribute("data-locked")).toBe("true");
 		expect(document.querySelector("[data-cloud-attach-image]")).toBeNull();
 
 		// 3) Sealed read-only state with Export NDJSON action
@@ -3605,9 +3607,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			createAndSend,
 		});
 		const { rerender } = render(<CloudConversationCanvas ctrl={draftCtrl} />);
-		const lockNotice = document.querySelector("[data-cloud-access-lock='unrestricted']")!;
-		expect(lockNotice.textContent).toMatch(/enabling Web or MCP immediately locks/i);
-		expect(lockNotice.textContent).not.toMatch(/first Web or MCP use/i);
+		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 
 		const memBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!;
 		const webBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!;
@@ -3617,9 +3617,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		fireEvent.click(webBtn);
 		expect(webBtn.getAttribute("aria-pressed")).toBe("true");
 		expect(memBtn.getAttribute("aria-pressed")).toBe("false");
-		expect(document.querySelector("[data-cloud-access-lock='unrestricted']")?.textContent).toMatch(
-			/immediately locks it to External Tools and permanently disables Private Memory/i,
-		);
+		expect(document.querySelector("[data-cloud-access-lock]")).toBeNull();
 
 		// Turning Memory back ON in draft clears Web/MCP
 		fireEvent.click(memBtn);

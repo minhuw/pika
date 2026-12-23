@@ -908,11 +908,12 @@ pub fn do_cloud_magpie_creds<M: Meta>(
     }
 }
 
-/// Returns BOTH optional `vault:magpie_cloud` credentials AND enabled `vault:cloud_providers`
-/// for `GET /api/v1/cloud/models` (`RFC-010` §4.1.4 & §4.4.2).
+/// Returns BOTH optional Magpie Gateway credentials (unified `vault:magpie` / legacy
+/// `vault:magpie_cloud`) AND enabled `vault:cloud_providers` for `GET /api/v1/cloud/models`.
 ///
-/// Only fails with `400 magpie_cloud_unconfigured` when NEITHER Magpie Cloud NOR any enabled
-/// direct provider is configured; vault corruption / invalid-origin errors still fail closed.
+/// Only fails with `400 magpie_cloud_unconfigured` when NEITHER a Cloud-reachable Magpie Gateway
+/// NOR any enabled direct provider is configured; vault corruption / invalid-origin errors still
+/// fail closed.
 pub fn do_cloud_model_sources<M: Meta>(
     meta: &M,
     worker_cfg: &WorkerConfig,
@@ -1471,9 +1472,8 @@ pub fn do_cloud_conv_create<M: Meta>(
     };
 
     // Always normalize omitted/empty provider to `"magpie"` at write time AND strictly validate
-    // that resolved provider is either `"magpie"` (requiring `vault:magpie_cloud`, zero fallback
-    // to `vault:magpie`) OR matches an enabled entry in `vault:cloud_providers` (`Opus P1-3`,
-    // `Astra P1-05`).
+    // that resolved provider is either `"magpie"` (requiring Cloud-reachable unified `vault:magpie`
+    // or legacy `vault:magpie_cloud`) OR matches an enabled entry in `vault:cloud_providers`.
     let normalized_provider = normalize_cloud_provider_id(raw_provider.as_deref());
     let (canonical_provider, magpie_base_url, direct_providers) =
         if normalized_provider == "magpie" {

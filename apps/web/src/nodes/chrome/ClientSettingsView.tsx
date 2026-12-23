@@ -10,7 +10,7 @@ import { Keycap } from "../../components/Keycap";
 import { ScrollRootContext } from "../../components/Layout";
 import { MagpieSettingsSection } from "../../components/MagpieSettingsSection";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
-import { CloudMagpieSettingsSection, CloudMcpSettingsSection, CloudProvidersSettingsSection } from "../../components/settings/CloudSettingsSections";
+import { CloudMcpSettingsSection, CloudProvidersSettingsSection } from "../../components/settings/CloudSettingsSections";
 import { NodesSettingsSection } from "../../components/settings/NodesSettingsSection";
 import { ResponseLanguageSection } from "../../components/settings/ResponseLanguageSection";
 import { SessionDefaultsSection } from "../../components/settings/SessionDefaultsSection";
@@ -85,8 +85,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
-	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Fleet-wide synced gateway URL, API key, and per-node overrides", keywords: "magpie gateway api key vault sync override url", expandMagpieOverrides: true },
-	{ id: "cloud-magpie", section: "models", cloudOnly: true, title: "Cloud Magpie Gateway", description: "Origin-bound vault:magpie_cloud gateway for Cloud Conversations (zero node fallback)", keywords: "cloud magpie gateway api key vault origin conversations" },
+	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Unified gateway URL, API key for nodes and Cloud Conversations, and per-node overrides", keywords: "magpie cloud gateway api key vault sync override url conversations", expandMagpieOverrides: true },
 	{ id: "cloud-providers", section: "models", cloudOnly: true, title: "Direct Cloud Providers", description: "Origin-bound direct HTTPS providers stored in vault:cloud_providers", keywords: "cloud providers direct anthropic openai google https" },
 	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
 	{ id: "direct-providers", section: "models", title: "Direct providers (per-node)", description: "Optional local OAuth or API-key logins stored per machine", keywords: "anthropic openai google oauth direct provider login", expandDirectProviders: true },
@@ -944,10 +943,14 @@ export function ClientSettingsView({
 								) : activeSection === "models" ? (
 									<div className="space-y-8" data-client-settings-panel="models">
 										<SessionDefaultsSection providers={workspace?.providers} onFeedback={showFeedback} />
-										<MagpieSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} defaultOverridesOpen={magpieOverridesOpen} />
+										<MagpieSettingsSection
+											onSynced={workspace?.onRefreshAllModels}
+											onFeedback={showFeedback}
+											defaultOverridesOpen={magpieOverridesOpen}
+											cloudEnabled={cloudEnabled}
+										/>
 										{cloudEnabled && (
 											<>
-												<CloudMagpieSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />
 												<CloudProvidersSettingsSection onSynced={workspace?.onRefreshAllModels} onFeedback={showFeedback} />
 												<CloudMcpSettingsSection onFeedback={showFeedback} />
 											</>

@@ -1,6 +1,9 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { MagpieSettingsResponse } from "../src/lib/api";
+import { CLOUD_MODELS_KEY } from "../src/cloud/useCloudConversations";
+import { MagpieSettingsSection } from "../src/components/MagpieSettingsSection";
+import { ApiContext, type MagpieSettingsResponse, PikaApi } from "../src/lib/api";
 import { THEME_STORAGE_KEY } from "../src/lib/theme";
 import { ModelPickerPopover } from "../src/nodes/workspace/ModelPickerPopover";
 import { SettingsPage } from "../src/pages/Settings";
@@ -68,6 +71,82 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 		fireEvent.click(document.querySelector("[data-client-settings-nav='appearance']")!);
 		fireEvent.click(await screen.findByRole("radio", { name: "Dark" }));
 		expect([document.documentElement.dataset.theme, localStorage.getItem(THEME_STORAGE_KEY)]).toEqual(["dark", "dark"]);
+	});
+
+	it("shows unified Cloud readiness status, invalidates cloud models cache, and omits duplicate Cloud Magpie card", async () => {
+		let state: MagpieSettingsResponse = {
+			...emptySettings(0, []),
+			cloudReady: false,
+			cloudIssue: null,
+		};
+
+		const fetchImpl: typeof fetch = async (input, init) => {
+			const url = String(input);
+			if (url === "/api/health") {
+				return jsonResponse({ ok: true, features: ["nodes", "cloud_conversations"], cloudCapabilities: ["messages"] });
+			}
+			if (url === "/api/v1/nodes") return jsonResponse({ items: [] });
+			if (url.includes("/api/v1/settings/cloud-providers")) return jsonResponse({ vaultConfigured: true, revision: 0, updatedAt: null, providers: [] });
+			if (url.includes("/api/v1/settings/cloud-mcp")) return jsonResponse({ vaultConfigured: true, revision: 0, updatedAt: null, servers: [] });
+			if (url !== "/api/v1/settings/magpie") return jsonResponse({ projects: [], conflicts: [], candidates: [] });
+			if (init?.method === "PUT") {
+				const body = JSON.parse(String(init.body)) as { baseUrl?: string; apiKey?: string };
+				const nextUrl = body.baseUrl ?? state.baseUrl;
+				const nextHasKey = Boolean(body.apiKey) || state.hasApiKey;
+				const isPublicHttps = Boolean(nextUrl?.startsWith("https://"));
+				state = {
+					...state,
+					configured: Boolean(nextUrl || nextHasKey),
+					revision: state.revision + 1,
+					baseUrl: nextUrl ?? null,
+					hasApiKey: nextHasKey,
+					keyHint: body.apiKey ? `••••${body.apiKey.slice(-4)}` : state.keyHint,
+					cloudReady: isPublicHttps && nextHasKey,
+					cloudIssue: isPublicHttps ? (nextHasKey ? null : "An API key is required for Cloud Conversations.") : "Cloud URL must use https://.",
+					updatedAt: Date.now(),
+				};
+			} else if (init?.method === "DELETE") {
+				state = { ...emptySettings(state.revision + 1, []), cloudReady: false, cloudIssue: null };
+			}
+			return jsonResponse(state);
+		};
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+		const api = new PikaApi("/", fetchImpl);
+
+		render(
+			<ApiContext.Provider value={api}>
+				<QueryClientProvider client={qc}>
+					<MagpieSettingsSection cloudEnabled />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		const urlInput = (await screen.findByLabelText("Default Gateway URL")) as HTMLInputElement;
+		const keyInput = screen.getByLabelText("API Key") as HTMLInputElement;
+
+		// Local loopback URL -> Nodes only + Cloud hint
+		fireEvent.change(urlInput, { target: { value: "http://127.0.0.1:3425" } });
+		fireEvent.change(keyInput, { target: { value: "mgp_local_1234" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save & Sync" }));
+
+		await waitFor(() => expect(document.querySelector("[data-magpie-cloud-status='nodes-only']")).not.toBeNull());
+		expect(document.querySelector("[data-magpie-cloud-hint]")?.textContent).toContain("Cloud URL must use https://.");
+		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: CLOUD_MODELS_KEY });
+
+		// Switch to public HTTPS URL -> Cloud ready
+		fireEvent.change(urlInput, { target: { value: "https://magpie.example.dev" } });
+		fireEvent.click(screen.getByRole("button", { name: "Save & Sync" }));
+		await waitFor(() => expect(document.querySelector("[data-magpie-cloud-status='ready']")).not.toBeNull());
+		expect(document.querySelector("[data-magpie-cloud-hint]")).toBeNull();
+		expect(document.querySelector("[data-cloud-magpie-settings]")).toBeNull();
+
+		// Disconnect clears both and invalidates cloud models cache
+		invalidateSpy.mockClear();
+		fireEvent.click(screen.getByRole("button", { name: "Clear & Disconnect" }));
+		await waitFor(() => expect(urlInput.value).toBe(""));
+		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: CLOUD_MODELS_KEY });
 	});
 });
 

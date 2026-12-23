@@ -2,9 +2,12 @@ import { useForm, useSelector } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
+import { CLOUD_MODELS_KEY } from "../cloud/useCloudConversations";
 import { type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
+import { validateCloudHttpsOrigin } from "../lib/cloud";
 import { invalidateHealthCache } from "../lib/relay";
 import { Icon } from "./icons";
+import { CLOUD_MAGPIE_SETTINGS_KEY } from "./settings/CloudSettingsSections";
 import { Callout, cx, ErrorState, Pill, SkeletonLines } from "./ui";
 import { Button } from "./ui-shadcn/button";
 import { FormError, firstFieldError } from "./ui-shadcn/form-field";
@@ -112,15 +115,43 @@ function buildMagpieDraft(source: MagpieSettingsResponse | undefined): { values:
 }
 
 export interface MagpieSettingsSectionProps {
-	/** Optional callback invoked after saving/clearing Magpie settings so live node model pickers refresh. */
+	/** Optional callback invoked after saving/clearing Magpie settings so live node & cloud model pickers refresh. */
 	onSynced?: () => void;
 	/** Optional toast feedback callback. */
 	onFeedback?: (message: string) => void;
 	/** Pre-expand the per-node URL overrides disclosure (e.g., when jumping from Nodes › <node>). */
 	defaultOverridesOpen?: boolean;
+	/** Whether Cloud Conversations are enabled on this server (enables Cloud readiness indicators & copy). */
+	cloudEnabled?: boolean;
 }
 
-export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOpen = false }: MagpieSettingsSectionProps) {
+function resolveCloudStatus(data: MagpieSettingsResponse): { cloudReady: boolean; cloudIssue: string | null } {
+	if (typeof data.cloudReady === "boolean") {
+		return { cloudReady: data.cloudReady, cloudIssue: data.cloudIssue ?? null };
+	}
+	if (!data.configured) return { cloudReady: false, cloudIssue: null };
+	if (!data.vaultConfigured) {
+		return { cloudReady: false, cloudIssue: "PIKA_VAULT_KEY is not configured on the server." };
+	}
+	if (!data.baseUrl) {
+		return { cloudReady: false, cloudIssue: "Set a default public HTTPS Gateway URL to enable Cloud Conversations." };
+	}
+	const originCheck = validateCloudHttpsOrigin(data.baseUrl);
+	if (!originCheck.ok) {
+		return { cloudReady: false, cloudIssue: originCheck.error };
+	}
+	if (!data.hasApiKey) {
+		return { cloudReady: false, cloudIssue: "An API key is required for Cloud Conversations." };
+	}
+	return { cloudReady: true, cloudIssue: null };
+}
+
+export function MagpieSettingsSection({
+	onSynced,
+	onFeedback,
+	defaultOverridesOpen = false,
+	cloudEnabled = false,
+}: MagpieSettingsSectionProps) {
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const onSyncedRef = useRef(onSynced);
@@ -183,10 +214,13 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 			}
 			setFormError(null);
 			const onlineCount = (updated.nodes ?? []).filter((n) => n.online).length;
+			const { cloudReady: savedCloudReady } = resolveCloudStatus(updated);
 			const message =
 				onlineCount > 0
-					? `Saved revision #${updated.revision} — pushing to ${onlineCount} online ${onlineCount === 1 ? "node" : "nodes"}.`
-					: `Saved revision #${updated.revision} — will sync automatically when nodes connect.`;
+					? `Saved revision #${updated.revision} — pushing to ${onlineCount} online ${onlineCount === 1 ? "node" : "nodes"}${cloudEnabled && savedCloudReady ? " and Cloud Conversations" : ""}.`
+					: cloudEnabled && savedCloudReady
+						? `Saved revision #${updated.revision} — active for Cloud Conversations and will sync to nodes on connect.`
+						: `Saved revision #${updated.revision} — will sync automatically when nodes connect.`;
 			if (onFeedbackRef.current) {
 				setNotice(null);
 				onFeedbackRef.current(message);
@@ -194,6 +228,8 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 				setNotice(message);
 			}
 			void invalidateHealthCache(queryClient);
+			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_MAGPIE_SETTINGS_KEY });
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -208,7 +244,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 			queryClient.setQueryData(MAGPIE_SETTINGS_KEY, updated);
 			form.reset(nextDraft.values);
 			setFormError(null);
-			const message = `Cleared Magpie settings (revision #${updated.revision}). Nodes will remove cached Magpie credentials.`;
+			const message = `Cleared Magpie settings (revision #${updated.revision}). Nodes and Cloud Conversations will stop using Magpie.`;
 			if (onFeedbackRef.current) {
 				setNotice(null);
 				onFeedbackRef.current("Disconnected Magpie gateway");
@@ -216,6 +252,8 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 				setNotice(message);
 			}
 			void invalidateHealthCache(queryClient);
+			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_MAGPIE_SETTINGS_KEY });
 			schedulePostSyncRefresh();
 		},
 		onError: (cause: unknown) => {
@@ -317,6 +355,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 
 	const magpieNodes = data.nodes ?? [];
 	const onlineCount = magpieNodes.filter((n) => n.online).length;
+	const { cloudReady, cloudIssue } = resolveCloudStatus(data);
 
 	return (
 		<section aria-labelledby="magpie-settings-title" data-magpie-settings="">
@@ -336,6 +375,16 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 					) : (
 						<Pill tone="neutral">Not configured</Pill>
 					)}
+					{cloudEnabled &&
+						(cloudReady ? (
+							<Pill tone="green" title="Public HTTPS gateway + API key active for Cloud Conversations">
+								<span data-magpie-cloud-status="ready">Cloud ready</span>
+							</Pill>
+						) : data.configured && cloudIssue ? (
+							<Pill tone="yellow" title={cloudIssue}>
+								<span data-magpie-cloud-status="nodes-only">Nodes only</span>
+							</Pill>
+						) : null)}
 				</div>
 				<div className="flex items-center gap-2">
 					{data.configured && (
@@ -365,9 +414,27 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 			</div>
 
 			<p className="mt-1 text-[12px] text-muted">
-				Configure once for your fleet. API keys are encrypted at rest with AES-256-GCM and synced automatically to online, reconnecting, and
-				newly paired nodes.
+				{cloudEnabled
+					? "Configure once for both your nodes and Cloud Conversations. A public HTTPS URL with an API key powers Cloud Conversations automatically; API keys are encrypted at rest with AES-256-GCM."
+					: "Configure once for your fleet. API keys are encrypted at rest with AES-256-GCM and synced automatically to online, reconnecting, and newly paired nodes."}
 			</p>
+
+			{cloudEnabled && data.legacyCloudBaseUrl && !data.configured && (
+				<div className="mt-3" data-magpie-legacy-cloud-notice="">
+					<Callout tone="neutral" title="Legacy Cloud Magpie active">
+						<p className="text-[12px]">
+							Cloud Conversations currently uses <code className="code-chip">{data.legacyCloudBaseUrl}</code>. Save your gateway URL and API
+							key below to unify both nodes and Cloud Conversations.
+						</p>
+					</Callout>
+				</div>
+			)}
+
+			{cloudEnabled && data.configured && !cloudReady && cloudIssue && (
+				<p className="mt-2 text-[12px] text-muted" data-magpie-cloud-hint="">
+					Cloud Conversations require a public <code className="code-chip">https://</code> URL (port 443) and API key ({cloudIssue})
+				</p>
+			)}
 
 			{!data.vaultConfigured && (
 				<div className="mt-3">
@@ -635,7 +702,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 						)}
 						{!dirty && (
 							<Button type="submit" variant="outline" disabled={busy} data-magpie-save="">
-								{saveMutation.isPending ? "Encrypting & Syncing…" : "Save & Sync All Nodes"}
+								{saveMutation.isPending ? "Encrypting & Syncing…" : cloudEnabled ? "Save & Sync" : "Save & Sync All Nodes"}
 							</Button>
 						)}
 					</div>
@@ -657,7 +724,7 @@ export function MagpieSettingsSection({ onSynced, onFeedback, defaultOverridesOp
 							Discard
 						</Button>
 						<Button type="submit" form={formId} disabled={busy} data-magpie-save="">
-							{saveMutation.isPending ? "Encrypting & Syncing…" : "Save & Sync All Nodes"}
+							{saveMutation.isPending ? "Encrypting & Syncing…" : cloudEnabled ? "Save & Sync" : "Save & Sync All Nodes"}
 						</Button>
 					</div>
 				</div>

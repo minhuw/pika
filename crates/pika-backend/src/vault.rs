@@ -14,12 +14,14 @@
 //! - Only `Bearer pkn_`-authenticated nodes may fetch decrypted node Magpie credentials via
 //!   `GET /api/node-sync/v1/magpie` (over TLS, `Cache-Control: no-store`).
 //! - Tightly scoped Cloud Conversation internal plaintext exit (`RFC-010` §4.1.4 & §5):
-//!   decrypted `vault:magpie_cloud`, `vault:cloud_providers`, and `vault:cloud_mcp` credentials
-//!   exit `PikaDO` strictly to `EdgeWorker` (for direct `GET /api/v1/cloud/models`) and to
-//!   `ConversationDO` over the `PIKA_EDGE` Service Binding (`GET /__internal/cloud-conv/config`,
-//!   authenticated via dynamic UTF-8-length-prefixed `c2e` HMAC, `Cache-Control: no-store`),
-//!   scoped to the active conversation's provider/tools and never persisted into DO SQLite.
-//!   Cloud routes NEVER fall back to `vault:magpie`.
+//!   decrypted unified Magpie (`vault:magpie`, validated via `validate_cloud_https_origin`, with
+//!   N-1 fallback compatibility for legacy `vault:magpie_cloud`), `vault:cloud_providers`, and
+//!   `vault:cloud_mcp` credentials exit `PikaDO` strictly to `EdgeWorker` (for direct
+//!   `GET /api/v1/cloud/models`) and to `ConversationDO` over the `PIKA_EDGE` Service Binding
+//!   (`GET /__internal/cloud-conv/config`, authenticated via dynamic UTF-8-length-prefixed `c2e`
+//!   HMAC, `Cache-Control: no-store`), scoped to the active conversation's provider/tools and
+//!   never persisted into DO SQLite. Non-HTTPS or private/loopback `vault:magpie` URLs remain
+//!   strictly blocked from Cloud egress.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -393,12 +395,121 @@ fn online_node_ids(transport: &dyn WsTransport) -> HashSet<String> {
         .collect()
 }
 
+fn evaluate_magpie_cloud_status(
+    record: &MagpieVaultRecord,
+    legacy: Option<&MagpieCloudVaultRecord>,
+    vault_configured: bool,
+) -> (bool, Option<String>, Option<String>) {
+    if let Some(cloud_rec) = legacy
+        && let (Some(raw_url), Some(_)) = (
+            cloud_rec.base_url.as_deref(),
+            cloud_rec.encrypted_api_key.as_ref(),
+        )
+    {
+        if !vault_configured {
+            return (
+                false,
+                Some("PIKA_VAULT_KEY is not configured on the server.".to_owned()),
+                Some(raw_url.to_owned()),
+            );
+        }
+        return match validate_cloud_https_origin(raw_url) {
+            Ok(origin) => (true, None, Some(origin)),
+            Err(msg) => (false, Some(msg.to_owned()), Some(raw_url.to_owned())),
+        };
+    }
+
+    let has_any_node_config = !record.cleared
+        && (record.base_url.is_some()
+            || record.encrypted_api_key.is_some()
+            || !record.node_overrides.is_empty());
+    if !has_any_node_config {
+        return (false, None, None);
+    }
+    if !vault_configured {
+        return (
+            false,
+            Some("PIKA_VAULT_KEY is not configured on the server.".to_owned()),
+            None,
+        );
+    }
+    let Some(raw_url) = record.base_url.as_deref() else {
+        return (
+            false,
+            Some("Set a default public HTTPS Gateway URL to enable Cloud Conversations.".to_owned()),
+            None,
+        );
+    };
+    if let Err(msg) = validate_cloud_https_origin(raw_url) {
+        return (false, Some(msg.to_owned()), None);
+    }
+    if record.encrypted_api_key.is_none() {
+        return (
+            false,
+            Some("An API key is required for Cloud Conversations.".to_owned()),
+            None,
+        );
+    }
+    (true, None, None)
+}
+
+fn write_magpie_and_clear_legacy_cloud<M: Meta>(
+    meta: &M,
+    next: &MagpieVaultRecord,
+    now_ms: i64,
+) -> Result<(), VaultError> {
+    let legacy = load_magpie_cloud_record(meta)?;
+    let cleared_legacy = legacy.and_then(|prev| {
+        if prev.base_url.is_some() || prev.encrypted_api_key.is_some() {
+            Some(MagpieCloudVaultRecord {
+                version: 1,
+                revision: prev.revision.saturating_add(1),
+                base_url: None,
+                encrypted_api_key: None,
+                key_hint: None,
+                updated_at: now_ms,
+            })
+        } else {
+            None
+        }
+    });
+    let next_json = serde_json::to_string(next)
+        .map_err(|e| VaultError::new(500, "serialize_error", e.to_string()))?;
+    let legacy_json = cleared_legacy
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| VaultError::new(500, "serialize_error", e.to_string()))?;
+
+    meta.tx(|tx| {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+            &[
+                SqlVal::Text(MAGPIE_RECORD_KEY.to_owned()),
+                SqlVal::Text(next_json),
+            ],
+        )?;
+        if let Some(cleared) = legacy_json {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                &[
+                    SqlVal::Text(MAGPIE_CLOUD_RECORD_KEY.to_owned()),
+                    SqlVal::Text(cleared),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .map_err(|e| VaultError::new(500, "db_error", format!("write settings failed: {e}")))
+}
+
 pub fn get_magpie_settings_view<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
     worker_cfg: &WorkerConfig,
 ) -> Result<Value, VaultError> {
     let record = load_magpie_record(meta)?.unwrap_or_default();
+    let legacy_cloud = load_magpie_cloud_record(meta)?;
     let statuses = load_magpie_node_statuses(meta)?;
     let nodes = list_registered_nodes(meta)?;
     let online = online_node_ids(transport);
@@ -411,6 +522,8 @@ pub fn get_magpie_settings_view<M: Meta>(
         && (record.base_url.is_some()
             || record.encrypted_api_key.is_some()
             || !record.node_overrides.is_empty());
+    let (cloud_ready, cloud_issue, legacy_cloud_base_url) =
+        evaluate_magpie_cloud_status(&record, legacy_cloud.as_ref(), vault_configured);
 
     let mut node_views = Vec::with_capacity(nodes.len());
     for (node_id, name) in nodes {
@@ -435,6 +548,9 @@ pub fn get_magpie_settings_view<M: Meta>(
     Ok(json!({
         "vaultConfigured": vault_configured,
         "configured": configured,
+        "cloudReady": cloud_ready,
+        "cloudIssue": cloud_issue,
+        "legacyCloudBaseUrl": legacy_cloud_base_url,
         "revision": record.revision,
         "baseUrl": record.base_url,
         "hasApiKey": record.encrypted_api_key.is_some(),
@@ -549,7 +665,7 @@ pub fn put_magpie_settings<M: Meta, C: Clock + ?Sized>(
         node_overrides: next_overrides,
         updated_at: now,
     };
-    write_setting_json(meta, MAGPIE_RECORD_KEY, &next)?;
+    write_magpie_and_clear_legacy_cloud(meta, &next, now)?;
     let view = get_magpie_settings_view(meta, transport, worker_cfg)?;
     Ok((next, view))
 }
@@ -561,6 +677,7 @@ pub fn delete_magpie_settings<M: Meta, C: Clock + ?Sized>(
     worker_cfg: &WorkerConfig,
 ) -> Result<(MagpieVaultRecord, Value), VaultError> {
     let prev = load_magpie_record(meta)?.unwrap_or_default();
+    let now = clock.now_ms();
     let next = MagpieVaultRecord {
         version: 1,
         revision: prev.revision.saturating_add(1),
@@ -569,9 +686,9 @@ pub fn delete_magpie_settings<M: Meta, C: Clock + ?Sized>(
         encrypted_api_key: None,
         key_hint: None,
         node_overrides: BTreeMap::new(),
-        updated_at: clock.now_ms(),
+        updated_at: now,
     };
-    write_setting_json(meta, MAGPIE_RECORD_KEY, &next)?;
+    write_magpie_and_clear_legacy_cloud(meta, &next, now)?;
     let view = get_magpie_settings_view(meta, transport, worker_cfg)?;
     Ok((next, view))
 }
@@ -670,7 +787,7 @@ pub fn ack_node_magpie_sync<M: Meta, C: Clock + ?Sized>(
 }
 
 // ============================================================================
-// Origin-Bound Cloud Magpie (`vault:magpie_cloud`, ZERO fallback to `vault:magpie`)
+// Cloud Magpie Resolution (unified `vault:magpie` + legacy `vault:magpie_cloud` N-1 compat)
 // ============================================================================
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -760,10 +877,38 @@ pub fn get_magpie_cloud_settings_view<M: Meta>(
         .vault_key
         .as_deref()
         .is_some_and(|k| !k.trim().is_empty());
-    let configured = record.base_url.is_some() && record.encrypted_api_key.is_some();
+    if record.base_url.is_some() && record.encrypted_api_key.is_some() {
+        return Ok(json!({
+            "vaultConfigured": vault_configured,
+            "configured": true,
+            "revision": record.revision,
+            "baseUrl": record.base_url,
+            "hasApiKey": true,
+            "keyHint": record.key_hint,
+            "updatedAt": (record.updated_at > 0).then_some(record.updated_at),
+        }));
+    }
+    if let Some(unified) = load_magpie_record(meta)?
+        && !unified.cleared
+        && let (Some(raw_url), Some(_)) = (
+            unified.base_url.as_deref(),
+            unified.encrypted_api_key.as_ref(),
+        )
+        && let Ok(origin) = validate_cloud_https_origin(raw_url)
+    {
+        return Ok(json!({
+            "vaultConfigured": vault_configured,
+            "configured": true,
+            "revision": unified.revision,
+            "baseUrl": origin,
+            "hasApiKey": true,
+            "keyHint": unified.key_hint,
+            "updatedAt": (unified.updated_at > 0).then_some(unified.updated_at),
+        }));
+    }
     Ok(json!({
         "vaultConfigured": vault_configured,
-        "configured": configured,
+        "configured": false,
         "revision": record.revision,
         "baseUrl": record.base_url,
         "hasApiKey": record.encrypted_api_key.is_some(),
@@ -863,41 +1008,86 @@ pub fn delete_magpie_cloud_settings<M: Meta, C: Clock + ?Sized>(
     Ok((next, view))
 }
 
-/// Reads and decrypts `vault:magpie_cloud` for internal Cloud routes ONLY.
-/// ZERO fallback to `vault:magpie` (`400 magpie_cloud_unconfigured` if unset).
-/// Re-validates `baseUrl` via `validate_cloud_https_origin` on read!
+/// Resolves and decrypts Magpie Gateway credentials for internal Cloud routes.
+///
+/// Resolution order:
+/// 1. Legacy `vault:magpie_cloud` if explicitly populated (N-1 backward compatibility; cleared
+///    automatically whenever the unified `vault:magpie` setting is saved or cleared).
+/// 2. Unified `vault:magpie` (single Magpie Gateway shared by nodes and Cloud Conversations).
+///
+/// Strictly enforces `validate_cloud_https_origin` (public HTTPS port 443 only) and a non-empty
+/// encrypted API key before returning credentials for Cloud egress. Private/loopback or non-HTTPS
+/// `vault:magpie` URLs return `400 magpie_cloud_unconfigured` so SSRF protection holds and direct
+/// Cloud providers continue to work alongside local-only node gateways.
 pub fn resolve_magpie_cloud_credentials<M: Meta>(
     meta: &M,
     worker_cfg: &WorkerConfig,
     uid: &str,
 ) -> Result<MagpieCloudCredentials, VaultError> {
-    let Some(record) = load_magpie_cloud_record(meta)? else {
-        return Err(VaultError::new(
-            400,
-            "magpie_cloud_unconfigured",
-            "Cloud Magpie gateway is not configured.",
-        ));
-    };
-    let (Some(raw_url), Some(blob)) = (record.base_url.as_deref(), record.encrypted_api_key.as_ref())
-    else {
-        return Err(VaultError::new(
-            400,
-            "magpie_cloud_unconfigured",
-            "Cloud Magpie gateway is not configured.",
-        ));
-    };
-    let base_url = validate_cloud_https_origin(raw_url)
-        .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
-    let master = require_vault_master_key(worker_cfg)?;
-    let bytes = decrypt_secret(master, uid, MAGPIE_CLOUD_SCOPE, blob)?;
-    let api_key = String::from_utf8(bytes)
-        .map_err(|_| VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key"))?;
-    let api_key = validate_non_empty_api_key(&api_key)?.to_owned();
-    Ok(MagpieCloudCredentials {
-        base_url,
-        api_key,
-        revision: record.revision,
-    })
+    if let Some(legacy) = load_magpie_cloud_record(meta)?
+        && let (Some(raw_url), Some(blob)) = (
+            legacy.base_url.as_deref(),
+            legacy.encrypted_api_key.as_ref(),
+        )
+    {
+        let base_url = validate_cloud_https_origin(raw_url)
+            .map_err(|msg| VaultError::new(400, "invalid_base_url", msg))?;
+        let master = require_vault_master_key(worker_cfg)?;
+        let bytes = decrypt_secret(master, uid, MAGPIE_CLOUD_SCOPE, blob)?;
+        let api_key = String::from_utf8(bytes)
+            .map_err(|_| VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key"))?;
+        let api_key = validate_non_empty_api_key(&api_key)?.to_owned();
+        return Ok(MagpieCloudCredentials {
+            base_url,
+            api_key,
+            revision: legacy.revision,
+        });
+    }
+
+    if let Some(record) = load_magpie_record(meta)?
+        && !record.cleared
+    {
+        match (record.base_url.as_deref(), record.encrypted_api_key.as_ref()) {
+            (Some(raw_url), Some(blob)) => match validate_cloud_https_origin(raw_url) {
+                Ok(base_url) => {
+                    let master = require_vault_master_key(worker_cfg)?;
+                    let bytes = decrypt_secret(master, uid, MAGPIE_SCOPE, blob)?;
+                    let api_key = String::from_utf8(bytes).map_err(|_| {
+                        VaultError::new(500, "vault_decrypt_failed", "invalid UTF-8 key")
+                    })?;
+                    let api_key = validate_non_empty_api_key(&api_key)?.to_owned();
+                    return Ok(MagpieCloudCredentials {
+                        base_url,
+                        api_key,
+                        revision: record.revision,
+                    });
+                }
+                Err(msg) => {
+                    return Err(VaultError::new(
+                        400,
+                        "magpie_cloud_unconfigured",
+                        format!(
+                            "Magpie Gateway URL cannot be used from Cloud Conversations ({msg}). Configure a public HTTPS URL and API key in Settings → Models."
+                        ),
+                    ));
+                }
+            },
+            (Some(raw_url), None) if validate_cloud_https_origin(raw_url).is_ok() => {
+                return Err(VaultError::new(
+                    400,
+                    "magpie_cloud_unconfigured",
+                    "Magpie Gateway API key is required for Cloud Conversations. Add an API key in Settings → Models.",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Err(VaultError::new(
+        400,
+        "magpie_cloud_unconfigured",
+        "Magpie Gateway is not configured for Cloud Conversations. Set a public HTTPS URL and API key in Settings → Models.",
+    ))
 }
 
 // ============================================================================

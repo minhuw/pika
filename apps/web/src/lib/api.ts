@@ -176,6 +176,12 @@ export interface MagpieNodeSyncView {
 export interface MagpieSettingsResponse {
 	vaultConfigured: boolean;
 	configured: boolean;
+	/** True when this Magpie Gateway config can also power Cloud Conversations (public HTTPS origin + API key). */
+	cloudReady?: boolean;
+	/** Human-readable reason Cloud Conversations cannot use the current Magpie config (e.g. non-HTTPS/private URL or missing API key). */
+	cloudIssue?: string | null;
+	/** Present only when a legacy `vault:magpie_cloud` entry is still active before the user saves unified settings. */
+	legacyCloudBaseUrl?: string | null;
 	revision: number;
 	baseUrl: string | null;
 	hasApiKey: boolean;
