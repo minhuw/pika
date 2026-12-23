@@ -170,7 +170,7 @@ jobs:
           cache: pnpm
 
       - name: Install dependencies
-        run: pnpm --filter @pika/node... install --frozen-lockfile
+        run: pnpm --filter @pika/node... --filter @pika/web... install --frozen-lockfile
 
       - name: Check node-pty spawns a PTY
         run: node --experimental-strip-types --no-warnings=ExperimentalWarning packages/pika-node/scripts/preflight.ts

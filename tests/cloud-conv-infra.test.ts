@@ -18,6 +18,11 @@ const r2S3CasScript = path.join(repoRoot, "scripts", "lib", "r2-s3-cas.mjs");
 const MOCK_R2_ACCESS_KEY_ID = "mock-r2-access-key-id";
 const MOCK_R2_SECRET_ACCESS_KEY = "mock-r2-secret-access-key";
 
+// Strip ambient GITHUB_ACTIONS so offline --local-only unit tests behave identically on GitHub Actions
+// runners, while explicit GITHUB_ACTIONS: "true" assertions still exercise the CI guard.
+const cleanProcessEnv: NodeJS.ProcessEnv = { ...process.env };
+delete cleanProcessEnv.GITHUB_ACTIONS;
+
 function mockR2S3Env(endpoint: string, creds: { accessKeyId?: string; secretAccessKey?: string } = {}): Record<string, string> {
 	return {
 		PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: endpoint,
@@ -908,7 +913,7 @@ printf 'enable=%s enabled=%s accept=%s pause=%s drain=%s insecure=%s\\n' \\
 
 		const run = (extraEnv: Record<string, string>) =>
 			execFileSync(tfEdgeScript, ["--no-op", "--tf-bin", mockTf, "--tf-dir", tfDir, "plan"], {
-				env: { ...process.env, CI: "1", ...extraEnv },
+				env: { ...cleanProcessEnv, CI: "1", ...extraEnv },
 				encoding: "utf8",
 			}).trim();
 
@@ -996,7 +1001,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
 					WRANGLER_BIN: fixture.mockWranglerBin,
@@ -2022,7 +2027,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 
 		// 1. Unfrozen + remaining sealed/active/pending-purge rows -> MUST fail and enumerate ALL pages!
 		const blocked = await spawnAsync(deployEdgeScript, ["--no-op", "--check-decommission", "--verify-url", baseUrl], {
-			env: { ...process.env, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
+			env: { ...cleanProcessEnv, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
 		});
 		expect(blocked.status).not.toBe(0);
 		expect(blocked.stdout).toContain("conv_001,conv_002,conv_003");
@@ -2033,7 +2038,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 
 		// 2. Freeze via --freeze-cloud while draining finishes -> still blocks until 0 conversations & 0 pending purges.
 		const frozenStillDraining = await spawnAsync(deployEdgeScript, ["--no-op", "--freeze-cloud", "--verify-url", baseUrl], {
-			env: { ...process.env, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
+			env: { ...cleanProcessEnv, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
 		});
 		expect(frozenStillDraining.status).not.toBe(0);
 		expect(freezeGen).toBe(1);
@@ -2043,7 +2048,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		remainingConversations = [];
 		pendingPurges = 0;
 		const passed = await spawnAsync(deployEdgeScript, ["--no-op", "--check-decommission", "--verify-url", baseUrl], {
-			env: { ...process.env, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
+			env: { ...cleanProcessEnv, CI: "1", PIKA_OWNER_TOKEN: "pko_test_owner_token" },
 		});
 		expect(passed.status, passed.stdout + passed.stderr).toBe(0);
 		expect(passed.stdout).toContain("decommissioning audit PASSED");
@@ -2147,7 +2152,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		const runGlobal = (extraArgs: string[] = []) =>
 			spawnAsync(deployEdgeScript, ["--no-op", "--check-decommission", "--global", "--verify-url", baseUrl, ...extraArgs], {
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PIKA_OWNER_TOKEN: "pko_global_owner",
 					PIKA_CLOUD_CONV_SECRET: convSecret,
@@ -2338,7 +2343,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 	it("enforces DWELL_SEC >= 360 unless --unsafe-test-dwell is explicitly provided", () => {
 		const res = spawnSync(rotateScript, ["--no-op", "--edge-url", "http://127.0.0.1:1", "--dwell-sec", "10"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				CI: "1",
 				PIKA_CLOUD_CONV_SECRET_OLD: "old-secret-value-123456",
 				PIKA_CLOUD_CONV_SECRET_NEW: "new-secret-value-abcdef",
@@ -2378,7 +2383,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 					PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
@@ -2456,7 +2461,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
@@ -2481,7 +2486,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 
 		// Confirm deploy-edge.sh refuses concurrent deployment while the crashed rotation lock is held!
 		const blockedDeploy = await spawnAsync(deployEdgeScript, ["--no-op", "--skip-web-build", "--rotation-lock-file", lockPath], {
-			env: { ...process.env, CI: "1" },
+			env: { ...cleanProcessEnv, CI: "1" },
 		});
 		expect(blockedDeploy.status).not.toBe(0);
 		expect(blockedDeploy.stderr).toContain("active cloud-conv secret rotation lock");
@@ -2623,7 +2628,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -2701,7 +2706,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PATH: `${ciFixtureBlocked.binDir}:${process.env.PATH ?? ""}`,
 					WRANGLER_BIN: ciFixtureBlocked.mockWranglerBin,
@@ -2775,7 +2780,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PATH: `${ciFixtureUnblocked.binDir}:${process.env.PATH ?? ""}`,
 					WRANGLER_BIN: ciFixtureUnblocked.mockWranglerBin,
@@ -2897,7 +2902,7 @@ exit 1
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3069,7 +3074,7 @@ exit 1
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3264,7 +3269,7 @@ describe("RFC-010 R3 infra review regression suite (Items 1-8)", { timeout: 120_
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
 					WRANGLER_BIN: fixture.mockWranglerBin,
@@ -3449,7 +3454,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3544,7 +3549,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PIKA_CLOUD_DEPLOY_STATE_BUCKET: "",
 					PIKA_CLOUD_CONV_SECRET_OLD: "old-secret-missing-bucket-1",
@@ -3563,7 +3568,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			["--no-op", "--local-only", "--edge-url", baseUrl, "--dwell-sec", "0", "--unsafe-test-dwell"],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					GITHUB_ACTIONS: "true",
 					PIKA_CLOUD_CONV_SECRET_OLD: "old-secret-missing-bucket-1",
@@ -3677,7 +3682,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					],
 					{
 						env: {
-							...process.env,
+							...cleanProcessEnv,
 							CI: "1",
 							CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 							CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3787,7 +3792,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			["--no-op", "--force-release-ops-lock", "wrong-lease-id", "--state-bucket", "pika-objects"],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3804,7 +3809,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			["--no-op", "--force-release-deploy-lock", "live-deploy-lease", "--state-bucket", "pika-objects"],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3851,7 +3856,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			["--no-op", "--force-release-ops-lock", "expired-deploy-lease", "--state-bucket", "pika-objects"],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -3964,7 +3969,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -4067,7 +4072,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -4167,7 +4172,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -4252,7 +4257,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -4609,7 +4614,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PATH: `${fEdgeOnly.binDir}:${process.env.PATH ?? ""}`,
 					WRANGLER_BIN: fEdgeOnly.mockWranglerBin,
@@ -4661,7 +4666,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						PATH: `${fEdgeOnly.binDir}:${process.env.PATH ?? ""}`,
 						WRANGLER_BIN: fEdgeOnly.mockWranglerBin,
@@ -4784,7 +4789,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				],
 				{
 					env: {
-						...process.env,
+						...cleanProcessEnv,
 						CI: "1",
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
@@ -4884,7 +4889,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					PIKA_CLOUD_CONV_SECRET_OLD: newSec,
 					PIKA_CLOUD_CONV_SECRET_NEW: thirdSec,
@@ -4907,7 +4912,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		// 1. --preflight-r2-cas passes end-to-end against authentic SigV4 S3 endpoint and cleans up its probe key.
 		const preflightOk = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				CI: "1",
 				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 				...mockR2S3Env(baseUrl),
@@ -4956,7 +4961,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		});
 		const preflightBroken = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				CI: "1",
 				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 				...mockR2S3Env(brokenBase),
@@ -4969,7 +4974,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		// 3. Missing R2 S3 credentials fails closed even if CLOUDFLARE_API_TOKEN is set.
 		const missingCreds = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				CI: "1",
 				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 				CLOUDFLARE_API_TOKEN: "cf-test-token",
@@ -5000,7 +5005,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		});
 		const precRes = await spawnAsync(process.execPath, [r2S3CasScript, "preflight", "--bucket", "pika-objects"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: dedicatedBase,
 				PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID: "dedicated-ak",
 				PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY: "dedicated-sk",
@@ -5052,7 +5057,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			],
 			{
 				env: {
-					...process.env,
+					...cleanProcessEnv,
 					CI: "1",
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					...mockR2S3Env(baseUrl),
@@ -5075,7 +5080,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		});
 		const weakPreflight = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
 			env: {
-				...process.env,
+				...cleanProcessEnv,
 				CI: "1",
 				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 				...mockR2S3Env(weakBase),
