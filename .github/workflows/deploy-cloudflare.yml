@@ -70,6 +70,7 @@ on:
       - scripts/tf-edge.sh
       - scripts/deploy-edge.sh
       - scripts/rotate-cloud-conv-secret.sh
+      - scripts/lib/r2-s3-cas.mjs
       - workers/pika-edge/wrangler.toml.example
       - workers/pika-tail/**
       - workers/pika-conv/**
@@ -459,6 +460,9 @@ jobs:
           PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
           PIKA_CLOUD_CONV_SECRET_NEXT: ${{ secrets.PIKA_CLOUD_CONV_SECRET_NEXT }}
           PIKA_CLOUD_DEPLOY_STATE_BUCKET: ${{ vars.PIKA_CLOUD_DEPLOY_STATE_BUCKET }}
+          PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: ${{ vars.PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT }}
+          PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID: ${{ secrets.PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID }}
+          PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY: ${{ secrets.PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY }}
           PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}
           PIKA_CUSTOM_DOMAIN: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           SYNC_CLOUD_CONV_SECRET: ${{ inputs.sync_cloud_conv_secret }}

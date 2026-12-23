@@ -13,6 +13,126 @@ const tfDir = path.join(repoRoot, "deploy", "terraform");
 const tfEdgeScript = path.join(repoRoot, "scripts", "tf-edge.sh");
 const deployEdgeScript = path.join(repoRoot, "scripts", "deploy-edge.sh");
 const rotateScript = path.join(repoRoot, "scripts", "rotate-cloud-conv-secret.sh");
+const r2S3CasScript = path.join(repoRoot, "scripts", "lib", "r2-s3-cas.mjs");
+
+const MOCK_R2_ACCESS_KEY_ID = "mock-r2-access-key-id";
+const MOCK_R2_SECRET_ACCESS_KEY = "mock-r2-secret-access-key";
+
+function mockR2S3Env(endpoint: string, creds: { accessKeyId?: string; secretAccessKey?: string } = {}): Record<string, string> {
+	return {
+		PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: endpoint,
+		R2_S3_ENDPOINT: "",
+		PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID: "",
+		PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY: "",
+		R2_ACCESS_KEY_ID: "",
+		R2_SECRET_ACCESS_KEY: "",
+		AWS_ACCESS_KEY_ID: creds.accessKeyId ?? MOCK_R2_ACCESS_KEY_ID,
+		AWS_SECRET_ACCESS_KEY: creds.secretAccessKey ?? MOCK_R2_SECRET_ACCESS_KEY,
+	};
+}
+
+function hmacSha256Buf(key: string | Buffer, data: string): Buffer {
+	return crypto.createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+function signTestAwsV4S3Request(opts: {
+	method: string;
+	url: string;
+	body?: string;
+	extraHeaders?: Record<string, string>;
+	accessKeyId?: string;
+	secretAccessKey?: string;
+}): Record<string, string> {
+	const parsed = new URL(opts.url);
+	const payload = Buffer.from(opts.body ?? "", "utf8");
+	const payloadHash = crypto.createHash("sha256").update(payload).digest("hex");
+	const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, "");
+	const dateStamp = amzDate.slice(0, 8);
+	const ak = opts.accessKeyId ?? MOCK_R2_ACCESS_KEY_ID;
+	const sk = opts.secretAccessKey ?? MOCK_R2_SECRET_ACCESS_KEY;
+
+	const headerMap = new Map<string, string>();
+	headerMap.set("host", parsed.host);
+	headerMap.set("x-amz-content-sha256", payloadHash);
+	headerMap.set("x-amz-date", amzDate);
+	for (const [k, v] of Object.entries(opts.extraHeaders ?? {})) {
+		if (v) headerMap.set(k.toLowerCase(), v.trim().replace(/\s+/g, " "));
+	}
+	const sortedNames = [...headerMap.keys()].sort();
+	const canonicalHeaders = sortedNames.map((n) => `${n}:${headerMap.get(n)}\n`).join("");
+	const signedHeaders = sortedNames.join(";");
+	const canonicalReq = [opts.method.toUpperCase(), parsed.pathname, "", canonicalHeaders, signedHeaders, payloadHash].join("\n");
+	const scope = `${dateStamp}/auto/s3/aws4_request`;
+	const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, crypto.createHash("sha256").update(canonicalReq, "utf8").digest("hex")].join(
+		"\n",
+	);
+	const kSigning = hmacSha256Buf(hmacSha256Buf(hmacSha256Buf(hmacSha256Buf(`AWS4${sk}`, dateStamp), "auto"), "s3"), "aws4_request");
+	const sig = crypto.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+	const out: Record<string, string> = {};
+	for (const [k, v] of headerMap.entries()) {
+		if (k !== "host") out[k] = v;
+	}
+	out.authorization = `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`;
+	return out;
+}
+
+function verifyAwsV4S3Signature(
+	req: http.IncomingMessage,
+	pathname: string,
+	body: string,
+	expectedAccessKeyId: string,
+	expectedSecretAccessKey: string,
+): { ok: boolean; reason?: string } {
+	const auth = typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+	const match =
+		/^AWS4-HMAC-SHA256 Credential=([^/]+)\/(\d{8})\/([^/]+)\/([^/]+)\/aws4_request,\s*SignedHeaders=([^,]+),\s*Signature=([0-9a-f]{64})$/.exec(
+			auth,
+		);
+	if (!match) return { ok: false, reason: "missing or malformed AWS4-HMAC-SHA256 Authorization header" };
+	const [, accessKeyId, dateStamp, region, service, signedHeadersRaw, providedSig] = match;
+	if (accessKeyId !== expectedAccessKeyId) return { ok: false, reason: `unexpected accessKeyId '${accessKeyId}'` };
+	if (region !== "auto" || service !== "s3") return { ok: false, reason: `unexpected scope ${region}/${service}` };
+
+	const amzDate = typeof req.headers["x-amz-date"] === "string" ? req.headers["x-amz-date"].trim() : "";
+	if (!amzDate.startsWith(dateStamp!)) return { ok: false, reason: "x-amz-date mismatch with credential dateStamp" };
+
+	const actualPayloadHash = crypto.createHash("sha256").update(Buffer.from(body, "utf8")).digest("hex");
+	const providedPayloadHash = typeof req.headers["x-amz-content-sha256"] === "string" ? req.headers["x-amz-content-sha256"].trim() : "";
+	if (providedPayloadHash !== actualPayloadHash) return { ok: false, reason: "x-amz-content-sha256 payload digest mismatch" };
+
+	const signedNames = signedHeadersRaw!.split(";");
+	for (const required of ["host", "x-amz-content-sha256", "x-amz-date"]) {
+		if (!signedNames.includes(required)) return { ok: false, reason: `missing required signed header '${required}'` };
+	}
+
+	const canonicalHeaders = signedNames
+		.map((name) => {
+			const raw = req.headers[name];
+			const val = Array.isArray(raw) ? raw.join(",") : String(raw ?? "");
+			return `${name}:${val.trim().replace(/\s+/g, " ")}\n`;
+		})
+		.join("");
+
+	const method = (req.method ?? "GET").toUpperCase();
+	const canonicalReq = [method, pathname, "", canonicalHeaders, signedHeadersRaw!, actualPayloadHash].join("\n");
+	const scope = `${dateStamp}/${region}/${service}/aws4_request`;
+	const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, crypto.createHash("sha256").update(canonicalReq, "utf8").digest("hex")].join(
+		"\n",
+	);
+	const kSigning = hmacSha256Buf(
+		hmacSha256Buf(hmacSha256Buf(hmacSha256Buf(`AWS4${expectedSecretAccessKey}`, dateStamp!), region!), service!),
+		"aws4_request",
+	);
+	const expectedSig = crypto.createHmac("sha256", kSigning).update(stringToSign, "utf8").digest("hex");
+
+	const a = Buffer.from(providedSig!, "hex");
+	const b = Buffer.from(expectedSig, "hex");
+	if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+		return { ok: false, reason: "SigV4 HMAC signature mismatch" };
+	}
+	return { ok: true };
+}
 
 const tempDirs: string[] = [];
 const activeServers: http.Server[] = [];
@@ -68,6 +188,7 @@ async function startMockServer(
 afterEach(async () => {
 	while (activeServers.length > 0) {
 		const server = activeServers.pop()!;
+		server.closeAllConnections?.();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 	while (tempDirs.length > 0) {
@@ -404,19 +525,39 @@ function handleMockR2Request(
 	body: string,
 	store: Map<string, string>,
 	opts: {
-		accountId?: string;
 		bucket?: string;
+		accessKeyId?: string;
+		secretAccessKey?: string;
 		failMode?: (method: string, key: string, headers: http.IncomingHttpHeaders) => { status: number; body: unknown } | null;
 		requests?: MockR2RequestRecord[];
 	} = {},
 ): boolean {
-	const accountId = opts.accountId ?? "0123456789abcdef0123456789abcdef";
 	const bucket = opts.bucket ?? "pika-objects";
-	const prefix = `/accounts/${accountId}/r2/buckets/${bucket}/objects/`;
-	const url = req.url ?? "";
-	if (!url.startsWith(prefix)) return false;
+	const prefix = `/${bucket}/`;
+	const rawUrl = req.url ?? "";
+	const pathname = rawUrl.split("?")[0] ?? "";
+	if (!pathname.startsWith(prefix)) return false;
 
-	const key = url.slice(prefix.length);
+	const authCheck = verifyAwsV4S3Signature(
+		req,
+		pathname,
+		body,
+		opts.accessKeyId ?? MOCK_R2_ACCESS_KEY_ID,
+		opts.secretAccessKey ?? MOCK_R2_SECRET_ACCESS_KEY,
+	);
+	if (!authCheck.ok) {
+		res.writeHead(403, { "content-type": "application/xml" });
+		res.end(
+			`<?xml version="1.0" encoding="UTF-8"?><Error><Code>SignatureDoesNotMatch</Code><Message>${authCheck.reason ?? "Signature verification failed"}</Message></Error>`,
+		);
+		return true;
+	}
+
+	const key = pathname
+		.slice(prefix.length)
+		.split("/")
+		.map((seg) => decodeURIComponent(seg))
+		.join("/");
 	const method = (req.method ?? "GET").toUpperCase();
 	const ifNoneMatch = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"].trim() : undefined;
 	const ifMatch = typeof req.headers["if-match"] === "string" ? req.headers["if-match"].trim() : undefined;
@@ -424,8 +565,11 @@ function handleMockR2Request(
 
 	const injected = opts.failMode?.(method, key, req.headers) ?? null;
 	if (injected) {
-		res.writeHead(injected.status, { "content-type": "application/json" });
-		res.end(typeof injected.body === "string" ? injected.body : JSON.stringify(injected.body));
+		const serialized = typeof injected.body === "string" ? injected.body : JSON.stringify(injected.body);
+		res.writeHead(injected.status, {
+			"content-type": serialized.trimStart().startsWith("<") ? "application/xml" : "application/json",
+		});
+		res.end(serialized);
 		return true;
 	}
 
@@ -433,13 +577,15 @@ function handleMockR2Request(
 
 	if (method === "GET") {
 		if (!store.has(key)) {
-			res.writeHead(404, { "content-type": "application/json" });
-			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
+			res.writeHead(404, { "content-type": "application/xml" });
+			res.end(
+				'<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>',
+			);
 			return true;
 		}
 		const rawEtag = etagMap.get(key) ?? computeMockR2RawEtag(store.get(key)!);
 		etagMap.set(key, rawEtag);
-		// Cloudflare R2 REST GET returns double-quoted HTTP ETag header.
+		// Cloudflare R2 S3-compatible GET returns double-quoted HTTP ETag header.
 		res.writeHead(200, { "content-type": "application/json", etag: quoteMockR2Etag(rawEtag) });
 		res.end(store.get(key));
 		return true;
@@ -447,56 +593,43 @@ function handleMockR2Request(
 
 	if (method === "PUT") {
 		if (ifNoneMatch === "*" && store.has(key)) {
-			res.writeHead(412, { "content-type": "application/json" });
-			res.end(JSON.stringify({ success: false, errors: [{ code: 10040, message: "Precondition Failed (If-None-Match)" }] }));
+			res.writeHead(412, { "content-type": "application/xml" });
+			res.end(
+				'<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold (If-None-Match)</Message></Error>',
+			);
 			return true;
 		}
 		if (ifMatch !== undefined) {
 			const currentRawEtag = etagMap.get(key);
 			const currentQuotedEtag = currentRawEtag ? quoteMockR2Etag(currentRawEtag) : undefined;
 			if (!store.has(key) || !currentQuotedEtag || currentQuotedEtag !== ifMatch) {
-				res.writeHead(412, { "content-type": "application/json" });
+				res.writeHead(412, { "content-type": "application/xml" });
 				res.end(
-					JSON.stringify({
-						success: false,
-						errors: [
-							{ code: 10040, message: `Precondition Failed (If-Match expected=${ifMatch} actual=${currentQuotedEtag ?? "<missing>"})` },
-						],
-					}),
+					`<?xml version="1.0" encoding="UTF-8"?><Error><Code>PreconditionFailed</Code><Message>Precondition Failed (If-Match expected=${ifMatch} actual=${currentQuotedEtag ?? "missing"})</Message></Error>`,
 				);
 				return true;
 			}
 		}
 		setMockR2Object(store, key, body);
 		const newRawEtag = etagMap.get(key)!;
-		// Opus P0-1: Faithfully match Cloudflare R2 REST OpenAPI contract —
-		// NO ETag HTTP header on PUT, and UNQUOTED hex string in JSON result.etag!
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(JSON.stringify({ success: true, result: { key, etag: newRawEtag, size: Buffer.byteLength(body, "utf8") } }));
+		// Cloudflare R2 S3-compatible PutObject returns canonical double-quoted ETag HTTP header and empty body.
+		res.writeHead(200, { etag: quoteMockR2Etag(newRawEtag) });
+		res.end();
 		return true;
 	}
 
 	if (method === "DELETE") {
 		// Verifier P1 #1: Cloudflare R2 does NOT support conditional DELETE (If-Match / If-None-Match)!
 		if (ifMatch !== undefined || ifNoneMatch !== undefined) {
-			res.writeHead(400, { "content-type": "application/json" });
+			res.writeHead(400, { "content-type": "application/xml" });
 			res.end(
-				JSON.stringify({
-					success: false,
-					errors: [{ code: 10041, message: "Cloudflare R2 does not support conditional DELETE (If-Match/If-None-Match)" }],
-				}),
+				'<?xml version="1.0" encoding="UTF-8"?><Error><Code>InvalidRequest</Code><Message>Cloudflare R2 does not support conditional DELETE (If-Match/If-None-Match)</Message></Error>',
 			);
-			return true;
-		}
-		if (!store.has(key)) {
-			res.writeHead(404, { "content-type": "application/json" });
-			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
 			return true;
 		}
 		store.delete(key);
 		etagMap.delete(key);
-		res.writeHead(200, { "content-type": "application/json" });
-		res.end(JSON.stringify({ success: true }));
+		res.writeHead(204).end();
 		return true;
 	}
 
@@ -868,6 +1001,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 					PIKA_CLOUD_CONV_STATE_DIR: fixture.stateDir,
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					...mockR2S3Env(extraEnv.CLOUDFLARE_API_BASE_URL ?? "http://127.0.0.1:1"),
 					PIKA_VERIFY_ATTEMPTS: "2",
 					PIKA_VERIFY_INTERVAL_SEC: "0",
 					...extraEnv,
@@ -1713,10 +1847,15 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(hwPuts.length).toBe(2);
 		expect(hwPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
 
-		// Verify mock R2 server strictly rejects conditional DELETE (If-Match) with HTTP 400 (Cloudflare R2 does not support it).
-		const delRes = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/${opsLockKey}`, {
+		// Verify mock R2 S3 server strictly rejects conditional DELETE (If-Match) with HTTP 400 (Cloudflare R2 does not support it).
+		const delUrl = `${baseUrl}/pika-objects/${opsLockKey}`;
+		const delRes = await fetch(delUrl, {
 			method: "DELETE",
-			headers: { "if-match": '"any-etag"' },
+			headers: signTestAwsV4S3Request({
+				method: "DELETE",
+				url: delUrl,
+				extraHeaders: { "if-match": '"any-etag"' },
+			}),
 		});
 		expect(delRes.status).toBe(400);
 		expect(await delRes.text()).toContain("does not support conditional DELETE");
@@ -1753,9 +1892,21 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 	});
 
 	it.each([
-		{ label: "HTTP 500 R2 outage", status: 500, body: { success: false, errors: [{ code: 10001, message: "internal" }] } },
-		{ label: "HTTP 403 permission denied", status: 403, body: { success: false, errors: [{ code: 10000, message: "forbidden" }] } },
-		{ label: "HTTP 404 NoSuchBucket 10006", status: 404, body: { success: false, errors: [{ code: 10006, message: "bucket not found" }] } },
+		{
+			label: "HTTP 500 R2 outage",
+			status: 500,
+			body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>internal</Message></Error>',
+		},
+		{
+			label: "HTTP 403 permission denied",
+			status: 403,
+			body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>forbidden</Message></Error>',
+		},
+		{
+			label: "HTTP 404 NoSuchBucket",
+			status: 404,
+			body: '<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist.</Message></Error>',
+		},
 	])(
 		"P1-13: unreadable remote R2 state ($label) fails closed on conv deploy while --edge-only rollback still succeeds",
 		async ({ status, body }) => {
@@ -2475,6 +2626,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: baseUrl,
+						...mockR2S3Env(baseUrl),
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
 						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -2555,6 +2707,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 				},
 			},
 		);
@@ -2628,6 +2781,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 				},
 			},
 		);
@@ -2746,6 +2900,7 @@ exit 1
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: baseUrl,
+						...mockR2S3Env(baseUrl),
 						PIKA_CLOUD_DEPLOY_STATE_BUCKET: "",
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
@@ -2917,6 +3072,7 @@ exit 1
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: baseUrl,
+						...mockR2S3Env(baseUrl),
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
 						PIKA_ROTATE_POLL_ATTEMPTS: "2",
@@ -3009,6 +3165,10 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(deployYml).toContain("pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile");
 		expect(deployYml).toContain("- workers/pika-conv/**");
 		expect(deployYml).toContain("- scripts/rotate-cloud-conv-secret.sh");
+		expect(deployYml).toContain("- scripts/lib/r2-s3-cas.mjs");
+		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT:");
+		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID:");
+		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY:");
 
 		// Ensure all 3 Terraform steps wire all 5 TF_VAR_pika_cloud_conv_* variables.
 		expect(deployYml.match(/TF_VAR_pika_cloud_conv_enabled:/g)?.length).toBe(3);
@@ -3029,6 +3189,8 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(tfReadme).toContain("--stage1-manifest");
 		expect(tfReadme).toContain("--skip-telemetry-gate");
 		expect(tfReadme).toContain("deploy-lock.json");
+		expect(tfReadme).toContain("--preflight-r2-cas");
+		expect(tfReadme).toContain("scripts/lib/r2-s3-cas.mjs");
 
 		// release.yml checks
 		expect(releaseYml).toContain('"workers/pika-conv/package.json"');
@@ -3107,6 +3269,7 @@ describe("RFC-010 R3 infra review regression suite (Items 1-8)", { timeout: 120_
 					PIKA_CLOUD_CONV_STATE_DIR: fixture.stateDir,
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					...mockR2S3Env(extraEnv.CLOUDFLARE_API_BASE_URL ?? "http://127.0.0.1:1"),
 					PIKA_VERIFY_ATTEMPTS: "2",
 					PIKA_VERIFY_INTERVAL_SEC: "0",
 					...extraEnv,
@@ -3181,7 +3344,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		return { root, edgeDir, convDir, stateDir, mockWrangler, readCluster, writeCluster };
 	}
 
-	it("Item 1 (Opus P0-1): normalizes unquoted R2 PUT JSON result.etag (with no ETag header) against double-quoted GET ETag header in both deploy and rotate", async () => {
+	it("Item 1 (Opus P0-1 + live S3 CAS): uses AWS SigV4 R2 S3-compatible endpoint with canonical quoted ETag headers & atomic 412 CAS in both deploy and rotate", async () => {
 		const r2Store = new Map<string, string>();
 		const r2Requests: MockR2RequestRecord[] = [];
 		const oldSecret = "etag-old-secret-00000001";
@@ -3223,18 +3386,32 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			res.writeHead(404).end();
 		});
 
-		// Verify mock R2 itself strictly follows Cloudflare OpenAPI contract (no ETag header on PUT, unquoted result.etag; quoted ETag on GET).
-		const probePut = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/_probe.json`, {
+		// Verify mock R2 S3 server rejects unsigned requests (403 SignatureDoesNotMatch) and enforces S3 PutObject quoted ETag + 412 CAS!
+		const probeUrl = `${baseUrl}/pika-objects/_probe.json`;
+		const unsignedPut = await fetch(probeUrl, { method: "PUT", body: '{"probe":0}' });
+		expect(unsignedPut.status).toBe(403);
+		expect(await unsignedPut.text()).toContain("SignatureDoesNotMatch");
+
+		const probeBody = '{"probe":1}';
+		const probePut = await fetch(probeUrl, {
 			method: "PUT",
-			headers: { "content-type": "application/json" },
-			body: '{"probe":1}',
+			headers: signTestAwsV4S3Request({
+				method: "PUT",
+				url: probeUrl,
+				body: probeBody,
+				extraHeaders: { "content-type": "application/json", "if-none-match": "*" },
+			}),
+			body: probeBody,
 		});
 		expect(probePut.status).toBe(200);
-		expect(probePut.headers.get("etag")).toBeNull();
-		const putJson = (await probePut.json()) as { result: { etag: string } };
-		expect(putJson.result.etag).toMatch(/^[0-9a-f]+$/);
-		const probeGet = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/_probe.json`);
-		expect(probeGet.headers.get("etag")).toBe(`"${putJson.result.etag}"`);
+		const putEtag = probePut.headers.get("etag");
+		expect(putEtag).toMatch(/^"[0-9a-f]+"$/);
+		const probeGet = await fetch(probeUrl, {
+			method: "GET",
+			headers: signTestAwsV4S3Request({ method: "GET", url: probeUrl }),
+		});
+		expect(probeGet.status).toBe(200);
+		expect(probeGet.headers.get("etag")).toBe(putEtag);
 		r2Store.delete("_probe.json");
 		r2Requests.length = 0;
 
@@ -3275,6 +3452,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 					PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 					PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
 					PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -3502,6 +3680,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 							CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 							CLOUDFLARE_API_TOKEN: "cf-test-token",
 							CLOUDFLARE_API_BASE_URL: baseUrl,
+							...mockR2S3Env(baseUrl),
 							PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
 							PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
 							PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -3611,6 +3790,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 				},
 			},
 		);
@@ -3627,6 +3807,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 				},
 			},
 		);
@@ -3673,6 +3854,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 					CLOUDFLARE_API_TOKEN: "cf-test-token",
 					CLOUDFLARE_API_BASE_URL: baseUrl,
+					...mockR2S3Env(baseUrl),
 				},
 			},
 		);
@@ -3785,6 +3967,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: rotBase1,
+						...mockR2S3Env(rotBase1),
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
 						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -3887,6 +4070,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: delBase,
+						...mockR2S3Env(delBase),
 						PIKA_CLOUD_CONV_SECRET_OLD: "del-old-secret-11111",
 						PIKA_CLOUD_CONV_SECRET_NEW: "del-new-secret-22222",
 						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -3986,6 +4170,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: skipBase,
+						...mockR2S3Env(skipBase),
 						PIKA_CLOUD_CONV_SECRET_OLD: "skip-old-secret-1111",
 						PIKA_CLOUD_CONV_SECRET_NEW: "skip-new-secret-2222",
 						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -4070,6 +4255,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
 						CLOUDFLARE_API_TOKEN: "cf-test-token",
 						CLOUDFLARE_API_BASE_URL: baseUrl,
+						...mockR2S3Env(baseUrl),
 						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
 						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
 						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
@@ -4706,5 +4892,166 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		);
 		expect(livePass.status, livePass.stdout + livePass.stderr).toBe(0);
 		expect(livePass.stdout).toContain("telemetry gate passed (verified via live auth-status telemetry");
+	});
+
+	it("R2 S3-compatible CAS preflight (--preflight-r2-cas), credential precedence/fail-closed, and rotate expired-deploy-lock fail-closed", async () => {
+		const r2Store = new Map<string, string>();
+		const r2Reqs: MockR2RequestRecord[] = [];
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store, { requests: r2Reqs })) return;
+			res.writeHead(404).end();
+		});
+
+		// 1. --preflight-r2-cas passes end-to-end against authentic SigV4 S3 endpoint and cleans up its probe key.
+		const preflightOk = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
+			env: {
+				...process.env,
+				CI: "1",
+				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+				...mockR2S3Env(baseUrl),
+			},
+		});
+		expect(preflightOk.status, preflightOk.stdout + preflightOk.stderr).toBe(0);
+		expect(preflightOk.stdout).toContain('"ok": true');
+		expect(preflightOk.stdout).toContain('"status": "precondition_failed"');
+		expect(r2Store.size).toBe(0);
+		expect(r2Reqs.some((r) => r.method === "PUT" && r.ifNoneMatch === "*")).toBe(true);
+		expect(r2Reqs.some((r) => r.method === "PUT" && Boolean(r.ifMatch))).toBe(true);
+		expect(r2Reqs.some((r) => r.method === "DELETE")).toBe(true);
+
+		// 2. --preflight-r2-cas FAILS LOUDLY against a broken server that ignores If-None-Match: * (like Cloudflare v4 Admin REST API) and still deletes probe key.
+		const brokenStore = new Map<string, string>();
+		const { baseUrl: brokenBase } = await startMockServer((req, res, body) => {
+			const pathname = (req.url ?? "").split("?")[0] ?? "";
+			if (!pathname.startsWith("/pika-objects/")) {
+				res.writeHead(404).end();
+				return;
+			}
+			const key = pathname.slice("/pika-objects/".length);
+			if (req.method === "PUT") {
+				const etag = setMockR2Object(brokenStore, key, body);
+				res.writeHead(200, { etag });
+				res.end();
+				return;
+			}
+			if (req.method === "DELETE") {
+				brokenStore.delete(key);
+				res.writeHead(204).end();
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const preflightBroken = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
+			env: {
+				...process.env,
+				CI: "1",
+				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+				...mockR2S3Env(brokenBase),
+			},
+		});
+		expect(preflightBroken.status).not.toBe(0);
+		expect(preflightBroken.stderr).toContain("MUST return 412 precondition_failed");
+		expect(brokenStore.size).toBe(0);
+
+		// 3. Missing R2 S3 credentials fails closed even if CLOUDFLARE_API_TOKEN is set.
+		const missingCreds = await spawnAsync(deployEdgeScript, ["--no-op", "--preflight-r2-cas", "--state-bucket", "pika-objects"], {
+			env: {
+				...process.env,
+				CI: "1",
+				CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+				CLOUDFLARE_API_TOKEN: "cf-test-token",
+				PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: baseUrl,
+				PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID: "",
+				PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY: "",
+				R2_ACCESS_KEY_ID: "",
+				R2_SECRET_ACCESS_KEY: "",
+				AWS_ACCESS_KEY_ID: "",
+				AWS_SECRET_ACCESS_KEY: "",
+			},
+		});
+		expect(missingCreds.status).not.toBe(0);
+		expect(missingCreds.stderr).toContain("R2 S3 API credentials are required");
+
+		// 4. Dedicated PIKA_CLOUD_DEPLOY_R2_* credentials take precedence over R2_* and AWS_*.
+		const dedicatedStore = new Map<string, string>();
+		const { baseUrl: dedicatedBase } = await startMockServer((req, res, body) => {
+			if (
+				handleMockR2Request(req, res, body, dedicatedStore, {
+					accessKeyId: "dedicated-ak",
+					secretAccessKey: "dedicated-sk",
+				})
+			) {
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const precRes = await spawnAsync(process.execPath, [r2S3CasScript, "preflight", "--bucket", "pika-objects"], {
+			env: {
+				...process.env,
+				PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT: dedicatedBase,
+				PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID: "dedicated-ak",
+				PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY: "dedicated-sk",
+				R2_ACCESS_KEY_ID: "wrong-r2-ak",
+				R2_SECRET_ACCESS_KEY: "wrong-r2-sk",
+				AWS_ACCESS_KEY_ID: "wrong-aws-ak",
+				AWS_SECRET_ACCESS_KEY: "wrong-aws-sk",
+			},
+		});
+		expect(precRes.status, precRes.stdout + precRes.stderr).toBe(0);
+		expect(JSON.parse(precRes.stdout).ok).toBe(true);
+
+		// 5. rotate-cloud-conv-secret.sh also fails closed on expired deploy lock (no automatic TTL stealing).
+		const pastMs = Date.now() - 120_000;
+		setMockR2Object(
+			r2Store,
+			opsLockKey,
+			JSON.stringify({
+				version: 1,
+				state: "active",
+				op: "deploy",
+				leaseId: "expired-deploy-for-rot",
+				host: "dead-runner",
+				acquiredAt: new Date(pastMs - 2_700_000).toISOString(),
+				expiresAt: new Date(pastMs).toISOString(),
+				expiresAtMs: pastMs,
+			}),
+		);
+		const rotH = createR3RotationHarness("rot-exp-old-111111");
+		const rotBlocked = await spawnAsync(
+			rotateScript,
+			[
+				"--no-op",
+				"--edge-url",
+				baseUrl,
+				"--edge-dir",
+				rotH.edgeDir,
+				"--conv-dir",
+				rotH.convDir,
+				"--wrangler-bin",
+				rotH.mockWrangler,
+				"--state-dir",
+				rotH.stateDir,
+				"--state-bucket",
+				"pika-objects",
+				"--dwell-sec",
+				"0",
+				"--unsafe-test-dwell",
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					...mockR2S3Env(baseUrl),
+					PIKA_CLOUD_CONV_SECRET_OLD: "rot-exp-old-111111",
+					PIKA_CLOUD_CONV_SECRET_NEW: "rot-exp-new-222222",
+					PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+				},
+			},
+		);
+		expect(rotBlocked.status).not.toBe(0);
+		expect(rotBlocked.stderr).toContain("Automatic TTL takeover is disabled");
+		expect(rotBlocked.stderr).toContain("--force-release-ops-lock expired-deploy-for-rot");
+		expect(rotH.readCluster().calls).toEqual([]);
 	});
 });

@@ -13,6 +13,7 @@ tail_worker_dir="$repo_root/workers/pika-tail"
 conv_worker_dir="$repo_root/workers/pika-conv"
 web_dist_dir="$repo_root/apps/web/dist"
 with_secrets_bin="$script_dir/with-secrets.sh"
+r2_s3_helper="$script_dir/lib/r2-s3-cas.mjs"
 
 cloud_conv_state_dir="${PIKA_CLOUD_CONV_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pika/cloud-conv}"
 rotation_lock_file="${PIKA_CLOUD_CONV_ROTATION_LOCK_FILE:-$cloud_conv_state_dir/rotation.lock}"
@@ -43,6 +44,7 @@ owner_token="${PIKA_OWNER_TOKEN:-}"
 decomm_cookie="${PIKA_DECOMMISSION_COOKIE:-}"
 decomm_tokens_json="${PIKA_DECOMMISSION_TOKENS_JSON:-}"
 force_release_ops_lock=""
+preflight_r2_cas=0
 
 sync_only=0
 skip_web_build=0
@@ -83,8 +85,8 @@ and deploys the Cloudflare Worker DAG with Wrangler:
        failing closed before any remote mutation if missing or unreadable (unless
        explicit `--local-only` is passed for isolated offline simulation).
      - Acquires the single shared atomic R2 ops mutex (`_pika-ops/cloud-conv/cloud-conv-ops-lock.json`,
-       shared by BOTH deploy and secret rotation; supports TTL expiry takeover for stale
-       deploy leases and explicit `--force-release-ops-lock <leaseId>`, plus backward-compat
+       shared by BOTH deploy and secret rotation; fails closed on expired deploy leases and requires
+       explicit `--force-release-ops-lock <leaseId>`, plus backward-compat
        read checks on legacy `deploy-lock.json` / `rotation-lock.json`) BEFORE any remote
        Worker or secret mutation.
      - Records `pendingVersion` intent (`If-None-Match` / `If-Match`) in
@@ -146,6 +148,8 @@ Options:
   --force-release-ops-lock <leaseId>
                                Explicitly release an active remote R2 ops lock matching <leaseId> via If-Match tombstone
                                (alias: --force-release-deploy-lock <leaseId>)
+  --preflight-r2-cas           Verify live R2 S3 conditional-PUT atomicity (If-None-Match: * and stale If-Match -> 412)
+                               against --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET and clean up its probe key
   --local-only                 Isolated offline simulation only (refused in GitHub Actions CI): bypass shared remote R2 locks/high-water
   --allow-conv-downgrade       Override forward-only @earendil-works/pi-durable downgrade guard (ONLY if zero DOs opened on newer version)
   --check-decommission         Audit live tenant freeze & full-pagination `?order=id&includeSealed=true` emptiness (P1-10)
@@ -164,11 +168,15 @@ Options:
 Environment:
   TF_BIN                              Fallback Terraform/OpenTofu binary when --tf-bin is omitted
   WRANGLER_BIN                        Wrangler binary name or path (default: wrangler)
-  CLOUDFLARE_API_TOKEN                Cloudflare API token used by REST API probe & wrangler deploy
-  CLOUDFLARE_ACCOUNT_ID               Cloudflare Account ID (required for direct REST API probe when enable_cloud_conv=true)
-  CLOUDFLARE_API_BASE_URL             Override Cloudflare API base URL (default: https://api.cloudflare.com/client/v4)
-  R2_ACCESS_KEY_ID                    R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID if unset)
-  R2_SECRET_ACCESS_KEY                R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
+  CLOUDFLARE_API_TOKEN                Cloudflare API token used by Workers REST API probe & wrangler deploy
+  CLOUDFLARE_ACCOUNT_ID               Cloudflare Account ID (used for Workers REST API probe & default R2 S3 endpoint)
+  CLOUDFLARE_API_BASE_URL             Override Cloudflare REST API base URL (default: https://api.cloudflare.com/client/v4)
+  PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT    Optional override for R2 S3-compatible endpoint (default: https://<ACCOUNT_ID>.r2.cloudflarestorage.com)
+  PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID  R2 S3 access key ID for atomic conditional-PUT ops state (falls back to R2_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)
+  PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY
+                                      R2 S3 secret access key for atomic conditional-PUT ops state (falls back to R2_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)
+  R2_ACCESS_KEY_ID                    R2 S3 access key ID (mapped to AWS_ACCESS_KEY_ID if unset; reused by R2 S3 ops state)
+  R2_SECRET_ACCESS_KEY                R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset; reused by R2 S3 ops state)
   PIKA_EDGE_URL                       Explicit Edge base URL for live verification
   PIKA_CUSTOM_DOMAIN                  Optional custom domain hostname for live verification
   PIKA_CLOUD_CONV_ENABLED             When set, must match rendered wrangler.toml (and enable_cloud_conv when truthy)
@@ -176,7 +184,7 @@ Environment:
   PIKA_CLOUD_CONV_DRAIN_MODE          When set, must match rendered wrangler.toml (fails closed on drift)
   PIKA_CLOUD_CONV_PAUSE_EXEC          When set, must match rendered wrangler.toml (fails closed on drift)
   PIKA_CLOUD_CONV_INSECURE            When set, must match rendered wrangler.toml (fails closed on drift)
-  PIKA_CLOUD_OPS_LOCK_TTL_SEC         Shared R2 ops lock TTL in seconds for expired deploy-lease takeover (default: 2700 / 45m)
+  PIKA_CLOUD_OPS_LOCK_TTL_SEC         Advisory TTL in seconds recorded on shared R2 deploy leases (default: 2700 / 45m; auto-takeover disabled)
   PIKA_STAGE1_MANIFEST                Optional path to pinned Stage 1 artifact manifest JSON
   PIKA_CLOUD_CONV_SECRET              PRIMARY shared HMAC secret (for --sync-cloud-conv-secret & auth-status verification)
   PIKA_CLOUD_CONV_SECRET_NEXT         Optional NEXT shared HMAC secret (for auth-status fallback verification)
@@ -415,6 +423,10 @@ while (( $# > 0 )); do
       ;;
     --allow-edge-only-writes)
       allow_edge_only_writes=1
+      shift
+      ;;
+    --preflight-r2-cas)
+      preflight_r2_cas=1
       shift
       ;;
     --local-only)
@@ -1057,7 +1069,7 @@ if (( check_decommission == 1 )); then
 fi
 
 # Refuse deployment or secret sync if an active local cloud-conv secret rotation lock exists (RFC-010 §4.2.6).
-if [[ -z "$force_release_ops_lock" ]] && (( sync_only == 0 || sync_cloud_conv_secret == 1 )) && [[ -e "$rotation_lock_file" ]]; then
+if [[ -z "$force_release_ops_lock" ]] && (( preflight_r2_cas == 0 )) && (( sync_only == 0 || sync_cloud_conv_secret == 1 )) && [[ -e "$rotation_lock_file" ]]; then
   lock_summary="$(tr '\n' ' ' < "$rotation_lock_file" 2>/dev/null | head -c 256 || true)"
   die "refusing deployment: active cloud-conv secret rotation lock exists at $rotation_lock_file (${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh' before deploying."
 fi
@@ -1100,14 +1112,14 @@ if (( sync_cloud_conv_secret == 1 )); then
   fi
 fi
 
-# Auto-detect terraform or tofu unless explicitly specified (not required if --force-release-ops-lock has --state-bucket).
-if [[ -z "$force_release_ops_lock" || -z "$state_bucket" ]]; then
+# Auto-detect terraform or tofu unless explicitly specified (not required if --force-release-ops-lock / --preflight-r2-cas has --state-bucket).
+if [[ ( -z "$force_release_ops_lock" && "$preflight_r2_cas" == "0" ) || -z "$state_bucket" ]]; then
   if [[ -z "$tf_bin" ]]; then
     if command -v terraform >/dev/null 2>&1; then
       tf_bin="terraform"
     elif command -v tofu >/dev/null 2>&1; then
       tf_bin="tofu"
-    elif [[ -z "$force_release_ops_lock" ]]; then
+    elif [[ -z "$force_release_ops_lock" && "$preflight_r2_cas" == "0" ]]; then
       die "neither 'terraform' nor 'tofu' found in PATH (install Terraform >= 1.10 or pass --tf-bin)"
     fi
   else
@@ -1115,7 +1127,7 @@ if [[ -z "$force_release_ops_lock" || -z "$state_bucket" ]]; then
   fi
 fi
 
-if [[ -z "$force_release_ops_lock" ]]; then
+if [[ -z "$force_release_ops_lock" && "$preflight_r2_cas" == "0" ]]; then
   [[ -d "$tf_dir" ]] || die "Terraform directory not found: $tf_dir"
   [[ -d "$worker_dir" ]] || die "Worker directory not found: $worker_dir"
 
@@ -1140,7 +1152,6 @@ bootstrap_toml=""
 nowrite_toml=""
 probe_body_tmp=""
 r2_tmp_file=""
-r2_hdr_tmp=""
 deploy_lease_id=""
 deploy_lock_held=0
 deploy_lock_etag=""
@@ -1149,7 +1160,7 @@ cleanup() {
     release_remote_ops_lock "$state_bucket" 0 || true
   fi
   local f
-  for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$nowrite_toml" "$probe_body_tmp" "$r2_tmp_file" "$r2_hdr_tmp"; do
+  for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$nowrite_toml" "$probe_body_tmp" "$r2_tmp_file"; do
     if [[ -n "$f" && -f "$f" ]]; then
       rm -f "$f"
     fi
@@ -1542,17 +1553,26 @@ probe_cloudflare_worker_exists() {
   esac
 }
 
-# Helper: validate shared R2 state bucket name & Cloudflare API credentials (fail closed).
+# Helper: validate shared R2 state bucket name & R2 S3-compatible API credentials (fail closed).
+# Uses R2 S3-compatible endpoint (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`) via AWS SigV4
+# because Cloudflare's v4 Admin REST API silently ignores `If-None-Match` and `If-Match` headers.
 r2_state_validate_bucket_and_creds() {
   local bucket="$1"
   [[ -n "$bucket" ]] || die "shared R2 deploy state bucket name is empty"
   if [[ ! "$bucket" =~ ^[a-zA-Z0-9._-]+$ ]] || [[ "$bucket" == *".."* ]]; then
     die "invalid R2 deploy state bucket name: '${bucket}'"
   fi
-  [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ]] || die "CLOUDFLARE_ACCOUNT_ID is required to access shared remote R2 state bucket '${bucket}'"
-  [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]] || die "CLOUDFLARE_API_TOKEN is required to access shared remote R2 state bucket '${bucket}'"
-  command -v curl >/dev/null 2>&1 || die "'curl' not found in PATH (required for shared remote R2 state access)"
-  command -v node >/dev/null 2>&1 || die "'node' not found in PATH (required for shared remote R2 state access)"
+  command -v node >/dev/null 2>&1 || die "'node' not found in PATH (required for shared remote R2 S3 state access)"
+  [[ -f "$r2_s3_helper" ]] || die "R2 S3 CAS helper not found: '${r2_s3_helper}'"
+  local r2_s3_endpoint="${PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT:-${R2_S3_ENDPOINT:-}}"
+  if [[ -z "$r2_s3_endpoint" && -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+    die "CLOUDFLARE_ACCOUNT_ID (or PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT / R2_S3_ENDPOINT) is required to access shared remote R2 S3 state bucket '${bucket}'"
+  fi
+  local r2_ak="${PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID:-${R2_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}}"
+  local r2_sk="${PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY:-${R2_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}}"
+  if [[ -z "$r2_ak" || -z "$r2_sk" ]]; then
+    die "R2 S3 API credentials are required to access shared remote R2 state bucket '${bucket}' (set PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID/PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY, R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY, or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
+  fi
 }
 
 # Helper: normalize ETag header value into quoted HTTP If-Match syntax ("<etag>") in pure bash.
@@ -1572,24 +1592,7 @@ format_etag_for_if_match() {
   fi
 }
 
-# Helper: extract ETag header value from curl -D headers file in pure bash.
-extract_etag_from_headers() {
-  local hdr_file="$1"
-  local line="" etag=""
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    case "$line" in
-      [Ee][Tt][Aa][Gg]:*)
-        etag="${line#*:}"
-        etag="${etag#"${etag%%[![:space:]]*}"}"
-        etag="${etag%"${etag##*[![:space:]]}"}"
-        ;;
-    esac
-  done < "$hdr_file"
-  printf '%s' "$etag"
-}
-
-# Helper: GET an object from shared remote Cloudflare R2 bucket via direct REST API.
+# Helper: GET an object from shared remote Cloudflare R2 bucket via S3-compatible SigV4 endpoint.
 # Sets globals: R2_OBJ_STATUS ("found" | "missing" | "error"), R2_OBJ_BODY, R2_OBJ_ETAG, R2_OBJ_ERR.
 # Always returns 0 so callers inspect R2_OBJ_STATUS cleanly under `set -euo pipefail`.
 R2_OBJ_STATUS=""
@@ -1604,90 +1607,58 @@ r2_state_get_object() {
   R2_OBJ_ETAG=""
   R2_OBJ_ERR=""
 
-  if [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" || -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-    R2_OBJ_ERR="missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN"
+  local r2_s3_endpoint="${PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT:-${R2_S3_ENDPOINT:-}}"
+  local r2_ak="${PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID:-${R2_ACCESS_KEY_ID:-${AWS_ACCESS_KEY_ID:-}}}"
+  local r2_sk="${PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY:-${R2_SECRET_ACCESS_KEY:-${AWS_SECRET_ACCESS_KEY:-}}}"
+  if [[ -z "$r2_s3_endpoint" && -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+    R2_OBJ_ERR="missing CLOUDFLARE_ACCOUNT_ID or PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT"
+    return 0
+  fi
+  if [[ -z "$r2_ak" || -z "$r2_sk" ]]; then
+    R2_OBJ_ERR="missing R2 S3 API credentials (PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID / R2_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)"
+    return 0
+  fi
+  if [[ ! -f "$r2_s3_helper" ]]; then
+    R2_OBJ_ERR="missing R2 S3 CAS helper '${r2_s3_helper}'"
     return 0
   fi
 
-  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
   r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-r2-get.XXXXXX")"
-  r2_hdr_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-r2-hdr.XXXXXX")"
-
-  local http_code=""
-  local curl_rc=0
-  http_code="$(
-    printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN" \
-      | curl -sS --max-time 30 -K - -D "$r2_hdr_tmp" -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
-  )" || curl_rc=$?
-
-  if (( curl_rc != 0 )); then
-    rm -f "$r2_tmp_file" "$r2_hdr_tmp"
+  chmod 600 "$r2_tmp_file"
+  local helper_out=""
+  local helper_rc=0
+  helper_out="$(node "$r2_s3_helper" get --bucket "$bucket" --key "$key" --out "$r2_tmp_file" --format lines 2>&1)" || helper_rc=$?
+  if (( helper_rc != 0 )); then
+    rm -f "$r2_tmp_file"
     r2_tmp_file=""
-    r2_hdr_tmp=""
-    R2_OBJ_ERR="network failure reading R2 object '${bucket}/${key}' (curl exit ${curl_rc})"
+    R2_OBJ_ERR="R2 S3 GET helper failed (exit ${helper_rc}): ${helper_out:0:200}"
     return 0
   fi
 
-  local verdict=""
-  verdict="$(
-    HTTP_CODE="$http_code" BODY_FILE="$r2_tmp_file" node --input-type=module -e '
-      import fs from "node:fs";
-      const code = Number(process.env.HTTP_CODE);
-      const body = fs.readFileSync(process.env.BODY_FILE, "utf8");
-      const trimmed = body.trim();
-      let parsed = null;
-      if (trimmed.startsWith("{")) {
-        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
-      }
-      const isNoSuchKey = (obj) =>
-        Boolean(
-          obj &&
-            obj.success === false &&
-            Array.isArray(obj.errors) &&
-            obj.errors.some((e) => Number(e?.code) === 10007),
-        );
-      if (code === 200) {
-        if (parsed && parsed.success === false && Array.isArray(parsed.errors)) {
-          if (isNoSuchKey(parsed)) {
-            process.stdout.write("missing");
-          } else {
-            process.stdout.write(`error:HTTP 200 with success=false (${JSON.stringify(parsed.errors)})`);
-          }
-        } else {
-          process.stdout.write("found");
-        }
-        process.exit(0);
-      }
-      if (code === 404) {
-        if (isNoSuchKey(parsed)) {
-          process.stdout.write("missing");
-        } else {
-          process.stdout.write(`error:HTTP 404 without R2 NoSuchKey code 10007 (body=${trimmed.slice(0, 200)})`);
-        }
-        process.exit(0);
-      }
-      process.stdout.write(`error:HTTP ${code} (body=${trimmed.slice(0, 200)})`);
-    '
-  )"
+  local st="" et="" er=""
+  {
+    IFS= read -r st || true
+    IFS= read -r et || true
+    IFS= read -r er || true
+  } <<< "$helper_out"
 
-  if [[ "$verdict" == "found" ]]; then
+  if [[ "$st" == "found" ]]; then
     R2_OBJ_STATUS="found"
     R2_OBJ_BODY="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-    R2_OBJ_ETAG="$(format_etag_for_if_match "$(extract_etag_from_headers "$r2_hdr_tmp")")"
-  elif [[ "$verdict" == "missing" ]]; then
+    R2_OBJ_ETAG="$(format_etag_for_if_match "$et")"
+  elif [[ "$st" == "missing" ]]; then
     R2_OBJ_STATUS="missing"
   else
     R2_OBJ_STATUS="error"
-    R2_OBJ_ERR="${verdict#error:}"
+    R2_OBJ_ERR="${er:-unknown R2 S3 GET error}"
   fi
 
-  rm -f "$r2_tmp_file" "$r2_hdr_tmp"
+  rm -f "$r2_tmp_file"
   r2_tmp_file=""
-  r2_hdr_tmp=""
   return 0
 }
 
-# Helper: conditional PUT a JSON object into shared remote Cloudflare R2 bucket via direct REST API.
+# Helper: conditional PUT a JSON object into shared remote Cloudflare R2 bucket via S3-compatible SigV4 endpoint.
 # cond_mode: "create" (sends If-None-Match: *) | "match" (sends If-Match: "<etag>").
 # Sets globals: R2_PUT_STATUS ("ok" | "precondition_failed" | "error"), R2_PUT_ETAG, R2_PUT_ERR.
 R2_PUT_STATUS=""
@@ -1705,85 +1676,53 @@ r2_state_put_object_conditional() {
   R2_PUT_ERR=""
 
   r2_state_validate_bucket_and_creds "$bucket"
-  local cond_header_args=()
-  if [[ "$cond_mode" == "create" ]]; then
-    cond_header_args=(-H "If-None-Match: *")
-  elif [[ "$cond_mode" == "match" ]]; then
-    local norm_etag
+  local norm_etag=""
+  if [[ "$cond_mode" == "match" ]]; then
     norm_etag="$(format_etag_for_if_match "$cond_etag")"
     if [[ -z "$norm_etag" ]]; then
       R2_PUT_ERR="missing ETag for conditional If-Match PUT on '${bucket}/${key}'"
       return 0
     fi
-    cond_header_args=(-H "If-Match: ${norm_etag}")
-  else
+  elif [[ "$cond_mode" != "create" ]]; then
     R2_PUT_ERR="invalid conditional mode '${cond_mode}'"
     return 0
   fi
 
-  local obj_url="${cf_api_base}/accounts/${CLOUDFLARE_ACCOUNT_ID}/r2/buckets/${bucket}/objects/${key}"
   local payload_tmp
   payload_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-r2-put-payload.XXXXXX")"
   chmod 600 "$payload_tmp"
   printf '%s\n' "$json_body" > "$payload_tmp"
 
-  r2_tmp_file="$(mktemp "${TMPDIR:-/tmp}/pika-r2-put-resp.XXXXXX")"
-  r2_hdr_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-r2-put-hdr.XXXXXX")"
-  local http_code=""
-  local curl_rc=0
-  http_code="$(
-    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CLOUDFLARE_API_TOKEN" \
-      | curl -sS --max-time 30 -K - "${cond_header_args[@]}" -D "$r2_hdr_tmp" -X PUT --data-binary "@${payload_tmp}" -o "$r2_tmp_file" -w '%{http_code}' "$obj_url"
-  )" || curl_rc=$?
+  local helper_out=""
+  local helper_rc=0
+  if [[ "$cond_mode" == "match" ]]; then
+    helper_out="$(node "$r2_s3_helper" put-conditional --bucket "$bucket" --key "$key" --in "$payload_tmp" --mode match --etag "$norm_etag" --format lines 2>&1)" || helper_rc=$?
+  else
+    helper_out="$(node "$r2_s3_helper" put-conditional --bucket "$bucket" --key "$key" --in "$payload_tmp" --mode create --format lines 2>&1)" || helper_rc=$?
+  fi
   rm -f "$payload_tmp"
 
-  local resp_body=""
-  resp_body="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-  local hdr_etag=""
-  hdr_etag="$(extract_etag_from_headers "$r2_hdr_tmp")"
-  rm -f "$r2_tmp_file" "$r2_hdr_tmp"
-  r2_tmp_file=""
-  r2_hdr_tmp=""
-
-  if (( curl_rc != 0 )); then
-    R2_PUT_ERR="network failure writing remote R2 state '${bucket}/${key}' (curl exit ${curl_rc})"
+  if (( helper_rc != 0 )); then
+    R2_PUT_ERR="R2 S3 PUT helper failed (exit ${helper_rc}): ${helper_out:0:200}"
     return 0
   fi
 
-  if [[ "$http_code" == "412" ]]; then
-    R2_PUT_STATUS="precondition_failed"
-    R2_PUT_ERR="HTTP 412 Precondition Failed (${resp_body:0:200})"
-    return 0
-  fi
-
-  local put_parsed=""
-  put_parsed="$(
-    HTTP_CODE="$http_code" BODY="$resp_body" HDR_ETAG="$hdr_etag" node --input-type=module -e '
-      const code = Number(process.env.HTTP_CODE);
-      const trimmed = (process.env.BODY ?? "").trim();
-      let parsed = null;
-      if (trimmed.startsWith("{")) {
-        try { parsed = JSON.parse(trimmed); } catch { parsed = null; }
-      }
-      if ((code === 200 || code === 201 || code === 204) && !(parsed && parsed.success === false)) {
-        const etag = (process.env.HDR_ETAG || parsed?.result?.etag || "").trim();
-        process.stdout.write(`ok\n${etag}`);
-      } else {
-        process.stdout.write(`err\nHTTP ${code} (${trimmed.slice(0, 200)})`);
-      }
-    '
-  )"
-  local p_st="" p_val=""
+  local st="" et="" er=""
   {
-    IFS= read -r p_st || true
-    IFS= read -r p_val || true
-  } <<< "$put_parsed"
-  if [[ "$p_st" == "ok" ]]; then
+    IFS= read -r st || true
+    IFS= read -r et || true
+    IFS= read -r er || true
+  } <<< "$helper_out"
+
+  if [[ "$st" == "ok" ]]; then
     R2_PUT_STATUS="ok"
-    R2_PUT_ETAG="$(format_etag_for_if_match "$p_val")"
+    R2_PUT_ETAG="$(format_etag_for_if_match "$et")"
+  elif [[ "$st" == "precondition_failed" ]]; then
+    R2_PUT_STATUS="precondition_failed"
+    R2_PUT_ERR="${er:-HTTP 412 Precondition Failed}"
   else
     R2_PUT_STATUS="error"
-    R2_PUT_ERR="$p_val"
+    R2_PUT_ERR="${er:-unknown R2 S3 PUT error}"
   fi
   return 0
 }
@@ -2331,6 +2270,29 @@ force_release_remote_ops_lock() {
   fi
   echo "deploy-edge: force-released remote R2 ops lock '${bucket}/${found_active_key}' via conditional PUT tombstone (leaseId=${actual_lease}, op=${actual_op:-deploy}, forcedBy=${actor_host})"
 }
+
+if (( preflight_r2_cas == 1 )); then
+  if [[ -z "$state_bucket" ]]; then
+    if [[ -n "$tf_bin" && -d "$tf_dir" ]]; then
+      tf_err_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tf-err.XXXXXX")"
+      tf_rc=0
+      tf_r2_bucket="$("$tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>"$tf_err_tmp")" || tf_rc=$?
+      tf_err_msg="$(tr '\n' ' ' < "$tf_err_tmp" | head -c 200 || true)"
+      rm -f "$tf_err_tmp"
+      if (( tf_rc == 0 )) && [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
+        state_bucket="$tf_r2_bucket"
+      else
+        die "--preflight-r2-cas requires --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET or a readable Terraform output 'r2_bucket_name' (${tf_err_msg:-unavailable})"
+      fi
+    else
+      die "--preflight-r2-cas requires --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET (or Terraform directory '$tf_dir')"
+    fi
+  fi
+  r2_state_validate_bucket_and_creds "$state_bucket"
+  echo "deploy-edge: running live R2 S3 conditional-PUT (412) preflight against bucket '${state_bucket}'"
+  node "$r2_s3_helper" preflight --bucket "$state_bucket"
+  exit 0
+fi
 
 if [[ -n "$force_release_ops_lock" ]]; then
   if [[ -z "$state_bucket" ]]; then
