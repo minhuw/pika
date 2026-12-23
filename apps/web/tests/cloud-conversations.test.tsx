@@ -6,11 +6,13 @@ import { CloudConversationCanvas, resolveCloudDraftModel } from "../src/cloud/Cl
 import {
 	availableInputContextWindow,
 	CLOUD_IDLE_WIRE_BUDGET_BYTES,
+	CLOUD_IMAGE_TOKEN_COST_ESTIMATE,
 	CLOUD_MAX_IMAGE_BASE64_BYTES,
 	CLOUD_QUEUED_WIRE_BUDGET_BYTES,
 	deriveCloudMaxTokens,
 	downscaleCloudImage,
 	estimateCloudMessageWireBytes,
+	estimateCloudPromptTokens,
 	estimateCloudSendBudget,
 } from "../src/cloud/imageDownscaler";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
@@ -23,6 +25,11 @@ import {
 	CloudMagpieSettingsSection,
 	CloudMcpSettingsSection,
 	CloudProvidersSettingsSection,
+	mapCloudMcpServerToEditable,
+	mapCloudProviderToEditable,
+	normalizeCloudProviderApi,
+	serializeCloudMcpServersForSave,
+	serializeCloudProvidersForSave,
 } from "../src/components/settings/CloudSettingsSections";
 import { PublishingDataSection } from "../src/components/settings/SettingsSections";
 import { ApiContext, ApiError, PikaApi } from "../src/lib/api";
@@ -49,6 +56,7 @@ import {
 	verifyCloudExportResult,
 	verifyLocalCloudBackupFile,
 } from "../src/lib/cloud";
+import { StreamingSha256 } from "../src/lib/sha256";
 import { deviceLabel, isCloudDevice } from "../src/lib/devices";
 import {
 	canSealCloudConversations,
@@ -176,6 +184,7 @@ function makeController(overrides: Partial<CloudConversationsController> = {}): 
 		})),
 		deleteConversation: vi.fn(async () => {}),
 		loadEarlierMessages: vi.fn(async () => {}),
+		retryLoadActive: vi.fn(),
 		refreshList: vi.fn(async () => {}),
 		refreshModels: vi.fn(async () => {}),
 		clearError: vi.fn(),
@@ -319,8 +328,13 @@ describe("RFC-010 health negotiation and CloudApiClient", () => {
 		expect(seen[1]!.headers.get("Idempotency-Key")).toBe("idem_test_1");
 
 		const exp = await client.exportConversation("cc_1");
-		expect(exp).toEqual({
-			ndjson: '{"type":"session"}\n{"type":"message"}\n',
+		const expectedNdjson = '{"type":"session"}\n{"type":"message"}\n';
+		expect(exp.ndjson).toBeUndefined();
+		expect(exp.blob).toBeInstanceOf(Blob);
+		expect(await exp.blob!.text()).toBe(expectedNdjson);
+		expect(exp.computedSha256).toBe(await computeCloudExportSha256(expectedNdjson));
+		expect(exp.byteLength).toBe(new TextEncoder().encode(expectedNdjson).byteLength);
+		expect(exp).toMatchObject({
 			sealedEntryId: 12,
 			count: 2,
 			sha256: "deadbeef01",
@@ -2746,25 +2760,70 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		expect(availableInputContextWindow(32_000, 8_000)).toBe(19_904);
 		expect(availableInputContextWindow(4_000, 2_000)).toBe(0);
 
-		// 1) A single 512 KiB base64 image (~174,787 estimated tokens) fits 1.5 MiB wire cap
-		//    but EXCEEDS a 200k-context / 50k-output model's 145,904 available input window!
+		// 1) Opus P1-2: Image token estimation uses fixed 1,600 tokens/image (NOT base64Bytes/3!).
+		//    A 480 KiB (or 512 KiB) image on a 200K/50K model MUST NOT trigger context-window overflow warning,
+		//    and two 512 KiB images also fit well within 145,904 available input tokens while wire caps stay separate.
+		expect(CLOUD_IMAGE_TOKEN_COST_ESTIMATE).toBe(1_600);
+		expect(estimateCloudPromptTokens(19, 1)).toBe(Math.ceil(19 / 3) + 1_600);
+		const img480KiB = {
+			type: "image" as const,
+			mimeType: "image/jpeg" as const,
+			data: "A".repeat(480 * 1024),
+		};
+		const img480Budget = estimateCloudSendBudget({
+			message: "Describe this image",
+			images: [img480KiB],
+			queued: false,
+			contextWindow: 200_000,
+			maxTokens: 50_000,
+		});
+		expect(img480Budget.wireLimitExceeded).toBe(false);
+		expect(img480Budget.availableInputTokens).toBe(145_904);
+		expect(img480Budget.estimatedPromptTokens).toBe(Math.ceil(19 / 3) + 1_600);
+		expect(img480Budget.contextWindowExceeded).toBe(false);
+		expect(img480Budget.severity).toBe("none");
+		expect(img480Budget.warning).toBeNull();
+
 		const maxBase64Img = {
 			type: "image" as const,
 			mimeType: "image/png" as const,
 			data: "A".repeat(CLOUD_MAX_IMAGE_BASE64_BYTES),
 		};
-		const imgBudget = estimateCloudSendBudget({
-			message: "Describe this image",
-			images: [maxBase64Img],
+		const twoImgsBudget = estimateCloudSendBudget({
+			message: "Compare these two images",
+			images: [maxBase64Img, maxBase64Img],
 			queued: false,
 			contextWindow: 200_000,
 			maxTokens: 50_000,
 		});
-		expect(imgBudget.wireLimitExceeded).toBe(false);
-		expect(imgBudget.availableInputTokens).toBe(145_904);
-		expect(imgBudget.contextWindowExceeded).toBe(true);
-		expect(imgBudget.severity).toBe("warning");
-		expect(imgBudget.warning).toMatch(/146k available input window/i);
+		expect(twoImgsBudget.wireLimitExceeded).toBe(false);
+		expect(twoImgsBudget.estimatedPromptTokens).toBe(Math.ceil(24 / 3) + 2 * 1_600);
+		expect(twoImgsBudget.contextWindowExceeded).toBe(false);
+
+		// Queued wire cap (512 KiB) remains strictly enforced by bytes independently of token count!
+		const queuedLargeImgBudget = estimateCloudSendBudget({
+			message: "Queued image",
+			images: [maxBase64Img],
+			queued: true,
+			contextWindow: 200_000,
+			maxTokens: 50_000,
+		});
+		expect(queuedLargeImgBudget.wireLimitExceeded).toBe(true);
+		expect(queuedLargeImgBudget.exceeds).toBe(true);
+		expect(queuedLargeImgBudget.contextWindowExceeded).toBe(false);
+
+		// Existing context tokens + 1 image (1,600 tokens) exceeding small model window DOES warn!
+		const smallImgOverflow = estimateCloudSendBudget({
+			message: "Check",
+			images: [img480KiB],
+			queued: false,
+			contextWindow: 32_000,
+			maxTokens: 8_000,
+			existingContextTokens: 18_500,
+		});
+		expect(smallImgOverflow.contextWindowExceeded).toBe(true);
+		expect(smallImgOverflow.severity).toBe("warning");
+		expect(smallImgOverflow.warning).toMatch(/20k available input window/i);
 
 		// 2) Approaching queued inbox item limit (8/8 items) blocks & warns accurately before sending.
 		const fullInboxBudget = estimateCloudSendBudget({
@@ -3024,5 +3083,1261 @@ describe("RFC-010 R2 dual-review regressions", () => {
 			contextWindow: 32_768,
 			maxTokens: 4_096,
 		});
+	});
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 10. RFC-010 R3 dual-review Web regressions (Astra P1-04/P1-10/P2-01/P2-02/P2-03 + Opus Web P1-1..P2-11)
+
+describe("RFC-010 R3 dual-review Web regressions", () => {
+	it("Astra P1-04 + P2-02: preserves MCP allowedTools tri-state (undefined, [], ['a,b']), Provider openai-responses, and custom headers on same vs changed origin", async () => {
+		// 1) Pure serializer round-trip checks
+		expect(normalizeCloudProviderApi("openai-responses")).toBe("openai-responses");
+		expect(normalizeCloudProviderApi("openai-codex-responses")).toBe("openai-codex-responses");
+		expect(normalizeCloudProviderApi(undefined)).toBe("openai-completions");
+
+		const mcpRows = [
+			mapCloudMcpServerToEditable({
+				id: "all-tools",
+				name: "All Tools",
+				url: "https://mcp-a.example.com/v1",
+				hasAuthToken: false,
+				tokenHint: null,
+				enabled: true,
+				allowedTools: null,
+				headers: { "X-Tenant": "acme" },
+			}),
+			mapCloudMcpServerToEditable({
+				id: "deny-all",
+				name: "Deny All",
+				url: "https://mcp-b.example.com/v1",
+				hasAuthToken: false,
+				tokenHint: null,
+				enabled: true,
+				allowedTools: [],
+			}),
+			mapCloudMcpServerToEditable({
+				id: "comma-tool",
+				name: "Comma Tool",
+				url: "https://mcp-c.example.com/v1",
+				hasAuthToken: false,
+				tokenHint: null,
+				enabled: true,
+				allowedTools: ["a,b", "read_issue"],
+			}),
+		];
+		const mcpRes = serializeCloudMcpServersForSave(mcpRows);
+		expect(mcpRes.ok).toBe(true);
+		if (mcpRes.ok) {
+			expect("allowedTools" in mcpRes.payload[0]!).toBe(false);
+			expect(mcpRes.payload[0]!.headers).toEqual({ "X-Tenant": "acme" });
+			// Empty allowlist MUST remain `[]` (deny ALL tools), never dropped to `undefined`!
+			expect(mcpRes.payload[1]!.allowedTools).toEqual([]);
+			// Tool name containing comma MUST NOT be split!
+			expect(mcpRes.payload[2]!.allowedTools).toEqual(["a,b", "read_issue"]);
+		}
+
+		// Provider openai-responses + custom headers same origin vs changed origin
+		const provRow = mapCloudProviderToEditable({
+			id: "oai-resp",
+			name: "OpenAI Responses",
+			api: "openai-responses",
+			baseUrl: "https://api.openai.com/v1",
+			hasApiKey: true,
+			keyHint: "…9999",
+			enabled: true,
+			headers: { "OpenAI-Organization": "org-123", "X-Custom": "val" },
+		});
+		const sameOriginSave = serializeCloudProvidersForSave([
+			{ ...provRow, baseUrl: "https://api.openai.com/v2" },
+		]);
+		expect(sameOriginSave.ok).toBe(true);
+		if (sameOriginSave.ok) {
+			expect(sameOriginSave.payload[0]!.api).toBe("openai-responses");
+			expect(sameOriginSave.payload[0]!.headers).toEqual({
+				"OpenAI-Organization": "org-123",
+				"X-Custom": "val",
+			});
+		}
+
+		// Changed origin WITHOUT clearing or confirming headers MUST be blocked!
+		const changedOriginBlocked = serializeCloudProvidersForSave([
+			{ ...provRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new-origin" },
+		]);
+		expect(changedOriginBlocked.ok).toBe(false);
+		if (!changedOriginBlocked.ok) {
+			expect(changedOriginBlocked.error).toMatch(/origin changed.*custom headers/i);
+		}
+
+		// Changed origin WITH headers cleared omits headers!
+		const changedOriginCleared = serializeCloudProvidersForSave([
+			{ ...provRow, baseUrl: "https://proxy.other.example.com/v1", apiKey: "sk-new-origin", headersCleared: true },
+		]);
+		expect(changedOriginCleared.ok).toBe(true);
+		if (changedOriginCleared.ok) {
+			expect(changedOriginCleared.payload[0]!.headers).toBeUndefined();
+		}
+
+		// Changed origin WITH explicit re-confirmation forwards headers intentionally!
+		const changedOriginConfirmed = serializeCloudProvidersForSave([
+			{
+				...provRow,
+				baseUrl: "https://proxy.other.example.com/v1",
+				apiKey: "sk-new-origin",
+				confirmHeadersForNewOrigin: true,
+			},
+		]);
+		expect(changedOriginConfirmed.ok).toBe(true);
+		if (changedOriginConfirmed.ok) {
+			expect(changedOriginConfirmed.payload[0]!.headers).toEqual({
+				"OpenAI-Organization": "org-123",
+				"X-Custom": "val",
+			});
+		}
+
+		// 2) Full rendered UI round-trip for CloudProvidersSettingsSection + CloudMcpSettingsSection
+		const putPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+			if (method === "PUT" && body) {
+				putPayloads.push({ url, body });
+				if (url.includes("cloud-providers")) {
+					return jsonResponse(200, {
+						vaultConfigured: true,
+						revision: 2,
+						updatedAt: 1_798_000_000_000,
+						providers: (body.providers as Array<Record<string, unknown>>).map((p) => ({
+							...p,
+							hasApiKey: true,
+							keyHint: "…9999",
+						})),
+					});
+				}
+				return jsonResponse(200, {
+					vaultConfigured: true,
+					revision: 2,
+					updatedAt: 1_798_000_000_000,
+					servers: (body.servers as Array<Record<string, unknown>>).map((s) => ({
+						...s,
+						hasAuthToken: false,
+						tokenHint: null,
+					})),
+				});
+			}
+			if (url.includes("cloud-providers")) {
+				return jsonResponse(200, {
+					vaultConfigured: true,
+					revision: 1,
+					updatedAt: 1_798_000_000_000,
+					providers: [
+						{
+							id: "oai-resp",
+							name: "OpenAI Responses",
+							api: "openai-responses",
+							baseUrl: "https://api.openai.com/v1",
+							hasApiKey: true,
+							keyHint: "…9999",
+							enabled: true,
+							headers: { "X-Org": "pika" },
+						},
+					],
+				});
+			}
+			if (url.includes("cloud-mcp")) {
+				return jsonResponse(200, {
+					vaultConfigured: true,
+					revision: 1,
+					updatedAt: 1_798_000_000_000,
+					servers: [
+						{
+							id: "locked-mcp",
+							name: "Locked MCP",
+							url: "https://mcp.example.com/v1",
+							hasAuthToken: false,
+							tokenHint: null,
+							enabled: true,
+							allowedTools: [],
+							headers: { "X-Mcp-Scope": "readonly" },
+						},
+					],
+				});
+			}
+			return jsonResponse(200, {});
+		};
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<CloudProvidersSettingsSection />
+					<CloudMcpSettingsSection />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// Provider loads with "OpenAI Responses" and preserved headers bar on same origin
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-provider-api='0']")?.textContent).toContain("OpenAI Responses"),
+		);
+		expect(document.querySelector("[data-cloud-provider-headers-preserved='0']")).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
+		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("cloud-providers"))).toBe(true));
+		const savedProvider = (
+			putPayloads.find((p) => p.url.includes("cloud-providers"))!.body.providers as Array<Record<string, unknown>>
+		)[0]!;
+		expect(savedProvider.api).toBe("openai-responses");
+		expect(savedProvider.headers).toEqual({ "X-Org": "pika" });
+
+		// MCP loads with empty allowlist warning ("denies all tools") and preserves `[]` + headers on save
+		await waitFor(() => expect(document.querySelector("[data-cloud-mcp-tools-deny-all='0']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
+		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("cloud-mcp"))).toBe(true));
+		const savedMcp1 = (
+			putPayloads.find((p) => p.url.includes("cloud-mcp"))!.body.servers as Array<Record<string, unknown>>
+		)[0]!;
+		expect(savedMcp1.allowedTools).toEqual([]);
+		expect(savedMcp1.headers).toEqual({ "X-Mcp-Scope": "readonly" });
+
+		// Add literal tool name containing a comma ("a,b") via UI input -> saved verbatim as ["a,b"]
+		fireEvent.change(document.querySelector("[data-cloud-mcp-tool-input='0']")!, { target: { value: "a,b" } });
+		fireEvent.click(document.querySelector("[data-cloud-mcp-tool-add='0']")!);
+		expect(document.querySelector("[data-cloud-mcp-tool-chip='a,b']")).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
+		await waitFor(() => expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(2));
+		const savedMcp2 = (
+			putPayloads.filter((p) => p.url.includes("cloud-mcp"))[1]!.body.servers as Array<Record<string, unknown>>
+		)[0]!;
+		expect(savedMcp2.allowedTools).toEqual(["a,b"]);
+
+		// Switch MCP URL to a new origin -> blocked until custom headers cleared or confirmed!
+		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, {
+			target: { value: "https://mcp-new.other.example.com/v1" },
+		});
+		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
+		await waitFor(() =>
+			expect(document.querySelector("[data-cloud-mcp-error]")?.textContent).toMatch(/origin changed.*custom headers/i),
+		);
+		expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(2);
+
+		// Clearing headers allows saving to the new origin without forwarding old headers
+		fireEvent.click(document.querySelector("[data-cloud-mcp-clear-headers='0']")!);
+		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
+		await waitFor(() => expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(3));
+		const savedMcp3 = (
+			putPayloads.filter((p) => p.url.includes("cloud-mcp"))[2]!.body.servers as Array<Record<string, unknown>>
+		)[0]!;
+		expect(savedMcp3.headers).toBeUndefined();
+	});
+
+	it("Astra P1-10 + Opus P2-3: isolates composer drafts, async image downscaling, and failed-send recovery per conversation while preserving draft->conv transition", async () => {
+		const convA = makeConversation({ id: "cc_a", name: "Conversation A" });
+		const convB = makeConversation({ id: "cc_b", name: "Conversation B" });
+
+		// 1) Draft text isolation on A -> B switch (and A's draft preserved when returning to A)
+		const ctrlA = makeController({ selectedId: "cc_a", activeDetail: convA, activeSummary: convA });
+		const ctrlB = makeController({ selectedId: "cc_b", activeDetail: convB, activeSummary: convB });
+		let resolveDownscale!: (img: {
+			type: "image";
+			name: string;
+			data: string;
+			mimeType: "image/png";
+			originalBytes: number;
+			encodedBase64Bytes: number;
+			downscaled: boolean;
+		}) => void;
+		const deferredDownscale = vi.fn(
+			() =>
+				new Promise<{
+					type: "image";
+					name: string;
+					data: string;
+					mimeType: "image/png";
+					originalBytes: number;
+					encodedBase64Bytes: number;
+					downscaled: boolean;
+				}>((resolve) => {
+					resolveDownscale = resolve;
+				}),
+		);
+
+		const { rerender } = render(<CloudConversationCanvas ctrl={ctrlA} downscaleImage={deferredDownscale} />);
+		const inputA = document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!;
+		fireEvent.change(inputA, { target: { value: "Draft meant only for A" } });
+		expect(inputA.value).toBe("Draft meant only for A");
+
+		// Start async image downscaling in A
+		const fileInput = document.querySelector<HTMLInputElement>("[data-cloud-image-input]")!;
+		const fakePng = new File([new Uint8Array([1, 2, 3])], "secret-a.png", { type: "image/png" });
+		fireEvent.change(fileInput, { target: { files: [fakePng] } });
+		expect(deferredDownscale).toHaveBeenCalledTimes(1);
+
+		// Switch A -> B BEFORE async image downscaling completes!
+		rerender(<CloudConversationCanvas ctrl={ctrlB} downscaleImage={deferredDownscale} />);
+		const inputB = document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!;
+		expect(inputB.value).toBe("");
+		expect(document.querySelector("[data-cloud-image-chip]")).toBeNull();
+
+		// Now resolve A's in-flight image downscale -> MUST NOT land in B!
+		await act(async () => {
+			resolveDownscale({
+				type: "image",
+				name: "secret-a.png",
+				data: "AAAA",
+				mimeType: "image/png",
+				originalBytes: 128,
+				encodedBase64Bytes: 4,
+				downscaled: false,
+			});
+			await Promise.resolve();
+		});
+		expect(document.querySelector("[data-cloud-image-chip]")).toBeNull();
+		expect(inputB.value).toBe("");
+
+		// Switching back to A preserves A's unsent text, and the cancelled downscale did NOT pop in unexpectedly
+		rerender(<CloudConversationCanvas ctrl={ctrlA} downscaleImage={deferredDownscale} />);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe(
+			"Draft meant only for A",
+		);
+		expect(document.querySelector("[data-cloud-image-chip]")).toBeNull();
+
+		// 2) Send failure in A after switching to B MUST NOT restore A's text/images into B!
+		let rejectSendA!: (err: Error) => void;
+		const sendMessageA = vi.fn(
+			() =>
+				new Promise<void>((_resolve, reject) => {
+					rejectSendA = reject;
+				}),
+		);
+		const ctrlASend = makeController({
+			selectedId: "cc_a",
+			activeDetail: convA,
+			activeSummary: convA,
+			sendMessage: sendMessageA,
+		});
+		const immediateDownscale = vi.fn(async (file: File) => ({
+			type: "image" as const,
+			name: file.name,
+			data: "BBBB",
+			mimeType: "image/png" as const,
+			originalBytes: 64,
+			encodedBase64Bytes: 4,
+			downscaled: false,
+		}));
+		rerender(<CloudConversationCanvas ctrl={ctrlASend} downscaleImage={immediateDownscale} />);
+		fireEvent.change(document.querySelector<HTMLInputElement>("[data-cloud-image-input]")!, {
+			target: { files: [new File([new Uint8Array([9])], "attach-a.png", { type: "image/png" })] },
+		});
+		await waitFor(() => expect(document.querySelector("[data-cloud-image-chip='0']")).not.toBeNull());
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		expect(sendMessageA).toHaveBeenCalledTimes(1);
+
+		// Immediately switch to B before A's send fails
+		rerender(<CloudConversationCanvas ctrl={ctrlB} downscaleImage={immediateDownscale} />);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe("");
+
+		// Reject A's in-flight send -> B's composer MUST remain completely empty!
+		await act(async () => {
+			rejectSendA(new Error("network drop"));
+			await Promise.resolve();
+		});
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe("");
+		expect(document.querySelector("[data-cloud-image-chip]")).toBeNull();
+
+		// Switching back to A shows A's recovered text and attachment intact in A's own bucket!
+		rerender(<CloudConversationCanvas ctrl={ctrlASend} downscaleImage={immediateDownscale} />);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe(
+			"Draft meant only for A",
+		);
+		expect(document.querySelector("[data-cloud-image-chip='0']")).not.toBeNull();
+
+		// 3) Normal `"__draft__"` -> newly created `convId` creation flow clears draft cleanly
+		cleanup();
+		const createdConv = makeConversation({ id: "cc_created", name: "Fresh Cloud Thread" });
+		const createAndSend = vi.fn(async () => createdConv);
+		const draftCtrl = makeController({
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			activeSummary: undefined,
+			createAndSend,
+		});
+		const { rerender: rerenderDraft } = render(<CloudConversationCanvas ctrl={draftCtrl} />);
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello new thread" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		await waitFor(() => expect(createAndSend).toHaveBeenCalledTimes(1));
+		rerenderDraft(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					draftMode: false,
+					selectedId: "cc_created",
+					activeDetail: createdConv,
+					activeSummary: createdConv,
+				})}
+			/>,
+		);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe("");
+	});
+
+	it("Opus Web P1-1 / P2-1: SSE reconnect replaces streaming state cleanly (clears on non-running, replaces on running, retains ONLY on running+snapshotTruncated)", async () => {
+		let sseCall = 0;
+		const sseResponses = [
+			// Connection #1: streaming partial text + thinking + active tool, then drops (EOF -> reconnects)
+			[
+				'event: snapshot\ndata: {"status":"running","streamingText":"Old partial","streamingThinking":"Old thought","live":{"tools":[{"callId":"t1","name":"web_search","status":"running"}]},"entries":[],"items":[],"snapshotTruncated":false}\n\n',
+				"event: idle_close\ndata: {}\n\n",
+			].join(""),
+			// Connection #2 (after wake): running with snapshotTruncated=true and NO streamingText -> retains previous partial while catch-up runs!
+			[
+				'event: snapshot\ndata: {"status":"running","snapshotTruncated":true}\n\n',
+				"event: idle_close\ndata: {}\n\n",
+			].join(""),
+			// Connection #3 (after wake): running next step with snapshotTruncated=false -> REPLACES prior partial cleanly!
+			[
+				'event: snapshot\ndata: {"status":"running","streamingText":"Step 2 ","streamingThinking":"","live":{"tools":[]},"entries":[],"items":[],"snapshotTruncated":false}\n\n',
+				'event: message_update\ndata: {"type":"message_update","kind":"text_delta","delta":"ready"}\n\n',
+				"event: idle_close\ndata: {}\n\n",
+			].join(""),
+			// Connection #4 (after wake): answer finished during disconnect -> status="idle" -> clears streaming state IMMEDIATELY!
+			[
+				'event: snapshot\ndata: {"status":"idle","streamingText":"","streamingThinking":"","entries":[{"id":2,"type":"message","role":"assistant","message":{"role":"assistant","content":"Final complete answer"}}],"items":[{"id":2,"type":"message","role":"assistant","message":{"role":"assistant","content":"Final complete answer"}}],"snapshotTruncated":false}\n\n',
+				"event: idle_close\ndata: {}\n\n",
+			].join(""),
+		];
+
+		let currentStatus: CloudConversationDetail["status"] = "running";
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/events")) {
+				const body = sseResponses[Math.min(sseCall++, sseResponses.length - 1)]!;
+				return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			}
+			if (url.includes("/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_stream")) {
+				return jsonResponse(200, makeConversation({ id: "cc_stream", status: currentStatus }));
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_stream", status: currentStatus })], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function StreamReconnectHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_stream",
+			});
+			latestCtrl = ctrl;
+			return (
+				<div>
+					<output data-testid="st-text">{ctrl.streaming.text}</output>
+					<output data-testid="st-think">{ctrl.streaming.thinking}</output>
+					<output data-testid="st-tools">{ctrl.streaming.activeTools.length}</output>
+					<output data-testid="st-mode">{ctrl.transportMode}</output>
+				</div>
+			);
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<StreamReconnectHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// 1) Initial snapshot populates streaming state and goes dormant
+		await waitFor(() => expect(screen.getByTestId("st-text").textContent).toBe("Old partial"));
+		expect(screen.getByTestId("st-think").textContent).toBe("Old thought");
+		expect(screen.getByTestId("st-tools").textContent).toBe("1");
+		await waitFor(() => expect(screen.getByTestId("st-mode").textContent).toBe("dormant"));
+
+		// 2) Wake -> snapshotTruncated=true while running retains prior partial text/thinking/tools
+		act(() => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		await waitFor(() => expect(sseCall).toBe(2));
+		await waitFor(() => expect(screen.getByTestId("st-mode").textContent).toBe("dormant"));
+		expect(screen.getByTestId("st-text").textContent).toBe("Old partial");
+		expect(screen.getByTestId("st-think").textContent).toBe("Old thought");
+		expect(screen.getByTestId("st-tools").textContent).toBe("1");
+
+		// 3) Wake -> non-truncated running snapshot replaces prior text/thinking/tools cleanly (zero stale concat!)
+		act(() => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		await waitFor(() => expect(sseCall).toBe(3));
+		await waitFor(() => expect(screen.getByTestId("st-text").textContent).toBe("Step 2 ready"));
+		expect(screen.getByTestId("st-think").textContent).toBe("");
+		expect(screen.getByTestId("st-tools").textContent).toBe("0");
+		await waitFor(() => expect(screen.getByTestId("st-mode").textContent).toBe("dormant"));
+
+		// 4) Wake -> snapshot with status="idle" clears streaming IMMEDIATELY (zero stale partial below final answer!)
+		currentStatus = "idle";
+		act(() => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		await waitFor(() => expect(sseCall).toBe(4));
+		await waitFor(() => expect(screen.getByTestId("st-text").textContent).toBe(""));
+		expect(latestCtrl.streaming).toEqual({ text: "", thinking: "", activeTools: [] });
+		expect(latestCtrl.messages.some((m) => m.id === 2)).toBe(true);
+	});
+
+	it("Opus Web P1-3 / P2-2: uses honest immediate-lock copy, auto-disables Memory in draft when Web/MCP toggled on, and confirms before locking existing unlocked conversation", async () => {
+		// 1) Draft mode: turning Web ON automatically disables Memory and shows immediate-lock notice
+		const createAndSend = vi.fn(async () => makeConversation({ dataAccessMode: "external_tools" }));
+		const draftCtrl = makeController({
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			activeSummary: undefined,
+			createAndSend,
+		});
+		const { rerender } = render(<CloudConversationCanvas ctrl={draftCtrl} />);
+		const lockNotice = document.querySelector("[data-cloud-access-lock='unrestricted']")!;
+		expect(lockNotice.textContent).toMatch(/enabling Web or MCP immediately locks/i);
+		expect(lockNotice.textContent).not.toMatch(/first Web or MCP use/i);
+
+		const memBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='memory']")!;
+		const webBtn = document.querySelector<HTMLButtonElement>("[data-cloud-tool='web']")!;
+		expect(memBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(webBtn.getAttribute("aria-pressed")).toBe("false");
+
+		fireEvent.click(webBtn);
+		expect(webBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(memBtn.getAttribute("aria-pressed")).toBe("false");
+		expect(document.querySelector("[data-cloud-access-lock='unrestricted']")?.textContent).toMatch(
+			/immediately locks it to External Tools and permanently disables Private Memory/i,
+		);
+
+		// Turning Memory back ON in draft clears Web/MCP
+		fireEvent.click(memBtn);
+		expect(memBtn.getAttribute("aria-pressed")).toBe("true");
+		expect(webBtn.getAttribute("aria-pressed")).toBe("false");
+
+		// 2) Existing unlocked conversation: clicking Web opens confirmation dialog before PATCHing!
+		const patchConversation = vi.fn(async () =>
+			makeConversation({ dataAccessMode: "external_tools", tools: { memory: false, web: true, mcp: false } }),
+		);
+		const unlockedCtrl = makeController({
+			activeDetail: makeConversation({
+				id: "cc_unlock",
+				dataAccessMode: "unrestricted",
+				tools: { memory: true, web: false, mcp: false },
+			}),
+			selectedId: "cc_unlock",
+			patchConversation,
+		});
+		rerender(<CloudConversationCanvas ctrl={unlockedCtrl} />);
+		fireEvent.click(document.querySelector("[data-cloud-tool='web']")!);
+		expect(patchConversation).not.toHaveBeenCalled();
+		expect(document.querySelector("[data-cloud-confirm-external-tools]")).not.toBeNull();
+
+		// Cancel does NOT patch
+		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+		expect(patchConversation).not.toHaveBeenCalled();
+
+		// Re-click Web and confirm -> patches `{ web: true, memory: false }`
+		fireEvent.click(document.querySelector("[data-cloud-tool='web']")!);
+		fireEvent.click(await screen.findByRole("button", { name: "Enable Web" }));
+		expect(patchConversation).toHaveBeenCalledTimes(1);
+		expect(patchConversation).toHaveBeenCalledWith("cc_unlock", {
+			tools: { memory: false, web: true, mcp: false },
+		});
+	});
+
+	it("Astra P2-01 + Opus P2-4: retries failed initial GET (503 isolate_busy honoring Retry-After) before subscribing SSE, and preserves gap cursor on mid-catchup failure and page cap", async () => {
+		// Part A: Initial GET 503 isolate_busy with Retry-After -> retries BEFORE subscribing to SSE!
+		let initialDetailCalls = 0;
+		let sseConnectCalls = 0;
+		const sseAfterParams: Array<string | null> = [];
+		const makeEntry = (id: number) => ({
+			id,
+			type: "message",
+			role: "user" as const,
+			message: { role: "user", content: `entry-${id}` },
+		});
+
+		let failPage2Once = true;
+		let sseRound = 0;
+		const afterQueries: Array<number | null> = [];
+
+		const mockFetch: typeof fetch = async (input) => {
+			const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = new URL(rawUrl, "http://pika.test");
+
+			if (parsed.pathname.endsWith("/cloud/conversations/cc_retry_gap")) {
+				initialDetailCalls++;
+				if (initialDetailCalls === 1) {
+					return jsonResponse(
+						503,
+						{ error: "isolate_busy", message: "Conversation busy, retry shortly" },
+						{ "Retry-After": "0" },
+					);
+				}
+				return jsonResponse(200, makeConversation({ id: "cc_retry_gap", status: "running" }));
+			}
+			if (parsed.pathname.endsWith("/events")) {
+				sseConnectCalls++;
+				sseAfterParams.push(parsed.searchParams.get("afterEntry"));
+				sseRound++;
+				if (sseRound === 1) {
+					// Gap at 100 while server already has up to 150, PLUS live entry 151 arrives!
+					return new Response(
+						[
+							`event: snapshot\ndata: ${JSON.stringify({ status: "running", snapshotTruncated: true, gapFromEntry: 100, lastEntryId: 150 })}\n\n`,
+							`event: entry_appended\ndata: ${JSON.stringify({ entry: makeEntry(151) })}\n\n`,
+							"event: idle_close\ndata: {}\n\n",
+						].join(""),
+						{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+					);
+				}
+				return new Response(
+					'event: snapshot\ndata: {"status":"idle","entries":[],"items":[],"snapshotTruncated":false}\n\nevent: idle_close\ndata: {}\n\n',
+					{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			if (parsed.pathname.endsWith("/messages")) {
+				const afterRaw = parsed.searchParams.get("afterEntry");
+				if (afterRaw === null) {
+					afterQueries.push(null);
+					return jsonResponse(200, {
+						items: Array.from({ length: 100 }, (_, i) => makeEntry(i + 1)),
+						hasMoreBefore: true,
+						hasMoreAfter: false,
+					});
+				}
+				const after = Number(afterRaw);
+				afterQueries.push(after);
+				if (after === 100) {
+					return jsonResponse(200, {
+						items: Array.from({ length: 20 }, (_, i) => makeEntry(101 + i)),
+						nextAfterEntry: 120,
+						hasMoreAfter: true,
+						hasMoreBefore: false,
+					});
+				}
+				if (after === 120 && failPage2Once) {
+					failPage2Once = false;
+					return jsonResponse(503, { error: "isolate_busy", message: "Busy on page 2" });
+				}
+				if (after === 120) {
+					return jsonResponse(200, {
+						items: Array.from({ length: 30 }, (_, i) => makeEntry(121 + i)),
+						nextAfterEntry: 150,
+						hasMoreAfter: false,
+						hasMoreBefore: false,
+					});
+				}
+				return jsonResponse(200, { items: [], hasMoreAfter: false, hasMoreBefore: false });
+			}
+			if (parsed.pathname.endsWith("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_retry_gap", status: "running" })], nextCursor: null });
+			}
+			if (parsed.pathname.endsWith("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function RetryGapHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_retry_gap",
+			});
+			latestCtrl = ctrl;
+			return <output data-testid="rg-count">{ctrl.messages.length}</output>;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<RetryGapHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// Wait for initial retry to succeed, SSE #1 to connect at afterEntry=100, page 1 (101..120) to merge, and page 2 to fail!
+		await waitFor(() => expect(Number(screen.getByTestId("rg-count").textContent)).toBe(120), { timeout: 5_000 });
+		expect(initialDetailCalls).toBeGreaterThanOrEqual(2);
+		expect(sseConnectCalls).toBe(1);
+		expect(sseAfterParams[0]).toBe("100");
+		expect(latestCtrl.hasMoreBefore).toBe(true);
+		// Live entry 151 MUST NOT have advanced confirmed cursor past 120!
+		await waitFor(() => expect(latestCtrl.transportMode).toBe("dormant"));
+
+		// Wake triggers incremental catch-up starting at 120 (NOT 151!), fetching 121..150 and draining buffered 151!
+		act(() => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		await waitFor(() => expect(Number(screen.getByTestId("rg-count").textContent)).toBe(151), { timeout: 5_000 });
+		expect(latestCtrl.messages.map((m) => m.id)).toEqual(Array.from({ length: 151 }, (_, i) => i + 1));
+		// SSE reconnect #2 only advances to 151 AFTER the full gap 121..150 was filled!
+		await waitFor(() => expect(sseAfterParams.length).toBeGreaterThanOrEqual(2));
+		expect(sseAfterParams[1]).toBe("151");
+		// Initial load ran twice (attempt 0 got 503 on detail while messages ran, attempt 1 succeeded),
+		// then catch-up fetched afterEntry=100, failed on afterEntry=120, and resumed strictly at afterEntry=120!
+		expect(afterQueries).toEqual([null, null, 100, 120, 120]);
+
+		// Part B: MAX_CLOUD_CATCHUP_PAGES (50 pages) cap holds confirmed cursor and buffers live entries!
+		cleanup();
+		const capAfterQueries: Array<number | null> = [];
+		const capSseAfter: Array<string | null> = [];
+		let capSseRound = 0;
+		const capFetch: typeof fetch = async (input) => {
+			const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = new URL(rawUrl, "http://pika.test");
+			if (parsed.pathname.endsWith("/events")) {
+				capSseAfter.push(parsed.searchParams.get("afterEntry"));
+				capSseRound++;
+				if (capSseRound === 1) {
+					return new Response(
+						[
+							`event: snapshot\ndata: ${JSON.stringify({ status: "running", snapshotTruncated: true, gapFromEntry: 10, lastEntryId: 65 })}\n\n`,
+							`event: entry_appended\ndata: ${JSON.stringify({ entry: makeEntry(66) })}\n\n`,
+							"event: idle_close\ndata: {}\n\n",
+						].join(""),
+						{ status: 200, headers: { "Content-Type": "text/event-stream" } },
+					);
+				}
+				return new Response('event: snapshot\ndata: {"status":"idle","entries":[],"items":[]}\n\nevent: idle_close\ndata: {}\n\n', {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (parsed.pathname.endsWith("/messages")) {
+				const afterRaw = parsed.searchParams.get("afterEntry");
+				if (afterRaw === null) {
+					capAfterQueries.push(null);
+					return jsonResponse(200, {
+						items: Array.from({ length: 10 }, (_, i) => makeEntry(i + 1)),
+						hasMoreBefore: false,
+						hasMoreAfter: false,
+					});
+				}
+				const after = Number(afterRaw);
+				capAfterQueries.push(after);
+				// Return 1 entry per page from 11..65 so 50 pages stop at entry 60 with hasMoreAfter=true!
+				const nextId = after + 1;
+				if (nextId <= 65) {
+					return jsonResponse(200, {
+						items: [makeEntry(nextId)],
+						nextAfterEntry: nextId,
+						hasMoreAfter: nextId < 65,
+						hasMoreBefore: false,
+					});
+				}
+				return jsonResponse(200, { items: [], hasMoreAfter: false, hasMoreBefore: false });
+			}
+			if (parsed.pathname.endsWith("/cloud/conversations/cc_cap")) {
+				return jsonResponse(200, makeConversation({ id: "cc_cap", status: "running" }));
+			}
+			if (parsed.pathname.endsWith("/cloud/conversations")) {
+				return jsonResponse(200, { items: [makeConversation({ id: "cc_cap", status: "running" })], nextCursor: null });
+			}
+			if (parsed.pathname.endsWith("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		let capCtrl!: CloudConversationsController;
+		function CapHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_cap",
+			});
+			capCtrl = ctrl;
+			return <output data-testid="cap-count">{ctrl.messages.length}</output>;
+		}
+		render(
+			<ApiContext.Provider value={new PikaApi("/", capFetch)}>
+				<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+					<CapHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// First catch-up stops at 50-page cap (entries 1..60); live entry 66 stays buffered (confirmed cursor = 60, NOT 66!)
+		await waitFor(() => expect(Number(screen.getByTestId("cap-count").textContent)).toBe(60), { timeout: 5_000 });
+		await waitFor(() => expect(capCtrl.transportMode).toBe("dormant"));
+
+		// Wake resumes strictly from afterEntry=60, fetches 61..65, then merges buffered 66 with zero gaps!
+		act(() => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		await waitFor(() => expect(Number(screen.getByTestId("cap-count").textContent)).toBe(66), { timeout: 5_000 });
+		expect(capCtrl.messages.map((m) => m.id)).toEqual(Array.from({ length: 66 }, (_, i) => i + 1));
+		expect(capAfterQueries).toContain(60);
+		await waitFor(() => expect(capSseAfter.length).toBeGreaterThanOrEqual(2));
+		expect(capSseAfter[1]).toBe("66");
+	});
+
+	it("Opus P2-5: archiving a conversation does NOT pollute unloaded Archived query cache; clicking Archived within 15s fetches the full list", async () => {
+		const activeConv = makeConversation({ id: "cc_to_arch", name: "Archive Me", archived: false });
+		const olderArch1 = makeConversation({ id: "cc_arch_old_1", name: "Older Archived 1", archived: true });
+		const olderArch2 = makeConversation({ id: "cc_arch_old_2", name: "Older Archived 2", archived: true });
+		let archivedListFetches = 0;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const parsed = new URL(rawUrl, "http://pika.test");
+			const method = init?.method ?? "GET";
+			if (method === "PATCH" && parsed.pathname.endsWith("/cloud/conversations/cc_to_arch")) {
+				return jsonResponse(200, { ...activeConv, archived: true });
+			}
+			if (parsed.pathname.endsWith("/cloud/conversations")) {
+				if (parsed.searchParams.get("archived") === "true") {
+					archivedListFetches++;
+					return jsonResponse(200, {
+						items: [{ ...activeConv, archived: true }, olderArch1, olderArch2],
+						nextCursor: "arch_page_2",
+					});
+				}
+				return jsonResponse(200, { items: [activeConv], nextCursor: null });
+			}
+			if (parsed.pathname.endsWith("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function ArchiveCacheHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+			});
+			latestCtrl = ctrl;
+			return <output data-testid="arch-cnt">{ctrl.conversations.length}</output>;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<ArchiveCacheHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(screen.getByTestId("arch-cnt").textContent).toBe("1"));
+		expect(archivedListFetches).toBe(0);
+
+		// Archive `cc_to_arch` while Archived tab has NEVER been fetched
+		await act(async () => {
+			await latestCtrl.patchConversation("cc_to_arch", { archived: true }, { allowNonSelected: true });
+		});
+		expect(archivedListFetches).toBe(0);
+
+		// Switch to Archived immediately (well within 15s staleTime) -> MUST fetch full server list + nextCursor!
+		act(() => {
+			latestCtrl.setShowArchived(true);
+		});
+		await waitFor(() => expect(archivedListFetches).toBe(1));
+		await waitFor(() => expect(latestCtrl.conversations).toHaveLength(3));
+		expect(latestCtrl.hasMoreConversations).toBe(true);
+	});
+
+	it("Opus P2-7, P2-8, P2-10: displays human-readable error message on data-cloud-error-banner, renders sidebar loading/error+retry states, and scopes exportNotice by conversationId", async () => {
+		// 1) Opus P2-7: data-cloud-error-banner shows body.message while preserving machine code
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (init?.method === "POST" && url.includes("/messages")) {
+				return jsonResponse(413, {
+					error: "message_exceeds_context_window",
+					message: "Estimated prompt tokens (20500) exceed model context window budget (19904)",
+				});
+			}
+			if (url.includes("/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			if (url.includes("/cloud/conversations/cc_err")) return jsonResponse(200, makeConversation({ id: "cc_err" }));
+			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [makeConversation({ id: "cc_err" })], nextCursor: null });
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let errCtrl!: CloudConversationsController;
+		function ErrHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: "cc_err",
+			});
+			errCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+					<ErrHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+		await waitFor(() => expect(errCtrl.activeDetail?.id).toBe("cc_err"));
+		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Too big" } });
+		fireEvent.click(document.querySelector("[data-cloud-send]")!);
+		const banner = await waitFor(() => {
+			const el = document.querySelector("[data-cloud-error-banner]");
+			if (!el) throw new Error("missing error banner");
+			return el;
+		});
+		expect(banner.textContent).toContain("Estimated prompt tokens (20500) exceed model context window budget (19904)");
+		expect(errCtrl.actionErrorCode).toBe("message_exceeds_context_window");
+
+		// 2) Opus P2-8: ConversationsSidebar renders loading and error+retry instead of "No cloud conversations yet"
+		cleanup();
+		const onRetryCloudList = vi.fn();
+		const { rerender } = render(
+			<ConversationsSidebar
+				nodes={[]}
+				onSelect={vi.fn()}
+				onNewConversation={vi.fn()}
+				cloudEnabled
+				cloudConversations={[]}
+				cloudLoadingList
+				cloudListError={null}
+				onRetryCloudList={onRetryCloudList}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-conversations-loading]")).not.toBeNull();
+		expect(document.querySelector("[data-cloud-conversations-empty]")).toBeNull();
+
+		rerender(
+			<ConversationsSidebar
+				nodes={[]}
+				onSelect={vi.fn()}
+				onNewConversation={vi.fn()}
+				cloudEnabled
+				cloudConversations={[]}
+				cloudLoadingList={false}
+				cloudListError={new ApiError(503, "Cloud catalog unavailable")}
+				onRetryCloudList={onRetryCloudList}
+			/>,
+		);
+		const errBox = document.querySelector("[data-cloud-conversations-error]")!;
+		expect(errBox).not.toBeNull();
+		expect(errBox.textContent).toContain("Cloud catalog unavailable");
+		expect(document.querySelector("[data-cloud-conversations-empty]")).toBeNull();
+		fireEvent.click(document.querySelector("[data-cloud-conversations-retry]")!);
+		expect(onRetryCloudList).toHaveBeenCalledTimes(1);
+
+		// 3) Opus P2-10: exportNotice renders ONLY when conversationId matches activeConversationId
+		cleanup();
+		const notice = {
+			conversationId: "cc_exp_a",
+			count: 3,
+			sealedEntryId: 3,
+			sha256: "a".repeat(64),
+			incomplete: false,
+			verified: true,
+			verificationError: null,
+		};
+		const { rerender: rerenderNotice } = render(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					selectedId: "cc_exp_a",
+					activeDetail: makeConversation({ id: "cc_exp_a" }),
+					exportNotice: notice,
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-export-notice]")).not.toBeNull();
+
+		rerenderNotice(
+			<CloudConversationCanvas
+				ctrl={makeController({
+					selectedId: "cc_exp_b",
+					activeDetail: makeConversation({ id: "cc_exp_b" }),
+					exportNotice: notice,
+				})}
+			/>,
+		);
+		expect(document.querySelector("[data-cloud-export-notice]")).toBeNull();
+	});
+
+	it("Opus P2-9: treats SSE purged event and HTTP 410 conversation_deleted as terminal (stops SSE, removes from list, deselects cleanly)", async () => {
+		const convPurged = makeConversation({ id: "cc_purged", name: "Will Be Purged" });
+		const conv410 = makeConversation({ id: "cc_gone", name: "Already Deleted" });
+		let purgedEventCalls = 0;
+		let goneEventCalls = 0;
+		const navHistory: Array<string | undefined> = [];
+
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/cc_purged/events")) {
+				purgedEventCalls++;
+				return new Response('event: purged\ndata: {"conversationId":"cc_purged"}\n\n', {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/cc_gone/events")) {
+				goneEventCalls++;
+				return jsonResponse(410, { error: "conversation_deleted", message: "Conversation has been purged" });
+			}
+			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			if (url.includes("/cloud/conversations/cc_purged")) return jsonResponse(200, convPurged);
+			if (url.includes("/cloud/conversations/cc_gone")) return jsonResponse(200, conv410);
+			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [convPurged, conv410], nextCursor: null });
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function PurgedHarness({ routeId }: { routeId?: string }) {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+				routeConversationId: routeId,
+				onNavigateCloud: (id) => navHistory.push(id),
+			});
+			latestCtrl = ctrl;
+			return <output data-testid="sel">{ctrl.selectedId ?? "none"}</output>;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<PurgedHarness routeId="cc_purged" />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// 1) SSE `purged` removes cc_purged, closes stream without reconnecting, and deselects cleanly
+		await waitFor(() => expect(screen.getByTestId("sel").textContent).toBe("none"));
+		expect(latestCtrl.draftMode).toBe(true);
+		expect(latestCtrl.transportMode).toBe("closed");
+		expect(latestCtrl.conversations.some((c) => c.id === "cc_purged")).toBe(false);
+		expect(purgedEventCalls).toBe(1);
+		expect(navHistory.at(-1)).toBeUndefined();
+
+		// 2) Select cc_gone -> `/events` returns 410 conversation_deleted -> terminal, zero retry loop, removed & deselected!
+		act(() => {
+			latestCtrl.selectConversation("cc_gone");
+		});
+		await waitFor(() => expect(goneEventCalls).toBe(1));
+		await waitFor(() => expect(screen.getByTestId("sel").textContent).toBe("none"));
+		expect(latestCtrl.draftMode).toBe(true);
+		expect(latestCtrl.transportMode).toBe("closed");
+		expect(latestCtrl.conversations.some((c) => c.id === "cc_gone")).toBe(false);
+		expect(goneEventCalls).toBe(1);
+	});
+
+	it("Opus P2-11: keeps create Idempotency-Key stable across text edits after a lost create response (changes only when create parameters change)", async () => {
+		const createKeys: Array<string | null> = [];
+		const messageReqIds: string[] = [];
+		let createAttempt = 0;
+
+		const mockFetch: typeof fetch = async (input, init) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = init?.method ?? "GET";
+			const headers = new Headers(init?.headers);
+			const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+			if (method === "POST" && url.endsWith("/cloud/conversations")) {
+				createAttempt++;
+				createKeys.push(headers.get("Idempotency-Key"));
+				if (createAttempt === 1 || createAttempt === 3) {
+					throw new TypeError("Failed to fetch");
+				}
+				return jsonResponse(201, makeConversation({ id: `cc_k_${createAttempt}` }));
+			}
+			if (method === "POST" && url.includes("/messages")) {
+				messageReqIds.push(String(body?.requestId ?? ""));
+				return jsonResponse(202, { ok: true, accepted: true, submissionId: "1", requestId: String(body?.requestId ?? ""), status: "running" });
+			}
+			if (url.includes("/events")) return new Response("event: idle_close\ndata: {}\n\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			if (url.includes("/cloud/conversations/cc_k_")) return jsonResponse(200, makeConversation({ id: "cc_k_2" }));
+			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [], nextCursor: null });
+			if (url.includes("/cloud/models")) return jsonResponse(200, { providers: [] });
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function IdemEditHarness() {
+			const ctrl = useCloudConversations({ enabled: true, capabilities: caps, client: null, socketStatus: "open" });
+			latestCtrl = ctrl;
+			return null;
+		}
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+					<IdemEditHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		// 1) Lost create response on attempt #1
+		await act(async () => {
+			await expect(
+				latestCtrl.createAndSend({ message: "Original wording", provider: "magpie", model: "claude-sonnet-5-5" }),
+			).rejects.toThrow(/Failed to fetch/i);
+		});
+		// 2) User edits ONLY the text -> MUST reuse exact Idempotency-Key (no orphan conversation!)
+		await act(async () => {
+			await latestCtrl.createAndSend({ message: "Edited wording", provider: "magpie", model: "claude-sonnet-5-5" });
+		});
+		expect(createKeys).toHaveLength(2);
+		expect(createKeys[1]).toBe(createKeys[0]);
+		expect(messageReqIds).toHaveLength(1);
+
+		// 3) New draft: lost create response -> user changes model -> MUST mint a NEW Idempotency-Key
+		act(() => {
+			latestCtrl.startNewDraft();
+		});
+		await act(async () => {
+			await expect(
+				latestCtrl.createAndSend({ message: "Try model A", provider: "magpie", model: "claude-sonnet-5-5" }),
+			).rejects.toThrow(/Failed to fetch/i);
+		});
+		await act(async () => {
+			await latestCtrl.createAndSend({ message: "Try model B", provider: "magpie", model: "gpt-6.2-astra" });
+		});
+		expect(createKeys).toHaveLength(4);
+		expect(createKeys[3]).not.toBe(createKeys[2]);
+	});
+
+	it("Astra P2-03: streams NDJSON exports & local backups via ReadableStream with incremental SHA-256 (zero response.text() or full ArrayBuffer copy)", async () => {
+		// 1) Cross-check StreamingSha256 against WebCrypto across boundary lengths & fragmented chunks
+		const encoder = new TextEncoder();
+		for (const sample of [
+			"",
+			"a",
+			"x".repeat(55),
+			"x".repeat(56),
+			"x".repeat(63),
+			"x".repeat(64),
+			"x".repeat(65),
+			"x".repeat(128),
+			"🚀 Pika Cloud NDJSON 导出 — ".repeat(173),
+		]) {
+			const bytes = encoder.encode(sample);
+			const subtleBuf = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+			const webCryptoHex = Array.from(new Uint8Array(subtleBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+			// Feed in odd 7-byte chunks to exercise partial-block boundary stitching
+			const hasher = new StreamingSha256();
+			for (let off = 0; off < bytes.byteLength; off += 7) {
+				hasher.update(bytes.subarray(off, Math.min(bytes.byteLength, off + 7)));
+			}
+			expect(hasher.digestHex()).toBe(webCryptoHex);
+		}
+
+		// 2) Streaming HTTP export reads ReadableStream chunk-by-chunk, NEVER calls response.text(), builds Blob from chunks
+		const line1 = '{"type":"session","id":"cc_stream_exp"}\n';
+		const line2 = `{"type":"message","content":"${"chunked-data-".repeat(200)}"}\n`;
+		const fullNdjson = line1 + line2;
+		const fullBytes = encoder.encode(fullNdjson);
+		const expectedSha = await computeCloudExportSha256(fullNdjson);
+
+		const textSpy = vi.fn(() => {
+			throw new Error("response.text() MUST NOT be called on streaming export!");
+		});
+		const streamFetch: typeof fetch = async () => {
+			const body = new ReadableStream<Uint8Array>({
+				start(controller) {
+					// Emit in small 113-byte chunks
+					for (let off = 0; off < fullBytes.byteLength; off += 113) {
+						controller.enqueue(fullBytes.slice(off, Math.min(fullBytes.byteLength, off + 113)));
+					}
+					controller.close();
+				},
+			});
+			const resp = new Response(body, {
+				status: 200,
+				headers: {
+					"Content-Type": "application/x-ndjson",
+					"X-Pika-Export-Sealed-Entry-Id": "2",
+					"X-Pika-Export-Count": "2",
+					"X-Pika-Export-Sha256": expectedSha,
+					"X-Pika-Export-Incomplete": "0",
+				},
+			});
+			Object.defineProperty(resp, "text", { value: textSpy });
+			return resp;
+		};
+
+		const client = new CloudApiClient(new PikaApi("/", streamFetch));
+		const exp = await client.exportConversation("cc_stream_exp");
+		expect(textSpy).not.toHaveBeenCalled();
+		expect(exp.ndjson).toBeUndefined();
+		expect(exp.computedSha256).toBe(expectedSha);
+		expect(exp.byteLength).toBe(fullBytes.byteLength);
+		expect(exp.blob).toBeInstanceOf(Blob);
+		expect(await exp.blob!.text()).toBe(fullNdjson);
+
+		const verified = await verifyCloudExportResult(exp, {
+			sealedEntryId: 2,
+			sealedSha256: expectedSha,
+			sealedEntryCount: 2,
+			sealedInboxCount: 0,
+		});
+		expect(verified).toEqual({
+			verified: true,
+			sealedEntryId: 2,
+			sealedSha256: expectedSha,
+			count: 2,
+		});
+
+		// 3) Local backup verification streams chunk-by-chunk via file.stream() without calling arrayBuffer()
+		const streamSpy = vi.fn(
+			() =>
+				new ReadableStream<Uint8Array>({
+					start(controller) {
+						for (let off = 0; off < fullBytes.byteLength; off += 97) {
+							controller.enqueue(fullBytes.slice(off, Math.min(fullBytes.byteLength, off + 97)));
+						}
+						controller.close();
+					},
+				}),
+		);
+		const arrayBufSpy = vi.fn(() => {
+			throw new Error("arrayBuffer() should not be called when file.stream() is available!");
+		});
+		const fakeFile = new Blob([fullBytes], { type: "application/x-ndjson" });
+		Object.defineProperty(fakeFile, "stream", { value: streamSpy });
+		Object.defineProperty(fakeFile, "arrayBuffer", { value: arrayBufSpy });
+
+		const localOk = await verifyLocalCloudBackupFile(fakeFile, { sealedSha256: expectedSha });
+		expect(streamSpy).toHaveBeenCalledTimes(1);
+		expect(arrayBufSpy).not.toHaveBeenCalled();
+		expect(localOk).toEqual({
+			verified: true,
+			computedSha256: expectedSha,
+			fileSize: fullBytes.byteLength,
+		});
+
+		const localBad = await verifyLocalCloudBackupFile(fakeFile, { sealedSha256: "f".repeat(64) });
+		expect(localBad.verified).toBe(false);
 	});
 });

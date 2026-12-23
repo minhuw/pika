@@ -83,7 +83,29 @@ describe("PikaApi", () => {
 	it("throws ApiError with the status and server error", async () => {
 		const error = await new PikaApi("/", (async () => jsonResponse({ error: "not found" }, 404)) as typeof fetch).session("missing").catch((e: unknown) => e);
 		expect(error).toBeInstanceOf(ApiError);
-		expect(error).toMatchObject({ status: 404, message: "not found" });
+		expect(error).toMatchObject({ status: 404, message: "not found", code: "not found" });
+	});
+	it("prefers human-readable body.message while preserving machine error code (Opus P2-7)", async () => {
+		const error = await new PikaApi(
+			"/",
+			(async () =>
+				jsonResponse(
+					{
+						error: "message_exceeds_context_window",
+						message: "Estimated prompt tokens (20500) exceed model context window budget (19904)",
+					},
+					413,
+				)) as typeof fetch,
+		)
+			.fetchRaw("cloud/conversations/cc_1/messages", {}, { method: "POST" })
+			.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(ApiError);
+		expect(error).toMatchObject({
+			status: 413,
+			message: "Estimated prompt tokens (20500) exceed model context window budget (19904)",
+			code: "message_exceeds_context_window",
+		});
+		expect(apiErrorCode(error)).toBe("message_exceeds_context_window");
 	});
 	it("parses canonical Step 4B ApiError codes for relay 413 too_large and relay_disabled", () => {
 		const relayTooLarge = new ApiError(413, "too_large", { error: "too_large", message: "message exceeds 32 KiB" });

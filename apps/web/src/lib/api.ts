@@ -80,6 +80,8 @@ export function generatePikaReqId(): string {
 }
 
 export class ApiError extends Error {
+	/** Machine-readable server error code (e.g. `body.error` or `body.code`), preserved even when `message` is human-readable. */
+	readonly code?: string;
 	constructor(
 		readonly status: number,
 		message: string,
@@ -88,17 +90,31 @@ export class ApiError extends Error {
 		readonly retryAfter?: number,
 		/** The `X-Pika-Req-Id` sent on owner API calls for Cloud trace correlation. */
 		readonly reqId?: string,
+		code?: string,
 	) {
 		super(message);
 		this.name = "ApiError";
+		const rec = body && typeof body === "object" ? (body as { error?: unknown; code?: unknown }) : undefined;
+		const inferredCode =
+			code ??
+			(typeof rec?.error === "string" && rec.error.trim()
+				? rec.error.trim()
+				: typeof rec?.code === "string" && rec.code.trim()
+					? rec.code.trim()
+					: undefined);
+		if (inferredCode !== undefined) this.code = inferredCode;
 	}
 }
 
-/** The server error code in an `ApiError`'s body (its `error` string field), if any. */
+/** The server error code in an `ApiError` (`error.code` or its `body.error`/`body.code` string field), if any. */
 export function apiErrorCode(cause: unknown): string | undefined {
-	if (!(cause instanceof ApiError) || !cause.body || typeof cause.body !== "object") return undefined;
-	const error = (cause.body as { error?: unknown }).error;
-	return typeof error === "string" ? error : undefined;
+	if (!(cause instanceof ApiError)) return undefined;
+	if (cause.code) return cause.code;
+	if (!cause.body || typeof cause.body !== "object") return undefined;
+	const rec = cause.body as { error?: unknown; code?: unknown };
+	if (typeof rec.error === "string") return rec.error;
+	if (typeof rec.code === "string") return rec.code;
+	return undefined;
 }
 
 function retryAfterOf(body: unknown, header: string | null): number | undefined {
@@ -404,14 +420,25 @@ export class PikaApi {
 			} catch {
 				body = undefined;
 			}
+			const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
+			const machineCode =
+				typeof rec?.error === "string" && rec.error.trim()
+					? rec.error.trim()
+					: typeof rec?.code === "string" && rec.code.trim()
+						? rec.code.trim()
+						: undefined;
+			const humanMessage =
+				typeof rec?.message === "string" && rec.message.trim() ? rec.message.trim() : undefined;
 			const detail =
-				body && typeof body === "object" && "error" in body ? String((body as { error: unknown }).error) : response.statusText;
+				humanMessage ??
+				(rec && "error" in rec && rec.error != null ? String(rec.error) : undefined) ??
+				response.statusText;
 			if (response.status === 401 && path !== "login") for (const listener of this.unauthorizedListeners) listener();
 			const retryAfter =
 				response.status === 429 || response.status === 503
 					? retryAfterOf(body, response.headers.get("Retry-After"))
 					: undefined;
-			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId);
+			throw new ApiError(response.status, detail || `HTTP ${response.status}`, body, retryAfter, reqId, machineCode);
 		}
 		return response;
 	}

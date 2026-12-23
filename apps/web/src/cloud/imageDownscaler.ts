@@ -8,6 +8,7 @@ export const CLOUD_QUEUED_WIRE_BUDGET_BYTES = 512 * 1024;
 export const CLOUD_MAX_INBOX_ITEMS = 8;
 export const CLOUD_MAX_USER_INBOX_BYTES = 896 * 1024;
 export const CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS = 4_096;
+export const CLOUD_IMAGE_TOKEN_COST_ESTIMATE = 1_600;
 export const CLOUD_BUDGET_WARN_RATIO = 0.85;
 
 export type CloudAllowedImageMime = CloudImageAttachment["mimeType"];
@@ -93,9 +94,15 @@ export function availableInputContextWindow(contextWindow: number, maxTokens: nu
 	return Math.max(0, ctxWin - maxOut - CLOUD_CONTEXT_SYSTEM_RESERVE_TOKENS);
 }
 
-/** Conservative prompt token estimate matching `workers/pika-conv/src/admission.ts` (`Math.ceil(utf8Bytes / 3)`). */
-export function estimateCloudPromptTokens(utf8Bytes: number): number {
-	return Math.ceil(Math.max(0, utf8Bytes) / 3);
+/**
+ * Conservative prompt token estimate matching `workers/pika-conv/src/admission.ts`:
+ * `Math.ceil(textUtf8Bytes / 3) + imageCount * 1600`.
+ * Image byte-size caps (`512 KiB` per image, `4 MiB` active context) are kept separate from token estimation.
+ */
+export function estimateCloudPromptTokens(textUtf8Bytes: number, imageCount = 0): number {
+	const safeBytes = Math.max(0, textUtf8Bytes);
+	const safeImages = Math.max(0, Math.trunc(imageCount));
+	return Math.ceil(safeBytes / 3) + safeImages * CLOUD_IMAGE_TOKEN_COST_ESTIMATE;
 }
 
 function formatCloudTokenCount(tokens: number): string {
@@ -167,8 +174,10 @@ export function estimateCloudSendBudget(input: CloudSendBudgetInput): CloudSendB
 			: null;
 
 	const existingContextTokens = Math.max(0, Math.trunc(input.existingContextTokens ?? 0));
-	const promptBytesForWindow = rawContentBytes + (!queued ? pendingInboxBytes : 0);
-	const estimatedPromptTokens = blocks.length > 0 ? estimateCloudPromptTokens(promptBytesForWindow) : 0;
+	const textUtf8Bytes = message.length > 0 ? utf8ByteLength(message) : 0;
+	const textBytesForWindow = textUtf8Bytes + (!queued ? pendingInboxBytes : 0);
+	const estimatedPromptTokens =
+		blocks.length > 0 ? estimateCloudPromptTokens(textBytesForWindow, images.length) : 0;
 	const totalEstimatedTokens = estimatedPromptTokens + existingContextTokens;
 	const contextWindowExceeded =
 		blocks.length > 0 &&

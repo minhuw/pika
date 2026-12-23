@@ -144,6 +144,9 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						cloudDrainMode={props.cloudCtrl.drainMode}
 						cloudAcceptNew={props.cloudCtrl.acceptNew}
 						cloudConversations={props.cloudCtrl.conversations}
+						cloudLoadingList={props.cloudCtrl.loadingList}
+						cloudListError={props.cloudCtrl.listError}
+						onRetryCloudList={() => void props.cloudCtrl.refreshList()}
 						cloudShowArchived={props.cloudCtrl.showArchived}
 						onToggleCloudArchived={props.cloudCtrl.setShowArchived}
 						cloudHasMore={props.cloudCtrl.hasMoreConversations}

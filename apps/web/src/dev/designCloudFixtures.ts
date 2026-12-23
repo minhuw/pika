@@ -314,6 +314,7 @@ export function createDesignCloudController(
 		exportConversation: async () => ({ ndjson: "", sealedEntryId: 42, count: 42, sha256: "e3b0c44298fc", incomplete: false }),
 		deleteConversation: async () => {},
 		loadEarlierMessages: async () => {},
+		retryLoadActive: () => {},
 		refreshList: async () => {},
 		refreshModels: async () => {},
 		clearError: () => {},

@@ -7,6 +7,7 @@ import {
 import type { HarnessModelOption, HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { ApiError, apiErrorCode, type PikaApi } from "./api";
 import { CLOUD_NODE_ID } from "./devices";
+import { StreamingSha256, sha256BytesHex, sha256TextHex } from "./sha256";
 
 export { CLOUD_NODE_ID };
 
@@ -184,7 +185,14 @@ export interface CloudSealResult {
 }
 
 export interface CloudExportResult {
-	ndjson: string;
+	/** Streamed NDJSON payload as a Blob built from `Uint8Array[]` chunks (never materialized as one V8 string). */
+	blob?: Blob;
+	/** Incrementally computed lowercase hex SHA-256 over streamed export bytes. */
+	computedSha256?: string;
+	/** Total byte length of the streamed NDJSON export. */
+	byteLength?: number;
+	/** Optional legacy UTF-8 string form for small in-memory test fixtures; omitted on streamed HTTP exports. */
+	ndjson?: string;
 	sealedEntryId: number | null;
 	count: number | null;
 	sha256: string | null;
@@ -236,6 +244,7 @@ export interface PutCloudMagpieSettingsRequest {
 
 export const CLOUD_PROVIDER_API_PROTOCOLS = [
 	"openai-completions",
+	"openai-responses",
 	"anthropic-messages",
 	"google-generative-ai",
 ] as const;
@@ -262,6 +271,7 @@ export interface CloudProviderConfigView {
 	hasApiKey: boolean;
 	keyHint: string | null;
 	enabled: boolean;
+	headers?: Record<string, string>;
 	contextWindow?: number | null;
 	maxTokens?: number | null;
 	updatedAt?: number | null;
@@ -274,6 +284,7 @@ export interface CloudProviderConfigInput {
 	baseUrl: string;
 	apiKey?: string;
 	enabled?: boolean;
+	headers?: Record<string, string>;
 	contextWindow?: number;
 	maxTokens?: number;
 }
@@ -296,7 +307,8 @@ export interface CloudMcpServerView {
 	hasAuthToken: boolean;
 	tokenHint: string | null;
 	enabled: boolean;
-	allowedTools?: string[];
+	headers?: Record<string, string>;
+	allowedTools?: string[] | null;
 	updatedAt?: number | null;
 }
 
@@ -307,6 +319,7 @@ export interface CloudMcpServerInput {
 	authToken?: string;
 	clearAuthToken?: boolean;
 	enabled?: boolean;
+	headers?: Record<string, string>;
 	allowedTools?: string[];
 }
 
@@ -367,6 +380,15 @@ export type CloudLocalBackupVerificationResult =
 	| { verified: false; reason: string; computedSha256?: string };
 
 /**
+ * True when a server response indicates the Cloud conversation has been permanently deleted/purged
+ * (`HTTP 410` or `error === "conversation_deleted"`).
+ */
+export function isCloudConversationDeletedError(cause: unknown): boolean {
+	if (!(cause instanceof ApiError)) return false;
+	return cause.status === 410 || apiErrorCode(cause) === "conversation_deleted";
+}
+
+/**
  * Classifies whether a Cloud request failure is outcome-uncertain (network drop, abort/timeout,
  * HTTP 408, or 5xx where the server may have committed before the response arrived) vs a
  * definitive 4xx rejection (`400`, `401`, `403`, `404`, `409`, `410`, `413`, `415`, `422`, `429`).
@@ -376,27 +398,21 @@ export function isUncertainCloudError(cause: unknown): boolean {
 	return cause.status === 0 || cause.status === 408 || cause.status >= 500;
 }
 
-/** Computes lowercase hex SHA-256 of raw bytes via WebCrypto (`crypto.subtle.digest`). */
+const STREAM_BLOB_FALLBACK_CHUNK_BYTES = 1024 * 1024;
+
+/** Computes lowercase hex SHA-256 of raw bytes incrementally without duplicating buffers. */
 export async function computeCloudExportBytesSha256(data: ArrayBuffer | Uint8Array): Promise<string> {
-	const subtle = globalThis.crypto?.subtle;
-	if (!subtle || typeof subtle.digest !== "function") {
-		throw new Error("WebCrypto SHA-256 digest is unavailable in this browser context.");
-	}
-	const src = data instanceof Uint8Array ? data : new Uint8Array(data);
-	const copy = new Uint8Array(src.byteLength);
-	copy.set(src);
-	const digest = await subtle.digest("SHA-256", copy);
-	return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+	return sha256BytesHex(data);
 }
 
-/** Computes lowercase hex SHA-256 of UTF-8 text via WebCrypto (`crypto.subtle.digest`). */
+/** Computes lowercase hex SHA-256 of UTF-8 text incrementally. */
 export async function computeCloudExportSha256(ndjson: string): Promise<string> {
-	return computeCloudExportBytesSha256(new TextEncoder().encode(ndjson));
+	return sha256TextHex(ndjson);
 }
 
-async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
-	if (typeof blob.arrayBuffer === "function") {
-		return new Uint8Array(await blob.arrayBuffer());
+async function readBlobSliceBytes(slice: Blob): Promise<Uint8Array> {
+	if (typeof slice.arrayBuffer === "function") {
+		return new Uint8Array(await slice.arrayBuffer());
 	}
 	const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
 		const reader = new FileReader();
@@ -405,14 +421,63 @@ async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
 			else reject(new Error("Could not read local backup file."));
 		};
 		reader.onerror = () => reject(reader.error ?? new Error("Could not read local backup file."));
-		reader.readAsArrayBuffer(blob);
+		reader.readAsArrayBuffer(slice);
 	});
 	return new Uint8Array(buffer);
 }
 
 /**
- * Re-verifies a user-selected local NDJSON backup file by computing its raw byte SHA-256 via WebCrypto
- * and comparing against the conversation's sealed manifest (`sealedSha256`).
+ * Streams a `ReadableStream<Uint8Array>` chunk-by-chunk, computing incremental SHA-256 in O(1) hasher
+ * state and optionally collecting owned `Uint8Array<ArrayBuffer>[]` chunks for `new Blob(chunks)`.
+ */
+async function hashReadableStream(
+	stream: ReadableStream<Uint8Array>,
+	collectChunks: boolean,
+): Promise<{ sha256: string; byteLength: number; chunks: Uint8Array<ArrayBuffer>[] }> {
+	const hasher = new StreamingSha256();
+	const chunks: Uint8Array<ArrayBuffer>[] = [];
+	let byteLength = 0;
+	const reader = stream.getReader();
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			hasher.update(value);
+			byteLength += value.byteLength;
+			if (collectChunks) {
+				const copy = new Uint8Array(new ArrayBuffer(value.byteLength));
+				copy.set(value);
+				chunks.push(copy);
+			}
+		}
+	} finally {
+		reader.releaseLock();
+	}
+	return { sha256: hasher.digestHex(), byteLength, chunks };
+}
+
+/** Computes lowercase hex SHA-256 of a `Blob` / `File` chunk-by-chunk via `blob.stream()` (or bounded 1 MiB slices). */
+export async function computeCloudBlobSha256(file: Blob): Promise<{ sha256: string; byteLength: number }> {
+	if (typeof file.stream === "function") {
+		const { sha256, byteLength } = await hashReadableStream(file.stream(), false);
+		return { sha256, byteLength };
+	}
+	const hasher = new StreamingSha256();
+	let offset = 0;
+	while (offset < file.size) {
+		const slice = file.slice(offset, Math.min(file.size, offset + STREAM_BLOB_FALLBACK_CHUNK_BYTES));
+		const chunk = await readBlobSliceBytes(slice);
+		hasher.update(chunk);
+		offset += chunk.byteLength;
+		if (chunk.byteLength === 0) break;
+	}
+	return { sha256: hasher.digestHex(), byteLength: offset };
+}
+
+/**
+ * Re-verifies a user-selected local NDJSON backup file by streaming its bytes chunk-by-chunk
+ * through incremental SHA-256 (`file.stream()`) and comparing against the conversation's sealed manifest (`sealedSha256`).
  */
 export async function verifyLocalCloudBackupFile(
 	file: Blob,
@@ -425,11 +490,12 @@ export async function verifyLocalCloudBackupFile(
 			reason: "Conversation is missing a valid 64-character sealed SHA-256 manifest.",
 		};
 	}
-	let bytes: Uint8Array;
 	let computedSha256: string;
+	let fileSize: number;
 	try {
-		bytes = await readBlobBytes(file);
-		computedSha256 = await computeCloudExportBytesSha256(bytes);
+		const hashed = await computeCloudBlobSha256(file);
+		computedSha256 = hashed.sha256;
+		fileSize = hashed.byteLength;
 	} catch (cause) {
 		return {
 			verified: false,
@@ -443,14 +509,15 @@ export async function verifyLocalCloudBackupFile(
 			reason: `Local file SHA-256 (${computedSha256.slice(0, 12)}…) does not match sealed manifest (${expectedSha.slice(0, 12)}…).`,
 		};
 	}
-	return { verified: true, computedSha256, fileSize: bytes.byteLength };
+	return { verified: true, computedSha256, fileSize };
 }
 
 /**
  * Verifies a downloaded Cloud NDJSON export client-side before allowing conditional sealed deletion (RFC-010 P0-01):
  * - Rejects `incomplete === true` (`X-Pika-Export-Incomplete`)
  * - Requires a valid non-negative integer `sealedEntryId` and 64-hex `X-Pika-Export-Sha256`
- * - Recomputes SHA-256 of `result.ndjson` via `crypto.subtle.digest` and compares against `X-Pika-Export-Sha256`
+ * - Uses incrementally computed SHA-256 over the streamed bytes (or hashes `blob` / `ndjson` incrementally)
+ *   and compares against `X-Pika-Export-Sha256`
  * - When `expected` is provided, requires exact match against the conversation's sealed manifest.
  */
 export async function verifyCloudExportResult(
@@ -479,7 +546,19 @@ export async function verifyCloudExportResult(
 
 	let computedSha256: string;
 	try {
-		computedSha256 = await computeCloudExportSha256(result.ndjson);
+		const precomputed = result.computedSha256?.trim().toLowerCase();
+		if (precomputed && SHA256_HEX_RE.test(precomputed)) {
+			computedSha256 = precomputed;
+		} else if (result.blob) {
+			computedSha256 = (await computeCloudBlobSha256(result.blob)).sha256;
+		} else if (typeof result.ndjson === "string") {
+			computedSha256 = await computeCloudExportSha256(result.ndjson);
+		} else {
+			return {
+				verified: false,
+				reason: "Export payload is missing bytes for client-side SHA-256 verification.",
+			};
+		}
 	} catch (cause) {
 		return {
 			verified: false,
@@ -1136,6 +1215,8 @@ export interface SubscribeCloudEventsOptions {
 	) => Promise<void> | void;
 	/** Called when the transport mode changes (`sse`, `polling`, `dormant`, `closed`). */
 	onModeChange?: (mode: CloudTransportMode) => void;
+	/** Called when the conversation is terminally purged/deleted (`event: purged` or HTTP `410 conversation_deleted`). */
+	onDeleted?: (reason: "purged" | "http_410", error?: unknown) => void;
 	/** Called on non-fatal stream errors (e.g. `404`/`503` degraded status). */
 	onError?: (error: unknown) => void;
 	/** Active polling interval when `"sse"` is absent (ms, default 2000). */
@@ -1449,13 +1530,28 @@ export class CloudApiClient {
 				{ method: "GET" },
 				"application/x-ndjson, application/json",
 			);
-			const ndjson = await response.text();
 			const sealedEntryId = parseOptionalHeaderInt(response.headers.get("X-Pika-Export-Sealed-Entry-Id"));
 			const count = parseOptionalHeaderInt(response.headers.get("X-Pika-Export-Count"));
 			const sha256 = response.headers.get("X-Pika-Export-Sha256")?.trim() || null;
 			const incompleteHeader = response.headers.get("X-Pika-Export-Incomplete")?.trim();
 			const incomplete = incompleteHeader === "1" || incompleteHeader === "true";
-			return { ndjson, sealedEntryId, count, sha256, incomplete };
+
+			let blob: Blob;
+			let computedSha256: string;
+			let byteLength: number;
+			if (response.body && typeof response.body.getReader === "function") {
+				const streamed = await hashReadableStream(response.body, true);
+				blob = new Blob(streamed.chunks, { type: "application/x-ndjson;charset=utf-8" });
+				computedSha256 = streamed.sha256;
+				byteLength = streamed.byteLength;
+			} else {
+				const rawBlob = await response.blob();
+				blob = new Blob([rawBlob], { type: "application/x-ndjson;charset=utf-8" });
+				const hashed = await computeCloudBlobSha256(blob);
+				computedSha256 = hashed.sha256;
+				byteLength = hashed.byteLength;
+			}
+			return { blob, computedSha256, byteLength, sealedEntryId, count, sha256, incomplete };
 		} catch (error) {
 			this.handleError(error);
 		}
@@ -1594,7 +1690,16 @@ export class CloudApiClient {
 				timer = undefined;
 				if (closed) return;
 				void Promise.resolve(options.onResync("poll"))
-					.catch((err) => options.onError?.(err))
+					.catch((err) => {
+						if (isCloudConversationDeletedError(err)) {
+							closed = true;
+							clearTimer();
+							setMode("closed");
+							options.onDeleted?.("http_410", err);
+							return;
+						}
+						options.onError?.(err);
+					})
 					.finally(() => {
 						if (!closed && !useSse) schedulePoll(false);
 					});
@@ -1611,6 +1716,7 @@ export class CloudApiClient {
 
 			let receivedIdleClose = false;
 			let receivedResyncRequired = false;
+			let receivedPurged = false;
 
 			try {
 				const afterEntry = options.getAfterEntry();
@@ -1625,6 +1731,16 @@ export class CloudApiClient {
 
 				const parser = createSseParser((frame) => {
 					if (closed) return;
+					if (frame.event === "purged") {
+						receivedPurged = true;
+						closed = true;
+						clearTimer();
+						setMode("closed");
+						options.onEvent(frame);
+						options.onDeleted?.("purged");
+						ctrl.abort();
+						return;
+					}
 					if (frame.event === "idle_close") {
 						receivedIdleClose = true;
 						dormant = true;
@@ -1674,9 +1790,15 @@ export class CloudApiClient {
 					parser.flush();
 				}
 			} catch (error) {
-				if (closed) return;
+				if (closed || receivedPurged) return;
 				if ((error as { name?: string })?.name === "AbortError" && (receivedIdleClose || receivedResyncRequired)) {
 					// Expected graceful abort after idle_close or resync_required.
+				} else if (isCloudConversationDeletedError(error)) {
+					closed = true;
+					clearTimer();
+					setMode("closed");
+					options.onDeleted?.("http_410", error);
+					return;
 				} else if (error instanceof ApiError && (error.status === 404 || error.status === 503)) {
 					this.options.onDegradedStatus?.(error);
 					options.onError?.(error);
@@ -1691,7 +1813,7 @@ export class CloudApiClient {
 				}
 			}
 
-			if (closed) return;
+			if (closed || receivedPurged) return;
 
 			if (receivedIdleClose) {
 				// Stay dormant until woken by WS `cloud_conv_status`, window focus/reconnect, or local submit.
@@ -1751,7 +1873,9 @@ export class CloudApiClient {
 /** Triggers a browser file download of a Cloud Conversation NDJSON export. */
 export function triggerCloudExportDownload(conversationId: string, exportResult: CloudExportResult): void {
 	if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-	const blob = new Blob([exportResult.ndjson], { type: "application/x-ndjson;charset=utf-8" });
+	const blob =
+		exportResult.blob ??
+		new Blob([exportResult.ndjson ?? ""], { type: "application/x-ndjson;charset=utf-8" });
 	const url = URL.createObjectURL(blob);
 	const anchor = document.createElement("a");
 	anchor.href = url;

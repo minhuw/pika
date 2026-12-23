@@ -1,17 +1,18 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Cloud, Lock, Plus, Plug, Server, ShieldAlert, Trash2 } from "lucide-react";
+import { Cloud, Lock, Plus, Plug, Server, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { CLOUD_MODELS_KEY } from "../../cloud/useCloudConversations";
 import { useApi } from "../../lib/api";
 import {
 	CLOUD_MCP_MAX_SERVERS,
-	CLOUD_PROVIDER_API_PROTOCOLS,
 	CloudApiClient,
 	type CloudMagpieSettingsResponse,
 	type CloudMcpServerInput,
+	type CloudMcpServerView,
 	type CloudMcpSettingsResponse,
 	type CloudProviderApiProtocol,
 	type CloudProviderConfigInput,
+	type CloudProviderConfigView,
 	type CloudProvidersSettingsResponse,
 	validateCloudHttpsOrigin,
 	validateCloudProviderModelLimits,
@@ -19,21 +20,34 @@ import {
 import { invalidateHealthCache, invalidateHealthOnDegradedStatus } from "../../lib/relay";
 import { SettingsDisclosure } from "../../nodes/workspace/settingsPrimitives";
 import { Icon, UI_ICON_STROKE } from "../icons";
-import { Callout, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
+import { Callout, cx, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui-shadcn/select";
 
-const CLOUD_PROVIDER_API_ITEMS: readonly { value: CloudProviderApiProtocol; label: string }[] = [
+export const CLOUD_PROVIDER_API_ITEMS: readonly { value: CloudProviderApiProtocol; label: string }[] = [
 	{ value: "openai-completions", label: "OpenAI Completions" },
+	{ value: "openai-responses", label: "OpenAI Responses" },
 	{ value: "anthropic-messages", label: "Anthropic Messages" },
 	{ value: "google-generative-ai", label: "Google Generative AI" },
 ];
 
-function normalizeProviderApi(raw: string | undefined): CloudProviderApiProtocol {
-	return (CLOUD_PROVIDER_API_PROTOCOLS as readonly string[]).includes(raw ?? "")
-		? (raw as CloudProviderApiProtocol)
-		: "openai-completions";
+/**
+ * Normalizes a Cloud provider API protocol without silently downgrading supported or custom server values
+ * (e.g. `openai-responses` is preserved verbatim and never rewritten to `openai-completions`).
+ */
+export function normalizeCloudProviderApi(raw: string | undefined): string {
+	const trimmed = raw?.trim();
+	return trimmed ? trimmed : "openai-completions";
+}
+
+function cloneCustomHeaders(raw: Record<string, string> | undefined | null): Record<string, string> {
+	if (!raw || typeof raw !== "object") return {};
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (typeof v === "string") out[k] = v;
+	}
+	return out;
 }
 
 export const CLOUD_MAGPIE_SETTINGS_KEY = ["settings", "magpie-cloud"] as const;
@@ -351,7 +365,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 // ---------------------------------------------------------------------------------------------------------------
 // 2. Stage 4 Direct Cloud Providers (`vault:cloud_providers`)
 
-interface EditableCloudProvider {
+export interface EditableCloudProvider {
 	localKey: string;
 	id: string;
 	name: string;
@@ -364,6 +378,95 @@ interface EditableCloudProvider {
 	originalBaseUrl: string | null;
 	hasApiKey: boolean;
 	keyHint: string | null;
+	originalHeaders: Record<string, string>;
+	headersCleared: boolean;
+	confirmHeadersForNewOrigin: boolean;
+}
+
+export function mapCloudProviderToEditable(p: CloudProviderConfigView): EditableCloudProvider {
+	return {
+		localKey: `srv:${p.id}`,
+		id: p.id,
+		name: p.name ?? p.id,
+		api: normalizeCloudProviderApi(p.api),
+		baseUrl: p.baseUrl,
+		apiKey: "",
+		enabled: p.enabled,
+		contextWindowText: p.contextWindow != null ? String(p.contextWindow) : "",
+		maxTokensText: p.maxTokens != null ? String(p.maxTokens) : "",
+		originalBaseUrl: p.baseUrl,
+		hasApiKey: p.hasApiKey,
+		keyHint: p.keyHint,
+		originalHeaders: cloneCustomHeaders(p.headers),
+		headersCleared: false,
+		confirmHeadersForNewOrigin: false,
+	};
+}
+
+export function serializeCloudProvidersForSave(
+	rows: readonly EditableCloudProvider[],
+): { ok: true; payload: CloudProviderConfigInput[] } | { ok: false; error: string } {
+	const seenIds = new Set<string>();
+	const payload: CloudProviderConfigInput[] = [];
+	for (const row of rows) {
+		const id = row.id.trim().toLowerCase();
+		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) {
+			return { ok: false, error: `Provider ID "${row.id || "(empty)"}" must match lowercase alphanumeric slug format.` };
+		}
+		if (seenIds.has(id)) {
+			return { ok: false, error: `Duplicate provider ID "${id}".` };
+		}
+		seenIds.add(id);
+		const validated = validateCloudHttpsOrigin(row.baseUrl, { allowPath: true });
+		if (!validated.ok) {
+			return { ok: false, error: `${row.name || id}: ${validated.error}` };
+		}
+		const prevNorm = row.originalBaseUrl ? validateCloudHttpsOrigin(row.originalBaseUrl, { allowPath: true }) : null;
+		const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
+		const trimmedKey = row.apiKey.trim();
+		if ((!row.hasApiKey || originChanged) && !trimmedKey) {
+			return {
+				ok: false,
+				error: `${row.name || id}: API key is required when adding a provider or changing its Base URL origin.`,
+			};
+		}
+		const headerKeys = Object.keys(row.originalHeaders);
+		let headersToSend: Record<string, string> | undefined;
+		if (headerKeys.length > 0 && !row.headersCleared) {
+			if (originChanged && !row.confirmHeadersForNewOrigin) {
+				return {
+					ok: false,
+					error: `${row.name || id}: Base URL origin changed — clear custom headers (${headerKeys.join(", ")}) or confirm keeping them for the new origin.`,
+				};
+			}
+			headersToSend = { ...row.originalHeaders };
+		}
+		const parsedCw = parseOptionalPositiveInt(row.contextWindowText);
+		if (!parsedCw.ok) {
+			return { ok: false, error: `${row.name || id}: Context window must be a whole number of tokens.` };
+		}
+		const parsedMt = parseOptionalPositiveInt(row.maxTokensText);
+		if (!parsedMt.ok) {
+			return { ok: false, error: `${row.name || id}: Max output tokens must be a whole number of tokens.` };
+		}
+		const limitErr = validateCloudProviderModelLimits(parsedCw.value, parsedMt.value);
+		if (limitErr) {
+			return { ok: false, error: `${row.name || id}: ${limitErr}` };
+		}
+		const normalizedApi = normalizeCloudProviderApi(row.api);
+		payload.push({
+			id,
+			...(row.name.trim() ? { name: row.name.trim() } : {}),
+			api: normalizedApi,
+			baseUrl: validated.normalized,
+			...(trimmedKey ? { apiKey: trimmedKey } : {}),
+			enabled: row.enabled,
+			...(headersToSend ? { headers: headersToSend } : {}),
+			...(parsedCw.value !== undefined ? { contextWindow: parsedCw.value } : {}),
+			...(parsedMt.value !== undefined ? { maxTokens: parsedMt.value } : {}),
+		});
+	}
+	return { ok: true, payload };
 }
 
 function parseOptionalPositiveInt(raw: string): { ok: true; value: number | undefined } | { ok: false } {
@@ -393,20 +496,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 
 	useEffect(() => {
 		if (!data || dirty) return;
-		const mapped: EditableCloudProvider[] = (data.providers ?? []).map((p) => ({
-			localKey: `srv:${p.id}`,
-			id: p.id,
-			name: p.name ?? p.id,
-			api: normalizeProviderApi(p.api),
-			baseUrl: p.baseUrl,
-			apiKey: "",
-			enabled: p.enabled,
-			contextWindowText: p.contextWindow != null ? String(p.contextWindow) : "",
-			maxTokensText: p.maxTokens != null ? String(p.maxTokens) : "",
-			originalBaseUrl: p.baseUrl,
-			hasApiKey: p.hasApiKey,
-			keyHint: p.keyHint,
-		}));
+		const mapped: EditableCloudProvider[] = (data.providers ?? []).map(mapCloudProviderToEditable);
 		setRows(mapped);
 		if (mapped.length > 0) setOpen(true);
 	}, [data, dirty]);
@@ -467,6 +557,9 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 				originalBaseUrl: null,
 				hasApiKey: false,
 				keyHint: null,
+				originalHeaders: {},
+				headersCleared: false,
+				confirmHeadersForNewOrigin: false,
 			},
 		]);
 	};
@@ -475,59 +568,13 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 		event.preventDefault();
 		if (busy) return;
 		setNotice(null);
-		const seenIds = new Set<string>();
-		const payload: CloudProviderConfigInput[] = [];
-		for (const row of rows) {
-			const id = row.id.trim().toLowerCase();
-			if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) {
-				setFormError(`Provider ID "${row.id || "(empty)"}" must match lowercase alphanumeric slug format.`);
-				return;
-			}
-			if (seenIds.has(id)) {
-				setFormError(`Duplicate provider ID "${id}".`);
-				return;
-			}
-			seenIds.add(id);
-			const validated = validateCloudHttpsOrigin(row.baseUrl, { allowPath: true });
-			if (!validated.ok) {
-				setFormError(`${row.name || id}: ${validated.error}`);
-				return;
-			}
-			const prevNorm = row.originalBaseUrl ? validateCloudHttpsOrigin(row.originalBaseUrl, { allowPath: true }) : null;
-			const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
-			const trimmedKey = row.apiKey.trim();
-			if ((!row.hasApiKey || originChanged) && !trimmedKey) {
-				setFormError(`${row.name || id}: API key is required when adding a provider or changing its Base URL origin.`);
-				return;
-			}
-			const parsedCw = parseOptionalPositiveInt(row.contextWindowText);
-			if (!parsedCw.ok) {
-				setFormError(`${row.name || id}: Context window must be a whole number of tokens.`);
-				return;
-			}
-			const parsedMt = parseOptionalPositiveInt(row.maxTokensText);
-			if (!parsedMt.ok) {
-				setFormError(`${row.name || id}: Max output tokens must be a whole number of tokens.`);
-				return;
-			}
-			const limitErr = validateCloudProviderModelLimits(parsedCw.value, parsedMt.value);
-			if (limitErr) {
-				setFormError(`${row.name || id}: ${limitErr}`);
-				return;
-			}
-			payload.push({
-				id,
-				...(row.name.trim() ? { name: row.name.trim() } : {}),
-				...(row.api.trim() ? { api: row.api.trim() } : {}),
-				baseUrl: validated.normalized,
-				...(trimmedKey ? { apiKey: trimmedKey } : {}),
-				enabled: row.enabled,
-				...(parsedCw.value !== undefined ? { contextWindow: parsedCw.value } : {}),
-				...(parsedMt.value !== undefined ? { maxTokens: parsedMt.value } : {}),
-			});
+		const serialized = serializeCloudProvidersForSave(rows);
+		if (!serialized.ok) {
+			setFormError(serialized.error);
+			return;
 		}
 		setFormError(null);
-		saveMutation.mutate(payload);
+		saveMutation.mutate(serialized.payload);
 	};
 
 	if (query.isError) return null;
@@ -570,7 +617,18 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 							<p className="text-[12px] text-muted">No direct cloud providers configured. Cloud Magpie is used by default.</p>
 						) : (
 							<div className="space-y-3">
-								{rows.map((row, idx) => (
+								{rows.map((row, idx) => {
+									const rowApi = normalizeCloudProviderApi(row.api);
+									const rowApiItems = CLOUD_PROVIDER_API_ITEMS.some((opt) => opt.value === rowApi)
+										? CLOUD_PROVIDER_API_ITEMS
+										: [...CLOUD_PROVIDER_API_ITEMS, { value: rowApi, label: rowApi }];
+									const headerKeys = Object.keys(row.originalHeaders);
+									const prevNorm = row.originalBaseUrl
+										? validateCloudHttpsOrigin(row.originalBaseUrl, { allowPath: true })
+										: null;
+									const nextNorm = validateCloudHttpsOrigin(row.baseUrl, { allowPath: true });
+									const rowOriginChanged = Boolean(prevNorm?.ok && nextNorm.ok && prevNorm.origin !== nextNorm.origin);
+									return (
 									<div
 										key={row.localKey}
 										data-cloud-provider-row={row.id || idx}
@@ -630,7 +688,12 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 												disabled={busy}
 												onChange={(e) => {
 													setDirty(true);
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, baseUrl: e.target.value } : r)));
+													setFormError(null);
+													setRows((prev) =>
+														prev.map((r, i) =>
+															i === idx ? { ...r, baseUrl: e.target.value, confirmHeadersForNewOrigin: false } : r,
+														),
+													);
 												}}
 												placeholder="https://api.openai.com/v1 or https://api.anthropic.com"
 												aria-label={`Provider Base URL ${idx + 1}`}
@@ -655,8 +718,8 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 										<div className="flex flex-wrap items-center gap-2">
 											<span className="text-[11px] font-medium text-muted">API Protocol</span>
 											<Select
-												items={CLOUD_PROVIDER_API_ITEMS}
-												value={normalizeProviderApi(row.api)}
+												items={rowApiItems}
+												value={rowApi}
 												disabled={busy}
 												onValueChange={(next) => {
 													if (!next) return;
@@ -673,7 +736,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 													<SelectValue />
 												</SelectTrigger>
 												<SelectContent>
-													{CLOUD_PROVIDER_API_ITEMS.map((opt) => (
+													{rowApiItems.map((opt) => (
 														<SelectItem key={opt.value} value={opt.value} data-cloud-provider-api-option={opt.value}>
 															{opt.label}
 														</SelectItem>
@@ -722,8 +785,111 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 												data-cloud-provider-max-tokens={idx}
 											/>
 										</div>
+
+										{headerKeys.length > 0 && (
+											<div
+												data-cloud-provider-headers-bar={idx}
+												className={cx(
+													"flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-2.5 py-1.5 text-[11px]",
+													rowOriginChanged && !row.headersCleared
+														? "border-yellow/35 bg-yellow-soft/60 text-ink"
+														: "border-line bg-page/60 text-muted",
+												)}
+											>
+												{row.headersCleared ? (
+													<>
+														<span>Custom headers ({headerKeys.join(", ")}) will be cleared on save.</span>
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															disabled={busy}
+															data-cloud-provider-restore-headers={idx}
+															onClick={() => {
+																setDirty(true);
+																setFormError(null);
+																setRows((prev) =>
+																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: false } : r)),
+																);
+															}}
+														>
+															Restore headers
+														</Button>
+													</>
+												) : rowOriginChanged ? (
+													<>
+														<span className="min-w-0 flex-1">
+															Base URL origin changed — custom headers ({headerKeys.join(", ")}) require clearing or confirmation.
+														</span>
+														<div className="flex flex-wrap items-center gap-2">
+															<label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-ink">
+																<input
+																	type="checkbox"
+																	checked={row.confirmHeadersForNewOrigin}
+																	disabled={busy}
+																	data-cloud-provider-confirm-headers={idx}
+																	onChange={(e) => {
+																		setDirty(true);
+																		setFormError(null);
+																		setRows((prev) =>
+																			prev.map((r, i) =>
+																				i === idx ? { ...r, confirmHeadersForNewOrigin: e.target.checked } : r,
+																			),
+																		);
+																	}}
+																/>
+																<span>Keep for new origin</span>
+															</label>
+															<Button
+																type="button"
+																size="sm"
+																variant="ghost"
+																disabled={busy}
+																data-cloud-provider-clear-headers={idx}
+																onClick={() => {
+																	setDirty(true);
+																	setFormError(null);
+																	setRows((prev) =>
+																		prev.map((r, i) =>
+																			i === idx
+																				? { ...r, headersCleared: true, confirmHeadersForNewOrigin: false }
+																				: r,
+																		),
+																	);
+																}}
+															>
+																Clear headers
+															</Button>
+														</div>
+													</>
+												) : (
+													<>
+														<span data-cloud-provider-headers-preserved={idx}>
+															Preserving {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}) on same origin.
+														</span>
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															disabled={busy}
+															data-cloud-provider-clear-headers={idx}
+															onClick={() => {
+																setDirty(true);
+																setFormError(null);
+																setRows((prev) =>
+																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: true } : r)),
+																);
+															}}
+														>
+															Clear headers
+														</Button>
+													</>
+												)}
+											</div>
+										)}
 									</div>
-								))}
+									);
+								})}
 							</div>
 						)}
 
@@ -760,7 +926,9 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 // ---------------------------------------------------------------------------------------------------------------
 // 3. Stage 4 Remote Cloud MCP Servers (`vault:cloud_mcp`)
 
-interface EditableCloudMcpServer {
+export type CloudMcpAllowedToolsMode = "all" | "allowlist";
+
+export interface EditableCloudMcpServer {
 	localKey: string;
 	id: string;
 	name: string;
@@ -768,10 +936,106 @@ interface EditableCloudMcpServer {
 	authToken: string;
 	clearAuthToken: boolean;
 	enabled: boolean;
-	allowedToolsText: string;
+	allowedToolsMode: CloudMcpAllowedToolsMode;
+	allowedTools: string[];
+	newAllowedTool: string;
+	originalAllowedTools: string[] | undefined;
+	allowedToolsTouched: boolean;
 	originalUrl: string | null;
 	hasAuthToken: boolean;
 	tokenHint: string | null;
+	originalHeaders: Record<string, string>;
+	headersCleared: boolean;
+	confirmHeadersForNewOrigin: boolean;
+}
+
+export function mapCloudMcpServerToEditable(s: CloudMcpServerView): EditableCloudMcpServer {
+	const hasExplicitAllowlist = Array.isArray(s.allowedTools);
+	return {
+		localKey: `mcp:${s.id}`,
+		id: s.id,
+		name: s.name,
+		url: s.url,
+		authToken: "",
+		clearAuthToken: false,
+		enabled: s.enabled,
+		allowedToolsMode: hasExplicitAllowlist ? "allowlist" : "all",
+		allowedTools: hasExplicitAllowlist ? [...s.allowedTools!] : [],
+		newAllowedTool: "",
+		originalAllowedTools: hasExplicitAllowlist ? [...s.allowedTools!] : undefined,
+		allowedToolsTouched: false,
+		originalUrl: s.url,
+		hasAuthToken: s.hasAuthToken,
+		tokenHint: s.tokenHint,
+		originalHeaders: cloneCustomHeaders(s.headers),
+		headersCleared: false,
+		confirmHeadersForNewOrigin: false,
+	};
+}
+
+export function serializeCloudMcpServersForSave(
+	rows: readonly EditableCloudMcpServer[],
+): { ok: true; payload: CloudMcpServerInput[] } | { ok: false; error: string } {
+	const seenIds = new Set<string>();
+	const payload: CloudMcpServerInput[] = [];
+	for (const row of rows) {
+		const id = row.id.trim().toLowerCase();
+		if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) {
+			return { ok: false, error: `MCP server ID "${row.id || "(empty)"}" must match lowercase alphanumeric slug format.` };
+		}
+		if (seenIds.has(id)) {
+			return { ok: false, error: `Duplicate MCP server ID "${id}".` };
+		}
+		seenIds.add(id);
+		const validated = validateCloudHttpsOrigin(row.url, { allowPath: true, allowQuery: true });
+		if (!validated.ok) {
+			return { ok: false, error: `${row.name || id}: ${validated.error}` };
+		}
+		const prevNorm = row.originalUrl ? validateCloudHttpsOrigin(row.originalUrl, { allowPath: true, allowQuery: true }) : null;
+		const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
+		const trimmedToken = row.authToken.trim();
+		if (row.hasAuthToken && originChanged && !row.clearAuthToken && !trimmedToken) {
+			return {
+				ok: false,
+				error: `${row.name || id}: MCP URL origin changed — enter a new auth token or clear the saved token.`,
+			};
+		}
+		const headerKeys = Object.keys(row.originalHeaders);
+		let headersToSend: Record<string, string> | undefined;
+		if (headerKeys.length > 0 && !row.headersCleared) {
+			if (originChanged && !row.confirmHeadersForNewOrigin) {
+				return {
+					ok: false,
+					error: `${row.name || id}: MCP URL origin changed — clear custom headers (${headerKeys.join(", ")}) or confirm keeping them for the new origin.`,
+				};
+			}
+			headersToSend = { ...row.originalHeaders };
+		}
+
+		let allowedToolsToSend: string[] | undefined;
+		if (!row.allowedToolsTouched) {
+			allowedToolsToSend = row.originalAllowedTools !== undefined ? [...row.originalAllowedTools] : undefined;
+		} else if (row.allowedToolsMode === "allowlist") {
+			const pendingTool = row.newAllowedTool.trim();
+			allowedToolsToSend =
+				pendingTool && !row.allowedTools.includes(pendingTool)
+					? [...row.allowedTools, pendingTool]
+					: [...row.allowedTools];
+		} else {
+			allowedToolsToSend = undefined;
+		}
+
+		payload.push({
+			id,
+			name: row.name.trim() || id,
+			url: validated.normalized,
+			...(row.clearAuthToken ? { clearAuthToken: true } : trimmedToken ? { authToken: trimmedToken } : {}),
+			enabled: row.enabled,
+			...(headersToSend ? { headers: headersToSend } : {}),
+			...(allowedToolsToSend !== undefined ? { allowedTools: allowedToolsToSend } : {}),
+		});
+	}
+	return { ok: true, payload };
 }
 
 export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message: string) => void }) {
@@ -793,19 +1057,7 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 
 	useEffect(() => {
 		if (!data || dirty) return;
-		const mapped: EditableCloudMcpServer[] = (data.servers ?? []).map((s) => ({
-			localKey: `mcp:${s.id}`,
-			id: s.id,
-			name: s.name,
-			url: s.url,
-			authToken: "",
-			clearAuthToken: false,
-			enabled: s.enabled,
-			allowedToolsText: (s.allowedTools ?? []).join(", "),
-			originalUrl: s.url,
-			hasAuthToken: s.hasAuthToken,
-			tokenHint: s.tokenHint,
-		}));
+		const mapped: EditableCloudMcpServer[] = (data.servers ?? []).map(mapCloudMcpServerToEditable);
 		setRows(mapped);
 		if (mapped.length > 0) setOpen(true);
 	}, [data, dirty]);
@@ -861,58 +1113,52 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 				authToken: "",
 				clearAuthToken: false,
 				enabled: true,
-				allowedToolsText: "",
+				allowedToolsMode: "all",
+				allowedTools: [],
+				newAllowedTool: "",
+				originalAllowedTools: undefined,
+				allowedToolsTouched: false,
 				originalUrl: null,
 				hasAuthToken: false,
 				tokenHint: null,
+				originalHeaders: {},
+				headersCleared: false,
+				confirmHeadersForNewOrigin: false,
 			},
 		]);
+	};
+
+	const addAllowedTool = (idx: number) => {
+		setDirty(true);
+		setFormError(null);
+		setRows((prev) =>
+			prev.map((r, i) => {
+				if (i !== idx) return r;
+				const trimmed = r.newAllowedTool.trim();
+				if (!trimmed) return r;
+				const nextTools = r.allowedTools.includes(trimmed) ? r.allowedTools : [...r.allowedTools, trimmed];
+				return {
+					...r,
+					allowedToolsMode: "allowlist",
+					allowedTools: nextTools,
+					newAllowedTool: "",
+					allowedToolsTouched: true,
+				};
+			}),
+		);
 	};
 
 	const handleSave = (event: React.FormEvent) => {
 		event.preventDefault();
 		if (busy) return;
 		setNotice(null);
-		const seenIds = new Set<string>();
-		const payload: CloudMcpServerInput[] = [];
-		for (const row of rows) {
-			const id = row.id.trim().toLowerCase();
-			if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) {
-				setFormError(`MCP server ID "${row.id || "(empty)"}" must match lowercase alphanumeric slug format.`);
-				return;
-			}
-			if (seenIds.has(id)) {
-				setFormError(`Duplicate MCP server ID "${id}".`);
-				return;
-			}
-			seenIds.add(id);
-			const validated = validateCloudHttpsOrigin(row.url, { allowPath: true, allowQuery: true });
-			if (!validated.ok) {
-				setFormError(`${row.name || id}: ${validated.error}`);
-				return;
-			}
-			const prevNorm = row.originalUrl ? validateCloudHttpsOrigin(row.originalUrl, { allowPath: true, allowQuery: true }) : null;
-			const originChanged = !prevNorm || !prevNorm.ok || prevNorm.origin !== validated.origin;
-			const trimmedToken = row.authToken.trim();
-			if (row.hasAuthToken && originChanged && !row.clearAuthToken && !trimmedToken) {
-				setFormError(`${row.name || id}: MCP URL origin changed — enter a new auth token or clear the saved token.`);
-				return;
-			}
-			const allowedTools = row.allowedToolsText
-				.split(",")
-				.map((s) => s.trim())
-				.filter(Boolean);
-			payload.push({
-				id,
-				name: row.name.trim() || id,
-				url: validated.normalized,
-				...(row.clearAuthToken ? { clearAuthToken: true } : trimmedToken ? { authToken: trimmedToken } : {}),
-				enabled: row.enabled,
-				...(allowedTools.length > 0 ? { allowedTools } : {}),
-			});
+		const serialized = serializeCloudMcpServersForSave(rows);
+		if (!serialized.ok) {
+			setFormError(serialized.error);
+			return;
 		}
 		setFormError(null);
-		saveMutation.mutate(payload);
+		saveMutation.mutate(serialized.payload);
 	};
 
 	if (query.isError) return null;
@@ -943,7 +1189,8 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 						<p className="flex items-center gap-1.5 text-[12px] text-muted">
 							<ShieldAlert size={13} {...LUCIDE} className="shrink-0 text-subtle" />
 							<span>
-								Invoking a Cloud MCP server irreversibly locks that conversation to <strong className="font-medium text-ink">external_tools</strong> (disabling Memory).
+								Enabling Cloud MCP on a conversation immediately and irreversibly locks that conversation to{" "}
+								<strong className="font-medium text-ink">external_tools</strong> (disabling Private Memory).
 							</span>
 						</p>
 
@@ -962,7 +1209,14 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 							<p className="text-[12px] text-muted">No remote Cloud MCP servers allowlisted yet.</p>
 						) : (
 							<div className="space-y-3">
-								{rows.map((row, idx) => (
+								{rows.map((row, idx) => {
+									const headerKeys = Object.keys(row.originalHeaders);
+									const prevNorm = row.originalUrl
+										? validateCloudHttpsOrigin(row.originalUrl, { allowPath: true, allowQuery: true })
+										: null;
+									const nextNorm = validateCloudHttpsOrigin(row.url, { allowPath: true, allowQuery: true });
+									const rowOriginChanged = Boolean(prevNorm?.ok && nextNorm.ok && prevNorm.origin !== nextNorm.origin);
+									return (
 									<div
 										key={row.localKey}
 										data-cloud-mcp-row={row.id || idx}
@@ -1022,7 +1276,12 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 												disabled={busy}
 												onChange={(e) => {
 													setDirty(true);
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, url: e.target.value } : r)));
+													setFormError(null);
+													setRows((prev) =>
+														prev.map((r, i) =>
+															i === idx ? { ...r, url: e.target.value, confirmHeadersForNewOrigin: false } : r,
+														),
+													);
 												}}
 												placeholder="https://mcp.example.com/v1"
 												aria-label={`MCP Server URL ${idx + 1}`}
@@ -1050,36 +1309,258 @@ export function CloudMcpSettingsSection({ onFeedback }: { onFeedback?: (message:
 											/>
 										</div>
 
-										<div className="flex flex-wrap items-center gap-2">
-											<Input
-												value={row.allowedToolsText}
-												disabled={busy}
-												onChange={(e) => {
-													setDirty(true);
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, allowedToolsText: e.target.value } : r)));
-												}}
-												placeholder="Optional allowed tools (comma-separated, blank = all server tools)"
-												aria-label={`MCP Server allowed tools ${idx + 1}`}
-												className="flex-1 text-[12px]"
-											/>
-											{row.hasAuthToken && (
-												<Button
-													type="button"
-													size="sm"
-													variant="ghost"
-													onClick={() => {
-														setDirty(true);
-														setRows((prev) =>
-															prev.map((r, i) => (i === idx ? { ...r, clearAuthToken: !r.clearAuthToken, authToken: "" } : r)),
-														);
-													}}
+										<div className="space-y-2 rounded-[4px] border border-line bg-page/50 p-2">
+											<div className="flex flex-wrap items-center justify-between gap-2">
+												<div
+													className="inline-flex items-center rounded-[4px] border border-line bg-soft p-0.5 text-[11px]"
+													role="group"
+													aria-label={`Tool access policy for MCP server ${idx + 1}`}
+													data-cloud-mcp-tools-mode={idx}
 												>
-													{row.clearAuthToken ? "Keep token" : "Clear token"}
-												</Button>
+													<button
+														type="button"
+														disabled={busy}
+														aria-pressed={row.allowedToolsMode === "all"}
+														data-cloud-mcp-tools-mode-all={idx}
+														onClick={() => {
+															setDirty(true);
+															setRows((prev) =>
+																prev.map((r, i) =>
+																	i === idx ? { ...r, allowedToolsMode: "all", allowedToolsTouched: true } : r,
+																),
+															);
+														}}
+														className={cx(
+															"h-[22px] rounded-[3px] px-2 transition-colors",
+															row.allowedToolsMode === "all"
+																? "bg-raised font-medium text-ink"
+																: "text-muted hover:text-ink",
+														)}
+													>
+														All server tools
+													</button>
+													<button
+														type="button"
+														disabled={busy}
+														aria-pressed={row.allowedToolsMode === "allowlist"}
+														data-cloud-mcp-tools-mode-allowlist={idx}
+														onClick={() => {
+															setDirty(true);
+															setRows((prev) =>
+																prev.map((r, i) =>
+																	i === idx ? { ...r, allowedToolsMode: "allowlist", allowedToolsTouched: true } : r,
+																),
+															);
+														}}
+														className={cx(
+															"h-[22px] rounded-[3px] px-2 transition-colors",
+															row.allowedToolsMode === "allowlist"
+																? "bg-raised font-medium text-ink"
+																: "text-muted hover:text-ink",
+														)}
+													>
+														Allowlist only
+													</button>
+												</div>
+												{row.hasAuthToken && (
+													<Button
+														type="button"
+														size="sm"
+														variant="ghost"
+														onClick={() => {
+															setDirty(true);
+															setRows((prev) =>
+																prev.map((r, i) => (i === idx ? { ...r, clearAuthToken: !r.clearAuthToken, authToken: "" } : r)),
+															);
+														}}
+													>
+														{row.clearAuthToken ? "Keep token" : "Clear token"}
+													</Button>
+												)}
+											</div>
+
+											{row.allowedToolsMode === "allowlist" && (
+												<div className="space-y-1.5" data-cloud-mcp-allowlist={idx}>
+													{row.allowedTools.length === 0 ? (
+														<p className="text-[11px] text-yellow" data-cloud-mcp-tools-deny-all={idx}>
+															Empty allowlist — denies all tools on this server.
+														</p>
+													) : (
+														<div className="flex flex-wrap gap-1.5">
+															{row.allowedTools.map((tool, toolIdx) => (
+																<span
+																	key={`${tool}-${toolIdx}`}
+																	data-cloud-mcp-tool-chip={tool}
+																	className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-soft px-1.5 py-0.5 font-mono text-[11px] text-ink"
+																>
+																	<span>{tool}</span>
+																	<button
+																		type="button"
+																		disabled={busy}
+																		aria-label={`Remove allowed tool ${tool}`}
+																		data-cloud-mcp-tool-remove={tool}
+																		onClick={() => {
+																			setDirty(true);
+																			setRows((prev) =>
+																				prev.map((r, i) =>
+																					i === idx
+																						? {
+																								...r,
+																								allowedTools: r.allowedTools.filter((_, ti) => ti !== toolIdx),
+																								allowedToolsTouched: true,
+																							}
+																						: r,
+																				),
+																			);
+																		}}
+																		className="inline-flex size-4 items-center justify-center rounded-[3px] text-subtle hover:bg-hover hover:text-ink"
+																	>
+																		<X size={10} {...LUCIDE} />
+																	</button>
+																</span>
+															))}
+														</div>
+													)}
+													<div className="flex items-center gap-1.5">
+														<Input
+															value={row.newAllowedTool}
+															disabled={busy}
+															onChange={(e) => {
+																setDirty(true);
+																setRows((prev) =>
+																	prev.map((r, i) => (i === idx ? { ...r, newAllowedTool: e.target.value } : r)),
+																);
+															}}
+															onKeyDown={(e) => {
+																if (e.key === "Enter") {
+																	e.preventDefault();
+																	addAllowedTool(idx);
+																}
+															}}
+															placeholder="Exact tool name (commas preserved literally)"
+															aria-label={`Add allowed tool for MCP server ${idx + 1}`}
+															className="h-7 flex-1 text-[12px]"
+															data-cloud-mcp-tool-input={idx}
+														/>
+														<Button
+															type="button"
+															size="sm"
+															variant="outline"
+															disabled={busy || !row.newAllowedTool.trim()}
+															onClick={() => addAllowedTool(idx)}
+															data-cloud-mcp-tool-add={idx}
+														>
+															Add
+														</Button>
+													</div>
+												</div>
 											)}
 										</div>
+
+										{headerKeys.length > 0 && (
+											<div
+												data-cloud-mcp-headers-bar={idx}
+												className={cx(
+													"flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-2.5 py-1.5 text-[11px]",
+													rowOriginChanged && !row.headersCleared
+														? "border-yellow/35 bg-yellow-soft/60 text-ink"
+														: "border-line bg-page/60 text-muted",
+												)}
+											>
+												{row.headersCleared ? (
+													<>
+														<span>Custom headers ({headerKeys.join(", ")}) will be cleared on save.</span>
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															disabled={busy}
+															data-cloud-mcp-restore-headers={idx}
+															onClick={() => {
+																setDirty(true);
+																setFormError(null);
+																setRows((prev) =>
+																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: false } : r)),
+																);
+															}}
+														>
+															Restore headers
+														</Button>
+													</>
+												) : rowOriginChanged ? (
+													<>
+														<span className="min-w-0 flex-1">
+															MCP URL origin changed — custom headers ({headerKeys.join(", ")}) require clearing or confirmation.
+														</span>
+														<div className="flex flex-wrap items-center gap-2">
+															<label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-ink">
+																<input
+																	type="checkbox"
+																	checked={row.confirmHeadersForNewOrigin}
+																	disabled={busy}
+																	data-cloud-mcp-confirm-headers={idx}
+																	onChange={(e) => {
+																		setDirty(true);
+																		setFormError(null);
+																		setRows((prev) =>
+																			prev.map((r, i) =>
+																				i === idx ? { ...r, confirmHeadersForNewOrigin: e.target.checked } : r,
+																			),
+																		);
+																	}}
+																/>
+																<span>Keep for new origin</span>
+															</label>
+															<Button
+																type="button"
+																size="sm"
+																variant="ghost"
+																disabled={busy}
+																data-cloud-mcp-clear-headers={idx}
+																onClick={() => {
+																	setDirty(true);
+																	setFormError(null);
+																	setRows((prev) =>
+																		prev.map((r, i) =>
+																			i === idx
+																				? { ...r, headersCleared: true, confirmHeadersForNewOrigin: false }
+																				: r,
+																		),
+																	);
+																}}
+															>
+																Clear headers
+															</Button>
+														</div>
+													</>
+												) : (
+													<>
+														<span data-cloud-mcp-headers-preserved={idx}>
+															Preserving {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}) on same origin.
+														</span>
+														<Button
+															type="button"
+															size="sm"
+															variant="ghost"
+															disabled={busy}
+															data-cloud-mcp-clear-headers={idx}
+															onClick={() => {
+																setDirty(true);
+																setFormError(null);
+																setRows((prev) =>
+																	prev.map((r, i) => (i === idx ? { ...r, headersCleared: true } : r)),
+																);
+															}}
+														>
+															Clear headers
+														</Button>
+													</>
+												)}
+											</div>
+										)}
 									</div>
-								))}
+									);
+								})}
 							</div>
 						)}
 

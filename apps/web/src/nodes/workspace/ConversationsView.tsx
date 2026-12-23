@@ -133,6 +133,9 @@ export interface ConversationsSidebarProps {
 	cloudDrainMode?: boolean;
 	cloudAcceptNew?: boolean;
 	cloudConversations?: readonly CloudConversationSummary[];
+	cloudLoadingList?: boolean;
+	cloudListError?: unknown;
+	onRetryCloudList?: () => void;
 	cloudShowArchived?: boolean;
 	onToggleCloudArchived?: (archived: boolean) => void;
 	cloudHasMore?: boolean;
@@ -160,6 +163,7 @@ export function ConversationsSidebar({
 	nodes, selectedKey, isDraft = false, darwinDesktop = false, onSelect, onNewConversation,
 	onPrefetchAgent, onTogglePin, onArchive, onDelete, onCollapse, commands,
 	cloudEnabled = false, cloudDrainMode = false, cloudAcceptNew = true, cloudConversations = [],
+	cloudLoadingList = false, cloudListError = null, onRetryCloudList,
 	cloudShowArchived = false, onToggleCloudArchived, cloudHasMore = false, cloudLoadingMore = false, onLoadMoreCloud,
 	hasVerifiedCloudExport, cloudVerifiedExports, onVerifyCloudBackupFile, selectedCloudId, isCloudDraft = false,
 	onSelectCloud, onNewCloudConversation, onToggleCloudPin, onArchiveCloud, onUnarchiveCloud, onDeleteCloud, onRepairCloudArchive, onExportCloud,
@@ -500,6 +504,34 @@ export function ConversationsSidebar({
 									</div>
 								)}
 							</>
+						) : cloudListError ? (
+							<div className="space-y-1.5 px-2 pb-2" role="alert" data-cloud-conversations-error="">
+								<p className="text-[12px] text-red">
+									{cloudListError instanceof Error && cloudListError.message
+										? `Failed to load cloud conversations: ${cloudListError.message}`
+										: "Failed to load cloud conversations."}
+								</p>
+								{onRetryCloudList && (
+									<button
+										type="button"
+										onClick={onRetryCloudList}
+										data-cloud-conversations-retry=""
+										className="inline-flex h-[24px] items-center gap-1 rounded-[4px] border border-[var(--ws-line,var(--color-line))] px-2 text-[12px] font-medium text-ink transition-colors hover:bg-[var(--ws-hover,var(--color-hover))]"
+									>
+										<RefreshCw size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+										<span>Retry</span>
+									</button>
+								)}
+							</div>
+						) : cloudLoadingList ? (
+							<div
+								className="flex items-center gap-1.5 px-2 pb-2 text-[12px] text-subtle"
+								role="status"
+								data-cloud-conversations-loading=""
+							>
+								<WorkingRing size={11} />
+								<span>Loading cloud conversations…</span>
+							</div>
 						) : (
 							<p className="px-2 pb-2 text-[12px] text-subtle" data-cloud-conversations-empty="">
 								{needle

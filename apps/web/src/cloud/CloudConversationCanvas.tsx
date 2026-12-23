@@ -91,6 +91,22 @@ import {
 
 const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
+const CLOUD_DRAFT_COMPOSER_KEY = "__draft__";
+
+interface CloudComposerBucket {
+	text: string;
+	images: DownscaledCloudImage[];
+	imageError: string | null;
+	delivery: CloudDeliveryMode;
+}
+
+const EMPTY_COMPOSER_BUCKET: CloudComposerBucket = {
+	text: "",
+	images: [],
+	imageError: null,
+	delivery: "steer",
+};
+
 const CLOUD_TOOL_ITEMS: readonly {
 	key: "memory" | "web" | "mcp";
 	label: string;
@@ -101,21 +117,21 @@ const CLOUD_TOOL_ITEMS: readonly {
 	{
 		key: "memory",
 		label: "Memory",
-		description: "Recall and save durable facts (locks conversation to Private Memory on first use)",
+		description: "Recall and save durable facts (locks conversation to Private Memory on first use; disabled when Web or MCP is enabled)",
 		capability: "memory",
 		Icon: Bookmark,
 	},
 	{
 		key: "web",
 		label: "Web",
-		description: "Search web pages via Magpie (locks conversation to External Tools on first use)",
+		description: "Search web pages via Magpie (immediately locks conversation to External Tools and disables Private Memory)",
 		capability: "web",
 		Icon: Globe,
 	},
 	{
 		key: "mcp",
 		label: "MCP",
-		description: "Use owner-allowlisted remote Cloud MCP servers (locks conversation to External Tools on first use)",
+		description: "Use owner-allowlisted remote Cloud MCP servers (immediately locks conversation to External Tools and disables Private Memory)",
 		Icon: Plug,
 	},
 ];
@@ -385,7 +401,15 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 	);
 }
 
-function DataAccessLockNotice({ mode, tools }: { mode: CloudDataAccessMode; tools: CloudConversationTools }) {
+function DataAccessLockNotice({
+	mode,
+	tools,
+	isDraft,
+}: {
+	mode: CloudDataAccessMode;
+	tools: CloudConversationTools;
+	isDraft: boolean;
+}) {
 	if (mode === "private_memory") {
 		return (
 			<div
@@ -412,15 +436,17 @@ function DataAccessLockNotice({ mode, tools }: { mode: CloudDataAccessMode; tool
 			</div>
 		);
 	}
-	const bothSelected = tools.memory && (tools.web || tools.mcp);
+	const externalSelectedInDraft = isDraft && (tools.web || tools.mcp);
 	return (
 		<div
-			className={cx("flex items-center gap-1.5 px-1 text-[11px]", bothSelected ? "text-yellow" : "text-subtle")}
+			className={cx("flex items-center gap-1.5 px-1 text-[11px]", externalSelectedInDraft ? "text-yellow" : "text-subtle")}
 			data-cloud-access-lock="unrestricted"
 		>
 			<ShieldAlert size={11} {...ICON} className="shrink-0" />
 			<span>
-				Irreversible tool isolation: first Memory use permanently locks out Web/MCP; first Web or MCP use permanently locks out Memory in this conversation.
+				{externalSelectedInDraft
+					? "Creating this conversation with Web or MCP enabled immediately locks it to External Tools and permanently disables Private Memory."
+					: "Irreversible tool isolation: enabling Web or MCP immediately locks this conversation to External Tools and disables Private Memory; first Memory use permanently locks out Web/MCP."}
 			</span>
 		</div>
 	);
@@ -463,6 +489,8 @@ export interface CloudConversationCanvasProps {
 	onSwitchToNodeDraft?: () => void;
 	onOpenCloudSettings?: () => void;
 	onQuickOpen?: () => void;
+	/** Optional image downscaler override (for deterministic tests). */
+	downscaleImage?: typeof downscaleCloudImage;
 }
 
 export function CloudConversationCanvas({
@@ -471,11 +499,15 @@ export function CloudConversationCanvas({
 	onSwitchToNodeDraft,
 	onOpenCloudSettings,
 	onQuickOpen,
+	downscaleImage = downscaleCloudImage,
 }: CloudConversationCanvasProps) {
 	const isDraft = ctrl.draftMode || !ctrl.selectedId;
+	const activeConversationId = !isDraft ? ctrl.selectedId : undefined;
+	const activeComposerKey = isDraft ? CLOUD_DRAFT_COMPOSER_KEY : (ctrl.selectedId ?? CLOUD_DRAFT_COMPOSER_KEY);
 	const detail: CloudConversationDetail | undefined =
 		!isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
-	const detailLoading = !isDraft && !detail;
+	const detailFailed = !isDraft && !detail && !ctrl.loadingDetail && Boolean(ctrl.actionError);
+	const detailLoading = !isDraft && !detail && !detailFailed;
 	const providers: readonly HarnessModelProvider[] = ctrl.models?.providers ?? [];
 	const capabilities = ctrl.capabilities;
 	const isSealed = detail?.lifecycleState === "sealed";
@@ -500,17 +532,63 @@ export function CloudConversationCanvas({
 	);
 	const imagesEnabled = capabilities.has("images");
 
-	const [draft, setDraft] = useState("");
-	const [images, setImages] = useState<DownscaledCloudImage[]>([]);
-	const [imageError, setImageError] = useState<string | null>(null);
-	const [processingImages, setProcessingImages] = useState(false);
+	// Astra P1-10 + Opus P2-3: per-conversation isolated composer buckets + monotonic generation guards
+	// so switching conversations never leaks draft text, async downscaled images, or failed-send recovery.
+	const [composerByKey, setComposerByKey] = useState<Record<string, CloudComposerBucket>>({});
+	const [processingByKey, setProcessingByKey] = useState<Record<string, number>>({});
 	const [dragActive, setDragActive] = useState(false);
-	const [delivery, setDelivery] = useState<CloudDeliveryMode>("steer");
 	const [modelPickerOpen, setModelPickerOpen] = useState(false);
 	const [renaming, setRenaming] = useState(false);
 	const [renameDraft, setRenameDraft] = useState("");
 	const [confirmDelete, setConfirmDelete] = useState(false);
 	const [confirmSeal, setConfirmSeal] = useState(false);
+	const [confirmExternalTool, setConfirmExternalTool] = useState<{
+		conversationId: string;
+		tool: "web" | "mcp";
+	} | null>(null);
+
+	const activeComposerKeyRef = useRef<string>(activeComposerKey);
+	activeComposerKeyRef.current = activeComposerKey;
+	const nextGenRef = useRef(1);
+	// Separate generation counters per conversation key:
+	// - `attachmentGenByKeyRef` invalidates in-flight async image downscaling on switch-away or submit (NOT while typing text in the same conversation).
+	// - `draftEditGenByKeyRef` invalidates stale failed-send recovery if the user edits text/images or submits again in that conversation.
+	const attachmentGenByKeyRef = useRef<Record<string, number>>({});
+	const draftEditGenByKeyRef = useRef<Record<string, number>>({});
+	const getAttachmentGen = (key: string): number => {
+		let cur = attachmentGenByKeyRef.current[key];
+		if (cur === undefined) {
+			cur = ++nextGenRef.current;
+			attachmentGenByKeyRef.current[key] = cur;
+		}
+		return cur;
+	};
+	const bumpAttachmentGen = (key: string): number => {
+		const next = ++nextGenRef.current;
+		attachmentGenByKeyRef.current[key] = next;
+		return next;
+	};
+	const bumpDraftEditGen = (key: string): number => {
+		const next = ++nextGenRef.current;
+		draftEditGenByKeyRef.current[key] = next;
+		return next;
+	};
+
+	const activeBucket = composerByKey[activeComposerKey] ?? EMPTY_COMPOSER_BUCKET;
+	const draft = activeBucket.text;
+	const images = activeBucket.images;
+	const imageError = activeBucket.imageError;
+	const delivery = activeBucket.delivery;
+	const processingImages = (processingByKey[activeComposerKey] ?? 0) > 0;
+
+	const updateBucket = (key: string, updater: (prev: CloudComposerBucket) => CloudComposerBucket) => {
+		setComposerByKey((prevMap) => {
+			const prev = prevMap[key] ?? EMPTY_COMPOSER_BUCKET;
+			const next = updater(prev);
+			if (next === prev) return prevMap;
+			return { ...prevMap, [key]: next };
+		});
+	};
 
 	const [draftLanguage, setDraftLanguage] = useDraftLanguage();
 	const [draftTools, setDraftTools] = useState<CloudConversationTools>(() => ({ ...DEFAULT_CLOUD_TOOLS }));
@@ -567,19 +645,20 @@ export function CloudConversationCanvas({
 		});
 	}, [providers]);
 
-	// Reset composer local attachments and dialogs when switching conversations.
-	const prevConvIdRef = useRef<string | undefined>(ctrl.selectedId);
+	// Reset transient dialogs/drag overlays and cancel in-flight image downscales for the conversation we left.
+	const prevComposerKeyRef = useRef<string>(activeComposerKey);
 	useEffect(() => {
-		if (prevConvIdRef.current !== ctrl.selectedId) {
-			prevConvIdRef.current = ctrl.selectedId;
-			retryDeliveryRef.current = null;
-			setImages([]);
-			setImageError(null);
+		if (prevComposerKeyRef.current !== activeComposerKey) {
+			bumpAttachmentGen(prevComposerKeyRef.current);
+			prevComposerKeyRef.current = activeComposerKey;
+			setDragActive(false);
+			setModelPickerOpen(false);
 			setRenaming(false);
 			setConfirmDelete(false);
 			setConfirmSeal(false);
+			setConfirmExternalTool(null);
 		}
-	}, [ctrl.selectedId]);
+	}, [activeComposerKey]);
 
 	// Keep transcript scrolled near bottom as new messages/stream arrive.
 	const transcriptScrollSignal = `${ctrl.messages.length}:${ctrl.streaming.text.length}:${ctrl.streaming.thinking.length}`;
@@ -655,27 +734,55 @@ export function CloudConversationCanvas({
 		if (!imagesEnabled) return;
 		const list = [...files].filter((f) => f.type.startsWith("image/"));
 		if (list.length === 0) return;
-		const remaining = CLOUD_MAX_IMAGES - images.length;
+		const targetKey = activeComposerKeyRef.current;
+		const opGen = getAttachmentGen(targetKey);
+		const remaining = CLOUD_MAX_IMAGES - (composerByKey[targetKey]?.images.length ?? 0);
 		if (remaining <= 0) {
-			setImageError(`At most ${CLOUD_MAX_IMAGES} images per Cloud message.`);
+			updateBucket(targetKey, (prev) => ({
+				...prev,
+				imageError: `At most ${CLOUD_MAX_IMAGES} images per Cloud message.`,
+			}));
 			return;
 		}
-		setImageError(null);
-		setProcessingImages(true);
+		updateBucket(targetKey, (prev) => ({ ...prev, imageError: null }));
+		setProcessingByKey((prev) => ({ ...prev, [targetKey]: (prev[targetKey] ?? 0) + 1 }));
 		try {
 			const nextBatch: DownscaledCloudImage[] = [];
 			for (const file of list.slice(0, remaining)) {
-				const downscaled = await downscaleCloudImage(file);
+				const downscaled = await downscaleImage(file);
+				if (activeComposerKeyRef.current !== targetKey || attachmentGenByKeyRef.current[targetKey] !== opGen) {
+					return;
+				}
 				nextBatch.push(downscaled);
 			}
-			if (list.length > remaining) {
-				setImageError(`Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.`);
+			if (activeComposerKeyRef.current !== targetKey || attachmentGenByKeyRef.current[targetKey] !== opGen) {
+				return;
 			}
-			setImages((prev) => [...prev, ...nextBatch].slice(0, CLOUD_MAX_IMAGES));
+			bumpDraftEditGen(targetKey);
+			updateBucket(targetKey, (prev) => ({
+				...prev,
+				images: [...prev.images, ...nextBatch].slice(0, CLOUD_MAX_IMAGES),
+				imageError:
+					list.length > remaining
+						? `Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.`
+						: prev.imageError,
+			}));
 		} catch (cause) {
-			setImageError(cause instanceof Error ? cause.message : String(cause));
+			if (activeComposerKeyRef.current === targetKey && attachmentGenByKeyRef.current[targetKey] === opGen) {
+				updateBucket(targetKey, (prev) => ({
+					...prev,
+					imageError: cause instanceof Error ? cause.message : String(cause),
+				}));
+			}
 		} finally {
-			setProcessingImages(false);
+			setProcessingByKey((prev) => {
+				const cur = prev[targetKey] ?? 0;
+				if (cur <= 1) {
+					const { [targetKey]: _, ...rest } = prev;
+					return rest;
+				}
+				return { ...prev, [targetKey]: cur - 1 };
+			});
 		}
 	};
 
@@ -776,16 +883,29 @@ export function CloudConversationCanvas({
 	const handleToggleTool = (key: "memory" | "web" | "mcp") => {
 		const nextVal = !activeTools[key];
 		if (isDraft) {
-			setDraftTools((prev) => ({ ...prev, [key]: nextVal }));
+			setDraftTools((prev) => {
+				if (nextVal && (key === "web" || key === "mcp")) {
+					return { ...prev, [key]: true, memory: false };
+				}
+				if (nextVal && key === "memory") {
+					return { ...prev, memory: true, web: false, mcp: false };
+				}
+				return { ...prev, [key]: nextVal };
+			});
 			return;
 		}
 		if (!detail || detail.id !== ctrl.selectedId || isReadOnly) return;
+		if (nextVal && (key === "web" || key === "mcp") && dataAccessMode === "unrestricted") {
+			setConfirmExternalTool({ conversationId: detail.id, tool: key });
+			return;
+		}
 		void ctrl.patchConversation(detail.id, { tools: { ...activeTools, [key]: nextVal } });
 	};
 
 	const canSubmit =
 		!isReadOnly &&
 		!detailLoading &&
+		!detailFailed &&
 		!ctrl.sending &&
 		!processingImages &&
 		!wireBudget.exceeds &&
@@ -793,17 +913,24 @@ export function CloudConversationCanvas({
 
 	const handleSubmit = async () => {
 		if (!canSubmit) return;
+		const targetKey = activeComposerKeyRef.current;
+		bumpAttachmentGen(targetKey);
+		const submitGen = bumpDraftEditGen(targetKey);
 		const text = draft.trim();
-		const attached = images.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
+		const submittedImages = [...images];
+		const attached = submittedImages.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
 		const submitDelivery: CloudDeliveryMode =
 			!isDraft && detail && retryDeliveryRef.current?.conversationId === detail.id
 				? retryDeliveryRef.current.delivery
 				: running
 					? delivery
 					: "prompt";
-		setDraft("");
-		setImages([]);
-		setImageError(null);
+		updateBucket(targetKey, (prev) => ({
+			...prev,
+			text: "",
+			images: [],
+			imageError: null,
+		}));
 		try {
 			if (isDraft) {
 				const hints = resolveDiscoveredModelHints(draftModel.provider, draftModel.modelId);
@@ -824,16 +951,31 @@ export function CloudConversationCanvas({
 					...(attached.length > 0 ? { images: attached } : {}),
 					delivery: submitDelivery,
 				});
-				retryDeliveryRef.current = null;
+				if (retryDeliveryRef.current?.conversationId === detail.id) {
+					retryDeliveryRef.current = null;
+				}
 			}
-		} catch {
-			if (!isDraft && detail) {
+		} catch (cause) {
+			if (!isDraft && detail && activeComposerKeyRef.current === detail.id) {
 				retryDeliveryRef.current = { conversationId: detail.id, delivery: submitDelivery };
 			}
-			// Restore draft on error so user never loses text or processed attachments.
-			setDraft((cur) => (cur ? cur : text));
-			if (attached.length > 0) {
-				setImages((cur) => (cur.length > 0 ? cur : images));
+			// Handle smooth transition from `"__draft__"` -> newly created `convId` when first message failed definitively,
+			// while strictly isolating recovery by `(targetKey, submitGen)` so switching A -> B NEVER restores into B!
+			const transitionedId =
+				isDraft && cause && typeof cause === "object" && "cloudTransitionedConversationId" in cause
+					? (cause as { cloudTransitionedConversationId?: string }).cloudTransitionedConversationId
+					: undefined;
+			const restoreKey = transitionedId ?? targetKey;
+			const generationMatches =
+				transitionedId !== undefined
+					? draftEditGenByKeyRef.current[transitionedId] === undefined
+					: draftEditGenByKeyRef.current[targetKey] === submitGen;
+			if (generationMatches) {
+				updateBucket(restoreKey, (prev) => ({
+					...prev,
+					text: prev.text ? prev.text : text,
+					images: prev.images.length > 0 ? prev.images : submittedImages,
+				}));
 			}
 		}
 	};
@@ -852,6 +994,11 @@ export function CloudConversationCanvas({
 		if (!trimmed || trimmed === (detail.name ?? "")) return;
 		void ctrl.patchConversation(detail.id, { name: trimmed });
 	};
+
+	const activeExportNotice =
+		ctrl.exportNotice && activeConversationId && ctrl.exportNotice.conversationId === activeConversationId
+			? ctrl.exportNotice
+			: null;
 
 	const title = detail
 		? cloudConversationTitle(detail)
@@ -1067,7 +1214,7 @@ export function CloudConversationCanvas({
 			</header>
 
 			{/* Optional read-only / desync / export status banners */}
-			{(isSealed || isDrainMode || isPausedExec || !acceptsNew || detail?.archiveState === "desynced" || ctrl.exportNotice) && (
+			{(isSealed || isDrainMode || isPausedExec || !acceptsNew || detail?.archiveState === "desynced" || activeExportNotice) && (
 				<div className="shrink-0 px-5 pt-3">
 					<div className="mx-auto w-full max-w-[780px] space-y-2">
 					{isSealed && (
@@ -1135,33 +1282,33 @@ export function CloudConversationCanvas({
 							</Callout>
 						</div>
 					)}
-					{ctrl.exportNotice && (
-						<div data-cloud-export-notice="" data-cloud-export-verified={ctrl.exportNotice.verified ? "true" : "false"}>
+					{activeExportNotice && (
+						<div data-cloud-export-notice="" data-cloud-export-verified={activeExportNotice.verified ? "true" : "false"}>
 							<Callout
 								tone={
-									ctrl.exportNotice.incomplete
+									activeExportNotice.incomplete
 										? "yellow"
-										: !ctrl.exportNotice.verified
+										: !activeExportNotice.verified
 											? "red"
 											: "neutral"
 								}
 								title={
-									ctrl.exportNotice.incomplete
+									activeExportNotice.incomplete
 										? "Incomplete export (rescue mode)"
-										: !ctrl.exportNotice.verified
+										: !activeExportNotice.verified
 											? "Export verification failed"
 											: "Exported & verified NDJSON"
 								}
 							>
 								<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
 									<span>
-										{ctrl.exportNotice.incomplete
-											? ctrl.exportNotice.verificationError ??
+										{activeExportNotice.incomplete
+											? activeExportNotice.verificationError ??
 												"Server flagged X-Pika-Export-Incomplete. Sealed deletion remains blocked until a complete export is verified."
-											: !ctrl.exportNotice.verified
-												? ctrl.exportNotice.verificationError ??
+											: !activeExportNotice.verified
+												? activeExportNotice.verificationError ??
 													"Export checksum verification failed. Sealed deletion remains blocked."
-												: `Export checksum verified for ${ctrl.exportNotice.count ?? 0} records${ctrl.exportNotice.sha256 ? ` · sha256 ${ctrl.exportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
+												: `Export checksum verified for ${activeExportNotice.count ?? 0} records${activeExportNotice.sha256 ? ` · sha256 ${activeExportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
 									</span>
 									<button
 										type="button"
@@ -1195,6 +1342,14 @@ export function CloudConversationCanvas({
 									<span>Configure Cloud Magpie</span>
 								</Button>
 							)}
+						</div>
+					) : detailFailed ? (
+						<div className="flex flex-col items-center justify-center gap-3 py-12 text-center" role="alert" data-cloud-detail-error="">
+							<p className="text-[13px] text-muted">{ctrl.actionError}</p>
+							<Button type="button" size="sm" variant="outline" onClick={ctrl.retryLoadActive} data-cloud-retry-load="">
+								<RefreshCw size={12} {...ICON} />
+								<span>Retry</span>
+							</Button>
 						</div>
 					) : detailLoading ? (
 						<div className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle" role="status" data-cloud-loading-detail="">
@@ -1278,7 +1433,7 @@ export function CloudConversationCanvas({
 							<ComposerAlertBanner
 								message={imageError ?? ctrl.actionError ?? ""}
 								onDismiss={() => {
-									setImageError(null);
+									updateBucket(activeComposerKey, (prev) => ({ ...prev, imageError: null }));
 									ctrl.clearError();
 								}}
 								dataAttr={{ "data-cloud-error-banner": "" }}
@@ -1399,7 +1554,13 @@ export function CloudConversationCanvas({
 												<button
 													type="button"
 													aria-label={`Remove ${img.name}`}
-													onClick={() => setImages((prev) => prev.filter((_, i) => i !== idx))}
+													onClick={() => {
+														bumpDraftEditGen(activeComposerKey);
+														updateBucket(activeComposerKey, (prev) => ({
+															...prev,
+															images: prev.images.filter((_, i) => i !== idx),
+														}));
+													}}
 													className="inline-flex size-5 items-center justify-center rounded-[4px] text-subtle hover:bg-hover hover:text-ink"
 												>
 													<X size={12} {...ICON} />
@@ -1441,12 +1602,16 @@ export function CloudConversationCanvas({
 										rows={2}
 										value={draft}
 										onChange={(event) => {
-											retryDeliveryRef.current = null;
-											setDraft(event.target.value);
+											if (retryDeliveryRef.current?.conversationId === detail?.id) {
+												retryDeliveryRef.current = null;
+											}
+											const nextText = event.target.value;
+											bumpDraftEditGen(activeComposerKey);
+											updateBucket(activeComposerKey, (prev) => ({ ...prev, text: nextText }));
 										}}
 										onKeyDown={handleKeyDown}
 										onPaste={handlePaste}
-										disabled={ctrl.sending || detailLoading}
+										disabled={ctrl.sending || detailLoading || detailFailed}
 										placeholder={running ? "Send a follow-up or steering message…" : "Ask anything in the cloud…"}
 										aria-label="Cloud conversation message"
 										data-cloud-composer-input=""
@@ -1623,7 +1788,7 @@ export function CloudConversationCanvas({
 														<DropdownMenuItem
 															onClick={() => {
 																retryDeliveryRef.current = null;
-																setDelivery("steer");
+																updateBucket(activeComposerKey, (prev) => ({ ...prev, delivery: "steer" }));
 															}}
 														>
 															Steer current turn
@@ -1631,7 +1796,7 @@ export function CloudConversationCanvas({
 														<DropdownMenuItem
 															onClick={() => {
 																retryDeliveryRef.current = null;
-																setDelivery("follow_up");
+																updateBucket(activeComposerKey, (prev) => ({ ...prev, delivery: "follow_up" }));
 															}}
 														>
 															Queue follow-up
@@ -1666,7 +1831,7 @@ export function CloudConversationCanvas({
 								</div>
 							</div>
 
-							<DataAccessLockNotice mode={dataAccessMode} tools={activeTools} />
+							<DataAccessLockNotice mode={dataAccessMode} tools={activeTools} isDraft={isDraft} />
 						</>
 					)}
 				</div>
@@ -1699,6 +1864,27 @@ export function CloudConversationCanvas({
 				>
 					<p className="text-[13px] text-muted">
 						Sealing makes this conversation permanently read-only so you can export a checksummed NDJSON archive (including any queued messages). This cannot be undone.
+					</p>
+				</ConfirmDialog>
+			)}
+
+			{confirmExternalTool && detail && detail.id === confirmExternalTool.conversationId && (
+				<ConfirmDialog
+					title={`Enable ${confirmExternalTool.tool === "web" ? "Web" : "MCP"} and lock to External Tools?`}
+					confirmLabel={`Enable ${confirmExternalTool.tool === "web" ? "Web" : "MCP"}`}
+					onConfirm={() => {
+						const target = confirmExternalTool;
+						setConfirmExternalTool(null);
+						if (!detail || detail.id !== target.conversationId || isReadOnly) return;
+						void ctrl.patchConversation(detail.id, {
+							tools: { ...activeTools, [target.tool]: true, memory: false },
+						});
+					}}
+					onCancel={() => setConfirmExternalTool(null)}
+				>
+					<p className="text-[13px] text-muted" data-cloud-confirm-external-tools="">
+						Enabling {confirmExternalTool.tool === "web" ? "Web" : "MCP"} immediately and irreversibly locks this conversation to{" "}
+						<strong className="font-medium text-ink">External Tools</strong> and permanently disables Private Memory, even if you turn it off later.
 					</p>
 				</ConfirmDialog>
 			)}
