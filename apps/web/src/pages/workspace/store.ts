@@ -45,6 +45,7 @@ export interface WorkspaceShellSnapshot {
 	readonly layout: NodesLayout;
 	readonly domain: ShellDomain;
 	readonly pikaSection: PikaArchiveSection;
+	readonly machineOverviewNodeId: string | null;
 	readonly quickOpen: boolean;
 	readonly modeSwitcherOpen: boolean;
 	readonly codeTermOpen: boolean;
@@ -106,6 +107,7 @@ export class WorkspaceShellStore {
 			layout,
 			domain,
 			pikaSection,
+			machineOverviewNodeId: null,
 			quickOpen: false,
 			modeSwitcherOpen: false,
 			codeTermOpen: false,
@@ -162,13 +164,16 @@ export class WorkspaceShellStore {
 			}
 		}
 		const next = changed ? { ...current, ...change } : current;
+		const clearMachine = change.majorMode !== undefined && change.majorMode !== "agent";
 		if (commit) saveLayout(next);
-		if (!changed) return;
-		this.patch({ layout: next });
+		if (!changed && !clearMachine) return;
+		this.patch({ ...(changed ? { layout: next } : {}), ...(clearMachine ? { machineOverviewNodeId: null } : {}) });
 	};
 
-	setDomain = (domain: ShellDomain): void => this.patch({ domain });
+	setDomain = (domain: ShellDomain): void =>
+		this.patch({ domain, ...(domain !== "agents" ? { machineOverviewNodeId: null } : {}) });
 	setPikaSection = (pikaSection: PikaArchiveSection): void => this.patch({ pikaSection });
+	setMachineOverviewNodeId = (machineOverviewNodeId: string | null): void => this.patch({ machineOverviewNodeId });
 
 	setQuickOpen = (quickOpen: boolean): void => this.patch({ quickOpen });
 	setModeSwitcherOpen = (next: boolean | ((open: boolean) => boolean)): void =>

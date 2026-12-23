@@ -29,7 +29,7 @@ import { agentInboxKey, inboxBadge, inboxKey } from "../nodes/workspace/inbox";
 import { loadSessionMajorMode, saveSessionMajorMode } from "../nodes/workspace/majorMode";
 import { type AgentTab, activeTab, addTab, closeTab, diffTab, fileTab, lspTargetTab, terminalTab, type WorkspaceTab } from "../nodes/workspace/model";
 import type { FloatingHighlightsTerminalItem } from "../nodes/workspace/FloatingHighlightsCard";
-import { placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
+import { placeKey, placeOfTerminal, placePath, placeWords, projectTerminalsFor, type RailNode, railNode } from "../nodes/workspace/places";
 import { SlotRegistry } from "../nodes/workspace/slots";
 import { OTHER } from "../nodes/workspace/store";
 import { cloudConversationWorkspaceUrl, enrolCommand, isAgentRunning, type WorkspaceRouteView, WorkspaceShellStore, workspaceUrl } from "./workspace/store";
@@ -273,6 +273,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 		(node: string, targetPlace: string, groupId?: string, argv?: string[]) =>
 			void shell.run(async () => {
 				if (!client) return;
+				shell.setMachineOverviewNodeId(null);
 				const nodeWs = hub.get(node);
 				const release = nodeWs.holdNewTerminals();
 				try {
@@ -289,6 +290,17 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 				}
 			}),
 		[client, hub, shell],
+	);
+
+	const openMachineOverview = useCallback(
+		(targetNodeId: string) => {
+			if (domain !== "agents") shell.setDomain("agents");
+			if (layout.majorMode !== "agent") shell.setLayout({ domain: "agents", majorMode: "agent" });
+			shell.setMachineOverviewNodeId(targetNodeId);
+			revealed.current = undefined;
+			navigate(workspaceUrl(targetNodeId));
+		},
+		[domain, layout.majorMode, navigate, shell],
 	);
 
 	// --- Active screen state ---------------------------------------------------------------------------------
@@ -836,8 +848,9 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							}}
 							onHoverInbox={setHovering}
 							onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
-							onSelectNode={(node) => navigate(workspaceUrl(node))}
+							onSelectNode={openMachineOverview}
 							onSelectPlace={(node, next) => {
+								shell.setMachineOverviewNodeId(null);
 								hub.get(node).setActive(next);
 								revealed.current = undefined;
 								navigate(workspaceUrl(node));
@@ -1020,6 +1033,24 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					rendererFallback={rendererFallback}
 					healthVersion={health.data?.version}
 					healthRevision={health.data?.revision}
+					onSelectNode={openMachineOverview}
+					onSelectAgent={(key) => void cmd.goKey(key, agentMap.get(key)?.place)}
+					onStopAgent={(targetNodeId, targetAgentId) => {
+						if (!client) return;
+						void shell.runOptimistic(() => client.stopAgent(targetNodeId, targetAgentId));
+					}}
+					onNewTerminal={(targetNodeId, targetPlace) => {
+						const resolvedPlace = targetPlace ?? hub.get(targetNodeId).active ?? OTHER;
+						newTerminal(targetNodeId, resolvedPlace);
+					}}
+					onSelectCheckout={(targetNodeId, checkout) => {
+						const mainWt = checkout.worktrees?.find((w) => w.isMain) ?? checkout.worktrees?.[0];
+						const targetPlace = mainWt ? placeKey(checkout.id, mainWt.path) : OTHER;
+						shell.setMachineOverviewNodeId(null);
+						hub.get(targetNodeId).setActive(targetPlace);
+						revealed.current = undefined;
+						navigate(workspaceUrl(targetNodeId));
+					}}
 				/>
 			</WorkspaceFrame>
 			</MarkdownFileOpenerContext.Provider>

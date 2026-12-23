@@ -120,7 +120,9 @@ export interface WorkspaceTopBarProps {
 
 export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 	const shell = useWorkspaceShell();
-	const { domain, layout, pikaSection, modeSwitcherOpen, codeTermOpen, busy } = useWorkspaceShellSelector(useShallow(selectWorkspaceTopBar));
+	const { domain, layout, pikaSection, machineOverviewNodeId, modeSwitcherOpen, codeTermOpen, busy } = useWorkspaceShellSelector(
+		useShallow(selectWorkspaceTopBar),
+	);
 	const {
 		client,
 		darwinDesktop,
@@ -159,6 +161,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 
 	const { agentActions, openDraftThread } = agentCtrl;
 	const { actions } = terminalCtrl;
+	const isMachineOverview = domain === "agents" && layout.majorMode === "agent" && Boolean(ready && machineOverviewNodeId === ready.info.id);
 
 	const stripTitle =
 		domain === "pika"
@@ -173,24 +176,26 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 							? cloudCtrl.enabled && cloudCtrl.activeDetail && !cloudCtrl.draftMode
 								? cloudConversationTitle(cloudCtrl.activeDetail)
 								: "Conversations"
-						: activeAgentInfo
-							? agentLabel(activeAgentInfo)
-							: activeWorkspaceTab?.kind === "draft"
-								? "New thread"
-								: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff" || activeWorkspaceTab?.kind === "lsp-target"
-									? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
-									: activeWorkspaceTab?.kind === "browser"
-										? "Browser"
-										: activeWorkspaceTab?.kind === "desktop"
-											? "Desktop"
-											: onScreenInfo
-												? paneLabel(onScreenInfo)
-												: ready
-													? ready.info.name
-													: "Agents";
+							: isMachineOverview && ready
+								? ready.info.name
+								: activeAgentInfo
+									? agentLabel(activeAgentInfo)
+									: activeWorkspaceTab?.kind === "draft"
+										? "New thread"
+										: activeWorkspaceTab?.kind === "file" || activeWorkspaceTab?.kind === "diff" || activeWorkspaceTab?.kind === "lsp-target"
+											? sanitize(activeWorkspaceTab.path.split("/").pop() ?? activeWorkspaceTab.path)
+											: activeWorkspaceTab?.kind === "browser"
+												? "Browser"
+												: activeWorkspaceTab?.kind === "desktop"
+													? "Desktop"
+													: onScreenInfo
+														? paneLabel(onScreenInfo)
+														: ready
+															? ready.info.name
+															: "Agents";
 
 	const stripStatusBadge =
-		domain === "agents" ? (
+		domain === "agents" && !isMachineOverview ? (
 			activeAgentInfo && activeAgentRunState ? (
 				<AgentStatusBadge agent={activeAgentInfo} runState={activeAgentRunState} />
 			) : onScreenInfo ? (
@@ -199,7 +204,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		) : undefined;
 
 	const stripOverflow =
-		domain === "agents" && layout.majorMode === "agent" && ready && place ? (
+		domain === "agents" && layout.majorMode === "agent" && !isMachineOverview && ready && place ? (
 			activeAgentInfo && !client?.isSpawningAgent(ready.info.id, activeAgentInfo.agentId) && agentActions ? (
 				<AgentOverflowMenu
 					agent={activeAgentInfo}
@@ -310,7 +315,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 			darwinDesktop={darwinDesktop}
 			title={stripTitle}
 			statusBadge={stripStatusBadge}
-			{...(domain === "agents" && ready && place
+			{...(domain === "agents" && !isMachineOverview && ready && place
 				? {
 						place: {
 							label: currentPlaceLabel,
@@ -322,7 +327,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 				: {})}
 			{...(studioLeft ? { studioLeft } : {})}
 			{...(studioActions ? { studioActions } : {})}
-			{...(domain === "agents" && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
+			{...(domain === "agents" && !isMachineOverview && onScreenInfo && !activeAgentInfo ? { meta: <PaneDetail terminal={onScreenInfo} /> } : {})}
 			{...(domain === "agents" || domain === "conversations" ? { onQuickOpen: () => shell.setQuickOpen(true) } : {})}
 			{...(domain === "agents" && layout.majorMode === "code" && ready && place
 				? {
@@ -340,7 +345,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 						},
 					}
 				: {})}
-			{...(domain === "agents" && layout.majorMode === "agent" && ready
+			{...(domain === "agents" && layout.majorMode === "agent" && !isMachineOverview && ready
 				? (() => {
 						const orchView = activeAgentInfo
 							? parseOrchestrationView(activeAgentThread?.orchestrationState, {

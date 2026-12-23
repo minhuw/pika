@@ -91,7 +91,7 @@ describe("the agent rail", () => {
 		expect([recents.getAttribute("aria-expanded"), recents.textContent]).toEqual(["true", "Recents1"]);
 		fireEvent.click(recents);
 		expect([sectionKeys(container, "quiet"), JSON.parse(localStorage.getItem(RAIL_KEY)!).collapsed]).toEqual([[], ["quiet"]]);
-		expect([q("[data-agent-row='shell-1']"), q("[data-agent-row='agent:arch']"), q("[data-terminal='agent:fin'] [aria-label='Unread']") !== null, container.querySelectorAll("[data-node-strip] [data-node]").length]).toEqual([null, null, true, 2]);
+		expect([q("[data-agent-row='shell-1']"), q("[data-agent-row='agent:arch']"), q("[data-terminal='agent:fin'] [aria-label='Unread']") !== null, q("[data-node-strip]"), q("[data-agent-row='agent:ask'] [data-agent-node-badge='mac']") !== null]).toEqual([null, null, true, null, true]);
 		const ask = q("[data-agent-row='agent:ask']")!;
 		expect(ask.textContent).not.toContain("main · repo");
 		for (const part of ["Import session?", "main · repo", "mac"]) expect(ask.getAttribute("data-tip")).toContain(part);
@@ -186,17 +186,28 @@ describe("the agent rail", () => {
 		const { container, q } = mount([onlineNode, offlineNode]);
 		switchView(container, "machine");
 		const macCard = q("[data-machine-group='mac']")!;
-		expect(macCard.className).toContain("ws-card");
-		for (const [sel, want] of [
-			["[data-machine-status-pill='online']", "Online"], ["[data-machine-host]", "mini.local"],
-			["[data-machine-repos]", "1 repo"], ["[data-machine-running]", "1 running"], ["[data-machine-cap='rtc']", "Desktop"],
-		] as const) expect(q(sel, macCard)?.textContent).toBe(want);
-		expect(q("[data-machine-duration]", macCard)?.textContent).toContain("up");
+		const macHeading = q("[data-node='mac']", macCard)!;
+		expect([
+			macCard.className.includes("ws-tree-group"),
+			q("[data-machine-status-pill='online']", macCard),
+			q("[data-machine-properties]", macCard),
+			q("[data-running-count='1']", macCard)?.textContent,
+			macHeading.getAttribute("data-tip")?.includes("mini.local"),
+			macHeading.getAttribute("data-tip")?.includes("1 repo"),
+			macHeading.getAttribute("data-tip")?.includes("up "),
+		]).toEqual([true, null, null, "1", true, true, true]);
+		expect(q("[data-machine-cap='rtc']", macCard)).toBeNull();
 
 		const gpuCard = q("[data-machine-group='gpu']")!;
-		expect([q("[data-machine-status-pill='offline']", gpuCard)?.textContent, q("[data-machine-host]", gpuCard)?.textContent, q("[data-machine-duration]", gpuCard)?.textContent?.includes("seen")]).toEqual([
-			"Offline", "100.64.0.14", true,
-		]);
+		const gpuHeading = q("[data-node='gpu']", gpuCard)!;
+		expect([
+			gpuCard.className.includes("ws-tree-group"),
+			q("[data-machine-status-pill='offline']", gpuCard)?.textContent,
+			q("[data-machine-properties]", gpuCard),
+			gpuCard.textContent?.includes("No active agents"),
+			gpuHeading.getAttribute("data-tip")?.includes("100.64.0.14"),
+			gpuHeading.getAttribute("data-tip")?.includes("seen "),
+		]).toEqual([true, "Offline", null, false, true, true]);
 	});
 });
 

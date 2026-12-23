@@ -325,6 +325,7 @@ export function useAgentWorkspaceActions(params: {
 	/** Opens a zero-modal Draft Thread tab immediately in the active workspace pane. */
 	const openDraftThread = useCallback(
 		(node: string, where?: string, options?: OpenAgentDraftOptions) => {
+			shell.setMachineOverviewNodeId(null);
 			const listed = where !== undefined && (where === OTHER || latest.current.railNodes.get(node)?.places.has(where));
 			const targetPlace = listed ? where : placeShown(node);
 			const initialCwd = options?.cwd?.trim() || placePath(targetPlace);
@@ -334,7 +335,7 @@ export function useAgentWorkspaceActions(params: {
 				navigate(workspaceUrl(node));
 			}
 		},
-		[hub, latest, navigate, placeShown, revealed],
+		[hub, latest, navigate, placeShown, revealed, shell],
 	);
 
 	const executeAgentSpawn = useCallback(

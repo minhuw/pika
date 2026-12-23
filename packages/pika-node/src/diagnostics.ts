@@ -4,6 +4,7 @@
  * secret-redacted, `<= 64 KiB` (`<= 100` lines) log tails strictly over E2E `NodeSocket`.
  */
 import { open, statfs } from "node:fs/promises";
+import { cpus, freemem, loadavg, totalmem, uptime } from "node:os";
 import { resolve } from "node:path";
 import {
 	type ClientRole,
@@ -247,6 +248,17 @@ export async function collectDiagnostics(
 	const rtc = ctx.rtcStats?.();
 	const coalescing = ctx.coalescingStats?.();
 	const lingerStatus = ctx.lingerStatus?.();
+	const cpuList = cpus();
+	const cpuCount = cpuList.length > 0 ? cpuList.length : undefined;
+	const cpuModel = cpuList[0]?.model?.trim() || undefined;
+	const rawLoad = process.platform !== "win32" ? loadavg() : undefined;
+	const loadAvg: [number, number, number] | undefined =
+		rawLoad && rawLoad.length >= 3 && rawLoad.every((n) => Number.isFinite(n))
+			? [Math.round(rawLoad[0]! * 100) / 100, Math.round(rawLoad[1]! * 100) / 100, Math.round(rawLoad[2]! * 100) / 100]
+			: undefined;
+	const hostTotalMemBytes = totalmem();
+	const hostFreeMemBytes = freemem();
+	const hostUptimeSec = Math.max(0, Math.floor(uptime()));
 
 	const result: NodeDiagnosticsResult & { lingerStatus?: LingerStatus } = {
 		os: process.platform,
@@ -258,6 +270,12 @@ export async function collectDiagnostics(
 		disks,
 		workers: ctx.workers(),
 		activeProcessesCount: ctx.activeProcessesCount(),
+		...(Number.isFinite(hostTotalMemBytes) && hostTotalMemBytes > 0 ? { hostTotalMemBytes } : {}),
+		...(Number.isFinite(hostFreeMemBytes) && hostFreeMemBytes >= 0 ? { hostFreeMemBytes } : {}),
+		...(cpuCount !== undefined ? { cpuCount } : {}),
+		...(cpuModel !== undefined ? { cpuModel } : {}),
+		...(loadAvg !== undefined ? { loadAvg } : {}),
+		...(Number.isFinite(hostUptimeSec) ? { hostUptimeSec } : {}),
 		...(rttMs !== undefined ? { rttMs } : {}),
 		...(rtc?.candidateType !== undefined ? { iceCandidateType: rtc.candidateType } : {}),
 		...(rtc !== undefined ? { rtcP2pBytes: rtc.p2pBytes, rtcTurnBytes: rtc.turnBytes } : {}),

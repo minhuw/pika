@@ -148,11 +148,12 @@ export function useTerminalPaneActions(params: {
 		(node: string, terminalId: string, explicitPlace?: string) => {
 			const terminal = terminalOf(node, terminalId);
 			if (!terminal) return;
+			shell.setMachineOverviewNodeId(null);
 			hub.get(node).reveal(explicitPlace ?? hub.get(node).placeOf(terminalId) ?? placeFor(node, terminal), terminalId);
 			revealed.current = `${node}\n${terminalId}`;
 			navigate(workspaceUrl(node, encodeURIComponent(terminalId)));
 		},
-		[hub, navigate, placeFor, revealed, terminalOf],
+		[hub, navigate, placeFor, revealed, shell, terminalOf],
 	);
 
 	// A pane or RPC agent named in the address (a link, a notification, a reload) shows once the node lists it.
@@ -302,6 +303,7 @@ export function useTerminalPaneActions(params: {
 			tab: FileTabSpec | DiffTabSpec | LspTargetTabSpec,
 			options: { source?: string; sourceGroupId?: string; focus?: boolean; at?: { line: number; column?: number } } = {},
 		): string => {
+			shell.setMachineOverviewNodeId(null);
 			const nodeWs = hub.get(node);
 			const targetPlace = (options.source && nodeWs.placeOf(options.source)) || placeShown(node);
 			const layoutOf = nodeWs.layout(targetPlace);

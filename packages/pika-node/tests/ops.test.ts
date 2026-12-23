@@ -1621,6 +1621,13 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 		expect(result.nodeVersion).toBe(process.version);
 		expect(result.uptimeMs).toBeGreaterThanOrEqual(4_000);
 		expect(result.daemonRssBytes).toBeGreaterThan(0);
+		expect(result.hostTotalMemBytes).toBeGreaterThan(0);
+		expect(result.hostFreeMemBytes).toBeGreaterThanOrEqual(0);
+		expect(result.cpuCount).toBeGreaterThan(0);
+		expect(result.hostUptimeSec).toBeGreaterThanOrEqual(0);
+		if (process.platform !== "win32") {
+			expect(result.loadAvg).toHaveLength(3);
+		}
 		expect(result.disks).toHaveLength(2);
 		for (const disk of result.disks) {
 			expect(disk.totalBytes).toBeGreaterThan(0);

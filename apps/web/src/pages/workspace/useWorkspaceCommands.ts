@@ -105,6 +105,7 @@ export function useWorkspaceCommands(params: {
 
 	const selectMajorMode = useCallback(
 		(next: MajorMode) => {
+			shell.setMachineOverviewNodeId(null);
 			if (activeSessionKey) saveSessionMajorMode(activeSessionKey, next);
 			if (domain !== "agents") {
 				shell.setDomain("agents");
@@ -287,6 +288,7 @@ export function useWorkspaceCommands(params: {
 
 	const goKey = (key: string | undefined, explicitPlace?: string) => {
 		if (!key) return false;
+		shell.setMachineOverviewNodeId(null);
 		const agentId = agentIdOfKey(key);
 		const { node, terminalId } = splitKey(key);
 		if (agentId !== undefined) showAgent(node, agentId, explicitPlace);

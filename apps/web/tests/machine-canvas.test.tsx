@@ -1,0 +1,185 @@
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { NodesClient, NodeView } from "../src/nodes/client";
+import type { AgentInfo, Checkout, NodeDiagnosticsResult, TerminalInfo } from "../src/nodes/contract";
+import { MachineCanvas } from "../src/nodes/workspace/MachineCanvas";
+
+import { gitCheckout } from "./support/checkouts";
+import { makeAgent, makeNodeView as makeBaseNodeView, makeTerminal } from "./support/workspace";
+
+afterEach(cleanup);
+
+function makeNodeView(overrides: Partial<NodeView> = {}): NodeView {
+	const agents: AgentInfo[] = [
+		makeAgent("ag-run", {
+			name: "Refactor router",
+			cwd: "/home/minhu/code/pika",
+			projectName: "pika",
+			checkoutId: "chk-1",
+			model: "claude-sonnet-4",
+			runState: "running",
+			createdAt: Date.now() - 120_000,
+			updatedAt: Date.now() - 5_000,
+		}),
+		makeAgent("ag-idle", {
+			name: "Old thread",
+			cwd: "/home/minhu/code/carrel",
+			projectName: "carrel",
+			checkoutId: "chk-2",
+			runState: "idle",
+			createdAt: Date.now() - 600_000,
+			updatedAt: Date.now() - 300_000,
+		}),
+	];
+	const checkouts: Checkout[] = [gitCheckout("a", "/home/minhu/code/pika", { id: "chk-1", name: "pika" })];
+	const terminals: TerminalInfo[] = [
+		makeTerminal("term-1", {
+			pid: 4242,
+			cwd: "/home/minhu/code/pika",
+			argv: ["/bin/bash", "-l"],
+			title: "bash",
+			createdAt: Date.now() - 30_000,
+		}),
+	];
+	const base = makeBaseNodeView("homelab", agents, { name: "minhu-homelab", host: "192.168.0.1", home: "/home/minhu", terminals, checkouts });
+	return {
+		...base,
+		...overrides,
+	};
+}
+
+describe("MachineCanvas", () => {
+	it("renders host resource usage, running agents paired with worker PID/RSS, repositories, terminals, and actions", async () => {
+		const diagnostics: NodeDiagnosticsResult = {
+			os: "linux",
+			arch: "x64",
+			nodeVersion: "v24.16.0",
+			daemonVersion: "0.8.0",
+			uptimeMs: 7_200_000,
+			daemonRssBytes: 170 * 1024 ** 2,
+			hostTotalMemBytes: 32 * 1024 ** 3,
+			hostFreeMemBytes: 18 * 1024 ** 3,
+			cpuCount: 8,
+			cpuModel: "Intel(R) Xeon(R) CPU E-2288G @ 3.70GHz",
+			loadAvg: [1.25, 0.9, 0.72],
+			hostUptimeSec: 86_400 * 3,
+			disks: [
+				{
+					path: "/home/minhu/.pika-node",
+					freeBytes: 180 * 1024 ** 3,
+					totalBytes: 500 * 1024 ** 3,
+					freePercent: 36,
+					lowSpace: false,
+				},
+			],
+			workers: [
+				{
+					agentId: "ag-run",
+					rootSessionId: "sess-1",
+					pid: 9911,
+					rssBytes: 240 * 1024 ** 2,
+					heapUsedBytes: 96 * 1024 ** 2,
+					runState: "running",
+					uptimeMs: 120_000,
+				},
+			],
+			activeProcessesCount: 3,
+			rttMs: 14,
+			iceCandidateType: "host",
+			lingerStatus: "enabled",
+		};
+		const nodeDiagnostics = vi.fn(async (_id: string, includeLogs?: boolean) => ({
+			diagnostics: includeLogs ? { ...diagnostics, logs: { daemonLog: "2026-12-23 server link: online\n", truncated: false, byteLength: 31 } } : diagnostics,
+			requestId: "req-1",
+		}));
+		const client = { nodeDiagnostics } as unknown as NodesClient;
+		const onSelectAgent = vi.fn();
+		const onStopAgent = vi.fn();
+		const onSelectCheckout = vi.fn();
+		const onSelectTerminal = vi.fn();
+		const onNewThread = vi.fn();
+
+		const { container } = render(
+			<MachineCanvas
+				nodeView={makeNodeView()}
+				client={client}
+				home="/home/minhu"
+				canAgent
+				clientRole="admin"
+				pollIntervalMs={0}
+				onSelectAgent={onSelectAgent}
+				onStopAgent={onStopAgent}
+				onSelectCheckout={onSelectCheckout}
+				onSelectTerminal={onSelectTerminal}
+				onNewThread={onNewThread}
+			/>,
+		);
+
+		await waitFor(() => expect(container.querySelector("[data-metric='memory']")?.textContent).toContain("14.0 GiB / 32.0 GiB"));
+		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("1.25 · 0.90 · 0.72");
+		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("8 cores");
+		expect(container.querySelector("[data-metric='disk']")?.textContent).toContain("180.0 GiB free");
+		expect(container.querySelector("[data-metric='network']")?.textContent).toContain("14 ms");
+
+		// Running agent paired with worker PID & RSS
+		const runRow = container.querySelector("[data-machine-agent-row='ag-run']")!;
+		expect(runRow.textContent).toContain("Refactor router");
+		expect(runRow.textContent).toContain("PID 9911");
+		expect(runRow.textContent).toContain("240 MiB");
+
+		// Click agent row -> opens thread
+		fireEvent.click(runRow.querySelector("button")!);
+		expect(onSelectAgent).toHaveBeenCalledWith("homelab\nagent:ag-run");
+
+		// Click Stop on running agent
+		fireEvent.click(container.querySelector("[data-machine-agent-stop='ag-run']")!);
+		expect(onStopAgent).toHaveBeenCalledWith("homelab", "ag-run");
+
+		// Click repo -> opens repo workspace
+		fireEvent.click(container.querySelector("[data-machine-checkout='chk-1'] button")!);
+		expect(onSelectCheckout).toHaveBeenCalledWith("homelab", expect.objectContaining({ id: "chk-1" }));
+
+		// Click live terminal -> opens terminal
+		fireEvent.click(container.querySelector("[data-machine-terminal='term-1'] button")!);
+		expect(onSelectTerminal).toHaveBeenCalledWith("homelab", "term-1");
+
+		// Expand admin redacted daemon logs on demand
+		fireEvent.click(container.querySelector("[data-machine-logs-toggle]")!);
+		await waitFor(() => expect(nodeDiagnostics).toHaveBeenCalledWith("homelab", true));
+		await waitFor(() => expect(container.textContent).toContain("server link: online"));
+	});
+
+	it("degrades cleanly on N-1 daemons omitting host memory/CPU fields and surfaces linger warning", async () => {
+		const nMinus1Diagnostics: NodeDiagnosticsResult = {
+			os: "linux",
+			arch: "x64",
+			nodeVersion: "v22.19.0",
+			daemonVersion: "0.7.0",
+			uptimeMs: 60_000,
+			daemonRssBytes: 150 * 1024 ** 2,
+			disks: [{ path: "/home/minhu/.pika-node", freeBytes: 5 * 1024 ** 3, totalBytes: 100 * 1024 ** 3, freePercent: 5, lowSpace: true }],
+			workers: [],
+			activeProcessesCount: 1,
+			lingerStatus: "disabled",
+		};
+		const client = {
+			nodeDiagnostics: vi.fn(async () => ({ diagnostics: nMinus1Diagnostics, requestId: "req-2" })),
+		} as unknown as NodesClient;
+
+		const { container } = render(
+			<MachineCanvas
+				nodeView={makeNodeView({ agents: [], checkouts: [], terminals: [] })}
+				client={client}
+				home="/home/minhu"
+				canAgent
+				pollIntervalMs={0}
+				onSelectAgent={vi.fn()}
+			/>,
+		);
+
+		await waitFor(() => expect(container.querySelector("[data-metric='memory']")?.textContent).toContain("150 MiB"));
+		expect(container.querySelector("[data-metric='cpu']")?.textContent).toContain("0 workers");
+		expect(container.textContent).toContain("Low disk space");
+		expect(container.textContent).toContain("Linux user linger is disabled");
+	});
+});

@@ -12,10 +12,11 @@ type Shell = WorkspaceShellSnapshot;
 export const selectWorkspaceContent = ({ layout, domain, codeTermOpen, busy }: Shell) => ({ layout, domain, codeTermOpen, busy });
 
 /** `WorkspaceMainCanvas` (`WorkspaceCanvas.tsx`). */
-export const selectWorkspaceCanvas = ({ domain, layout, pikaSection, codeTermOpen, actionError, actionErrorRequestId }: Shell) => ({
+export const selectWorkspaceCanvas = ({ domain, layout, pikaSection, machineOverviewNodeId, codeTermOpen, actionError, actionErrorRequestId }: Shell) => ({
 	domain,
 	layout,
 	pikaSection,
+	machineOverviewNodeId,
 	codeTermOpen,
 	actionError,
 	actionErrorRequestId,
@@ -75,10 +76,11 @@ export const selectWorkspaceSidebar = ({ layout, domain, pikaSection, busy }: Sh
 export const selectWorkspaceActivityRail = ({ domain, clientSettingsSection }: Shell) => ({ domain, clientSettingsSection });
 
 /** `WorkspaceTopBar` (`WorkspaceTopBar.tsx`). */
-export const selectWorkspaceTopBar = ({ domain, layout, pikaSection, modeSwitcherOpen, codeTermOpen, busy }: Shell) => ({
+export const selectWorkspaceTopBar = ({ domain, layout, pikaSection, machineOverviewNodeId, modeSwitcherOpen, codeTermOpen, busy }: Shell) => ({
 	domain,
 	layout,
 	pikaSection,
+	machineOverviewNodeId,
 	modeSwitcherOpen,
 	codeTermOpen,
 	busy,

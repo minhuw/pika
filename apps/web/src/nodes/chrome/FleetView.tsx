@@ -51,6 +51,8 @@ export interface FleetCanvasProps {
 	chatroomsPath?: string;
 	/** Opens `Settings → Nodes` for pairing, renaming, or revoking machines. */
 	onManageNodes?: () => void;
+	/** Opens the dedicated Machine Overview page when a node row is clicked. */
+	onSelectNode?: (nodeId: string) => void;
 	className?: string;
 }
 
@@ -112,6 +114,7 @@ export function FleetCanvas({
 	relayOn = true,
 	chatroomsPath = "/workspace/chatrooms",
 	onManageNodes,
+	onSelectNode,
 	className,
 }: FleetCanvasProps) {
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
@@ -224,21 +227,46 @@ export function FleetCanvas({
 						{nodeItems && nodeItems.length > 0 ? (
 							<ul className="mt-3 divide-y divide-line border-b border-line" data-fleet-nodes="">
 								{nodeItems.map((node) => (
-									<li key={node.id} className="flex items-center justify-between gap-3 py-2 text-[13px]" data-fleet-node={node.id}>
-										<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
-											<span
-												className={cx(
-													"size-[6px] shrink-0 rounded-full",
-													node.online === false ? "bg-subtle" : "bg-green-glyph",
-												)}
-												aria-hidden="true"
-											/>
-											<span className="truncate font-medium">{node.name}</span>
-											{node.detail && <span className="truncate font-mono text-[12px] text-subtle">{node.detail}</span>}
-										</span>
-										<span className={cx("shrink-0 text-[12px] font-medium", node.online === false ? "text-subtle" : "text-green")}>
-											{node.online === false ? "Offline" : "Online"}
-										</span>
+									<li key={node.id} data-fleet-node={node.id}>
+										{onSelectNode ? (
+											<button
+												type="button"
+												onClick={() => onSelectNode(node.id)}
+												className="flex w-full items-center justify-between gap-3 rounded-[4px] px-1 py-2 text-left text-[13px] transition-colors hover:bg-hover/60"
+											>
+												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
+													<span
+														className={cx(
+															"size-[6px] shrink-0 rounded-full",
+															node.online === false ? "bg-subtle" : "bg-green-glyph",
+														)}
+														aria-hidden="true"
+													/>
+													<span className="truncate font-medium">{node.name}</span>
+													{node.detail && <span className="truncate font-mono text-[12px] text-subtle">{node.detail}</span>}
+												</span>
+												<span className={cx("shrink-0 text-[12px] font-medium", node.online === false ? "text-subtle" : "text-green")}>
+													{node.online === false ? "Offline" : "Online"}
+												</span>
+											</button>
+										) : (
+											<div className="flex items-center justify-between gap-3 py-2 text-[13px]">
+												<span className="inline-flex min-w-0 items-center gap-2.5 text-ink">
+													<span
+														className={cx(
+															"size-[6px] shrink-0 rounded-full",
+															node.online === false ? "bg-subtle" : "bg-green-glyph",
+														)}
+														aria-hidden="true"
+													/>
+													<span className="truncate font-medium">{node.name}</span>
+													{node.detail && <span className="truncate font-mono text-[12px] text-subtle">{node.detail}</span>}
+												</span>
+												<span className={cx("shrink-0 text-[12px] font-medium", node.online === false ? "text-subtle" : "text-green")}>
+													{node.online === false ? "Offline" : "Online"}
+												</span>
+											</div>
+										)}
 									</li>
 								))}
 							</ul>

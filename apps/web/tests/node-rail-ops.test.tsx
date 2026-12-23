@@ -525,8 +525,8 @@ describe("the rail's operations", () => {
 		expect(single.container.querySelector("[data-agent-row='agent:a']")).toBeNull();
 
 		switchView(single.container, "machine");
-		clickItem(expectMenu(q(single.container, "[data-machine-properties]"), "data-node-menu", ["new-rpc-agent", "new-terminal", "add-checkout", "copy-host", "copy-fingerprint", "manage-node", "repair", "fold"], "mac"), /^Collapse$/);
-		expect(single.container.querySelector("[data-node-projects='mac'] [data-project]")).toBeNull();
+		clickItem(expectMenu(q(single.container, "[data-machine-group='mac'] [data-node='mac']"), "data-node-menu", ["new-rpc-agent", "new-terminal", "add-checkout", "copy-host", "copy-fingerprint", "manage-node", "repair", "fold"], "mac"), /^Collapse$/);
+		expect(single.container.querySelector("[data-machine-group='mac'] [data-agent-row='agent:a']")).toBeNull();
 		single.unmount();
 
 		localStorage.clear();

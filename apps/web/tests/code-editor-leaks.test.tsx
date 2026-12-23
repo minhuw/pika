@@ -346,12 +346,27 @@ describe("Deck multi-node beforeunload dirty check", () => {
 		await act(async () => node1Model.simulateEdit("unsaved edit\n"));
 		await waitFor(() => expect(fireBeforeUnload()).toBe(true));
 
+		// Switch rail grouping to Machines so we can navigate between node-1 and node-2 directly.
+		const groupTrigger = document.querySelector<HTMLElement>("[data-group-by-trigger]");
+		expect(groupTrigger).not.toBeNull();
+		fireEvent.click(groupTrigger!);
+		const machinesItem = await waitFor(() => {
+			const el = document.querySelector<HTMLElement>("[data-group-by-option='machine']");
+			expect(el).not.toBeNull();
+			return el!;
+		});
+		fireEvent.click(machinesItem);
+
 		await waitFor(() => expect(document.querySelector("[data-node='node-2']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-node='node-2']")!);
+		await waitFor(() => expect(document.querySelector("[data-machine-canvas='node-2']")).not.toBeNull());
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).toBeNull());
 		expect(fireBeforeUnload()).toBe(true);
 
 		fireEvent.click(document.querySelector("[data-node='node-1']")!);
+		await waitFor(() => expect(document.querySelector("[data-machine-canvas='node-1']")).not.toBeNull());
+		expect(fireBeforeUnload()).toBe(true);
+		fireEvent.click(document.querySelector(`[data-machine-checkout='${repo1.id}'] button`)!);
 		await waitFor(() => expect(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-tab-id='file:/home/me/repo-one/notes.md'] [role='tab']")!);
 		await waitFor(() => expect(document.querySelector("[data-code-editor]")).not.toBeNull());

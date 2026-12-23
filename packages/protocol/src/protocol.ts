@@ -1497,6 +1497,8 @@ export interface NodeDiagnosticsResult {
 	os: string; arch: string; nodeVersion: string; daemonVersion: string; uptimeMs: number; daemonRssBytes: number;
 	disks: NodeDiskUsage[]; workers: NodeWorkerDiagnostic[]; activeProcessesCount: number;
 	rttMs?: number; iceCandidateType?: string; rtcP2pBytes?: number; rtcTurnBytes?: number; rawSdkDeltas?: number; coalescedWsFrames?: number;
+	lingerStatus?: "enabled" | "disabled" | "unknown" | "not_applicable";
+	hostTotalMemBytes?: number; hostFreeMemBytes?: number; cpuCount?: number; cpuModel?: string; loadAvg?: [number, number, number]; hostUptimeSec?: number;
 	logs?: { daemonLog?: string; workerStderr?: Record<string, string>; truncated: boolean; byteLength: number };
 }
 export interface NodeUpgradeResult {

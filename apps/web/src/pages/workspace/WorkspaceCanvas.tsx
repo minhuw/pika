@@ -9,7 +9,7 @@ import { PikaArchiveCanvas, type PikaArchiveSection } from "../../nodes/chrome/P
 import { tip, WorkspaceTooltips } from "../../nodes/chrome/Tooltips";
 import { WORKSPACE_ROOT } from "../../nodes/chrome/tokens";
 import type { AgentThreadState, NodesClient, NodesSnapshot, NodeView } from "../../nodes/client";
-import type { AgentInfo, AgentModelProviderCatalog, TerminalInfo } from "../../nodes/contract";
+import type { AgentInfo, AgentModelProviderCatalog, Checkout, TerminalInfo } from "../../nodes/contract";
 import type { EditorSnapshot, EditorStore } from "../../nodes/editor";
 import { BrowserTab } from "../../nodes/panes/BrowserTab";
 import { DesktopTab } from "../../nodes/panes/DesktopTab";
@@ -20,6 +20,7 @@ import { BotsCanvas } from "../../nodes/workspace/BotsView";
 import { CompanionAgentPane, type CompanionSessionOption } from "../../nodes/workspace/CompanionAgentPane";
 import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
+import { MachineCanvas } from "../../nodes/workspace/MachineCanvas";
 import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
 import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
@@ -203,12 +204,19 @@ export interface WorkspaceMainCanvasProps {
 	rendererFallback: Renderer | undefined;
 	healthVersion: string | undefined;
 	healthRevision: string | undefined;
+	onSelectNode?: (nodeId: string) => void;
+	onSelectAgent?: (key: string) => void;
+	onStopAgent?: (nodeId: string, agentId: string) => void;
+	onNewTerminal?: (nodeId: string, place?: string) => void;
+	onSelectCheckout?: (nodeId: string, checkout: Checkout) => void;
 }
 
 /** Active canvas surface across Pika Archive, Chatrooms, Conversations, and Agents studio modes. */
 export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 	const shell = useWorkspaceShell();
-	const { domain, layout, pikaSection, codeTermOpen, actionError, actionErrorRequestId } = useWorkspaceShellSelector(useShallow(selectWorkspaceCanvas));
+	const { domain, layout, pikaSection, machineOverviewNodeId, codeTermOpen, actionError, actionErrorRequestId } = useWorkspaceShellSelector(
+		useShallow(selectWorkspaceCanvas),
+	);
 	const {
 		client,
 		snapshot,
@@ -271,6 +279,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		rendererFallback,
 		healthVersion,
 		healthRevision,
+		onSelectNode,
+		onSelectAgent,
+		onStopAgent,
+		onNewTerminal,
+		onSelectCheckout,
 	} = props;
 
 	const availableAgentNodes = useMemo(
@@ -309,6 +322,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 			...(healthVersion ? { version: healthVersion } : {}),
 			...(healthRevision ? { revision: healthRevision } : {}),
 			onManageNodes: () => shell.openClientSettings("nodes"),
+			...(onSelectNode ? { onSelectNode } : {}),
 		},
 	});
 	if (sharedDomainCanvas) return sharedDomainCanvas;
@@ -479,6 +493,23 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								onHandBackAndContinue={surfaces.handleDesktopHandBackAndContinue}
 								onDesktopStateChange={surfaces.setDesktopLiveState}
 								controllerRef={surfaces.desktopControllerRef}
+							/>
+						) : ready && layout.majorMode === "agent" && machineOverviewNodeId === ready.info.id ? (
+							<MachineCanvas
+								nodeView={ready}
+								client={client}
+								home={home}
+								canAgent={canAgent}
+								{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+								onSelectAgent={(key) => onSelectAgent?.(key)}
+								{...(onStopAgent ? { onStopAgent } : {})}
+								onNewThread={(targetNodeId, targetPlace) => agentCtrl.openDraftThread(targetNodeId, targetPlace)}
+								{...(onNewTerminal ? { onNewTerminal } : {})}
+								onSelectTerminal={(targetNodeId, terminalId) => terminalCtrl.showPane(targetNodeId, terminalId)}
+								{...(onSelectCheckout ? { onSelectCheckout } : {})}
+								onAddCheckout={(targetNodeId) => shell.setAddingCheckout(targetNodeId)}
+								onCloneCheckout={(targetNodeId) => shell.setCloningCheckout(targetNodeId)}
+								onOpenSettings={(targetNodeId) => shell.openClientSettings("nodes", targetNodeId)}
 							/>
 						) : ready && workspace && editors && slots && terminalCtrl.actions ? (
 							<>
