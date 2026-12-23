@@ -23,7 +23,7 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 | [`apps/web`](apps/web/) | Unified React 19 + React Compiler + Vite 8 + Tailwind v4 web application (`@pika/web`) combining the trajectory Dashboard, Statistics (`Model Usage` & `System & Cost`), Relay, Docs, and agent-first end-to-end encrypted Workspace (`AgentRail`, `ShellTab`, `BrowserTab`, `DesktopTab`). |
 | [`apps/desktop`](apps/desktop/) | Hardened Electron desktop shell (`@pika/desktop`) bundling `apps/web`, async `app://pika` protocol + `@electron/fuses`, Loopback + PKCE `pko_` / `localJoinTicket` bootstrap, `⌘Q`-safe independent local `pika-node` OS service supervision, and codesigned `PikaRtcHelper` packaging. |
 | [`e2e`](e2e/) & [`scripts`](scripts/) | Real-stack end-to-end test suite (`scripts/e2e.sh`) and 1-year HTTP latency benchmark (`scripts/perf.sh`). |
-| [`docs/specs`](docs/specs/) & [`docs/rfcs`](docs/rfcs/) | Protocol & product specs (`SPEC`, `NODE`, `RELAY`, `PERF`, `DESIGN`, `DESIGN.workspace`, `PRODUCT`) and architectural RFCs (`RFC-001`..`RFC-009`, `RFC-501`). |
+| [`docs/specs`](docs/specs/) & [`docs/rfcs`](docs/rfcs/) | Protocol & product specs (`SPEC`, `NODE`, `RELAY`, `PERF`, `DESIGN`, `DESIGN.workspace`, `PRODUCT`) and architectural RFCs (`RFC-001`..`RFC-011`, `RFC-501`). |
 
 ## Quickstart
 
@@ -75,7 +75,7 @@ The `pika` server serves repository documentation publicly at `/docs` under its 
 - [Installation](docs/installation.md), [Configuration](docs/configuration.md), and [Development](docs/development.md)
 - Guides: [Performance](docs/guides/performance.md), [Delegation](docs/guides/delegation.md), and [Code review](docs/guides/code-review.md)
 - Server operations: [pika server README](crates/pika-server/README.md)
-- Architecture RFCs: [RFC index](docs/rfcs/README.md) ([RFC-001](docs/rfcs/RFC-001.md) through [RFC-009](docs/rfcs/RFC-009.md) and [RFC-501](docs/rfcs/RFC-501.md))
+- Architecture RFCs: [RFC index](docs/rfcs/README.md) ([RFC-001](docs/rfcs/RFC-001.md) through [RFC-011](docs/rfcs/RFC-011.md) and [RFC-501](docs/rfcs/RFC-501.md))
 
 ## Agent Modules
 
