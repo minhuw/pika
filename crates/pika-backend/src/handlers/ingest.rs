@@ -185,6 +185,7 @@ pub fn map_ingest_core_error(err: &CoreError) -> (u16, &'static str) {
         CoreError::Conflict(_) => (409, "reprepare"),
         CoreError::StaleArchiveEpoch(_) => (409, "stale_archive_epoch"),
         CoreError::ConversationSealed(_) => (409, "conversation_sealed"),
+        CoreError::ConversationSealPending(_) => (409, "conversation_seal_pending"),
         CoreError::CloudSessionActive { .. } => (409, "cloud_session_active"),
         CoreError::Forbidden(_) => (403, "forbidden"),
         CoreError::StorageInconsistency(_) => (409, "storage_inconsistency"),

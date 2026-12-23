@@ -8,8 +8,8 @@ import { ServiceBindingBudget } from "../src/limits.ts";
 import { flushArchiveOutbox } from "../src/outbox.ts";
 import {
 	emptyFoldedSystem,
-	projectEntryRecord,
 	type ProjectorState,
+	projectEntryRecord,
 	selectEntryIdsSizeFirst,
 	stripCompactionSummaryWrapper,
 } from "../src/projector.ts";
@@ -82,9 +82,7 @@ async function seedOutboxLines(
 	lines: string[],
 	opts?: { sessionId?: string; archiveEpoch?: number; initNonce?: string },
 ): Promise<{ totalBytes: number; lineEnds: number[] }> {
-	const db = new DurableObjectSqliteDatabase(
-		state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-	);
+	const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 	const lineEnds: number[] = [];
 	let offset = 0;
 	await db.transaction(async (tx) => {
@@ -92,12 +90,7 @@ async function seedOutboxLines(
 		await tx.run(`DELETE FROM host_staged_refs`);
 		for (const line of lines) {
 			const w = utf8ByteLength(line) + 1;
-			await tx.run(
-				`INSERT INTO host_archive_outbox (byte_offset, wire_bytes, line_utf8) VALUES (?, ?, ?)`,
-				offset,
-				w,
-				line,
-			);
+			await tx.run(`INSERT INTO host_archive_outbox (byte_offset, wire_bytes, line_utf8) VALUES (?, ?, ?)`, offset, w, line);
 			offset += w;
 			lineEnds.push(offset);
 		}
@@ -166,12 +159,16 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		};
 		const lines1 = await projectEntryRecord(sys1, state, { headerTimestampMs: 1_700_000_000_000 });
 		expect(lines1).toHaveLength(1);
-		const snap1 = JSON.parse(lines1[0]!.lineUtf8) as { customType: string; data: { sections: Record<string, string>; tools: Array<{ name: string }> } };
+		const snap1 = JSON.parse(lines1[0]!.lineUtf8) as {
+			customType: string;
+			data: { sections: Record<string, string>; tools: Array<{ name: string }> };
+		};
 		expect(snap1.customType).toBe("pi-extensions.context-snapshot");
 		expect(snap1.data.sections).toEqual({ a: "sec-A", b: "sec-B" });
 		expect(snap1.data.tools.map((t) => t.name)).toEqual(["T1"]);
 
-		// 2. Incremental pi.system removes section B (`null`), adds section C, removes T1 and adds T2
+		// 2. Incremental pi.system removes section B (`null`), adds section C, removes T1 via real `pi-ai`
+		//    `planSystemEntry` `{ name }` object shape (Opus R4 P1-2) and adds T2!
 		const sys2: EntryRecord = {
 			id: 2 as EntryId,
 			conversationId: 1 as never,
@@ -181,7 +178,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 					role: "system",
 					content: "",
 					sections: { b: null, c: "sec-C" },
-					toolsRemoved: ["T1"],
+					toolsRemoved: [{ name: "T1" }],
 					toolsAdded: [{ name: "T2", description: "tool 2", parameters: {} }],
 					timestamp: 1_700_000_002_000,
 				} as never,
@@ -225,10 +222,40 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		expect(parsedComp.firstKeptEntryId).toBe("e_2");
 		expect(parsedComp.tokensBefore).toBeUndefined();
 		expect(stripCompactionSummaryWrapper("<summary>\nhello\n</summary>")).toBe("hello");
+		// Opus R4 P2-4: embedded `</summary>` inside summary content MUST NOT truncate!
+		expect(stripCompactionSummaryWrapper("<summary>\nkeep A </summary> keep B\n</summary>")).toBe("keep A </summary> keep B");
 
-		// 4. Post-compaction baseline `pi.system` WITH ZERO `edits` MUST still reset `foldedSystem` so stale `c` and `T2` are NOT carried over!
-		const sys3: EntryRecord = {
+		// 4. Post-compaction baseline `pi.system` WITH ZERO `edits` and UNCHANGED sections/tools MUST still
+		//    reset `foldedSystem` AND `lastSnapshotHash` so a fresh context-snapshot IS emitted (Opus R4 P1-2)!
+		const sys3Same: EntryRecord = {
 			id: 4 as EntryId,
+			conversationId: 1 as never,
+			kind: "pi.system",
+			model: [
+				{
+					role: "system",
+					content: "",
+					sections: { a: "sec-A", c: "sec-C" },
+					toolsAdded: [{ name: "T2", description: "tool 2", parameters: {} }],
+					timestamp: 1_700_000_004_000,
+				} as never,
+			],
+		};
+		const lines3Same = await projectEntryRecord(sys3Same, state, { headerTimestampMs: 1_700_000_000_000 });
+		expect(state.resetAfterCompaction).toBe(false);
+		expect(lines3Same).toHaveLength(1);
+		const snap3Same = JSON.parse(lines3Same[0]!.lineUtf8) as {
+			customType: string;
+			data: { sections: Record<string, string>; tools: Array<{ name: string }> };
+		};
+		expect(snap3Same.customType).toBe("pi-extensions.context-snapshot");
+		expect(snap3Same.data.sections).toEqual({ a: "sec-A", c: "sec-C" });
+		expect(snap3Same.data.tools.map((t) => t.name)).toEqual(["T2"]);
+
+		// Trigger a second compaction and verify stale keys (`c`, `T2`) are NOT carried over when replaced!
+		await projectEntryRecord({ ...comp, id: 5 as EntryId }, state, { headerTimestampMs: 1_700_000_000_000 });
+		const sys3: EntryRecord = {
+			id: 6 as EntryId,
 			conversationId: 1 as never,
 			kind: "pi.system",
 			// Note: NO `edits` field!
@@ -238,7 +265,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 					content: "",
 					sections: { fresh: "only-fresh" },
 					toolsAdded: [{ name: "T3", description: "tool 3", parameters: {} }],
-					timestamp: 1_700_000_004_000,
+					timestamp: 1_700_000_006_000,
 				} as never,
 			],
 		};
@@ -307,9 +334,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		expect(midLine.rows).toHaveLength(2); // Nothing deleted!
 
 		// 2. 200 OK valid END-offset deletion (`byte_offset + wire_bytes <= newAcked`)
-		const seeded = await runInDurableObject(stub, async (_i, state) =>
-			seedOutboxLines(state, ['{"a":1}', '{"b":22}', '{"c":333}']),
-		);
+		const seeded = await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}', '{"b":22}', '{"c":333}']));
 		await configureMockEdge({
 			ingestBatchResponses: [
 				{ status: 200, body: { streams: { [streamKey]: { length: seeded.lineEnds[0]! } } } },
@@ -324,9 +349,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		// 3. 200 OK with `deletedStreams` checked BEFORE `resp.streams` -> keeps outbox intact, marks desynced!
 		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
 		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 200, body: { streams: { [streamKey]: { length: 8 } }, deletedStreams: [streamKey] } },
-			],
+			ingestBatchResponses: [{ status: 200, body: { streams: { [streamKey]: { length: 8 } }, deletedStreams: [streamKey] } }],
 			configResponse: { status: 200, body: { lifecycleState: "active" } },
 		});
 		const delStream = await runFlushOnce();
@@ -336,9 +359,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		// 4. 410 mismatch -> paused (NO purge!) vs 410 exact match -> purge!
 		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
 		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 410, body: { error: "conversation_deleted", conversationId: convId, initNonce: "wrong-nonce" } },
-			],
+			ingestBatchResponses: [{ status: 410, body: { error: "conversation_deleted", conversationId: convId, initNonce: "wrong-nonce" } }],
 		});
 		const mismatch410 = await runFlushOnce();
 		expect(mismatch410.purgedFlag).toBe(false);
@@ -346,9 +367,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 
 		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
 		await configureMockEdge({
-			ingestBatchResponses: [
-				{ status: 410, body: { error: "conversation_deleted", conversationId: convId, initNonce: "nonce-matrix" } },
-			],
+			ingestBatchResponses: [{ status: 410, body: { error: "conversation_deleted", conversationId: convId, initNonce: "nonce-matrix" } }],
 		});
 		const exact410 = await runFlushOnce();
 		expect(exact410.purgedFlag).toBe(true);
@@ -393,10 +412,30 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		const gapWrongKey = await runFlushOnce();
 		expect(gapWrongKey.meta?.archive_state).toBe("desynced");
 
-		// 7. 409 conversation_sealed stops archive flushing permanently!
+		// 7a. Astra R4 P0-01 / Opus R4 P1-1: 409 conversation_seal_pending MUST pause/retry without setting sealed=1!
+		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
+		await configureMockEdge({
+			ingestBatchResponses: [{ status: 409, body: { error: "conversation_seal_pending" } }],
+		});
+		const sealPending409 = await runFlushOnce();
+		expect(sealPending409.meta?.sealed).toBe(0);
+		expect(sealPending409.meta?.archive_state).toBe("paused");
+		expect(sealPending409.rows).toHaveLength(1);
+
+		// 7b. 409 conversation_sealed with `/config` still reporting `active` MUST NOT set sealed=1!
 		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
 		await configureMockEdge({
 			ingestBatchResponses: [{ status: 409, body: { error: "conversation_sealed" } }],
+			configResponse: { status: 200, body: { lifecycleState: "active", archiveEpoch: 1, sessionId: sid } },
+		});
+		const sealedUnconfirmed = await runFlushOnce();
+		expect(sealedUnconfirmed.meta?.sealed).toBe(0);
+
+		// 7c. 409 conversation_sealed WITH authoritative `/config` lifecycleState="sealed" stops archive flushing!
+		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}']));
+		await configureMockEdge({
+			ingestBatchResponses: [{ status: 409, body: { error: "conversation_sealed" } }],
+			configResponse: { status: 200, body: { lifecycleState: "sealed", archiveEpoch: 1, sessionId: sid } },
 		});
 		const sealed409 = await runFlushOnce();
 		expect(sealed409.meta?.sealed).toBe(1);
@@ -411,9 +450,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 		expect(staleEpoch.convergedEpoch).toBe(3);
 
 		// 9. 413 halves current_max_batch_lines on multi-line batch; solo 413 -> desynced!
-		await runInDurableObject(stub, async (_i, state) =>
-			seedOutboxLines(state, ['{"a":1}', '{"b":2}', '{"c":3}', '{"d":4}']),
-		);
+		await runInDurableObject(stub, async (_i, state) => seedOutboxLines(state, ['{"a":1}', '{"b":2}', '{"c":3}', '{"d":4}']));
 		await configureMockEdge({
 			ingestBatchResponses: [
 				{ status: 413, body: { error: "payload_too_large" } },
@@ -448,9 +485,7 @@ describe("Archive Projector (Compaction-Aware Folded pi.system) & Full §4.2.4 E
 
 		// Insert synthetic large pi_entries to verify size-first selection stays <= 2 MiB
 		await runInDurableObject(stub, async (_i, state) => {
-			const db = new DurableObjectSqliteDatabase(
-				state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0],
-			);
+			const db = new DurableObjectSqliteDatabase(state.storage as unknown as ConstructorParameters<typeof DurableObjectSqliteDatabase>[0]);
 			const bigText = "x".repeat(900 * 1024); // ~900 KiB each
 			for (let id = 10; id <= 15; id++) {
 				await db.run(

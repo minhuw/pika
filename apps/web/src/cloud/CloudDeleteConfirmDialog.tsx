@@ -22,10 +22,7 @@ export interface CloudDeleteConfirmDialogProps {
 	drainMode: boolean;
 	verifiedReceipt?: CloudVerifiedExportReceipt | undefined;
 	hasVerifiedExport: boolean;
-	onVerifyLocalFile?: (
-		conv: CloudConversationSummary,
-		file: File,
-	) => Promise<CloudLocalBackupVerificationResult>;
+	onVerifyLocalFile?: (conv: CloudConversationSummary, file: File) => Promise<CloudLocalBackupVerificationResult>;
 	onConfirm: (options: { backupSavedConfirmed: boolean }) => void;
 	onCancel: () => void;
 }
@@ -48,7 +45,8 @@ export function CloudDeleteConfirmDialog({
 	const checkboxId = useId();
 	const fileInputId = useId();
 	const isSealed = conversation.lifecycleState === "sealed";
-	const requiresVerifiedExport = isSealed || drainMode;
+	const isSealPending = Boolean(conversation.sealPending) && !isSealed;
+	const requiresVerifiedExport = isSealed || isSealPending || drainMode;
 	const expectedSha = verifiedReceipt?.sealedSha256 ?? conversation.sealedSha256 ?? null;
 	const expectedEntryId = verifiedReceipt?.sealedEntryId ?? conversation.sealedEntryId ?? null;
 
@@ -64,9 +62,7 @@ export function CloudDeleteConfirmDialog({
 		if (!file) return;
 		setLocalFileCheck({ status: "checking", message: `Hashing ${file.name}…` });
 		try {
-			const result = onVerifyLocalFile
-				? await onVerifyLocalFile(conversation, file)
-				: await verifyLocalCloudBackupFile(file, conversation);
+			const result = onVerifyLocalFile ? await onVerifyLocalFile(conversation, file) : await verifyLocalCloudBackupFile(file, conversation);
 			if (result.verified) {
 				setLocalFileCheck({
 					status: "verified",
@@ -110,15 +106,15 @@ export function CloudDeleteConfirmDialog({
 			onCancel={onCancel}
 		>
 			<div className="space-y-3 text-[13px] text-muted">
-				<p>
-					This permanently deletes this Cloud Conversation, withdraws its Archive mirror stream, and queues durable storage cleanup.
-				</p>
+				<p>This permanently deletes this Cloud Conversation, withdraws its Archive mirror stream, and queues durable storage cleanup.</p>
 
 				{requiresVerifiedExport && (!isSealed || !hasVerifiedExport) && (
 					<p className="rounded-[6px] border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] text-yellow">
-						{isSealed
-							? "Export and verify this sealed conversation's NDJSON checksum before deleting."
-							: "Seal, export, and verify this conversation's NDJSON checksum before deleting in drain mode."}
+						{isSealPending
+							? "Sealing confirmation is in progress. Wait for sealing to complete, then export and verify NDJSON before deleting."
+							: isSealed
+								? "Export and verify this sealed conversation's NDJSON checksum before deleting."
+								: "Seal, export, and verify this conversation's NDJSON checksum before deleting in drain mode."}
 					</p>
 				)}
 
@@ -127,7 +123,11 @@ export function CloudDeleteConfirmDialog({
 						<div className="rounded-[6px] border border-line bg-soft px-3 py-2 text-[12px] text-muted">
 							Export checksum verified
 							{expectedEntryId !== null ? ` (entry #${expectedEntryId}` : ""}
-							{expectedSha ? `${expectedEntryId !== null ? " · " : " ("}sha256 ${expectedSha.slice(0, 12)}…)` : expectedEntryId !== null ? ")" : ""}
+							{expectedSha
+								? `${expectedEntryId !== null ? " · " : " ("}sha256 ${expectedSha.slice(0, 12)}…)`
+								: expectedEntryId !== null
+									? ")"
+									: ""}
 							. Browser download initiation does not guarantee the file finished saving to disk.
 						</div>
 
@@ -188,13 +188,21 @@ export function CloudDeleteConfirmDialog({
 								</p>
 							)}
 							{localFileCheck.status === "verified" && (
-								<p className="flex items-center gap-1.5 text-[11px] font-medium text-green" role="status" data-cloud-backup-file-status="verified">
+								<p
+									className="flex items-center gap-1.5 text-[11px] font-medium text-green"
+									role="status"
+									data-cloud-backup-file-status="verified"
+								>
 									<Check size={12} {...ICON} className="shrink-0" />
 									<span>{localFileCheck.message}</span>
 								</p>
 							)}
 							{localFileCheck.status === "mismatch" && (
-								<p className="flex items-start gap-1.5 text-[11px] font-medium text-red" role="alert" data-cloud-backup-file-status="mismatch">
+								<p
+									className="flex items-start gap-1.5 text-[11px] font-medium text-red"
+									role="alert"
+									data-cloud-backup-file-status="mismatch"
+								>
 									<AlertTriangle size={12} {...ICON} className="mt-0.5 shrink-0" />
 									<span>{localFileCheck.message}</span>
 								</p>

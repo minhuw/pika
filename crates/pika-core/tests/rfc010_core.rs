@@ -2989,7 +2989,8 @@ async fn astra_p0_01_seal_pending_pre_intent_blocks_delete_and_reconciles_core()
         .unwrap();
     assert_eq!(repair_res, BeginArchiveRepairOutcome::SealPending);
 
-    // Cloud archive ingest also fails closed with ConversationSealed while `seal_pending`!
+    // Cloud archive ingest fails closed with DISTINCT ConversationSealPending while `seal_pending`
+    // (NEVER ConversationSealed, so ConversationDO outbox retries instead of persisting sealed=1 without manifest — Astra R4 P0-01 / Opus R4 P1-1)!
     let batch = Batch {
         client: None,
         streams: vec![stream_batch(
@@ -3032,7 +3033,7 @@ async fn astra_p0_01_seal_pending_pre_intent_blocks_delete_and_reconciles_core()
         &prep_sp,
     )
     .unwrap_err();
-    assert!(matches!(ingest_err, CoreError::ConversationSealed(_)));
+    assert!(matches!(ingest_err, CoreError::ConversationSealPending(_)));
 
     // 3. Disabled deferral pushes due `seal_pending` forward by +300s WITHOUT dropping protection!
     let due_t = t0 + 2_000 + CLOUD_SEAL_RECONCILE_LEASE_MS + 1;
@@ -3212,6 +3213,76 @@ async fn astra_p0_01_seal_pending_pre_intent_blocks_delete_and_reconciles_core()
         })
         .unwrap();
     assert!(matches!(del_sp2, DeleteCloudConversationOutcome::Deleting { .. }));
+
+    // 5. Astra R4 P1-08 / Opus R4 P2-2: 17 due repairs where the earliest 16 are blocked by `seal_pending`
+    //    MUST NOT starve repair #17 AND `inspect_cloud_maintenance_deadlines` MUST NOT report `has_due`
+    //    when all remaining due repairs are blocked by a future-deadline `seal_pending`!
+    let base_t = reconcile_t + 10_000;
+    for i in 0..17usize {
+        let cid = format!("cc_starve_{i:02}");
+        let sid = format!("s_starve_{i:02}");
+        let nonce = format!("nonce_{cid}");
+        h.meta
+            .tx(|tx| {
+                catalog::create_cloud_conversation(
+                    tx,
+                    &make_create_params(&cid, &sid, base_t + 30_000),
+                    base_t,
+                )?;
+                let _ = catalog::activate_cloud_conversation_tx(
+                    tx,
+                    &h.cfg,
+                    uid,
+                    &cid,
+                    &nonce,
+                    base_t + 100,
+                )?;
+                let _ = catalog::begin_cloud_archive_repair_tx(
+                    tx,
+                    &h.cfg,
+                    uid,
+                    &cid,
+                    &format!("s_starve_rep_{i:02}"),
+                    base_t + 200,
+                )?;
+                // Make every repair already due at `base_t + 500`
+                tx.execute(
+                    "UPDATE cloud_conversations SET repair_deadline_ms = ?2 WHERE id = ?1",
+                    pika_core::sql_params!(&cid, base_t + 300 + (i as i64)),
+                )?;
+                if i < 16 {
+                    // Block the earliest 16 with `seal_pending` whose reconcile deadline is in the future!
+                    let _ = catalog::begin_cloud_seal_tx(tx, &cid, base_t + 500)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // At `base_t + 500`: repair #16 (the 17th row, unblocked) MUST be claimed immediately!
+    let maint_unstarved = h
+        .meta
+        .tx(|tx| {
+            let mut n = 0usize;
+            Ok(catalog::cloud_maintenance_begin_tx(tx, &h.cfg, uid, base_t + 500, || {
+                n += 1;
+                format!("tok-starve-{n}")
+            })?)
+        })
+        .unwrap();
+    assert_eq!(maint_unstarved.repairs.len(), 1);
+    assert_eq!(maint_unstarved.repairs[0].conversation_id, "cc_starve_16");
+
+    // Now that #16 was leased into the future and the remaining 16 due repairs are blocked by future
+    // `seal_pending` markers, `inspect_cloud_maintenance_deadlines` MUST report `has_due == false` (no 5s spin!).
+    let deadlines_no_spin = h
+        .meta
+        .read(|r| catalog::inspect_cloud_maintenance_deadlines(r, base_t + 500))
+        .unwrap();
+    assert!(
+        !deadlines_no_spin.has_due,
+        "blocked seal_pending repairs must not trigger 5s has_due spin loop: {deadlines_no_spin:?}"
+    );
 }
 
 // ============================================================================

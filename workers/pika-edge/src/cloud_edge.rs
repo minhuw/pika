@@ -1797,24 +1797,53 @@ pub(crate) mod wasm {
             } else {
                 "default"
             };
-            let (stage1_capable, pika_do_schema_version) = match env
+            let stub = match env
                 .durable_object("PIKA_DO")
                 .and_then(|ns| ns.get_by_name(probe_uid))
             {
-                Ok(stub) => match call_do_cloud_rpc::<_, CloudStage1CapabilityResp>(
-                    &stub,
-                    probe_uid,
-                    req_id,
-                    "/__internal/cloud-stage1-capability",
-                    &json!({}),
-                    16 * 1024,
-                )
-                .await
-                {
-                    Ok(cap) => (cap.stage1_capable, cap.pika_do_schema_version),
-                    Err(_) => (false, 0),
-                },
-                Err(_) => (false, 0),
+                Ok(stub) => stub,
+                Err(e) => {
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::new(503, "pika_do_unavailable")
+                            .with_message(format!("PIKA_DO binding unavailable during auth-status: {e}"))
+                            .with_no_store(),
+                        req_id,
+                    )?));
+                }
+            };
+            // Astra P0-02: Preserve 3-state capability probe semantics:
+            // - Ok(cap) -> authoritative Stage 1 capability & schema version
+            // - Err(503 cloud_conv_disabled) -> legacy N-1 PikaDO missing `/__internal/cloud-stage1-capability` (HTTP 404 mapped by `call_do_cloud_rpc`)
+            // - Any other DO / storage / transport error -> return non-2xx so deploy-edge.sh retries/aborts instead of misclassifying as `not_stage1`!
+            let (stage1_capable, pika_do_schema_version) = match call_do_cloud_rpc::<
+                _,
+                CloudStage1CapabilityResp,
+            >(
+                &stub,
+                probe_uid,
+                req_id,
+                "/__internal/cloud-stage1-capability",
+                &json!({}),
+                16 * 1024,
+            )
+            .await
+            {
+                Ok(cap) => (cap.stage1_capable, cap.pika_do_schema_version),
+                Err(api) if api.status == 503 && api.code == "cloud_conv_disabled" => (false, 0),
+                Err(api) => {
+                    let status = if api.status >= 500 { api.status } else { 502 };
+                    return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                        ApiError::new(status, "pika_do_capability_probe_failed")
+                            .with_message(format!(
+                                "PIKA_DO Stage 1 capability probe failed ({} {}): {}",
+                                api.status,
+                                api.code,
+                                api.message_or_code()
+                            ))
+                            .with_no_store(),
+                        req_id,
+                    )?));
+                }
             };
             edge_status.stage1_capable = Some(stage1_capable);
             edge_status.pika_do_schema_version = Some(pika_do_schema_version);

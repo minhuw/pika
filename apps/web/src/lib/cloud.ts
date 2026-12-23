@@ -1,9 +1,4 @@
-import {
-	type AgentRunState,
-	type AgentThinkingLevel,
-	normalizeAgentLanguage,
-	type ServiceTier,
-} from "@pika/protocol";
+import { type AgentRunState, type AgentThinkingLevel, normalizeAgentLanguage, type ServiceTier } from "@pika/protocol";
 import type { HarnessModelOption, HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { ApiError, apiErrorCode, type PikaApi } from "./api";
 import { CLOUD_NODE_ID } from "./devices";
@@ -53,6 +48,7 @@ export interface CloudConversationSummary {
 	sealedEntryCount?: number | null;
 	sealedInboxCount?: number | null;
 	sealedSha256?: string | null;
+	sealPending?: boolean;
 	dataAccessMode: CloudDataAccessMode;
 	name?: string | null;
 	nameSource?: "auto" | "owner";
@@ -165,10 +161,7 @@ export interface SendCloudMessageResult {
 	queued?: boolean;
 }
 
-export type CloudCommandRequest =
-	| { type: "abort" }
-	| { type: "compact"; customInstructions?: string }
-	| { type: "continue" };
+export type CloudCommandRequest = { type: "abort" } | { type: "compact"; customInstructions?: string } | { type: "continue" };
 
 export interface CloudCommandResult {
 	ok: boolean;
@@ -213,9 +206,7 @@ export interface CloudVerifiedExportReceipt {
 	count: number | null;
 }
 
-export type CloudExportVerificationResult =
-	| CloudVerifiedExportReceipt
-	| { verified: false; reason: string; computedSha256?: string };
+export type CloudExportVerificationResult = CloudVerifiedExportReceipt | { verified: false; reason: string; computedSha256?: string };
 
 export interface CloudArchiveRepairResult {
 	id: string;
@@ -527,7 +518,8 @@ export async function verifyCloudExportResult(
 	if (result.incomplete) {
 		return {
 			verified: false,
-			reason: "Server flagged this export as incomplete (X-Pika-Export-Incomplete). Sealed deletion remains blocked until a complete export succeeds.",
+			reason:
+				"Server flagged this export as incomplete (X-Pika-Export-Incomplete). Sealed deletion remains blocked until a complete export succeeds.",
 		};
 	}
 	if (result.sealedEntryId === null || !Number.isSafeInteger(result.sealedEntryId) || result.sealedEntryId < 0) {
@@ -623,9 +615,7 @@ export function matchesVerifiedCloudExport(
 	if (conv.sealedEntryId == null || !conv.sealedSha256) return false;
 	const expectedSha = conv.sealedSha256.trim().toLowerCase();
 	return (
-		SHA256_HEX_RE.test(expectedSha) &&
-		receipt.sealedEntryId === conv.sealedEntryId &&
-		receipt.sealedSha256.toLowerCase() === expectedSha
+		SHA256_HEX_RE.test(expectedSha) && receipt.sealedEntryId === conv.sealedEntryId && receipt.sealedSha256.toLowerCase() === expectedSha
 	);
 }
 
@@ -687,23 +677,16 @@ export function sanitizeCloudModelMetaHints(hints: {
 }
 
 /** Validates user-entered optional direct-provider `contextWindow` / `maxTokens` caps, returning an error message if invalid. */
-export function validateCloudProviderModelLimits(
-	contextWindow: number | undefined,
-	maxTokens: number | undefined,
-): string | null {
+export function validateCloudProviderModelLimits(contextWindow: number | undefined, maxTokens: number | undefined): string | null {
 	if (
 		contextWindow !== undefined &&
-		(!Number.isSafeInteger(contextWindow) ||
-			contextWindow < CLOUD_MIN_CONTEXT_WINDOW ||
-			contextWindow > CLOUD_MAX_CONTEXT_WINDOW)
+		(!Number.isSafeInteger(contextWindow) || contextWindow < CLOUD_MIN_CONTEXT_WINDOW || contextWindow > CLOUD_MAX_CONTEXT_WINDOW)
 	) {
 		return `Context window must be an integer between ${CLOUD_MIN_CONTEXT_WINDOW.toLocaleString("en")} and ${CLOUD_MAX_CONTEXT_WINDOW.toLocaleString("en")}.`;
 	}
 	if (
 		maxTokens !== undefined &&
-		(!Number.isSafeInteger(maxTokens) ||
-			maxTokens < CLOUD_MIN_MAX_TOKENS ||
-			maxTokens > CLOUD_MAX_MAX_TOKENS)
+		(!Number.isSafeInteger(maxTokens) || maxTokens < CLOUD_MIN_MAX_TOKENS || maxTokens > CLOUD_MAX_MAX_TOKENS)
 	) {
 		return `Max output tokens must be an integer between ${CLOUD_MIN_MAX_TOKENS.toLocaleString("en")} and ${CLOUD_MAX_MAX_TOKENS.toLocaleString("en")}.`;
 	}
@@ -826,7 +809,8 @@ export function extractCloudSessionActiveError(
 	const code = apiErrorCode(cause) ?? (typeof body?.code === "string" ? body.code : undefined);
 	if (code !== "cloud_session_active") return null;
 	const details = body?.details && typeof body.details === "object" ? (body.details as Record<string, unknown>) : undefined;
-	const fromDetails = typeof details?.conversationId === "string" && details.conversationId.trim() ? details.conversationId.trim() : undefined;
+	const fromDetails =
+		typeof details?.conversationId === "string" && details.conversationId.trim() ? details.conversationId.trim() : undefined;
 	const fromTop = typeof body?.conversationId === "string" && body.conversationId.trim() ? body.conversationId.trim() : undefined;
 	const conversationId = fromDetails ?? fromTop ?? fallbackConversationId;
 	return {
@@ -861,6 +845,7 @@ function normalizeConversationSummary(raw: unknown): CloudConversationSummary {
 		...(rec.sealedEntryCount !== undefined ? { sealedEntryCount: rec.sealedEntryCount as number | null } : {}),
 		...(rec.sealedInboxCount !== undefined ? { sealedInboxCount: rec.sealedInboxCount as number | null } : {}),
 		...(rec.sealedSha256 !== undefined ? { sealedSha256: rec.sealedSha256 as string | null } : {}),
+		...(typeof rec.sealPending === "boolean" ? { sealPending: rec.sealPending } : {}),
 		dataAccessMode: (typeof rec.dataAccessMode === "string" ? rec.dataAccessMode : "unrestricted") as CloudDataAccessMode,
 		name: typeof rec.name === "string" ? rec.name : null,
 		...(rec.nameSource === "auto" || rec.nameSource === "owner" ? { nameSource: rec.nameSource } : {}),
@@ -883,9 +868,10 @@ function normalizeConversationSummary(raw: unknown): CloudConversationSummary {
 }
 
 function normalizeConversationDetail(raw: unknown): CloudConversationDetail {
-	const wrapped = raw && typeof raw === "object" && "conversation" in (raw as Record<string, unknown>)
-		? ((raw as Record<string, unknown>).conversation as Record<string, unknown>)
-		: (raw as Record<string, unknown>);
+	const wrapped =
+		raw && typeof raw === "object" && "conversation" in (raw as Record<string, unknown>)
+			? ((raw as Record<string, unknown>).conversation as Record<string, unknown>)
+			: (raw as Record<string, unknown>);
 	const top = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
 	const base = normalizeConversationSummary(wrapped);
 	const usage = (wrapped?.usage ?? top.usage) as CloudConversationUsage | undefined;
@@ -922,9 +908,7 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 					? Math.trunc(p.contextWindow)
 					: undefined;
 			const providerMt =
-				typeof p.maxTokens === "number" && Number.isFinite(p.maxTokens) && p.maxTokens > 0
-					? Math.trunc(p.maxTokens)
-					: undefined;
+				typeof p.maxTokens === "number" && Number.isFinite(p.maxTokens) && p.maxTokens > 0 ? Math.trunc(p.maxTokens) : undefined;
 			const rawModels = Array.isArray(p.models) ? p.models : [];
 			const mapped: HarnessModelOption[] = [];
 			for (const m of rawModels) {
@@ -936,19 +920,11 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 					typeof mr.contextWindow === "number" && Number.isFinite(mr.contextWindow) && mr.contextWindow > 0
 						? Math.trunc(mr.contextWindow)
 						: undefined;
-				const contextWindow =
-					modelCw !== undefined && providerCw !== undefined
-						? Math.min(modelCw, providerCw)
-						: (modelCw ?? providerCw);
+				const contextWindow = modelCw !== undefined && providerCw !== undefined ? Math.min(modelCw, providerCw) : (modelCw ?? providerCw);
 				const rawMaxTokens = mr.maxTokens ?? mr.max_tokens ?? mr.outputTokenLimit;
 				const modelMt =
-					typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
-						? Math.trunc(rawMaxTokens)
-						: undefined;
-				const maxTokens =
-					modelMt !== undefined && providerMt !== undefined
-						? Math.min(modelMt, providerMt)
-						: (modelMt ?? providerMt);
+					typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.trunc(rawMaxTokens) : undefined;
+				const maxTokens = modelMt !== undefined && providerMt !== undefined ? Math.min(modelMt, providerMt) : (modelMt ?? providerMt);
 				const opt: HarnessModelOption = {
 					id,
 					...(typeof mr.name === "string" ? { name: mr.name } : {}),
@@ -987,9 +963,7 @@ function normalizeModelsResponse(raw: unknown): CloudModelsResponse {
 		const provider = typeof mr.provider === "string" && mr.provider.trim() ? mr.provider.trim() : "magpie";
 		const rawMaxTokens = mr.maxTokens ?? mr.max_tokens ?? mr.outputTokenLimit;
 		const maxTokens =
-			typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0
-				? Math.trunc(rawMaxTokens)
-				: undefined;
+			typeof rawMaxTokens === "number" && Number.isFinite(rawMaxTokens) && rawMaxTokens > 0 ? Math.trunc(rawMaxTokens) : undefined;
 		const opt: HarnessModelOption = {
 			id,
 			...(typeof mr.name === "string" ? { name: mr.name } : {}),
@@ -1081,21 +1055,14 @@ export function normalizeCloudMessageEntry(raw: unknown): CloudMessageEntry | nu
 	}
 
 	const role =
-		(typeof rec.role === "string" ? rec.role : undefined) ??
-		(typeof message?.role === "string" ? message.role : undefined) ??
-		kindRole;
+		(typeof rec.role === "string" ? rec.role : undefined) ?? (typeof message?.role === "string" ? message.role : undefined) ?? kindRole;
 
-	const summary =
-		typeof rec.summary === "string" ? rec.summary : typeof data?.summary === "string" ? data.summary : undefined;
+	const summary = typeof rec.summary === "string" ? rec.summary : typeof data?.summary === "string" ? data.summary : undefined;
 	const customType =
 		typeof rec.customType === "string" ? rec.customType : typeof data?.customType === "string" ? data.customType : undefined;
 	const timestamp =
-		rec.timestamp !== undefined
-			? (rec.timestamp as string | number)
-			: typeof rec.createdAt === "number"
-				? rec.createdAt
-				: undefined;
-	const content = rec.content !== undefined ? rec.content : message?.content ?? (data?.content ?? data?.text);
+		rec.timestamp !== undefined ? (rec.timestamp as string | number) : typeof rec.createdAt === "number" ? rec.createdAt : undefined;
+	const content = rec.content !== undefined ? rec.content : (message?.content ?? data?.content ?? data?.text);
 
 	return {
 		id,
@@ -1163,11 +1130,7 @@ export function extractLiveToolsFromSnapshot(
 		if (!id) continue;
 		const name = typeof rec.name === "string" ? rec.name : typeof rec.toolName === "string" ? rec.toolName : "tool";
 		const status: "running" | "done" | "error" =
-			rec.status === "running"
-				? "running"
-				: rec.isError === true || rec.status === "error"
-					? "error"
-					: "done";
+			rec.status === "running" ? "running" : rec.isError === true || rec.status === "error" ? "error" : "done";
 		out.push({ id, name, status });
 	}
 	return out;
@@ -1457,10 +1420,7 @@ export class CloudApiClient {
 		};
 	}
 
-	async createConversation(
-		body: CreateCloudConversationRequest,
-		options?: { idempotencyKey?: string },
-	): Promise<CloudConversationDetail> {
+	async createConversation(body: CreateCloudConversationRequest, options?: { idempotencyKey?: string }): Promise<CloudConversationDetail> {
 		const key = options?.idempotencyKey?.trim() || generateIdempotencyKey();
 		const sanitizedLanguage = body.language !== undefined ? normalizeAgentLanguage(body.language) : undefined;
 		const hints = sanitizeCloudModelMetaHints({
@@ -1508,10 +1468,7 @@ export class CloudApiClient {
 		return normalizeConversationDetail(raw);
 	}
 
-	async deleteConversation(
-		id: string,
-		options?: { expectedSealedEntryId?: number; expectedSealedSha256?: string },
-	): Promise<void> {
+	async deleteConversation(id: string, options?: { expectedSealedEntryId?: number; expectedSealedSha256?: string }): Promise<void> {
 		await this.sendJson<void>(`cloud/conversations/${encodeURIComponent(id)}`, "DELETE", undefined, {
 			...(options?.expectedSealedEntryId !== undefined ? { expectedSealedEntryId: options.expectedSealedEntryId } : {}),
 			...(options?.expectedSealedSha256 ? { expectedSealedSha256: options.expectedSealedSha256 } : {}),
@@ -1563,10 +1520,7 @@ export class CloudApiClient {
 
 	// --- Messages & Commands ---------------------------------------------------------------------------------
 
-	async listMessages(
-		id: string,
-		params?: { beforeEntry?: number; afterEntry?: number; limit?: number },
-	): Promise<CloudMessagesPage> {
+	async listMessages(id: string, params?: { beforeEntry?: number; afterEntry?: number; limit?: number }): Promise<CloudMessagesPage> {
 		if (params?.beforeEntry !== undefined && params?.afterEntry !== undefined) {
 			throw new Error("beforeEntry and afterEntry are mutually exclusive.");
 		}
@@ -1592,12 +1546,16 @@ export class CloudApiClient {
 				fallbackCursor >= lastItemId);
 
 		const nextBeforeEntry = hasCanonicalBefore
-			? (typeof raw?.nextBeforeEntry === "number" ? raw.nextBeforeEntry : null)
+			? typeof raw?.nextBeforeEntry === "number"
+				? raw.nextBeforeEntry
+				: null
 			: !isForwardPage
 				? fallbackCursor
 				: null;
 		const nextAfterEntry = hasCanonicalAfter
-			? (typeof raw?.nextAfterEntry === "number" ? raw.nextAfterEntry : null)
+			? typeof raw?.nextAfterEntry === "number"
+				? raw.nextAfterEntry
+				: null
 			: isForwardPage
 				? fallbackCursor
 				: null;
@@ -1763,9 +1721,9 @@ export class CloudApiClient {
 								? snap.gapFromEntry
 								: undefined;
 						if (snap.snapshotTruncated === true || gapFromEntry !== undefined) {
-							void Promise.resolve(
-								options.onResync("snapshot_truncated", gapFromEntry !== undefined ? { gapFromEntry } : undefined),
-							).catch((err) => options.onError?.(err));
+							void Promise.resolve(options.onResync("snapshot_truncated", gapFromEntry !== undefined ? { gapFromEntry } : undefined)).catch(
+								(err) => options.onError?.(err),
+							);
 						}
 					}
 				});
@@ -1873,9 +1831,7 @@ export class CloudApiClient {
 /** Triggers a browser file download of a Cloud Conversation NDJSON export. */
 export function triggerCloudExportDownload(conversationId: string, exportResult: CloudExportResult): void {
 	if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-	const blob =
-		exportResult.blob ??
-		new Blob([exportResult.ndjson ?? ""], { type: "application/x-ndjson;charset=utf-8" });
+	const blob = exportResult.blob ?? new Blob([exportResult.ndjson ?? ""], { type: "application/x-ndjson;charset=utf-8" });
 	const url = URL.createObjectURL(blob);
 	const anchor = document.createElement("a");
 	anchor.href = url;

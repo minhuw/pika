@@ -160,6 +160,9 @@ impl ApiError {
             CoreError::ConversationSealed(msg) => {
                 Self::new(409, "conversation_sealed").with_message(msg.clone())
             }
+            CoreError::ConversationSealPending(msg) => {
+                Self::new(409, "conversation_seal_pending").with_message(msg.clone())
+            }
             CoreError::CloudSessionActive { conversation_id } => {
                 Self::new(409, "cloud_session_active")
                     .with_message(format!("cloud session active: {conversation_id}"))
@@ -401,6 +404,7 @@ impl DoRpcError {
                     (_, "storage_inconsistency") => CoreError::StorageInconsistency(msg),
                     (_, "stale_archive_epoch") => CoreError::StaleArchiveEpoch(msg),
                     (_, "conversation_sealed") => CoreError::ConversationSealed(msg),
+                    (_, "conversation_seal_pending") => CoreError::ConversationSealPending(msg),
                     (_, "cloud_session_active") => {
                         let cid = api
                             .details

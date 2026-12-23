@@ -3636,7 +3636,9 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		expect(forcedTomb.forcedRelease).toBe(true);
 		expect(forcedTomb.leaseId).toBe("live-deploy-lease");
 
-		// 1c. Expired deploy lock (expiresAt in past) is cleanly taken over via If-Match!
+		// 1c. Astra R4 P0-03: Expired deploy lock MUST fail closed (NO automatic TTL stealing!) and
+		//     instruct the operator to confirm the old process exited and run --force-release-ops-lock;
+		//     after explicit force-release, deploy succeeds cleanly!
 		const pastMs = Date.now() - 60_000;
 		setMockR2Object(
 			r2Store,
@@ -3652,13 +3654,36 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				expiresAtMs: pastMs,
 			}),
 		);
-		const fTakeover = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
-		const rTakeover = await runDeployR3(fTakeover, ["--skip-verify"], {
+		const fBlockedExpired = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const rBlockedExpired = await runDeployR3(fBlockedExpired, ["--skip-verify"], {
 			CLOUDFLARE_API_BASE_URL: baseUrl,
 			PIKA_CLOUD_OPS_LOCK_TTL_SEC: "60",
 		});
-		expect(rTakeover.status, rTakeover.stdout + rTakeover.stderr).toBe(0);
-		expect(rTakeover.stdout).toContain("taking over expired deploy leaseId=expired-deploy-lease");
+		expect(rBlockedExpired.status).not.toBe(0);
+		expect(rBlockedExpired.stderr).toContain("Automatic TTL takeover is disabled");
+		expect(rBlockedExpired.stderr).toContain("--force-release-ops-lock expired-deploy-lease");
+
+		const releaseExpired = await spawnAsync(
+			deployEdgeScript,
+			["--no-op", "--force-release-ops-lock", "expired-deploy-lease", "--state-bucket", "pika-objects"],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					CLOUDFLARE_API_BASE_URL: baseUrl,
+				},
+			},
+		);
+		expect(releaseExpired.status, releaseExpired.stdout + releaseExpired.stderr).toBe(0);
+
+		const fAfterRelease = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const rAfterRelease = await runDeployR3(fAfterRelease, ["--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+			PIKA_CLOUD_OPS_LOCK_TTL_SEC: "60",
+		});
+		expect(rAfterRelease.status, rAfterRelease.stdout + rAfterRelease.stderr).toBe(0);
 
 		// 1d. Expired active ROTATE lock MUST NOT be auto-stolen by deploy!
 		setMockR2Object(
@@ -4114,6 +4139,15 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		for (const fault of [
 			{ label: "502", status: 502, body: { error: "bad_gateway" } },
 			{ label: "503 transient", status: 503, body: { error: "service_unavailable" } },
+			{ label: "503 pika_do_capability_probe_failed", status: 503, body: { error: "pika_do_capability_probe_failed" } },
+			{
+				label: "200 stage1Capable=false while live acceptNew=true",
+				status: 200,
+				body: {
+					edge: { stage1Capable: false, proto: "1", primaryFp: fp, sendKey: "primary" },
+					conv: { proto: "1", primaryFp: fp, sendKey: "primary" },
+				},
+			},
 			{ label: "401 stale CI secret", status: 401, body: { error: "unauthorized" } },
 		]) {
 			const r2Store = new Map<string, string>();

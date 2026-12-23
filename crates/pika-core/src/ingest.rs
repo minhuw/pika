@@ -1782,7 +1782,7 @@ pub fn commit_batch_for_caller(
                 }
                 CloudLifecycleState::Initializing | CloudLifecycleState::Active => {
                     if catalog::is_cloud_seal_pending(tx, &conv.id)? {
-                        return Err(CoreError::ConversationSealed(format!(
+                        return Err(CoreError::ConversationSealPending(format!(
                             "cloud conversation {} has a pending seal",
                             conv.id
                         )));

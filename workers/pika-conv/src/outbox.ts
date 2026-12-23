@@ -1,10 +1,5 @@
 import type { SqliteDatabase } from "@earendil-works/chord/sqlite";
-import {
-	buildEdgeInternalUrl,
-	sha256Hex,
-	signCloudConvHeaders,
-	utf8ByteLength,
-} from "./auth.ts";
+import { buildEdgeInternalUrl, sha256Hex, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import type { ServiceBindingBudget } from "./limits.ts";
 import { makeOversizedLineStub } from "./projector.ts";
 import { chunkArray } from "./rescue.ts";
@@ -98,23 +93,14 @@ function extractErrorCode(body: Record<string, unknown> | null): string {
 	return "";
 }
 
-const TRANSPORT_400_CODES = new Set([
-	"invalid_json",
-	"invalid_gzip",
-	"empty_body",
-	"batch_too_many_streams",
-]);
+const TRANSPORT_400_CODES = new Set(["invalid_json", "invalid_gzip", "empty_body", "batch_too_many_streams"]);
 
 /**
  * Strictly explicit line-attributed pre-commit 400 error codes (RFC-010 P1-03).
  * Generic `"bad_request"` is explicitly EXCLUDED so request-level or ambiguous 400s
  * can NEVER bisect and overwrite original archive lines with stubs!
  */
-const LINE_ATTRIBUTED_400_CODES = new Set([
-	"invalid_staged_line",
-	"invalid_staged_utf8",
-	"invalid_jsonl_line",
-]);
+const LINE_ATTRIBUTED_400_CODES = new Set(["invalid_staged_line", "invalid_staged_utf8", "invalid_jsonl_line"]);
 
 /**
  * Checks whether a line-attributed `400` response carries any indication that the server's
@@ -132,9 +118,7 @@ function hasAuthoritativeUncommittedProof(
 		return { ok: false, reason: "missing_structured_error_body" };
 	}
 	const details =
-		body.details && typeof body.details === "object" && !Array.isArray(body.details)
-			? (body.details as Record<string, unknown>)
-			: body;
+		body.details && typeof body.details === "object" && !Array.isArray(body.details) ? (body.details as Record<string, unknown>) : body;
 	if (body.committed === true || details.committed === true) {
 		return { ok: false, reason: "server_reported_committed" };
 	}
@@ -291,7 +275,10 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		for (const row of loadedRows) {
 			const candidate = [...batchRows, row];
 			const candidatePayload = buildInlinePayload(candidate);
-			if (utf8ByteLength(candidatePayload) <= MAX_INLINE_BATCH_JSON_BYTES && candidate.reduce((s, r) => s + r.wire_bytes, 0) <= MAX_INLINE_BATCH_WIRE_BYTES) {
+			if (
+				utf8ByteLength(candidatePayload) <= MAX_INLINE_BATCH_JSON_BYTES &&
+				candidate.reduce((s, r) => s + r.wire_bytes, 0) <= MAX_INLINE_BATCH_WIRE_BYTES
+			) {
 				batchRows = candidate;
 				payloadStr = candidatePayload;
 			} else {
@@ -432,10 +419,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 		const marked = await cb.db.transaction(async (tx): Promise<boolean> => {
 			const checked = await verifyFourTuple(tx, captured);
 			if (!checked) return false;
-			await tx.run(
-				`UPDATE host_meta SET uncertain_ingest_offset = ? WHERE singleton = 1`,
-				captured.ackedOffset,
-			);
+			await tx.run(`UPDATE host_meta SET uncertain_ingest_offset = ? WHERE singleton = 1`, captured.ackedOffset);
 			return true;
 		});
 		if (!marked) return { progressed };
@@ -672,11 +656,7 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 					await tx.run(`DELETE FROM host_archive_outbox WHERE outbox_seq IN (${placeholders})`, ...seqChunk);
 				}
 				const newOutboxBytes = Math.max(0, curWm.next_byte_offset - newAcked);
-				await tx.run(
-					`UPDATE host_archive_watermarks SET acked_offset = ?, outbox_bytes = ? WHERE singleton = 1`,
-					newAcked,
-					newOutboxBytes,
-				);
+				await tx.run(`UPDATE host_archive_watermarks SET acked_offset = ?, outbox_bytes = ? WHERE singleton = 1`, newAcked, newOutboxBytes);
 
 				let nextMaxLines = curMeta.current_max_batch_lines || DEFAULT_MAX_BATCH_LINES;
 				let nextOkBatches = curMeta.ok_batches_since_halve + 1;
@@ -938,11 +918,7 @@ async function handleFlushFailure(
 				let cursor = checked.wm.acked_offset;
 				for (const row of remaining) {
 					if (row.byte_offset !== cursor) {
-						await tx.run(
-							`UPDATE host_archive_outbox SET byte_offset = ? WHERE outbox_seq = ?`,
-							cursor,
-							row.outbox_seq,
-						);
+						await tx.run(`UPDATE host_archive_outbox SET byte_offset = ? WHERE outbox_seq = ?`, cursor, row.outbox_seq);
 					}
 					cursor += row.wire_bytes;
 				}
@@ -997,10 +973,7 @@ async function handleFlushFailure(
 			}
 			const nextRetries = checked.meta.stage_retry_count + 1;
 			if (nextRetries <= 3) {
-				await tx.run(
-					`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
-					nextRetries,
-				);
+				await tx.run(`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`, nextRetries);
 				return true;
 			}
 			await tx.run(
@@ -1029,10 +1002,7 @@ async function handleFlushFailure(
 				if (!checked) return false;
 				const next = checked.meta.reprepare_attempts + 1;
 				if (next <= 8) {
-					await tx.run(
-						`UPDATE host_meta SET reprepare_attempts = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
-						next,
-					);
+					await tx.run(`UPDATE host_meta SET reprepare_attempts = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`, next);
 					return true;
 				}
 				await tx.run(
@@ -1062,10 +1032,7 @@ async function handleFlushFailure(
 				}
 				const next = checked.meta.stage_retry_count + 1;
 				if (next <= 3) {
-					await tx.run(
-						`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`,
-						next,
-					);
+					await tx.run(`UPDATE host_meta SET stage_retry_count = ?, uncertain_ingest_offset = NULL WHERE singleton = 1`, next);
 					return true;
 				}
 				await tx.run(
@@ -1103,13 +1070,39 @@ async function handleFlushFailure(
 			return { retryImmediately: false };
 		}
 
+		// Astra P0-01 / Opus P1-1: `conversation_seal_pending` is a transient pre-seal guard — NEVER
+		// persist irreversible `sealed = 1`! Keep outbox intact and pause/retry until sealing resolves.
+		if (code === "conversation_seal_pending") {
+			await scheduleArchivePause(cb, captured, retryAfter, "conversation_seal_pending");
+			return { retryImmediately: false };
+		}
+
+		// Opus P1-1 / Astra P0-01: Never persist `sealed = 1` solely from a `409 conversation_sealed`
+		// ingest error (which could race or lack manifest state). Authoritatively confirm via `/config`
+		// that `lifecycleState === "sealed"` first; otherwise pause & retry safely.
 		if (code === "conversation_sealed") {
-			await cb.db.transaction(async (tx) => {
-				await tx.run(
-					`UPDATE host_meta SET sealed = 1, next_archive_retry_at = NULL WHERE singleton = 1`,
-				);
-			});
-			return { retryImmediately: false, sealed: true };
+			if (cb.budget.canConsume("general")) {
+				const cfgRes = await cb.fetchConfig();
+				if (cfgRes.status === 410) {
+					const handled = await handle410(cb, meta, cfgRes.body);
+					return {
+						retryImmediately: false,
+						purged: handled.status === "purged",
+						...(handled.purgeConfirmed ? { purgeConfirmed: handled.purgeConfirmed } : {}),
+					};
+				}
+				if (cfgRes.status === 200 && cfgRes.body?.lifecycleState === "sealed") {
+					await cb.db.transaction(async (tx) => {
+						await tx.run(`UPDATE host_meta SET sealed = 1, next_archive_retry_at = NULL WHERE singleton = 1`);
+					});
+					return { retryImmediately: false, sealed: true };
+				}
+				if (cfgRes.status === 200 && cfgRes.body) {
+					await cb.onConfigConverge(cfgRes.body);
+				}
+			}
+			await scheduleArchivePause(cb, captured, retryAfter, "conversation_sealed");
+			return { retryImmediately: false };
 		}
 
 		if (code === "gap") {
@@ -1123,9 +1116,7 @@ async function handleFlushFailure(
 					if (!checked) return;
 					await tx.run(`DELETE FROM host_archive_outbox`);
 					await tx.run(`DELETE FROM host_staged_refs`);
-					await tx.run(
-						`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 0, outbox_bytes = 0 WHERE singleton = 1`,
-					);
+					await tx.run(`UPDATE host_archive_watermarks SET acked_offset = 0, next_byte_offset = 0, outbox_bytes = 0 WHERE singleton = 1`);
 					await tx.run(
 						`UPDATE host_meta
 						 SET flush_gen = flush_gen + 1,

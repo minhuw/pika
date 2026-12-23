@@ -147,6 +147,7 @@ pub enum CoreError {
     Forbidden(String),
     StaleArchiveEpoch(String),
     ConversationSealed(String),
+    ConversationSealPending(String),
     CloudSessionActive { conversation_id: String },
     Internal(anyhow::Error),
 }
@@ -160,6 +161,7 @@ impl CoreError {
             Self::Conflict(_)
             | Self::StaleArchiveEpoch(_)
             | Self::ConversationSealed(_)
+            | Self::ConversationSealPending(_)
             | Self::CloudSessionActive { .. } => 409,
             Self::NotFound(_) => 404,
             Self::Forbidden(_) => 403,
@@ -191,6 +193,7 @@ impl fmt::Display for CoreError {
             Self::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             Self::StaleArchiveEpoch(msg) => write!(f, "stale archive epoch: {msg}"),
             Self::ConversationSealed(msg) => write!(f, "conversation sealed: {msg}"),
+            Self::ConversationSealPending(msg) => write!(f, "conversation seal pending: {msg}"),
             Self::CloudSessionActive { conversation_id } => {
                 write!(f, "cloud session active: {conversation_id}")
             }

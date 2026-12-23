@@ -2015,7 +2015,8 @@ acquire_remote_ops_lock() {
           if (Number.isFinite(parsed)) expMs = parsed;
         }
         if (op === "deploy" && expMs !== null && Date.now() > expMs) {
-          process.stdout.write(`expired_deploy\t${op}\t${leaseId}\texpiredAt=${new Date(expMs).toISOString()} host=${d?.host ?? "<unknown>"}`);
+          const detail = `op=${op} leaseId=${leaseId || "<unset>"} host=${d?.host ?? "<unknown>"} acquiredAt=${d?.acquiredAt ?? "<unset>"} expiredAt=${new Date(expMs).toISOString()}`;
+          process.stdout.write(`expired_deploy\t${op}\t${leaseId}\t${detail}`);
           process.exit(0);
         }
         const detail = `op=${op} leaseId=${leaseId || "<unset>"} host=${d?.host ?? "<unknown>"} acquiredAt=${d?.acquiredAt ?? "<unset>"} expiresAt=${d?.expiresAt ?? "<none>"}`;
@@ -2031,12 +2032,10 @@ acquire_remote_ops_lock() {
       acquire_mode="match"
       acquire_etag="$R2_OBJ_ETAG"
     elif [[ "$l_state" == "expired_deploy" ]]; then
-      if [[ -z "$R2_OBJ_ETAG" ]]; then
-        die "refusing deployment: expired R2 ops lock '${bucket}/${r2_key_ops_lock}' returned no ETag for conditional If-Match takeover"
-      fi
-      acquire_mode="match"
-      acquire_etag="$R2_OBJ_ETAG"
-      takeover_note="taking over expired deploy leaseId=${l_lease:-<unknown>} (${l_detail})"
+      # Astra P0-03: Never auto-steal an expired deploy lock (Wrangler has no fencing token, so a
+      # paused process waking after TTL could still overwrite a newer forward-only Worker!). Require
+      # the operator to confirm the previous runner/process has exited and run --force-release-ops-lock.
+      die "refusing deployment: expired remote R2 ops lock still active at '${bucket}/${r2_key_ops_lock}' (${l_detail}). Automatic TTL takeover is disabled to prevent a paused deploy from overwriting newer Workers; confirm the previous CI runner/process has stopped, then run '--force-release-ops-lock ${l_lease:-<leaseId>}' before retrying."
     else
       if [[ "$l_op" == "rotate" ]]; then
         die "refusing deployment: active remote cloud-conv secret rotation lock already held at '${bucket}/${r2_key_ops_lock}' (${l_detail}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying (or after verifying live auth-status, run '--force-release-ops-lock ${l_lease:-<leaseId>}')."
@@ -2120,6 +2119,42 @@ acquire_remote_ops_lock() {
 
   # Post-acquire migration defense-in-depth: re-verify no legacy lock became active concurrently.
   check_legacy_remote_locks "$bucket"
+}
+
+# Helper (Astra P0-03): re-verify we STILL hold our active shared R2 ops lock (matching exact
+# leaseId and ETag) immediately before every mutating `wrangler deploy` invocation so a paused
+# runner whose lease was externally force-released aborts BEFORE calling Wrangler!
+assert_remote_ops_lock_held() {
+  local bucket="$1"
+  local stage_label="${2:-wrangler deploy}"
+  if (( deploy_lock_held == 0 )) || [[ -z "$bucket" ]]; then
+    return 0
+  fi
+  r2_state_get_object "$bucket" "$r2_key_ops_lock"
+  if [[ "$R2_OBJ_STATUS" != "found" ]]; then
+    die "aborting before ${stage_label}: remote R2 ops lock '${bucket}/${r2_key_ops_lock}' is no longer present (${R2_OBJ_STATUS}: ${R2_OBJ_ERR})"
+  fi
+  local check_meta=""
+  check_meta="$(
+    BODY="$R2_OBJ_BODY" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(`${String(d?.state ?? "active")}\t${String(d?.leaseId ?? "")}`);
+      } catch {
+        process.stdout.write("corrupt\t");
+      }
+    '
+  )"
+  local cur_state="" cur_lease=""
+  IFS=$'\t' read -r cur_state cur_lease <<< "$check_meta"
+  if [[ "$cur_state" != "active" || "$cur_lease" != "$deploy_lease_id" ]]; then
+    deploy_lock_held=0
+    die "aborting before ${stage_label}: lost ownership of remote R2 ops lock '${bucket}/${r2_key_ops_lock}' (state=${cur_state}, liveLeaseId=${cur_lease:-<unset>}, expectedLeaseId=${deploy_lease_id})"
+  fi
+  if [[ -n "$deploy_lock_etag" && "$R2_OBJ_ETAG" != "$deploy_lock_etag" ]]; then
+    deploy_lock_held=0
+    die "aborting before ${stage_label}: remote R2 ops lock ETag drifted (expected=${deploy_lock_etag}, live=${R2_OBJ_ETAG})"
+  fi
 }
 
 # Helper: owner-fenced release of shared atomic R2 ops lock via conditional PUT tombstone
@@ -2953,9 +2988,13 @@ EOF
               PRE_STAGE1_PROBE_OK="version=${h_ver} ${c_msg}"
               return 0
             elif [[ "$c_verdict" == "not_stage1" ]]; then
-              PRE_STAGE1_PROBE_VERDICT="not_stage1"
-              PRE_STAGE1_PROBE_REASON="$c_msg"
-              return 1
+              if (( PRE_STAGE1_LIVE_ACCEPT_NEW == 1 )); then
+                last_err="${c_msg} while live /api/health reports cloudMode.acceptNew=true"
+              else
+                PRE_STAGE1_PROBE_VERDICT="not_stage1"
+                PRE_STAGE1_PROBE_REASON="$c_msg"
+                return 1
+              fi
             else
               last_err="$c_msg"
             fi
@@ -3748,6 +3787,7 @@ deploy_conv_worker_with_highwater() {
   fi
 
   echo "deploy-edge: deploying workers/pika-conv via $wrangler_bin (PIKA_CONV_VERSION=${expected_conv_version})"
+  assert_remote_ops_lock_held "$state_bucket" "workers/pika-conv deploy"
   (
     cd "$conv_worker_dir"
     "$wrangler_bin" deploy --var "PIKA_CONV_VERSION:${expected_conv_version}"
@@ -3810,6 +3850,7 @@ if (( cloud_conv_enabled == 1 )); then
     fi
   else
     echo "deploy-edge: Edge Worker '${edge_worker_name}' not found (404 / 10007|10090); executing no-write E0 bootstrap"
+    assert_remote_ops_lock_held "$state_bucket" "E0 bootstrap deploy"
     bootstrap_toml="$worker_dir/.wrangler.bootstrap.$$.toml"
     build_e0_bootstrap_toml "$wrangler_toml" "$bootstrap_toml"
     (
@@ -3873,6 +3914,7 @@ if (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified
   deploy_conv_worker_with_highwater
 
   echo "deploy-edge: [Stage 1 Baseline] deploying no-write workers/pika-edge (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\")"
+  assert_remote_ops_lock_held "$state_bucket" "Stage 1 baseline Edge deploy"
   nowrite_toml="$worker_dir/.wrangler.nowrite.$$.toml"
   build_nowrite_edge_toml "$wrangler_toml" "$nowrite_toml"
   (
@@ -3893,6 +3935,7 @@ if (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified
   die "Stage 1 no-write baseline deployed and verified (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\", conv.workerVersion=${expected_conv_version}), but live Edge did NOT report edge.stage1Capable === true prior to this run. Refusing to self-satisfy Stage 1 and enable PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\" in the same run; verify/release Stage 1 first, then re-run deploy-edge.sh to enable PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\"."
 elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified == 1 )); then
   echo "deploy-edge: [Candidate Step A] deploying temporary no-write workers/pika-edge FIRST (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\") using existing PIKA_CONV binding before upgrading pika-conv"
+  assert_remote_ops_lock_held "$state_bucket" "Candidate Step A no-write Edge deploy"
   nowrite_toml="$worker_dir/.wrangler.nowrite.$$.toml"
   build_nowrite_edge_toml "$wrangler_toml" "$nowrite_toml"
   (
@@ -3910,6 +3953,7 @@ elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verifi
   verify_cloud_conv_auth_status "$resolved_live_url" "1" "$expected_conv_version"
 
   echo "deploy-edge: [Candidate Step C] candidate conv.workerVersion=${expected_conv_version}, proto=1, edge.stage1Capable=true, and {edge, conv} auth fingerprints verified; deploying final workers/pika-edge with PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\""
+  assert_remote_ops_lock_held "$state_bucket" "Candidate Step C final Edge deploy"
   (
     cd "$worker_dir"
     "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
@@ -3931,6 +3975,7 @@ else
 
   if (( cloud_conv_enabled == 1 && quiesce_first == 1 )); then
     echo "deploy-edge: live Cloud Writer is currently accepting writes; deploying no-write target workers/pika-edge FIRST before upgrading workers/pika-conv"
+    assert_remote_ops_lock_held "$state_bucket" "quiesce-first Edge deploy"
     (
       cd "$worker_dir"
       "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
@@ -3948,6 +3993,7 @@ else
     fi
 
     echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
+    assert_remote_ops_lock_held "$state_bucket" "workers/pika-edge deploy"
     (
       cd "$worker_dir"
       "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}

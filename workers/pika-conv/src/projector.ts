@@ -3,12 +3,7 @@ import type { AssistantMessage, Message, SystemMessage, ToolResultMessage, UserM
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { sha256Hex, utf8ByteLength } from "./auth.ts";
 import { sanitizeWellFormed } from "./limits.ts";
-import {
-	type FoldedSystemState,
-	MAX_PROJECTOR_SLICE_BYTES,
-	MAX_STUB_BYTES,
-	MAX_USER_WIRE_BYTES,
-} from "./types.ts";
+import { type FoldedSystemState, MAX_PROJECTOR_SLICE_BYTES, MAX_STUB_BYTES, MAX_USER_WIRE_BYTES } from "./types.ts";
 
 export interface ProjectedLine {
 	lineUtf8: string;
@@ -32,14 +27,8 @@ export function parseFoldedSystem(raw: string | null): FoldedSystemState {
 	try {
 		const parsed = JSON.parse(raw) as Partial<FoldedSystemState>;
 		return {
-			sections:
-				parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections)
-					? { ...parsed.sections }
-					: {},
-			tools:
-				parsed.tools && typeof parsed.tools === "object" && !Array.isArray(parsed.tools)
-					? { ...parsed.tools }
-					: {},
+			sections: parsed.sections && typeof parsed.sections === "object" && !Array.isArray(parsed.sections) ? { ...parsed.sections } : {},
+			tools: parsed.tools && typeof parsed.tools === "object" && !Array.isArray(parsed.tools) ? { ...parsed.tools } : {},
 		};
 	} catch {
 		return emptyFoldedSystem();
@@ -51,11 +40,14 @@ export function parseFoldedSystem(raw: string | null): FoldedSystemState {
  * (`pi-durable/dist/harness/compaction.js:12-13,393`) cleanly.
  */
 export function stripCompactionSummaryWrapper(rawText: string): string {
-	const match = /<summary>\r?\n?([\s\S]*?)\r?\n?<\/summary>/.exec(rawText);
-	if (match && match[1] !== undefined) {
-		return match[1];
-	}
-	return rawText;
+	// Opus P2-4: locate the first `<summary>` and LAST `</summary>` (O(N), zero ReDoS) so embedded
+	// `</summary>` literals inside a compaction summary do not truncate the archived summary text.
+	const openIdx = rawText.indexOf("<summary>");
+	if (openIdx === -1) return rawText;
+	const contentStart = openIdx + "<summary>".length;
+	const closeIdx = rawText.lastIndexOf("</summary>");
+	if (closeIdx < contentStart) return rawText;
+	return rawText.slice(contentStart, closeIdx).replace(/^\r?\n/, "").replace(/\r?\n$/, "");
 }
 
 function toIsoMs(ms: number): string {
@@ -144,14 +136,9 @@ function extractTextFromUserContent(content: UserMessage["content"]): string {
 		.join("\n");
 }
 
-function resolveMessageTimestampMs(
-	msg: Message | undefined,
-	observedAtMs: number | undefined,
-	headerTimestampMs: number,
-): number {
-	const fromMsg = msg && typeof (msg as { timestamp?: unknown }).timestamp === "number"
-		? (msg as { timestamp: number }).timestamp
-		: undefined;
+function resolveMessageTimestampMs(msg: Message | undefined, observedAtMs: number | undefined, headerTimestampMs: number): number {
+	const fromMsg =
+		msg && typeof (msg as { timestamp?: unknown }).timestamp === "number" ? (msg as { timestamp: number }).timestamp : undefined;
 	if (fromMsg !== undefined && Number.isFinite(fromMsg)) return fromMsg;
 	if (observedAtMs !== undefined && Number.isFinite(observedAtMs)) return observedAtMs;
 	return Number.isFinite(headerTimestampMs) ? headerTimestampMs : 0;
@@ -207,14 +194,7 @@ export async function projectEntryRecord(
 	const emitChecked = (obj: unknown, isUser: boolean, rawPreview: string, entryIdForChain: string | null) => {
 		let line = makeLfFreeLine(obj);
 		if (!isUser && line.wireBytes > MAX_USER_WIRE_BYTES) {
-			line = makeOversizedLineStub(
-				pikaId,
-				parentId,
-				toIsoMs(baseTsMs),
-				entry.kind,
-				line.wireBytes,
-				rawPreview,
-			);
+			line = makeOversizedLineStub(pikaId, parentId, toIsoMs(baseTsMs), entry.kind, line.wireBytes, rawPreview);
 		}
 		out.push({ ...line, pikaEntryId: entryIdForChain });
 		if (entryIdForChain !== null) {
@@ -225,9 +205,8 @@ export async function projectEntryRecord(
 	if (entry.kind === "pi.assistant" && firstMsg && firstMsg.role === "assistant") {
 		const assistantMsg = firstMsg as AssistantMessage & { durationMs?: number };
 		const msgTs = Number.isFinite(assistantMsg.timestamp) ? assistantMsg.timestamp : baseTsMs;
-		const durationMs = typeof assistantMsg.durationMs === "number" && Number.isFinite(assistantMsg.durationMs)
-			? Math.max(0, assistantMsg.durationMs)
-			: 0;
+		const durationMs =
+			typeof assistantMsg.durationMs === "number" && Number.isFinite(assistantMsg.durationMs) ? Math.max(0, assistantMsg.durationMs) : 0;
 		const outerTs = toIsoMs(msgTs + durationMs);
 		const provider = assistantMsg.provider || opts.defaultProvider || "magpie";
 		const projectedMsg = {
@@ -320,11 +299,15 @@ export async function projectEntryRecord(
 		const sysMsg = firstMsg as SystemMessage & {
 			sections?: Record<string, string | null>;
 			toolsAdded?: Array<{ name: string; [k: string]: unknown }>;
-			toolsRemoved?: string[];
+			toolsRemoved?: Array<string | { name?: string }>;
 		};
 		const hasOmitEdit = Boolean(entry.edits?.some((e) => e.action === "omit"));
 		if (state.resetAfterCompaction || hasOmitEdit) {
 			state.foldedSystem = emptyFoldedSystem();
+			// Opus P1-2: clear `lastSnapshotHash` on compaction/omit reset so the first `pi.system`
+			// after compaction ALWAYS emits a fresh `pi-extensions.context-snapshot` even when prompt
+			// sections and tools are unchanged.
+			state.lastSnapshotHash = null;
 			state.resetAfterCompaction = false;
 		}
 		if (sysMsg.sections) {
@@ -337,8 +320,11 @@ export async function projectEntryRecord(
 			}
 		}
 		if (Array.isArray(sysMsg.toolsRemoved)) {
-			for (const name of sysMsg.toolsRemoved) {
-				if (typeof name === "string") {
+			for (const removed of sysMsg.toolsRemoved) {
+				// Opus P1-2: `@earendil-works/pi-ai` `planSystemEntry` emits `{ name }` objects in `toolsRemoved`
+				// (while legacy fixtures may pass bare strings); support both.
+				const name = typeof removed === "string" ? removed : typeof removed?.name === "string" ? removed.name : null;
+				if (name) {
 					delete state.foldedSystem.tools[name];
 				}
 			}
@@ -382,10 +368,7 @@ export async function projectEntryRecord(
 
 	if (entry.kind === "pi.compaction") {
 		state.resetAfterCompaction = true;
-		const rawText =
-			firstMsg && firstMsg.role === "user"
-				? extractTextFromUserContent((firstMsg as UserMessage).content)
-				: "";
+		const rawText = firstMsg && firstMsg.role === "user" ? extractTextFromUserContent((firstMsg as UserMessage).content) : "";
 		const summary = stripCompactionSummaryWrapper(rawText);
 		const tsIso = toIsoMs(baseTsMs);
 		emitChecked(

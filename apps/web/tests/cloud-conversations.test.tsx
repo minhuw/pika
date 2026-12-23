@@ -16,11 +16,7 @@ import {
 	estimateCloudSendBudget,
 } from "../src/cloud/imageDownscaler";
 import type { CloudConversationsController } from "../src/cloud/useCloudConversations";
-import {
-	canContinueCloudStatus,
-	isActiveCloudStatus,
-	useCloudConversations,
-} from "../src/cloud/useCloudConversations";
+import { canContinueCloudStatus, isActiveCloudStatus, useCloudConversations } from "../src/cloud/useCloudConversations";
 import {
 	CloudMagpieSettingsSection,
 	CloudMcpSettingsSection,
@@ -56,7 +52,6 @@ import {
 	verifyCloudExportResult,
 	verifyLocalCloudBackupFile,
 } from "../src/lib/cloud";
-import { StreamingSha256 } from "../src/lib/sha256";
 import { deviceLabel, isCloudDevice } from "../src/lib/devices";
 import {
 	canSealCloudConversations,
@@ -69,6 +64,7 @@ import {
 	invalidateHealthOnDegradedStatus,
 	isCloudDrainMode,
 } from "../src/lib/relay";
+import { StreamingSha256 } from "../src/lib/sha256";
 import type { CloudCapability, CloudMode, Health, SessionSummary } from "../src/lib/types";
 import { buildNodesSnapshot, createNodeEntry } from "../src/nodes/client/trust";
 import { LearnedSlashCommandsStore } from "../src/nodes/slash-commands";
@@ -251,7 +247,12 @@ describe("RFC-010 health negotiation and CloudApiClient", () => {
 		const calls: Array<{ url: string; method: string; body?: string; headers: Headers }> = [];
 		const mockFetch: typeof fetch = async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			calls.push({ url, method: init?.method ?? "GET", body: typeof init?.body === "string" ? init.body : undefined, headers: new Headers(init?.headers) });
+			calls.push({
+				url,
+				method: init?.method ?? "GET",
+				body: typeof init?.body === "string" ? init.body : undefined,
+				headers: new Headers(init?.headers),
+			});
 			return jsonResponse(200, {
 				vaultConfigured: true,
 				configured: true,
@@ -941,9 +942,7 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 		// Providing new API key saves and invalidates /api/health
 		fireEvent.change(screen.getByLabelText("Cloud Magpie API Key"), { target: { value: "sk-cloud-1234" } });
 		fireEvent.click(document.querySelector("[data-cloud-magpie-save]")!);
-		await waitFor(() =>
-			expect(calls.some((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toBe(true),
-		);
+		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("magpie-cloud"))).toBe(true));
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
 
 		// Stage 4 Direct Cloud Providers (preserving URL paths like /v1 + selecting API protocol)
@@ -965,9 +964,7 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 		fireEvent.click(anthropicOpt);
 		await waitFor(() => expect(apiTrigger.textContent).toContain("Anthropic Messages"));
 		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
-		await waitFor(() =>
-			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-providers"))).toBe(true),
-		);
+		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-providers"))).toBe(true));
 		const providerPut = calls.find((c) => c.method === "PUT" && c.url.includes("cloud-providers"));
 		const providerBody = providerPut?.body as { providers?: Array<{ baseUrl: string; api: string }> } | undefined;
 		expect(providerBody?.providers?.[0]).toMatchObject({
@@ -979,11 +976,11 @@ describe("Cloud Settings UI (Cloud Magpie, Direct Cloud Providers, Remote Cloud 
 		fireEvent.click(document.querySelector("[data-cloud-mcp-toggle]")!);
 		fireEvent.click(await waitFor(() => document.querySelector("[data-cloud-mcp-add]")!));
 		fireEvent.change(document.querySelector("[data-cloud-mcp-id='0']")!, { target: { value: "linear" } });
-		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, { target: { value: "https://mcp.linear.app/sse?profile=readonly" } });
+		fireEvent.change(document.querySelector("[data-cloud-mcp-url='0']")!, {
+			target: { value: "https://mcp.linear.app/sse?profile=readonly" },
+		});
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
-		await waitFor(() =>
-			expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-mcp"))).toBe(true),
-		);
+		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("cloud-mcp"))).toBe(true));
 		const mcpPut = calls.find((c) => c.method === "PUT" && c.url.includes("cloud-mcp"));
 		const mcpBody = mcpPut?.body as { servers?: Array<{ url: string }> } | undefined;
 		expect(mcpBody?.servers?.[0]?.url).toBe("https://mcp.linear.app/sse?profile=readonly");
@@ -1061,7 +1058,15 @@ describe("RFC-010 verifier cross-layer contract parity", () => {
 						{
 							id: 2,
 							kind: "pi.assistant",
-							model: [{ role: "assistant", content: [{ type: "thinking", thinking: "Plan" }, { type: "text", text: "Raw reply" }] }],
+							model: [
+								{
+									role: "assistant",
+									content: [
+										{ type: "thinking", thinking: "Plan" },
+										{ type: "text", text: "Raw reply" },
+									],
+								},
+							],
 							createdAt: 2000,
 						},
 						{ id: 3, kind: "pi.tool-result", model: [{ role: "toolResult", toolName: "memory_read", content: "found" }], createdAt: 3000 },
@@ -1122,7 +1127,7 @@ describe("RFC-010 verifier cross-layer contract parity", () => {
 			'event: message_update\ndata: {"type":"message_update","kind":"text_delta","delta":"text"}\n\n',
 			'event: message_update\ndata: {"type":"message_update","kind":"toolcall_start","delta":"should_not_leak"}\n\n',
 			'event: entry_appended\ndata: {"type":"entry_appended","entry":{"id":5,"kind":"pi.user","model":[{"role":"user","content":"Appended user entry"}]}}\n\n',
-			'event: idle_close\ndata: {}\n\n',
+			"event: idle_close\ndata: {}\n\n",
 		].join("");
 
 		const mockFetch: typeof fetch = async (input) => {
@@ -1361,19 +1366,19 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 		await act(async () => {
 			await latestCtrl.exportConversation("cc_sealed_p0");
 		});
-		await waitFor(() => expect(latestCtrl.verifiedExports["cc_sealed_p0"]).toEqual({
-			verified: true,
-			sealedEntryId: 2,
-			sealedSha256: validSha,
-			count: 2,
-		}));
+		await waitFor(() =>
+			expect(latestCtrl.verifiedExports["cc_sealed_p0"]).toEqual({
+				verified: true,
+				sealedEntryId: 2,
+				sealedSha256: validSha,
+				count: 2,
+			}),
+		);
 		expect(document.querySelector("[data-cloud-export-notice]")?.getAttribute("data-cloud-export-verified")).toBe("true");
 		expect(document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]")!.disabled).toBe(false);
 
 		// Even with a verified receipt for (2, validSha), passing a mismatched manifest is rejected
-		await expect(
-			latestCtrl.deleteConversation({ ...sealedConv, sealedSha256: wrongSha }),
-		).rejects.toThrow(/verify/i);
+		await expect(latestCtrl.deleteConversation({ ...sealedConv, sealedSha256: wrongSha })).rejects.toThrow(/verify/i);
 		expect(deleteUrls).toHaveLength(0);
 
 		// Deleting with matching manifest via UI ConfirmDialog requires explicit backup-saved confirmation (Astra P2-01)
@@ -1585,10 +1590,13 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 						headers: { "Content-Type": "text/event-stream" },
 					});
 				}
-				return new Response('event: snapshot\ndata: {"entries":[],"items":[],"snapshotTruncated":false}\n\nevent: idle_close\ndata: {}\n\n', {
-					status: 200,
-					headers: { "Content-Type": "text/event-stream" },
-				});
+				return new Response(
+					'event: snapshot\ndata: {"entries":[],"items":[],"snapshotTruncated":false}\n\nevent: idle_close\ndata: {}\n\n',
+					{
+						status: 200,
+						headers: { "Content-Type": "text/event-stream" },
+					},
+				);
 			}
 
 			if (parsed.pathname.endsWith("/messages")) {
@@ -1671,9 +1679,7 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 				updatedAt: 1_900_000 - i * 100,
 			}),
 		);
-		const archivedItems = [
-			makeConversation({ id: "cc_arch_1", name: "Archived Postmortem", archived: true, updatedAt: 1_800_000 }),
-		];
+		const archivedItems = [makeConversation({ id: "cc_arch_1", name: "Archived Postmortem", archived: true, updatedAt: 1_800_000 })];
 
 		const listRequests: Array<{ archived: string | null; cursor: string | null; includeSealed: string | null }> = [];
 		const mockFetch: typeof fetch = async (input) => {
@@ -1910,7 +1916,7 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 			'event: tool_execution_start\ndata: {"type":"tool_execution_start","toolCallId":"tc_fail","toolName":"cloud_mcp_call"}\n\n',
 			'event: tool_execution_end\ndata: {"type":"tool_execution_end","toolCallId":"tc_fail","toolName":"cloud_mcp_call","isError":true}\n\n',
 			'event: tool_execution_end\ndata: {"type":"tool_execution_end","toolCallId":"tc_unmatched","toolName":"web_search","isError":true}\n\n',
-			'event: idle_close\ndata: {}\n\n',
+			"event: idle_close\ndata: {}\n\n",
 		].join("");
 
 		const mockFetch: typeof fetch = async (input) => {
@@ -2066,10 +2072,7 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 				ctrl={makeController({
 					models: {
 						...normalizedModels,
-						models: [
-							...normalizedModels.models,
-							{ id: "gpt-4o", name: "GPT-4o", provider: "openrouter", api: "openai-completions" },
-						],
+						models: [...normalizedModels.models, { id: "gpt-4o", name: "GPT-4o", provider: "openrouter", api: "openai-completions" }],
 					},
 					activeDetail: makeConversation({ provider: "openrouter", model: "gpt-4o" }),
 				})}
@@ -2223,9 +2226,7 @@ describe("RFC-010 R2 dual-review regressions", () => {
 				})}
 			/>,
 		);
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/GPT-6\.2 Astra/i),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/GPT-6\.2 Astra/i));
 
 		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello cloud" } });
 		fireEvent.click(document.querySelector("[data-cloud-send]")!);
@@ -2282,7 +2283,7 @@ describe("RFC-010 R2 dual-review regressions", () => {
 			'event: snapshot\ndata: {"status":"running","entries":[],"items":[],"snapshotTruncated":false}\n\n',
 			'event: message_update\ndata: {"type":"message_update","kind":"text_delta","delta":"Partial answer..."}\n\n',
 			'event: status\ndata: {"status":"queued"}\n\n',
-			'event: idle_close\ndata: {}\n\n',
+			"event: idle_close\ndata: {}\n\n",
 		].join("");
 
 		let detailStatus: CloudConversationDetail["status"] = "running";
@@ -2733,17 +2734,13 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		const fileInput = document.querySelector<HTMLInputElement>("[data-cloud-verify-backup-file]")!;
 		const badFile = new File(['{"corrupted":true}\n'], "wrong.ndjson", { type: "application/x-ndjson" });
 		fireEvent.change(fileInput, { target: { files: [badFile] } });
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-backup-file-status='mismatch']")).not.toBeNull(),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-backup-file-status='mismatch']")).not.toBeNull());
 		expect(confirmBtn.disabled).toBe(true);
 
 		// Upload the authentic saved local file -> SHA-256 matches sealedSha256, enables Delete conversation!
 		const goodFile = new File([validNdjson], "cc_p2_backup.ndjson", { type: "application/x-ndjson" });
 		fireEvent.change(fileInput, { target: { files: [goodFile] } });
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-backup-file-status='verified']")).not.toBeNull(),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-backup-file-status='verified']")).not.toBeNull());
 		expect(latestCtrl.hasConfirmedBackup(sealedConv)).toBe(true);
 		await waitFor(() => expect(confirmBtn.disabled).toBe(false));
 
@@ -2878,16 +2875,12 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		expect(deriveCloudMaxTokens(200_000)).toBe(50_000);
 		expect(deriveCloudMaxTokens(1_000_000)).toBe(64_000);
 
-		expect(
-			sanitizeCloudModelMetaHints({ contextWindow: 32_768, maxTokens: 4_096, api: "anthropic-messages" }),
-		).toEqual({
+		expect(sanitizeCloudModelMetaHints({ contextWindow: 32_768, maxTokens: 4_096, api: "anthropic-messages" })).toEqual({
 			contextWindow: 32_768,
 			maxTokens: 4_096,
 			api: "anthropic-messages",
 		});
-		expect(
-			sanitizeCloudModelMetaHints({ contextWindow: 1_000, maxTokens: 4_096, api: "unknown-api" }),
-		).toEqual({
+		expect(sanitizeCloudModelMetaHints({ contextWindow: 1_000, maxTokens: 4_096, api: "unknown-api" })).toEqual({
 			maxTokens: 4_096,
 		});
 		expect(validateCloudProviderModelLimits(32_768, 4_096)).toBeNull();
@@ -2988,9 +2981,7 @@ describe("RFC-010 R2 dual-review regressions", () => {
 			</ApiContext.Provider>,
 		);
 
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/Mini 32K/i),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toMatch(/Mini 32K/i));
 
 		// Draft create sends discovered contextWindow, maxTokens, and api on POST /cloud/conversations
 		fireEvent.change(document.querySelector("[data-cloud-composer-input]")!, { target: { value: "Hello 32k" } });
@@ -3148,9 +3139,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			enabled: true,
 			headers: { "OpenAI-Organization": "org-123", "X-Custom": "val" },
 		});
-		const sameOriginSave = serializeCloudProvidersForSave([
-			{ ...provRow, baseUrl: "https://api.openai.com/v2" },
-		]);
+		const sameOriginSave = serializeCloudProvidersForSave([{ ...provRow, baseUrl: "https://api.openai.com/v2" }]);
 		expect(sameOriginSave.ok).toBe(true);
 		if (sameOriginSave.ok) {
 			expect(sameOriginSave.payload[0]!.api).toBe("openai-responses");
@@ -3278,9 +3267,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		);
 
 		// Provider loads with "OpenAI Responses" and preserved headers bar on same origin
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-provider-api='0']")?.textContent).toContain("OpenAI Responses"),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-provider-api='0']")?.textContent).toContain("OpenAI Responses"));
 		expect(document.querySelector("[data-cloud-provider-headers-preserved='0']")).not.toBeNull();
 		fireEvent.click(document.querySelector("[data-cloud-providers-save]")!);
 		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("cloud-providers"))).toBe(true));
@@ -3294,9 +3281,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		await waitFor(() => expect(document.querySelector("[data-cloud-mcp-tools-deny-all='0']")).not.toBeNull());
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
 		await waitFor(() => expect(putPayloads.some((p) => p.url.includes("cloud-mcp"))).toBe(true));
-		const savedMcp1 = (
-			putPayloads.find((p) => p.url.includes("cloud-mcp"))!.body.servers as Array<Record<string, unknown>>
-		)[0]!;
+		const savedMcp1 = (putPayloads.find((p) => p.url.includes("cloud-mcp"))!.body.servers as Array<Record<string, unknown>>)[0]!;
 		expect(savedMcp1.allowedTools).toEqual([]);
 		expect(savedMcp1.headers).toEqual({ "X-Mcp-Scope": "readonly" });
 
@@ -3306,9 +3291,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		expect(document.querySelector("[data-cloud-mcp-tool-chip='a,b']")).not.toBeNull();
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
 		await waitFor(() => expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(2));
-		const savedMcp2 = (
-			putPayloads.filter((p) => p.url.includes("cloud-mcp"))[1]!.body.servers as Array<Record<string, unknown>>
-		)[0]!;
+		const savedMcp2 = (putPayloads.filter((p) => p.url.includes("cloud-mcp"))[1]!.body.servers as Array<Record<string, unknown>>)[0]!;
 		expect(savedMcp2.allowedTools).toEqual(["a,b"]);
 
 		// Switch MCP URL to a new origin -> blocked until custom headers cleared or confirmed!
@@ -3316,18 +3299,14 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			target: { value: "https://mcp-new.other.example.com/v1" },
 		});
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
-		await waitFor(() =>
-			expect(document.querySelector("[data-cloud-mcp-error]")?.textContent).toMatch(/origin changed.*custom headers/i),
-		);
+		await waitFor(() => expect(document.querySelector("[data-cloud-mcp-error]")?.textContent).toMatch(/origin changed.*custom headers/i));
 		expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(2);
 
 		// Clearing headers allows saving to the new origin without forwarding old headers
 		fireEvent.click(document.querySelector("[data-cloud-mcp-clear-headers='0']")!);
 		fireEvent.click(document.querySelector("[data-cloud-mcp-save]")!);
 		await waitFor(() => expect(putPayloads.filter((p) => p.url.includes("cloud-mcp"))).toHaveLength(3));
-		const savedMcp3 = (
-			putPayloads.filter((p) => p.url.includes("cloud-mcp"))[2]!.body.servers as Array<Record<string, unknown>>
-		)[0]!;
+		const savedMcp3 = (putPayloads.filter((p) => p.url.includes("cloud-mcp"))[2]!.body.servers as Array<Record<string, unknown>>)[0]!;
 		expect(savedMcp3.headers).toBeUndefined();
 	});
 
@@ -3397,9 +3376,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 
 		// Switching back to A preserves A's unsent text, and the cancelled downscale did NOT pop in unexpectedly
 		rerender(<CloudConversationCanvas ctrl={ctrlA} downscaleImage={deferredDownscale} />);
-		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe(
-			"Draft meant only for A",
-		);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe("Draft meant only for A");
 		expect(document.querySelector("[data-cloud-image-chip]")).toBeNull();
 
 		// 2) Send failure in A after switching to B MUST NOT restore A's text/images into B!
@@ -3447,9 +3424,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 
 		// Switching back to A shows A's recovered text and attachment intact in A's own bucket!
 		rerender(<CloudConversationCanvas ctrl={ctrlASend} downscaleImage={immediateDownscale} />);
-		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe(
-			"Draft meant only for A",
-		);
+		expect(document.querySelector<HTMLTextAreaElement>("[data-cloud-composer-input]")!.value).toBe("Draft meant only for A");
 		expect(document.querySelector("[data-cloud-image-chip='0']")).not.toBeNull();
 
 		// 3) Normal `"__draft__"` -> newly created `convId` creation flow clears draft cleanly
@@ -3489,10 +3464,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 				"event: idle_close\ndata: {}\n\n",
 			].join(""),
 			// Connection #2 (after wake): running with snapshotTruncated=true and NO streamingText -> retains previous partial while catch-up runs!
-			[
-				'event: snapshot\ndata: {"status":"running","snapshotTruncated":true}\n\n',
-				"event: idle_close\ndata: {}\n\n",
-			].join(""),
+			['event: snapshot\ndata: {"status":"running","snapshotTruncated":true}\n\n', "event: idle_close\ndata: {}\n\n"].join(""),
 			// Connection #3 (after wake): running next step with snapshotTruncated=false -> REPLACES prior partial cleanly!
 			[
 				'event: snapshot\ndata: {"status":"running","streamingText":"Step 2 ","streamingThinking":"","live":{"tools":[]},"entries":[],"items":[],"snapshotTruncated":false}\n\n',
@@ -3679,11 +3651,7 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			if (parsed.pathname.endsWith("/cloud/conversations/cc_retry_gap")) {
 				initialDetailCalls++;
 				if (initialDetailCalls === 1) {
-					return jsonResponse(
-						503,
-						{ error: "isolate_busy", message: "Conversation busy, retry shortly" },
-						{ "Retry-After": "0" },
-					);
+					return jsonResponse(503, { error: "isolate_busy", message: "Conversation busy, retry shortly" }, { "Retry-After": "0" });
 				}
 				return jsonResponse(200, makeConversation({ id: "cc_retry_gap", status: "running" }));
 			}
@@ -4172,9 +4140,16 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			}
 			if (method === "POST" && url.includes("/messages")) {
 				messageReqIds.push(String(body?.requestId ?? ""));
-				return jsonResponse(202, { ok: true, accepted: true, submissionId: "1", requestId: String(body?.requestId ?? ""), status: "running" });
+				return jsonResponse(202, {
+					ok: true,
+					accepted: true,
+					submissionId: "1",
+					requestId: String(body?.requestId ?? ""),
+					status: "running",
+				});
 			}
-			if (url.includes("/events")) return new Response("event: idle_close\ndata: {}\n\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
+			if (url.includes("/events"))
+				return new Response("event: idle_close\ndata: {}\n\n", { status: 200, headers: { "Content-Type": "text/event-stream" } });
 			if (url.includes("/messages")) return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
 			if (url.includes("/cloud/conversations/cc_k_")) return jsonResponse(200, makeConversation({ id: "cc_k_2" }));
 			if (url.includes("/cloud/conversations")) return jsonResponse(200, { items: [], nextCursor: null });
@@ -4216,9 +4191,9 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 			latestCtrl.startNewDraft();
 		});
 		await act(async () => {
-			await expect(
-				latestCtrl.createAndSend({ message: "Try model A", provider: "magpie", model: "claude-sonnet-5-5" }),
-			).rejects.toThrow(/Failed to fetch/i);
+			await expect(latestCtrl.createAndSend({ message: "Try model A", provider: "magpie", model: "claude-sonnet-5-5" })).rejects.toThrow(
+				/Failed to fetch/i,
+			);
 		});
 		await act(async () => {
 			await latestCtrl.createAndSend({ message: "Try model B", provider: "magpie", model: "gpt-6.2-astra" });
@@ -4339,5 +4314,72 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 
 		const localBad = await verifyLocalCloudBackupFile(fakeFile, { sealedSha256: "f".repeat(64) });
 		expect(localBad.verified).toBe(false);
+	});
+
+	it("renders sealPending conversations as read-only with confirmation banner and blocks plain delete (Opus R4 P2-8)", async () => {
+		const pendingConv = makeConversation({
+			id: "cc_seal_pending_ui",
+			name: "Pending Seal Thread",
+			lifecycleState: "active",
+			sealPending: true,
+		});
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/cloud/conversations/cc_seal_pending_ui/messages")) {
+				return jsonResponse(200, { items: [], hasMoreBefore: false, hasMoreAfter: false });
+			}
+			if (url.includes("/cloud/conversations/cc_seal_pending_ui/events")) {
+				return new Response("event: idle_close\ndata: {}\n\n", {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+			if (url.includes("/cloud/conversations/cc_seal_pending_ui")) {
+				return jsonResponse(200, pendingConv);
+			}
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [pendingConv], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, { providers: [], models: [] });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		let latestCtrl!: CloudConversationsController;
+		function SealPendingHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "open",
+			});
+			latestCtrl = ctrl;
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<SealPendingHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(latestCtrl.conversations.length).toBe(1));
+		act(() => {
+			latestCtrl.selectConversation("cc_seal_pending_ui");
+		});
+
+		await waitFor(() => expect(document.querySelector("[data-cloud-seal-pending-banner]")).not.toBeNull());
+		expect(document.querySelector("[data-cloud-seal-pending-banner]")?.textContent).toContain(
+			"Sealing confirmation in progress",
+		);
+		// Read-only mode replaces live composer and disables plain delete while sealPending is active
+		expect(document.querySelector("[data-cloud-composer-input]")).toBeNull();
+		const delBtn = document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]");
+		expect(delBtn?.disabled).toBe(true);
 	});
 });

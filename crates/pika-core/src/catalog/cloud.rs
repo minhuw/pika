@@ -2361,12 +2361,9 @@ pub fn cloud_maintenance_begin_tx(
     }
 
     let seal_pending_entries = list_cloud_seal_pending(tx)?;
-    let seal_pending_ids: BTreeSet<&str> = seal_pending_entries
-        .iter()
-        .map(|e| e.conversation_id.as_str())
-        .collect();
 
-    // 2. Claim up to 4 due repairs (skipping conversations with a pending seal).
+    // 2. Claim up to 4 due repairs (excluding conversations with a pending seal in SQL BEFORE LIMIT
+    //    so blocked rows never starve later runnable repairs or spin `inspect_cloud_maintenance_deadlines` — Astra P1-08 / Opus P2-2).
     let repair_lease = now_ms.saturating_add(CLOUD_REPAIR_LEASE_MS);
     let due_repairs = tx.query(
         "SELECT id, init_nonce, session_id, archive_epoch \
@@ -2374,18 +2371,13 @@ pub fn cloud_maintenance_begin_tx(
          WHERE lifecycle_state = 'active' \
            AND repair_state = 'pending' \
            AND repair_deadline_ms <= ?1 \
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1) \
          ORDER BY repair_deadline_ms ASC, id ASC LIMIT ?2",
-        sql_params!(now_ms, (CLOUD_MAINT_MAX_REPAIRS * 4) as i64),
+        sql_params!(now_ms, CLOUD_MAINT_MAX_REPAIRS as i64),
     )?;
-    let mut repairs = Vec::with_capacity(CLOUD_MAINT_MAX_REPAIRS);
+    let mut repairs = Vec::with_capacity(due_repairs.len());
     for row in due_repairs {
-        if repairs.len() >= CLOUD_MAINT_MAX_REPAIRS {
-            break;
-        }
         let conversation_id = row.get_str(0)?.to_owned();
-        if seal_pending_ids.contains(conversation_id.as_str()) {
-            continue;
-        }
         let init_nonce = row.get_str(1)?.to_owned();
         let session_id = row.get_str(2)?.to_owned();
         let archive_epoch = row.get_i64(3)?;
@@ -2909,7 +2901,9 @@ pub fn inspect_cloud_maintenance_deadlines(
         || r.exists(
             "SELECT 1 FROM cloud_conversations \
              WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
-               AND repair_deadline_ms <= ?1 LIMIT 1",
+               AND repair_deadline_ms <= ?1 \
+               AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1) \
+             LIMIT 1",
             sql_params!(now_ms),
         )?
         || r.exists(
@@ -2927,7 +2921,8 @@ pub fn inspect_cloud_maintenance_deadlines(
         r,
         "SELECT MIN(repair_deadline_ms) FROM cloud_conversations \
          WHERE lifecycle_state = 'active' AND repair_state = 'pending' \
-           AND repair_deadline_ms > ?1",
+           AND repair_deadline_ms > ?1 \
+           AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'cloud:seal_pending:' || id LIMIT 1)",
         now_ms,
     )?;
     let f_purge = min_future_i64(

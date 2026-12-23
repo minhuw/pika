@@ -198,6 +198,9 @@ pub fn map_read_core_error(err: &CoreError) -> ReadError {
         CoreError::ConversationSealed(msg) => {
             ReadError::with_message(409, "conversation_sealed", msg.clone())
         }
+        CoreError::ConversationSealPending(msg) => {
+            ReadError::with_message(409, "conversation_seal_pending", msg.clone())
+        }
         CoreError::CloudSessionActive { conversation_id } => ReadError {
             details: Some(Box::new(
                 serde_json::json!({ "conversationId": conversation_id }),
@@ -290,6 +293,9 @@ pub fn map_search_core_error(err: &CoreError) -> ReadError {
         }
         CoreError::ConversationSealed(msg) => {
             ReadError::with_message(409, "conversation_sealed", msg.clone())
+        }
+        CoreError::ConversationSealPending(msg) => {
+            ReadError::with_message(409, "conversation_seal_pending", msg.clone())
         }
         CoreError::CloudSessionActive { conversation_id } => ReadError {
             details: Some(Box::new(

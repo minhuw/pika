@@ -82,9 +82,9 @@ import {
 	formatCloudKiB,
 } from "./imageDownscaler";
 import {
-	canContinueCloudStatus,
 	type CloudConversationsController,
 	type CloudStreamingState,
+	canContinueCloudStatus,
 	cloudConversationTitle,
 	isActiveCloudStatus,
 } from "./useCloudConversations";
@@ -131,7 +131,8 @@ const CLOUD_TOOL_ITEMS: readonly {
 	{
 		key: "mcp",
 		label: "MCP",
-		description: "Use owner-allowlisted remote Cloud MCP servers (immediately locks conversation to External Tools and disables Private Memory)",
+		description:
+			"Use owner-allowlisted remote Cloud MCP servers (immediately locks conversation to External Tools and disables Private Memory)",
 		Icon: Plug,
 	},
 ];
@@ -220,11 +221,7 @@ function ThinkingDisclosure({ text, live = false }: { text: string; live?: boole
 				{open ? <ChevronDown size={12} {...ICON} /> : <ChevronRight size={12} {...ICON} />}
 				<span>{live ? "Thinking…" : "Thought process"}</span>
 			</button>
-			{open && (
-				<div className="border-t border-line px-3 py-2 text-[12px] leading-[1.5] whitespace-pre-wrap text-muted">
-					{text}
-				</div>
-			)}
+			{open && <div className="border-t border-line px-3 py-2 text-[12px] leading-[1.5] whitespace-pre-wrap text-muted">{text}</div>}
 		</div>
 	);
 }
@@ -279,7 +276,10 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 	if (role === "toolResult") {
 		const toolName = typeof entry.message?.toolName === "string" ? entry.message.toolName : "Tool result";
 		const isError = Boolean(entry.message?.isError);
-		const summary = blocks.map((b) => b.text ?? "").filter(Boolean).join("\n");
+		const summary = blocks
+			.map((b) => b.text ?? "")
+			.filter(Boolean)
+			.join("\n");
 		return (
 			<div
 				className={cx(
@@ -315,7 +315,11 @@ function CloudTranscriptEntry({ entry }: { entry: CloudMessageEntry }) {
 		const toolCalls = blocks.filter((b) => b.kind === "tool_call");
 		if (!thinking && !text && toolCalls.length === 0 && !errorText) return null;
 		return (
-			<div className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink" data-cloud-message-role="assistant" data-cloud-entry-id={entry.id}>
+			<div
+				className="min-w-0 space-y-2 text-[15px] leading-[1.6] text-ink"
+				data-cloud-message-role="assistant"
+				data-cloud-entry-id={entry.id}
+			>
 				{thinking && <ThinkingDisclosure text={thinking} />}
 				{toolCalls.length > 0 && (
 					<div className="flex flex-wrap gap-1.5">
@@ -378,9 +382,7 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 								<Check size={11} {...ICON} />
 							)}
 							<span>{tool.name}</span>
-							{tool.status === "error" && (
-								<span className="font-sans text-[11px] font-medium">failed</span>
-							)}
+							{tool.status === "error" && <span className="font-sans text-[11px] font-medium">failed</span>}
 						</span>
 					))}
 				</div>
@@ -401,37 +403,25 @@ function LiveCloudStream({ streaming, running }: { streaming: CloudStreamingStat
 	);
 }
 
-function DataAccessLockNotice({
-	mode,
-	tools,
-	isDraft,
-}: {
-	mode: CloudDataAccessMode;
-	tools: CloudConversationTools;
-	isDraft: boolean;
-}) {
+function DataAccessLockNotice({ mode, tools, isDraft }: { mode: CloudDataAccessMode; tools: CloudConversationTools; isDraft: boolean }) {
 	if (mode === "private_memory") {
 		return (
-			<div
-				className="flex items-center gap-1.5 px-1 text-[11px] text-subtle"
-				data-cloud-access-lock="private_memory"
-			>
+			<div className="flex items-center gap-1.5 px-1 text-[11px] text-subtle" data-cloud-access-lock="private_memory">
 				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
 				<span>
-					Locked to <strong className="font-medium text-ink">Private Memory</strong> — Web &amp; MCP are disabled for this conversation to prevent data exfiltration.
+					Locked to <strong className="font-medium text-ink">Private Memory</strong> — Web &amp; MCP are disabled for this conversation to
+					prevent data exfiltration.
 				</span>
 			</div>
 		);
 	}
 	if (mode === "external_tools") {
 		return (
-			<div
-				className="flex items-center gap-1.5 px-1 text-[11px] text-subtle"
-				data-cloud-access-lock="external_tools"
-			>
+			<div className="flex items-center gap-1.5 px-1 text-[11px] text-subtle" data-cloud-access-lock="external_tools">
 				<Lock size={11} {...ICON} className="shrink-0 text-muted" />
 				<span>
-					Locked to <strong className="font-medium text-ink">External Tools</strong> — Memory is disabled for this conversation to protect private notes.
+					Locked to <strong className="font-medium text-ink">External Tools</strong> — Memory is disabled for this conversation to protect
+					private notes.
 				</span>
 			</div>
 		);
@@ -504,19 +494,19 @@ export function CloudConversationCanvas({
 	const isDraft = ctrl.draftMode || !ctrl.selectedId;
 	const activeConversationId = !isDraft ? ctrl.selectedId : undefined;
 	const activeComposerKey = isDraft ? CLOUD_DRAFT_COMPOSER_KEY : (ctrl.selectedId ?? CLOUD_DRAFT_COMPOSER_KEY);
-	const detail: CloudConversationDetail | undefined =
-		!isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
+	const detail: CloudConversationDetail | undefined = !isDraft && ctrl.activeDetail?.id === ctrl.selectedId ? ctrl.activeDetail : undefined;
 	const detailFailed = !isDraft && !detail && !ctrl.loadingDetail && Boolean(ctrl.actionError);
 	const detailLoading = !isDraft && !detail && !detailFailed;
 	const providers: readonly HarnessModelProvider[] = ctrl.models?.providers ?? [];
 	const capabilities = ctrl.capabilities;
 	const isSealed = detail?.lifecycleState === "sealed";
+	const isSealPending = Boolean(detail?.sealPending) && !isSealed;
 	const isDrainMode = ctrl.drainMode;
 	const isPausedExec = ctrl.pauseExec;
 	const acceptsNew = ctrl.acceptNew;
 	const canSeal = ctrl.canSeal;
-	const isReadOnly = isSealed || isDrainMode || isPausedExec || !acceptsNew;
-	const requiresVerifiedExport = isSealed || isDrainMode;
+	const isReadOnly = isSealed || isSealPending || isDrainMode || isPausedExec || !acceptsNew;
+	const requiresVerifiedExport = isSealed || isSealPending || isDrainMode;
 	const verifiedReceipt = detail ? ctrl.verifiedExports[detail.id] : undefined;
 	const hasVerifiedExport = Boolean(detail && isSealed && ctrl.hasVerifiedExport(detail));
 	const deleteBlockedByExport = Boolean(detail && requiresVerifiedExport && !hasVerifiedExport);
@@ -526,9 +516,7 @@ export function CloudConversationCanvas({
 	);
 	const isQueuedWithoutActiveRun = Boolean(detail && detail.status === "queued" && !hasActiveStreaming);
 	const canContinue = Boolean(
-		detail &&
-			!isReadOnly &&
-			(detail.status === "queued" ? !hasActiveStreaming : canContinueCloudStatus(detail.status)),
+		detail && !isReadOnly && (detail.status === "queued" ? !hasActiveStreaming : canContinueCloudStatus(detail.status)),
 	);
 	const imagesEnabled = capabilities.has("images");
 
@@ -602,9 +590,7 @@ export function CloudConversationCanvas({
 		serviceTier?: ServiceTier;
 	}>(() => {
 		const prefs = loadModelPreferences();
-		storedPrefModelRef.current = prefs.lastModel
-			? { provider: prefs.lastModel.provider, modelId: prefs.lastModel.modelId }
-			: undefined;
+		storedPrefModelRef.current = prefs.lastModel ? { provider: prefs.lastModel.provider, modelId: prefs.lastModel.modelId } : undefined;
 		const resolved = resolveCloudDraftModel(providers, storedPrefModelRef.current);
 		return {
 			...(resolved.provider ? { provider: resolved.provider } : {}),
@@ -762,10 +748,7 @@ export function CloudConversationCanvas({
 			updateBucket(targetKey, (prev) => ({
 				...prev,
 				images: [...prev.images, ...nextBatch].slice(0, CLOUD_MAX_IMAGES),
-				imageError:
-					list.length > remaining
-						? `Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.`
-						: prev.imageError,
+				imageError: list.length > remaining ? `Only ${CLOUD_MAX_IMAGES} images can be attached per Cloud message.` : prev.imageError,
 			}));
 		} catch (cause) {
 			if (activeComposerKeyRef.current === targetKey && attachmentGenByKeyRef.current[targetKey] === opGen) {
@@ -816,12 +799,9 @@ export function CloudConversationCanvas({
 	const resolveDiscoveredModelHints = (provider: string | undefined, modelId: string | undefined) => {
 		const meta = findModelMetadata(providers, provider, modelId);
 		const catalogModels = ctrl.models?.models ?? [];
-		const exact = modelId
-			? catalogModels.find((m) => m.id === modelId && (!provider || m.provider === provider))
-			: undefined;
+		const exact = modelId ? catalogModels.find((m) => m.id === modelId && (!provider || m.provider === provider)) : undefined;
 		const providerApi = provider
-			? (ctrl.models?.providerApis?.[provider] ??
-				catalogModels.find((m) => m.provider === provider && m.api)?.api)
+			? (ctrl.models?.providerApis?.[provider] ?? catalogModels.find((m) => m.provider === provider && m.api)?.api)
 			: undefined;
 		return sanitizeCloudModelMetaHints({
 			contextWindow: meta?.contextWindow ?? exact?.contextWindow,
@@ -996,9 +976,7 @@ export function CloudConversationCanvas({
 	};
 
 	const activeExportNotice =
-		ctrl.exportNotice && activeConversationId && ctrl.exportNotice.conversationId === activeConversationId
-			? ctrl.exportNotice
-			: null;
+		ctrl.exportNotice && activeConversationId && ctrl.exportNotice.conversationId === activeConversationId ? ctrl.exportNotice : null;
 
 	const title = detail
 		? cloudConversationTitle(detail)
@@ -1050,10 +1028,7 @@ export function CloudConversationCanvas({
 							/>
 						</form>
 					) : (
-						<h1
-							className="truncate text-[14px] font-semibold text-ink"
-							data-cloud-conversation-title=""
-						>
+						<h1 className="truncate text-[14px] font-semibold text-ink" data-cloud-conversation-title="">
 							{title}
 						</h1>
 					)}
@@ -1120,11 +1095,7 @@ export function CloudConversationCanvas({
 							className={BAR_BUTTON}
 							aria-label="Quick search"
 							onClick={onQuickOpen}
-							{...tip(
-								actionShortcut("quickOpen")
-									? `Search conversations… (${actionShortcut("quickOpen")})`
-									: "Search conversations…",
-							)}
+							{...tip(actionShortcut("quickOpen") ? `Search conversations… (${actionShortcut("quickOpen")})` : "Search conversations…")}
 						>
 							<Search size={14} {...ICON} />
 						</button>
@@ -1163,10 +1134,7 @@ export function CloudConversationCanvas({
 									</DropdownMenuItem>
 								)}
 								{!isSealed && (
-									<DropdownMenuItem
-										disabled={ctrl.repairing}
-										onClick={() => void ctrl.repairArchive(detail.id)}
-									>
+									<DropdownMenuItem disabled={ctrl.repairing} onClick={() => void ctrl.repairArchive(detail.id)}>
 										{ctrl.repairing ? "Repairing archive…" : "Repair archive"}
 									</DropdownMenuItem>
 								)}
@@ -1181,11 +1149,7 @@ export function CloudConversationCanvas({
 									Export NDJSON
 								</DropdownMenuItem>
 								{canSeal && !isSealed && (
-									<DropdownMenuItem
-										disabled={ctrl.sealing}
-										onClick={() => setConfirmSeal(true)}
-										data-cloud-menu-seal=""
-									>
+									<DropdownMenuItem disabled={ctrl.sealing} onClick={() => setConfirmSeal(true)} data-cloud-menu-seal="">
 										<DropdownMenuIcon>
 											<Lock size={12} {...ICON} />
 										</DropdownMenuIcon>
@@ -1214,114 +1178,126 @@ export function CloudConversationCanvas({
 			</header>
 
 			{/* Optional read-only / desync / export status banners */}
-			{(isSealed || isDrainMode || isPausedExec || !acceptsNew || detail?.archiveState === "desynced" || activeExportNotice) && (
+			{(isSealed ||
+				isSealPending ||
+				isDrainMode ||
+				isPausedExec ||
+				!acceptsNew ||
+				detail?.archiveState === "desynced" ||
+				activeExportNotice) && (
 				<div className="shrink-0 px-5 pt-3">
 					<div className="mx-auto w-full max-w-[780px] space-y-2">
-					{isSealed && (
-						<div data-cloud-sealed-banner="">
-							<Callout tone="neutral" title="Conversation sealed (read-only)">
-								<p className="text-[12px] text-muted">
-									This Cloud Conversation is irreversibly sealed for export.
-									{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
-									{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
-									{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
-									{hasVerifiedExport
-										? " · Export checksum verified (confirm backup saved when deleting)."
-										: " Export and verify NDJSON checksum before deleting."}
-								</p>
-							</Callout>
-						</div>
-					)}
-					{!isSealed && isDrainMode && (
-						<div data-cloud-drain-banner="">
-							<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
-								<p className="text-[12px] text-muted">
-									New messages are paused while this server drains Cloud Conversations.
-									{isPausedExec ? " Execution is paused." : ""} You can inspect transcripts, seal, and export verified NDJSON before deleting.
-								</p>
-							</Callout>
-						</div>
-					)}
-					{!isSealed && !isDrainMode && isPausedExec && (
-						<div data-cloud-paused-banner="">
-							<Callout tone="yellow" title="Cloud execution paused">
-								<p className="text-[12px] text-muted">
-									Cloud execution is temporarily paused by the server administrator. You can inspect transcripts and export NDJSON.
-								</p>
-							</Callout>
-						</div>
-					)}
-					{!isSealed && !isDrainMode && !isPausedExec && !acceptsNew && (
-						<div data-cloud-frozen-banner="">
-							<Callout tone="yellow" title="New cloud messages paused">
-								<p className="text-[12px] text-muted">
-									This server is not accepting new Cloud Conversations or messages right now. You can inspect transcripts and export NDJSON.
-								</p>
-							</Callout>
-						</div>
-					)}
-					{detail?.archiveState === "desynced" && !isSealed && (
-						<div data-cloud-desync-banner="">
-							<Callout tone="yellow" title="Archive mirror needs repair">
-								<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
-									<span>
-										Your live conversation is intact, but its Archive session mirror drifted. Run Archive Repair to start a clean replay.
-									</span>
-									<Button
-										type="button"
-										size="sm"
-										variant="outline"
-										disabled={ctrl.repairing}
-										onClick={() => void ctrl.repairArchive(detail.id)}
-										data-cloud-archive-repair=""
-									>
-										<RefreshCw size={12} {...ICON} className={ctrl.repairing ? "animate-spin" : undefined} />
-										<span>{ctrl.repairing ? "Repairing…" : "Repair archive"}</span>
-									</Button>
-								</div>
-							</Callout>
-						</div>
-					)}
-					{activeExportNotice && (
-						<div data-cloud-export-notice="" data-cloud-export-verified={activeExportNotice.verified ? "true" : "false"}>
-							<Callout
-								tone={
-									activeExportNotice.incomplete
-										? "yellow"
-										: !activeExportNotice.verified
-											? "red"
-											: "neutral"
-								}
-								title={
-									activeExportNotice.incomplete
-										? "Incomplete export (rescue mode)"
-										: !activeExportNotice.verified
-											? "Export verification failed"
-											: "Exported & verified NDJSON"
-								}
-							>
-								<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
-									<span>
-										{activeExportNotice.incomplete
-											? activeExportNotice.verificationError ??
-												"Server flagged X-Pika-Export-Incomplete. Sealed deletion remains blocked until a complete export is verified."
+						{isSealed && (
+							<div data-cloud-sealed-banner="">
+								<Callout tone="neutral" title="Conversation sealed (read-only)">
+									<p className="text-[12px] text-muted">
+										This Cloud Conversation is irreversibly sealed for export.
+										{detail?.sealedEntryCount != null && ` ${detail.sealedEntryCount} entries`}
+										{detail?.sealedInboxCount ? ` + ${detail.sealedInboxCount} queued` : ""}
+										{detail?.sealedSha256 ? ` · sha256 ${detail.sealedSha256.slice(0, 12)}…` : ""}
+										{hasVerifiedExport
+											? " · Export checksum verified (confirm backup saved when deleting)."
+											: " Export and verify NDJSON checksum before deleting."}
+									</p>
+								</Callout>
+							</div>
+						)}
+						{isSealPending && (
+							<div data-cloud-seal-pending-banner="">
+								<Callout tone="yellow" title="Sealing confirmation in progress (read-only)">
+									<p className="text-[12px] text-muted">
+										This Cloud Conversation is finalizing its seal manifest. New messages, edits, and deletion are paused until sealing
+										completes or reconciles.
+									</p>
+								</Callout>
+							</div>
+						)}
+						{!isSealed && !isSealPending && isDrainMode && (
+							<div data-cloud-drain-banner="">
+								<Callout tone="yellow" title="Cloud Conversations in drain mode (read-only)">
+									<p className="text-[12px] text-muted">
+										New messages are paused while this server drains Cloud Conversations.
+										{isPausedExec ? " Execution is paused." : ""} You can inspect transcripts, seal, and export verified NDJSON before
+										deleting.
+									</p>
+								</Callout>
+							</div>
+						)}
+						{!isSealed && !isSealPending && !isDrainMode && isPausedExec && (
+							<div data-cloud-paused-banner="">
+								<Callout tone="yellow" title="Cloud execution paused">
+									<p className="text-[12px] text-muted">
+										Cloud execution is temporarily paused by the server administrator. You can inspect transcripts and export NDJSON.
+									</p>
+								</Callout>
+							</div>
+						)}
+						{!isSealed && !isSealPending && !isDrainMode && !isPausedExec && !acceptsNew && (
+							<div data-cloud-frozen-banner="">
+								<Callout tone="yellow" title="New cloud messages paused">
+									<p className="text-[12px] text-muted">
+										This server is not accepting new Cloud Conversations or messages right now. You can inspect transcripts and export
+										NDJSON.
+									</p>
+								</Callout>
+							</div>
+						)}
+						{detail?.archiveState === "desynced" && !isSealed && (
+							<div data-cloud-desync-banner="">
+								<Callout tone="yellow" title="Archive mirror needs repair">
+									<div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+										<span>
+											Your live conversation is intact, but its Archive session mirror drifted. Run Archive Repair to start a clean replay.
+										</span>
+										<Button
+											type="button"
+											size="sm"
+											variant="outline"
+											disabled={ctrl.repairing}
+											onClick={() => void ctrl.repairArchive(detail.id)}
+											data-cloud-archive-repair=""
+										>
+											<RefreshCw size={12} {...ICON} className={ctrl.repairing ? "animate-spin" : undefined} />
+											<span>{ctrl.repairing ? "Repairing…" : "Repair archive"}</span>
+										</Button>
+									</div>
+								</Callout>
+							</div>
+						)}
+						{activeExportNotice && (
+							<div data-cloud-export-notice="" data-cloud-export-verified={activeExportNotice.verified ? "true" : "false"}>
+								<Callout
+									tone={activeExportNotice.incomplete ? "yellow" : !activeExportNotice.verified ? "red" : "neutral"}
+									title={
+										activeExportNotice.incomplete
+											? "Incomplete export (rescue mode)"
 											: !activeExportNotice.verified
-												? activeExportNotice.verificationError ??
-													"Export checksum verification failed. Sealed deletion remains blocked."
-												: `Export checksum verified for ${activeExportNotice.count ?? 0} records${activeExportNotice.sha256 ? ` · sha256 ${activeExportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
-									</span>
-									<button
-										type="button"
-										onClick={ctrl.clearExportNotice}
-										aria-label="Dismiss export notice"
-										className="rounded-[4px] p-1 text-subtle hover:bg-hover hover:text-ink"
-									>
-										<X size={12} {...ICON} />
-									</button>
-								</div>
-							</Callout>
-						</div>
-					)}
+												? "Export verification failed"
+												: "Exported & verified NDJSON"
+									}
+								>
+									<div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+										<span>
+											{activeExportNotice.incomplete
+												? (activeExportNotice.verificationError ??
+													"Server flagged X-Pika-Export-Incomplete. Sealed deletion remains blocked until a complete export is verified.")
+												: !activeExportNotice.verified
+													? (activeExportNotice.verificationError ??
+														"Export checksum verification failed. Sealed deletion remains blocked.")
+													: `Export checksum verified for ${activeExportNotice.count ?? 0} records${activeExportNotice.sha256 ? ` · sha256 ${activeExportNotice.sha256.slice(0, 12)}…` : ""}. Confirm the file saved locally before deleting.`}
+										</span>
+										<button
+											type="button"
+											onClick={ctrl.clearExportNotice}
+											aria-label="Dismiss export notice"
+											className="rounded-[4px] p-1 text-subtle hover:bg-hover hover:text-ink"
+										>
+											<X size={12} {...ICON} />
+										</button>
+									</div>
+								</Callout>
+							</div>
+						)}
 					</div>
 				</div>
 			)}
@@ -1334,7 +1310,8 @@ export function CloudConversationCanvas({
 							<KubaiConversationHero size={48} className="mb-3" />
 							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a cloud conversation</h2>
 							<p className="mt-1.5 max-w-[440px] text-[13px] leading-[1.55] text-muted">
-								Durable server-hosted chat — works without any local node connected. Pick a model and toggle Memory, Web, or MCP tools below.
+								Durable server-hosted chat — works without any local node connected. Pick a model and toggle Memory, Web, or MCP tools
+								below.
 							</p>
 							{!ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
 								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
@@ -1352,7 +1329,11 @@ export function CloudConversationCanvas({
 							</Button>
 						</div>
 					) : detailLoading ? (
-						<div className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle" role="status" data-cloud-loading-detail="">
+						<div
+							className="flex items-center justify-center gap-2 py-12 text-[13px] text-subtle"
+							role="status"
+							data-cloud-loading-detail=""
+						>
 							<WorkingRing size={12} />
 							<span>Loading conversation…</span>
 						</div>
@@ -1401,7 +1382,11 @@ export function CloudConversationCanvas({
 							)}
 
 							{detail?.lastError && (
-								<div role="alert" data-cloud-last-error="" className="rounded-[8px] border border-red/25 bg-red-soft px-3.5 py-2.5 text-[12px] text-red">
+								<div
+									role="alert"
+									data-cloud-last-error=""
+									className="rounded-[8px] border border-red/25 bg-red-soft px-3.5 py-2.5 text-[12px] text-red"
+								>
 									<div className="flex items-center justify-between gap-2">
 										<span className="flex items-center gap-1.5 font-medium">
 											<AlertTriangle size={13} {...ICON} />
@@ -1539,11 +1524,7 @@ export function CloudConversationCanvas({
 												data-cloud-image-chip={idx}
 												className="inline-flex items-center gap-2 rounded-[6px] border border-line bg-soft py-1 pr-1.5 pl-1.5 text-[12px]"
 											>
-												<img
-													src={`data:${img.mimeType};base64,${img.data}`}
-													alt={img.name}
-													className="size-7 rounded-[4px] object-cover"
-												/>
+												<img src={`data:${img.mimeType};base64,${img.data}`} alt={img.name} className="size-7 rounded-[4px] object-cover" />
 												<div className="min-w-0 max-w-[140px]">
 													<div className="truncate font-medium text-ink">{img.name}</div>
 													<div className="text-[11px] text-subtle tnum">
@@ -1569,10 +1550,7 @@ export function CloudConversationCanvas({
 										))}
 										<span
 											data-cloud-wire-budget=""
-											className={cx(
-												"ml-auto font-mono text-[11px] tnum",
-												wireBudget.exceeds ? "font-medium text-red" : "text-subtle",
-											)}
+											className={cx("ml-auto font-mono text-[11px] tnum", wireBudget.exceeds ? "font-medium text-red" : "text-subtle")}
 										>
 											{formatCloudKiB(wireBudget.wireBytes)} / {formatCloudKiB(wireBudget.limitBytes)}
 											{wireBudget.queued ? " queued" : ""}
@@ -1670,9 +1648,7 @@ export function CloudConversationCanvas({
 												{...(activeProvider ? { provider: activeProvider } : {})}
 												{...(activeModelId ? { modelId: activeModelId } : {})}
 												thinking={activeThinking}
-												{...(supportsServiceTier
-													? { serviceTier: activeServiceTier, onChangeServiceTier: handleServiceTierChange }
-													: {})}
+												{...(supportsServiceTier ? { serviceTier: activeServiceTier, onChangeServiceTier: handleServiceTierChange } : {})}
 												open={modelPickerOpen}
 												onOpenChange={setModelPickerOpen}
 												renderTrigger={false}
@@ -1683,11 +1659,7 @@ export function CloudConversationCanvas({
 										</div>
 
 										{/* Thinking level (off | minimal | low | medium | high | xhigh | max) */}
-										<ThinkingEffortPicker
-											value={activeThinking}
-											onChange={handleThinkingChange}
-											includeMax
-										/>
+										<ThinkingEffortPicker value={activeThinking} onChange={handleThinkingChange} includeMax />
 
 										{/* Service tier (standard | fast | flex) — OpenAI-family protocols only */}
 										{supportsServiceTier && (
@@ -1704,11 +1676,7 @@ export function CloudConversationCanvas({
 												</DropdownMenuTrigger>
 												<DropdownMenuContent side="top" align="start" sideOffset={6} className="min-w-[164px]">
 													{SERVICE_TIERS.map((tier) => (
-														<DropdownMenuItem
-															key={tier}
-															onClick={() => handleServiceTierChange(tier)}
-															data-cloud-tier-option={tier}
-														>
+														<DropdownMenuItem key={tier} onClick={() => handleServiceTierChange(tier)} data-cloud-tier-option={tier}>
 															<DropdownMenuIcon>
 																{tier === activeServiceTier ? <Check size={12} {...ICON} /> : <ServiceTierIcon tier={tier} size={12} />}
 															</DropdownMenuIcon>
@@ -1761,11 +1729,7 @@ export function CloudConversationCanvas({
 																: "text-subtle hover:bg-hover hover:text-ink",
 														)}
 													>
-														{lockedOut ? (
-															<Lock size={11} {...ICON} />
-														) : (
-															<item.Icon size={12} {...ICON} />
-														)}
+														{lockedOut ? <Lock size={11} {...ICON} /> : <item.Icon size={12} {...ICON} />}
 														<span>{item.label}</span>
 													</button>
 												);
@@ -1863,7 +1827,8 @@ export function CloudConversationCanvas({
 					onCancel={() => setConfirmSeal(false)}
 				>
 					<p className="text-[13px] text-muted">
-						Sealing makes this conversation permanently read-only so you can export a checksummed NDJSON archive (including any queued messages). This cannot be undone.
+						Sealing makes this conversation permanently read-only so you can export a checksummed NDJSON archive (including any queued
+						messages). This cannot be undone.
 					</p>
 				</ConfirmDialog>
 			)}
@@ -1884,7 +1849,8 @@ export function CloudConversationCanvas({
 				>
 					<p className="text-[13px] text-muted" data-cloud-confirm-external-tools="">
 						Enabling {confirmExternalTool.tool === "web" ? "Web" : "MCP"} immediately and irreversibly locks this conversation to{" "}
-						<strong className="font-medium text-ink">External Tools</strong> and permanently disables Private Memory, even if you turn it off later.
+						<strong className="font-medium text-ink">External Tools</strong> and permanently disables Private Memory, even if you turn it
+						off later.
 					</p>
 				</ConfirmDialog>
 			)}

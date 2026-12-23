@@ -1633,6 +1633,10 @@ mod entrypoints {
                 ApiError::new(409, "conversation_sealed").with_message(message),
                 req_id,
             ),
+            Ok(CommitBatchRpcResp::ConversationSealPending { message }) => api_err_response(
+                ApiError::new(409, "conversation_seal_pending").with_message(message),
+                req_id,
+            ),
             Ok(CommitBatchRpcResp::Forbidden { message }) => api_err_response(
                 ApiError::new(403, "forbidden").with_message(message),
                 req_id,
