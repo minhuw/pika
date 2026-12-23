@@ -818,19 +818,19 @@ describe.skipIf(!HAS_V041_COMMIT || process.platform === "win32")(
 					afterCrashClient.close();
 				}
 
-				// 2. Live enabled-candidate daemon reporting mismatched buildNumber (7 != 99) -> killed, rolled back, v0.4.1 restarted!
+				// 2. Live enabled-candidate daemon reporting mismatched buildNumber (8 != 99) -> killed, rolled back, v0.4.1 restarted!
 				await expect(
 					runSupervisedActivation({
 						home,
 						targetDir: mismatchDir,
-						targetVersion: "0.6.0",
+						targetVersion: "0.7.0",
 						targetBuildNumber: 99,
 						disableServiceIntegration: true,
 						readyTimeoutMs: 8_000,
 						restoreTimeoutMs: 10_000,
 						log: () => {},
 					}),
-				).rejects.toThrow(/expected exact v0\.6\.0 build 99/i);
+				).rejects.toThrow(/expected exact v0\.7\.0 build 99/i);
 
 				const restoredPid2 = readPidFileSafe(p.pid);
 				if (restoredPid2) perTestPids.add(restoredPid2);
