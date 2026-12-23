@@ -167,6 +167,7 @@ export interface ProviderRuntimeDeps {
 	resolveCredential: (providerId: string, signal?: AbortSignal) => Promise<ResolvedProviderCredential>;
 	onControlPlaneUnavailable: (reason: string) => Promise<void>;
 	onBudgetYield?: (wakeAtMs: number) => Promise<void>;
+	shouldAbortCompactionPlacement?: () => Promise<boolean>;
 	getActiveMessages?: () => Promise<readonly Message[]>;
 	getThinkingLevel?: () => string | null;
 	getSessionId?: () => string | null;
@@ -375,8 +376,21 @@ function wrapApiWithRuntimeControls(
 								: impl.stream(model, context, runtimeOptions);
 						})();
 
+				let compactionPlacementBlocked = false;
 				for await (const ev of inner) {
 					if (isCompactionReq && ev.type === "done") {
+						if (deps.shouldAbortCompactionPlacement && (await deps.shouldAbortCompactionPlacement())) {
+							compactionPlacementBlocked = true;
+							const abortMsg: AssistantMessage = {
+								...ev.message,
+								content: [],
+								stopReason: "aborted",
+								errorMessage: "compaction_placement_blocked",
+							};
+							outerStream.push({ type: "error", reason: "aborted", error: abortMsg });
+							outerStream.end(abortMsg);
+							return;
+						}
 						const clamped = clampAssistantCompactionMessage(ev.message, MAX_COMPACTION_SUMMARY_BYTES);
 						outerStream.push({ ...ev, message: clamped });
 					} else {
@@ -384,6 +398,22 @@ function wrapApiWithRuntimeControls(
 					}
 				}
 				const rawFinal = await inner.result();
+				if (
+					isCompactionReq &&
+					!compactionPlacementBlocked &&
+					deps.shouldAbortCompactionPlacement &&
+					(await deps.shouldAbortCompactionPlacement())
+				) {
+					const abortMsg: AssistantMessage = {
+						...rawFinal,
+						content: [],
+						stopReason: "aborted",
+						errorMessage: "compaction_placement_blocked",
+					};
+					outerStream.push({ type: "error", reason: "aborted", error: abortMsg });
+					outerStream.end(abortMsg);
+					return;
+				}
 				const finalMessage = isCompactionReq
 					? clampAssistantCompactionMessage(rawFinal, MAX_COMPACTION_SUMMARY_BYTES)
 					: rawFinal;

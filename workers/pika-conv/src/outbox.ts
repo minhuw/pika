@@ -197,31 +197,43 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 			return { progressed };
 		}
 
-		// Metadata-first prefix selection (`SELECT outbox_seq, byte_offset, wire_bytes ... LIMIT 64`)
+		// Metadata-first prefix selection (`LIMIT maxLines + 1` to validate immediate neighbor offset
+		// contiguity even when `maxLines === 1`, while capping the batch to `maxLines`; Astra P2-05).
 		const maxLines = Math.max(1, Math.min(DEFAULT_MAX_BATCH_LINES, meta.current_max_batch_lines || DEFAULT_MAX_BATCH_LINES));
-		const metaRows = await cb.db.all<OutboxMetaRow>(
+		const probeMetaRows = await cb.db.all<OutboxMetaRow>(
 			`SELECT outbox_seq, byte_offset, wire_bytes FROM host_archive_outbox ORDER BY outbox_seq ASC LIMIT ?`,
-			maxLines,
+			maxLines + 1,
 		);
-		if (metaRows.length === 0) {
+		if (probeMetaRows.length === 0) {
 			return { progressed };
 		}
 
-		// Verify algebraic contiguity before sending
-		if (metaRows[0]!.byte_offset !== wm.acked_offset) {
-			await cb.db.transaction(async (tx) => {
-				await tx.run(
-					`UPDATE host_meta
-					 SET archive_state = 'desynced',
-					     meta_dirty = 1,
-					     meta_dirty_gen = meta_dirty_gen + 1,
-					     last_error = ?
-					 WHERE singleton = 1`,
-					`outbox_offset_mismatch:${metaRows[0]!.byte_offset}!=${wm.acked_offset}`,
-				);
-			});
-			return { progressed };
+		// Verify strict algebraic offset contiguity across EVERY probed row before sending (Astra P2-05):
+		// `row[0].byte_offset === wm.acked_offset`, `wire_bytes > 0`, and `row[i].byte_offset + row[i].wire_bytes === row[i+1].byte_offset`!
+		let expectedOffset = wm.acked_offset;
+		for (const row of probeMetaRows) {
+			if (
+				!Number.isSafeInteger(row.byte_offset) ||
+				!Number.isSafeInteger(row.wire_bytes) ||
+				row.wire_bytes <= 0 ||
+				row.byte_offset !== expectedOffset
+			) {
+				await cb.db.transaction(async (tx) => {
+					await tx.run(
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
+						`outbox_offset_mismatch:seq_${row.outbox_seq}:${row.byte_offset}!=${expectedOffset}`,
+					);
+				});
+				return { progressed };
+			}
+			expectedOffset += row.wire_bytes;
 		}
+		const metaRows = probeMetaRows.slice(0, maxLines);
 
 		// Select prefix fitting `sum(wire_bytes) <= 1 MiB` (always at least 1 row)
 		const chosenMeta: OutboxMetaRow[] = [];
@@ -585,15 +597,80 @@ export async function flushArchiveOutbox(cb: OutboxFlushCallbacks): Promise<Outb
 				}
 
 				const newAcked = Math.min(serverLen, batchEndOff);
-				// Strictly delete rows where END offset (`byte_offset + wire_bytes`) <= `newAcked`!
-				await tx.run(
-					`DELETE FROM host_staged_refs WHERE outbox_seq IN (SELECT outbox_seq FROM host_archive_outbox WHERE byte_offset + wire_bytes <= ?)`,
-					newAcked,
+				// Re-verify contiguous offset chain inside the ACK tx and collect ONLY exact verified
+				// `outbox_seq` rows up to `newAcked` — NEVER delete by `byte_offset + wire_bytes <= ?`
+				// so corrupted duplicate offsets (e.g. `[0, 0, 16]`) cannot delete extra rows (Astra P2-05)!
+				const lastBatchSeq = batchRows.at(-1)!.outbox_seq;
+				const txHeadRows = await tx.all<OutboxMetaRow>(
+					`SELECT outbox_seq, byte_offset, wire_bytes
+					 FROM host_archive_outbox
+					 WHERE outbox_seq <= ?
+					 ORDER BY outbox_seq ASC`,
+					lastBatchSeq,
 				);
-				await tx.run(
-					`DELETE FROM host_archive_outbox WHERE byte_offset + wire_bytes <= ?`,
-					newAcked,
-				);
+				const verifiedAckSeqs: number[] = [];
+				let chainCursor = curWm.acked_offset;
+				let chainCorruptReason: string | null = null;
+				for (const row of txHeadRows) {
+					if (
+						!Number.isSafeInteger(row.byte_offset) ||
+						!Number.isSafeInteger(row.wire_bytes) ||
+						row.wire_bytes <= 0 ||
+						row.byte_offset !== chainCursor
+					) {
+						chainCorruptReason = `outbox_ack_chain_corrupt:seq_${row.outbox_seq}:${row.byte_offset}!=${chainCursor}`;
+						break;
+					}
+					const rowEnd = row.byte_offset + row.wire_bytes;
+					chainCursor = rowEnd;
+					if (rowEnd <= newAcked) {
+						verifiedAckSeqs.push(row.outbox_seq);
+					}
+					if (rowEnd >= newAcked) {
+						break;
+					}
+				}
+				if (!chainCorruptReason && (verifiedAckSeqs.length === 0 || chainCursor !== newAcked)) {
+					chainCorruptReason = `outbox_ack_boundary_mismatch:${chainCursor}!=${newAcked}`;
+				}
+				if (!chainCorruptReason) {
+					const lastVerifiedSeq = verifiedAckSeqs.at(-1)!;
+					const nextAfterAck = await tx.get<OutboxMetaRow>(
+						`SELECT outbox_seq, byte_offset, wire_bytes
+						 FROM host_archive_outbox
+						 WHERE outbox_seq > ?
+						 ORDER BY outbox_seq ASC
+						 LIMIT 1`,
+						lastVerifiedSeq,
+					);
+					if (
+						nextAfterAck &&
+						(!Number.isSafeInteger(nextAfterAck.byte_offset) ||
+							!Number.isSafeInteger(nextAfterAck.wire_bytes) ||
+							nextAfterAck.wire_bytes <= 0 ||
+							nextAfterAck.byte_offset !== newAcked)
+					) {
+						chainCorruptReason = `outbox_next_offset_corrupt:seq_${nextAfterAck.outbox_seq}:${nextAfterAck.byte_offset}!=${newAcked}`;
+					}
+				}
+				if (chainCorruptReason) {
+					await tx.run(
+						`UPDATE host_meta
+						 SET archive_state = 'desynced',
+						     meta_dirty = 1,
+						     meta_dirty_gen = meta_dirty_gen + 1,
+						     last_error = ?
+						 WHERE singleton = 1`,
+						chainCorruptReason.slice(0, 256),
+					);
+					return "desynced";
+				}
+
+				for (const seqChunk of chunkArray(verifiedAckSeqs, MAX_SQLITE_BIND_PARAMS)) {
+					const placeholders = seqChunk.map(() => "?").join(", ");
+					await tx.run(`DELETE FROM host_staged_refs WHERE outbox_seq IN (${placeholders})`, ...seqChunk);
+					await tx.run(`DELETE FROM host_archive_outbox WHERE outbox_seq IN (${placeholders})`, ...seqChunk);
+				}
 				const newOutboxBytes = Math.max(0, curWm.next_byte_offset - newAcked);
 				await tx.run(
 					`UPDATE host_archive_watermarks SET acked_offset = ?, outbox_bytes = ? WHERE singleton = 1`,

@@ -19,10 +19,16 @@ import {
 import { estimateActiveContextBytes } from "./admission.ts";
 import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import {
+	ControlPlaneConfigUnavailableError,
 	type ServiceBindingBudget,
 	ServiceBindingBudgetExhaustedError,
 } from "./limits.ts";
-import { clampTextForToolResultJson, MAGPIE_WEB_ALLOWED_TOOLS, StreamableHttpMcpClient } from "./mcp.ts";
+import {
+	clampTextForToolResultJson,
+	frameUntrustedExternalOutput,
+	MAGPIE_WEB_ALLOWED_TOOLS,
+	StreamableHttpMcpClient,
+} from "./mcp.ts";
 import {
 	type CloudConversationTools,
 	type CloudDataAccessMode,
@@ -375,6 +381,12 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 					// Clean budget yield via native ToolPark sleep — NEVER emit fake magpie_cloud_unconfigured!
 					return parkToolForBudgetYield(host, api);
 				}
+				if (err instanceof ControlPlaneConfigUnavailableError) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: `control_plane_config_unavailable: ${err.message}` }],
+					};
+				}
 				throw err;
 			}
 			if (!magpie) {
@@ -409,10 +421,137 @@ export function createMagpieWebSearchTool(host: CloudToolHost): ToolRegistration
 	});
 }
 
+export function createRemoteMcpListToolsTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "cloud_mcp_list_tools",
+		description:
+			"List owner-allowlisted remote Streamable HTTP MCP servers and their available tools (serverId, toolName, description, and inputSchema). Call this before cloud_mcp_call to discover valid serverId and toolName values.",
+		parameters: {
+			type: "object",
+			properties: {
+				serverId: {
+					type: "string",
+					description: "Optional allowlisted remote MCP server ID to filter discovery to one server.",
+				},
+			},
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			if (!host.getToolsConfig().mcp) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "Remote MCP tools are disabled for this conversation." }],
+				};
+			}
+			if (host.getDataAccessMode() === "private_memory") {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "memory_already_exposed: external MCP tools cannot run after private memory access." }],
+				};
+			}
+
+			await host.setDataAccessMode("external_tools");
+
+			let resolvedServers: CloudRemoteMcpConfig[];
+			try {
+				resolvedServers = await host.resolveRemoteMcpServers();
+			} catch (err) {
+				if (err instanceof ServiceBindingBudgetExhaustedError) {
+					return parkToolForBudgetYield(host, api);
+				}
+				if (err instanceof ControlPlaneConfigUnavailableError) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: `mcp_config_unavailable: ${err.message}` }],
+					};
+				}
+				throw err;
+			}
+
+			const servers = resolvedServers.slice(0, MAX_REMOTE_MCP_SERVERS);
+			const filterServerId =
+				typeof args.serverId === "string" && args.serverId.trim().length > 0 ? args.serverId.trim() : undefined;
+
+			const targets = filterServerId ? servers.filter((s) => s.id === filterServerId) : servers;
+			if (filterServerId && targets.length === 0) {
+				const availableIds = servers.map((s) => s.id);
+				return {
+					isError: true,
+					output: [
+						{
+							type: "text",
+							text: `Remote MCP server "${filterServerId}" is not in the owner allowlist. Available serverIds: ${availableIds.length > 0 ? availableIds.join(", ") : "(none configured)"}.`,
+						},
+					],
+				};
+			}
+
+			const discovered: Array<{
+				serverId: string;
+				name?: string;
+				tools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
+				error?: string;
+			}> = [];
+
+			for (const server of targets) {
+				if (Array.isArray(server.allowedTools) && server.allowedTools.length === 0) {
+					discovered.push({
+						serverId: server.id,
+						...(server.name ? { name: server.name } : {}),
+						tools: [],
+					});
+					continue;
+				}
+				try {
+					const client = new StreamableHttpMcpClient({
+						url: server.url,
+						apiKey: server.apiKey,
+						headers: server.headers,
+						allowedTools: server.allowedTools ? new Set(server.allowedTools) : undefined,
+						sourceLabel: `mcp:${server.id}`,
+						baseFetch: host.getBaseFetch?.(),
+					});
+					const listed = await client.listTools(context.abortSignal);
+					discovered.push({
+						serverId: server.id,
+						...(server.name ? { name: server.name } : {}),
+						tools: listed.map((t) => ({
+							name: t.name,
+							...(t.description !== undefined ? { description: t.description } : {}),
+							...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}),
+						})),
+					});
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					discovered.push({
+						serverId: server.id,
+						...(server.name ? { name: server.name } : {}),
+						tools: [],
+						error: message.slice(0, 512),
+					});
+				}
+			}
+
+			const framed = frameUntrustedExternalOutput(
+				"mcp:list_tools",
+				JSON.stringify({ servers: discovered }),
+				MAX_TOOL_OUTPUT_BYTES,
+			);
+			return {
+				output: [{ type: "text", text: framed }],
+			};
+		},
+	});
+}
+
 export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, any, any> {
 	return defineTool({
 		name: "cloud_mcp_call",
-		description: "Call an owner-allowlisted Stage 4 remote Streamable HTTP MCP server tool.",
+		description:
+			"Call an owner-allowlisted Stage 4 remote Streamable HTTP MCP server tool. Call cloud_mcp_list_tools first to discover configured serverId values, available toolName values, and their input schemas.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -450,6 +589,12 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 					// Clean budget yield via native ToolPark sleep BEFORE external side effects!
 					return parkToolForBudgetYield(host, api);
 				}
+				if (err instanceof ControlPlaneConfigUnavailableError) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: `mcp_config_unavailable: ${err.message}` }],
+					};
+				}
 				throw err;
 			}
 			const servers = resolvedServers.slice(0, MAX_REMOTE_MCP_SERVERS);
@@ -462,9 +607,15 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 
 			const server = servers.find((s) => s.id === serverId);
 			if (!server) {
+				const availableIds = servers.map((s) => s.id);
 				return {
 					isError: true,
-					output: [{ type: "text", text: `Remote MCP server "${serverId}" is not in the owner allowlist.` }],
+					output: [
+						{
+							type: "text",
+							text: `Remote MCP server "${serverId}" is not in the owner allowlist. Available serverIds: ${availableIds.length > 0 ? availableIds.join(", ") : "(none configured)"}. Call cloud_mcp_list_tools to discover configured servers and tools.`,
+						},
+					],
 				};
 			}
 
@@ -497,7 +648,7 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
  * Builds the Pika Cloud Conversation Pi Durable extension:
  * - Static `pika_cloud` system prompt section + fixed pinned `language` section (preserving prompt prefix caches!)
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
- * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_call`)
+ * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`)
  */
 export function createPikaCloudExtension(host: CloudToolHost): Extension {
 	return defineExtension({
@@ -506,6 +657,7 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 			createCloudMemoryReadTool(host),
 			createCloudMemorySaveTool(host),
 			createMagpieWebSearchTool(host),
+			createRemoteMcpListToolsTool(host),
 			createRemoteMcpTool(host),
 		],
 		tasks: [BudgetYieldTask],
@@ -566,11 +718,15 @@ export function createPikaCloudExtension(host: CloudToolHost): Extension {
 					if (hasPendingSummaryInInbox) {
 						return { kind: "decline" };
 					}
-					// For non-blocking compactions while busy, ensure unified inbox capacity (`<= 8` items,
-					// `<= 1 MiB` total including `64 KiB` reserved summary headroom) before summarizing!
+					// For non-blocking compactions, verify BOTH failed-run preserved input safety (never let an
+					// idle compaction write silently drain preserved user inputs and start a run!) AND unified
+					// inbox capacity (`<= 8` items, `<= 1 MiB` total including `64 KiB` summary headroom; Astra P1-02)!
 					const selfCompaction = activeCompactions.find((c) => c.taskId === api.taskId);
 					const isBlocking = selfCompaction?.blocking === true;
-					if (!isBlocking && live?.run !== undefined && inbox) {
+					if (!isBlocking && inbox) {
+						if (live?.run === undefined && inbox.items.some((i) => i.mode !== "write")) {
+							return { kind: "decline" };
+						}
 						const currentTotalBytes = utf8ByteLength(JSON.stringify(inbox.items));
 						if (
 							inbox.items.length >= MAX_INBOX_ITEMS ||
@@ -598,7 +754,7 @@ export function computeEnabledCloudToolNames(
 		names.push("mcp__magpie_web_search__web_search");
 	}
 	if (tools.mcp && dataAccessMode !== "private_memory") {
-		names.push("cloud_mcp_call");
+		names.push("cloud_mcp_list_tools", "cloud_mcp_call");
 	}
 	return names;
 }

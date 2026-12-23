@@ -468,7 +468,8 @@ export class StreamableHttpMcpClient {
 		signal?: AbortSignal,
 	): Promise<{ text: string; isError: boolean; availableTools: McpToolDefinition[] }> {
 		if (this.#allowedTools && !this.#allowedTools.has(toolName)) {
-			throw new Error(`MCP tool "${toolName}" is not in the allowlist`);
+			const allowedList = [...this.#allowedTools].join(", ") || "(none)";
+			throw new Error(`MCP tool "${toolName}" is not in the allowlist (allowed tools: ${allowedList})`);
 		}
 
 		const budget = new McpOperationBudget({
@@ -482,7 +483,10 @@ export class StreamableHttpMcpClient {
 			await this.#initialize(budget);
 			const availableTools = await this.#listToolsInternal(budget);
 			if (!availableTools.some((t) => t.name === toolName)) {
-				throw new Error(`MCP server does not expose allowed tool "${toolName}"`);
+				const availableNames = availableTools.map((t) => t.name).join(", ") || "(none)";
+				throw new Error(
+					`MCP server does not expose allowed tool "${toolName}" (available tools: ${availableNames})`,
+				);
 			}
 
 			const callResult = (await this.#sendRpc(budget, "tools/call", {

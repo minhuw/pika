@@ -9,6 +9,8 @@ import {
 	type AdmissionEntry,
 	EXPORT_PAGE_MAX_BYTES,
 	MAX_SQLITE_BIND_PARAMS,
+	RESCUE_INBOX_DELTA_PAGE_MAX_BYTES,
+	RESCUE_INBOX_DELTA_PAGE_ROWS,
 } from "./types.ts";
 
 const textEncoder = new TextEncoder();
@@ -254,13 +256,21 @@ export async function checkPiSchemaVersionReadOnly(db: SqliteReader): Promise<nu
 	return version;
 }
 
+export interface RescueReadInboxOptions {
+	pageBudgetBytes?: number;
+	maxRowsPerPage?: number;
+}
+
 /**
  * Version-pinned zero-migration read-only `pi_document_revisions` base+delta rescue reader
- * for `pi.inbox` (RFC-010 §4.2.5). Works even when `SQLITE_FULL` prevents opening `Harness`.
+ * for `pi.inbox` (RFC-010 §4.2.5). Works even when `SQLITE_FULL` prevents opening `Harness`,
+ * paginating delta revisions by sequence + cumulative byte budget so long-lived non-empty
+ * inboxes never load unbounded delta history into isolate memory in a single query (Astra P2-03).
  */
 export async function rescueReadInbox(
 	db: SqliteReader,
 	conversationId: number = Number(ROOT_CONVERSATION_ID),
+	opts?: RescueReadInboxOptions,
 ): Promise<RescueInboxResult> {
 	const schemaVersion = await checkPiSchemaVersionReadOnly(db);
 	if (schemaVersion === 0) {
@@ -313,31 +323,72 @@ export async function rescueReadInbox(
 		return { items: [], incomplete: true, reason: "pi_inbox_corrupt_base_json" };
 	}
 
-	const deltas = await db.all<{ seq: number; kind: string; version: number; content: string }>(
-		`SELECT seq, kind, version, content FROM pi_document_revisions
-		 WHERE document_id = ? AND seq > ?
-		 ORDER BY seq ASC`,
-		docRow.id,
-		base.seq,
+	const pageBudgetBytes = Math.max(1024, opts?.pageBudgetBytes ?? RESCUE_INBOX_DELTA_PAGE_MAX_BYTES);
+	const maxRowsPerPage = Math.max(
+		1,
+		Math.min(MAX_SQLITE_BIND_PARAMS - 1, opts?.maxRowsPerPage ?? RESCUE_INBOX_DELTA_PAGE_ROWS),
 	);
+	let afterSeq = Number(base.seq);
 
-	for (const rev of deltas) {
-		if (rev.kind !== "delta" || rev.version !== base.version) {
-			return {
-				items: [],
-				incomplete: true,
-				reason: `pi_inbox_revision_boundary_mismatch_seq_${rev.seq}`,
-			};
+	for (;;) {
+		const metaRows = await db.all<{ seq: number; byte_len: number }>(
+			`SELECT seq, length(CAST(content AS BLOB)) AS byte_len
+			 FROM pi_document_revisions
+			 WHERE document_id = ? AND seq > ?
+			 ORDER BY seq ASC
+			 LIMIT ?`,
+			docRow.id,
+			afterSeq,
+			maxRowsPerPage,
+		);
+		if (metaRows.length === 0) break;
+
+		const selectedSeqs: number[] = [];
+		let accBytes = 0;
+		for (const row of metaRows) {
+			const len = Math.max(0, Number(row.byte_len) || 0);
+			if (selectedSeqs.length > 0 && accBytes + len > pageBudgetBytes) {
+				break;
+			}
+			selectedSeqs.push(Number(row.seq));
+			accBytes += len;
 		}
-		try {
-			const ops = JSON.parse(rev.content) as Op[];
-			value = apply(value, ops);
-		} catch {
-			return {
-				items: [],
-				incomplete: true,
-				reason: `pi_inbox_delta_apply_failed_seq_${rev.seq}`,
-			};
+		if (selectedSeqs.length === 0) break;
+
+		const deltas: Array<{ seq: number; kind: string; version: number; content: string }> = [];
+		for (const seqChunk of chunkArray(selectedSeqs, MAX_SQLITE_BIND_PARAMS - 1)) {
+			const placeholders = seqChunk.map(() => "?").join(", ");
+			const part = await db.all<{ seq: number; kind: string; version: number; content: string }>(
+				`SELECT seq, kind, version, content
+				 FROM pi_document_revisions
+				 WHERE document_id = ? AND seq IN (${placeholders})
+				 ORDER BY seq ASC`,
+				docRow.id,
+				...seqChunk,
+			);
+			deltas.push(...part);
+		}
+		if (deltas.length === 0) break;
+
+		for (const rev of deltas) {
+			if (rev.kind !== "delta" || rev.version !== base.version) {
+				return {
+					items: [],
+					incomplete: true,
+					reason: `pi_inbox_revision_boundary_mismatch_seq_${rev.seq}`,
+				};
+			}
+			try {
+				const ops = JSON.parse(rev.content) as Op[];
+				value = apply(value, ops);
+			} catch {
+				return {
+					items: [],
+					incomplete: true,
+					reason: `pi_inbox_delta_apply_failed_seq_${rev.seq}`,
+				};
+			}
+			afterSeq = Number(rev.seq);
 		}
 	}
 

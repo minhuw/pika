@@ -110,14 +110,30 @@ export function normalizeAgentLanguage(value: unknown): string | undefined {
 
 const REQUEST_ID_RE = /^[\x21-\x7E]{1,128}$/;
 
+export const RESERVED_REQUEST_ID_PREFIXES = [
+	"resume:",
+	"compaction:",
+	"lang-sync:",
+	"pika-internal:",
+] as const;
+
 export function validateRequestId(raw: unknown): { ok: true; value: string } | { ok: false; message: string } {
 	if (typeof raw !== "string" || !REQUEST_ID_RE.test(raw)) {
 		return { ok: false, message: "requestId must be 1..128 printable ASCII characters with no whitespace" };
 	}
-	if (raw.startsWith("resume:") || raw.startsWith("compaction:")) {
+	if (RESERVED_REQUEST_ID_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
 		return { ok: false, message: "requestId uses a reserved prefix" };
 	}
 	return { ok: true, value: raw };
+}
+
+export class ControlPlaneConfigUnavailableError extends Error {
+	readonly code = "control_plane_config_unavailable";
+
+	constructor(message = "Control-plane configuration refresh failed or conversation is paused") {
+		super(message);
+		this.name = "ControlPlaneConfigUnavailableError";
+	}
 }
 
 export class ServiceBindingBudgetExhaustedError extends Error {

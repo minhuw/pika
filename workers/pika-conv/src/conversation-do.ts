@@ -20,10 +20,13 @@ import {
 	AdmissionError,
 	admitMessageAtomically,
 	admitPauseRecoveryContinue,
-	assertFitsContextWindow,
+	assertFitsContextWindowTokens,
 	availableContextTokens,
+	computeByteAwareKeepRecentTokens,
 	estimateActiveContextBytes,
-	estimatePromptTokens,
+	estimateActiveContextTokens,
+	estimatePendingInboxContextBytes,
+	hasCompactableCut,
 	normalizePostMessageBody,
 	PikaAdmissionDoc,
 } from "./admission.ts";
@@ -35,6 +38,7 @@ import {
 	utf8ByteLength,
 } from "./auth.ts";
 import {
+	ControlPlaneConfigUnavailableError,
 	errorResponse,
 	isolateSemaphore,
 	jsonResponse,
@@ -78,17 +82,18 @@ import {
 } from "./tools.ts";
 import {
 	type ArchiveRepairBody,
+	BYTE_COMPACTION_TRIGGER_BYTES,
 	type CloudConversationTools,
 	type CloudDataAccessMode,
 	type CloudDirectProviderConfig,
 	type CloudModelDescriptor,
-	type CloudRemoteMcpConfig,
 	type CloudServiceTier,
 	type CloudStatus,
 	type CloudThinkingLevel,
 	type CommandBody,
 	CONFIG_CACHE_TTL_MS,
 	type ConfigSyncBody,
+	DEFAULT_COMPACTION_KEEP_RECENT_TOKENS,
 	DEFAULT_MAX_BATCH_LINES,
 	DEFAULT_MAX_DB_BYTES,
 	DEFAULT_MAX_TURNS,
@@ -151,7 +156,6 @@ const HOST_SCHEMA_STATEMENTS = [
 		applied_config_revision INTEGER NOT NULL DEFAULT 1,
 		rejected_config_revision INTEGER,
 		config_sync_pending INTEGER NOT NULL DEFAULT 0 CHECK (config_sync_pending IN (0, 1)),
-		repair_pending INTEGER NOT NULL DEFAULT 0 CHECK (repair_pending IN (0, 1)),
 		last_compaction_attempted_head INTEGER,
 		meta_seq INTEGER NOT NULL DEFAULT 0,
 		meta_dirty INTEGER NOT NULL DEFAULT 0 CHECK (meta_dirty IN (0, 1)),
@@ -354,7 +358,6 @@ export class ConversationDO extends DurableObject<Env> {
 	// Cached live metadata synced with SQLite (never persisted credentials!)
 	#metaCache: HostMetaRow | null = null;
 	#directProviders: CloudDirectProviderConfig[] = [];
-	#remoteMcpServers: CloudRemoteMcpConfig[] = [];
 	#configCache: {
 		config: EdgeConfigResponse;
 		fetchedAt: number;
@@ -362,6 +365,9 @@ export class ConversationDO extends DurableObject<Env> {
 		lifecycleGen: number;
 	} | null = null;
 	#configCacheTtlMs = CONFIG_CACHE_TTL_MS;
+	#dynamicKeepRecentTokens = DEFAULT_COMPACTION_KEEP_RECENT_TOKENS;
+	#proactiveCompactionEnabled = true;
+	#maxDbBytesForTest: number | null = null;
 
 	// Lifecycle, config, compaction, alarm, and background coordination
 	#purged = false;
@@ -413,6 +419,8 @@ export class ConversationDO extends DurableObject<Env> {
 		serviceBindingBudgetMaxTotal?: number;
 		serviceBindingBudgetMaxFlush?: number;
 		configCacheTtlMs?: number;
+		proactiveCompactionEnabled?: boolean;
+		maxDbBytes?: number | null;
 		onBeforeConfigureForTest?: (() => Promise<void> | void) | null;
 		onOpenAttemptForTest?: (() => Promise<void> | void) | null;
 		onAfterExportSnapshotForTest?: (() => Promise<void> | void) | null;
@@ -438,7 +446,13 @@ export class ConversationDO extends DurableObject<Env> {
 		}
 		if (opts.configCacheTtlMs !== undefined) {
 			this.#configCacheTtlMs = Math.max(0, opts.configCacheTtlMs);
-			this.#configCache = null;
+			this.#invalidateConfigCache();
+		}
+		if (opts.proactiveCompactionEnabled !== undefined) {
+			this.#proactiveCompactionEnabled = opts.proactiveCompactionEnabled;
+		}
+		if (opts.maxDbBytes !== undefined) {
+			this.#maxDbBytesForTest = opts.maxDbBytes;
 		}
 		if (opts.onBeforeConfigureForTest !== undefined) {
 			this.#onBeforeConfigureForTest = opts.onBeforeConfigureForTest ?? undefined;
@@ -499,6 +513,7 @@ export class ConversationDO extends DurableObject<Env> {
 	}
 
 	#maxDbBytes(): number {
+		if (this.#maxDbBytesForTest !== null) return this.#maxDbBytesForTest;
 		const raw = Number(this.env.PIKA_CONV_MAX_DB_BYTES);
 		return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MAX_DB_BYTES;
 	}
@@ -801,10 +816,10 @@ export class ConversationDO extends DurableObject<Env> {
 				}
 			}
 
-			// 6. t_control (ONLY when !sealed && (exec_paused || config_sync_pending || repair_pending))
+			// 6. t_control (ONLY when !sealed && (exec_paused || config_sync_pending))
 			if (
 				meta.sealed === 0 &&
-				(meta.exec_paused === 1 || meta.config_sync_pending === 1 || meta.repair_pending === 1)
+				(meta.exec_paused === 1 || meta.config_sync_pending === 1)
 			) {
 				if (meta.exec_paused === 1 || hmacMissing) {
 					// Never spin at 1 Hz while paused or HMAC secret missing: always require future exponential backoff (>= 5s)
@@ -927,14 +942,36 @@ export class ConversationDO extends DurableObject<Env> {
 					getServiceBindingBudget: () => this.#currentServiceBindingBudget(),
 					resolveMagpieCloud: async () => {
 						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
-						if (!cfg?.magpieCloud?.baseUrl || !cfg?.magpieCloud?.apiKey) return null;
+						if (cfg?.lifecycleState !== "active" || (cfg as { paused?: unknown }).paused === true) {
+							this.#invalidateConfigCache();
+							throw new ControlPlaneConfigUnavailableError(
+								"Control-plane configuration refresh failed or conversation is paused",
+							);
+						}
+						if (cfg.tools && cfg.tools.web === false) {
+							throw new ControlPlaneConfigUnavailableError(
+								"Magpie web search is disabled by current control-plane configuration",
+							);
+						}
+						if (!cfg.magpieCloud?.baseUrl || !cfg.magpieCloud?.apiKey) return null;
 						const originCheck = validateCloudHttpsOrigin(cfg.magpieCloud.baseUrl);
 						if (!originCheck.ok) return null;
 						return { baseUrl: originCheck.origin, apiKey: cfg.magpieCloud.apiKey };
 					},
 					resolveRemoteMcpServers: async () => {
 						const cfg = await this.#fetchFreshConfigForRuntime(undefined, true);
-						return cfg?.remoteMcpServers ?? this.#remoteMcpServers;
+						if (cfg?.lifecycleState !== "active" || (cfg as { paused?: unknown }).paused === true) {
+							this.#invalidateConfigCache();
+							throw new ControlPlaneConfigUnavailableError(
+								"Control-plane configuration refresh failed or conversation is paused; refusing external MCP execution",
+							);
+						}
+						if (cfg.tools && cfg.tools.mcp === false) {
+							throw new ControlPlaneConfigUnavailableError(
+								"Remote MCP tools are disabled by current control-plane configuration",
+							);
+						}
+						return Array.isArray(cfg.remoteMcpServers) ? cfg.remoteMcpServers : [];
 					},
 					onBudgetYield: async (wakeAtMs) => {
 						await this.#recordBudgetYield(wakeAtMs);
@@ -956,7 +993,7 @@ export class ConversationDO extends DurableObject<Env> {
 					models: () => this.#models!,
 					registry,
 					now: () => this.#now(),
-					settings: {
+					settings: () => ({
 						afterFailedRun: "keep",
 						followUpMode: "all",
 						steeringMode: "all",
@@ -966,8 +1003,9 @@ export class ConversationDO extends DurableObject<Env> {
 						compaction: {
 							enabled: true,
 							reserveTokens: 16_384,
+							keepRecentTokens: this.#dynamicKeepRecentTokens,
 						},
-					},
+					}),
 					onWake: (wake) => {
 						this.#piWake = wake;
 						if (!this.#purged && this.#lifecycleGen === gen) {
@@ -1100,6 +1138,18 @@ export class ConversationDO extends DurableObject<Env> {
 				});
 			}
 
+			// Crash-safe reconciliation (Opus P2-16): if a prior `/seal` attempt crashed after setting
+			// `PikaAdmissionDoc.sealed = true` but before committing `host_meta.sealed = 1`, reset it.
+			if (initialMeta.sealed === 0) {
+				const initAdm = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (initAdm?.sealed === true) {
+					await conv.commit(async (tx) => {
+						const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
+						adm.sealed = false;
+					}, BACKGROUND_CONTEXT);
+				}
+			}
+
 			this.#harness = harness;
 			this.#conversation = conv;
 			this.#sseHub ??= new CloudSseHub(
@@ -1143,6 +1193,7 @@ export class ConversationDO extends DurableObject<Env> {
 				resolveCredential: async (providerId, signal) => this.#resolveProviderCredential(providerId, signal),
 				onControlPlaneUnavailable: async (reason) => this.#recordControlPlanePause(reason),
 				onBudgetYield: async (wakeAtMs) => this.#recordBudgetYield(wakeAtMs),
+				shouldAbortCompactionPlacement: async () => this.#shouldAbortCompactionPlacement(),
 				getActiveMessages: async () => {
 					if (!this.#conversation) return [];
 					const view = await this.#conversation.context(BACKGROUND_CONTEXT);
@@ -1155,6 +1206,34 @@ export class ConversationDO extends DurableObject<Env> {
 			},
 			this.#directProviders,
 		);
+	}
+
+	async #shouldAbortCompactionPlacement(): Promise<boolean> {
+		if (this.#purged || !this.#harness) return true;
+		const live = await this.#harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const activeCompactions = live?.compactions ?? [];
+		const hasNonBlocking = activeCompactions.some((c) => !c.blocking);
+		const hasBlocking = activeCompactions.some((c) => c.blocking);
+		if (!hasNonBlocking || hasBlocking) {
+			return false;
+		}
+		const inbox = await this.#harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		if (!inbox) return false;
+		// Guard 1: Idle with preserved user inputs -> NEVER let async compaction write drain them & start a run!
+		if (live?.run === undefined && inbox.items.some((i) => i.mode !== "write")) {
+			return true;
+		}
+		// Guard 2: Busy with full inbox -> NEVER let async compaction exceed 8 items / 1 MiB total!
+		if (live?.run !== undefined) {
+			const currentTotalBytes = utf8ByteLength(JSON.stringify(inbox.items));
+			if (
+				inbox.items.length >= MAX_INBOX_ITEMS ||
+				currentTotalBytes + MAX_COMPACTION_SUMMARY_BYTES > MAX_TOTAL_INBOX_BYTES
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	async #latchDataAccessModeLocal(mode: CloudDataAccessMode): Promise<void> {
@@ -1174,11 +1253,25 @@ export class ConversationDO extends DurableObject<Env> {
 	// Edge Control-Plane Calls & Dynamic Credential Resolution
 
 	#getCachedConfig(budget: ServiceBindingBudget): EdgeConfigResponse | null {
+		if (this.#metaCache?.sealed === 1 || this.#metaCache?.exec_paused === 1) {
+			this.#invalidateConfigCache();
+			return null;
+		}
 		const cached = this.#configCache;
 		if (!cached) return null;
-		if (cached.budget !== budget || cached.lifecycleGen !== this.#lifecycleGen) return null;
-		if (cached.config.lifecycleState !== "active") return null;
+		if (cached.budget !== budget || cached.lifecycleGen !== this.#lifecycleGen) {
+			this.#invalidateConfigCache();
+			return null;
+		}
+		if (
+			cached.config.lifecycleState !== "active" ||
+			(cached.config as { paused?: unknown }).paused === true
+		) {
+			this.#invalidateConfigCache();
+			return null;
+		}
 		if (this.#configCacheTtlMs <= 0 || this.#now() - cached.fetchedAt >= this.#configCacheTtlMs) {
+			this.#invalidateConfigCache();
 			return null;
 		}
 		return cached.config;
@@ -1277,7 +1370,12 @@ export class ConversationDO extends DurableObject<Env> {
 			} catch {
 				// non-JSON response
 			}
-			if (resp.status === 200 && body && (body as unknown as EdgeConfigResponse).lifecycleState === "active") {
+			if (
+				resp.status === 200 &&
+				body &&
+				(body as unknown as EdgeConfigResponse).lifecycleState === "active" &&
+				(body as { paused?: unknown }).paused !== true
+			) {
 				this.#configCache = {
 					config: body as unknown as EdgeConfigResponse,
 					fetchedAt: this.#now(),
@@ -1299,11 +1397,15 @@ export class ConversationDO extends DurableObject<Env> {
 		throwOnBudgetExhausted = false,
 	): Promise<EdgeConfigResponse | null> {
 		const meta = await this.#readHostMeta();
-		if (!meta) return null;
+		if (!meta || meta.sealed === 1 || meta.exec_paused === 1) {
+			this.#invalidateConfigCache();
+			return null;
+		}
 		const res = await this.#callEdgeConfig(meta, this.#currentServiceBindingBudget(), signal, {
 			throwOnBudgetExhausted,
 		});
 		if (res.status === 410 && res.body) {
+			this.#invalidateConfigCache();
 			if (
 				res.body.conversationId === meta.conversation_id &&
 				res.body.initNonce === meta.init_nonce
@@ -1313,15 +1415,15 @@ export class ConversationDO extends DurableObject<Env> {
 			return null;
 		}
 		if (res.status !== 200 || !res.body) {
+			this.#invalidateConfigCache();
 			return null;
 		}
 		const cfg = res.body as unknown as EdgeConfigResponse;
-		if (Array.isArray(cfg.directProviders)) {
-			this.#directProviders = cfg.directProviders;
+		if (cfg.lifecycleState !== "active" || (cfg as { paused?: unknown }).paused === true) {
+			this.#invalidateConfigCache();
+			return null;
 		}
-		if (Array.isArray(cfg.remoteMcpServers)) {
-			this.#remoteMcpServers = cfg.remoteMcpServers;
-		}
+		this.#directProviders = Array.isArray(cfg.directProviders) ? cfg.directProviders : [];
 		return cfg;
 	}
 
@@ -1349,16 +1451,12 @@ export class ConversationDO extends DurableObject<Env> {
 			throw new Error(PIKA_CONTROL_PLANE_UNAVAILABLE);
 		}
 		if (res.status !== 200 || !res.body) {
+			this.#invalidateConfigCache();
 			throw new Error(PIKA_CONTROL_PLANE_UNAVAILABLE);
 		}
 
 		const cfg = res.body as unknown as EdgeConfigResponse;
-		if (Array.isArray(cfg.directProviders)) {
-			this.#directProviders = cfg.directProviders;
-		}
-		if (Array.isArray(cfg.remoteMcpServers)) {
-			this.#remoteMcpServers = cfg.remoteMcpServers;
-		}
+		this.#directProviders = Array.isArray(cfg.directProviders) ? cfg.directProviders : [];
 
 		if (cfg.lifecycleState === "sealed") {
 			await this.#ensureDb().transaction(async (tx) => {
@@ -1425,6 +1523,7 @@ export class ConversationDO extends DurableObject<Env> {
 
 	async #recordControlPlanePause(reason: string): Promise<void> {
 		if (this.#purged) return;
+		this.#invalidateConfigCache();
 		let pausedTaskId: number | null = null;
 		if (this.#harness && this.#conversation) {
 			try {
@@ -1654,6 +1753,27 @@ export class ConversationDO extends DurableObject<Env> {
 
 	async #handleLiveTerminalTransition(gen: number, failureDetail: string | null): Promise<void> {
 		if (this.#purged || this.#lifecycleGen !== gen) return;
+		// Astra P1-02: if a run ended in failure/abort leaving preserved user inputs in `pi.inbox`,
+		// abort any in-flight non-blocking compaction so its summary write can NEVER drain those inputs!
+		if (this.#harness) {
+			try {
+				const live = await this.#harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const inbox = await this.#harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (
+					live?.run === undefined &&
+					live?.runFailure !== undefined &&
+					inbox?.items.some((i) => i.mode !== "write")
+				) {
+					for (const comp of live.compactions ?? []) {
+						if (!comp.blocking) {
+							await this.#harness.abortTask(comp.taskId, BACKGROUND_CONTEXT).catch(() => {});
+						}
+					}
+				}
+			} catch {
+				// Best-effort abort; provider.ts shouldAbortCompactionPlacement also enforces fail-closed!
+			}
+		}
 		await this.#ensureDb()
 			.transaction(async (tx) => {
 				await tx.run(
@@ -2258,9 +2378,9 @@ export class ConversationDO extends DurableObject<Env> {
 					}
 				} else if (
 					refreshed.sealed === 0 &&
-					(refreshed.config_sync_pending === 1 || refreshed.repair_pending === 1)
+					refreshed.config_sync_pending === 1
 				) {
-					// 2b. Retry pending config sync / repair convergence (P1-02)
+					// 2b. Retry pending config sync convergence (P1-02)
 					const cfgRes = await this.#callEdgeConfig(refreshed, budget, undefined, { bypassCache: true });
 					if (cfgRes.status === 410 && cfgRes.body) {
 						if (
@@ -2626,7 +2746,10 @@ export class ConversationDO extends DurableObject<Env> {
 					return "deferred";
 				}
 
-				// Guard 2: Unified Inbox capacity when busy (`inbox.items.length < 8` AND `totalBytes + encoded <= 1 MiB`)
+				// Guard 2: Unified Inbox capacity when busy (`inbox.items.length + reserved < 8` AND
+				// `totalBytes + reservedBytes <= 1 MiB`), reserving space for in-flight compactions (Astra P1-02)
+				const reservedCompactionSlots = (live.compactions ?? []).filter((c) => !c.blocking).length;
+				const reservedCompactionBytes = reservedCompactionSlots * MAX_COMPACTION_SUMMARY_BYTES;
 				if (isBusy) {
 					const simulatedItem = {
 						id: 999_999_999,
@@ -2634,22 +2757,45 @@ export class ConversationDO extends DurableObject<Env> {
 						entry: langEntry,
 					};
 					const projectedBytes = utf8ByteLength(JSON.stringify([...inbox.items, simulatedItem]));
-					if (inbox.items.length >= MAX_INBOX_ITEMS || projectedBytes > MAX_TOTAL_INBOX_BYTES) {
+					if (
+						inbox.items.length + reservedCompactionSlots >= MAX_INBOX_ITEMS ||
+						projectedBytes + reservedCompactionBytes > MAX_TOTAL_INBOX_BYTES
+					) {
 						return "deferred";
 					}
 				}
 
+				// Astra P2-06: preserve idempotency with already-persisted legacy `lang-sync:<rev>` writes,
+				// while using the reserved `pika-internal:lang-sync:<rev>` namespace so legacy client input
+				// collisions on `lang-sync:<rev>` never cause `config_apply_failed`!
+				const legacyRequestId = `lang-sync:${opts.configRevision}`;
+				const legacyExisting = await tx.submissionByRequest(ROOT_CONVERSATION_ID, legacyRequestId);
+				if (legacyExisting !== undefined && legacyExisting.type === "write") {
+					return "emitted";
+				}
+				let internalRequestId = `pika-internal:lang-sync:${opts.configRevision}`;
+				const internalExisting = await tx.submissionByRequest(ROOT_CONVERSATION_ID, internalRequestId);
+				if (internalExisting !== undefined) {
+					if (internalExisting.type === "write") {
+						return "emitted";
+					}
+					internalRequestId = `pika-internal:lang-sync:w:${opts.configRevision}`;
+				}
+
 				await conversation.admit(tx, {
 					type: "write",
-					requestId: `lang-sync:${opts.configRevision}`,
+					requestId: internalRequestId,
 					entry: langEntry,
 				});
 
 				// Post-admit exact check (defense in depth — rolls back admit on any overflow!)
+				const updatedLive = await tx.doc(LiveDoc, ROOT_CONVERSATION_ID);
 				const updatedInbox = await tx.doc(InboxDoc, ROOT_CONVERSATION_ID);
+				const postReservedSlots = (updatedLive.compactions ?? []).filter((c) => !c.blocking).length;
+				const postReservedBytes = postReservedSlots * MAX_COMPACTION_SUMMARY_BYTES;
 				if (
-					updatedInbox.items.length > MAX_INBOX_ITEMS ||
-					utf8ByteLength(JSON.stringify(updatedInbox.items)) > MAX_TOTAL_INBOX_BYTES
+					updatedInbox.items.length + postReservedSlots > MAX_INBOX_ITEMS ||
+					utf8ByteLength(JSON.stringify(updatedInbox.items)) + postReservedBytes > MAX_TOTAL_INBOX_BYTES
 				) {
 					throw new Error("pika_language_inbox_capacity_exceeded");
 				}
@@ -2797,8 +2943,7 @@ export class ConversationDO extends DurableObject<Env> {
 		if (modelChanged && nextModelMeta && nextModelMeta.contextWindow > 0) {
 			const { conversation } = await this.#ensureOpen();
 			const ctxView = await conversation.context(BACKGROUND_CONTEXT);
-			const activeBytes = estimateActiveContextBytes(ctxView.messages);
-			const activeTokens = estimatePromptTokens(activeBytes);
+			const activeTokens = estimateActiveContextTokens(ctxView.messages);
 			const available = availableContextTokens(nextModelMeta);
 			if (activeTokens > available) {
 				return {
@@ -3050,176 +3195,205 @@ export class ConversationDO extends DurableObject<Env> {
 				);
 			}
 
-			const { harness, conversation } = await this.#ensureOpen();
+			// Guard heavy seal reads (reconciliation, inbox delta rescue, manifest scan) with the
+			// shared isolate read semaphore (Astra P2-03).
+			const releaseRead = isolateSemaphore.tryAcquireRead();
+			if (!releaseRead) {
+				return errorResponse(503, "isolate_busy", "Isolate read capacity reached during seal", undefined, {
+					"retry-after": "1",
+				});
+			}
 
-			// 1 & 2. Atomically seal admission and stop EVERY live task strictly via `harness.abortTask()`!
 			try {
-				await this.#withPreAdmitAlarm(60_000, async () => {
-					await conversation.commit(async (tx) => {
-						const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
-						adm.sealed = true;
-						adm.pausedTaskId = null;
-					}, BACKGROUND_CONTEXT);
+				const { harness, conversation } = await this.#ensureOpen();
 
-					for (let pass = 0; pass < 8; pass++) {
-						const inspection = await harness.inspect(BACKGROUND_CONTEXT);
-						if (inspection.tasks.length === 0) break;
-						for (const task of inspection.tasks) {
-							const { context: abortCtx, cancel } = withCancel(BACKGROUND_CONTEXT);
-							const timer = setTimeout(() => {
-								cancel(new Error(`Timed out aborting task ${String(task.record.id)} during seal`));
-							}, this.#sealWaitTimeoutMs);
-							try {
-								await harness.abortTask(task.record.id, abortCtx);
-							} finally {
-								clearTimeout(timer);
+				let sealCommitted = false;
+				let admSealedSet = false;
+				try {
+					// 1 & 2. Atomically seal admission and stop EVERY live task strictly via `harness.abortTask()`!
+					try {
+						await this.#withPreAdmitAlarm(60_000, async () => {
+							await conversation.commit(async (tx) => {
+								const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
+								adm.sealed = true;
+								adm.pausedTaskId = null;
+							}, BACKGROUND_CONTEXT);
+							admSealedSet = true;
+
+							for (let pass = 0; pass < 8; pass++) {
+								const inspection = await harness.inspect(BACKGROUND_CONTEXT);
+								if (inspection.tasks.length === 0) break;
+								for (const task of inspection.tasks) {
+									const { context: abortCtx, cancel } = withCancel(BACKGROUND_CONTEXT);
+									const timer = setTimeout(() => {
+										cancel(new Error(`Timed out aborting task ${String(task.record.id)} during seal`));
+									}, this.#sealWaitTimeoutMs);
+									try {
+										await harness.abortTask(task.record.id, abortCtx);
+									} finally {
+										clearTimeout(timer);
+									}
+								}
+								for (const task of inspection.tasks) {
+									const { context: waitCtx, cancel } = withCancel(BACKGROUND_CONTEXT);
+									const timer = setTimeout(() => {
+										cancel(new Error(`Timed out waiting for task ${String(task.record.id)} to settle during seal`));
+									}, this.#sealWaitTimeoutMs);
+									try {
+										await harness.waitForTask(task.record.id, waitCtx);
+									} finally {
+										clearTimeout(timer);
+									}
+								}
 							}
+						});
+					} catch (err) {
+						this.#noteStorageError(err);
+						if (isSqliteFullError(err)) {
+							return errorResponse(507, "storage_full", "Durable Object SQLite storage is full during seal");
 						}
-						for (const task of inspection.tasks) {
-							const { context: waitCtx, cancel } = withCancel(BACKGROUND_CONTEXT);
-							const timer = setTimeout(() => {
-								cancel(new Error(`Timed out waiting for task ${String(task.record.id)} to settle during seal`));
-							}, this.#sealWaitTimeoutMs);
-							try {
-								await harness.waitForTask(task.record.id, waitCtx);
-							} finally {
-								clearTimeout(timer);
-							}
-						}
+						const msg = err instanceof Error ? err.message : String(err);
+						return errorResponse(409, "seal_tasks_still_active", `Failed to drain live tasks during seal: ${msg}`);
 					}
-				});
-			} catch (err) {
-				this.#noteStorageError(err);
-				if (isSqliteFullError(err)) {
-					return errorResponse(507, "storage_full", "Durable Object SQLite storage is full during seal");
+
+					// Final zero-live-task proof (P0-01)
+					const finalInspection = await harness.inspect(BACKGROUND_CONTEXT);
+					if (finalInspection.tasks.length > 0) {
+						return errorResponse(
+							409,
+							"seal_tasks_still_active",
+							`${finalInspection.tasks.length} live task(s) remain active after seal abort`,
+							{ activeTaskIds: finalInspection.tasks.map((t) => Number(t.record.id)) },
+						);
+					}
+
+					const db = this.#ensureDb();
+					const admSnap = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+					const inboxSnap = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+					const inboxItems = inboxSnap?.items ?? [];
+
+					// 3. Authoritative submission reconciliation (P0-01)
+					const reconciliation = await reconcileAdmittedSubmissions(db, {
+						conversationId: Number(ROOT_CONVERSATION_ID),
+						admissionEntries: admSnap?.entries ?? [],
+						inboxItems,
+					});
+					if (!reconciliation.ok) {
+						return errorResponse(
+							409,
+							"seal_reconciliation_failed",
+							reconciliation.reason ?? "Admitted user submissions failed reconciliation",
+							{ missingSubmissionIds: reconciliation.missingSubmissionIds },
+						);
+					}
+
+					// Verify SQLite rescue reader can also reconstruct pi.inbox cleanly and matches live snapshot
+					// (catches revision corruption or divergence before committing irreversible seal!)
+					const rescuedInbox = await rescueReadInbox(db, Number(ROOT_CONVERSATION_ID));
+					if (
+						rescuedInbox.incomplete ||
+						rescuedInbox.items.length !== inboxItems.length ||
+						JSON.stringify(rescuedInbox.items) !== JSON.stringify(inboxItems)
+					) {
+						return errorResponse(
+							409,
+							"export_incomplete",
+							rescuedInbox.reason ?? "pi.inbox rescue state is incomplete or diverged from live snapshot",
+						);
+					}
+
+					// 4. O(1)-memory streaming manifest computation (P0-02)
+					const manifestResult = await computeCanonicalExportManifest(db, {
+						overrideInboxItems: inboxItems,
+						forceIncomplete: this.#storageFullDetected,
+						forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
+					});
+					if (this.#storageFullDetected) {
+						return errorResponse(507, "storage_full", "Storage full detected; refusing to commit irreversible seal");
+					}
+					if (manifestResult.incomplete) {
+						return errorResponse(
+							409,
+							"export_incomplete",
+							manifestResult.incompleteReason ?? "Export manifest is incomplete; refusing to commit irreversible seal",
+						);
+					}
+
+					// 5. Persist manifest & cancel projection/archive/control/meta work
+					try {
+						await db.transaction(async (tx) => {
+							await tx.run(
+								`UPDATE host_meta
+								 SET sealed = 1,
+								     state = 'active',
+								     init_check_at = NULL,
+								     sealed_entry_id = ?,
+								     sealed_entry_count = ?,
+								     sealed_inbox_count = ?,
+								     sealed_sha256 = ?,
+								     exec_paused = 0,
+								     paused_task_id = NULL,
+								     budget_yield_pending = 0,
+								     budget_yield_until = NULL,
+								     open_retry_attempts = 0,
+								     next_open_retry_at = NULL,
+								     pending_language_pending = 0,
+								     pending_language = NULL,
+								     pending_language_revision = NULL,
+								     config_sync_pending = 0,
+								     rejected_config_revision = NULL,
+								     projection_blocked_until_ack = 0,
+								     archive_retry_attempts = 0,
+								     control_retry_attempts = 0,
+								     meta_retry_attempts = 0,
+								     meta_dirty = 0,
+								     next_meta_retry_at = NULL,
+								     next_archive_retry_at = NULL,
+								     next_control_retry_at = NULL
+								 WHERE singleton = 1`,
+								manifestResult.sealedEntryId,
+								manifestResult.sealedEntryCount,
+								manifestResult.sealedInboxCount,
+								manifestResult.sealedSha256,
+							);
+						});
+						sealCommitted = true;
+					} catch (err) {
+						this.#noteStorageError(err);
+						if (isSqliteFullError(err)) {
+							return errorResponse(507, "storage_full", "Durable Object SQLite storage is full committing seal");
+						}
+						throw err;
+					}
+
+					await this.#readHostMeta();
+					this.#invalidateConfigCache();
+					this.#lifecycleGen += 1;
+					this.#piWake = harness.wake();
+					await this.#reconcileAlarm().catch(() => {});
+
+					const manifest: SealManifest = {
+						sealedEntryId: manifestResult.sealedEntryId,
+						sealedEntryCount: manifestResult.sealedEntryCount,
+						sealedInboxCount: manifestResult.sealedInboxCount,
+						sealedSha256: manifestResult.sealedSha256,
+					};
+					return jsonResponse({ ok: true, ...manifest });
+				} finally {
+					// Opus P2-16: never leave `PikaAdmissionDoc.sealed = true` stuck if seal failed/rejected
+					// before committing `host_meta.sealed = 1`!
+					if (admSealedSet && !sealCommitted && !this.#purged) {
+						await conversation
+							.commit(async (tx) => {
+								const adm = await tx.doc(PikaAdmissionDoc, ROOT_CONVERSATION_ID);
+								adm.sealed = false;
+							}, BACKGROUND_CONTEXT)
+							.catch(() => {});
+					}
 				}
-				const msg = err instanceof Error ? err.message : String(err);
-				return errorResponse(409, "seal_tasks_still_active", `Failed to drain live tasks during seal: ${msg}`);
+			} finally {
+				releaseRead();
 			}
-
-			// Final zero-live-task proof (P0-01)
-			const finalInspection = await harness.inspect(BACKGROUND_CONTEXT);
-			if (finalInspection.tasks.length > 0) {
-				return errorResponse(
-					409,
-					"seal_tasks_still_active",
-					`${finalInspection.tasks.length} live task(s) remain active after seal abort`,
-					{ activeTaskIds: finalInspection.tasks.map((t) => Number(t.record.id)) },
-				);
-			}
-
-			const db = this.#ensureDb();
-			const admSnap = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-			const inboxSnap = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-			const inboxItems = inboxSnap?.items ?? [];
-
-			// 3. Authoritative submission reconciliation (P0-01)
-			const reconciliation = await reconcileAdmittedSubmissions(db, {
-				conversationId: Number(ROOT_CONVERSATION_ID),
-				admissionEntries: admSnap?.entries ?? [],
-				inboxItems,
-			});
-			if (!reconciliation.ok) {
-				return errorResponse(
-					409,
-					"seal_reconciliation_failed",
-					reconciliation.reason ?? "Admitted user submissions failed reconciliation",
-					{ missingSubmissionIds: reconciliation.missingSubmissionIds },
-				);
-			}
-
-			// Verify SQLite rescue reader can also reconstruct pi.inbox cleanly and matches live snapshot
-			// (catches revision corruption or divergence before committing irreversible seal!)
-			const rescuedInbox = await rescueReadInbox(db, Number(ROOT_CONVERSATION_ID));
-			if (
-				rescuedInbox.incomplete ||
-				rescuedInbox.items.length !== inboxItems.length ||
-				JSON.stringify(rescuedInbox.items) !== JSON.stringify(inboxItems)
-			) {
-				return errorResponse(
-					409,
-					"export_incomplete",
-					rescuedInbox.reason ?? "pi.inbox rescue state is incomplete or diverged from live snapshot",
-				);
-			}
-
-			// 4. O(1)-memory streaming manifest computation (P0-02)
-			const manifestResult = await computeCanonicalExportManifest(db, {
-				overrideInboxItems: inboxItems,
-				forceIncomplete: this.#storageFullDetected,
-				forceIncompleteReason: this.#storageFullDetected ? "storage_full_detected" : undefined,
-			});
-			if (this.#storageFullDetected) {
-				return errorResponse(507, "storage_full", "Storage full detected; refusing to commit irreversible seal");
-			}
-			if (manifestResult.incomplete) {
-				return errorResponse(
-					409,
-					"export_incomplete",
-					manifestResult.incompleteReason ?? "Export manifest is incomplete; refusing to commit irreversible seal",
-				);
-			}
-
-			// 5. Persist manifest & cancel projection/archive/control/meta work
-			try {
-				await db.transaction(async (tx) => {
-					await tx.run(
-						`UPDATE host_meta
-						 SET sealed = 1,
-						     state = 'active',
-						     init_check_at = NULL,
-						     sealed_entry_id = ?,
-						     sealed_entry_count = ?,
-						     sealed_inbox_count = ?,
-						     sealed_sha256 = ?,
-						     exec_paused = 0,
-						     paused_task_id = NULL,
-						     budget_yield_pending = 0,
-						     budget_yield_until = NULL,
-						     open_retry_attempts = 0,
-						     next_open_retry_at = NULL,
-						     pending_language_pending = 0,
-						     pending_language = NULL,
-						     pending_language_revision = NULL,
-						     config_sync_pending = 0,
-						     rejected_config_revision = NULL,
-						     repair_pending = 0,
-						     projection_blocked_until_ack = 0,
-						     archive_retry_attempts = 0,
-						     control_retry_attempts = 0,
-						     meta_retry_attempts = 0,
-						     meta_dirty = 0,
-						     next_meta_retry_at = NULL,
-						     next_archive_retry_at = NULL,
-						     next_control_retry_at = NULL
-						 WHERE singleton = 1`,
-						manifestResult.sealedEntryId,
-						manifestResult.sealedEntryCount,
-						manifestResult.sealedInboxCount,
-						manifestResult.sealedSha256,
-					);
-				});
-			} catch (err) {
-				this.#noteStorageError(err);
-				if (isSqliteFullError(err)) {
-					return errorResponse(507, "storage_full", "Durable Object SQLite storage is full committing seal");
-				}
-				throw err;
-			}
-
-			await this.#readHostMeta();
-			this.#invalidateConfigCache();
-			this.#lifecycleGen += 1;
-			this.#piWake = harness.wake();
-			await this.#reconcileAlarm().catch(() => {});
-
-			const manifest: SealManifest = {
-				sealedEntryId: manifestResult.sealedEntryId,
-				sealedEntryCount: manifestResult.sealedEntryCount,
-				sealedInboxCount: manifestResult.sealedInboxCount,
-				sealedSha256: manifestResult.sealedSha256,
-			};
-			return jsonResponse({ ok: true, ...manifest });
 		});
 	}
 
@@ -3318,7 +3492,6 @@ export class ConversationDO extends DurableObject<Env> {
 						     uncertain_ingest_offset = NULL,
 						     projection_blocked_until_ack = 0,
 						     next_archive_retry_at = NULL,
-						     repair_pending = 0,
 						     archive_state = 'pending',
 						     meta_dirty = 1,
 						     meta_dirty_gen = meta_dirty_gen + 1,
@@ -3451,6 +3624,8 @@ export class ConversationDO extends DurableObject<Env> {
 		let usage = null;
 		let inboxCount = 0;
 		let contextUsage: { tokens: number; contextWindow: number; percent: number } | null = null;
+		let activeContextBytes: number | null = null;
+		let activeContextTokens: number | null = null;
 		let status: CloudStatus = meta.exec_paused === 1 ? "paused" : "idle";
 		let lastError = meta.last_error;
 
@@ -3472,19 +3647,19 @@ export class ConversationDO extends DurableObject<Env> {
 				}
 				const modelMeta = parseModelMeta(meta.model_meta_json);
 				const ctxView = await conversation.context(BACKGROUND_CONTEXT);
-				const tokens =
-					ctxView.messages.length === 0
-						? 0
-						: estimatePromptTokens(estimateActiveContextBytes(ctxView.messages));
+				activeContextBytes =
+					ctxView.messages.length === 0 ? 0 : estimateActiveContextBytes(ctxView.messages);
+				activeContextTokens =
+					ctxView.messages.length === 0 ? 0 : estimateActiveContextTokens(ctxView.messages);
 				const contextWindow =
 					modelMeta && Number.isFinite(modelMeta.contextWindow) && modelMeta.contextWindow > 0
 						? modelMeta.contextWindow
 						: 0;
 				const percent =
 					contextWindow > 0
-						? Math.min(100, Math.round((tokens / contextWindow) * 1000) / 10)
+						? Math.min(100, Math.round((activeContextTokens / contextWindow) * 1000) / 10)
 						: 0;
-				contextUsage = { tokens, contextWindow, percent };
+				contextUsage = { tokens: activeContextTokens, contextWindow, percent };
 			} catch {
 				// Return host_meta status even if Pi open degraded
 			}
@@ -3514,6 +3689,9 @@ export class ConversationDO extends DurableObject<Env> {
 			pendingInboxCount: inboxCount,
 			usage,
 			contextUsage,
+			...(activeContextBytes !== null
+				? { activeContextBytes, activeContextTokens: activeContextTokens ?? 0 }
+				: {}),
 			lastError,
 			...(meta.sealed === 1
 				? {
@@ -3655,6 +3833,51 @@ export class ConversationDO extends DurableObject<Env> {
 			return errorResponse(409, "conversation_sealed", "Conversation is sealed");
 		}
 
+		const { harness, conversation } = await this.#ensureOpen();
+
+		// Astra P2-07: Check idempotency replay AFTER auth/ownership/format/sealed validation and
+		// BEFORE dynamic storage-quota, active-context, and model context-window checks!
+		const admSnap = await harness.snapshot(PikaAdmissionDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		if (admSnap?.sealed) {
+			return errorResponse(409, "conversation_sealed", "Conversation is sealed");
+		}
+		const fifoMatch = admSnap?.entries.find((e) => e.requestId === normalized.requestId);
+		if (fifoMatch) {
+			if (fifoMatch.bodyHash === normalized.bodyHash) {
+				return jsonResponse(
+					{
+						ok: true,
+						accepted: true,
+						submissionId: String(fifoMatch.submissionId),
+						requestId: normalized.requestId,
+						deduplicated: true,
+						queued: false,
+						status: "running" as CloudStatus,
+					},
+					202,
+				);
+			}
+			return errorResponse(
+				409,
+				"idempotency_key_conflict",
+				"requestId was already used with a different message body",
+			);
+		}
+		const existingSubRow = await this.#ensureDb()
+			.get<{ id: number }>(
+				`SELECT id FROM pi_submissions WHERE conversation_id = ? AND request_id = ? LIMIT 1`,
+				Number(ROOT_CONVERSATION_ID),
+				normalized.requestId,
+			)
+			.catch(() => undefined);
+		if (existingSubRow !== undefined) {
+			return errorResponse(
+				409,
+				"idempotency_key_conflict",
+				"requestId was already used in an earlier submission",
+			);
+		}
+
 		// Hard DO SQLite admission cutoff (reserving >= 20% headroom below Free 1 GB for seal/maintenance!)
 		const dbSize = (this.ctx.storage.sql as { databaseSize?: number }).databaseSize ?? 0;
 		if (dbSize >= this.#maxDbBytes()) {
@@ -3665,33 +3888,56 @@ export class ConversationDO extends DurableObject<Env> {
 			);
 		}
 
-		const { harness, conversation } = await this.#ensureOpen();
 		// Invalidate any stale /config cache on a fresh external user message so control-plane updates/outages are observed.
 		this.#invalidateConfigCache();
 		if (meta.pending_language_pending === 1) {
 			await this.#flushPendingLanguageIfReady(this.#lifecycleGen).catch(() => {});
 		}
 
-		// Active uncompacted context <= 4 MiB check + proactive compaction dedup at 256 KiB!
+		// Active uncompacted context + pending inbox + incoming message <= 4 MiB check (Opus P1-1)!
 		const ctxView = await conversation.context(BACKGROUND_CONTEXT);
 		const activeContextBytes = estimateActiveContextBytes(ctxView.messages);
-		if (activeContextBytes > MAX_ACTIVE_CONTEXT_BYTES) {
+		const preInbox = await harness.snapshot(InboxDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const pendingInboxContextBytes = preInbox ? estimatePendingInboxContextBytes(preInbox.items) : 0;
+		const projectedActiveBytes =
+			activeContextBytes + pendingInboxContextBytes + normalized.serializedMessageBytes;
+		if (activeContextBytes > MAX_ACTIVE_CONTEXT_BYTES || projectedActiveBytes > MAX_ACTIVE_CONTEXT_BYTES) {
 			return errorResponse(
 				409,
 				"context_compaction_required",
-				`Active context (${activeContextBytes} B) exceeds ${MAX_ACTIVE_CONTEXT_BYTES} B limit; compact first`,
+				`Projected active context (${projectedActiveBytes} B) exceeds ${MAX_ACTIVE_CONTEXT_BYTES} B limit; compact first`,
+				{
+					activeContextBytes,
+					incomingBytes: normalized.serializedMessageBytes,
+					projectedActiveBytes,
+					maxActiveContextBytes: MAX_ACTIVE_CONTEXT_BYTES,
+				},
 			);
 		}
 
 		const modelMeta = parseModelMeta(meta.model_meta_json);
 		if (modelMeta && modelMeta.contextWindow > 0) {
-			assertFitsContextWindow(normalized.rawContentBytes, modelMeta);
+			assertFitsContextWindowTokens(normalized.estimatedTokens, modelMeta);
 		}
 
-		// Proactive compaction trigger at 256 KiB serialized under `#compactionQueue` with no-op deduplication
-		// via `last_compaction_attempted_head` AND unified inbox headroom check (Astra P1-06)!
+		// Reset byte-aware `keepRecentTokens` override back to default (`20_000`) once byte pressure clears
+		// and no compaction task is running, so future normal text compactions retain full recent context.
+		if (
+			activeContextBytes < BYTE_COMPACTION_TRIGGER_BYTES &&
+			this.#dynamicKeepRecentTokens !== DEFAULT_COMPACTION_KEEP_RECENT_TOKENS
+		) {
+			const liveNow = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+			if ((liveNow?.compactions?.length ?? 0) === 0) {
+				this.#dynamicKeepRecentTokens = DEFAULT_COMPACTION_KEEP_RECENT_TOKENS;
+				await conversation.configure({ compaction: null }, BACKGROUND_CONTEXT);
+			}
+		}
+
+		// Proactive byte-aware compaction trigger at 256 KiB (and image-heavy byte pressure >= 2 MiB; Opus P1-1),
+		// serialized under `#compactionQueue` with no-op deduplication and unified inbox headroom checks (Astra P1-02)!
 		const activeHead = ctxView.entries.length > 0 ? Number(ctxView.entries.at(-1)!.id) : 0;
 		if (
+			this.#proactiveCompactionEnabled &&
 			activeContextBytes >= PROACTIVE_COMPACT_BYTES &&
 			activeHead > 0 &&
 			meta.last_compaction_attempted_head !== activeHead
@@ -3707,14 +3953,36 @@ export class ConversationDO extends DurableObject<Env> {
 				if (inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction")) {
 					return;
 				}
+				// Never trigger async compaction while idle with preserved failed-run inputs!
+				if (live?.run === undefined && inbox?.items.some((i) => i.mode !== "write")) {
+					return;
+				}
+				// When busy, leave room for BOTH the incoming user message AND the compaction summary (Astra P1-02).
 				if (
 					live?.run !== undefined &&
 					inbox &&
-					(inbox.items.length >= MAX_INBOX_ITEMS ||
-						utf8ByteLength(JSON.stringify(inbox.items)) + MAX_COMPACTION_SUMMARY_BYTES > MAX_TOTAL_INBOX_BYTES)
+					(inbox.items.length + 1 >= MAX_INBOX_ITEMS ||
+						utf8ByteLength(JSON.stringify(inbox.items)) +
+							normalized.canonicalWireBytes +
+							MAX_COMPACTION_SUMMARY_BYTES >
+							MAX_TOTAL_INBOX_BYTES)
 				) {
 					return;
 				}
+				const keepRecentTokens = computeByteAwareKeepRecentTokens(ctxView, { reason: "proactive" });
+				this.#dynamicKeepRecentTokens = keepRecentTokens;
+				if (!hasCompactableCut(ctxView, keepRecentTokens)) {
+					return;
+				}
+				await conversation.configure(
+					{
+						compaction:
+							keepRecentTokens === DEFAULT_COMPACTION_KEEP_RECENT_TOKENS
+								? null
+								: { keepRecentTokens },
+					},
+					BACKGROUND_CONTEXT,
+				);
 				await this.#ensureDb().transaction(async (tx) => {
 					await tx.run(
 						`UPDATE host_meta SET last_compaction_attempted_head = ? WHERE singleton = 1`,
@@ -3857,6 +4125,37 @@ export class ConversationDO extends DurableObject<Env> {
 				if (inbox?.items.some((i) => i.mode === "write" && i.entry.kind === "pi.compaction")) {
 					return errorResponse(409, "compaction_already_pending", "A compaction summary is already pending in inbox");
 				}
+				// Astra P1-02: reject manual compaction when an idle session has preserved failed-run / queued
+				// user inputs so compaction NEVER silently consumes them and starts an unintended generation!
+				if (inbox?.items.some((i) => i.mode !== "write")) {
+					return errorResponse(
+						409,
+						"compaction_blocked_by_pending_input",
+						"Cannot compact while pending queued inputs await continue; send continue first",
+						{ pendingInboxCount: inbox.items.length },
+					);
+				}
+				if (
+					inbox &&
+					(inbox.items.length >= MAX_INBOX_ITEMS ||
+						utf8ByteLength(JSON.stringify(inbox.items)) + MAX_COMPACTION_SUMMARY_BYTES > MAX_TOTAL_INBOX_BYTES)
+				) {
+					return errorResponse(429, "inbox_full", "Conversation inbox capacity exceeded for compaction summary");
+				}
+
+				// Opus P1-1: compute byte-aware `keepRecentTokens` so image-heavy low-token contexts actually compact!
+				const ctxView = await conversation.context(BACKGROUND_CONTEXT);
+				const keepRecentTokens = computeByteAwareKeepRecentTokens(ctxView, { reason: "manual" });
+				this.#dynamicKeepRecentTokens = keepRecentTokens;
+				await conversation.configure(
+					{
+						compaction:
+							keepRecentTokens === DEFAULT_COMPACTION_KEEP_RECENT_TOKENS
+								? null
+								: { keepRecentTokens },
+					},
+					BACKGROUND_CONTEXT,
+				);
 
 				const taskId = await this.#withPreAdmitAlarm(60_000, async () => {
 					const id = await conversation.compact(instructions, BACKGROUND_CONTEXT);
