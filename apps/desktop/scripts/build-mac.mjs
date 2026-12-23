@@ -490,6 +490,7 @@ export function resolveRtcHelperSource(env = process.env, paths = {}) {
 		hasEnv(env, "PIKA_RTC_HELPER_APP") ? { kind: "app", path: resolve(env.PIKA_RTC_HELPER_APP.trim()) } : null,
 		hasEnv(env, "PIKA_RTC_HELPER_BIN") ? { kind: "binary", path: resolve(env.PIKA_RTC_HELPER_BIN.trim()) } : null,
 		{ kind: "app", path: resolve(repoRoot, "crates", "pika-rtc-helper", "dist", RTC_HELPER_BUNDLE_NAME) },
+		{ kind: "binary", path: resolve(repoRoot, "target", "release", RTC_HELPER_EXECUTABLE_NAME) },
 		{ kind: "binary", path: resolve(repoRoot, "crates", "pika-rtc-helper", "target", "release", RTC_HELPER_EXECUTABLE_NAME) },
 	];
 	for (const c of candidates) {

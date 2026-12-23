@@ -7,8 +7,12 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 crate_dir="$(cd "$script_dir/.." && pwd)"
+repo_root="$(cd "$crate_dir/../.." && pwd)"
 
-binary_path="$crate_dir/target/release/pika-rtc-helper"
+binary_path="$repo_root/target/release/pika-rtc-helper"
+if [[ ! -f "$binary_path" && -f "$crate_dir/target/release/pika-rtc-helper" ]]; then
+  binary_path="$crate_dir/target/release/pika-rtc-helper"
+fi
 out_dir="$crate_dir/dist"
 install_dir="$HOME/Library/Application Support/Pika"
 bundle_name="PikaRtcHelper.app"
@@ -24,7 +28,7 @@ Usage: crates/pika-rtc-helper/scripts/package-macos-app.sh [options]
 
 Options:
   --binary <path>          Path to compiled pika-rtc-helper binary
-                           (default: crates/pika-rtc-helper/target/release/pika-rtc-helper)
+                           (default: target/release/pika-rtc-helper)
   --out-dir <dir>          Output directory for staged PikaRtcHelper.app
                            (default: crates/pika-rtc-helper/dist)
   --install-dir <dir>      Target install parent directory

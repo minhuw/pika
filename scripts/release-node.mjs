@@ -940,7 +940,9 @@ async function buildPlatformRelease(opts) {
 	fs.mkdirSync(outDir, { recursive: true });
 
 	const isMac = platform.startsWith("darwin-");
-	const defaultRtcBin = path.join(repoRoot, "crates/pika-rtc-helper/target/release/pika-rtc-helper");
+	const sharedRtcBin = path.join(repoRoot, "target/release/pika-rtc-helper");
+	const crateRtcBin = path.join(repoRoot, "crates/pika-rtc-helper/target/release/pika-rtc-helper");
+	const defaultRtcBin = fs.existsSync(sharedRtcBin) ? sharedRtcBin : crateRtcBin;
 	const defaultRtcApp = path.join(repoRoot, "crates/pika-rtc-helper/dist/PikaRtcHelper.app");
 	const rtcHelperBin = opts.rtcHelperBin ? path.resolve(opts.rtcHelperBin) : isMac && fs.existsSync(defaultRtcBin) ? defaultRtcBin : null;
 	const rtcHelperApp = opts.rtcHelperApp ? path.resolve(opts.rtcHelperApp) : isMac && fs.existsSync(defaultRtcApp) ? defaultRtcApp : null;

@@ -113,7 +113,7 @@ jobs:
         if: matrix.build_rtc_helper
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/pika-rtc-helper
+          workspaces: crates/pika-rtc-helper -> target
 
       - name: Build and test pika-rtc-helper (macOS)
         if: matrix.build_rtc_helper
@@ -125,7 +125,7 @@ jobs:
         if: matrix.build_rtc_helper
         run: |
           bash crates/pika-rtc-helper/scripts/package-macos-app.sh \
-            --binary crates/pika-rtc-helper/target/release/pika-rtc-helper \
+            --binary target/release/pika-rtc-helper \
             --out-dir crates/pika-rtc-helper/dist \
             --no-install
 
@@ -150,7 +150,7 @@ jobs:
           fi
           if [[ "${{ matrix.build_rtc_helper }}" == "true" ]]; then
             extra_args+=(
-              --rtc-helper-bin crates/pika-rtc-helper/target/release/pika-rtc-helper
+              --rtc-helper-bin target/release/pika-rtc-helper
               --rtc-helper-app crates/pika-rtc-helper/dist/PikaRtcHelper.app
               --require-rtc-helper
             )
