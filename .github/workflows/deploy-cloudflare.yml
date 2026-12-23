@@ -41,9 +41,10 @@ name: Deploy Cloudflare Edge
 #   - PIKA_CLOUD_CONV_SEND_KEY         Optional active send key selector ('primary' | 'next') when
 #                                      sync_cloud_conv_secret=true (default: primary)
 #   - PIKA_CLOUD_DEPLOY_STATE_BUCKET   Optional shared R2 bucket for `_pika-ops/cloud-conv/*`
-#                                      (`pi-durable-highwater.json`, `deploy-lock.json`,
-#                                      `rotation-lock.json`, `rotation-checkpoint.json`); defaults to
-#                                      Terraform output `r2_bucket_name` whenever Cloud Conversations is enabled
+#                                      (`cloud-conv-ops-lock.json`, `pi-durable-highwater.json`,
+#                                      `rotation-checkpoint.json`, plus legacy lock migration checks);
+#                                      defaults to Terraform output `r2_bucket_name` whenever Cloud
+#                                      Conversations is enabled (fails closed if missing/unreadable)
 #   - PIKA_EDGE_URL                    Optional explicit Edge base URL for live /api/health &
 #                                      auth-status verification (used when PIKA_CUSTOM_DOMAIN is unset)
 #
@@ -449,11 +450,11 @@ jobs:
           PIKA_TURN_API_TOKEN: ${{ secrets.PIKA_TURN_API_TOKEN }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
           PIKA_CLOUD_CONV_INFRA_ENABLED: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED }}
-          PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED }}
-          PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW }}
-          PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC }}
-          PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE }}
-          PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE }}
+          PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
+          PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
+          PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           PIKA_CLOUD_CONV_SEND_KEY: ${{ vars.PIKA_CLOUD_CONV_SEND_KEY }}
           PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
           PIKA_CLOUD_CONV_SECRET_NEXT: ${{ secrets.PIKA_CLOUD_CONV_SECRET_NEXT }}
@@ -464,11 +465,12 @@ jobs:
         run: |
           if [[ -z "${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}" ]]; then
             tf_cloud_conv="$(terraform -chdir="$TF_DIR" output -raw enable_cloud_conv 2>/dev/null || echo "false")"
-            if [[ "$tf_cloud_conv" == "true" || "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" == "true" || "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}" == "true" ]]; then
-              tf_r2_bucket="$(terraform -chdir="$TF_DIR" output -raw r2_bucket_name 2>/dev/null || true)"
-              if [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
-                export PIKA_CLOUD_DEPLOY_STATE_BUCKET="$tf_r2_bucket"
+            if [[ "$tf_cloud_conv" == "true" || "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_ENABLED:-}" == "true" || "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" == "true" || "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}" == "true" || "${SYNC_CLOUD_CONV_SECRET:-false}" == "true" ]]; then
+              if ! tf_r2_bucket="$(terraform -chdir="$TF_DIR" output -raw r2_bucket_name)" || [[ -z "$tf_r2_bucket" || "$tf_r2_bucket" == "null" ]]; then
+                echo "::error::Cloud Conversations deploy requires a shared R2 state bucket, but PIKA_CLOUD_DEPLOY_STATE_BUCKET is unset and Terraform output 'r2_bucket_name' is unavailable."
+                exit 1
               fi
+              export PIKA_CLOUD_DEPLOY_STATE_BUCKET="$tf_r2_bucket"
             fi
           fi
           extra_flags=()

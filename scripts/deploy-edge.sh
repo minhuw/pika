@@ -21,30 +21,39 @@ cf_api_base="${cf_api_base%/}"
 
 state_bucket="${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}"
 state_bucket_explicit=0
+state_bucket_cli_explicit=0
 if [[ -n "$state_bucket" ]]; then
   state_bucket_explicit=1
 fi
 r2_key_highwater="_pika-ops/cloud-conv/pi-durable-highwater.json"
+r2_key_ops_lock="_pika-ops/cloud-conv/cloud-conv-ops-lock.json"
 r2_key_rotation_lock="_pika-ops/cloud-conv/rotation-lock.json"
 r2_key_deploy_lock="_pika-ops/cloud-conv/deploy-lock.json"
+ops_lock_ttl_sec="${PIKA_CLOUD_OPS_LOCK_TTL_SEC:-${PIKA_DEPLOY_LOCK_TTL_SEC:-2700}}"
 
 tf_bin="${TF_BIN:-}"
 wrangler_bin="${WRANGLER_BIN:-wrangler}"
 verify_url="${PIKA_EDGE_URL:-}"
 expected_health_version="${PIKA_EXPECTED_HEALTH_VERSION:-}"
 conv_version_override="${PIKA_CONV_VERSION:-}"
+stage1_manifest="${PIKA_STAGE1_MANIFEST:-}"
 verify_attempts="${PIKA_VERIFY_ATTEMPTS:-5}"
 verify_interval_sec="${PIKA_VERIFY_INTERVAL_SEC:-2}"
 owner_token="${PIKA_OWNER_TOKEN:-}"
 decomm_cookie="${PIKA_DECOMMISSION_COOKIE:-}"
 decomm_tokens_json="${PIKA_DECOMMISSION_TOKENS_JSON:-}"
+force_release_ops_lock=""
 
 sync_only=0
 skip_web_build=0
 skip_verify=0
 dry_run=0
 edge_only=0
+allow_edge_only_writes=0
 allow_conv_downgrade=0
+local_only=0
+edge_dir_explicit=0
+web_dist_dir_explicit=0
 sync_auth_secret=0
 sync_turn_secret=0
 sync_tail_secret=0
@@ -69,16 +78,20 @@ workers/pika-conv/wrangler.toml) from Terraform outputs, builds apps/web/dist,
 and deploys the Cloudflare Worker DAG with Wrangler:
   1. Refuses deployment if a local or shared remote R2 cloud-conv secret rotation lock exists.
   2. When enable_cloud_conv=true (and not --edge-only):
-     - Reads shared remote R2 state (`_pika-ops/cloud-conv/rotation-lock.json`,
-       `_pika-ops/cloud-conv/deploy-lock.json`, and
-       `_pika-ops/cloud-conv/pi-durable-highwater.json`) from `--state-bucket` /
-       `PIKA_CLOUD_DEPLOY_STATE_BUCKET` (defaulting to Terraform `r2_bucket_name`).
-       Acquires atomic R2 deploy lock (`If-None-Match: *`) and records `pendingVersion`
-       intent (`If-None-Match` / `If-Match`) BEFORE calling `wrangler deploy` on
+     - Requires a usable shared remote R2 state bucket (`--state-bucket` /
+       `PIKA_CLOUD_DEPLOY_STATE_BUCKET`, defaulting to Terraform `r2_bucket_name`),
+       failing closed before any remote mutation if missing or unreadable (unless
+       explicit `--local-only` is passed for isolated offline simulation).
+     - Acquires the single shared atomic R2 ops mutex (`_pika-ops/cloud-conv/cloud-conv-ops-lock.json`,
+       shared by BOTH deploy and secret rotation; supports TTL expiry takeover for stale
+       deploy leases and explicit `--force-release-ops-lock <leaseId>`, plus backward-compat
+       read checks on legacy `deploy-lock.json` / `rotation-lock.json`) BEFORE any remote
+       Worker or secret mutation.
+     - Records `pendingVersion` intent (`If-None-Match` / `If-Match`) in
+       `_pika-ops/cloud-conv/pi-durable-highwater.json` BEFORE calling `wrangler deploy` on
        `workers/pika-conv` (confirming `max(version, pendingVersion)` on success, and
        blocking downgrade below `max(version, pendingVersion)` even after a mid-deploy crash).
-       Fails closed if remote state is configured and unreadable (while `--edge-only`
-       rollback remains unaffected).
+       Also checks installed `workers/pika-conv/node_modules/@earendil-works/pi-durable/package.json`.
      - Probes Edge Worker existence strictly via Cloudflare Workers REST API
        (`GET /accounts/{id}/workers/scripts/{name}`, checking HTTP 404 + codes 10007/10090).
      - Runs no-write E0 bootstrap deploy ONLY if Edge Worker does not exist yet.
@@ -88,18 +101,19 @@ and deploys the Cloudflare Worker DAG with Wrangler:
        * Requires a resolvable live verification URL and `PIKA_CLOUD_CONV_SECRET` (or `_NEXT`),
          and refuses `--skip-verify`.
        * Probes live `/api/health` and signed `GET /__internal/cloud-conv/auth-status` BEFORE
-         deploying anything (`edge.stage1Capable === true`, `proto == 1`, matching fingerprints).
-       * If live Edge does NOT yet report `edge.stage1Capable === true` (e.g. `v0.4.1` or
-         fresh E0 bootstrap): deploys ONLY the no-write Stage 1 baseline
-         (`PIKA_CLOUD_CONV_ACCEPT_NEW="false"`), verifies `/api/health` + signed `auth-status`,
-         and STOPS (exits non-zero) — NEVER self-satisfying Stage 1 and enabling `ACCEPT_NEW=true`
-         in the same run.
-       * When Stage 1 WAS already live prior to deploy: NEVER reuses the pre-deploy probe across
-         a new `workers/pika-conv` deploy! After deploying candidate `pika-conv`, deploys
-         temporary no-write Edge (`ACCEPT_NEW="false"`), re-verifies signed `auth-status`
+         mutating live Edge. ONLY HTTP 404, HTTP 503 `cloud_conv_disabled`, or
+         `edge.stage1Capable !== true` is classified as "not Stage 1"; transient network/5xx
+         or HTTP 401 (without `--sync-cloud-conv-secret`) retries with backoff and ABORTS
+         before mutating live Edge.
+       * If live Edge is NOT yet Stage 1 (e.g. `v0.4.1` or fresh E0 bootstrap): deploys ONLY
+         the no-write Stage 1 baseline (`PIKA_CLOUD_CONV_ACCEPT_NEW="false"`), verifies
+         `/api/health` `cloudMode` + signed `auth-status`, and STOPS (exits non-zero).
+       * When Stage 1 WAS already live prior to deploy: deploys temporary no-write Edge FIRST
+         (`ACCEPT_NEW="false"` using existing binding) and verifies `cloudMode.acceptNew === false`,
+         THEN deploys candidate `pika-conv`, THEN re-verifies `/api/health` + signed `auth-status`
          asserting `conv.workerVersion == expectedConvVersion`, `proto == 1`,
          `edge.stage1Capable === true`, and matching `{edge, conv}` fingerprints, and ONLY THEN
-         deploys final `ACCEPT_NEW="true"` Edge and re-verifies.
+         deploys final `ACCEPT_NEW="true"` Edge and strictly verifies `cloudMode`.
      - Deploys workers/pika-tail (if enabled), then workers/pika-conv, then workers/pika-edge.
      - Verifies live /api/health and Edge-aggregated GET /__internal/cloud-conv/auth-status
        key fingerprints and candidate workerVersion when configured.
@@ -124,7 +138,15 @@ Options:
   --sync-only                  Only write wrangler.toml file(s); skip web build and wrangler deploy
   --skip-web-build             Skip `pnpm run build:web` (expects web dist dir to already exist)
   --skip-verify                Skip post-deploy live /api/health & auth-status verification (refused when ACCEPT_NEW=true)
-  --edge-only                  Rollback mode: deploy ONLY workers/pika-edge, leaving workers/pika-conv untouched
+  --edge-only                  Rollback mode: deploy ONLY workers/pika-edge with PIKA_CLOUD_CONV_ACCEPT_NEW="false"
+                               by default, leaving workers/pika-conv untouched
+  --allow-edge-only-writes     Unsafe override for --edge-only: deploy rendered wrangler.toml without forcing
+                               PIKA_CLOUD_CONV_ACCEPT_NEW="false"
+  --stage1-manifest <json>     Verify pinned Stage 1 Edge/Web/commit artifact manifest JSON before deploying
+  --force-release-ops-lock <leaseId>
+                               Explicitly release an active remote R2 ops lock matching <leaseId> via If-Match tombstone
+                               (alias: --force-release-deploy-lock <leaseId>)
+  --local-only                 Isolated offline simulation only (refused in GitHub Actions CI): bypass shared remote R2 locks/high-water
   --allow-conv-downgrade       Override forward-only @earendil-works/pi-durable downgrade guard (ONLY if zero DOs opened on newer version)
   --check-decommission         Audit live tenant freeze & full-pagination `?order=id&includeSealed=true` emptiness (P1-10)
   --global                     With --check-decommission/--freeze-cloud: fetch ALL historical & active tenants via signed
@@ -149,7 +171,13 @@ Environment:
   R2_SECRET_ACCESS_KEY                R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset)
   PIKA_EDGE_URL                       Explicit Edge base URL for live verification
   PIKA_CUSTOM_DOMAIN                  Optional custom domain hostname for live verification
-  PIKA_CLOUD_CONV_ENABLED             When truthy, requires Terraform enable_cloud_conv output to be true
+  PIKA_CLOUD_CONV_ENABLED             When set, must match rendered wrangler.toml (and enable_cloud_conv when truthy)
+  PIKA_CLOUD_CONV_ACCEPT_NEW          When set, must match rendered wrangler.toml (fails closed on drift)
+  PIKA_CLOUD_CONV_DRAIN_MODE          When set, must match rendered wrangler.toml (fails closed on drift)
+  PIKA_CLOUD_CONV_PAUSE_EXEC          When set, must match rendered wrangler.toml (fails closed on drift)
+  PIKA_CLOUD_CONV_INSECURE            When set, must match rendered wrangler.toml (fails closed on drift)
+  PIKA_CLOUD_OPS_LOCK_TTL_SEC         Shared R2 ops lock TTL in seconds for expired deploy-lease takeover (default: 2700 / 45m)
+  PIKA_STAGE1_MANIFEST                Optional path to pinned Stage 1 artifact manifest JSON
   PIKA_CLOUD_CONV_SECRET              PRIMARY shared HMAC secret (for --sync-cloud-conv-secret & auth-status verification)
   PIKA_CLOUD_CONV_SECRET_NEXT         Optional NEXT shared HMAC secret (for auth-status fallback verification)
   PIKA_CLOUD_CONV_SEND_KEY            Active send key selector for --sync-cloud-conv-secret (default: primary)
@@ -231,11 +259,13 @@ while (( $# > 0 )); do
     --edge-dir)
       require_arg "$1" "$#"
       worker_dir="$2"
+      edge_dir_explicit=1
       shift 2
       ;;
     --edge-dir=*)
       worker_dir="${1#*=}"
       [[ -n "$worker_dir" ]] || die "missing value for --edge-dir"
+      edge_dir_explicit=1
       shift
       ;;
     --tail-dir)
@@ -261,11 +291,13 @@ while (( $# > 0 )); do
     --web-dist-dir)
       require_arg "$1" "$#"
       web_dist_dir="$2"
+      web_dist_dir_explicit=1
       shift 2
       ;;
     --web-dist-dir=*)
       web_dist_dir="${1#*=}"
       [[ -n "$web_dist_dir" ]] || die "missing value for --web-dist-dir"
+      web_dist_dir_explicit=1
       shift
       ;;
     --rotation-lock-file)
@@ -282,12 +314,34 @@ while (( $# > 0 )); do
       require_arg "$1" "$#"
       state_bucket="$2"
       state_bucket_explicit=1
+      state_bucket_cli_explicit=1
       shift 2
       ;;
     --state-bucket=*)
       state_bucket="${1#*=}"
       [[ -n "$state_bucket" ]] || die "missing value for --state-bucket"
       state_bucket_explicit=1
+      state_bucket_cli_explicit=1
+      shift
+      ;;
+    --stage1-manifest)
+      require_arg "$1" "$#"
+      stage1_manifest="$2"
+      shift 2
+      ;;
+    --stage1-manifest=*)
+      stage1_manifest="${1#*=}"
+      [[ -n "$stage1_manifest" ]] || die "missing value for --stage1-manifest"
+      shift
+      ;;
+    --force-release-ops-lock|--force-release-deploy-lock)
+      require_arg "$1" "$#"
+      force_release_ops_lock="$2"
+      shift 2
+      ;;
+    --force-release-ops-lock=*|--force-release-deploy-lock=*)
+      force_release_ops_lock="${1#*=}"
+      [[ -n "$force_release_ops_lock" ]] || die "missing value for --force-release-ops-lock"
       shift
       ;;
     --check-decommission)
@@ -359,6 +413,14 @@ while (( $# > 0 )); do
       edge_only=1
       shift
       ;;
+    --allow-edge-only-writes)
+      allow_edge_only_writes=1
+      shift
+      ;;
+    --local-only)
+      local_only=1
+      shift
+      ;;
     --allow-conv-downgrade)
       allow_conv_downgrade=1
       shift
@@ -406,9 +468,40 @@ while (( $# > 0 )); do
   esac
 done
 
+# Opus P2-15: When --edge-dir <dir> is explicitly passed without --web-dist-dir, derive
+# web build root and web_dist_dir from <edge-dir> instead of current repo's apps/web/dist.
+web_build_root="$repo_root"
+if (( edge_dir_explicit == 1 )); then
+  worker_dir_norm="${worker_dir%/}"
+  if [[ -d "$worker_dir_norm/apps/web" || -d "$worker_dir_norm/apps/web/dist" ]]; then
+    web_build_root="$worker_dir_norm"
+  elif [[ "$(basename "$worker_dir_norm")" == "pika-edge" && "$(basename "$(dirname "$worker_dir_norm")")" == "workers" ]]; then
+    web_build_root="$(dirname "$(dirname "$worker_dir_norm")")"
+  else
+    web_build_root="$worker_dir_norm"
+  fi
+  if (( web_dist_dir_explicit == 0 )); then
+    web_dist_dir="$web_build_root/apps/web/dist"
+  fi
+fi
+
 wrangler_toml="$worker_dir/wrangler.toml"
 tail_wrangler_toml="$tail_worker_dir/wrangler.toml"
 conv_wrangler_toml="$conv_worker_dir/wrangler.toml"
+
+if [[ ! "$ops_lock_ttl_sec" =~ ^[0-9]+$ ]] || (( ops_lock_ttl_sec < 1 )); then
+  die "PIKA_CLOUD_OPS_LOCK_TTL_SEC must be a positive integer >= 1 (got '$ops_lock_ttl_sec')"
+fi
+if (( local_only == 1 )); then
+  if is_truthy "${GITHUB_ACTIONS:-}"; then
+    die "--local-only is forbidden in GitHub Actions CI (remote R2 state locks and high-water marks are mandatory in CI)"
+  fi
+  if (( state_bucket_cli_explicit == 1 )); then
+    die "cannot combine --local-only with explicit --state-bucket"
+  fi
+  state_bucket=""
+  state_bucket_explicit=0
+fi
 
 # Auto-wrap via `scripts/with-secrets.sh --scope cloudflare` locally when `.env.op` exists.
 if (( no_op == 0 )) \
@@ -963,8 +1056,8 @@ if (( check_decommission == 1 )); then
   run_decommission_audit
 fi
 
-# Refuse deployment if an active cloud-conv secret rotation lock exists (RFC-010 §4.2.6).
-if (( sync_only == 0 )) && [[ -e "$rotation_lock_file" ]]; then
+# Refuse deployment or secret sync if an active local cloud-conv secret rotation lock exists (RFC-010 §4.2.6).
+if [[ -z "$force_release_ops_lock" ]] && (( sync_only == 0 || sync_cloud_conv_secret == 1 )) && [[ -e "$rotation_lock_file" ]]; then
   lock_summary="$(tr '\n' ' ' < "$rotation_lock_file" 2>/dev/null | head -c 256 || true)"
   die "refusing deployment: active cloud-conv secret rotation lock exists at $rotation_lock_file (${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh' before deploying."
 fi
@@ -1007,31 +1100,35 @@ if (( sync_cloud_conv_secret == 1 )); then
   fi
 fi
 
-# Auto-detect terraform or tofu unless explicitly specified.
-if [[ -z "$tf_bin" ]]; then
-  if command -v terraform >/dev/null 2>&1; then
-    tf_bin="terraform"
-  elif command -v tofu >/dev/null 2>&1; then
-    tf_bin="tofu"
+# Auto-detect terraform or tofu unless explicitly specified (not required if --force-release-ops-lock has --state-bucket).
+if [[ -z "$force_release_ops_lock" || -z "$state_bucket" ]]; then
+  if [[ -z "$tf_bin" ]]; then
+    if command -v terraform >/dev/null 2>&1; then
+      tf_bin="terraform"
+    elif command -v tofu >/dev/null 2>&1; then
+      tf_bin="tofu"
+    elif [[ -z "$force_release_ops_lock" ]]; then
+      die "neither 'terraform' nor 'tofu' found in PATH (install Terraform >= 1.10 or pass --tf-bin)"
+    fi
   else
-    die "neither 'terraform' nor 'tofu' found in PATH (install Terraform >= 1.10 or pass --tf-bin)"
+    command -v "$tf_bin" >/dev/null 2>&1 || die "Terraform binary not found or not executable: $tf_bin"
   fi
-else
-  command -v "$tf_bin" >/dev/null 2>&1 || die "Terraform binary not found or not executable: $tf_bin"
 fi
 
-[[ -d "$tf_dir" ]] || die "Terraform directory not found: $tf_dir"
-[[ -d "$worker_dir" ]] || die "Worker directory not found: $worker_dir"
+if [[ -z "$force_release_ops_lock" ]]; then
+  [[ -d "$tf_dir" ]] || die "Terraform directory not found: $tf_dir"
+  [[ -d "$worker_dir" ]] || die "Worker directory not found: $worker_dir"
 
-if (( dry_run == 0 )); then
-  if (( sync_only == 0 )); then
-    if (( skip_web_build == 0 )); then
-      command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
+  if (( dry_run == 0 )); then
+    if (( sync_only == 0 )); then
+      if (( skip_web_build == 0 )); then
+        command -v pnpm >/dev/null 2>&1 || die "'pnpm' not found in PATH (install pnpm >= 10 or pass --skip-web-build)"
+      fi
+      command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
+      command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
+    elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 || sync_cloud_conv_secret == 1 )); then
+      command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
     fi
-    command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
-    command -v worker-build >/dev/null 2>&1 || die "'worker-build' not found in PATH (install via 'cargo install worker-build')"
-  elif (( sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 || sync_cloud_conv_secret == 1 )); then
-    command -v "$wrangler_bin" >/dev/null 2>&1 || die "'$wrangler_bin' not found in PATH (install Wrangler or set WRANGLER_BIN)"
   fi
 fi
 
@@ -1049,7 +1146,7 @@ deploy_lock_held=0
 deploy_lock_etag=""
 cleanup() {
   if (( deploy_lock_held == 1 )) && [[ -n "${state_bucket:-}" ]]; then
-    release_remote_deploy_lock "$state_bucket" 0 || true
+    release_remote_ops_lock "$state_bucket" 0 || true
   fi
   local f
   for f in "$tmp_file" "$tail_tmp_file" "$conv_tmp_file" "$tail_log_tmp" "$bootstrap_toml" "$nowrite_toml" "$probe_body_tmp" "$r2_tmp_file" "$r2_hdr_tmp"; do
@@ -1103,18 +1200,233 @@ derive_expected_conv_version() {
   printf '%s-%s' "$pkg_ver" "$short_sha"
 }
 
-# Helper: extract local @earendil-works/pi-durable exact version from workers/pika-conv/package.json.
+# Helper: extract & verify local @earendil-works/pi-durable version from BOTH
+# workers/pika-conv/package.json AND installed workers/pika-conv/node_modules/@earendil-works/pi-durable/package.json
+# (Opus P2-15: abort on mismatch or missing installed package when node_modules exists!).
 read_local_pi_durable_version() {
   local pkg_json="$conv_worker_dir/package.json"
-  if [[ ! -f "$pkg_json" ]]; then
+  local node_mods_dir="$conv_worker_dir/node_modules"
+  local installed_pkg_json="$node_mods_dir/@earendil-works/pi-durable/package.json"
+  if [[ ! -f "$pkg_json" && ! -f "$installed_pkg_json" ]]; then
     return 0
   fi
-  PKG_JSON="$pkg_json" node --input-type=module -e '
-    import fs from "node:fs";
-    const pkg = JSON.parse(fs.readFileSync(process.env.PKG_JSON, "utf8"));
-    const ver = pkg?.dependencies?.["@earendil-works/pi-durable"] ?? "";
-    process.stdout.write(String(ver).replace(/^[~^=]/, ""));
-  '
+
+  local check_out=""
+  check_out="$(
+    PKG_JSON="$pkg_json" NODE_MODS_DIR="$node_mods_dir" INSTALLED_PKG="$installed_pkg_json" node --input-type=module -e '
+      import fs from "node:fs";
+      const norm = (v) => String(v ?? "").trim().replace(/^[~^=]/, "");
+      let declared = "";
+      if (fs.existsSync(process.env.PKG_JSON)) {
+        try {
+          const pkg = JSON.parse(fs.readFileSync(process.env.PKG_JSON, "utf8"));
+          declared = norm(pkg?.dependencies?.["@earendil-works/pi-durable"]);
+        } catch (err) {
+          process.stdout.write(`ERR\tfailed to parse ${process.env.PKG_JSON}: ${err.message}`);
+          process.exit(0);
+        }
+      }
+      const hasNodeMods = fs.existsSync(process.env.NODE_MODS_DIR) && fs.statSync(process.env.NODE_MODS_DIR).isDirectory();
+      const hasInstalledPkg = fs.existsSync(process.env.INSTALLED_PKG);
+      let installed = "";
+      if (hasInstalledPkg) {
+        try {
+          const ipkg = JSON.parse(fs.readFileSync(process.env.INSTALLED_PKG, "utf8"));
+          installed = norm(ipkg?.version);
+        } catch (err) {
+          process.stdout.write(`ERR\tfailed to parse installed ${process.env.INSTALLED_PKG}: ${err.message}`);
+          process.exit(0);
+        }
+        if (!installed) {
+          process.stdout.write(`ERR\tmissing version field in installed ${process.env.INSTALLED_PKG}`);
+          process.exit(0);
+        }
+        if (declared && installed !== declared) {
+          process.stdout.write(`ERR\t@earendil-works/pi-durable version mismatch: ${process.env.PKG_JSON} declares ${declared} but installed ${process.env.INSTALLED_PKG} is ${installed}. Run "pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile" before deploying.`);
+          process.exit(0);
+        }
+        process.stdout.write(`OK\t${installed}`);
+        process.exit(0);
+      }
+      if (hasNodeMods && declared) {
+        const entries = fs.readdirSync(process.env.NODE_MODS_DIR);
+        if (entries.length > 0) {
+          process.stdout.write(`ERR\t${process.env.NODE_MODS_DIR} exists but installed @earendil-works/pi-durable/package.json is missing (package.json declares ${declared}). Run "pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile" before deploying.`);
+          process.exit(0);
+        }
+      }
+      process.stdout.write(`OK\t${declared}`);
+    '
+  )"
+
+  local st="" val=""
+  IFS=$'\t' read -r st val <<< "$check_out"
+  if [[ "$st" != "OK" ]]; then
+    die "refusing deployment: ${val:-failed to resolve @earendil-works/pi-durable version}"
+  fi
+  printf '%s' "$val"
+}
+
+# Helper: verify pinned Stage 1 artifact manifest JSON (--stage1-manifest / PIKA_STAGE1_MANIFEST, Astra P1-09).
+# Verifies commitSha, pinned Edge file SHA-256(s), pinned Web dist file SHA-256(s), and optional expectedHealthVersion.
+verify_stage1_manifest() {
+  local manifest_path="$1"
+  [[ -n "$manifest_path" ]] || return 0
+  [[ -f "$manifest_path" ]] || die "Stage 1 artifact manifest not found: $manifest_path"
+  command -v node >/dev/null 2>&1 || die "'node' not found in PATH (required for --stage1-manifest verification)"
+
+  local actual_git_sha=""
+  local git_dirty="0"
+  if command -v git >/dev/null 2>&1; then
+    local git_top=""
+    git_top="$(git -C "$worker_dir" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ -n "$git_top" ]]; then
+      actual_git_sha="$(git -C "$worker_dir" rev-parse HEAD 2>/dev/null || true)"
+      if [[ -n "$(git -C "$worker_dir" status --porcelain -- "$worker_dir" "$web_dist_dir" 2>/dev/null || true)" ]]; then
+        git_dirty="1"
+      fi
+    fi
+  fi
+
+  local res=""
+  res="$(
+    MANIFEST="$manifest_path" WORKER_DIR="$worker_dir" WEB_ROOT="$web_build_root" WEB_DIST_DIR="$web_dist_dir" GIT_SHA="$actual_git_sha" GIT_DIRTY="$git_dirty" CUR_EXP_HEALTH="$expected_health_version" node --input-type=module -e '
+      import crypto from "node:crypto";
+      import fs from "node:fs";
+      import path from "node:path";
+
+      let m;
+      try {
+        m = JSON.parse(fs.readFileSync(process.env.MANIFEST, "utf8"));
+      } catch (err) {
+        process.stdout.write(`ERR\tinvalid JSON in Stage 1 manifest ${process.env.MANIFEST}: ${err.message}`);
+        process.exit(0);
+      }
+      if (!m || typeof m !== "object" || m.version !== 1) {
+        process.stdout.write("ERR\tStage 1 manifest must be a JSON object with version === 1");
+        process.exit(0);
+      }
+      const commitSha = typeof m.commitSha === "string" ? m.commitSha.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{7,40}$/.test(commitSha)) {
+        process.stdout.write(`ERR\tStage 1 manifest missing valid hex commitSha (got ${JSON.stringify(m.commitSha ?? null)})`);
+        process.exit(0);
+      }
+
+      // Resolve actual commit SHA from git checkout or pinned metadata files (.stage1-commit / build-info.json).
+      let actualSha = (process.env.GIT_SHA || "").trim().toLowerCase();
+      let shaSource = "git";
+      if (!actualSha) {
+        const candidates = [
+          path.join(process.env.WORKER_DIR, ".stage1-commit"),
+          path.join(process.env.WEB_ROOT, ".stage1-commit"),
+          path.join(process.env.WORKER_DIR, "build-info.json"),
+          path.join(process.env.WEB_ROOT, "build-info.json"),
+        ];
+        for (const c of candidates) {
+          if (!fs.existsSync(c)) continue;
+          const raw = fs.readFileSync(c, "utf8").trim();
+          if (c.endsWith(".json")) {
+            try {
+              const parsed = JSON.parse(raw);
+              if (typeof parsed?.commitSha === "string" && parsed.commitSha.trim()) {
+                actualSha = parsed.commitSha.trim().toLowerCase();
+                shaSource = c;
+                break;
+              }
+            } catch {}
+          } else if (raw) {
+            actualSha = raw.split(/\s+/)[0].toLowerCase();
+            shaSource = c;
+            break;
+          }
+        }
+      }
+      if (!actualSha) {
+        process.stdout.write(`ERR\tcannot verify Stage 1 commitSha (${commitSha}): edge directory is neither a git checkout nor contains .stage1-commit / build-info.json`);
+        process.exit(0);
+      }
+      if (!(actualSha.startsWith(commitSha) || commitSha.startsWith(actualSha))) {
+        process.stdout.write(`ERR\tStage 1 commitSha mismatch: manifest pins ${commitSha} but ${shaSource} is ${actualSha}`);
+        process.exit(0);
+      }
+      if (shaSource === "git" && process.env.GIT_DIRTY === "1") {
+        process.stdout.write(`ERR\tStage 1 git checkout has uncommitted modifications under edge/web paths (commitSha=${actualSha})`);
+        process.exit(0);
+      }
+
+      const verifyFileMap = (label, baseDir, map) => {
+        const baseResolved = path.resolve(baseDir);
+        const entries = Object.entries(map);
+        if (entries.length === 0) {
+          return `Stage 1 manifest requires at least one pinned ${label} artifact SHA-256`;
+        }
+        for (const [relPath, expHashRaw] of entries) {
+          const expHash = typeof expHashRaw === "string" ? expHashRaw.trim().toLowerCase() : "";
+          if (!/^[0-9a-f]{64}$/.test(expHash)) {
+            return `Stage 1 manifest invalid sha256 for ${label} "${relPath}": ${JSON.stringify(expHashRaw)}`;
+          }
+          if (!relPath || path.isAbsolute(relPath)) {
+            return `Stage 1 manifest invalid relative path for ${label}: ${JSON.stringify(relPath)}`;
+          }
+          const full = path.resolve(baseResolved, relPath);
+          if (full !== baseResolved && !full.startsWith(baseResolved + path.sep)) {
+            return `Stage 1 manifest path traversal rejected for ${label}: ${relPath}`;
+          }
+          if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+            return `Stage 1 manifest missing ${label} artifact: ${full}`;
+          }
+          const actualHash = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+          if (actualHash !== expHash) {
+            return `Stage 1 manifest ${label} artifact SHA-256 mismatch for "${relPath}": expected ${expHash}, actual ${actualHash}`;
+          }
+        }
+        return null;
+      };
+
+      const edgeFiles = {};
+      if (m.edgeFiles && typeof m.edgeFiles === "object" && !Array.isArray(m.edgeFiles)) {
+        Object.assign(edgeFiles, m.edgeFiles);
+      }
+      if (typeof m.edgeArtifactPath === "string" && m.edgeArtifactPath.trim()) {
+        edgeFiles[m.edgeArtifactPath.trim()] = m.edgeArtifactSha256;
+      }
+      const edgeErr = verifyFileMap("edge", process.env.WORKER_DIR, edgeFiles);
+      if (edgeErr) {
+        process.stdout.write(`ERR\t${edgeErr}`);
+        process.exit(0);
+      }
+
+      const webFiles = {};
+      if (m.webFiles && typeof m.webFiles === "object" && !Array.isArray(m.webFiles)) {
+        Object.assign(webFiles, m.webFiles);
+      }
+      if (typeof m.webIndexSha256 === "string" && m.webIndexSha256.trim()) {
+        webFiles["index.html"] = m.webIndexSha256.trim();
+      }
+      const webErr = verifyFileMap("web", process.env.WEB_DIST_DIR, webFiles);
+      if (webErr) {
+        process.stdout.write(`ERR\t${webErr}`);
+        process.exit(0);
+      }
+
+      const expHealth = typeof m.expectedHealthVersion === "string" ? m.expectedHealthVersion.trim() : "";
+      if (expHealth && process.env.CUR_EXP_HEALTH && expHealth !== process.env.CUR_EXP_HEALTH) {
+        process.stdout.write(`ERR\tStage 1 manifest expectedHealthVersion=${expHealth} conflicts with --expected-health-version=${process.env.CUR_EXP_HEALTH}`);
+        process.exit(0);
+      }
+      process.stdout.write(`OK\t${expHealth}\tcommitSha=${commitSha} edgeFiles=${Object.keys(edgeFiles).length} webFiles=${Object.keys(webFiles).length}`);
+    '
+  )"
+
+  local m_st="" m_health="" m_info=""
+  IFS=$'\t' read -r m_st m_health m_info <<< "$res"
+  if [[ "$m_st" != "OK" ]]; then
+    die "Stage 1 artifact manifest verification failed: ${m_health:-unknown error}"
+  fi
+  if [[ -n "$m_health" && -z "$expected_health_version" ]]; then
+    expected_health_version="$m_health"
+  fi
+  echo "deploy-edge: verified Stage 1 artifact manifest (${manifest_path}: ${m_info}${expected_health_version:+ expectedHealthVersion=${expected_health_version}})"
 }
 
 # Helper: compare two SemVer triples; prints -1 (a < b), 0 (a == b), 1 (a > b).
@@ -1361,7 +1673,7 @@ r2_state_get_object() {
   if [[ "$verdict" == "found" ]]; then
     R2_OBJ_STATUS="found"
     R2_OBJ_BODY="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-    R2_OBJ_ETAG="$(extract_etag_from_headers "$r2_hdr_tmp")"
+    R2_OBJ_ETAG="$(format_etag_for_if_match "$(extract_etag_from_headers "$r2_hdr_tmp")")"
   elif [[ "$verdict" == "missing" ]]; then
     R2_OBJ_STATUS="missing"
   else
@@ -1468,7 +1780,7 @@ r2_state_put_object_conditional() {
   } <<< "$put_parsed"
   if [[ "$p_st" == "ok" ]]; then
     R2_PUT_STATUS="ok"
-    R2_PUT_ETAG="$p_val"
+    R2_PUT_ETAG="$(format_etag_for_if_match "$p_val")"
   else
     R2_PUT_STATUS="error"
     R2_PUT_ERR="$p_val"
@@ -1476,38 +1788,93 @@ r2_state_put_object_conditional() {
   return 0
 }
 
-# Helper: check remote R2 rotation lock (fails closed on read error; refuses deploy if active).
-# Released tombstones (`{"state":"released",...}`) do not block deploys.
-check_remote_rotation_lock() {
+# Helper: check legacy remote R2 locks (rotation-lock.json and deploy-lock.json) for
+# backward-compatible migration safety alongside the unified cloud-conv-ops-lock.json mutex.
+check_legacy_remote_locks() {
   local bucket="$1"
   r2_state_validate_bucket_and_creds "$bucket"
-  echo "deploy-edge: checking shared remote rotation lock in R2 bucket '${bucket}' (${r2_key_rotation_lock})"
-  r2_state_get_object "$bucket" "$r2_key_rotation_lock"
-  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
-    die "refusing deployment: failed to read remote cloud-conv rotation lock from R2 bucket '${bucket}' (${R2_OBJ_ERR}). Use '--edge-only' for emergency Edge-only rollback without touching workers/pika-conv."
-  fi
-  if [[ "$R2_OBJ_STATUS" == "found" ]]; then
-    local lock_state=""
-    lock_state="$(
-      BODY="$R2_OBJ_BODY" node --input-type=module -e '
-        try {
-          const d = JSON.parse(process.env.BODY);
-          if (d && typeof d === "object" && d.state === "released") {
-            process.stdout.write("released");
-          } else {
+  local legacy_key=""
+  for legacy_key in "$r2_key_rotation_lock" "$r2_key_deploy_lock"; do
+    r2_state_get_object "$bucket" "$legacy_key"
+    if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+      die "refusing deployment: failed to read legacy remote lock '${bucket}/${legacy_key}' (${R2_OBJ_ERR}). Use '--edge-only' for emergency Edge-only rollback without touching workers/pika-conv."
+    fi
+    if [[ "$R2_OBJ_STATUS" == "found" ]]; then
+      local lock_state=""
+      lock_state="$(
+        BODY="$R2_OBJ_BODY" node --input-type=module -e '
+          try {
+            const d = JSON.parse(process.env.BODY);
+            if (d && typeof d === "object" && d.state === "released") {
+              process.stdout.write("released");
+            } else {
+              process.stdout.write("active");
+            }
+          } catch {
             process.stdout.write("active");
           }
-        } catch {
-          process.stdout.write("active");
+        '
+      )"
+      if [[ "$lock_state" != "released" ]]; then
+        local lock_summary
+        lock_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
+        if [[ "$legacy_key" == "$r2_key_rotation_lock" ]]; then
+          die "refusing deployment: active remote cloud-conv secret rotation lock exists in R2 bucket '${bucket}' (${legacy_key}: ${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying."
+        else
+          die "refusing deployment: active legacy remote R2 deploy lock exists in R2 bucket '${bucket}' (${legacy_key}: ${lock_summary:-locked}). Wait for it to finish or run '--force-release-ops-lock <leaseId>'."
+        fi
+      fi
+    fi
+  done
+}
+
+# Helper: preflight read-only check of unified remote R2 ops lock (cloud-conv-ops-lock.json)
+# AND legacy rotation/deploy locks (fails closed on read error or active lock).
+check_remote_ops_lock_preflight() {
+  local bucket="$1"
+  r2_state_validate_bucket_and_creds "$bucket"
+  echo "deploy-edge: checking shared remote ops mutex lock in R2 bucket '${bucket}' (${r2_key_ops_lock})"
+  check_legacy_remote_locks "$bucket"
+  r2_state_get_object "$bucket" "$r2_key_ops_lock"
+  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+    die "refusing deployment: failed to read remote cloud-conv ops lock from R2 bucket '${bucket}' (${R2_OBJ_ERR}). Use '--edge-only' for emergency Edge-only rollback without touching workers/pika-conv."
+  fi
+  if [[ "$R2_OBJ_STATUS" == "found" ]]; then
+    local lock_verdict=""
+    lock_verdict="$(
+      BODY="$R2_OBJ_BODY" node --input-type=module -e '
+        let d;
+        try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("active\tunknown\t\tcorrupt JSON"); process.exit(0); }
+        if (d && typeof d === "object" && d.state === "released") {
+          process.stdout.write("released\t\t\t");
+          process.exit(0);
         }
+        const op = typeof d?.op === "string" && d.op ? d.op : "unknown";
+        const leaseId = typeof d?.leaseId === "string" ? d.leaseId : "";
+        let expMs = null;
+        if (typeof d?.expiresAtMs === "number" && Number.isFinite(d.expiresAtMs)) {
+          expMs = d.expiresAtMs;
+        } else if (typeof d?.expiresAt === "string" && d.expiresAt.trim()) {
+          const parsed = Date.parse(d.expiresAt);
+          if (Number.isFinite(parsed)) expMs = parsed;
+        }
+        if (op === "deploy" && expMs !== null && Date.now() > expMs) {
+          process.stdout.write(`expired_deploy\t${op}\t${leaseId}\texpiredAt=${new Date(expMs).toISOString()}`);
+          process.exit(0);
+        }
+        const detail = `op=${op} leaseId=${leaseId || "<unset>"} host=${d?.host ?? "<unknown>"} acquiredAt=${d?.acquiredAt ?? "<unset>"} expiresAt=${d?.expiresAt ?? "<none>"}`;
+        process.stdout.write(`active\t${op}\t${leaseId}\t${detail}`);
       '
     )"
-    if [[ "$lock_state" == "released" ]]; then
+    local l_state="" l_op="" l_lease="" l_detail=""
+    IFS=$'\t' read -r l_state l_op l_lease l_detail <<< "$lock_verdict"
+    if [[ "$l_state" == "released" || "$l_state" == "expired_deploy" ]]; then
       return 0
     fi
-    local lock_summary
-    lock_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
-    die "refusing deployment: active remote cloud-conv secret rotation lock exists in R2 bucket '${bucket}' (${r2_key_rotation_lock}: ${lock_summary:-locked}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying."
+    if [[ "$l_op" == "rotate" ]]; then
+      die "refusing deployment: active remote cloud-conv secret rotation lock exists in R2 bucket '${bucket}' (${r2_key_ops_lock}: ${l_detail}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying (or after verifying live auth-status, run '--force-release-ops-lock ${l_lease:-<leaseId>}')."
+    fi
+    die "refusing deployment: active remote R2 ops lock already held at '${bucket}/${r2_key_ops_lock}' (${l_detail}). Wait for completion or run '--force-release-ops-lock ${l_lease:-<leaseId>}' if the holder crashed."
   fi
 }
 
@@ -1605,50 +1972,76 @@ read_remote_pi_durable_highwater() {
   REMOTE_PI_DURABLE_PENDING_LEASE="$hw_lease"
 }
 
-# Helper: acquire atomic R2 deploy lock using conditional PUT (Astra P0-02 + P1-12):
+# Helper: acquire single shared atomic R2 ops mutex lock (`_pika-ops/cloud-conv/cloud-conv-ops-lock.json`)
+# shared by BOTH deploy-edge.sh and rotate-cloud-conv-secret.sh (Astra P1-07 + Opus P1-7/P2-12):
+# - Checks legacy rotation-lock.json / deploy-lock.json first (migration backward-compat).
 # - GET 404 -> PUT with If-None-Match: *
 # - GET {"state":"released"} -> PUT with If-Match: "<etag>" (failing closed on HTTP 412!)
-# - GET active/unknown -> fail closed immediately.
-acquire_remote_deploy_lock() {
+# - GET active op=="deploy" with now > expiresAt -> conditional If-Match takeover!
+# - GET active unexpired deploy OR active op=="rotate" -> fail closed immediately!
+acquire_remote_ops_lock() {
   local bucket="$1"
-  local target_pi_ver="$2"
-  local target_conv_ver="$3"
+  local target_pi_ver="${2:-}"
+  local target_conv_ver="${3:-}"
+  local op_action="${4:-deploy}"
   [[ -n "$bucket" ]] || return 0
 
-  # Re-verify no active rotation lock immediately before acquiring deploy lock.
-  check_remote_rotation_lock "$bucket"
+  # Backward-compat read check for legacy active locks during migration.
+  check_legacy_remote_locks "$bucket"
 
   local acquire_mode="create"
   local acquire_etag=""
-  r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+  local takeover_note=""
+  r2_state_get_object "$bucket" "$r2_key_ops_lock"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
-    die "refusing deployment: failed to read remote R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (${R2_OBJ_ERR})"
+    die "refusing deployment: failed to read remote R2 ops lock '${bucket}/${r2_key_ops_lock}' (${R2_OBJ_ERR})"
   elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
-    local lock_state=""
-    lock_state="$(
+    local lock_eval=""
+    lock_eval="$(
       BODY="$R2_OBJ_BODY" node --input-type=module -e '
-        try {
-          const d = JSON.parse(process.env.BODY);
-          if (d && typeof d === "object" && d.state === "released") {
-            process.stdout.write("released");
-          } else {
-            process.stdout.write("active");
-          }
-        } catch {
-          process.stdout.write("active");
+        let d;
+        try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("active\tunknown\t\tcorrupt JSON"); process.exit(0); }
+        if (d && typeof d === "object" && d.state === "released") {
+          process.stdout.write("released\t\t\t");
+          process.exit(0);
         }
+        const op = typeof d?.op === "string" && d.op ? d.op : "unknown";
+        const leaseId = typeof d?.leaseId === "string" ? d.leaseId : "";
+        let expMs = null;
+        if (typeof d?.expiresAtMs === "number" && Number.isFinite(d.expiresAtMs)) {
+          expMs = d.expiresAtMs;
+        } else if (typeof d?.expiresAt === "string" && d.expiresAt.trim()) {
+          const parsed = Date.parse(d.expiresAt);
+          if (Number.isFinite(parsed)) expMs = parsed;
+        }
+        if (op === "deploy" && expMs !== null && Date.now() > expMs) {
+          process.stdout.write(`expired_deploy\t${op}\t${leaseId}\texpiredAt=${new Date(expMs).toISOString()} host=${d?.host ?? "<unknown>"}`);
+          process.exit(0);
+        }
+        const detail = `op=${op} leaseId=${leaseId || "<unset>"} host=${d?.host ?? "<unknown>"} acquiredAt=${d?.acquiredAt ?? "<unset>"} expiresAt=${d?.expiresAt ?? "<none>"}`;
+        process.stdout.write(`active\t${op}\t${leaseId}\t${detail}`);
       '
     )"
-    if [[ "$lock_state" == "released" ]]; then
+    local l_state="" l_op="" l_lease="" l_detail=""
+    IFS=$'\t' read -r l_state l_op l_lease l_detail <<< "$lock_eval"
+    if [[ "$l_state" == "released" ]]; then
       if [[ -z "$R2_OBJ_ETAG" ]]; then
-        die "refusing deployment: released R2 deploy lock tombstone '${bucket}/${r2_key_deploy_lock}' returned no ETag for conditional If-Match re-acquisition"
+        die "refusing deployment: released R2 ops lock tombstone '${bucket}/${r2_key_ops_lock}' returned no ETag for conditional If-Match re-acquisition"
       fi
       acquire_mode="match"
       acquire_etag="$R2_OBJ_ETAG"
+    elif [[ "$l_state" == "expired_deploy" ]]; then
+      if [[ -z "$R2_OBJ_ETAG" ]]; then
+        die "refusing deployment: expired R2 ops lock '${bucket}/${r2_key_ops_lock}' returned no ETag for conditional If-Match takeover"
+      fi
+      acquire_mode="match"
+      acquire_etag="$R2_OBJ_ETAG"
+      takeover_note="taking over expired deploy leaseId=${l_lease:-<unknown>} (${l_detail})"
     else
-      local existing_summary=""
-      existing_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
-      die "refusing deployment: active R2 deploy lock already held at '${bucket}/${r2_key_deploy_lock}' (existing=${existing_summary:-locked}). Another deploy is in flight or crashed mid-deploy."
+      if [[ "$l_op" == "rotate" ]]; then
+        die "refusing deployment: active remote cloud-conv secret rotation lock already held at '${bucket}/${r2_key_ops_lock}' (${l_detail}). Finish or resume 'scripts/rotate-cloud-conv-secret.sh --state-bucket ${bucket}' before deploying (or after verifying live auth-status, run '--force-release-ops-lock ${l_lease:-<leaseId>}')."
+      fi
+      die "refusing deployment: active remote R2 ops lock already held at '${bucket}/${r2_key_ops_lock}' (${l_detail}). Another deploy is in flight or crashed mid-deploy; wait for expiry or run '--force-release-ops-lock ${l_lease:-<leaseId>}'."
     fi
   fi
 
@@ -1665,71 +2058,85 @@ acquire_remote_deploy_lock() {
 
   local lock_payload
   lock_payload="$(
-    LEASE_ID="$deploy_lease_id" ACTOR="$actor_host" LOCK_PID="$$" WORKER="$conv_worker_name" PI_VER="$target_pi_ver" CONV_VER="$target_conv_ver" node --input-type=module -e '
-      const now = new Date().toISOString();
+    LEASE_ID="$deploy_lease_id" ACTOR="$actor_host" LOCK_PID="$$" WORKER="${conv_worker_name:-${edge_worker_name:-pika}}" PI_VER="$target_pi_ver" CONV_VER="$target_conv_ver" OP_ACTION="$op_action" TTL_SEC="$ops_lock_ttl_sec" node --input-type=module -e '
+      const nowMs = Date.now();
+      const ttlMs = Number(process.env.TTL_SEC) * 1000;
+      const expMs = nowMs + ttlMs;
+      const nowIso = new Date(nowMs).toISOString();
+      const expIso = new Date(expMs).toISOString();
       process.stdout.write(JSON.stringify({
         version: 1,
         state: "active",
+        op: "deploy",
+        action: process.env.OP_ACTION || "deploy",
         leaseId: process.env.LEASE_ID,
         host: process.env.ACTOR,
         pid: Number(process.env.LOCK_PID),
         workerName: process.env.WORKER,
         targetPiDurableVersion: process.env.PI_VER || null,
         targetConvVersion: process.env.CONV_VER || null,
-        acquiredAt: now,
-        updatedAt: now,
+        acquiredAt: nowIso,
+        acquiredAtMs: nowMs,
+        expiresAt: expIso,
+        expiresAtMs: expMs,
+        updatedAt: nowIso,
       }, null, 2));
     '
   )"
 
   if [[ "$acquire_mode" == "create" ]]; then
-    echo "deploy-edge: acquiring atomic R2 deploy lock in '${bucket}/${r2_key_deploy_lock}' (If-None-Match: *, leaseId=${deploy_lease_id})"
+    echo "deploy-edge: acquiring shared atomic R2 ops lock in '${bucket}/${r2_key_ops_lock}' (If-None-Match: *, op=deploy, leaseId=${deploy_lease_id}, ttl=${ops_lock_ttl_sec}s)"
+  elif [[ -n "$takeover_note" ]]; then
+    echo "deploy-edge: ${takeover_note} in '${bucket}/${r2_key_ops_lock}' (If-Match: ${acquire_etag}, new leaseId=${deploy_lease_id}, ttl=${ops_lock_ttl_sec}s)"
   else
-    echo "deploy-edge: re-acquiring released R2 deploy lock in '${bucket}/${r2_key_deploy_lock}' (If-Match: ${acquire_etag}, leaseId=${deploy_lease_id})"
+    echo "deploy-edge: re-acquiring released R2 ops lock in '${bucket}/${r2_key_ops_lock}' (If-Match: ${acquire_etag}, op=deploy, leaseId=${deploy_lease_id}, ttl=${ops_lock_ttl_sec}s)"
   fi
-  r2_state_put_object_conditional "$bucket" "$r2_key_deploy_lock" "$lock_payload" "$acquire_mode" "$acquire_etag"
+  r2_state_put_object_conditional "$bucket" "$r2_key_ops_lock" "$lock_payload" "$acquire_mode" "$acquire_etag"
   if [[ "$R2_PUT_STATUS" == "precondition_failed" ]]; then
     local existing_summary=""
-    r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+    r2_state_get_object "$bucket" "$r2_key_ops_lock"
     if [[ "$R2_OBJ_STATUS" == "found" ]]; then
       existing_summary="$(printf '%s' "$R2_OBJ_BODY" | tr '\n' ' ' | head -c 256 || true)"
     fi
-    die "refusing deployment: failed to acquire atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' (${R2_PUT_ERR}; existing=${existing_summary:-locked}). Another deploy won the lock concurrently."
+    die "refusing deployment: failed to acquire shared atomic R2 ops lock '${bucket}/${r2_key_ops_lock}' (${R2_PUT_ERR}; existing=${existing_summary:-locked}). Another deploy or secret rotation won the lock concurrently."
   elif [[ "$R2_PUT_STATUS" != "ok" ]]; then
-    die "refusing deployment: failed to acquire atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}': ${R2_PUT_ERR}"
+    die "refusing deployment: failed to acquire shared atomic R2 ops lock '${bucket}/${r2_key_ops_lock}': ${R2_PUT_ERR}"
   fi
 
   deploy_lock_etag="$R2_PUT_ETAG"
   if [[ -z "$deploy_lock_etag" ]]; then
-    r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+    r2_state_get_object "$bucket" "$r2_key_ops_lock"
     if [[ "$R2_OBJ_STATUS" != "found" || -z "$R2_OBJ_ETAG" ]]; then
-      die "refusing deployment: acquired R2 deploy lock '${bucket}/${r2_key_deploy_lock}' but could not obtain object ETag for owner-fenced release"
+      die "refusing deployment: acquired R2 ops lock '${bucket}/${r2_key_ops_lock}' but could not obtain object ETag for owner-fenced release"
     fi
     local verified_lease
     verified_lease="$(BODY="$R2_OBJ_BODY" node --input-type=module -e 'try { process.stdout.write(String(JSON.parse(process.env.BODY)?.leaseId ?? "")); } catch {}')"
     if [[ "$verified_lease" != "$deploy_lease_id" ]]; then
-      die "refusing deployment: R2 deploy lock leaseId mismatch immediately after acquire (expected=${deploy_lease_id}, got=${verified_lease})"
+      die "refusing deployment: R2 ops lock leaseId mismatch immediately after acquire (expected=${deploy_lease_id}, got=${verified_lease})"
     fi
     deploy_lock_etag="$R2_OBJ_ETAG"
   fi
   deploy_lock_held=1
+
+  # Post-acquire migration defense-in-depth: re-verify no legacy lock became active concurrently.
+  check_legacy_remote_locks "$bucket"
 }
 
-# Helper: owner-fenced release of atomic R2 deploy lock via conditional PUT tombstone
-# (`{"state":"released","leaseId":"<id>","releasedAt":<ms>}` with If-Match: "<etag>";
+# Helper: owner-fenced release of shared atomic R2 ops lock via conditional PUT tombstone
+# (`{"state":"released","op":"deploy","leaseId":"<id>","releasedAt":<ms>}` with If-Match: "<etag>";
 # Cloudflare R2 does not support conditional DELETE If-Match).
-release_remote_deploy_lock() {
+release_remote_ops_lock() {
   local bucket="$1"
   local strict_mode="${2:-1}"
   if (( deploy_lock_held == 0 )) || [[ -z "$bucket" ]]; then
     return 0
   fi
 
-  r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+  r2_state_get_object "$bucket" "$r2_key_ops_lock"
   if [[ "$R2_OBJ_STATUS" != "found" ]]; then
     deploy_lock_held=0
     if (( strict_mode == 1 )); then
-      die "failed to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}': lock object missing or unreadable (${R2_OBJ_STATUS}: ${R2_OBJ_ERR})"
+      die "failed to release R2 ops lock '${bucket}/${r2_key_ops_lock}': lock object missing or unreadable (${R2_OBJ_STATUS}: ${R2_OBJ_ERR})"
     fi
     return 1
   fi
@@ -1739,60 +2146,177 @@ release_remote_deploy_lock() {
     BODY="$R2_OBJ_BODY" node --input-type=module -e '
       try {
         const d = JSON.parse(process.env.BODY);
-        process.stdout.write(`${String(d?.state ?? "active")}\t${String(d?.leaseId ?? "")}`);
+        process.stdout.write(`${String(d?.state ?? "active")}\t${String(d?.leaseId ?? "")}\t${String(d?.op ?? "")}`);
       } catch {
-        process.stdout.write("corrupt\t");
+        process.stdout.write("corrupt\t\t");
       }
     '
   )"
-  local current_state="" current_lease=""
-  IFS=$'\t' read -r current_state current_lease <<< "$lock_meta"
+  local current_state="" current_lease="" current_op=""
+  IFS=$'\t' read -r current_state current_lease current_op <<< "$lock_meta"
   if [[ "$current_state" == "released" ]]; then
     deploy_lock_held=0
     if (( strict_mode == 1 )); then
-      die "refusing to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}': lock was already released externally"
+      die "refusing to release R2 ops lock '${bucket}/${r2_key_ops_lock}': lock was already released externally"
     fi
     return 1
   fi
   if [[ "$current_lease" != "$deploy_lease_id" ]]; then
     deploy_lock_held=0
     if (( strict_mode == 1 )); then
-      die "refusing to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}': leaseId mismatch (expected=${deploy_lease_id}, observed=${current_lease})"
+      die "refusing to release R2 ops lock '${bucket}/${r2_key_ops_lock}': leaseId mismatch (expected=${deploy_lease_id}, observed=${current_lease})"
     fi
     return 1
   fi
   if [[ -n "$deploy_lock_etag" && -n "$R2_OBJ_ETAG" && "$R2_OBJ_ETAG" != "$deploy_lock_etag" ]]; then
     deploy_lock_held=0
     if (( strict_mode == 1 )); then
-      die "refusing to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}': ETag drift detected (expected=${deploy_lock_etag}, observed=${R2_OBJ_ETAG})"
+      die "refusing to release R2 ops lock '${bucket}/${r2_key_ops_lock}': ETag drift detected (expected=${deploy_lock_etag}, observed=${R2_OBJ_ETAG})"
     fi
     return 1
   fi
 
   local release_payload
   release_payload="$(
-    LEASE_ID="$deploy_lease_id" node --input-type=module -e '
+    LEASE_ID="$deploy_lease_id" OP_NAME="${current_op:-deploy}" node --input-type=module -e '
+      const nowMs = Date.now();
       process.stdout.write(JSON.stringify({
         version: 1,
         state: "released",
+        op: process.env.OP_NAME || "deploy",
         leaseId: process.env.LEASE_ID,
-        releasedAt: Date.now(),
+        releasedAt: nowMs,
+        releasedAtIso: new Date(nowMs).toISOString(),
       }, null, 2));
     '
   )"
 
-  r2_state_put_object_conditional "$bucket" "$r2_key_deploy_lock" "$release_payload" "match" "$R2_OBJ_ETAG"
+  r2_state_put_object_conditional "$bucket" "$r2_key_ops_lock" "$release_payload" "match" "$R2_OBJ_ETAG"
   deploy_lock_held=0
   deploy_lock_etag=""
   if [[ "$R2_PUT_STATUS" != "ok" ]]; then
     if (( strict_mode == 1 )); then
-      die "failed to release R2 deploy lock '${bucket}/${r2_key_deploy_lock}' via conditional PUT tombstone (If-Match): ${R2_PUT_ERR}"
+      die "failed to release R2 ops lock '${bucket}/${r2_key_ops_lock}' via conditional PUT tombstone (If-Match): ${R2_PUT_ERR}"
     fi
     return 1
   fi
-  echo "deploy-edge: released atomic R2 deploy lock '${bucket}/${r2_key_deploy_lock}' via conditional PUT tombstone (leaseId=${deploy_lease_id})"
+  echo "deploy-edge: released shared atomic R2 ops lock '${bucket}/${r2_key_ops_lock}' via conditional PUT tombstone (leaseId=${deploy_lease_id})"
   return 0
 }
+
+# Helper: explicit operator recovery command (`--force-release-ops-lock <leaseId>` /
+# `--force-release-deploy-lock <leaseId>`, Opus P1-7). Verifies exact leaseId match and
+# writes a released tombstone with conditional If-Match so a new lock holder can never be clobbered.
+force_release_remote_ops_lock() {
+  local bucket="$1"
+  local target_lease="$2"
+  r2_state_validate_bucket_and_creds "$bucket"
+
+  local actor_host
+  if is_truthy "${GITHUB_ACTIONS:-}"; then
+    actor_host="github-actions:${GITHUB_RUN_ID:-unknown}"
+  else
+    actor_host="$(hostname 2>/dev/null || echo unknown)"
+  fi
+
+  local lock_key=""
+  local found_active_key=""
+  local found_body=""
+  local found_etag=""
+  for lock_key in "$r2_key_ops_lock" "$r2_key_deploy_lock" "$r2_key_rotation_lock"; do
+    r2_state_get_object "$bucket" "$lock_key"
+    if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+      die "failed to read remote R2 lock '${bucket}/${lock_key}': ${R2_OBJ_ERR}"
+    fi
+    if [[ "$R2_OBJ_STATUS" == "found" ]]; then
+      local st_chk=""
+      st_chk="$(
+        BODY="$R2_OBJ_BODY" node --input-type=module -e '
+          try {
+            const d = JSON.parse(process.env.BODY);
+            process.stdout.write(d && typeof d === "object" && d.state === "released" ? "released" : "active");
+          } catch {
+            process.stdout.write("active");
+          }
+        '
+      )"
+      if [[ "$st_chk" != "released" ]]; then
+        found_active_key="$lock_key"
+        found_body="$R2_OBJ_BODY"
+        found_etag="$R2_OBJ_ETAG"
+        break
+      fi
+    fi
+  done
+
+  if [[ -z "$found_active_key" ]]; then
+    die "no active remote R2 ops lock found in bucket '${bucket}' (checked ${r2_key_ops_lock}, ${r2_key_deploy_lock}, ${r2_key_rotation_lock})"
+  fi
+  if [[ -z "$found_etag" ]]; then
+    die "active remote R2 lock '${bucket}/${found_active_key}' returned no ETag for conditional If-Match force release"
+  fi
+
+  local meta=""
+  meta="$(
+    BODY="$found_body" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(`${String(d?.leaseId ?? "")}\t${String(d?.op ?? "")}`);
+      } catch {
+        process.stdout.write("\t");
+      }
+    '
+  )"
+  local actual_lease="" actual_op=""
+  IFS=$'\t' read -r actual_lease actual_op <<< "$meta"
+  if [[ "$actual_lease" != "$target_lease" ]]; then
+    die "refusing force-release on '${bucket}/${found_active_key}': leaseId mismatch (requested=${target_lease}, observed=${actual_lease:-<missing>})"
+  fi
+
+  local release_payload
+  release_payload="$(
+    LEASE_ID="$actual_lease" OP_NAME="${actual_op:-deploy}" ACTOR="$actor_host" node --input-type=module -e '
+      const nowMs = Date.now();
+      process.stdout.write(JSON.stringify({
+        version: 1,
+        state: "released",
+        op: process.env.OP_NAME || "deploy",
+        leaseId: process.env.LEASE_ID,
+        releasedAt: nowMs,
+        releasedAtIso: new Date(nowMs).toISOString(),
+        forcedRelease: true,
+        forcedBy: process.env.ACTOR,
+      }, null, 2));
+    '
+  )"
+
+  r2_state_put_object_conditional "$bucket" "$found_active_key" "$release_payload" "match" "$found_etag"
+  if [[ "$R2_PUT_STATUS" != "ok" ]]; then
+    die "failed to force-release R2 ops lock '${bucket}/${found_active_key}' (If-Match ${found_etag}): ${R2_PUT_ERR}"
+  fi
+  echo "deploy-edge: force-released remote R2 ops lock '${bucket}/${found_active_key}' via conditional PUT tombstone (leaseId=${actual_lease}, op=${actual_op:-deploy}, forcedBy=${actor_host})"
+}
+
+if [[ -n "$force_release_ops_lock" ]]; then
+  if [[ -z "$state_bucket" ]]; then
+    if [[ -n "$tf_bin" && -d "$tf_dir" ]]; then
+      tf_err_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tf-err.XXXXXX")"
+      tf_rc=0
+      tf_r2_bucket="$("$tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>"$tf_err_tmp")" || tf_rc=$?
+      tf_err_msg="$(tr '\n' ' ' < "$tf_err_tmp" | head -c 200 || true)"
+      rm -f "$tf_err_tmp"
+      if (( tf_rc == 0 )) && [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
+        state_bucket="$tf_r2_bucket"
+      else
+        die "--force-release-ops-lock requires --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET or a readable Terraform output 'r2_bucket_name' (${tf_err_msg:-unavailable})"
+      fi
+    else
+      die "--force-release-ops-lock requires --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET (or Terraform directory '$tf_dir')"
+    fi
+  fi
+  force_release_remote_ops_lock "$state_bucket" "$force_release_ops_lock"
+  exit 0
+fi
 
 # Helper: monotonically update local deployed-pi-durable-version file.
 update_local_pi_durable_highwater() {
@@ -2133,12 +2657,16 @@ resolve_live_edge_url() {
   return 0
 }
 
-# Helper: verify live /api/health endpoint.
+# Helper: strictly verify live /api/health endpoint including exact cloudMode booleans
+# (Astra P1-08 + Opus P2-13: rejects missing cloudMode/fields or opposite booleans!).
 verify_live_health() {
   local base_url="$1"
-  local accept_new_val="$2"
+  local exp_enabled="${2:-false}"
+  local exp_accept_new="${3:-false}"
+  local exp_drain="${4:-false}"
+  local exp_pause="${5:-false}"
   local health_url="${base_url%/}/api/health"
-  echo "deploy-edge: verifying live health at $health_url"
+  echo "deploy-edge: verifying live health at $health_url (expected cloudMode: enabled=${exp_enabled} acceptNew=${exp_accept_new} drainMode=${exp_drain} pauseExec=${exp_pause})"
 
   local attempt=1
   local last_body=""
@@ -2149,7 +2677,7 @@ verify_live_health() {
       last_body="$body"
       local check_res=""
       check_res="$(
-        BODY="$body" EXPECTED_VER="$expected_health_version" ACCEPT_NEW="$accept_new_val" EDGE_ONLY="$edge_only" node --input-type=module -e '
+        BODY="$body" EXPECTED_VER="$expected_health_version" EXP_ENABLED="$exp_enabled" EXP_ACCEPT="$exp_accept_new" EXP_DRAIN="$exp_drain" EXP_PAUSE="$exp_pause" node --input-type=module -e '
           let parsed;
           try { parsed = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:invalid JSON"); process.exit(0); }
           const ver = typeof parsed?.version === "string" ? parsed.version : "";
@@ -2158,14 +2686,51 @@ verify_live_health() {
             process.stdout.write(`err:version=${ver} expected=${process.env.EXPECTED_VER}`);
             process.exit(0);
           }
-          if (process.env.ACCEPT_NEW === "true" && process.env.EDGE_ONLY !== "1") {
-            const features = Array.isArray(parsed?.features) ? parsed.features : [];
+          const toBool = (s) => s === "true";
+          const expEnabled = toBool(process.env.EXP_ENABLED);
+          const expAccept = toBool(process.env.EXP_ACCEPT);
+          const expDrain = toBool(process.env.EXP_DRAIN);
+          const expPause = toBool(process.env.EXP_PAUSE);
+          const expectVisible = expEnabled || expDrain || expPause;
+          const features = Array.isArray(parsed?.features) ? parsed.features : [];
+          const cm = parsed?.cloudMode;
+          if (expectVisible) {
             if (!features.includes("cloud_conversations")) {
-              process.stdout.write("err:PIKA_CLOUD_CONV_ACCEPT_NEW=true but /api/health features lacks cloud_conversations");
+              process.stdout.write("err:cloud mode expected active but /api/health features lacks cloud_conversations");
+              process.exit(0);
+            }
+            if (!cm || typeof cm !== "object" || Array.isArray(cm)) {
+              process.stdout.write("err:missing cloudMode object in /api/health response");
+              process.exit(0);
+            }
+            const checks = [
+              ["enabled", expEnabled],
+              ["acceptNew", expAccept],
+              ["drainMode", expDrain],
+              ["pauseExec", expPause],
+            ];
+            for (const [k, exp] of checks) {
+              if (typeof cm[k] !== "boolean") {
+                process.stdout.write(`err:cloudMode.${k} missing or non-boolean (got ${JSON.stringify(cm[k])}, expected ${exp})`);
+                process.exit(0);
+              }
+              if (cm[k] !== exp) {
+                process.stdout.write(`err:cloudMode.${k}=${cm[k]} (expected ${exp})`);
+                process.exit(0);
+              }
+            }
+          } else if (cm !== undefined) {
+            if (!cm || typeof cm !== "object" || Array.isArray(cm)) {
+              process.stdout.write("err:malformed cloudMode object in /api/health response");
+              process.exit(0);
+            }
+            if (cm.acceptNew === true || cm.enabled === true || cm.drainMode === true || cm.pauseExec === true) {
+              process.stdout.write(`err:unexpected active cloudMode in /api/health (${JSON.stringify(cm)}; expected disabled/no-write)`);
               process.exit(0);
             }
           }
-          process.stdout.write(`ok:${ver}`);
+          const modeSummary = cm ? ` cloudMode={enabled:${cm.enabled},acceptNew:${cm.acceptNew},drainMode:${cm.drainMode},pauseExec:${cm.pauseExec}}` : "";
+          process.stdout.write(`ok:${ver}${modeSummary}`);
         '
       )"
       if [[ "$check_res" == ok:* ]]; then
@@ -2188,41 +2753,54 @@ verify_live_health() {
   die "live /api/health verification failed at ${health_url}: ${last_err} (last body: ${last_body:-<empty>})"
 }
 
-# Helper: single-shot non-fatal live pre-write probe checking /api/health AND signed
-# GET /__internal/cloud-conv/auth-status (edge.stage1Capable === true & matching {edge, conv} fps).
-# Sets PRE_STAGE1_PROBE_OK / PRE_STAGE1_PROBE_REASON and returns 0 iff fully verified.
-PRE_STAGE1_PROBE_OK=""
-PRE_STAGE1_PROBE_REASON=""
-probe_live_stage1_and_auth_status() {
+# Helper: quick single-shot probe of live /api/health to detect whether live Edge currently has
+# Cloud Writer enabled (used to enforce safe no-write-first upgrade ordering when writer_enabled=0).
+probe_live_health_writer_active() {
   local base_url="$1"
-  PRE_STAGE1_PROBE_OK=""
-  PRE_STAGE1_PROBE_REASON=""
-
   local health_url="${base_url%/}/api/health"
-  local health_body=""
-  if ! health_body="$(curl -fsS --max-time 15 "$health_url" 2>/dev/null)"; then
-    PRE_STAGE1_PROBE_REASON="live /api/health unreachable at ${health_url}"
+  local body=""
+  if ! body="$(curl -fsS --max-time 10 "$health_url" 2>/dev/null)"; then
     return 1
   fi
-  local health_ok=""
-  health_ok="$(
-    BODY="$health_body" node --input-type=module -e '
-      let parsed;
-      try { parsed = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:invalid JSON from /api/health"); process.exit(0); }
-      const ver = typeof parsed?.version === "string" ? parsed.version : "";
-      if (!ver) { process.stdout.write("err:missing version field in /api/health"); process.exit(0); }
-      process.stdout.write(`ok:${ver}`);
+  local active=""
+  active="$(
+    BODY="$body" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(d?.cloudMode?.enabled === true && d?.cloudMode?.acceptNew === true ? "yes" : "no");
+      } catch {
+        process.stdout.write("no");
+      }
     '
   )"
-  if [[ "$health_ok" != ok:* ]]; then
-    PRE_STAGE1_PROBE_REASON="${health_ok#err:}"
-    return 1
-  fi
+  [[ "$active" == "yes" ]]
+}
 
+# Helper: live pre-write Stage 1 probe with retries/backoff and strict error classification
+# (Astra P1-08 + Opus P1-4):
+# - Sets PRE_STAGE1_PROBE_VERDICT = "verified" | "not_stage1" | "abort"
+# - ONLY HTTP 404, HTTP 503 `cloud_conv_disabled` (or `cloud_conv_secret_unconfigured` / 401
+#   when --sync-cloud-conv-secret is set AND live acceptNew != true), or `stage1Capable !== true`
+#   is classified as "not_stage1".
+# - Transient curl errors, other 5xx, or 401 without --sync-cloud-conv-secret retry with backoff
+#   and return "abort" BEFORE mutating live Edge!
+PRE_STAGE1_PROBE_VERDICT=""
+PRE_STAGE1_PROBE_OK=""
+PRE_STAGE1_PROBE_REASON=""
+PRE_STAGE1_LIVE_ACCEPT_NEW=0
+probe_live_stage1_and_auth_status() {
+  local base_url="$1"
+  PRE_STAGE1_PROBE_VERDICT="abort"
+  PRE_STAGE1_PROBE_OK=""
+  PRE_STAGE1_PROBE_REASON=""
+  PRE_STAGE1_LIVE_ACCEPT_NEW=0
+
+  local health_url="${base_url%/}/api/health"
   local status_url="${base_url%/}/__internal/cloud-conv/auth-status"
   local primary_secret="${PIKA_CLOUD_CONV_SECRET:-}"
   local next_secret="${PIKA_CLOUD_CONV_SECRET_NEXT:-}"
   if [[ -z "$primary_secret" && -z "$next_secret" ]]; then
+    PRE_STAGE1_PROBE_VERDICT="abort"
     PRE_STAGE1_PROBE_REASON="no PIKA_CLOUD_CONV_SECRET or PIKA_CLOUD_CONV_SECRET_NEXT set"
     return 1
   fi
@@ -2236,106 +2814,209 @@ probe_live_stage1_and_auth_status() {
     expected_send_key="${PIKA_CLOUD_CONV_SEND_KEY:-primary}"
   fi
 
-  local ts_ms
-  ts_ms="$(node -e 'process.stdout.write(String(Date.now()))')"
-  local signed_ok=0
-  local resp_body=""
-  local resp_code=""
+  local attempt=1
   local last_err=""
-  local pair
-  for pair in "primary" "next"; do
-    local candidate_key="$pair"
-    local candidate_secret=""
-    if [[ "$pair" == "primary" ]]; then
-      candidate_secret="$primary_secret"
-    else
-      candidate_secret="$next_secret"
-    fi
-    [[ -n "$candidate_secret" ]] || continue
+  while (( attempt <= verify_attempts )); do
+    local tmp_health_body
+    tmp_health_body="$(mktemp "${TMPDIR:-/tmp}/pika-pre-health.XXXXXX")"
+    local h_code=""
+    local h_rc=0
+    h_code="$(curl -sS --max-time 15 -H "Accept: application/json" -o "$tmp_health_body" -w '%{http_code}' "$health_url")" || h_rc=$?
+    local health_body
+    health_body="$(cat "$tmp_health_body" 2>/dev/null || true)"
+    rm -f "$tmp_health_body"
 
-    local sig
-    sig="$(sign_auth_status_hmac "$candidate_secret" "$candidate_key" "$ts_ms" "c2e")"
-    local tmp_auth_body
-    tmp_auth_body="$(mktemp "${TMPDIR:-/tmp}/pika-pre-auth-status.XXXXXX")"
-    local c_rc=0
-    resp_code="$(
-      cat <<EOF | curl -sS --max-time 15 -K - -o "$tmp_auth_body" -w '%{http_code}' "$status_url"
+    if (( h_rc != 0 )); then
+      last_err="live /api/health network failure at ${health_url} (curl exit ${h_rc})"
+    elif [[ "$h_code" != "200" ]]; then
+      last_err="live /api/health returned HTTP ${h_code} at ${health_url} (${health_body:0:120})"
+    else
+      local health_parsed=""
+      health_parsed="$(
+        BODY="$health_body" node --input-type=module -e '
+          let parsed;
+          try { parsed = JSON.parse(process.env.BODY); } catch { process.stdout.write("ERR\tinvalid JSON from /api/health\t0\t0"); process.exit(0); }
+          const ver = typeof parsed?.version === "string" ? parsed.version : "";
+          if (!ver) { process.stdout.write("ERR\tmissing version field in /api/health\t0\t0"); process.exit(0); }
+          const cmEnabled = parsed?.cloudMode?.enabled === true ? "1" : "0";
+          const cmAccept = parsed?.cloudMode?.acceptNew === true ? "1" : "0";
+          process.stdout.write(`OK\t${ver}\t${cmEnabled}\t${cmAccept}`);
+        '
+      )"
+      local h_st="" h_ver="" h_en="" h_acc=""
+      IFS=$'\t' read -r h_st h_ver h_en h_acc <<< "$health_parsed"
+      if [[ "$h_st" != "OK" ]]; then
+        last_err="$h_ver"
+      else
+        PRE_STAGE1_LIVE_ACCEPT_NEW="$h_acc"
+        if [[ "$h_en" == "1" ]]; then
+          PRE_STAGE1_PROBE_OK="liveCloudEnabled=true "
+        fi
+
+        local ts_ms
+        ts_ms="$(node -e 'process.stdout.write(String(Date.now()))')"
+        local resp_body=""
+        local resp_code=""
+        local c_rc=0
+        local saw_401=0
+        local saw_200=0
+        local pair
+        for pair in "primary" "next"; do
+          local candidate_key="$pair"
+          local candidate_secret=""
+          if [[ "$pair" == "primary" ]]; then
+            candidate_secret="$primary_secret"
+          else
+            candidate_secret="$next_secret"
+          fi
+          [[ -n "$candidate_secret" ]] || continue
+
+          local sig
+          sig="$(sign_auth_status_hmac "$candidate_secret" "$candidate_key" "$ts_ms" "c2e")"
+          local tmp_auth_body
+          tmp_auth_body="$(mktemp "${TMPDIR:-/tmp}/pika-pre-auth-status.XXXXXX")"
+          c_rc=0
+          resp_code="$(
+            cat <<EOF | curl -sS --max-time 15 -K - -o "$tmp_auth_body" -w '%{http_code}' "$status_url"
 header = "X-Pika-Cloud-Conv-Proto: 1"
 header = "X-Pika-Cloud-Conv-Key-Id: ${candidate_key}"
 header = "X-Pika-Cloud-Conv-Timestamp: ${ts_ms}"
 header = "X-Pika-Cloud-Conv-Token: ${sig}"
 header = "Accept: application/json"
 EOF
-    )" || c_rc=$?
-    resp_body="$(cat "$tmp_auth_body" 2>/dev/null || true)"
-    rm -f "$tmp_auth_body"
+          )" || c_rc=$?
+          resp_body="$(cat "$tmp_auth_body" 2>/dev/null || true)"
+          rm -f "$tmp_auth_body"
 
-    if (( c_rc != 0 )); then
-      last_err="network error calling ${status_url} (curl exit ${c_rc})"
-      break
+          if (( c_rc != 0 )); then
+            last_err="network error calling ${status_url} (curl exit ${c_rc})"
+            break
+          fi
+          if [[ "$resp_code" == "200" ]]; then
+            saw_200=1
+            break
+          elif [[ "$resp_code" == "401" ]]; then
+            saw_401=1
+            last_err="HTTP 401 from ${status_url} with key_id=${candidate_key}"
+            continue
+          else
+            break
+          fi
+        done
+
+        if (( c_rc == 0 )); then
+          if (( saw_200 == 1 )); then
+            local check_res=""
+            check_res="$(
+              BODY="$resp_body" EXP_PRIMARY_FP="$expected_primary_fp" EXP_SEND_KEY="$expected_send_key" node --input-type=module -e '
+                let d;
+                try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("abort\tinvalid JSON from auth-status"); process.exit(0); }
+                if (d?.edge?.stage1Capable !== true) {
+                  process.stdout.write(`not_stage1\tedge.stage1Capable=${JSON.stringify(d?.edge?.stage1Capable)} (expected true)`);
+                  process.exit(0);
+                }
+                if (String(d?.edge?.proto ?? "") !== "1" || String(d?.conv?.proto ?? "") !== "1") {
+                  process.stdout.write(`abort\tproto mismatch (edge=${JSON.stringify(d?.edge?.proto)}, conv=${JSON.stringify(d?.conv?.proto)}; expected 1)`);
+                  process.exit(0);
+                }
+                const ep = d?.edge?.primaryFp ?? null;
+                const cp = d?.conv?.primaryFp ?? null;
+                const ek = d?.edge?.sendKey ?? null;
+                const ck = d?.conv?.sendKey ?? null;
+                if (!ep || !cp) {
+                  process.stdout.write(`abort\tmissing primaryFp (edge=${ep}, conv=${cp})`);
+                  process.exit(0);
+                }
+                if (ep !== cp) {
+                  process.stdout.write(`abort\tprimaryFp mismatch (edge=${ep}, conv=${cp})`);
+                  process.exit(0);
+                }
+                if (process.env.EXP_PRIMARY_FP && ep !== process.env.EXP_PRIMARY_FP) {
+                  process.stdout.write(`abort\tlive primaryFp=${ep} does not match expected fp=${process.env.EXP_PRIMARY_FP}`);
+                  process.exit(0);
+                }
+                if (!ek || !ck || ek !== ck) {
+                  process.stdout.write(`abort\tsendKey mismatch (edge=${ek}, conv=${ck})`);
+                  process.exit(0);
+                }
+                if (process.env.EXP_SEND_KEY && ek !== process.env.EXP_SEND_KEY) {
+                  process.stdout.write(`abort\tlive sendKey=${ek} does not match target sendKey=${process.env.EXP_SEND_KEY}`);
+                  process.exit(0);
+                }
+                process.stdout.write(`verified\tstage1Capable=true proto=1 primaryFp=${ep} sendKey=${ek} liveConvVersion=${d?.conv?.workerVersion ?? "<unset>"}`);
+              '
+            )"
+            local c_verdict="" c_msg=""
+            IFS=$'\t' read -r c_verdict c_msg <<< "$check_res"
+            if [[ "$c_verdict" == "verified" ]]; then
+              PRE_STAGE1_PROBE_VERDICT="verified"
+              PRE_STAGE1_PROBE_OK="version=${h_ver} ${c_msg}"
+              return 0
+            elif [[ "$c_verdict" == "not_stage1" ]]; then
+              PRE_STAGE1_PROBE_VERDICT="not_stage1"
+              PRE_STAGE1_PROBE_REASON="$c_msg"
+              return 1
+            else
+              last_err="$c_msg"
+            fi
+          elif [[ "$resp_code" == "404" ]]; then
+            if (( PRE_STAGE1_LIVE_ACCEPT_NEW == 1 )); then
+              last_err="HTTP 404 from ${status_url} while live /api/health reports cloudMode.acceptNew=true"
+            else
+              PRE_STAGE1_PROBE_VERDICT="not_stage1"
+              PRE_STAGE1_PROBE_REASON="HTTP 404 from ${status_url} (live Edge lacks Stage 1 auth-status route)"
+              return 1
+            fi
+          elif [[ "$resp_code" == "503" ]]; then
+            local err_code=""
+            err_code="$(
+              BODY="$resp_body" node --input-type=module -e '
+                try {
+                  const d = JSON.parse(process.env.BODY);
+                  process.stdout.write(String(d?.error ?? d?.code ?? ""));
+                } catch {}
+              '
+            )"
+            if [[ "$err_code" == "cloud_conv_disabled" && "$PRE_STAGE1_LIVE_ACCEPT_NEW" == "0" ]]; then
+              PRE_STAGE1_PROBE_VERDICT="not_stage1"
+              PRE_STAGE1_PROBE_REASON="HTTP 503 cloud_conv_disabled from ${status_url} (live Edge has Cloud Conversations disabled)"
+              return 1
+            elif [[ "$err_code" == "cloud_conv_secret_unconfigured" && "$sync_cloud_conv_secret" == "1" && "$PRE_STAGE1_LIVE_ACCEPT_NEW" == "0" ]]; then
+              PRE_STAGE1_PROBE_VERDICT="not_stage1"
+              PRE_STAGE1_PROBE_REASON="HTTP 503 cloud_conv_secret_unconfigured from ${status_url} with --sync-cloud-conv-secret"
+              return 1
+            else
+              last_err="HTTP 503 from ${status_url} (error=${err_code:-<unknown>}, body=${resp_body:0:120})"
+            fi
+          elif (( saw_401 == 1 )); then
+            if (( sync_cloud_conv_secret == 1 && PRE_STAGE1_LIVE_ACCEPT_NEW == 0 )); then
+              PRE_STAGE1_PROBE_VERDICT="not_stage1"
+              PRE_STAGE1_PROBE_REASON="HTTP 401 from ${status_url} with --sync-cloud-conv-secret and live acceptNew=false"
+              return 1
+            fi
+            last_err="HTTP 401 from ${status_url} (configured PIKA_CLOUD_CONV_SECRET rejected by live Edge; pass --sync-cloud-conv-secret only during initial enablement or update CI secret after rotation)"
+          else
+            last_err="HTTP ${resp_code} from ${status_url} (${resp_body:0:120})"
+          fi
+        fi
+      fi
     fi
-    if [[ "$resp_code" == "200" ]]; then
-      signed_ok=1
-      break
-    elif [[ "$resp_code" == "401" ]]; then
-      last_err="HTTP 401 with key_id=${candidate_key}"
-      continue
-    else
-      last_err="HTTP ${resp_code} from ${status_url} (${resp_body:0:120})"
-      break
+
+    if (( attempt < verify_attempts )); then
+      local sleep_sec=$(( verify_interval_sec * attempt ))
+      if (( sleep_sec > 15 )); then
+        sleep_sec=15
+      fi
+      echo "deploy-edge: pre-deploy Stage 1 probe attempt ${attempt}/${verify_attempts} (${last_err}), retrying in ${sleep_sec}s..."
+      if (( sleep_sec > 0 )); then
+        sleep "$sleep_sec"
+      fi
     fi
+    attempt=$((attempt + 1))
   done
 
-  if (( signed_ok == 0 )); then
-    PRE_STAGE1_PROBE_REASON="${last_err:-auth-status probe failed}"
-    return 1
-  fi
-
-  local check_res=""
-  check_res="$(
-    BODY="$resp_body" EXP_PRIMARY_FP="$expected_primary_fp" EXP_SEND_KEY="$expected_send_key" node --input-type=module -e '
-      let d;
-      try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:invalid JSON from auth-status"); process.exit(0); }
-      if (d?.edge?.stage1Capable !== true) {
-        process.stdout.write(`err:edge.stage1Capable=${JSON.stringify(d?.edge?.stage1Capable)} (expected true)`);
-        process.exit(0);
-      }
-      if (String(d?.edge?.proto ?? "") !== "1" || String(d?.conv?.proto ?? "") !== "1") {
-        process.stdout.write(`err:proto mismatch (edge=${JSON.stringify(d?.edge?.proto)}, conv=${JSON.stringify(d?.conv?.proto)}; expected 1)`);
-        process.exit(0);
-      }
-      const ep = d?.edge?.primaryFp ?? null;
-      const cp = d?.conv?.primaryFp ?? null;
-      const ek = d?.edge?.sendKey ?? null;
-      const ck = d?.conv?.sendKey ?? null;
-      if (!ep || !cp) {
-        process.stdout.write(`err:missing primaryFp (edge=${ep}, conv=${cp})`);
-        process.exit(0);
-      }
-      if (ep !== cp) {
-        process.stdout.write(`err:primaryFp mismatch (edge=${ep}, conv=${cp})`);
-        process.exit(0);
-      }
-      if (process.env.EXP_PRIMARY_FP && ep !== process.env.EXP_PRIMARY_FP) {
-        process.stdout.write(`err:live primaryFp=${ep} does not match expected fp=${process.env.EXP_PRIMARY_FP}`);
-        process.exit(0);
-      }
-      if (!ek || !ck || ek !== ck) {
-        process.stdout.write(`err:sendKey mismatch (edge=${ek}, conv=${ck})`);
-        process.exit(0);
-      }
-      if (process.env.EXP_SEND_KEY && ek !== process.env.EXP_SEND_KEY) {
-        process.stdout.write(`err:live sendKey=${ek} does not match target sendKey=${process.env.EXP_SEND_KEY}`);
-        process.exit(0);
-      }
-      process.stdout.write(`ok:stage1Capable=true proto=1 primaryFp=${ep} sendKey=${ek} liveConvVersion=${d?.conv?.workerVersion ?? "<unset>"}`);
-    '
-  )"
-  if [[ "$check_res" == ok:* ]]; then
-    PRE_STAGE1_PROBE_OK="version=${health_ok#ok:} ${check_res#ok:}"
-    return 0
-  fi
-  PRE_STAGE1_PROBE_REASON="${check_res#err:}"
+  PRE_STAGE1_PROBE_VERDICT="abort"
+  PRE_STAGE1_PROBE_REASON="${last_err:-pre-deploy Stage 1 probe failed}"
   return 1
 }
 
@@ -2608,10 +3289,58 @@ edge_worker_name="$("$tf_bin" -chdir="$tf_dir" output -raw worker_name 2>/dev/nu
 if [[ -z "$edge_worker_name" ]]; then
   edge_worker_name="$(read_toml_string_var "$tmp_file" "name")"
 fi
+# Helper: validate that any non-empty PIKA_CLOUD_CONV_* env vars match Terraform-rendered wrangler.toml
+# (Opus P2-14: action=deploy MUST NOT silently ignore ACCEPT_NEW, DRAIN_MODE, PAUSE_EXEC, ENABLED, INSECURE!).
+normalize_bool_env() {
+  local var_name="$1"
+  local raw="$2"
+  case "$raw" in
+    1|true|TRUE|True) printf 'true' ;;
+    0|false|FALSE|False) printf 'false' ;;
+    *) die "invalid boolean value for ${var_name}='${raw}' (expected 'true' or 'false')" ;;
+  esac
+}
+
+verify_cloud_conv_env_matches_rendered_toml() {
+  local toml_src="$1"
+  local tf_cc_enabled="$2"
+  local var_name=""
+  if [[ -n "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" ]]; then
+    local exp_infra=""
+    exp_infra="$(normalize_bool_env "PIKA_CLOUD_CONV_INFRA_ENABLED" "$PIKA_CLOUD_CONV_INFRA_ENABLED")"
+    if [[ "$exp_infra" == "true" ]] && ! is_truthy "$tf_cc_enabled"; then
+      die "config mismatch: PIKA_CLOUD_CONV_INFRA_ENABLED=true but Terraform output enable_cloud_conv='${tf_cc_enabled}'. Run Terraform apply before deploying."
+    fi
+  fi
+  for var_name in \
+    PIKA_CLOUD_CONV_ENABLED \
+    PIKA_CLOUD_CONV_ACCEPT_NEW \
+    PIKA_CLOUD_CONV_DRAIN_MODE \
+    PIKA_CLOUD_CONV_PAUSE_EXEC \
+    PIKA_CLOUD_CONV_INSECURE; do
+    local env_val="${!var_name:-}"
+    [[ -n "$env_val" ]] || continue
+    local exp_bool=""
+    exp_bool="$(normalize_bool_env "$var_name" "$env_val")"
+    local rendered_val=""
+    rendered_val="$(read_toml_string_var "$toml_src" "$var_name")"
+    if [[ -z "$rendered_val" ]]; then
+      rendered_val="false"
+    fi
+    if [[ "$rendered_val" != "$exp_bool" ]]; then
+      die "config mismatch: env ${var_name}=${exp_bool} does not match Terraform-rendered wrangler.toml (${var_name}=${rendered_val}). Run Terraform apply (action=apply or action=apply-and-deploy) before deploying so runtime flags match."
+    fi
+  done
+}
+
 tf_custom_domain="$("$tf_bin" -chdir="$tf_dir" output -raw custom_domain_hostname 2>/dev/null || true)"
 tf_workers_dev="$("$tf_bin" -chdir="$tf_dir" output -raw workers_dev 2>/dev/null || echo "false")"
-tf_r2_bucket_name="$("$tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>/dev/null || true)"
-if [[ "$tf_r2_bucket_name" == "null" ]]; then
+tf_r2_bucket_rc=0
+tf_r2_bucket_err_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-tf-r2-err.XXXXXX")"
+tf_r2_bucket_name="$("$tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>"$tf_r2_bucket_err_tmp")" || tf_r2_bucket_rc=$?
+tf_r2_bucket_err="$(tr '\n' ' ' < "$tf_r2_bucket_err_tmp" | head -c 200 || true)"
+rm -f "$tf_r2_bucket_err_tmp"
+if (( tf_r2_bucket_rc != 0 )) || [[ "$tf_r2_bucket_name" == "null" ]]; then
   tf_r2_bucket_name=""
 fi
 
@@ -2652,14 +3381,29 @@ tf_cloud_conv_rc=0
 tf_cloud_conv_enabled="$("$tf_bin" -chdir="$tf_dir" output -raw enable_cloud_conv 2>/dev/null)" || tf_cloud_conv_rc=$?
 
 if (( tf_cloud_conv_rc != 0 )); then
-  if is_truthy "${TF_VAR_enable_cloud_conv:-}" || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}"; then
+  if is_truthy "${TF_VAR_enable_cloud_conv:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_ACCEPT_NEW:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
     die "Terraform output 'enable_cloud_conv' is missing from $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' BEFORE deploying (RFC-010 §4.2.6)"
   fi
   tf_cloud_conv_enabled="false"
 elif ! is_truthy "$tf_cloud_conv_enabled"; then
-  if is_truthy "${TF_VAR_enable_cloud_conv:-}" || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}"; then
+  if is_truthy "${TF_VAR_enable_cloud_conv:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_ACCEPT_NEW:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
     die "Terraform output 'enable_cloud_conv' is '${tf_cloud_conv_enabled}' in $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' first (RFC-010 §4.2.6)"
   fi
+fi
+
+# Enforce that all non-empty PIKA_CLOUD_CONV_* env vars match Terraform-rendered wrangler.toml (Opus P2-14).
+if (( edge_only == 0 )); then
+  verify_cloud_conv_env_matches_rendered_toml "$tmp_file" "$tf_cloud_conv_enabled"
 fi
 
 if is_truthy "$tf_cloud_conv_enabled"; then
@@ -2703,83 +3447,118 @@ if is_truthy "$tf_cloud_conv_enabled"; then
 
     # Resolve candidate PIKA_CONV_VERSION (<package.json version>-<short git SHA> unless overridden).
     expected_conv_version="$(derive_expected_conv_version "$conv_tmp_file")"
+  fi
+fi
 
-    # Resolve shared remote R2 state bucket (P1-13):
-    # default to Terraform `r2_bucket_name` when enable_cloud_conv=true and not explicitly set.
-    if [[ -z "$state_bucket" && -n "$tf_r2_bucket_name" ]]; then
-      state_bucket="$tf_r2_bucket_name"
-    fi
+# Astra P1-06 + Opus P2-12: Require a usable shared remote R2 state bucket whenever cloud ops
+# mutate remote Workers/secrets/state, failing closed if missing or Terraform lookup fails!
+needs_remote_cloud_state=0
+if (( sync_cloud_conv_secret == 1 )); then
+  needs_remote_cloud_state=1
+elif (( cloud_conv_enabled == 1 && edge_only == 0 )) && (( sync_only == 0 || sync_auth_secret == 1 || sync_turn_secret == 1 || sync_tail_secret == 1 )); then
+  needs_remote_cloud_state=1
+fi
 
-    # Check shared remote R2 rotation lock & read remote @earendil-works/pi-durable high-water mark
-    # (effective floor = max(piDurableVersion, pendingVersion)) BEFORE deploying workers/pika-conv
-    # (fail closed if remote state bucket is configured & unreadable!).
-    remote_highwater_ver=""
-    remote_highwater_detail=""
-    if (( sync_only == 0 )) && [[ -n "$state_bucket" ]]; then
-      if (( dry_run == 0 )) || [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-        check_remote_rotation_lock "$state_bucket"
-        read_remote_pi_durable_highwater "$state_bucket"
-        remote_highwater_ver="$REMOTE_PI_DURABLE_HIGHWATER"
-        remote_highwater_detail="$REMOTE_PI_DURABLE_HIGHWATER_SOURCE"
+if (( needs_remote_cloud_state == 1 )); then
+  if (( local_only == 1 )); then
+    echo "deploy-edge: WARNING: --local-only enabled; bypassing shared remote R2 mutex lock and pi-durable high-water mark (isolated offline simulation only — NOT for production/CI)" >&2
+  else
+    if [[ -z "$state_bucket" ]]; then
+      if [[ -n "$tf_r2_bucket_name" ]]; then
+        state_bucket="$tf_r2_bucket_name"
+      else
+        die "refusing remote Cloud Conversations operation without shared remote R2 state bucket: PIKA_CLOUD_DEPLOY_STATE_BUCKET / --state-bucket is unset and Terraform output 'r2_bucket_name' lookup failed (${tf_r2_bucket_err:-empty/null output}). Configure a shared R2 state bucket or pass --local-only strictly for isolated offline simulation."
       fi
     fi
+    if (( dry_run == 0 )) || [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+      r2_state_validate_bucket_and_creds "$state_bucket"
+    fi
+  fi
+fi
 
-    # Forward-only @earendil-works/pi-durable downgrade guard (RFC-010 §4.2.1 & §5, P0-02, P1-13):
-    # compute the maximum SemVer across explicit env override, local state, and shared remote R2
-    # max(piDurableVersion, pendingVersion).
-    local_pi_durable_ver="$(read_local_pi_durable_version)"
-    recorded_ver_file="$cloud_conv_state_dir/deployed-pi-durable-version"
-    env_live_ver="${PIKA_CONV_LIVE_PI_DURABLE_VERSION:-}"
-    local_recorded_ver=""
-    if [[ -f "$recorded_ver_file" ]]; then
-      local_recorded_ver="$(tr -d '[:space:]' < "$recorded_ver_file" 2>/dev/null || true)"
+remote_highwater_ver=""
+remote_highwater_detail=""
+if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
+  # Check shared remote R2 ops/legacy locks & read remote @earendil-works/pi-durable high-water mark
+  # (effective floor = max(piDurableVersion, pendingVersion)) BEFORE deploying workers/pika-conv
+  # (fail closed if remote state bucket is unreadable!).
+  if (( sync_only == 0 )) && [[ -n "$state_bucket" ]]; then
+    if (( dry_run == 0 )) || [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+      check_remote_ops_lock_preflight "$state_bucket"
+      read_remote_pi_durable_highwater "$state_bucket"
+      remote_highwater_ver="$REMOTE_PI_DURABLE_HIGHWATER"
+      remote_highwater_detail="$REMOTE_PI_DURABLE_HIGHWATER_SOURCE"
     fi
-    live_pi_durable_ver=""
-    live_pi_durable_source=""
-    if [[ -n "$env_live_ver" ]]; then
-      live_pi_durable_ver="$env_live_ver"
-      live_pi_durable_source="env:PIKA_CONV_LIVE_PI_DURABLE_VERSION"
+  elif (( sync_only == 1 && needs_remote_cloud_state == 1 )) && [[ -n "$state_bucket" ]]; then
+    if (( dry_run == 0 )) || [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+      check_remote_ops_lock_preflight "$state_bucket"
     fi
-    if [[ -n "$local_recorded_ver" ]]; then
-      if [[ -z "$live_pi_durable_ver" || "$(compare_semver "$local_recorded_ver" "$live_pi_durable_ver")" == "1" ]]; then
-        live_pi_durable_ver="$local_recorded_ver"
-        live_pi_durable_source="local:${recorded_ver_file}"
+  fi
+
+  # Forward-only @earendil-works/pi-durable downgrade guard (RFC-010 §4.2.1 & §5, P0-02, P1-13, Opus P2-15):
+  # verify BOTH workers/pika-conv/package.json AND installed node_modules/@earendil-works/pi-durable/package.json,
+  # then compute maximum SemVer across env override, local state, and shared remote R2 high-water mark.
+  local_pi_durable_ver="$(read_local_pi_durable_version)"
+  recorded_ver_file="$cloud_conv_state_dir/deployed-pi-durable-version"
+  env_live_ver="${PIKA_CONV_LIVE_PI_DURABLE_VERSION:-}"
+  local_recorded_ver=""
+  if [[ -f "$recorded_ver_file" ]]; then
+    local_recorded_ver="$(tr -d '[:space:]' < "$recorded_ver_file" 2>/dev/null || true)"
+  fi
+  live_pi_durable_ver=""
+  live_pi_durable_source=""
+  if [[ -n "$env_live_ver" ]]; then
+    live_pi_durable_ver="$env_live_ver"
+    live_pi_durable_source="env:PIKA_CONV_LIVE_PI_DURABLE_VERSION"
+  fi
+  if [[ -n "$local_recorded_ver" ]]; then
+    if [[ -z "$live_pi_durable_ver" || "$(compare_semver "$local_recorded_ver" "$live_pi_durable_ver")" == "1" ]]; then
+      live_pi_durable_ver="$local_recorded_ver"
+      live_pi_durable_source="local:${recorded_ver_file}"
+    fi
+  fi
+  if [[ -n "$remote_highwater_ver" ]]; then
+    if [[ -z "$live_pi_durable_ver" || "$(compare_semver "$remote_highwater_ver" "$live_pi_durable_ver")" == "1" ]]; then
+      live_pi_durable_ver="$remote_highwater_ver"
+      live_pi_durable_source="remote-r2:${state_bucket}/${r2_key_highwater} (${remote_highwater_detail})"
+    fi
+  fi
+  if [[ -n "$local_pi_durable_ver" && -n "$live_pi_durable_ver" ]]; then
+    ver_cmp="$(compare_semver "$local_pi_durable_ver" "$live_pi_durable_ver")"
+    if [[ "$ver_cmp" == "-1" ]]; then
+      if (( allow_conv_downgrade == 0 )); then
+        die "refusing @earendil-works/pi-durable downgrade (${live_pi_durable_ver} [source=${live_pi_durable_source}] -> ${local_pi_durable_ver}): pi-durable storage/document versions are forward-only (COMPATIBILITY.md & RFC-010 §4.2.1). Use '--edge-only' to roll back pika-edge, or pass '--allow-conv-downgrade' ONLY if zero ConversationDO instances opened under ${live_pi_durable_ver}."
       fi
+      echo "deploy-edge: WARNING: --allow-conv-downgrade enabled for @earendil-works/pi-durable (${live_pi_durable_ver} [source=${live_pi_durable_source}] -> ${local_pi_durable_ver}); permitted ONLY when zero ConversationDO instances opened under the newer version" >&2
     fi
-    if [[ -n "$remote_highwater_ver" ]]; then
-      if [[ -z "$live_pi_durable_ver" || "$(compare_semver "$remote_highwater_ver" "$live_pi_durable_ver")" == "1" ]]; then
-        live_pi_durable_ver="$remote_highwater_ver"
-        live_pi_durable_source="remote-r2:${state_bucket}/${r2_key_highwater} (${remote_highwater_detail})"
-      fi
-    fi
-    if [[ -n "$local_pi_durable_ver" && -n "$live_pi_durable_ver" ]]; then
-      ver_cmp="$(compare_semver "$local_pi_durable_ver" "$live_pi_durable_ver")"
-      if [[ "$ver_cmp" == "-1" ]]; then
-        if (( allow_conv_downgrade == 0 )); then
-          die "refusing @earendil-works/pi-durable downgrade (${live_pi_durable_ver} [source=${live_pi_durable_source}] -> ${local_pi_durable_ver}): pi-durable storage/document versions are forward-only (COMPATIBILITY.md & RFC-010 §4.2.1). Use '--edge-only' to roll back pika-edge, or pass '--allow-conv-downgrade' ONLY if zero ConversationDO instances opened under ${live_pi_durable_ver}."
-        fi
-        echo "deploy-edge: WARNING: --allow-conv-downgrade enabled for @earendil-works/pi-durable (${live_pi_durable_ver} [source=${live_pi_durable_source}] -> ${local_pi_durable_ver}); permitted ONLY when zero ConversationDO instances opened under the newer version" >&2
-      fi
-    elif (( allow_conv_downgrade == 1 )); then
-      echo "deploy-edge: WARNING: --allow-conv-downgrade enabled; permitted ONLY when zero ConversationDO instances opened under a newer @earendil-works/pi-durable version" >&2
-    fi
+  elif (( allow_conv_downgrade == 1 )); then
+    echo "deploy-edge: WARNING: --allow-conv-downgrade enabled; permitted ONLY when zero ConversationDO instances opened under a newer @earendil-works/pi-durable version" >&2
   fi
 fi
 
 # If --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET was explicitly passed even when enable_cloud_conv=false,
-# still honor the shared remote rotation lock on non---edge-only deploys.
-if (( cloud_conv_enabled == 0 && edge_only == 0 && sync_only == 0 && state_bucket_explicit == 1 )) && [[ -n "$state_bucket" ]]; then
+# or when --sync-cloud-conv-secret is requested without enable_cloud_conv, still honor the shared remote ops lock.
+if (( cloud_conv_enabled == 0 && (state_bucket_explicit == 1 || sync_cloud_conv_secret == 1) )) && (( sync_only == 0 || sync_cloud_conv_secret == 1 )) && [[ -n "$state_bucket" ]]; then
   if (( dry_run == 0 )) || [[ -n "${CLOUDFLARE_ACCOUNT_ID:-}" && -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-    check_remote_rotation_lock "$state_bucket"
+    check_remote_ops_lock_preflight "$state_bucket"
   fi
 fi
 
+# Read target Cloud Conversations runtime flags from rendered wrangler.toml.
+target_cloud_enabled="$(read_toml_string_var "$tmp_file" "PIKA_CLOUD_CONV_ENABLED")"
+target_accept_new="$(read_toml_string_var "$tmp_file" "PIKA_CLOUD_CONV_ACCEPT_NEW")"
+target_drain_mode="$(read_toml_string_var "$tmp_file" "PIKA_CLOUD_CONV_DRAIN_MODE")"
+target_pause_exec="$(read_toml_string_var "$tmp_file" "PIKA_CLOUD_CONV_PAUSE_EXEC")"
+target_cloud_enabled="${target_cloud_enabled:-false}"
+target_accept_new="${target_accept_new:-false}"
+target_drain_mode="${target_drain_mode:-false}"
+target_pause_exec="${target_pause_exec:-false}"
+
 # P0-05: Pre-flight mandatory Stage 1 gate requirements whenever enabling the Cloud writer
 # (enable_cloud_conv=true AND PIKA_CLOUD_CONV_ACCEPT_NEW="true", non---edge-only, non---sync-only).
-target_accept_new="$(read_toml_string_var "$tmp_file" "PIKA_CLOUD_CONV_ACCEPT_NEW")"
 writer_enabled=0
 resolved_live_url=""
-if (( cloud_conv_enabled == 1 && edge_only == 0 )) && is_truthy "${target_accept_new:-false}"; then
+if (( cloud_conv_enabled == 1 && edge_only == 0 )) && is_truthy "$target_accept_new"; then
   writer_enabled=1
   if (( sync_only == 0 )); then
     if (( skip_verify == 1 )); then
@@ -2793,6 +3572,11 @@ if (( cloud_conv_enabled == 1 && edge_only == 0 )) && is_truthy "${target_accept
       die "refusing to deploy PIKA_CLOUD_CONV_ACCEPT_NEW=true without PIKA_CLOUD_CONV_SECRET (or PIKA_CLOUD_CONV_SECRET_NEXT) required for mandatory signed GET /__internal/cloud-conv/auth-status Stage 1 capability and secret fingerprint verification"
     fi
   fi
+fi
+
+# Verify Stage 1 artifact manifest up front in --dry-run (and after web build on real runs).
+if (( dry_run == 1 )) && [[ -n "$stage1_manifest" ]]; then
+  verify_stage1_manifest "$stage1_manifest"
 fi
 
 if (( dry_run == 1 )); then
@@ -2810,20 +3594,24 @@ if (( dry_run == 1 )); then
   fi
   if (( sync_only == 0 )); then
     if (( skip_web_build == 0 )); then
-      echo "deploy-edge: [dry-run] would run: pnpm --dir \"$repo_root\" run build:web"
+      echo "deploy-edge: [dry-run] would run: pnpm --dir \"$web_build_root\" run build:web (dist=$web_dist_dir)"
     else
-      echo "deploy-edge: [dry-run] skipping web UI build (--skip-web-build)"
+      echo "deploy-edge: [dry-run] skipping web UI build (--skip-web-build; dist=$web_dist_dir)"
     fi
     if (( edge_only == 1 )); then
-      echo "deploy-edge: [dry-run] --edge-only rollback mode: would deploy ONLY $worker_dir"
+      if (( allow_edge_only_writes == 1 )); then
+        echo "deploy-edge: [dry-run] --edge-only --allow-edge-only-writes: would deploy ONLY $worker_dir with rendered wrangler.toml"
+      else
+        echo "deploy-edge: [dry-run] --edge-only rollback mode: would deploy ONLY $worker_dir with PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\""
+      fi
     else
       if (( cloud_conv_enabled == 1 )); then
         if [[ -n "$state_bucket" ]]; then
-          echo "deploy-edge: [dry-run] shared remote R2 state bucket: ${state_bucket} (${r2_key_rotation_lock}, ${r2_key_deploy_lock}, ${r2_key_highwater})"
+          echo "deploy-edge: [dry-run] shared remote R2 state bucket: ${state_bucket} (${r2_key_ops_lock}, ${r2_key_highwater})"
         fi
         echo "deploy-edge: [dry-run] would probe Edge Worker '$edge_worker_name' existence via Cloudflare REST API (${cf_api_base}/accounts/<id>/workers/scripts/${edge_worker_name}) for conditional E0 bootstrap"
         if (( writer_enabled == 1 )); then
-          echo "deploy-edge: [dry-run] PIKA_CLOUD_CONV_ACCEPT_NEW=true: would enforce independent Stage 1 pre-deploy gate at ${resolved_live_url} (stopping after no-write Stage 1 if not yet live) and candidate conv.workerVersion=${expected_conv_version} no-write re-verification before enabling writes"
+          echo "deploy-edge: [dry-run] PIKA_CLOUD_CONV_ACCEPT_NEW=true: would enforce independent Stage 1 pre-deploy gate at ${resolved_live_url} (aborting on transient/401 errors, stopping after no-write Stage 1 if not yet live, or deploying no-write Edge FIRST before candidate conv.workerVersion=${expected_conv_version} on live upgrades)"
         fi
       fi
       if (( tail_enabled == 1 )); then
@@ -2856,9 +3644,9 @@ if (( dry_run == 1 )); then
   fi
   if (( sync_cloud_conv_secret == 1 )); then
     if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
-      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge and workers/pika-conv via $wrangler_bin secret put (from stdin)"
+      echo "deploy-edge: [dry-run] would acquire shared R2 ops lock and sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge and workers/pika-conv via $wrangler_bin secret put (from stdin)"
     else
-      echo "deploy-edge: [dry-run] would sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge via $wrangler_bin secret put (from stdin)"
+      echo "deploy-edge: [dry-run] would acquire shared R2 ops lock and sync PIKA_CLOUD_CONV_SECRET and PIKA_CLOUD_CONV_SEND_KEY to workers/pika-edge via $wrangler_bin secret put (from stdin)"
     fi
   fi
   if (( sync_auth_secret == 0 )); then
@@ -2884,77 +3672,140 @@ if (( cloud_conv_enabled == 1 && edge_only == 0 )); then
 fi
 
 if (( sync_only == 1 )); then
+  if (( needs_remote_cloud_state == 1 && local_only == 0 )) && [[ -n "$state_bucket" ]]; then
+    acquire_remote_ops_lock "$state_bucket" "${local_pi_durable_ver:-}" "${expected_conv_version:-}" "sync-secrets"
+  fi
   sync_requested_secrets
+  if (( deploy_lock_held == 1 )) && [[ -n "$state_bucket" ]]; then
+    release_remote_ops_lock "$state_bucket" 1
+  fi
   exit 0
 fi
 
 if (( skip_web_build == 0 )); then
-  echo "deploy-edge: building web UI (apps/web/dist)"
-  pnpm --dir "$repo_root" run build:web
+  echo "deploy-edge: building web UI (${web_dist_dir} from ${web_build_root})"
+  pnpm --dir "$web_build_root" run build:web
 else
   echo "deploy-edge: skipping web UI build (--skip-web-build)"
 fi
 
 if [[ ! -d "$web_dist_dir" || ! -f "$web_dist_dir/index.html" ]]; then
-  die "missing built web assets in $web_dist_dir (run 'pnpm run build:web' or omit --skip-web-build)"
+  die "missing built web assets in $web_dist_dir (run 'pnpm --dir \"$web_build_root\" run build:web' or omit --skip-web-build)"
+fi
+
+if [[ -n "$stage1_manifest" ]]; then
+  verify_stage1_manifest "$stage1_manifest"
 fi
 
 if (( edge_only == 1 )); then
-  if [[ -n "$state_bucket" ]]; then
+  if (( sync_cloud_conv_secret == 1 && local_only == 0 )) && [[ -n "$state_bucket" ]]; then
+    acquire_remote_ops_lock "$state_bucket" "" "" "edge-only-sync-secret"
+  elif [[ -n "$state_bucket" ]]; then
     echo "deploy-edge: --edge-only rollback mode: skipping shared remote conv state guards in R2 bucket '${state_bucket}' (workers/pika-conv untouched)"
   fi
-  echo "deploy-edge: --edge-only mode: deploying ONLY workers/pika-edge via $wrangler_bin (leaving workers/pika-conv untouched)"
-  (
-    cd "$worker_dir"
-    "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
-  )
+
+  edge_only_expected_accept="false"
+  if (( allow_edge_only_writes == 1 )); then
+    edge_only_expected_accept="$target_accept_new"
+    echo "deploy-edge: WARNING: --edge-only --allow-edge-only-writes enabled; deploying rendered workers/pika-edge wrangler.toml without forcing PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\"" >&2
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+  else
+    echo "deploy-edge: --edge-only rollback mode: deploying ONLY workers/pika-edge with forced PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\" via $wrangler_bin (leaving workers/pika-conv untouched)"
+    nowrite_toml="$worker_dir/.wrangler.nowrite.$$.toml"
+    build_nowrite_edge_toml "$wrangler_toml" "$nowrite_toml"
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy -c "$nowrite_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+    rm -f "$nowrite_toml"
+    nowrite_toml=""
+  fi
   sync_requested_secrets
   if (( skip_verify == 0 )); then
     live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
     if [[ -n "$live_url" ]]; then
-      verify_live_health "$live_url" "false"
+      verify_live_health "$live_url" "$target_cloud_enabled" "$edge_only_expected_accept" "$target_drain_mode" "$target_pause_exec"
     fi
+  fi
+  if (( deploy_lock_held == 1 )) && [[ -n "$state_bucket" ]]; then
+    release_remote_ops_lock "$state_bucket" 1
   fi
   exit 0
 fi
 
-# Exact RFC-010 §4.2.6, Astra P0-01/P0-02, & Opus P1-6 Deployment DAG when enable_cloud_conv=true:
+# Helper: deploy workers/pika-conv with intent-first two-phase R2 high-water mark protection.
+deploy_conv_worker_with_highwater() {
+  local deployed_pi_durable_ver=""
+  deployed_pi_durable_ver="$(read_local_pi_durable_version)"
+  if [[ -n "$deployed_pi_durable_ver" ]]; then
+    if [[ -n "$state_bucket" ]]; then
+      record_remote_pi_durable_pending_intent "$state_bucket" "$deployed_pi_durable_ver" "$conv_worker_name"
+    fi
+    update_local_pi_durable_highwater "$deployed_pi_durable_ver"
+  fi
+
+  echo "deploy-edge: deploying workers/pika-conv via $wrangler_bin (PIKA_CONV_VERSION=${expected_conv_version})"
+  (
+    cd "$conv_worker_dir"
+    "$wrangler_bin" deploy --var "PIKA_CONV_VERSION:${expected_conv_version}"
+  )
+
+  if [[ -n "$deployed_pi_durable_ver" && -n "$state_bucket" ]]; then
+    confirm_remote_pi_durable_highwater "$state_bucket" "$deployed_pi_durable_ver" "$conv_worker_name"
+  fi
+}
+
+# Exact RFC-010 §4.2.6, Astra P0-01/P0-02/P1-07/P1-08, & Opus P1-4/P1-6 Deployment DAG when enable_cloud_conv=true:
 # 1. Probe Edge Worker existence strictly via Cloudflare Workers REST API (HTTP 404 + 10007/10090).
-# 2. If missing, deploy no-write E0 bootstrap (without PIKA_CONV / tail_consumers, all PIKA_CLOUD_CONV_*=false)
-#    and mark live_stage1_pre_verified=0.
-#    If existing and target config has PIKA_CLOUD_CONV_ACCEPT_NEW=true, probe live /api/health +
-#    signed GET /__internal/cloud-conv/auth-status FIRST (asserting edge.stage1Capable === true,
-#    proto=1, and matching {edge, conv} secret fingerprints).
-# 3. Acquire atomic R2 deploy lock (`_pika-ops/cloud-conv/deploy-lock.json` via If-None-Match: *).
+# 2. Acquire the single shared atomic R2 ops mutex (`cloud-conv-ops-lock.json`, op="deploy") BEFORE
+#    ANY live probe or remote Worker/secret mutation (including E0 bootstrap!).
+# 3. If Edge Worker does not exist yet -> run E0 bootstrap (no PIKA_CONV / tail_consumers, all flags false).
+#    If Edge Worker exists and target has PIKA_CLOUD_CONV_ACCEPT_NEW=true -> probe live /api/health +
+#    signed GET /__internal/cloud-conv/auth-status with retries & strict classification (ONLY 404,
+#    503 cloud_conv_disabled, or stage1Capable !== true means "not Stage 1"; transient/5xx/401 ABORT
+#    BEFORE mutating live Edge!).
 # 4. Deploy pika-tail (if enabled).
-# 5. Record pre-deploy `pendingVersion` intent in `_pika-ops/cloud-conv/pi-durable-highwater.json`
-#    (If-None-Match / If-Match), deploy pika-conv with `--var PIKA_CONV_VERSION:<expected>`, and
-#    confirm `piDurableVersion = max(version, pendingVersion)` + clear `pendingVersion` on success.
-# 6. Deploy workers/pika-edge:
-#    - If PIKA_CLOUD_CONV_ACCEPT_NEW=true AND live_stage1_pre_verified == 0 (e.g. live was v0.4.1
-#      or fresh E0 bootstrap): deploy ONLY no-write Stage 1 baseline (ACCEPT_NEW="false"), sync
-#      secrets, verify live /api/health + auth-status (incl. candidate conv.workerVersion), release
-#      deploy lock, and STOP (exit non-zero) — NEVER self-satisfy Stage 1 in the same run!
-#    - If PIKA_CLOUD_CONV_ACCEPT_NEW=true AND live_stage1_pre_verified == 1: NEVER reuse pre-deploy
-#      probe across a new pika-conv deploy! Deploy temporary no-write Edge (ACCEPT_NEW="false"),
-#      sync secrets, re-verify live /api/health + signed auth-status asserting
-#      conv.workerVersion == expected_conv_version, proto == 1, edge.stage1Capable === true, and
-#      matching {edge, conv} fingerprints, and ONLY THEN deploy final ACCEPT_NEW="true" Edge!
-#    - Otherwise (ACCEPT_NEW="false"): deploy pika-edge, sync secrets, and verify.
+# 5. Safe ordering:
+#    - Live Stage 1 already verified (writer_enabled=1, live_stage1_pre_verified=1):
+#      Deploy temporary no-write Edge FIRST (ACCEPT_NEW="false" using existing PIKA_CONV binding) and
+#      strictly verify cloudMode.acceptNew === false -> deploy candidate pika-conv (pendingVersion first) ->
+#      re-verify live /api/health + signed auth-status (conv.workerVersion == expected_conv_version) ->
+#      deploy final ACCEPT_NEW="true" Edge and strictly verify cloudMode!
+#    - First-time bootstrap or upgrading from v0.4.1 (writer_enabled=1, live_stage1_pre_verified=0):
+#      Deploy pika-conv (pendingVersion first) -> deploy no-write Stage 1 Edge -> sync secrets ->
+#      verify /api/health cloudMode + signed auth-status -> release lock -> STOP (exit non-zero)!
+#    - Target ACCEPT_NEW="false" (writer_enabled=0):
+#      If live Edge currently has cloudMode.acceptNew === true (transitioning live writer to no-write/drain/pause),
+#      deploy target no-write Edge FIRST and verify cloudMode.acceptNew === false -> THEN deploy pika-conv!
+#      Otherwise deploy pika-conv -> deploy target pika-edge -> sync secrets -> strictly verify!
 did_e0_bootstrap=0
 live_stage1_pre_verified=0
 if (( cloud_conv_enabled == 1 )); then
   echo "deploy-edge: probing Edge Worker '${edge_worker_name}' via Cloudflare Workers REST API"
+  edge_exists=0
   if probe_cloudflare_worker_exists "${CLOUDFLARE_ACCOUNT_ID:-}" "$edge_worker_name"; then
+    edge_exists=1
+  fi
+
+  if [[ -n "$state_bucket" ]]; then
+    acquire_remote_ops_lock "$state_bucket" "${local_pi_durable_ver:-}" "${expected_conv_version:-}" "deploy"
+  fi
+
+  if (( edge_exists == 1 )); then
     echo "deploy-edge: Edge Worker '${edge_worker_name}' already exists; skipping E0 bootstrap"
     if (( writer_enabled == 1 )); then
       echo "deploy-edge: probing live Stage 1 capability and auth-status at ${resolved_live_url} before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true"
       if probe_live_stage1_and_auth_status "$resolved_live_url"; then
         live_stage1_pre_verified=1
-        echo "deploy-edge: live pre-deploy Stage 1 & auth-status probe passed (${PRE_STAGE1_PROBE_OK}); will still re-verify candidate conv.workerVersion=${expected_conv_version} under no-write Edge before enabling writes"
-      else
+        echo "deploy-edge: live pre-deploy Stage 1 & auth-status probe passed (${PRE_STAGE1_PROBE_OK}); will quiesce writes with no-write Edge FIRST before deploying candidate conv.workerVersion=${expected_conv_version}"
+      elif [[ "$PRE_STAGE1_PROBE_VERDICT" == "not_stage1" ]]; then
         live_stage1_pre_verified=0
-        echo "deploy-edge: live pre-deploy Stage 1 & auth-status probe did not pass (${PRE_STAGE1_PROBE_REASON}); deploying Stage 1 no-write baseline ONLY (will stop before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true)"
+        echo "deploy-edge: live pre-deploy Stage 1 probe confirmed Edge is not yet Stage 1 (${PRE_STAGE1_PROBE_REASON}); deploying Stage 1 no-write baseline ONLY (will stop before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true)"
+      else
+        die "aborting BEFORE mutating live Edge: pre-deploy Stage 1 / auth-status probe failed (${PRE_STAGE1_PROBE_REASON}). Refusing to downgrade a potentially healthy live writer to ACCEPT_NEW=false."
       fi
     fi
   else
@@ -2973,10 +3824,8 @@ if (( cloud_conv_enabled == 1 )); then
       echo "deploy-edge: fresh E0 bootstrap completed; deploying Stage 1 no-write baseline ONLY (will stop before enabling PIKA_CLOUD_CONV_ACCEPT_NEW=true)"
     fi
   fi
-
-  if [[ -n "$state_bucket" ]]; then
-    acquire_remote_deploy_lock "$state_bucket" "${local_pi_durable_ver:-}" "${expected_conv_version:-}"
-  fi
+elif (( sync_cloud_conv_secret == 1 && local_only == 0 )) && [[ -n "$state_bucket" ]]; then
+  acquire_remote_ops_lock "$state_bucket" "" "" "deploy-sync-secret"
 fi
 
 if (( tail_enabled == 1 )); then
@@ -3020,27 +3869,9 @@ if (( tail_enabled == 1 )); then
   fi
 fi
 
-if (( cloud_conv_enabled == 1 )); then
-  deployed_pi_durable_ver="$(read_local_pi_durable_version)"
-  if [[ -n "$deployed_pi_durable_ver" ]]; then
-    if [[ -n "$state_bucket" ]]; then
-      record_remote_pi_durable_pending_intent "$state_bucket" "$deployed_pi_durable_ver" "$conv_worker_name"
-    fi
-    update_local_pi_durable_highwater "$deployed_pi_durable_ver"
-  fi
-
-  echo "deploy-edge: deploying workers/pika-conv via $wrangler_bin (PIKA_CONV_VERSION=${expected_conv_version})"
-  (
-    cd "$conv_worker_dir"
-    "$wrangler_bin" deploy --var "PIKA_CONV_VERSION:${expected_conv_version}"
-  )
-
-  if [[ -n "$deployed_pi_durable_ver" && -n "$state_bucket" ]]; then
-    confirm_remote_pi_durable_highwater "$state_bucket" "$deployed_pi_durable_ver" "$conv_worker_name"
-  fi
-fi
-
 if (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified == 0 )); then
+  deploy_conv_worker_with_highwater
+
   echo "deploy-edge: [Stage 1 Baseline] deploying no-write workers/pika-edge (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\")"
   nowrite_toml="$worker_dir/.wrangler.nowrite.$$.toml"
   build_nowrite_edge_toml "$wrangler_toml" "$nowrite_toml"
@@ -3053,15 +3884,15 @@ if (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified
 
   echo "deploy-edge: [Stage 1 Baseline] syncing secrets (if requested) and verifying live /api/health + signed auth-status (conv.workerVersion=${expected_conv_version})"
   sync_requested_secrets
-  verify_live_health "$resolved_live_url" "false"
+  verify_live_health "$resolved_live_url" "$target_cloud_enabled" "false" "$target_drain_mode" "$target_pause_exec"
   verify_cloud_conv_auth_status "$resolved_live_url" "1" "$expected_conv_version"
 
-  if [[ -n "$state_bucket" ]]; then
-    release_remote_deploy_lock "$state_bucket" 1
+  if (( deploy_lock_held == 1 )) && [[ -n "$state_bucket" ]]; then
+    release_remote_ops_lock "$state_bucket" 1
   fi
   die "Stage 1 no-write baseline deployed and verified (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\", conv.workerVersion=${expected_conv_version}), but live Edge did NOT report edge.stage1Capable === true prior to this run. Refusing to self-satisfy Stage 1 and enable PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\" in the same run; verify/release Stage 1 first, then re-run deploy-edge.sh to enable PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\"."
 elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verified == 1 )); then
-  echo "deploy-edge: [Candidate Step A] deploying temporary no-write workers/pika-edge (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\") while verifying newly deployed candidate pika-conv (${expected_conv_version})"
+  echo "deploy-edge: [Candidate Step A] deploying temporary no-write workers/pika-edge FIRST (PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\") using existing PIKA_CONV binding before upgrading pika-conv"
   nowrite_toml="$worker_dir/.wrangler.nowrite.$$.toml"
   build_nowrite_edge_toml "$wrangler_toml" "$nowrite_toml"
   (
@@ -3070,10 +3901,12 @@ elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verifi
   )
   rm -f "$nowrite_toml"
   nowrite_toml=""
+  verify_live_health "$resolved_live_url" "$target_cloud_enabled" "false" "$target_drain_mode" "$target_pause_exec"
 
-  echo "deploy-edge: [Candidate Step B] syncing secrets (if requested) and re-verifying live /api/health + signed auth-status for candidate conv.workerVersion=${expected_conv_version} BEFORE enabling writes"
+  echo "deploy-edge: [Candidate Step B] live Edge confirmed no-write (acceptNew=false); deploying candidate workers/pika-conv (${expected_conv_version}) and re-verifying signed auth-status BEFORE enabling writes"
+  deploy_conv_worker_with_highwater
   sync_requested_secrets
-  verify_live_health "$resolved_live_url" "false"
+  verify_live_health "$resolved_live_url" "$target_cloud_enabled" "false" "$target_drain_mode" "$target_pause_exec"
   verify_cloud_conv_auth_status "$resolved_live_url" "1" "$expected_conv_version"
 
   echo "deploy-edge: [Candidate Step C] candidate conv.workerVersion=${expected_conv_version}, proto=1, edge.stage1Capable=true, and {edge, conv} auth fingerprints verified; deploying final workers/pika-edge with PIKA_CLOUD_CONV_ACCEPT_NEW=\"true\""
@@ -3082,32 +3915,60 @@ elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verifi
     "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
   )
 
-  verify_live_health "$resolved_live_url" "true"
+  verify_live_health "$resolved_live_url" "$target_cloud_enabled" "true" "$target_drain_mode" "$target_pause_exec"
   verify_cloud_conv_auth_status "$resolved_live_url" "1" "$expected_conv_version"
 else
-  echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
-  (
-    cd "$worker_dir"
-    "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
-  )
-
-  sync_requested_secrets
-
-  if (( skip_verify == 0 )); then
-    live_url="$resolved_live_url"
+  quiesce_first=0
+  live_url="$resolved_live_url"
+  if (( cloud_conv_enabled == 1 && did_e0_bootstrap == 0 && skip_verify == 0 )); then
     if [[ -z "$live_url" ]]; then
       live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
     fi
-    if [[ -n "$live_url" ]]; then
-      accept_new_rendered="$(read_toml_string_var "$wrangler_toml" "PIKA_CLOUD_CONV_ACCEPT_NEW")"
-      verify_live_health "$live_url" "${accept_new_rendered:-false}"
-      if (( cloud_conv_enabled == 1 )); then
-        verify_cloud_conv_auth_status "$live_url" "$writer_enabled" "${expected_conv_version:-}"
+    if [[ -n "$live_url" ]] && probe_live_health_writer_active "$live_url"; then
+      quiesce_first=1
+    fi
+  fi
+
+  if (( cloud_conv_enabled == 1 && quiesce_first == 1 )); then
+    echo "deploy-edge: live Cloud Writer is currently accepting writes; deploying no-write target workers/pika-edge FIRST before upgrading workers/pika-conv"
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+    verify_live_health "$live_url" "$target_cloud_enabled" "$target_accept_new" "$target_drain_mode" "$target_pause_exec"
+    deploy_conv_worker_with_highwater
+    sync_requested_secrets
+    if (( skip_verify == 0 )) && [[ -n "$live_url" ]]; then
+      verify_live_health "$live_url" "$target_cloud_enabled" "$target_accept_new" "$target_drain_mode" "$target_pause_exec"
+      verify_cloud_conv_auth_status "$live_url" "$writer_enabled" "${expected_conv_version:-}"
+    fi
+  else
+    if (( cloud_conv_enabled == 1 )); then
+      deploy_conv_worker_with_highwater
+    fi
+
+    echo "deploy-edge: deploying workers/pika-edge via $wrangler_bin"
+    (
+      cd "$worker_dir"
+      "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
+    )
+
+    sync_requested_secrets
+
+    if (( skip_verify == 0 )); then
+      if [[ -z "$live_url" ]]; then
+        live_url="$(resolve_live_edge_url "$wrangler_toml" "$edge_worker_name" "$tf_custom_domain" "$tf_workers_dev")"
+      fi
+      if [[ -n "$live_url" ]]; then
+        verify_live_health "$live_url" "$target_cloud_enabled" "$target_accept_new" "$target_drain_mode" "$target_pause_exec"
+        if (( cloud_conv_enabled == 1 )); then
+          verify_cloud_conv_auth_status "$live_url" "$writer_enabled" "${expected_conv_version:-}"
+        fi
       fi
     fi
   fi
 fi
 
 if (( deploy_lock_held == 1 )) && [[ -n "$state_bucket" ]]; then
-  release_remote_deploy_lock "$state_bucket" 1
+  release_remote_ops_lock "$state_bucket" 1
 fi

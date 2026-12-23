@@ -361,10 +361,14 @@ interface MockR2RequestRecord {
 const r2EtagVersions = new WeakMap<Map<string, string>, Map<string, string>>();
 let r2EtagCounter = 0;
 
-function computeMockR2Etag(body: string): string {
+function computeMockR2RawEtag(body: string): string {
 	r2EtagCounter += 1;
 	const hash = crypto.createHash("sha256").update(body, "utf8").digest("hex").slice(0, 12);
-	return `"etag-${r2EtagCounter}-${hash}"`;
+	return `${hash}${String(r2EtagCounter).padStart(8, "0")}`;
+}
+
+function quoteMockR2Etag(rawEtag: string): string {
+	return `"${rawEtag}"`;
 }
 
 function getOrInitR2EtagMap(store: Map<string, string>): Map<string, string> {
@@ -375,7 +379,7 @@ function getOrInitR2EtagMap(store: Map<string, string>): Map<string, string> {
 	}
 	for (const [k, v] of store.entries()) {
 		if (!map.has(k)) {
-			map.set(k, computeMockR2Etag(v));
+			map.set(k, computeMockR2RawEtag(v));
 		}
 	}
 	for (const k of [...map.keys()]) {
@@ -389,9 +393,9 @@ function getOrInitR2EtagMap(store: Map<string, string>): Map<string, string> {
 function setMockR2Object(store: Map<string, string>, key: string, body: string): string {
 	store.set(key, body);
 	const etagMap = getOrInitR2EtagMap(store);
-	const etag = computeMockR2Etag(body);
-	etagMap.set(key, etag);
-	return etag;
+	const rawEtag = computeMockR2RawEtag(body);
+	etagMap.set(key, rawEtag);
+	return quoteMockR2Etag(rawEtag);
 }
 
 function handleMockR2Request(
@@ -433,9 +437,10 @@ function handleMockR2Request(
 			res.end(JSON.stringify({ success: false, errors: [{ code: 10007, message: "The specified key does not exist." }] }));
 			return true;
 		}
-		const etag = etagMap.get(key) ?? computeMockR2Etag(store.get(key)!);
-		etagMap.set(key, etag);
-		res.writeHead(200, { "content-type": "application/json", etag });
+		const rawEtag = etagMap.get(key) ?? computeMockR2RawEtag(store.get(key)!);
+		etagMap.set(key, rawEtag);
+		// Cloudflare R2 REST GET returns double-quoted HTTP ETag header.
+		res.writeHead(200, { "content-type": "application/json", etag: quoteMockR2Etag(rawEtag) });
 		res.end(store.get(key));
 		return true;
 	}
@@ -447,21 +452,27 @@ function handleMockR2Request(
 			return true;
 		}
 		if (ifMatch !== undefined) {
-			const currentEtag = etagMap.get(key);
-			if (!store.has(key) || !currentEtag || currentEtag !== ifMatch) {
+			const currentRawEtag = etagMap.get(key);
+			const currentQuotedEtag = currentRawEtag ? quoteMockR2Etag(currentRawEtag) : undefined;
+			if (!store.has(key) || !currentQuotedEtag || currentQuotedEtag !== ifMatch) {
 				res.writeHead(412, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
 						success: false,
-						errors: [{ code: 10040, message: `Precondition Failed (If-Match expected=${ifMatch} actual=${currentEtag ?? "<missing>"})` }],
+						errors: [
+							{ code: 10040, message: `Precondition Failed (If-Match expected=${ifMatch} actual=${currentQuotedEtag ?? "<missing>"})` },
+						],
 					}),
 				);
 				return true;
 			}
 		}
-		const newEtag = setMockR2Object(store, key, body);
-		res.writeHead(200, { "content-type": "application/json", etag: newEtag });
-		res.end(JSON.stringify({ success: true, result: { key, etag: newEtag, size: Buffer.byteLength(body, "utf8") } }));
+		setMockR2Object(store, key, body);
+		const newRawEtag = etagMap.get(key)!;
+		// Opus P0-1: Faithfully match Cloudflare R2 REST OpenAPI contract —
+		// NO ETag HTTP header on PUT, and UNQUOTED hex string in JSON result.etag!
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ success: true, result: { key, etag: newRawEtag, size: Buffer.byteLength(body, "utf8") } }));
 		return true;
 	}
 
@@ -518,9 +529,13 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 
 		// Astra P2-05: cross-variable validations & preconditions rejecting invalid Cloud Conversations flag combinations.
 		expect(variablesTf).toContain("!var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && var.pika_cloud_conv_enabled");
-		expect(variablesTf).toContain("!var.pika_cloud_conv_pause_exec || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))");
+		expect(variablesTf).toContain(
+			"!var.pika_cloud_conv_pause_exec || (var.enable_cloud_conv && (var.pika_cloud_conv_enabled || var.pika_cloud_conv_drain_mode))",
+		);
 		expect(mainTf).toContain("var.enable_cloud_conv || !(var.pika_cloud_conv_enabled || var.pika_cloud_conv_accept_new");
-		expect(mainTf).toContain("!var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)");
+		expect(mainTf).toContain(
+			"!var.pika_cloud_conv_accept_new || (var.pika_cloud_conv_enabled && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)",
+		);
 
 		expect(variablesTf).toMatch(/variable "enable_cloud_conv"[\s\S]*?default\s*=\s*false/);
 		expect(variablesTf).toMatch(/variable "conv_worker_name"[\s\S]*?default\s*=\s*"pika-conv"/);
@@ -625,7 +640,11 @@ describe("RFC-010 Terraform configuration & Wrangler templates", () => {
 		expect(runPlan({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true", pika_cloud_conv_pause_exec: "true" }).status).toBe(0);
 
 		// Invalid combinations MUST be rejected:
-		const acceptWithoutEnabled = runPlan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "false", pika_cloud_conv_accept_new: "true" });
+		const acceptWithoutEnabled = runPlan({
+			enable_cloud_conv: "true",
+			pika_cloud_conv_enabled: "false",
+			pika_cloud_conv_accept_new: "true",
+		});
 		expect(acceptWithoutEnabled.status).not.toBe(0);
 		expect(acceptWithoutEnabled.stderr).toContain("pika_cloud_conv_accept_new = true requires");
 
@@ -814,6 +833,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			conv_worker_name: "pika-conv",
 			cloud_queue_name: enableCloud ? "pika-cloud-jobs" : null,
 			cloud_dlq_name: enableCloud ? "pika-cloud-jobs-dlq" : null,
+			r2_bucket_name: "pika-objects",
 			custom_domain_hostname: null,
 			workers_dev: "true",
 		};
@@ -862,8 +882,10 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			const primarySecret = "super-secret-primary-key-0123456789";
 			const fp = sha256Fp(primarySecret);
 			const probeRequests: string[] = [];
+			const r2Store = new Map<string, string>();
 
-			const { baseUrl } = await startMockServer((req, res) => {
+			const { baseUrl } = await startMockServer((req, res, body) => {
+				if (handleMockR2Request(req, res, body, r2Store)) return;
 				const url = req.url ?? "";
 				if (url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 					probeRequests.push(url);
@@ -873,7 +895,14 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				}
 				if (url === "/api/health") {
 					res.writeHead(200, { "content-type": "application/json" });
-					res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes"] }));
+					res.end(
+						JSON.stringify({
+							ok: true,
+							version: "0.4.1",
+							features: ["nodes", "cloud_conversations"],
+							cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+						}),
+					);
 					return;
 				}
 				if (url === "/__internal/cloud-conv/auth-status") {
@@ -949,7 +978,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 	);
 
 	it("skips E0 bootstrap when Cloudflare REST API returns HTTP 200 and deploys conv (--var PIKA_CONV_VERSION) -> edge", async () => {
-		const { baseUrl } = await startMockServer((req, res) => {
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 				res.writeHead(200, { "content-type": "application/javascript" });
 				res.end("// existing worker script\n");
@@ -972,6 +1003,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			`pika-conv:deploy --var PIKA_CONV_VERSION:${expectedDefaultConvVersion}`,
 			"pika-edge:deploy",
 		]);
+		const finalLock = JSON.parse(r2Store.get("_pika-ops/cloud-conv/cloud-conv-ops-lock.json")!) as { state: string; op: string };
+		expect(finalLock.state).toBe("released");
+		expect(finalLock.op).toBe("deploy");
 	});
 
 	it.each([
@@ -979,7 +1013,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		{ label: "HTTP 500 server error", status: 500, body: { success: false, errors: [{ code: 10001, message: "internal" }] } },
 		{ label: "HTTP 404 unexpected code 7003", status: 404, body: { success: false, errors: [{ code: 7003, message: "bad route" }] } },
 	])("aborts immediately without deploying on Cloudflare REST API $label", async ({ status, body }) => {
-		const { baseUrl } = await startMockServer((req, res) => {
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, reqBody) => {
+			if (handleMockR2Request(req, res, reqBody, r2Store)) return;
 			if (req.url?.includes("/workers/scripts/")) {
 				res.writeHead(status, { "content-type": "application/json" });
 				res.end(JSON.stringify(body));
@@ -1034,7 +1070,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 
 	it("fails loudly when Edge-aggregated auth-status reports mismatched fingerprints across {edge, conv}", async () => {
 		const primarySecret = "edge-secret-for-mismatch-test-1234";
-		const { baseUrl } = await startMockServer((req, res) => {
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
 			if (req.url?.includes("/workers/scripts/")) {
 				res.writeHead(200).end("// ok\n");
 				return;
@@ -1075,13 +1113,16 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(res.status, res.stdout + res.stderr).toBe(0);
 
 		const calls = readWranglerCalls(fixture.wranglerLog);
-		expect(calls.map((c) => `${c.worker}:${c.args.join(" ")}`)).toEqual(["pika-edge:deploy"]);
+		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-edge:deploy:nowrite"]);
+		expect(calls[0]?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
 		expect(readFileSync(path.join(fixture.convDir, "wrangler.toml"), "utf8")).toBe(convSentinel);
 		expect(readFileSync(path.join(fixture.edgeDir, "wrangler.toml"), "utf8")).toContain('name = "pika"');
 	});
 
 	it("blocks @earendil-works/pi-durable downgrade unless --allow-conv-downgrade is explicitly passed", async () => {
-		const { baseUrl } = await startMockServer((req, res) => {
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
 			if (req.url?.includes("/workers/scripts/")) {
 				res.writeHead(200).end("// ok\n");
 				return;
@@ -1109,6 +1150,11 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 
 	it("P0-05: refuses ACCEPT_NEW=true without a resolvable live verification URL, with --skip-verify, or without auth secret", async () => {
 		const primarySecret = "p005-url-required-secret-123456";
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
+			res.writeHead(404).end();
+		});
 		const outputsNoUrl = {
 			...renderedOutputs({
 				enable_cloud_conv: true,
@@ -1122,6 +1168,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		// 1. No resolvable live verification URL
 		const f1 = createDeployFixture(outputsNoUrl);
 		const r1 = await runDeploy(f1, [], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
 			PIKA_CLOUD_CONV_SECRET: primarySecret,
 			PIKA_EDGE_URL: "",
 			PIKA_CUSTOM_DOMAIN: "",
@@ -1133,6 +1180,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		// 2. --skip-verify refused when ACCEPT_NEW=true
 		const f2 = createDeployFixture(outputsNoUrl);
 		const r2 = await runDeploy(f2, ["--verify-url", "http://127.0.0.1:1", "--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
 			PIKA_CLOUD_CONV_SECRET: primarySecret,
 		});
 		expect(r2.status).not.toBe(0);
@@ -1142,6 +1190,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		// 3. Missing PIKA_CLOUD_CONV_SECRET / _NEXT refused when ACCEPT_NEW=true
 		const f3 = createDeployFixture(outputsNoUrl);
 		const r3 = await runDeploy(f3, ["--verify-url", "http://127.0.0.1:1"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
 			PIKA_CLOUD_CONV_SECRET: "",
 			PIKA_CLOUD_CONV_SECRET_NEXT: "",
 		});
@@ -1158,15 +1207,24 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		async ({ edgeExtra, expectedErr }) => {
 			const primarySecret = "p005-stage1-gate-secret-123456";
 			const fp = sha256Fp(primarySecret);
+			const r2Store = new Map<string, string>();
 
-			const { baseUrl } = await startMockServer((req, res) => {
+			const { baseUrl } = await startMockServer((req, res, body) => {
+				if (handleMockR2Request(req, res, body, r2Store)) return;
 				if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 					res.writeHead(200).end("// existing v0.4.1 worker\n");
 					return;
 				}
 				if (req.url === "/api/health") {
 					res.writeHead(200, { "content-type": "application/json" });
-					res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+					res.end(
+						JSON.stringify({
+							ok: true,
+							version: "0.4.1",
+							features: ["nodes", "cloud_conversations"],
+							cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+						}),
+					);
 					return;
 				}
 				if (req.url === "/__internal/cloud-conv/auth-status") {
@@ -1209,30 +1267,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 	it("P0-05: refuses enabling ACCEPT_NEW=true when Step B auth-status fingerprints mismatch (NEVER runs final ACCEPT_NEW=true deploy)", async () => {
 		const primarySecret = "p005-mismatch-secret-12345678";
 		const fp = sha256Fp(primarySecret);
-
-		const { baseUrl } = await startMockServer((req, res) => {
-			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
-				res.writeHead(200).end("// existing edge\n");
-				return;
-			}
-			if (req.url === "/api/health") {
-				res.writeHead(200, { "content-type": "application/json" });
-				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
-				return;
-			}
-			if (req.url === "/__internal/cloud-conv/auth-status") {
-				res.writeHead(200, { "content-type": "application/json" });
-				res.end(
-					JSON.stringify({
-						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1, stage1Capable: true },
-						conv: { primaryFp: "0000deadbeef", nextFp: null, sendKey: "primary", proto: 1 },
-					}),
-				);
-				return;
-			}
-			res.writeHead(404).end();
-		});
-
+		const r2Store = new Map<string, string>();
 		const fixture = createDeployFixture(
 			renderedOutputs({
 				enable_cloud_conv: true,
@@ -1240,6 +1275,48 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				pika_cloud_conv_accept_new: true,
 			}),
 		);
+
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
+			const calls = readWranglerCalls(fixture.wranglerLog);
+			const convDeployed = calls.some((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
+			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// existing edge\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: "0.4.1",
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: !nowriteDeployed, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: 1, stage1Capable: true },
+						// Pre-deploy matches; after candidate conv deploy, conv reports mismatched secret fingerprint!
+						conv: {
+							primaryFp: convDeployed ? "0000deadbeef" : fp,
+							nextFp: null,
+							sendKey: "primary",
+							proto: 1,
+							workerVersion: expectedDefaultConvVersion,
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
 		const res = await runDeploy(fixture, ["--verify-url", baseUrl], {
 			CLOUDFLARE_API_BASE_URL: baseUrl,
 			PIKA_CLOUD_CONV_SECRET: primarySecret,
@@ -1249,13 +1326,15 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(res.stderr).toContain("primaryFp mismatch");
 
 		const calls = readWranglerCalls(fixture.wranglerLog);
-		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-conv:deploy:full", "pika-edge:deploy:nowrite"]);
+		// Safe upgrade order: no-write Edge deployed FIRST, then candidate conv, then Step B mismatch aborts BEFORE final ACCEPT_NEW=true!
+		expect(calls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-edge:deploy:nowrite", "pika-conv:deploy:full"]);
 		expect(calls.filter((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full")).toEqual([]);
 	});
 
 	it("Astra P0-01 + Opus P1-6: upgrading from v0.4.1 with ACCEPT_NEW=true deploys ONLY no-write Stage 1 baseline, verifies, and STOPS (never flips ACCEPT_NEW=true in same run)", async () => {
 		const primarySecret = "p005-twophase-upgrade-secret-999";
 		const fp = sha256Fp(primarySecret);
+		const r2Store = new Map<string, string>();
 		const fixture = createDeployFixture(
 			renderedOutputs({
 				enable_cloud_conv: true,
@@ -1264,7 +1343,8 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			}),
 		);
 
-		const { baseUrl } = await startMockServer((req, res) => {
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
 			const calls = readWranglerCalls(fixture.wranglerLog);
 			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
 			const convSecretSynced = calls.some(
@@ -1278,11 +1358,20 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			if (req.url === "/api/health") {
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
-					JSON.stringify({
-						ok: true,
-						version: "0.4.1",
-						features: ["nodes"],
-					}),
+					JSON.stringify(
+						nowriteDeployed
+							? {
+									ok: true,
+									version: "0.4.1",
+									features: ["nodes", "cloud_conversations"],
+									cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+								}
+							: {
+									ok: true,
+									version: "0.4.1",
+									features: ["nodes"],
+								},
+					),
 				);
 				return;
 			}
@@ -1336,11 +1425,12 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(nowriteCall?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
 	});
 
-	it("Astra P0-01: when Stage 1 WAS already live, NEVER reuses pre-deploy probe across new pika-conv deploy — rejects stale conv.workerVersion and enables ACCEPT_NEW=true ONLY after candidate re-verification passes", async () => {
+	it("Astra P0-01 + P1-08: when Stage 1 WAS already live, deploys no-write Edge FIRST before candidate pika-conv, rejects stale conv.workerVersion, and enables ACCEPT_NEW=true ONLY after candidate re-verification passes", async () => {
 		const primarySecret = "p005-already-stage1-secret-8888";
 		const fp = sha256Fp(primarySecret);
 
 		// 1. Stale/reused old Conv probe (reports old workerVersion "0.4.1-old0000" after candidate deploy) -> MUST FAIL CLOSED!
+		const staleR2Store = new Map<string, string>();
 		const staleFixture = createDeployFixture(
 			renderedOutputs({
 				enable_cloud_conv: true,
@@ -1348,14 +1438,24 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				pika_cloud_conv_accept_new: true,
 			}),
 		);
-		const staleServer = await startMockServer((req, res) => {
+		const staleServer = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, staleR2Store)) return;
+			const calls = readWranglerCalls(staleFixture.wranglerLog);
+			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
 				res.writeHead(200).end("// existing stage1-capable worker\n");
 				return;
 			}
 			if (req.url === "/api/health") {
 				res.writeHead(200, { "content-type": "application/json" });
-				res.end(JSON.stringify({ ok: true, version: "0.4.1", features: ["nodes", "cloud_conversations"] }));
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: "0.4.1",
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: !nowriteDeployed, drainMode: false, pauseExec: false },
+					}),
+				);
 				return;
 			}
 			if (req.url === "/__internal/cloud-conv/auth-status") {
@@ -1379,14 +1479,15 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(staleRes.stderr).toContain("conv.workerVersion mismatch");
 		expect(staleRes.stderr).toContain("0.4.1-old0000");
 		const staleCalls = readWranglerCalls(staleFixture.wranglerLog);
-		// Candidate conv + temporary no-write edge deployed; final ACCEPT_NEW=true edge MUST NEVER run!
+		// Safe upgrade order: temporary no-write Edge deployed FIRST, then candidate conv; final ACCEPT_NEW=true edge MUST NEVER run!
 		expect(staleCalls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual([
-			"pika-conv:deploy:full",
 			"pika-edge:deploy:nowrite",
+			"pika-conv:deploy:full",
 		]);
 		expect(staleCalls.filter((c) => c.worker === "pika-edge" && c.configKind === "full")).toEqual([]);
 
-		// 2. When candidate Conv updates to expectedDefaultConvVersion, deploys conv -> no-write edge -> re-verifies -> ACCEPT_NEW=true edge!
+		// 2. When candidate Conv updates to expectedDefaultConvVersion, deploys no-write edge FIRST -> conv -> re-verifies -> ACCEPT_NEW=true edge!
+		const okR2Store = new Map<string, string>();
 		const okFixture = createDeployFixture(
 			renderedOutputs({
 				enable_cloud_conv: true,
@@ -1394,8 +1495,10 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				pika_cloud_conv_accept_new: true,
 			}),
 		);
-		const okServer = await startMockServer((req, res) => {
+		const okServer = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, okR2Store)) return;
 			const calls = readWranglerCalls(okFixture.wranglerLog);
+			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
 			const convDeployed = calls.some((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
 			const fullEdgeDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full");
 			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
@@ -1403,12 +1506,14 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 				return;
 			}
 			if (req.url === "/api/health") {
+				const liveAcceptNew = fullEdgeDeployed ? true : !nowriteDeployed;
 				res.writeHead(200, { "content-type": "application/json" });
 				res.end(
 					JSON.stringify({
 						ok: true,
 						version: "0.4.1",
-						features: fullEdgeDeployed ? ["nodes", "cloud_conversations"] : ["nodes"],
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: liveAcceptNew, drainMode: false, pauseExec: false },
 					}),
 				);
 				return;
@@ -1443,18 +1548,18 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(okRes.stdout).toContain("[Candidate Step C]");
 		const okCalls = readWranglerCalls(okFixture.wranglerLog);
 		expect(okCalls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual([
-			"pika-conv:deploy:full",
 			"pika-edge:deploy:nowrite",
+			"pika-conv:deploy:full",
 			"pika-edge:deploy:full",
 		]);
-		expect(okCalls[0]?.args).toEqual(["deploy", "--var", `PIKA_CONV_VERSION:${expectedDefaultConvVersion}`]);
+		expect(okCalls[1]?.args).toEqual(["deploy", "--var", `PIKA_CONV_VERSION:${expectedDefaultConvVersion}`]);
 	});
 
-	it("P1-13 + Astra P0-02: two-phase intent-first R2 high-water mark, atomic deploy lock (If-None-Match / If-Match 412), and crash-mid-deploy pendingVersion downgrade block", async () => {
+	it("P1-13 + Astra P0-02: two-phase intent-first R2 high-water mark, shared atomic ops lock (If-None-Match / If-Match 412), and crash-mid-deploy pendingVersion downgrade block", async () => {
 		const r2Store = new Map<string, string>();
 		const r2Requests: MockR2RequestRecord[] = [];
 		const highwaterKey = "_pika-ops/cloud-conv/pi-durable-highwater.json";
-		const deployLockKey = "_pika-ops/cloud-conv/deploy-lock.json";
+		const opsLockKey = "_pika-ops/cloud-conv/cloud-conv-ops-lock.json";
 		setMockR2Object(
 			r2Store,
 			highwaterKey,
@@ -1468,7 +1573,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		);
 
 		let injectHighwater412 = false;
-		let injectDeployLockAcquire412 = false;
+		let injectOpsLockAcquire412 = false;
 		const { baseUrl } = await startMockServer((req, res, body) => {
 			if (
 				handleMockR2Request(req, res, body, r2Store, {
@@ -1477,7 +1582,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 						if (injectHighwater412 && method === "PUT" && key === highwaterKey) {
 							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (injected)" }] } };
 						}
-						if (injectDeployLockAcquire412 && method === "PUT" && key === deployLockKey) {
+						if (injectOpsLockAcquire412 && method === "PUT" && key === opsLockKey) {
 							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (race on lock)" }] } };
 						}
 						return null;
@@ -1506,23 +1611,27 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(blocked.stderr).toContain("remote-r2:pika-objects/_pika-ops/cloud-conv/pi-durable-highwater.json");
 		expect(readWranglerCalls(blockedFixture.wranglerLog)).toEqual([]);
 
-		// 2a. Active deploy-lock.json blocks concurrent deploy with ZERO wrangler calls!
-		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "active", leaseId: "other-runner-lease", host: "runner-a" }));
+		// 2a. Active cloud-conv-ops-lock.json blocks concurrent deploy with ZERO wrangler calls!
+		setMockR2Object(
+			r2Store,
+			opsLockKey,
+			JSON.stringify({ version: 1, state: "active", op: "deploy", leaseId: "other-runner-lease", host: "runner-a" }),
+		);
 		const contendedFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const contended = await runDeploy(contendedFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 		expect(contended.status).not.toBe(0);
-		expect(contended.stderr).toContain("active R2 deploy lock already held");
+		expect(contended.stderr).toContain("active remote R2 ops lock already held");
 		expect(readWranglerCalls(contendedFixture.wranglerLog)).toEqual([]);
-		r2Store.delete(deployLockKey);
+		r2Store.delete(opsLockKey);
 
 		// 2b. Concurrent race on initial If-None-Match: * lock acquire (HTTP 412) fails closed with ZERO wrangler calls!
-		injectDeployLockAcquire412 = true;
+		injectOpsLockAcquire412 = true;
 		const raceCreateFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const raceCreate = await runDeploy(raceCreateFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 		expect(raceCreate.status).not.toBe(0);
 		expect(raceCreate.stderr).toContain("412 Precondition Failed");
 		expect(readWranglerCalls(raceCreateFixture.wranglerLog)).toEqual([]);
-		injectDeployLockAcquire412 = false;
+		injectOpsLockAcquire412 = false;
 
 		// 3. Concurrent high-water CAS contention (If-Match -> 412) fails closed BEFORE calling wrangler deploy and writes released tombstone!
 		injectHighwater412 = true;
@@ -1531,19 +1640,20 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(casFail.status).not.toBe(0);
 		expect(casFail.stderr).toContain("412 Precondition Failed");
 		expect(readWranglerCalls(casFailFixture.wranglerLog)).toEqual([]);
-		const casFailLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		const casFailLock = JSON.parse(r2Store.get(opsLockKey)!) as { state: string; op: string; leaseId: string; releasedAt: number };
 		expect(casFailLock.state).toBe("released");
+		expect(casFailLock.op).toBe("deploy");
 		expect(typeof casFailLock.releasedAt).toBe("number");
 		injectHighwater412 = false;
 
 		// 3b. Concurrent race on released -> active re-acquisition (PUT If-Match -> 412) fails closed with ZERO wrangler calls!
-		injectDeployLockAcquire412 = true;
+		injectOpsLockAcquire412 = true;
 		const raceReacquireFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const raceReacquire = await runDeploy(raceReacquireFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 		expect(raceReacquire.status).not.toBe(0);
 		expect(raceReacquire.stderr).toContain("412 Precondition Failed");
 		expect(readWranglerCalls(raceReacquireFixture.wranglerLog)).toEqual([]);
-		injectDeployLockAcquire412 = false;
+		injectOpsLockAcquire412 = false;
 
 		// 4. Explicit --allow-conv-downgrade re-acquires released tombstone via PUT If-Match and preserves monotonic high-water!
 		r2Requests.length = 0;
@@ -1555,11 +1665,11 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		const afterOverride = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
 		expect(afterOverride.piDurableVersion).toBe("1.11.0");
 		expect(afterOverride.pendingVersion).toBeNull();
-		const afterOverrideLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		const afterOverrideLock = JSON.parse(r2Store.get(opsLockKey)!) as { state: string; leaseId: string; releasedAt: number };
 		expect(afterOverrideLock.state).toBe("released");
 		expect(typeof afterOverrideLock.releasedAt).toBe("number");
 		// Re-acquisition from released tombstone AND release both used conditional PUT If-Match (ZERO DELETE)!
-		const overrideLockPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === deployLockKey);
+		const overrideLockPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === opsLockKey);
 		expect(overrideLockPuts.length).toBe(2);
 		expect(overrideLockPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
 		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
@@ -1580,9 +1690,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(postCrashBlocked.stderr).toContain("pendingVersion");
 		expect(readWranglerCalls(postCrashDowngradeFixture.wranglerLog)).toEqual([]);
 
-		// 7. Subsequent 1.12.0 deploy (starting from missing deploy-lock -> If-None-Match: *) reconciles leftover pendingVersion=1.12.0,
-		//    confirms piDurableVersion=1.12.0 + clears pendingVersion, and releases deploy-lock via PUT If-Match tombstone!
-		r2Store.delete(deployLockKey);
+		// 7. Subsequent 1.12.0 deploy (starting from missing ops-lock -> If-None-Match: *) reconciles leftover pendingVersion=1.12.0,
+		//    confirms piDurableVersion=1.12.0 + clears pendingVersion, and releases ops-lock via PUT If-Match tombstone!
+		r2Store.delete(opsLockKey);
 		r2Requests.length = 0;
 		const reconcileFixture = createDeployFixture(outputsWithBucket, { piDurableVersion: "1.12.0" });
 		const reconciled = await runDeploy(reconcileFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
@@ -1591,20 +1701,20 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		const finalHw = JSON.parse(r2Store.get(highwaterKey)!) as { piDurableVersion: string; pendingVersion: string | null };
 		expect(finalHw.piDurableVersion).toBe("1.12.0");
 		expect(finalHw.pendingVersion).toBeNull();
-		const finalLock = JSON.parse(r2Store.get(deployLockKey)!) as { state: string; leaseId: string; releasedAt: number };
+		const finalLock = JSON.parse(r2Store.get(opsLockKey)!) as { state: string; leaseId: string; releasedAt: number };
 		expect(finalLock.state).toBe("released");
 		expect(typeof finalLock.releasedAt).toBe("number");
 
 		// Verify conditional R2 headers: initial acquire used If-None-Match: *, release & highwater updates used PUT If-Match, ZERO DELETE!
-		expect(r2Requests.some((r) => r.method === "PUT" && r.key === deployLockKey && r.ifNoneMatch === "*")).toBe(true);
-		expect(r2Requests.some((r) => r.method === "PUT" && r.key === deployLockKey && Boolean(r.ifMatch))).toBe(true);
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === opsLockKey && r.ifNoneMatch === "*")).toBe(true);
+		expect(r2Requests.some((r) => r.method === "PUT" && r.key === opsLockKey && Boolean(r.ifMatch))).toBe(true);
 		expect(r2Requests.filter((r) => r.method === "DELETE")).toEqual([]);
 		const hwPuts = r2Requests.filter((r) => r.method === "PUT" && r.key === highwaterKey);
 		expect(hwPuts.length).toBe(2);
 		expect(hwPuts.every((r) => Boolean(r.ifMatch))).toBe(true);
 
 		// Verify mock R2 server strictly rejects conditional DELETE (If-Match) with HTTP 400 (Cloudflare R2 does not support it).
-		const delRes = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/${deployLockKey}`, {
+		const delRes = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/${opsLockKey}`, {
 			method: "DELETE",
 			headers: { "if-match": '"any-etag"' },
 		});
@@ -1665,7 +1775,7 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			const convFixture = createDeployFixture(outputs);
 			const convRes = await runDeploy(convFixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 			expect(convRes.status).not.toBe(0);
-			expect(convRes.stderr).toContain("failed to read remote");
+			expect(convRes.stderr).toContain("failed to read");
 			expect(readWranglerCalls(convFixture.wranglerLog)).toEqual([]);
 
 			// 2. --edge-only emergency rollback MUST STILL SUCCEED without touching workers/pika-conv!
@@ -1674,7 +1784,9 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 			writeFileSync(path.join(rollbackFixture.convDir, "wrangler.toml"), convSentinel, "utf8");
 			const rollbackRes = await runDeploy(rollbackFixture, ["--edge-only", "--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
 			expect(rollbackRes.status, rollbackRes.stdout + rollbackRes.stderr).toBe(0);
-			expect(readWranglerCalls(rollbackFixture.wranglerLog).map((c) => `${c.worker}:${c.args.join(" ")}`)).toEqual(["pika-edge:deploy"]);
+			const rbCalls = readWranglerCalls(rollbackFixture.wranglerLog);
+			expect(rbCalls.map((c) => `${c.worker}:${c.args[0]}:${c.configKind}`)).toEqual(["pika-edge:deploy:nowrite"]);
+			expect(rbCalls[0]?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
 			expect(readFileSync(path.join(rollbackFixture.convDir, "wrangler.toml"), "utf8")).toBe(convSentinel);
 		},
 	);
@@ -2094,6 +2206,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 			rotateScript,
 			[
 				"--no-op",
+				"--local-only",
 				"--edge-url",
 				baseUrl,
 				"--edge-dir",
@@ -2107,6 +2220,8 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				"--dwell-sec",
 				"0",
 				"--unsafe-test-dwell",
+				"--telemetry-check-cmd",
+				'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
 			],
 			{
 				env: {
@@ -2168,6 +2283,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 				rotateScript,
 				[
 					"--no-op",
+					"--local-only",
 					"--edge-url",
 					baseUrl,
 					"--edge-dir",
@@ -2181,6 +2297,8 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					"--dwell-sec",
 					"0",
 					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
 					...extraArgs,
 				],
 				{
@@ -2260,7 +2378,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		const newSecret = "cross-machine-new-secret-bbbbbb";
 		const harness = createRotationHarness(oldSecret);
 		const r2Store = new Map<string, string>();
-		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const lockKey = "_pika-ops/cloud-conv/cloud-conv-ops-lock.json";
 		const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
 
 		// Single mock HTTP server serving auth-status, Cloudflare Worker probe, AND R2 REST API!
@@ -2346,6 +2464,8 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 					"--dwell-sec",
 					"0",
 					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
 					...extraArgs,
 				],
 				{
@@ -2521,7 +2641,7 @@ fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
 		const harness = createRotationHarness(oldSecret);
 		const r2Store = new Map<string, string>();
 		const r2Requests: MockR2RequestRecord[] = [];
-		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const lockKey = "_pika-ops/cloud-conv/cloud-conv-ops-lock.json";
 		const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
 
 		// Mock Terraform returning r2_bucket_name="pika-objects" so rotate script defaults STATE_BUCKET automatically!
@@ -2659,11 +2779,15 @@ exit 1
 		expect(blockedCmd.stderr).toContain("telemetry gate command failed");
 		expect(harness.readCluster().calls.some((c) => c.secretName === "PIKA_CLOUD_CONV_SECRET")).toBe(false);
 
-		// 4. Resume with passing --telemetry-check-cmd -> completes full rotation cleanly using PUT If-Match tombstones (ZERO DELETE)!
+		// 4. Resume with passing --telemetry-check-cmd outputting verified JSON -> completes full rotation cleanly using PUT If-Match tombstones (ZERO DELETE)!
 		r2Requests.length = 0;
-		const finished = await runDefaultBucketRotate(["--resume", "--telemetry-check-cmd", "exit 0"]);
+		const finished = await runDefaultBucketRotate([
+			"--resume",
+			"--telemetry-check-cmd",
+			'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+		]);
 		expect(finished.status, finished.stdout + finished.stderr).toBe(0);
-		expect(finished.stdout).toContain("telemetry gate command passed");
+		expect(finished.stdout).toContain("telemetry gate passed");
 		expect(finished.stdout).toContain("update GitHub Actions secret PIKA_CLOUD_CONV_SECRET");
 		const releasedLock = JSON.parse(r2Store.get(lockKey)!) as { state: string; leaseId: string; releasedAt: number };
 		const releasedCkpt = JSON.parse(r2Store.get(ckptKey)!) as { state: string; leaseId: string; releasedAt: number };
@@ -2688,7 +2812,7 @@ exit 1
 		const harness = createRotationHarness(oldSecret);
 		const r2Store = new Map<string, string>();
 		const r2Requests: MockR2RequestRecord[] = [];
-		const lockKey = "_pika-ops/cloud-conv/rotation-lock.json";
+		const lockKey = "_pika-ops/cloud-conv/cloud-conv-ops-lock.json";
 		const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
 		const deployLockKey = "_pika-ops/cloud-conv/deploy-lock.json";
 		let injectLockRace412 = false;
@@ -2701,13 +2825,16 @@ exit 1
 					requests: r2Requests,
 					failMode: (method, key) => {
 						if (injectLockRace412 && method === "PUT" && key === lockKey) {
-							return { status: 412, body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (race on released tombstone)" }] } };
+							return {
+								status: 412,
+								body: { success: false, errors: [{ code: 10040, message: "Precondition Failed (race on released tombstone)" }] },
+							};
 						}
 						return null;
 					},
 				})
 			) {
-				// Simulate another machine hijacking rotation-lock.json right after the initial checkpoint is created!
+				// Simulate another machine hijacking cloud-conv-ops-lock.json right after the initial checkpoint is created!
 				if (
 					hijackAfterFirstPut &&
 					!hijacked &&
@@ -2721,6 +2848,7 @@ exit 1
 						JSON.stringify({
 							version: 1,
 							state: "active",
+							op: "rotate",
 							host: "rogue-host",
 							pid: 12345,
 							leaseId: "hijacked-lease-9999",
@@ -2797,16 +2925,20 @@ exit 1
 				},
 			);
 
-		// 1. Active deploy-lock.json in R2 MUST block starting secret rotation!
+		// 1. Active legacy deploy-lock.json in R2 MUST block starting secret rotation!
 		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "active", leaseId: "active-deploy-lease" }));
 		const blockedByDeploy = await runRotate();
 		expect(blockedByDeploy.status).not.toBe(0);
-		expect(blockedByDeploy.stderr).toContain("active remote deploy lock");
+		expect(blockedByDeploy.stderr).toContain("active legacy remote deploy lock");
 		expect(harness.readCluster().calls).toEqual([]);
 
 		// 2. Released deploy-lock tombstone + released rotation lock/checkpoint tombstones:
 		//    - Concurrent 412 race on released -> active re-acquisition MUST fail closed!
-		setMockR2Object(r2Store, deployLockKey, JSON.stringify({ version: 1, state: "released", leaseId: "prev-deploy", releasedAt: Date.now() }));
+		setMockR2Object(
+			r2Store,
+			deployLockKey,
+			JSON.stringify({ version: 1, state: "released", leaseId: "prev-deploy", releasedAt: Date.now() }),
+		);
 		const releasedLockEtag = setMockR2Object(
 			r2Store,
 			lockKey,
@@ -2871,6 +3003,9 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(deployYml).toContain("--sync-cloud-conv-secret");
 		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_STATE_BUCKET");
 		expect(deployYml).toContain("output -raw r2_bucket_name");
+		expect(deployYml).toContain("PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}");
+		expect(deployYml).toContain("PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}");
+		expect(deployYml).toContain("PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}");
 		expect(deployYml).toContain("pnpm --dir workers/pika-conv install --ignore-workspace --frozen-lockfile");
 		expect(deployYml).toContain("- workers/pika-conv/**");
 		expect(deployYml).toContain("- scripts/rotate-cloud-conv-secret.sh");
@@ -2882,13 +3017,17 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(deployYml.match(/TF_VAR_pika_cloud_conv_drain_mode:/g)?.length).toBe(3);
 		expect(deployYml.match(/TF_VAR_pika_cloud_conv_insecure:/g)?.length).toBe(3);
 
-		// deploy/terraform/README.md checks (P0-01, P0-02, P0-03, P1-10, P1-13 runbooks)
+		// deploy/terraform/README.md checks (P0-01, P0-02, P0-03, P1-10, P1-13, R3 ops lock/recovery/telemetry runbooks)
 		expect(tfReadme).toContain("edge.stage1Capable === true");
 		expect(tfReadme).toContain("PIKA_CLOUD_DEPLOY_STATE_BUCKET");
 		expect(tfReadme).toContain("POST /api/v1/cloud/freeze");
 		expect(tfReadme).toContain("order=id&includeSealed=true");
 		expect(tfReadme).toContain("--check-decommission");
 		expect(tfReadme).toContain("/__internal/cloud-conv/tenants");
+		expect(tfReadme).toContain("cloud-conv-ops-lock.json");
+		expect(tfReadme).toContain("--force-release-ops-lock");
+		expect(tfReadme).toContain("--stage1-manifest");
+		expect(tfReadme).toContain("--skip-telemetry-gate");
 		expect(tfReadme).toContain("deploy-lock.json");
 
 		// release.yml checks
@@ -2903,5 +3042,1635 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(compat).toContain("forward-only");
 		expect(compat).toContain("--edge-only");
 		expect(compat).toContain("--allow-conv-downgrade");
+	});
+});
+
+describe("RFC-010 R3 infra review regression suite (Items 1-8)", { timeout: 120_000 }, () => {
+	const edgeTpl = readFileSync(path.join(tfDir, "templates", "wrangler.toml.tftpl"), "utf8");
+	const convTpl = readFileSync(path.join(tfDir, "templates", "conv-wrangler.toml.tftpl"), "utf8");
+	const opsLockKey = "_pika-ops/cloud-conv/cloud-conv-ops-lock.json";
+	const ckptKey = "_pika-ops/cloud-conv/rotation-checkpoint.json";
+
+	function makeOutputs(overrides: Record<string, string | number | boolean | null> = {}): Record<string, string | null> {
+		const enableCloud = Boolean(overrides.enable_cloud_conv ?? true);
+		const out: Record<string, string | null> = {
+			wrangler_toml: renderTerraformTemplate(
+				edgeTpl,
+				defaultEdgeTemplateVars({
+					enable_cloud_conv: enableCloud,
+					cloud_queue_name: enableCloud ? "pika-cloud-jobs" : null,
+					cloud_dlq_name: enableCloud ? "pika-cloud-jobs-dlq" : null,
+					...overrides,
+				}),
+			),
+			conv_wrangler_toml: enableCloud ? renderTerraformTemplate(convTpl, defaultConvTemplateVars()) : "",
+			tail_wrangler_toml: "",
+			enable_tail_worker: "false",
+			enable_cloud_conv: enableCloud ? "true" : "false",
+			worker_name: "pika",
+			conv_worker_name: "pika-conv",
+			cloud_queue_name: enableCloud ? "pika-cloud-jobs" : null,
+			cloud_dlq_name: enableCloud ? "pika-cloud-jobs-dlq" : null,
+			r2_bucket_name: "pika-objects",
+			custom_domain_hostname: null,
+			workers_dev: "true",
+		};
+		return out;
+	}
+
+	function runDeployR3(fixture: DeployFixture, extraArgs: string[], extraEnv: Record<string, string> = {}) {
+		return spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--skip-web-build",
+				"--tf-bin",
+				fixture.mockTfBin,
+				"--tf-dir",
+				fixture.tfDir,
+				"--edge-dir",
+				fixture.edgeDir,
+				"--tail-dir",
+				fixture.tailDir,
+				"--conv-dir",
+				fixture.convDir,
+				"--web-dist-dir",
+				fixture.webDistDir,
+				...extraArgs,
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					PATH: `${fixture.binDir}:${process.env.PATH ?? ""}`,
+					WRANGLER_BIN: fixture.mockWranglerBin,
+					PIKA_CLOUD_CONV_STATE_DIR: fixture.stateDir,
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					PIKA_VERIFY_ATTEMPTS: "2",
+					PIKA_VERIFY_INTERVAL_SEC: "0",
+					...extraEnv,
+				},
+			},
+		);
+	}
+
+	function createR3RotationHarness(initialSecret: string, opts: { deleteErrorOnMissing?: "10056" | "10000" | null } = {}) {
+		const root = makeTempDir("pika-r3-rotate-");
+		const edgeDir = path.join(root, "pika-edge");
+		const convDir = path.join(root, "pika-conv");
+		const stateDir = path.join(root, "state");
+		mkdirSync(edgeDir, { recursive: true });
+		mkdirSync(convDir, { recursive: true });
+		mkdirSync(stateDir, { recursive: true });
+
+		const clusterFile = path.join(root, "cluster.json");
+		const initial = {
+			edge: { primary: initialSecret, next: null as string | null, sendKey: "primary" as "primary" | "next" },
+			conv: { primary: initialSecret, next: null as string | null, sendKey: "primary" as "primary" | "next" },
+			failOn: null as { worker: string; action: string; secretName: string } | null,
+			calls: [] as Array<{ worker: string; action: string; secretName: string }>,
+		};
+		writeFileSync(clusterFile, JSON.stringify(initial), "utf8");
+
+		const mockWrangler = path.join(root, "mock-wrangler");
+		writeFileSync(
+			mockWrangler,
+			`#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const clusterPath = ${JSON.stringify(clusterFile)};
+const delErrMode = ${JSON.stringify(opts.deleteErrorOnMissing ?? null)};
+const args = process.argv.slice(2);
+const worker = path.basename(process.cwd()) === "pika-conv" ? "conv" : "edge";
+if (args[0] !== "secret") process.exit(2);
+const action = args[1];
+const secretName = args[2];
+const cluster = JSON.parse(fs.readFileSync(clusterPath, "utf8"));
+if (cluster.failOn && cluster.failOn.worker === worker && cluster.failOn.action === action && cluster.failOn.secretName === secretName) {
+  process.stderr.write(\`Injected crash on \${worker} \${action} \${secretName}\\n\`);
+  process.exit(1);
+}
+if (action === "delete" && secretName === "PIKA_CLOUD_CONV_SECRET_NEXT" && cluster[worker].next === null && delErrMode) {
+  cluster.calls.push({ worker, action, secretName });
+  fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
+  if (delErrMode === "10056") {
+    process.stderr.write("✘ [ERROR] A request to the Cloudflare API failed.\\n\\n  Binding not found [code: 10056]\\n");
+  } else {
+    process.stderr.write("✘ [ERROR] Authentication error [code: 10000]\\n");
+  }
+  process.exit(1);
+}
+cluster.calls.push({ worker, action, secretName });
+if (action === "put") {
+  const value = fs.readFileSync(0, "utf8");
+  if (secretName === "PIKA_CLOUD_CONV_SECRET") cluster[worker].primary = value;
+  else if (secretName === "PIKA_CLOUD_CONV_SECRET_NEXT") cluster[worker].next = value;
+  else if (secretName === "PIKA_CLOUD_CONV_SEND_KEY") cluster[worker].sendKey = value;
+} else if (action === "delete") {
+  if (secretName === "PIKA_CLOUD_CONV_SECRET_NEXT") cluster[worker].next = null;
+}
+fs.writeFileSync(clusterPath, JSON.stringify(cluster, null, 2));
+`,
+			"utf8",
+		);
+		chmodSync(mockWrangler, 0o755);
+
+		const readCluster = () => JSON.parse(readFileSync(clusterFile, "utf8")) as typeof initial;
+		const writeCluster = (st: typeof initial) => writeFileSync(clusterFile, JSON.stringify(st, null, 2), "utf8");
+		return { root, edgeDir, convDir, stateDir, mockWrangler, readCluster, writeCluster };
+	}
+
+	it("Item 1 (Opus P0-1): normalizes unquoted R2 PUT JSON result.etag (with no ETag header) against double-quoted GET ETag header in both deploy and rotate", async () => {
+		const r2Store = new Map<string, string>();
+		const r2Requests: MockR2RequestRecord[] = [];
+		const oldSecret = "etag-old-secret-00000001";
+		const newSecret = "etag-new-secret-00000002";
+		const rotHarness = createR3RotationHarness(oldSecret);
+
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store, { requests: r2Requests })) return;
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = rotHarness.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		// Verify mock R2 itself strictly follows Cloudflare OpenAPI contract (no ETag header on PUT, unquoted result.etag; quoted ETag on GET).
+		const probePut = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/_probe.json`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: '{"probe":1}',
+		});
+		expect(probePut.status).toBe(200);
+		expect(probePut.headers.get("etag")).toBeNull();
+		const putJson = (await probePut.json()) as { result: { etag: string } };
+		expect(putJson.result.etag).toMatch(/^[0-9a-f]+$/);
+		const probeGet = await fetch(`${baseUrl}/accounts/0123456789abcdef0123456789abcdef/r2/buckets/pika-objects/objects/_probe.json`);
+		expect(probeGet.headers.get("etag")).toBe(`"${putJson.result.etag}"`);
+		r2Store.delete("_probe.json");
+		r2Requests.length = 0;
+
+		// 1. Deploy completes and releases ops lock with zero ETag drift!
+		const fixture = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const depRes = await runDeployR3(fixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(depRes.status, depRes.stdout + depRes.stderr).toBe(0);
+		expect(depRes.stderr).not.toContain("ETag drift");
+		expect((JSON.parse(r2Store.get(opsLockKey)!) as { state: string }).state).toBe("released");
+
+		// 2. Rotation completes all 3 phases across multiple mark_step_done CAS updates with zero ETag drift!
+		const rotRes = await spawnAsync(
+			rotateScript,
+			[
+				"--no-op",
+				"--edge-url",
+				baseUrl,
+				"--edge-dir",
+				rotHarness.edgeDir,
+				"--conv-dir",
+				rotHarness.convDir,
+				"--wrangler-bin",
+				rotHarness.mockWrangler,
+				"--state-dir",
+				rotHarness.stateDir,
+				"--state-bucket",
+				"pika-objects",
+				"--dwell-sec",
+				"0",
+				"--unsafe-test-dwell",
+				"--telemetry-check-cmd",
+				'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					CLOUDFLARE_API_BASE_URL: baseUrl,
+					PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
+					PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
+					PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+				},
+			},
+		);
+		expect(rotRes.status, rotRes.stdout + rotRes.stderr).toBe(0);
+		expect(rotRes.stderr).not.toContain("ETag drift");
+		expect((JSON.parse(r2Store.get(opsLockKey)!) as { state: string }).state).toBe("released");
+
+		// Every If-Match header sent across both scripts MUST be canonical double-quoted!
+		const ifMatches = r2Requests.map((r) => r.ifMatch).filter((v): v is string => Boolean(v));
+		expect(ifMatches.length).toBeGreaterThan(5);
+		for (const h of ifMatches) {
+			expect(h).toMatch(/^"[0-9a-f]+"$/);
+		}
+	});
+
+	it("Item 2 (Astra P1-06 & Opus P2-12): fails closed when remote R2 state bucket is missing or Terraform lookup fails, allowing local-only strictly via --local-only (forbidden in GITHUB_ACTIONS)", async () => {
+		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		// 1. deploy-edge.sh with missing Terraform r2_bucket_name & no PIKA_CLOUD_DEPLOY_STATE_BUCKET -> FAILS CLOSED!
+		const missingBucketFixture = createDeployFixture({ ...makeOutputs({ enable_cloud_conv: true }), r2_bucket_name: null });
+		const depFail = await runDeployR3(missingBucketFixture, ["--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+			PIKA_CLOUD_DEPLOY_STATE_BUCKET: "",
+		});
+		expect(depFail.status).not.toBe(0);
+		expect(depFail.stderr).toContain("without shared remote R2 state bucket");
+		expect(readWranglerCalls(missingBucketFixture.wranglerLog)).toEqual([]);
+
+		// 2. deploy-edge.sh with --local-only refused under GITHUB_ACTIONS=true!
+		const depCiLocal = await runDeployR3(missingBucketFixture, ["--local-only", "--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+			GITHUB_ACTIONS: "true",
+		});
+		expect(depCiLocal.status).not.toBe(0);
+		expect(depCiLocal.stderr).toContain("--local-only is forbidden in GitHub Actions CI");
+		expect(readWranglerCalls(missingBucketFixture.wranglerLog)).toEqual([]);
+
+		// 3. deploy-edge.sh with explicit --local-only succeeds offline with loud warning!
+		const depLocal = await runDeployR3(missingBucketFixture, ["--local-only", "--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+		});
+		expect(depLocal.status, depLocal.stdout + depLocal.stderr).toBe(0);
+		expect(depLocal.stderr).toContain("WARNING: --local-only enabled");
+
+		// 4. rotate-cloud-conv-secret.sh when Terraform r2_bucket_name lookup fails & --state-bucket unset -> FAILS CLOSED!
+		const rotHarness = createR3RotationHarness("old-secret-missing-bucket-1");
+		const failingTfDir = makeTempDir("pika-fail-tf-");
+		const failingTfBin = path.join(failingTfDir, "mock-tf-fail");
+		writeFileSync(failingTfBin, "#!/usr/bin/env bash\necho 'tf backend unreachable' >&2\nexit 1\n", "utf8");
+		chmodSync(failingTfBin, 0o755);
+
+		const rotFail = await spawnAsync(
+			rotateScript,
+			[
+				"--no-op",
+				"--edge-url",
+				baseUrl,
+				"--tf-bin",
+				failingTfBin,
+				"--tf-dir",
+				failingTfDir,
+				"--edge-dir",
+				rotHarness.edgeDir,
+				"--conv-dir",
+				rotHarness.convDir,
+				"--wrangler-bin",
+				rotHarness.mockWrangler,
+				"--state-dir",
+				rotHarness.stateDir,
+				"--dwell-sec",
+				"0",
+				"--unsafe-test-dwell",
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					PIKA_CLOUD_DEPLOY_STATE_BUCKET: "",
+					PIKA_CLOUD_CONV_SECRET_OLD: "old-secret-missing-bucket-1",
+					PIKA_CLOUD_CONV_SECRET_NEW: "new-secret-missing-bucket-2",
+				},
+			},
+		);
+		expect(rotFail.status).not.toBe(0);
+		expect(rotFail.stderr).toContain("refusing secret rotation without shared remote R2 state bucket");
+		expect(rotFail.stderr).toContain("tf backend unreachable");
+		expect(rotHarness.readCluster().calls).toEqual([]);
+
+		// 5. rotate-cloud-conv-secret.sh --local-only refused under GITHUB_ACTIONS=true!
+		const rotCiLocal = await spawnAsync(
+			rotateScript,
+			["--no-op", "--local-only", "--edge-url", baseUrl, "--dwell-sec", "0", "--unsafe-test-dwell"],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					GITHUB_ACTIONS: "true",
+					PIKA_CLOUD_CONV_SECRET_OLD: "old-secret-missing-bucket-1",
+					PIKA_CLOUD_CONV_SECRET_NEW: "new-secret-missing-bucket-2",
+				},
+			},
+		);
+		expect(rotCiLocal.status).not.toBe(0);
+		expect(rotCiLocal.stderr).toContain("--local-only is forbidden in GitHub Actions CI");
+	});
+
+	it("Item 3 (Astra P1-07 & Opus P2-12): concurrent deploy and rotate race on shared cloud-conv-ops-lock.json and strictly ONE enters mutation phase; --sync-only --sync-cloud-conv-secret is lock-gated", async () => {
+		const oldSecret = "race-old-secret-11111111";
+		const newSecret = "race-new-secret-22222222";
+
+		for (const scenario of ["create", "released"] as const) {
+			const r2Store = new Map<string, string>();
+			if (scenario === "released") {
+				setMockR2Object(
+					r2Store,
+					opsLockKey,
+					JSON.stringify({ version: 1, state: "released", op: "deploy", leaseId: "prior-lease", releasedAt: Date.now() }),
+				);
+			}
+			const rotHarness = createR3RotationHarness(oldSecret);
+			const fixture = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+
+			// Synchronization barrier: hold BOTH deploy's and rotate's first PUT on cloud-conv-ops-lock.json
+			// until BOTH processes have already read the unlocked state and sent their conditional PUT!
+			const pendingLockPuts: Array<() => void> = [];
+			let barrierReleased = false;
+			let barrierTimer: ReturnType<typeof setTimeout> | null = null;
+
+			const { baseUrl } = await startMockServer((req, res, body) => {
+				const url = req.url ?? "";
+				const isOpsLockPut = (req.method ?? "").toUpperCase() === "PUT" && url.endsWith(`/${opsLockKey}`);
+				if (isOpsLockPut && !barrierReleased) {
+					const releaseOne = () => {
+						handleMockR2Request(req, res, body, r2Store);
+					};
+					pendingLockPuts.push(releaseOne);
+					if (pendingLockPuts.length === 2) {
+						barrierReleased = true;
+						if (barrierTimer) clearTimeout(barrierTimer);
+						for (const fn of pendingLockPuts.splice(0)) fn();
+					} else if (!barrierTimer) {
+						barrierTimer = setTimeout(() => {
+							barrierReleased = true;
+							for (const fn of pendingLockPuts.splice(0)) fn();
+						}, 8000);
+					}
+					return;
+				}
+				if (handleMockR2Request(req, res, body, r2Store)) return;
+				if (url.includes("/workers/scripts/")) {
+					res.writeHead(200).end("// ok\n");
+					return;
+				}
+				if (url === "/api/health") {
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+					return;
+				}
+				if (url === "/__internal/cloud-conv/auth-status") {
+					const cl = rotHarness.readCluster();
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							edge: {
+								primaryFp: sha256Fp(cl.edge.primary),
+								nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+								sendKey: cl.edge.sendKey,
+								proto: "1",
+							},
+							conv: {
+								primaryFp: sha256Fp(cl.conv.primary),
+								nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+								sendKey: cl.conv.sendKey,
+								proto: "1",
+							},
+						}),
+					);
+					return;
+				}
+				res.writeHead(404).end();
+			});
+
+			const [depRes, rotRes] = await Promise.all([
+				runDeployR3(fixture, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl }),
+				spawnAsync(
+					rotateScript,
+					[
+						"--no-op",
+						"--edge-url",
+						baseUrl,
+						"--edge-dir",
+						rotHarness.edgeDir,
+						"--conv-dir",
+						rotHarness.convDir,
+						"--wrangler-bin",
+						rotHarness.mockWrangler,
+						"--state-dir",
+						rotHarness.stateDir,
+						"--state-bucket",
+						"pika-objects",
+						"--dwell-sec",
+						"0",
+						"--unsafe-test-dwell",
+						"--telemetry-check-cmd",
+						'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+					],
+					{
+						env: {
+							...process.env,
+							CI: "1",
+							CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+							CLOUDFLARE_API_TOKEN: "cf-test-token",
+							CLOUDFLARE_API_BASE_URL: baseUrl,
+							PIKA_CLOUD_CONV_SECRET_OLD: oldSecret,
+							PIKA_CLOUD_CONV_SECRET_NEW: newSecret,
+							PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+						},
+					},
+				),
+			]);
+			if (barrierTimer) clearTimeout(barrierTimer);
+
+			const depEnteredMutation = readWranglerCalls(fixture.wranglerLog).length > 0;
+			const rotEnteredMutation = rotHarness.readCluster().calls.length > 0;
+
+			// Strictly ONE of deploy or rotate may succeed and enter the mutation phase!
+			expect(Number(depRes.status === 0) + Number(rotRes.status === 0)).toBe(1);
+			expect(Number(depEnteredMutation) + Number(rotEnteredMutation)).toBe(1);
+			const loser = depRes.status === 0 ? rotRes : depRes;
+			expect(loser.stderr).toMatch(/412 Precondition Failed|active remote/);
+		}
+
+		// Also verify --sync-only --sync-cloud-conv-secret is gated behind the shared ops mutex lock!
+		const syncR2Store = new Map<string, string>();
+		const syncR2Reqs: MockR2RequestRecord[] = [];
+		setMockR2Object(
+			syncR2Store,
+			opsLockKey,
+			JSON.stringify({
+				version: 1,
+				state: "active",
+				op: "rotate",
+				leaseId: "active-rot-lease",
+				host: "rotator",
+				newFp: sha256Fp(newSecret),
+			}),
+		);
+		const { baseUrl: syncBaseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, syncR2Store, { requests: syncR2Reqs })) return;
+			res.writeHead(404).end();
+		});
+		const syncFixture = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const blockedSync = await runDeployR3(syncFixture, ["--sync-only", "--sync-cloud-conv-secret"], {
+			CLOUDFLARE_API_BASE_URL: syncBaseUrl,
+			PIKA_CLOUD_CONV_SECRET: oldSecret,
+		});
+		expect(blockedSync.status).not.toBe(0);
+		expect(blockedSync.stderr).toContain("active remote cloud-conv secret rotation lock");
+		expect(readWranglerCalls(syncFixture.wranglerLog)).toEqual([]);
+
+		// Once released, --sync-only --sync-cloud-conv-secret acquires and releases cloud-conv-ops-lock.json around secret puts!
+		setMockR2Object(
+			syncR2Store,
+			opsLockKey,
+			JSON.stringify({ version: 1, state: "released", op: "rotate", leaseId: "active-rot-lease", releasedAt: Date.now() }),
+		);
+		syncR2Reqs.length = 0;
+		const okSync = await runDeployR3(syncFixture, ["--sync-only", "--sync-cloud-conv-secret"], {
+			CLOUDFLARE_API_BASE_URL: syncBaseUrl,
+			PIKA_CLOUD_CONV_SECRET: oldSecret,
+		});
+		expect(okSync.status, okSync.stdout + okSync.stderr).toBe(0);
+		expect(readWranglerCalls(syncFixture.wranglerLog).length).toBe(4);
+		const syncLockPuts = syncR2Reqs.filter((r) => r.method === "PUT" && r.key === opsLockKey);
+		expect(syncLockPuts.length).toBe(2);
+		expect((JSON.parse(syncR2Store.get(opsLockKey)!) as { state: string }).state).toBe("released");
+	});
+
+	it("Item 4 (Opus P1-7): ops lock TTL expiry takeover, --force-release-ops-lock / --force-release-deploy-lock, lock-without-checkpoint crash recovery, and idempotent secret delete (skip null + 10056)", async () => {
+		const r2Store = new Map<string, string>();
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		// 1a. Unexpired active deploy lock blocks; expired active deploy lock is taken over via If-Match!
+		const futureIso = new Date(Date.now() + 600_000).toISOString();
+		setMockR2Object(
+			r2Store,
+			opsLockKey,
+			JSON.stringify({
+				version: 1,
+				state: "active",
+				op: "deploy",
+				leaseId: "live-deploy-lease",
+				host: "runner-live",
+				acquiredAt: new Date().toISOString(),
+				expiresAt: futureIso,
+				expiresAtMs: Date.now() + 600_000,
+			}),
+		);
+		const f1 = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const rBlocked = await runDeployR3(f1, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(rBlocked.status).not.toBe(0);
+		expect(rBlocked.stderr).toContain("live-deploy-lease");
+		expect(rBlocked.stderr).toContain("--force-release-ops-lock");
+
+		// 1b. --force-release-ops-lock with wrong leaseId fails closed; with matching leaseId (via alias too) releases!
+		const wrongRelease = await spawnAsync(
+			deployEdgeScript,
+			["--no-op", "--force-release-ops-lock", "wrong-lease-id", "--state-bucket", "pika-objects"],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					CLOUDFLARE_API_BASE_URL: baseUrl,
+				},
+			},
+		);
+		expect(wrongRelease.status).not.toBe(0);
+		expect(wrongRelease.stderr).toContain("leaseId mismatch");
+
+		const goodRelease = await spawnAsync(
+			deployEdgeScript,
+			["--no-op", "--force-release-deploy-lock", "live-deploy-lease", "--state-bucket", "pika-objects"],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+					CLOUDFLARE_API_TOKEN: "cf-test-token",
+					CLOUDFLARE_API_BASE_URL: baseUrl,
+				},
+			},
+		);
+		expect(goodRelease.status, goodRelease.stdout + goodRelease.stderr).toBe(0);
+		const forcedTomb = JSON.parse(r2Store.get(opsLockKey)!) as { state: string; forcedRelease: boolean; leaseId: string };
+		expect(forcedTomb.state).toBe("released");
+		expect(forcedTomb.forcedRelease).toBe(true);
+		expect(forcedTomb.leaseId).toBe("live-deploy-lease");
+
+		// 1c. Expired deploy lock (expiresAt in past) is cleanly taken over via If-Match!
+		const pastMs = Date.now() - 60_000;
+		setMockR2Object(
+			r2Store,
+			opsLockKey,
+			JSON.stringify({
+				version: 1,
+				state: "active",
+				op: "deploy",
+				leaseId: "expired-deploy-lease",
+				host: "dead-runner",
+				acquiredAt: new Date(pastMs - 2_700_000).toISOString(),
+				expiresAt: new Date(pastMs).toISOString(),
+				expiresAtMs: pastMs,
+			}),
+		);
+		const fTakeover = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const rTakeover = await runDeployR3(fTakeover, ["--skip-verify"], {
+			CLOUDFLARE_API_BASE_URL: baseUrl,
+			PIKA_CLOUD_OPS_LOCK_TTL_SEC: "60",
+		});
+		expect(rTakeover.status, rTakeover.stdout + rTakeover.stderr).toBe(0);
+		expect(rTakeover.stdout).toContain("taking over expired deploy leaseId=expired-deploy-lease");
+
+		// 1d. Expired active ROTATE lock MUST NOT be auto-stolen by deploy!
+		setMockR2Object(
+			r2Store,
+			opsLockKey,
+			JSON.stringify({
+				version: 1,
+				state: "active",
+				op: "rotate",
+				leaseId: "expired-rot-lease",
+				host: "rot-host",
+				phase: "phase2",
+				expiresAt: new Date(pastMs).toISOString(),
+				expiresAtMs: pastMs,
+			}),
+		);
+		const fRotGuard = createDeployFixture(makeOutputs({ enable_cloud_conv: true }));
+		const rRotGuard = await runDeployR3(fRotGuard, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: baseUrl });
+		expect(rRotGuard.status).not.toBe(0);
+		expect(rRotGuard.stderr).toContain("active remote cloud-conv secret rotation lock");
+		expect(readWranglerCalls(fRotGuard.wranglerLog)).toEqual([]);
+
+		// 2. Lock-without-checkpoint crash window in rotate-cloud-conv-secret.sh:
+		const oldSec = "lock-no-ckpt-old-00001";
+		const newSec = "lock-no-ckpt-new-00002";
+		const crashR2 = new Map<string, string>();
+		let failCkptPut = true;
+		const rotH1 = createR3RotationHarness(oldSec);
+		const { baseUrl: rotBase1 } = await startMockServer((req, res, body) => {
+			if (
+				handleMockR2Request(req, res, body, crashR2, {
+					failMode: (method, key) => {
+						if (failCkptPut && method === "PUT" && key === ckptKey) {
+							return { status: 500, body: { success: false, errors: [{ code: 10001, message: "simulated crash on ckpt PUT" }] } };
+						}
+						return null;
+					},
+				})
+			) {
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = rotH1.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runRotCrash = (stateDirPath: string, extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					rotBase1,
+					"--edge-dir",
+					rotH1.edgeDir,
+					"--conv-dir",
+					rotH1.convDir,
+					"--wrangler-bin",
+					rotH1.mockWrangler,
+					"--state-dir",
+					stateDirPath,
+					"--state-bucket",
+					"pika-objects",
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: rotBase1,
+						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
+						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		// Lock PUT succeeds, checkpoint PUT fails (500)!
+		const crashedNoCkpt = await runRotCrash(rotH1.stateDir);
+		expect(crashedNoCkpt.status).not.toBe(0);
+		expect(crashR2.has(opsLockKey)).toBe(true);
+		expect(crashR2.has(ckptKey)).toBe(false);
+		expect(rotH1.readCluster().calls).toEqual([]);
+
+		// Clear checkpoint PUT fault; --resume on a fresh machine recovers safely from lock-without-checkpoint!
+		failCkptPut = false;
+		const recoveredNoCkpt = await runRotCrash(makeTempDir("pika-r3-recover-"), ["--resume"]);
+		expect(recoveredNoCkpt.status, recoveredNoCkpt.stdout + recoveredNoCkpt.stderr).toBe(0);
+		expect(recoveredNoCkpt.stdout).toContain("recovering from lock-without-checkpoint crash window");
+		expect(rotH1.readCluster().edge).toEqual({ primary: newSec, next: null, sendKey: "primary" });
+		expect(rotH1.readCluster().conv).toEqual({ primary: newSec, next: null, sendKey: "primary" });
+
+		// 3. Repeated secret delete idempotency:
+		// 3a. Delete succeeds on Edge, then R2 mark_step_done fails -> on resume, live edge.nextFp===null skips duplicate delete!
+		const delR2 = new Map<string, string>();
+		const rotHDel = createR3RotationHarness("del-old-secret-11111", { deleteErrorOnMissing: "10056" });
+		let failCkptAfterEdgeDelete = true;
+		let forceStaleNonNullEdgeUntilSecondDelete = false;
+		const { baseUrl: delBase } = await startMockServer((req, res, body) => {
+			if (
+				handleMockR2Request(req, res, body, delR2, {
+					failMode: (method, key) => {
+						if (failCkptAfterEdgeDelete && method === "PUT" && key === ckptKey && body.includes('"phase3c_edge_next_delete": true')) {
+							failCkptAfterEdgeDelete = false;
+							return { status: 500, body: { success: false, errors: [{ code: 10001, message: "crash after edge delete" }] } };
+						}
+						return null;
+					},
+				})
+			) {
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = rotHDel.readCluster();
+				const edgeDelCount = cl.calls.filter((c) => c.worker === "edge" && c.action === "delete").length;
+				let edgeNextFp = cl.edge.next ? sha256Fp(cl.edge.next) : null;
+				if (forceStaleNonNullEdgeUntilSecondDelete && edgeNextFp === null && edgeDelCount < 2) {
+					edgeNextFp = sha256Fp("del-new-secret-22222");
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: sha256Fp(cl.edge.primary), nextFp: edgeNextFp, sendKey: cl.edge.sendKey, proto: "1" },
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runDelRot = (extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					delBase,
+					"--edge-dir",
+					rotHDel.edgeDir,
+					"--conv-dir",
+					rotHDel.convDir,
+					"--wrangler-bin",
+					rotHDel.mockWrangler,
+					"--state-dir",
+					rotHDel.stateDir,
+					"--state-bucket",
+					"pika-objects",
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: delBase,
+						PIKA_CLOUD_CONV_SECRET_OLD: "del-old-secret-11111",
+						PIKA_CLOUD_CONV_SECRET_NEW: "del-new-secret-22222",
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		const crashAfterDel = await runDelRot();
+		expect(crashAfterDel.status).not.toBe(0);
+		expect(rotHDel.readCluster().edge.next).toBeNull();
+		const delCallsBeforeResume = rotHDel.readCluster().calls.filter((c) => c.worker === "edge" && c.action === "delete").length;
+		expect(delCallsBeforeResume).toBe(1);
+
+		// 3b. Simulate stale propagation lag (auth-status briefly reports non-null nextFp until retry delete hits 10056),
+		//     so wrangler secret delete IS called and mock wrangler returns Cloudflare error 10056 -> MUST tolerate 10056 cleanly!
+		forceStaleNonNullEdgeUntilSecondDelete = true;
+		const resumed10056 = await runDelRot(["--resume"]);
+		expect(resumed10056.status, resumed10056.stdout + resumed10056.stderr).toBe(0);
+		expect(resumed10056.stdout).toContain("10056 (Binding not found)");
+		expect(rotHDel.readCluster().edge.next).toBeNull();
+		expect(rotHDel.readCluster().conv.next).toBeNull();
+
+		// 3c. Verify skipping duplicate delete when live nextFp IS already null:
+		const skipR2 = new Map<string, string>();
+		const rotHSkip = createR3RotationHarness("skip-old-secret-1111", { deleteErrorOnMissing: "10000" });
+		let failCkptOnce = true;
+		const { baseUrl: skipBase } = await startMockServer((req, res, body) => {
+			if (
+				handleMockR2Request(req, res, body, skipR2, {
+					failMode: (method, key) => {
+						if (failCkptOnce && method === "PUT" && key === ckptKey && body.includes('"phase3c_edge_next_delete": true')) {
+							failCkptOnce = false;
+							return { status: 500, body: { success: false, errors: [{ code: 10001, message: "crash after edge delete" }] } };
+						}
+						return null;
+					},
+				})
+			) {
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = rotHSkip.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const runSkipRot = (extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					skipBase,
+					"--edge-dir",
+					rotHSkip.edgeDir,
+					"--conv-dir",
+					rotHSkip.convDir,
+					"--wrangler-bin",
+					rotHSkip.mockWrangler,
+					"--state-dir",
+					rotHSkip.stateDir,
+					"--state-bucket",
+					"pika-objects",
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: skipBase,
+						PIKA_CLOUD_CONV_SECRET_OLD: "skip-old-secret-1111",
+						PIKA_CLOUD_CONV_SECRET_NEW: "skip-new-secret-2222",
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+		const skipCrash = await runSkipRot();
+		expect(skipCrash.status).not.toBe(0);
+		// Even though mock wrangler would fail with 10000 if called again, live nextFp===null SKIPS the duplicate delete!
+		const skipResume = await runSkipRot(["--resume"]);
+		expect(skipResume.status, skipResume.stdout + skipResume.stderr).toBe(0);
+		expect(skipResume.stdout).toContain("live edge.nextFp is already null; skipping redundant wrangler secret delete");
+		expect(rotHSkip.readCluster().calls.filter((c) => c.worker === "edge" && c.action === "delete").length).toBe(1);
+	});
+
+	it("Item 5 (Opus P1-6): multi-machine A -> B -> A stale local checkpoint cleans up and exits 0 without replaying SEND_KEY=next, and refuses loudly if live state mismatches", async () => {
+		const oldSec = "aba-old-secret-111111";
+		const newSec = "aba-new-secret-222222";
+		const harness = createR3RotationHarness(oldSec);
+		const r2Store = new Map<string, string>();
+		const r2Reqs: MockR2RequestRecord[] = [];
+
+		const { baseUrl } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store, { requests: r2Reqs })) return;
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = harness.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runOn = (stateDirPath: string, extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--edge-url",
+					baseUrl,
+					"--edge-dir",
+					harness.edgeDir,
+					"--conv-dir",
+					harness.convDir,
+					"--wrangler-bin",
+					harness.mockWrangler,
+					"--state-dir",
+					stateDirPath,
+					"--state-bucket",
+					"pika-objects",
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					"--telemetry-check-cmd",
+					'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":true}\\n\'',
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+						CLOUDFLARE_API_TOKEN: "cf-test-token",
+						CLOUDFLARE_API_BASE_URL: baseUrl,
+						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
+						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		// 1. Machine A crashes in Phase 2 (on conv SEND_KEY=next).
+		const st = harness.readCluster();
+		st.failOn = { worker: "conv", action: "put", secretName: "PIKA_CLOUD_CONV_SEND_KEY" };
+		harness.writeCluster(st);
+		const machineA = makeTempDir("pika-aba-machine-a-");
+		const aCrash = await runOn(machineA);
+		expect(aCrash.status).not.toBe(0);
+		expect(existsSync(path.join(machineA, "rotation-checkpoint.json"))).toBe(true);
+		expect(existsSync(path.join(machineA, "rotation.lock"))).toBe(true);
+
+		// 2. Machine B resumes and completes the full rotation (deletes NEXT, sets remote lock & checkpoint to released).
+		const st2 = harness.readCluster();
+		st2.failOn = null;
+		harness.writeCluster(st2);
+		const machineB = makeTempDir("pika-aba-machine-b-");
+		const bDone = await runOn(machineB, ["--resume"]);
+		expect(bDone.status, bDone.stdout + bDone.stderr).toBe(0);
+		expect(harness.readCluster().edge).toEqual({ primary: newSec, next: null, sendKey: "primary" });
+		expect(harness.readCluster().conv).toEqual({ primary: newSec, next: null, sendKey: "primary" });
+
+		// Save a copy of Machine A's stale local state for the negative mismatch test too.
+		const machineACopy = makeTempDir("pika-aba-machine-a-copy-");
+		writeFileSync(path.join(machineACopy, "rotation-checkpoint.json"), readFileSync(path.join(machineA, "rotation-checkpoint.json")));
+		writeFileSync(path.join(machineACopy, "rotation.lock"), readFileSync(path.join(machineA, "rotation.lock")));
+
+		// 3. Operator reruns on Machine A -> MUST exit 0, ZERO wrangler calls, ZERO R2 PUTs, and clean up stale local files!
+		const callsAfterB = harness.readCluster().calls.length;
+		r2Reqs.length = 0;
+		const aRerun = await runOn(machineA);
+		expect(aRerun.status, aRerun.stdout + aRerun.stderr).toBe(0);
+		expect(aRerun.stdout).toContain("cleaned up stale local checkpoint and lock without replaying");
+		expect(harness.readCluster().calls.length).toBe(callsAfterB);
+		expect(harness.readCluster().edge).toEqual({ primary: newSec, next: null, sendKey: "primary" });
+		expect(r2Reqs.filter((r) => r.method === "PUT")).toEqual([]);
+		expect((JSON.parse(r2Store.get(opsLockKey)!) as { state: string }).state).toBe("released");
+		expect((JSON.parse(r2Store.get(ckptKey)!) as { state: string }).state).toBe("released");
+		expect(existsSync(path.join(machineA, "rotation-checkpoint.json"))).toBe(false);
+		expect(existsSync(path.join(machineA, "rotation.lock"))).toBe(false);
+
+		// 4. Negative check: if live cluster does NOT match completed local.newFp (e.g. rotated again to a 3rd key),
+		//    stale local checkpoint MUST REFUSE loudly with ZERO wrangler calls and ZERO R2 PUTs!
+		const st3 = harness.readCluster();
+		st3.edge.primary = "third-secret-already-live";
+		st3.conv.primary = "third-secret-already-live";
+		harness.writeCluster(st3);
+		r2Reqs.length = 0;
+		const aMismatch = await runOn(machineACopy, ["--resume"]);
+		expect(aMismatch.status).not.toBe(0);
+		expect(aMismatch.stderr).toContain("refusing to replay stale local checkpoint");
+		expect(harness.readCluster().calls.length).toBe(callsAfterB);
+		expect(r2Reqs.filter((r) => r.method === "PUT")).toEqual([]);
+	});
+
+	it("Item 6 (Astra P1-08 + Opus P1-4 + Opus P2-13/14): safe Stage 1 probe classification, strict cloudMode checks, and CI variable enforcement", async () => {
+		const secret = "item6-probe-secret-12345678";
+		const fp = sha256Fp(secret);
+
+		// 1. Transient 502, non-cloud_conv_disabled 503, and 401 (without --sync-cloud-conv-secret) against a healthy live writer
+		//    MUST retry and ABORT BEFORE mutating live Edge (ZERO wrangler calls)!
+		for (const fault of [
+			{ label: "502", status: 502, body: { error: "bad_gateway" } },
+			{ label: "503 transient", status: 503, body: { error: "service_unavailable" } },
+			{ label: "401 stale CI secret", status: 401, body: { error: "unauthorized" } },
+		]) {
+			const r2Store = new Map<string, string>();
+			let authHits = 0;
+			const { baseUrl } = await startMockServer((req, res, body) => {
+				if (handleMockR2Request(req, res, body, r2Store)) return;
+				if (req.url?.includes("/workers/scripts/")) {
+					res.writeHead(200).end("// existing healthy live writer\n");
+					return;
+				}
+				if (req.url === "/api/health") {
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(
+						JSON.stringify({
+							ok: true,
+							version: "0.4.1",
+							features: ["nodes", "cloud_conversations"],
+							cloudMode: { enabled: true, acceptNew: true, drainMode: false, pauseExec: false },
+						}),
+					);
+					return;
+				}
+				if (req.url === "/__internal/cloud-conv/auth-status") {
+					authHits += 1;
+					res.writeHead(fault.status, { "content-type": "application/json" });
+					res.end(JSON.stringify(fault.body));
+					return;
+				}
+				res.writeHead(404).end();
+			});
+
+			const f = createDeployFixture(
+				makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+			);
+			const res = await runDeployR3(f, ["--verify-url", baseUrl], {
+				CLOUDFLARE_API_BASE_URL: baseUrl,
+				PIKA_CLOUD_CONV_SECRET: secret,
+				PIKA_VERIFY_ATTEMPTS: "2",
+			});
+			expect(res.status, fault.label).not.toBe(0);
+			expect(res.stderr, fault.label).toContain("aborting BEFORE mutating live Edge");
+			expect(authHits, fault.label).toBe(2);
+			expect(readWranglerCalls(f.wranglerLog), fault.label).toEqual([]);
+			expect((JSON.parse(r2Store.get(opsLockKey)!) as { state: string }).state).toBe("released");
+		}
+
+		// 2. HTTP 503 cloud_conv_disabled IS classified as "not Stage 1" -> deploys Stage 1 no-write baseline and stops!
+		const r2Disabled = new Map<string, string>();
+		const fDisabled = createDeployFixture(
+			makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+		);
+		const { baseUrl: disabledBase } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Disabled)) return;
+			const calls = readWranglerCalls(fDisabled.wranglerLog);
+			const nowriteDone = calls.some((c) => c.worker === "pika-edge" && c.configKind === "nowrite");
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify(
+						nowriteDone
+							? {
+									ok: true,
+									version: "0.4.1",
+									features: ["nodes", "cloud_conversations"],
+									cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+								}
+							: { ok: true, version: "0.4.1", features: ["nodes"] },
+					),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				if (!nowriteDone) {
+					res.writeHead(503, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: "cloud_conv_disabled" }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true },
+						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: expectedDefaultConvVersion },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const resDisabled = await runDeployR3(fDisabled, ["--verify-url", disabledBase], {
+			CLOUDFLARE_API_BASE_URL: disabledBase,
+			PIKA_CLOUD_CONV_SECRET: secret,
+		});
+		expect(resDisabled.status).not.toBe(0);
+		expect(resDisabled.stderr).toContain("Refusing to self-satisfy Stage 1");
+		expect(readWranglerCalls(fDisabled.wranglerLog).map((c) => `${c.worker}:${c.configKind}`)).toEqual([
+			"pika-conv:full",
+			"pika-edge:nowrite",
+		]);
+
+		// 3. Strict cloudMode verification: reject opposite acceptNew=true on no-write Edge BEFORE deploying conv!
+		const r2BadMode = new Map<string, string>();
+		const fBadMode = createDeployFixture(
+			makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+		);
+		const { baseUrl: badModeBase } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2BadMode)) return;
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				// Lies and keeps reporting acceptNew: true even after no-write deploy!
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: "0.4.1",
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: true, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true },
+						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: expectedDefaultConvVersion },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const resBadMode = await runDeployR3(fBadMode, ["--verify-url", badModeBase], {
+			CLOUDFLARE_API_BASE_URL: badModeBase,
+			PIKA_CLOUD_CONV_SECRET: secret,
+		});
+		expect(resBadMode.status).not.toBe(0);
+		expect(resBadMode.stderr).toContain("cloudMode.acceptNew=true (expected false)");
+		// Conv MUST NOT have been deployed because no-write Edge never converged to acceptNew=false!
+		expect(readWranglerCalls(fBadMode.wranglerLog).map((c) => `${c.worker}:${c.configKind}`)).toEqual(["pika-edge:nowrite"]);
+
+		// 4. Strict cloudMode verification: reject final Edge reporting acceptNew: false when ACCEPT_NEW=true expected!
+		const r2FinalMode = new Map<string, string>();
+		const fFinalMode = createDeployFixture(
+			makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+		);
+		const { baseUrl: finalModeBase } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2FinalMode)) return;
+			const calls = readWranglerCalls(fFinalMode.wranglerLog);
+			const nowriteDone = calls.some((c) => c.worker === "pika-edge" && c.configKind === "nowrite");
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				// After nowrite, stays acceptNew=false even after final full deploy!
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: "0.4.1",
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: !nowriteDone, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true },
+						conv: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", workerVersion: expectedDefaultConvVersion },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const resFinalMode = await runDeployR3(fFinalMode, ["--verify-url", finalModeBase], {
+			CLOUDFLARE_API_BASE_URL: finalModeBase,
+			PIKA_CLOUD_CONV_SECRET: secret,
+		});
+		expect(resFinalMode.status).not.toBe(0);
+		expect(resFinalMode.stderr).toContain("cloudMode.acceptNew=false (expected true)");
+
+		// 5. CI env flag enforcement (Opus P2-14): mismatch on ACCEPT_NEW, DRAIN_MODE, or PAUSE_EXEC fails closed!
+		const fEnv = createDeployFixture(
+			makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+		);
+		const mismatchEnvs: Array<Record<string, string>> = [
+			{ PIKA_CLOUD_CONV_ACCEPT_NEW: "false" },
+			{ PIKA_CLOUD_CONV_DRAIN_MODE: "true" },
+			{ PIKA_CLOUD_CONV_PAUSE_EXEC: "true" },
+		];
+		for (const envPair of mismatchEnvs) {
+			const mismatch = await runDeployR3(fEnv, ["--dry-run"], envPair);
+			expect(mismatch.status).not.toBe(0);
+			expect(mismatch.stderr).toContain("config mismatch");
+		}
+	});
+
+	it("Item 7 (Astra P1-09 + Opus P1-5 + Opus P2-15): --edge-only forces no-write & verifies cloudMode.acceptNew===false, --edge-dir derives web dist path, --stage1-manifest verifies pinned artifacts, and installed pi-durable mismatch aborts", async () => {
+		// 1. --edge-only forces PIKA_CLOUD_CONV_ACCEPT_NEW="false" even when Terraform renders ACCEPT_NEW="true",
+		//    and strictly verifies live cloudMode.acceptNew === false!
+		let liveAcceptNew = false;
+		let liveHealthVer = "0.4.1";
+		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: liveHealthVer,
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: liveAcceptNew, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const fEdgeOnly = createDeployFixture(
+			makeOutputs({ enable_cloud_conv: true, pika_cloud_conv_enabled: true, pika_cloud_conv_accept_new: true }),
+		);
+		const rEdgeOk = await runDeployR3(fEdgeOnly, ["--edge-only", "--verify-url", baseUrl], {});
+		expect(rEdgeOk.status, rEdgeOk.stdout + rEdgeOk.stderr).toBe(0);
+		const eoCalls = readWranglerCalls(fEdgeOnly.wranglerLog);
+		expect(eoCalls.map((c) => `${c.worker}:${c.configKind}`)).toEqual(["pika-edge:nowrite"]);
+		expect(eoCalls[0]?.configContent).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+
+		// If live Edge still reports acceptNew: true on --edge-only rollback, health verification MUST fail!
+		liveAcceptNew = true;
+		const rEdgeBadLive = await runDeployR3(fEdgeOnly, ["--edge-only", "--verify-url", baseUrl], {});
+		expect(rEdgeBadLive.status).not.toBe(0);
+		expect(rEdgeBadLive.stderr).toContain("cloudMode.acceptNew=true (expected false)");
+		liveAcceptNew = false;
+
+		// 2. --edge-dir derives web dist path from <edge-dir> (NOT current repo's apps/web/dist!) AND --stage1-manifest verifies pinned artifacts!
+		const stage1Bundle = makeTempDir("pika-stage1-bundle-");
+		const stage1EdgeDir = path.join(stage1Bundle, "workers", "pika-edge");
+		const stage1WebDist = path.join(stage1Bundle, "apps", "web", "dist");
+		mkdirSync(stage1EdgeDir, { recursive: true });
+		const shimContent = "// pinned stage1 edge artifact\n";
+		mkdirSync(path.join(stage1EdgeDir, "build", "worker"), { recursive: true });
+		writeFileSync(path.join(stage1EdgeDir, "build", "worker", "shim.mjs"), shimContent, "utf8");
+		writeFileSync(path.join(stage1Bundle, ".stage1-commit"), "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2\n", "utf8");
+
+		// Notice we intentionally omit --web-dist-dir and do NOT create stage1WebDist yet -> MUST fail looking in stage1Bundle/apps/web/dist!
+		const missingStage1Web = await spawnAsync(
+			deployEdgeScript,
+			[
+				"--no-op",
+				"--edge-only",
+				"--skip-web-build",
+				"--skip-verify",
+				"--tf-bin",
+				fEdgeOnly.mockTfBin,
+				"--tf-dir",
+				fEdgeOnly.tfDir,
+				"--edge-dir",
+				stage1EdgeDir,
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					PATH: `${fEdgeOnly.binDir}:${process.env.PATH ?? ""}`,
+					WRANGLER_BIN: fEdgeOnly.mockWranglerBin,
+					PIKA_CLOUD_CONV_STATE_DIR: fEdgeOnly.stateDir,
+				},
+			},
+		);
+		expect(missingStage1Web.status).not.toBe(0);
+		expect(missingStage1Web.stderr).toContain(stage1WebDist);
+
+		// Create stage1WebDist/index.html and pinned Stage 1 manifest!
+		const webHtml = "<!doctype html><html><body>stage1-v0.4.1</body></html>\n";
+		mkdirSync(stage1WebDist, { recursive: true });
+		writeFileSync(path.join(stage1WebDist, "index.html"), webHtml, "utf8");
+
+		const manifestPath = path.join(stage1Bundle, "stage1-manifest.json");
+		const edgeSha = crypto.createHash("sha256").update(shimContent, "utf8").digest("hex");
+		const webSha = crypto.createHash("sha256").update(webHtml, "utf8").digest("hex");
+		writeFileSync(
+			manifestPath,
+			JSON.stringify({
+				version: 1,
+				commitSha: "a1b2c3d4e5f6",
+				expectedHealthVersion: "0.4.1",
+				edgeArtifactPath: "build/worker/shim.mjs",
+				edgeArtifactSha256: edgeSha,
+				webIndexSha256: webSha,
+			}),
+			"utf8",
+		);
+
+		const runStage1Manifest = () =>
+			spawnAsync(
+				deployEdgeScript,
+				[
+					"--no-op",
+					"--edge-only",
+					"--skip-web-build",
+					"--tf-bin",
+					fEdgeOnly.mockTfBin,
+					"--tf-dir",
+					fEdgeOnly.tfDir,
+					"--edge-dir",
+					stage1EdgeDir,
+					"--stage1-manifest",
+					manifestPath,
+					"--verify-url",
+					baseUrl,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						PATH: `${fEdgeOnly.binDir}:${process.env.PATH ?? ""}`,
+						WRANGLER_BIN: fEdgeOnly.mockWranglerBin,
+						PIKA_CLOUD_CONV_STATE_DIR: fEdgeOnly.stateDir,
+						PIKA_VERIFY_ATTEMPTS: "1",
+						PIKA_VERIFY_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		const manifestOk = await runStage1Manifest();
+		expect(manifestOk.status, manifestOk.stdout + manifestOk.stderr).toBe(0);
+		expect(manifestOk.stdout).toContain("verified Stage 1 artifact manifest");
+
+		// Tamper with Web dist -> manifest check MUST fail before deploying!
+		writeFileSync(path.join(stage1WebDist, "index.html"), "<!doctype html><html><body>TAMPERED</body></html>\n", "utf8");
+		const manifestBadWeb = await runStage1Manifest();
+		expect(manifestBadWeb.status).not.toBe(0);
+		expect(manifestBadWeb.stderr).toContain("web artifact SHA-256 mismatch");
+		writeFileSync(path.join(stage1WebDist, "index.html"), webHtml, "utf8");
+
+		// Live /api/health version mismatch against manifest expectedHealthVersion -> MUST fail!
+		liveHealthVer = "0.4.99";
+		const manifestBadHealth = await runStage1Manifest();
+		expect(manifestBadHealth.status).not.toBe(0);
+		expect(manifestBadHealth.stderr).toContain("version=0.4.99 expected=0.4.1");
+		liveHealthVer = "0.4.1";
+
+		// 3. Installed node_modules/@earendil-works/pi-durable/package.json mismatch aborts deploy (Opus P2-15)!
+		const r2Pi = new Map<string, string>();
+		const { baseUrl: piBase } = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Pi)) return;
+			if (req.url?.includes("/workers/scripts/")) {
+				res.writeHead(200).end("// ok\n");
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const fPi = createDeployFixture(makeOutputs({ enable_cloud_conv: true }), { piDurableVersion: "1.11.0" });
+		const installedPiDir = path.join(fPi.convDir, "node_modules", "@earendil-works", "pi-durable");
+		mkdirSync(installedPiDir, { recursive: true });
+		writeFileSync(
+			path.join(installedPiDir, "package.json"),
+			JSON.stringify({ name: "@earendil-works/pi-durable", version: "1.10.0" }),
+			"utf8",
+		);
+
+		const piMismatch = await runDeployR3(fPi, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: piBase });
+		expect(piMismatch.status).not.toBe(0);
+		expect(piMismatch.stderr).toContain("@earendil-works/pi-durable version mismatch");
+		expect(readWranglerCalls(fPi.wranglerLog)).toEqual([]);
+
+		// Fix installed version to 1.11.0 -> succeeds!
+		writeFileSync(
+			path.join(installedPiDir, "package.json"),
+			JSON.stringify({ name: "@earendil-works/pi-durable", version: "1.11.0" }),
+			"utf8",
+		);
+		const piOk = await runDeployR3(fPi, ["--skip-verify"], { CLOUDFLARE_API_BASE_URL: piBase });
+		expect(piOk.status, piOk.stdout + piOk.stderr).toBe(0);
+	});
+
+	it("Item 8 (Opus P2-11): honest Phase 2 telemetry gate fails closed when metrics are absent, validates --telemetry-check-cmd JSON strictly, accepts valid live telemetry, and warns loudly with --skip-telemetry-gate", async () => {
+		const oldSec = "telem-old-secret-111111";
+		const newSec = "telem-new-secret-222222";
+		const harness = createR3RotationHarness(oldSec);
+		let liveTelemetryBody: Record<string, unknown> = {};
+
+		const { baseUrl } = await startMockServer((req, res) => {
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = harness.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+						...liveTelemetryBody,
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const runTelemRot = (extraArgs: string[] = []) =>
+			spawnAsync(
+				rotateScript,
+				[
+					"--no-op",
+					"--local-only",
+					"--edge-url",
+					baseUrl,
+					"--edge-dir",
+					harness.edgeDir,
+					"--conv-dir",
+					harness.convDir,
+					"--wrangler-bin",
+					harness.mockWrangler,
+					"--state-dir",
+					harness.stateDir,
+					"--dwell-sec",
+					"0",
+					"--unsafe-test-dwell",
+					...extraArgs,
+				],
+				{
+					env: {
+						...process.env,
+						CI: "1",
+						PIKA_CLOUD_CONV_SECRET_OLD: oldSec,
+						PIKA_CLOUD_CONV_SECRET_NEW: newSec,
+						PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+					},
+				},
+			);
+
+		// 1. Neither live telemetry nor --telemetry-check-cmd nor --skip-telemetry-gate -> MUST FAIL CLOSED before Phase 3a!
+		const noTelem = await runTelemRot();
+		expect(noTelem.status).not.toBe(0);
+		expect(noTelem.stdout).not.toContain("telemetry gate passed");
+		expect(noTelem.stderr).toContain("refusing to advance to Phase 3a");
+		expect(harness.readCluster().calls.some((c) => c.secretName === "PIKA_CLOUD_CONV_SECRET")).toBe(false);
+
+		// 2. --telemetry-check-cmd "exit 0" (empty stdout) -> MUST FAIL CLOSED!
+		const emptyCmd = await runTelemRot(["--resume", "--telemetry-check-cmd", "exit 0"]);
+		expect(emptyCmd.status).not.toBe(0);
+		expect(emptyCmd.stderr).toContain("produced empty stdout");
+		expect(emptyCmd.stdout).not.toContain("telemetry gate passed");
+
+		// 3. --telemetry-check-cmd returning non-zero primaryKeyRequests or missing bidirectional proof -> MUST FAIL CLOSED!
+		const nonZeroCmd = await runTelemRot([
+			"--resume",
+			"--telemetry-check-cmd",
+			'printf \'{"primaryKeyRequests":2,"bidirectionalNextOk":true}\\n\'',
+		]);
+		expect(nonZeroCmd.status).not.toBe(0);
+		expect(nonZeroCmd.stderr).toContain("non-zero primaryKeyRequests=2");
+
+		const noBidirCmd = await runTelemRot([
+			"--resume",
+			"--telemetry-check-cmd",
+			'printf \'{"primaryKeyRequests":0,"bidirectionalNextOk":false}\\n\'',
+		]);
+		expect(noBidirCmd.status).not.toBe(0);
+		expect(noBidirCmd.stderr).toContain("missing verified bidirectional next-key proof");
+
+		// 4. Explicit --skip-telemetry-gate completes with LOUD WARNING and NEVER prints "telemetry gate passed"!
+		const skipped = await runTelemRot(["--resume", "--skip-telemetry-gate"]);
+		expect(skipped.status, skipped.stdout + skipped.stderr).toBe(0);
+		expect(skipped.stderr).toContain("WARNING: --skip-telemetry-gate enabled");
+		expect(skipped.stdout).not.toContain("telemetry gate passed");
+
+		// 5. Valid live telemetry fields (primaryKeyRequests: 0 + bidirectional.c2eOk: true) pass honestly without --telemetry-check-cmd!
+		const harness2 = createR3RotationHarness(newSec);
+		const thirdSec = "telem-third-secret-333333";
+		liveTelemetryBody = { telemetry: { primaryKeyRequests: 0 }, bidirectional: { c2eOk: true } };
+		const { baseUrl: base2 } = await startMockServer((req, res) => {
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true, version: "0.4.1" }));
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				const cl = harness2.readCluster();
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: {
+							primaryFp: sha256Fp(cl.edge.primary),
+							nextFp: cl.edge.next ? sha256Fp(cl.edge.next) : null,
+							sendKey: cl.edge.sendKey,
+							proto: "1",
+						},
+						conv: {
+							primaryFp: sha256Fp(cl.conv.primary),
+							nextFp: cl.conv.next ? sha256Fp(cl.conv.next) : null,
+							sendKey: cl.conv.sendKey,
+							proto: "1",
+						},
+						...liveTelemetryBody,
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+		const livePass = await spawnAsync(
+			rotateScript,
+			[
+				"--no-op",
+				"--local-only",
+				"--edge-url",
+				base2,
+				"--edge-dir",
+				harness2.edgeDir,
+				"--conv-dir",
+				harness2.convDir,
+				"--wrangler-bin",
+				harness2.mockWrangler,
+				"--state-dir",
+				harness2.stateDir,
+				"--dwell-sec",
+				"0",
+				"--unsafe-test-dwell",
+			],
+			{
+				env: {
+					...process.env,
+					CI: "1",
+					PIKA_CLOUD_CONV_SECRET_OLD: newSec,
+					PIKA_CLOUD_CONV_SECRET_NEW: thirdSec,
+					PIKA_ROTATE_POLL_INTERVAL_SEC: "0",
+				},
+			},
+		);
+		expect(livePass.status, livePass.stdout + livePass.stderr).toBe(0);
+		expect(livePass.stdout).toContain("telemetry gate passed (verified via live auth-status telemetry");
 	});
 });

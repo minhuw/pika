@@ -18,20 +18,30 @@ state_dir="${PIKA_CLOUD_CONV_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/pi
 checkpoint_file=""
 lock_file="${PIKA_CLOUD_CONV_ROTATION_LOCK_FILE:-}"
 state_bucket="${PIKA_CLOUD_DEPLOY_STATE_BUCKET:-}"
+state_bucket_cli_explicit=0
 local_only=0
 cf_api_base="${CLOUDFLARE_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
 cf_api_base="${cf_api_base%/}"
+r2_key_ops_lock="_pika-ops/cloud-conv/cloud-conv-ops-lock.json"
 r2_key_rotation_lock="_pika-ops/cloud-conv/rotation-lock.json"
 r2_key_rotation_ckpt="_pika-ops/cloud-conv/rotation-checkpoint.json"
 r2_key_deploy_lock="_pika-ops/cloud-conv/deploy-lock.json"
+ops_lock_ttl_sec="${PIKA_CLOUD_OPS_LOCK_TTL_SEC:-${PIKA_DEPLOY_LOCK_TTL_SEC:-2700}}"
 current_host="$(hostname 2>/dev/null || echo unknown)"
 lease_id=""
+lock_acquired_at_iso=""
+lock_acquired_at_ms=""
 remote_lock_etag=""
 remote_ckpt_etag=""
 remote_lock_released=0
 remote_lock_released_etag=""
+remote_lock_expired_deploy=0
+remote_lock_expired_deploy_etag=""
 remote_ckpt_released=0
 remote_ckpt_released_etag=""
+legacy_rot_lock_active=0
+legacy_rot_lock_etag=""
+legacy_rot_lock_body=""
 
 edge_url="${PIKA_EDGE_URL:-}"
 dwell_sec="${DWELL_SEC:-360}"
@@ -40,6 +50,7 @@ poll_interval_sec="${PIKA_ROTATE_POLL_INTERVAL_SEC:-2}"
 telemetry_check_cmd="${PIKA_ROTATE_TELEMETRY_CHECK_CMD:-}"
 
 unsafe_test_dwell=0
+skip_telemetry_gate=0
 require_resume=0
 status_only=0
 dry_run=0
@@ -93,12 +104,15 @@ Options:
   --state-dir <dir>            Directory for non-secret checkpoint & lock file
   --checkpoint-file <path>     Override checkpoint JSON file path
   --lock-file <path>           Override cross-deploy lock file path
-  --state-bucket <bucket>      Shared Cloudflare R2 bucket for cross-machine atomic rotation lock & checkpoint
+  --state-bucket <bucket>      Shared Cloudflare R2 bucket for cross-machine atomic ops mutex lock & checkpoint
                                (default: $PIKA_CLOUD_DEPLOY_STATE_BUCKET, else Terraform output r2_bucket_name;
-                               stores _pika-ops/cloud-conv/{rotation-lock,rotation-checkpoint}.json)
-  --local-only                 Opt out of automatic Terraform r2_bucket_name remote R2 state bucket lookup
-  --telemetry-check-cmd <cmd>  Optional shell command run at Phase 2 verifying zero remaining Key-Id: primary
-                               traffic before advancing to Phase 3 (or set PIKA_ROTATE_TELEMETRY_CHECK_CMD)
+                               stores _pika-ops/cloud-conv/{cloud-conv-ops-lock,rotation-checkpoint}.json;
+                               REQUIRED unless --local-only is explicitly passed for offline testing)
+  --local-only                 Isolated offline mode only (refused in GitHub Actions CI): bypass remote R2 ops lock & checkpoint
+  --telemetry-check-cmd <cmd>  Shell command run at Phase 2 outputting JSON proving zero remaining Key-Id: primary
+                               traffic and bidirectional Key-Id: next (e.g. {"primaryKeyRequests":0,"bidirectionalNextOk":true});
+                               REQUIRED unless live auth-status emits verified telemetry fields or --skip-telemetry-gate is passed
+  --skip-telemetry-gate        Explicitly bypass Phase 2 telemetry proof with loud warning (operator verifies Cloudflare Logs manually)
   --dwell-sec <seconds>        Dwell duration per phase (default: $DWELL_SEC or 360; enforced >= 360)
   --unsafe-test-dwell          Allow --dwell-sec < 360 strictly for mocked offline unit tests
   --resume                     Require an existing checkpoint and resume from the last unfinished step
@@ -258,11 +272,13 @@ while (( $# > 0 )); do
     --state-bucket)
       require_arg "$1" "$#"
       state_bucket="$2"
+      state_bucket_cli_explicit=1
       shift 2
       ;;
     --state-bucket=*)
       state_bucket="${1#*=}"
       [[ -n "$state_bucket" ]] || die "missing value for --state-bucket"
+      state_bucket_cli_explicit=1
       shift
       ;;
     --local-only)
@@ -277,6 +293,10 @@ while (( $# > 0 )); do
     --telemetry-check-cmd=*)
       telemetry_check_cmd="${1#*=}"
       [[ -n "$telemetry_check_cmd" ]] || die "missing value for --telemetry-check-cmd"
+      shift
+      ;;
+    --skip-telemetry-gate)
+      skip_telemetry_gate=1
       shift
       ;;
     --dwell-sec)
@@ -357,6 +377,19 @@ fi
 if [[ ! "$poll_interval_sec" =~ ^[0-9]+$ ]]; then
   die "PIKA_ROTATE_POLL_INTERVAL_SEC must be a non-negative integer"
 fi
+if [[ ! "$ops_lock_ttl_sec" =~ ^[0-9]+$ ]] || (( ops_lock_ttl_sec < 1 )); then
+  die "PIKA_CLOUD_OPS_LOCK_TTL_SEC must be a positive integer >= 1 (got '$ops_lock_ttl_sec')"
+fi
+if (( local_only == 1 )); then
+  if is_truthy "${GITHUB_ACTIONS:-}"; then
+    die "--local-only is forbidden in GitHub Actions CI (shared remote R2 mutex lock is mandatory in CI)"
+  fi
+  if (( state_bucket_cli_explicit == 1 )); then
+    die "cannot combine --local-only with explicit --state-bucket"
+  fi
+  state_bucket=""
+  echo "rotate-cloud-conv-secret: WARNING: --local-only enabled; skipping shared remote R2 mutex lock and checkpoint (isolated offline mode only — NOT safe for production/CI)" >&2
+fi
 
 # Resolve Edge URL.
 if [[ -z "$edge_url" && -n "${PIKA_CUSTOM_DOMAIN:-}" ]]; then
@@ -400,8 +433,8 @@ trap cleanup_tmp EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Default STATE_BUCKET automatically from Terraform output `r2_bucket_name` (matching deploy-edge.sh, Opus P2-13)
-# unless explicitly provided or `--local-only` is passed.
+# Astra P1-06 + Opus P2-12: Require a usable shared remote R2 state bucket unless explicit --local-only is passed.
+# Default STATE_BUCKET automatically from Terraform output `r2_bucket_name`, failing closed if missing or unreadable!
 if [[ -z "$state_bucket" ]] && (( local_only == 0 )); then
   if [[ -z "${AWS_ACCESS_KEY_ID:-}" && -n "${R2_ACCESS_KEY_ID:-}" ]]; then
     export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
@@ -417,14 +450,33 @@ if [[ -z "$state_bucket" ]] && (( local_only == 0 )); then
       detected_tf_bin="tofu"
     fi
   fi
-  if [[ -n "$detected_tf_bin" && -d "$tf_dir" ]] && command -v "$detected_tf_bin" >/dev/null 2>&1; then
-    if [[ -n "$tf_bin" || -d "$tf_dir/.terraform" || -f "$tf_dir/terraform.tfstate" ]]; then
-      tf_r2_bucket="$("$detected_tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>/dev/null || true)"
-      if [[ -n "$tf_r2_bucket" && "$tf_r2_bucket" != "null" ]]; then
-        state_bucket="$tf_r2_bucket"
-        echo "rotate-cloud-conv-secret: defaulted shared R2 state bucket from Terraform output r2_bucket_name='${state_bucket}'"
-      fi
+  tf_lookup_err=""
+  if [[ -z "$detected_tf_bin" ]]; then
+    tf_lookup_err="neither 'terraform' nor 'tofu' found in PATH"
+  elif ! command -v "$detected_tf_bin" >/dev/null 2>&1; then
+    tf_lookup_err="Terraform binary '${detected_tf_bin}' not found"
+  elif [[ ! -d "$tf_dir" ]]; then
+    tf_lookup_err="Terraform directory '${tf_dir}' not found"
+  elif [[ -z "$tf_bin" && ! -d "$tf_dir/.terraform" && ! -f "$tf_dir/terraform.tfstate" ]]; then
+    tf_lookup_err="Terraform directory '${tf_dir}' is not initialized (no .terraform or terraform.tfstate)"
+  else
+    tf_err_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-tf-err.XXXXXX")"
+    tf_rc=0
+    tf_r2_bucket="$("$detected_tf_bin" -chdir="$tf_dir" output -raw r2_bucket_name 2>"$tf_err_tmp")" || tf_rc=$?
+    tf_err_text="$(tr '\n' ' ' < "$tf_err_tmp" | head -c 200 || true)"
+    rm -f "$tf_err_tmp"
+    if (( tf_rc != 0 )); then
+      tf_lookup_err="'${detected_tf_bin} -chdir=${tf_dir} output -raw r2_bucket_name' exited ${tf_rc}: ${tf_err_text:-failed}"
+    elif [[ -z "$tf_r2_bucket" || "$tf_r2_bucket" == "null" ]]; then
+      tf_lookup_err="Terraform output 'r2_bucket_name' was empty or null"
+    else
+      state_bucket="$tf_r2_bucket"
+      echo "rotate-cloud-conv-secret: defaulted shared R2 state bucket from Terraform output r2_bucket_name='${state_bucket}'"
     fi
+  fi
+
+  if [[ -z "$state_bucket" ]]; then
+    die "refusing secret rotation without shared remote R2 state bucket: --state-bucket / PIKA_CLOUD_DEPLOY_STATE_BUCKET is unset and Terraform lookup failed (${tf_lookup_err}). Pass --state-bucket <bucket>, configure Terraform state, or pass --local-only strictly for isolated offline testing."
   fi
 fi
 
@@ -547,7 +599,7 @@ r2_state_get_object() {
   if [[ "$verdict" == "found" ]]; then
     R2_OBJ_STATUS="found"
     R2_OBJ_BODY="$(cat "$r2_tmp_file" 2>/dev/null || true)"
-    R2_OBJ_ETAG="$(extract_etag_from_headers "$r2_hdr_tmp")"
+    R2_OBJ_ETAG="$(format_etag_for_if_match "$(extract_etag_from_headers "$r2_hdr_tmp")")"
   elif [[ "$verdict" == "missing" ]]; then
     R2_OBJ_STATUS="missing"
   else
@@ -634,10 +686,10 @@ r2_state_put_file_conditional() {
   if [[ "$p_st" != "ok" ]]; then
     die "failed to write remote R2 state '${bucket}/${key}': ${p_val}"
   fi
-  R2_PUT_ETAG="$p_val"
+  R2_PUT_ETAG="$(format_etag_for_if_match "$p_val")"
 }
 
-# Helper: write owner-fenced released tombstone (`{"state":"released","leaseId":"<id>","releasedAt":<ms>}`)
+# Helper: write owner-fenced released tombstone (`{"state":"released","op":"rotate","leaseId":"<id>","releasedAt":<ms>}`)
 # via conditional PUT If-Match (Cloudflare R2 does not support conditional DELETE If-Match).
 r2_state_write_released_tombstone() {
   local bucket="$1"
@@ -648,11 +700,14 @@ r2_state_write_released_tombstone() {
   chmod 600 "$tomb_tmp"
   LOCK_LEASE="$lease_id" TOMB_FILE="$tomb_tmp" node --input-type=module -e '
     import fs from "node:fs";
+    const nowMs = Date.now();
     const payload = {
       version: 1,
       state: "released",
+      op: "rotate",
       leaseId: process.env.LOCK_LEASE,
-      releasedAt: Date.now(),
+      releasedAt: nowMs,
+      releasedAtIso: new Date(nowMs).toISOString(),
     };
     fs.writeFileSync(process.env.TOMB_FILE, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
   '
@@ -827,33 +882,60 @@ ckpt_get_field() {
   '
 }
 
-# Helper: verify remote R2 lock ownership (active state + leaseId + tracked ETag) and return current ETag.
+# Helper: verify shared remote R2 ops lock ownership (active state + op=="rotate" + leaseId + tracked ETag)
+# and return current normalized ETag.
 REMOTE_VERIFIED_ETAG=""
 verify_remote_lock_ownership() {
   local bucket="$1"
   REMOTE_VERIFIED_ETAG=""
-  r2_state_get_object "$bucket" "$r2_key_rotation_lock"
+  r2_state_get_object "$bucket" "$r2_key_ops_lock"
   if [[ "$R2_OBJ_STATUS" != "found" ]]; then
-    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': object missing or unreadable (${R2_OBJ_STATUS}: ${R2_OBJ_ERR})"
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': object missing or unreadable (${R2_OBJ_STATUS}: ${R2_OBJ_ERR})"
   fi
   if [[ -z "$R2_OBJ_ETAG" ]]; then
-    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': missing ETag header"
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': missing ETag header"
   fi
   if r2_json_is_released "$R2_OBJ_BODY"; then
-    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': lock was already released externally"
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': lock was already released externally"
   fi
-  local cur_lease
-  cur_lease="$(BODY="$R2_OBJ_BODY" node --input-type=module -e 'try { process.stdout.write(String(JSON.parse(process.env.BODY)?.leaseId ?? "")); } catch {}')"
+  local meta=""
+  meta="$(
+    BODY="$R2_OBJ_BODY" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        process.stdout.write(`${String(d?.op ?? "")}\t${String(d?.leaseId ?? "")}`);
+      } catch {
+        process.stdout.write("\t");
+      }
+    '
+  )"
+  local cur_op="" cur_lease=""
+  IFS=$'\t' read -r cur_op cur_lease <<< "$meta"
+  if [[ "$cur_op" != "rotate" ]]; then
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': op mismatch (expected=rotate, observed=${cur_op:-<unset>})"
+  fi
   if [[ "$cur_lease" != "$lease_id" ]]; then
-    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': leaseId mismatch (expected=${lease_id}, observed=${cur_lease}); another process took over the rotation lock"
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': leaseId mismatch (expected=${lease_id}, observed=${cur_lease}); another process took over the ops lock"
   fi
   if [[ -n "$remote_lock_etag" && "$R2_OBJ_ETAG" != "$remote_lock_etag" ]]; then
-    die "owner-fenced lock check failed for '${bucket}/${r2_key_rotation_lock}': ETag drift (expected=${remote_lock_etag}, observed=${R2_OBJ_ETAG})"
+    die "owner-fenced lock check failed for '${bucket}/${r2_key_ops_lock}': ETag drift (expected=${remote_lock_etag}, observed=${R2_OBJ_ETAG})"
   fi
   REMOTE_VERIFIED_ETAG="$R2_OBJ_ETAG"
 }
 
-# Atomically acquire or take over non-secret lock file (mode 0600) with conditional R2 PUT.
+# Helper: check legacy deploy-lock.json is not active (backward-compat migration check).
+check_legacy_deploy_lock() {
+  local bucket="$1"
+  r2_state_get_object "$bucket" "$r2_key_deploy_lock"
+  if [[ "$R2_OBJ_STATUS" == "error" ]]; then
+    die "failed to read legacy remote deploy lock from R2 bucket '${bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
+  elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
+    die "refusing secret rotation: active legacy remote deploy lock exists in R2 bucket '${bucket}' (${r2_key_deploy_lock}); wait for deploy to finish before rotating secrets"
+  fi
+}
+
+# Atomically acquire or take over non-secret lock file (mode 0600) and shared remote R2 ops mutex
+# (`_pika-ops/cloud-conv/cloud-conv-ops-lock.json`, op="rotate") with conditional R2 PUT.
 # cond_mode: "create" (If-None-Match: *) | "match" (If-Match: cond_etag)
 acquire_or_takeover_lock_file() {
   local phase_label="$1"
@@ -864,31 +946,49 @@ acquire_or_takeover_lock_file() {
   mkdir -p "$(dirname "$lock_file")"
   stage_lock_tmp="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
   chmod 600 "$stage_lock_tmp"
-  LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" LOCK_PHASE="$phase_label" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" node --input-type=module -e '
-    import fs from "node:fs";
-    const payload = {
-      version: 1,
-      state: "active",
-      pid: Number(process.env.LOCK_PID),
-      host: process.env.LOCK_HOST,
-      leaseId: process.env.LOCK_LEASE,
-      phase: process.env.LOCK_PHASE,
-      oldFp: process.env.OLD_FP || null,
-      newFp: process.env.NEW_FP,
-      updatedAt: new Date().toISOString(),
-    };
-    fs.writeFileSync(process.env.LOCK_TMP, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
-  '
+  local now_meta=""
+  now_meta="$(
+    LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" LOCK_PHASE="$phase_label" OLD_FP="$old_fp_val" NEW_FP="$new_fp_val" TTL_SEC="$ops_lock_ttl_sec" ACQ_ISO="$lock_acquired_at_iso" ACQ_MS="$lock_acquired_at_ms" node --input-type=module -e '
+      import fs from "node:fs";
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const acqMs = process.env.ACQ_MS ? Number(process.env.ACQ_MS) : nowMs;
+      const acqIso = process.env.ACQ_ISO || nowIso;
+      const expMs = nowMs + Number(process.env.TTL_SEC) * 1000;
+      const expIso = new Date(expMs).toISOString();
+      const payload = {
+        version: 1,
+        state: "active",
+        op: "rotate",
+        pid: Number(process.env.LOCK_PID),
+        host: process.env.LOCK_HOST,
+        leaseId: process.env.LOCK_LEASE,
+        phase: process.env.LOCK_PHASE,
+        oldFp: process.env.OLD_FP || null,
+        newFp: process.env.NEW_FP,
+        acquiredAt: acqIso,
+        acquiredAtMs: acqMs,
+        expiresAt: expIso,
+        expiresAtMs: expMs,
+        updatedAt: nowIso,
+      };
+      fs.writeFileSync(process.env.LOCK_TMP, JSON.stringify(payload, null, 2) + "\n", { mode: 0o600 });
+      process.stdout.write(`${acqIso}\t${acqMs}`);
+    '
+  )"
+  IFS=$'\t' read -r lock_acquired_at_iso lock_acquired_at_ms <<< "$now_meta"
   if [[ -n "$state_bucket" ]]; then
-    r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_lock" "$stage_lock_tmp" "$cond_mode" "$cond_etag"
+    r2_state_put_file_conditional "$state_bucket" "$r2_key_ops_lock" "$stage_lock_tmp" "$cond_mode" "$cond_etag"
     remote_lock_etag="$R2_PUT_ETAG"
     if [[ -z "$remote_lock_etag" ]]; then
-      r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+      r2_state_get_object "$state_bucket" "$r2_key_ops_lock"
       if [[ "$R2_OBJ_STATUS" != "found" || -z "$R2_OBJ_ETAG" ]]; then
-        die "acquired remote rotation lock '${state_bucket}/${r2_key_rotation_lock}' but could not obtain ETag"
+        die "acquired shared remote ops lock '${state_bucket}/${r2_key_ops_lock}' but could not obtain ETag"
       fi
       remote_lock_etag="$R2_OBJ_ETAG"
     fi
+    # Post-acquire migration defense-in-depth: re-check legacy deploy-lock.json.
+    check_legacy_deploy_lock "$state_bucket"
   fi
   mv -f "$stage_lock_tmp" "$lock_file"
   stage_lock_tmp=""
@@ -955,7 +1055,7 @@ init_checkpoint() {
   stage_ckpt_tmp=""
 }
 
-# Owner-fenced step completion: verifies leaseId + ETag on remote lock & checkpoint and updates both with If-Match.
+# Owner-fenced step completion: verifies leaseId + ETag on shared remote ops lock & checkpoint and updates both with If-Match.
 mark_step_done() {
   local phase_label="$1"
   local step_name="$2"
@@ -963,9 +1063,13 @@ mark_step_done() {
   stage_ckpt_tmp="$(mktemp "$(dirname "$checkpoint_file")/.rotation-ckpt.tmp.XXXXXX")"
   stage_lock_tmp="$(mktemp "$(dirname "$lock_file")/.rotation.lock.tmp.XXXXXX")"
   chmod 600 "$stage_ckpt_tmp" "$stage_lock_tmp"
-  CKPT="$checkpoint_file" CKPT_TMP="$stage_ckpt_tmp" LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" PHASE="$phase_label" STEP="$step_name" OLD_FP="$old_fp" NEW_FP="$new_fp" node --input-type=module -e '
+  CKPT="$checkpoint_file" CKPT_TMP="$stage_ckpt_tmp" LOCK_TMP="$stage_lock_tmp" LOCK_PID="$$" LOCK_HOST="$current_host" LOCK_LEASE="$lease_id" PHASE="$phase_label" STEP="$step_name" OLD_FP="$old_fp" NEW_FP="$new_fp" TTL_SEC="$ops_lock_ttl_sec" ACQ_ISO="$lock_acquired_at_iso" ACQ_MS="$lock_acquired_at_ms" node --input-type=module -e '
     import fs from "node:fs";
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const acqMs = process.env.ACQ_MS ? Number(process.env.ACQ_MS) : nowMs;
+    const acqIso = process.env.ACQ_ISO || now;
+    const expMs = nowMs + Number(process.env.TTL_SEC) * 1000;
     const c = JSON.parse(fs.readFileSync(process.env.CKPT, "utf8"));
     c.state = "active";
     c.leaseId = process.env.LOCK_LEASE;
@@ -976,23 +1080,28 @@ mark_step_done() {
     const lockPayload = {
       version: 1,
       state: "active",
+      op: "rotate",
       pid: Number(process.env.LOCK_PID),
       host: process.env.LOCK_HOST,
       leaseId: process.env.LOCK_LEASE,
       phase: process.env.PHASE,
       oldFp: process.env.OLD_FP || null,
       newFp: process.env.NEW_FP,
+      acquiredAt: acqIso,
+      acquiredAtMs: acqMs,
+      expiresAt: new Date(expMs).toISOString(),
+      expiresAtMs: expMs,
       updatedAt: now,
     };
     fs.writeFileSync(process.env.LOCK_TMP, JSON.stringify(lockPayload, null, 2) + "\n", { mode: 0o600 });
   '
   if [[ -n "$state_bucket" ]]; then
-    # 1. Verify lock leaseId + ETag and renew with If-Match.
+    # 1. Verify shared ops lock leaseId + ETag and renew with If-Match.
     verify_remote_lock_ownership "$state_bucket"
-    r2_state_put_file_conditional "$state_bucket" "$r2_key_rotation_lock" "$stage_lock_tmp" "match" "$REMOTE_VERIFIED_ETAG"
+    r2_state_put_file_conditional "$state_bucket" "$r2_key_ops_lock" "$stage_lock_tmp" "match" "$REMOTE_VERIFIED_ETAG"
     remote_lock_etag="$R2_PUT_ETAG"
     if [[ -z "$remote_lock_etag" ]]; then
-      r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+      r2_state_get_object "$state_bucket" "$r2_key_ops_lock"
       remote_lock_etag="$R2_OBJ_ETAG"
     fi
 
@@ -1034,15 +1143,65 @@ put_worker_secret() {
   )
 }
 
+# Helper: probe live auth-status to check whether <worker_side>.nextFp is already null
+# (Opus P1-7: avoid redundant secret delete after crash between delete and mark_step_done).
+live_worker_next_fp_is_null() {
+  local side="$1"
+  if ! fetch_auth_status_strict "primary" "$new_secret"; then
+    if ! fetch_auth_status_any "$old_secret" "$new_secret"; then
+      return 1
+    fi
+  fi
+  local is_null=""
+  is_null="$(
+    BODY="$AUTH_STATUS_BODY" SIDE="$side" node --input-type=module -e '
+      try {
+        const d = JSON.parse(process.env.BODY);
+        const s = d?.[process.env.SIDE];
+        process.stdout.write(s && Object.prototype.hasOwnProperty.call(s, "nextFp") && s.nextFp === null ? "yes" : "no");
+      } catch {
+        process.stdout.write("no");
+      }
+    '
+  )"
+  [[ "$is_null" == "yes" ]]
+}
+
+# Helper: idempotent secret delete tolerating Cloudflare error 10056 (Binding not found) cleanly (Opus P1-7).
 delete_worker_secret() {
   local worker_label="$1"
   local dir_path="$2"
   local secret_name="$3"
   echo "rotate-cloud-conv-secret: [${worker_label}] wrangler secret delete ${secret_name}"
+  local del_log_tmp
+  del_log_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-del.XXXXXX")"
+  local del_rc=0
   (
     cd "$dir_path"
     "$wrangler_bin" secret delete "$secret_name" </dev/null
-  )
+  ) >"$del_log_tmp" 2>&1 || del_rc=$?
+  local del_out=""
+  del_out="$(cat "$del_log_tmp" 2>/dev/null || true)"
+  rm -f "$del_log_tmp"
+  if [[ -n "$del_out" ]]; then
+    printf '%s\n' "$del_out"
+  fi
+  if (( del_rc == 0 )); then
+    return 0
+  fi
+  local is_10056=""
+  is_10056="$(
+    OUT="$del_out" node --input-type=module -e '
+      const t = process.env.OUT ?? "";
+      const has10056 = /\b10056\b/.test(t) && /(binding\s+not\s+found|not\s+found|code["\s:=]*10056|\[10056\])/i.test(t);
+      process.stdout.write(has10056 ? "yes" : "no");
+    '
+  )"
+  if [[ "$is_10056" == "yes" ]]; then
+    echo "rotate-cloud-conv-secret: [${worker_label}] wrangler secret delete ${secret_name} returned Cloudflare 10056 (Binding not found); treating as already deleted"
+    return 0
+  fi
+  die "[${worker_label}] wrangler secret delete ${secret_name} failed (exit ${del_rc})"
 }
 
 # Verify live /api/health status gate (used in Phase 2 cutover verification).
@@ -1189,14 +1348,19 @@ if (( status_only == 1 )); then
     else
       echo "rotate-cloud-conv-secret: no active remote checkpoint in r2://${state_bucket}/${r2_key_rotation_ckpt}"
     fi
-    r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+    r2_state_get_object "$state_bucket" "$r2_key_ops_lock"
     if [[ "$R2_OBJ_STATUS" == "error" ]]; then
-      die "failed to read remote lock from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
+      die "failed to read shared remote ops lock from R2 bucket '${state_bucket}': ${R2_OBJ_ERR}"
     elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
-      echo "rotate-cloud-conv-secret: active remote lock (r2://${state_bucket}/${r2_key_rotation_lock}):"
+      echo "rotate-cloud-conv-secret: active shared remote ops lock (r2://${state_bucket}/${r2_key_ops_lock}):"
       printf '%s\n' "$R2_OBJ_BODY"
     else
-      echo "rotate-cloud-conv-secret: no active remote lock in r2://${state_bucket}/${r2_key_rotation_lock}"
+      echo "rotate-cloud-conv-secret: no active shared remote ops lock in r2://${state_bucket}/${r2_key_ops_lock}"
+    fi
+    r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+    if [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
+      echo "rotate-cloud-conv-secret: active legacy remote rotation lock (r2://${state_bucket}/${r2_key_rotation_lock}):"
+      printf '%s\n' "$R2_OBJ_BODY"
     fi
   fi
   if [[ -n "$old_secret" || -n "$new_secret" ]]; then
@@ -1218,18 +1382,25 @@ if [[ -n "$old_secret" ]]; then
   old_fp="$(secret_fingerprint "$old_secret")"
 fi
 
-# Read shared remote R2 checkpoint & lock (when shared R2 state bucket is active)
-# and reconcile with local state for cross-machine crash recovery & atomic mutual exclusion (P1-12/P1-13).
+# Read shared remote R2 checkpoint & unified ops lock (when shared R2 state bucket is active)
+# and reconcile with local state for cross-machine crash recovery & atomic mutual exclusion
+# (Astra P1-07, Opus P1-6, Opus P1-7, Opus P2-12).
 remote_ckpt_found=0
 remote_ckpt_body=""
 remote_lock_found=0
 remote_lock_body=""
+remote_lock_phase=""
+remote_lock_new_fp=""
 if [[ -n "$state_bucket" ]]; then
-  r2_state_get_object "$state_bucket" "$r2_key_deploy_lock"
+  # Backward-compat migration read checks for legacy deploy-lock.json & rotation-lock.json.
+  check_legacy_deploy_lock "$state_bucket"
+  r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
-    die "failed to read shared remote deploy lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
+    die "failed to read legacy remote rotation lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
   elif [[ "$R2_OBJ_STATUS" == "found" ]] && ! r2_json_is_released "$R2_OBJ_BODY"; then
-    die "refusing secret rotation: active remote deploy lock exists in R2 bucket '${state_bucket}' (${r2_key_deploy_lock}); wait for deploy to finish before rotating secrets"
+    legacy_rot_lock_active=1
+    legacy_rot_lock_etag="$R2_OBJ_ETAG"
+    legacy_rot_lock_body="$R2_OBJ_BODY"
   fi
 
   r2_state_get_object "$state_bucket" "$r2_key_rotation_ckpt"
@@ -1247,18 +1418,141 @@ if [[ -n "$state_bucket" ]]; then
     fi
   fi
 
-  r2_state_get_object "$state_bucket" "$r2_key_rotation_lock"
+  r2_state_get_object "$state_bucket" "$r2_key_ops_lock"
   if [[ "$R2_OBJ_STATUS" == "error" ]]; then
-    die "failed to read shared remote rotation lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
+    die "failed to read shared remote ops lock from R2 bucket '${state_bucket}' (${R2_OBJ_ERR}); refusing to mutate secrets while remote state is unreadable"
   elif [[ "$R2_OBJ_STATUS" == "found" ]]; then
     if r2_json_is_released "$R2_OBJ_BODY"; then
-      [[ -n "$R2_OBJ_ETAG" ]] || die "released remote rotation lock '${state_bucket}/${r2_key_rotation_lock}' returned no ETag for conditional If-Match re-acquisition"
+      [[ -n "$R2_OBJ_ETAG" ]] || die "released remote ops lock '${state_bucket}/${r2_key_ops_lock}' returned no ETag for conditional If-Match re-acquisition"
       remote_lock_released=1
       remote_lock_released_etag="$R2_OBJ_ETAG"
     else
-      remote_lock_found=1
-      remote_lock_body="$R2_OBJ_BODY"
-      remote_lock_etag="$R2_OBJ_ETAG"
+      ops_lock_eval="$(
+        BODY="$R2_OBJ_BODY" node --input-type=module -e '
+          let d;
+          try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("corrupt\t\t\t\tcorrupt JSON"); process.exit(0); }
+          const op = typeof d?.op === "string" && d.op ? d.op : "rotate";
+          const leaseId = typeof d?.leaseId === "string" ? d.leaseId : "";
+          const phase = typeof d?.phase === "string" ? d.phase : "";
+          const newFp = typeof d?.newFp === "string" ? d.newFp : "";
+          if (op === "deploy") {
+            let expMs = null;
+            if (typeof d?.expiresAtMs === "number" && Number.isFinite(d.expiresAtMs)) {
+              expMs = d.expiresAtMs;
+            } else if (typeof d?.expiresAt === "string" && d.expiresAt.trim()) {
+              const parsed = Date.parse(d.expiresAt);
+              if (Number.isFinite(parsed)) expMs = parsed;
+            }
+            if (expMs !== null && Date.now() > expMs) {
+              process.stdout.write(`expired_deploy\t${leaseId}\t\t\texpiredAt=${new Date(expMs).toISOString()}`);
+            } else {
+              process.stdout.write(`active_deploy\t${leaseId}\t\t\thost=${d?.host ?? "<unknown>"} acquiredAt=${d?.acquiredAt ?? "<unset>"} expiresAt=${d?.expiresAt ?? "<none>"}`);
+            }
+            process.exit(0);
+          }
+          if (op === "rotate") {
+            process.stdout.write(`active_rotate\t${leaseId}\t${phase}\t${newFp}\tok`);
+            process.exit(0);
+          }
+          process.stdout.write(`unknown_op\t${leaseId}\t\t\top=${op}`);
+        '
+      )"
+      ops_kind="" ops_lease="" ops_phase="" ops_new_fp="" ops_detail=""
+      IFS=$'\t' read -r ops_kind ops_lease ops_phase ops_new_fp ops_detail <<< "$ops_lock_eval"
+      if [[ "$ops_kind" == "active_deploy" ]]; then
+        die "refusing secret rotation: active remote deploy lock exists in R2 bucket '${state_bucket}' (${r2_key_ops_lock}: leaseId=${ops_lease:-<unset>} ${ops_detail}); wait for deploy to finish or run 'scripts/deploy-edge.sh --force-release-ops-lock ${ops_lease:-<leaseId>}'"
+      elif [[ "$ops_kind" == "expired_deploy" ]]; then
+        [[ -n "$R2_OBJ_ETAG" ]] || die "expired remote deploy lock '${state_bucket}/${r2_key_ops_lock}' returned no ETag for conditional If-Match takeover"
+        remote_lock_expired_deploy=1
+        remote_lock_expired_deploy_etag="$R2_OBJ_ETAG"
+        echo "rotate-cloud-conv-secret: detected expired remote deploy lock (leaseId=${ops_lease:-<unset>}, ${ops_detail}); will take over via If-Match"
+      elif [[ "$ops_kind" == "active_rotate" ]]; then
+        remote_lock_found=1
+        remote_lock_body="$R2_OBJ_BODY"
+        remote_lock_etag="$R2_OBJ_ETAG"
+        remote_lock_phase="$ops_phase"
+        remote_lock_new_fp="$ops_new_fp"
+      else
+        die "refusing secret rotation: unreadable or unknown remote ops lock state in '${state_bucket}/${r2_key_ops_lock}' (${ops_kind}: ${ops_detail})"
+      fi
+    fi
+  fi
+
+  # Opus P1-6: Stale local rotation checkpoint MUST NEVER replay a rotation finished on another machine!
+  # If a local checkpoint exists while remote checkpoint is released (or missing), inspect live {edge, conv}:
+  # - If live already shows primaryFp == local.newFp, nextFp == null, sendKey == "primary": clean up stale
+  #   local checkpoint/lock and exit 0 cleanly with ZERO wrangler calls and ZERO remote R2 writes!
+  # - Otherwise REFUSE LOUDLY (never reactivate a released remote lock/checkpoint from a stale local file!).
+  if (( remote_ckpt_found == 0 )) && [[ -f "$checkpoint_file" ]]; then
+    remote_ckpt_state_label="missing"
+    if (( remote_ckpt_released == 1 )); then
+      remote_ckpt_state_label="released"
+    fi
+    stale_local_new_fp="$(ckpt_get_field "newFp")"
+    stale_local_old_fp="$(ckpt_get_field "oldFp")"
+    echo "rotate-cloud-conv-secret: detected local checkpoint ($checkpoint_file, newFp=${stale_local_new_fp:-<unknown>}) while remote R2 checkpoint is ${remote_ckpt_state_label}; checking live Edge + Conv auth-status before taking any action..."
+    if ! fetch_auth_status_any "$old_secret" "$new_secret"; then
+      die "refusing to replay stale local checkpoint ($checkpoint_file, newFp=${stale_local_new_fp:-<unknown>}): remote R2 checkpoint is ${remote_ckpt_state_label} and live auth-status could not be verified (${AUTH_STATUS_LAST_ERR})"
+    fi
+    stale_check=""
+    stale_check="$(
+      BODY="$AUTH_STATUS_BODY" LOCAL_NEW_FP="$stale_local_new_fp" node --input-type=module -e '
+        let d;
+        try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("mismatch\tinvalid JSON from auth-status"); process.exit(0); }
+        const e = d?.edge ?? {};
+        const c = d?.conv ?? {};
+        const targetFp = process.env.LOCAL_NEW_FP || "";
+        const completed =
+          Boolean(targetFp) &&
+          e.primaryFp === targetFp &&
+          c.primaryFp === targetFp &&
+          e.nextFp === null &&
+          c.nextFp === null &&
+          e.sendKey === "primary" &&
+          c.sendKey === "primary";
+        const summary = `edge={primaryFp:${e.primaryFp},nextFp:${e.nextFp},sendKey:${e.sendKey}} conv={primaryFp:${c.primaryFp},nextFp:${c.nextFp},sendKey:${c.sendKey}}`;
+        process.stdout.write(completed ? `completed\t${summary}` : `mismatch\t${summary}`);
+      '
+    )"
+    stale_verdict="" stale_summary=""
+    IFS=$'\t' read -r stale_verdict stale_summary <<< "$stale_check"
+    if [[ "$stale_verdict" == "completed" ]]; then
+      if (( dry_run == 1 )); then
+        echo "rotate-cloud-conv-secret: [dry-run] stale local checkpoint ($checkpoint_file) matches already-completed live rotation (${stale_summary}); would remove stale local checkpoint and lock and exit 0"
+        exit 0
+      fi
+      rm -f "$checkpoint_file" "$lock_file"
+      echo "rotate-cloud-conv-secret: stale local checkpoint (newFp=${stale_local_new_fp}) already completed on another machine (${stale_summary}); cleaned up stale local checkpoint and lock without replaying"
+      exit 0
+    fi
+    die "refusing to replay stale local checkpoint ($checkpoint_file, newFp=${stale_local_new_fp:-<unknown>}, oldFp=${stale_local_old_fp:-<unknown>}): remote R2 checkpoint is ${remote_ckpt_state_label}, and live cluster does NOT match a completed rotation for ${stale_local_new_fp:-<unknown>} (${stale_summary}). Inspect live state and remove stale local files manually if verified safe."
+  fi
+
+  # Also handle stale local lock file without local checkpoint when remote rotation already finished & released.
+  if (( remote_ckpt_found == 0 && remote_ckpt_released == 1 && remote_lock_found == 0 && remote_lock_released == 1 )) && [[ ! -f "$checkpoint_file" && -f "$lock_file" ]]; then
+    stale_lock_new_fp="$(
+      LOCK_FILE="$lock_file" node --input-type=module -e '
+        import fs from "node:fs";
+        try { process.stdout.write(String(JSON.parse(fs.readFileSync(process.env.LOCK_FILE, "utf8"))?.newFp ?? "")); } catch {}
+      '
+    )"
+    if [[ -n "$stale_lock_new_fp" ]] && fetch_auth_status_any "$old_secret" "$new_secret"; then
+      stale_lock_done="$(
+        BODY="$AUTH_STATUS_BODY" LOCAL_NEW_FP="$stale_lock_new_fp" node --input-type=module -e '
+          try {
+            const d = JSON.parse(process.env.BODY);
+            const ok = d?.edge?.primaryFp === process.env.LOCAL_NEW_FP && d?.conv?.primaryFp === process.env.LOCAL_NEW_FP && d?.edge?.nextFp === null && d?.conv?.nextFp === null && d?.edge?.sendKey === "primary" && d?.conv?.sendKey === "primary";
+            process.stdout.write(ok ? "yes" : "no");
+          } catch { process.stdout.write("no"); }
+        '
+      )"
+      if [[ "$stale_lock_done" == "yes" ]]; then
+        if (( dry_run == 0 )); then
+          rm -f "$lock_file"
+        fi
+        echo "rotate-cloud-conv-secret: stale local lock ($lock_file, newFp=${stale_lock_new_fp}) matches already-completed live rotation; cleaned up stale local lock without replaying"
+        exit 0
+      fi
     fi
   fi
 
@@ -1318,35 +1612,8 @@ if [[ -n "$state_bucket" ]]; then
   fi
 fi
 
-resuming=0
-if [[ -f "$checkpoint_file" ]]; then
-  ckpt_new_fp="$(ckpt_get_field "newFp")"
-  ckpt_old_fp="$(ckpt_get_field "oldFp")"
-  if [[ "$ckpt_new_fp" != "$new_fp" ]]; then
-    die "existing rotation checkpoint at $checkpoint_file targets newFp=${ckpt_new_fp}, which does not match PIKA_CLOUD_CONV_SECRET_NEW (fp=${new_fp}). Resume the in-progress rotation first."
-  fi
-  if [[ -n "$old_fp" && -n "$ckpt_old_fp" && "$ckpt_old_fp" != "$old_fp" ]]; then
-    die "existing rotation checkpoint at $checkpoint_file recorded oldFp=${ckpt_old_fp}, which does not match provided old secret (fp=${old_fp})."
-  fi
-  if [[ -z "$old_fp" && -n "$ckpt_old_fp" ]]; then
-    old_fp="$ckpt_old_fp"
-  fi
-  resuming=1
-  echo "rotate-cloud-conv-secret: resuming existing rotation checkpoint ($checkpoint_file, phase=$(ckpt_get_field "phase"), newFp=${new_fp})"
-else
-  if (( require_resume == 1 )); then
-    die "--resume specified, but no checkpoint file found locally ($checkpoint_file) or remotely (bucket=${state_bucket:-<unset>})"
-  fi
-  [[ -n "$old_secret" ]] || die "PIKA_CLOUD_CONV_SECRET_OLD (or PIKA_CLOUD_CONV_SECRET) is required to start a new rotation"
-  if [[ -e "$lock_file" ]]; then
-    die "rotation lock already exists at $lock_file without matching checkpoint $checkpoint_file; refusing to overwrite"
-  fi
-  if (( remote_lock_found == 1 )); then
-    die "remote rotation lock already exists in R2 bucket '${state_bucket}' (${r2_key_rotation_lock}) without matching checkpoint; refusing to overwrite"
-  fi
-fi
-
-# Guard against two simultaneous active rotation processes on the same local or remote lock.
+# Guard against two simultaneous active rotation processes on the same local or remote lock
+# (run BEFORE lock-without-checkpoint takeover so a live sibling process on this host is never clobbered!).
 if [[ -f "$lock_file" ]]; then
   existing_pid="$(
     LOCK_FILE="$lock_file" node --input-type=module -e '
@@ -1362,9 +1629,12 @@ if [[ -f "$lock_file" ]]; then
   fi
 fi
 
-if (( remote_lock_found == 1 )); then
-  remote_lock_check="$(
-    BODY="$remote_lock_body" NEW_FP="$new_fp" CUR_HOST="$current_host" CUR_PID="$$" node --input-type=module -e '
+check_remote_rot_lock_body() {
+  local body_str="$1"
+  local label="$2"
+  local rchk=""
+  rchk="$(
+    BODY="$body_str" NEW_FP="$new_fp" CUR_HOST="$current_host" CUR_PID="$$" node --input-type=module -e '
       let d;
       try { d = JSON.parse(process.env.BODY); } catch { process.stdout.write("err:corrupt JSON in remote rotation lock"); process.exit(0); }
       if (d?.newFp && d.newFp !== process.env.NEW_FP) {
@@ -1378,14 +1648,74 @@ if (( remote_lock_found == 1 )); then
       process.stdout.write("ok");
     '
   )"
-  if [[ "$remote_lock_check" == err:* ]]; then
-    die "${remote_lock_check#err:}"
-  elif [[ "$remote_lock_check" == samehost_pid:* ]]; then
-    rem_pid="${remote_lock_check#samehost_pid:}"
+  if [[ "$rchk" == err:* ]]; then
+    die "${rchk#err:} (${label})"
+  elif [[ "$rchk" == samehost_pid:* ]]; then
+    local rem_pid="${rchk#samehost_pid:}"
     if kill -0 "$rem_pid" 2>/dev/null; then
-      die "another rotation process on this host (pid=${rem_pid}) currently holds remote R2 rotation lock in '${state_bucket}'"
+      die "another rotation process on this host (pid=${rem_pid}) currently holds remote R2 rotation lock (${label})"
     fi
   fi
+}
+
+if (( remote_lock_found == 1 )); then
+  check_remote_rot_lock_body "$remote_lock_body" "${state_bucket}/${r2_key_ops_lock}"
+fi
+if (( legacy_rot_lock_active == 1 )); then
+  check_remote_rot_lock_body "$legacy_rot_lock_body" "${state_bucket}/${r2_key_rotation_lock}"
+fi
+
+resuming=0
+recovering_lock_without_ckpt=0
+if [[ -f "$checkpoint_file" ]]; then
+  ckpt_new_fp="$(ckpt_get_field "newFp")"
+  ckpt_old_fp="$(ckpt_get_field "oldFp")"
+  if [[ "$ckpt_new_fp" != "$new_fp" ]]; then
+    die "existing rotation checkpoint at $checkpoint_file targets newFp=${ckpt_new_fp}, which does not match PIKA_CLOUD_CONV_SECRET_NEW (fp=${new_fp}). Resume the in-progress rotation first."
+  fi
+  if [[ -n "$old_fp" && -n "$ckpt_old_fp" && "$ckpt_old_fp" != "$old_fp" ]]; then
+    die "existing rotation checkpoint at $checkpoint_file recorded oldFp=${ckpt_old_fp}, which does not match provided old secret (fp=${old_fp})."
+  fi
+  if [[ -z "$old_fp" && -n "$ckpt_old_fp" ]]; then
+    old_fp="$ckpt_old_fp"
+  fi
+  resuming=1
+  echo "rotate-cloud-conv-secret: resuming existing rotation checkpoint ($checkpoint_file, phase=$(ckpt_get_field "phase"), newFp=${new_fp})"
+else
+  # Opus P1-7: Handle lock-without-checkpoint crash window safely!
+  # If lock PUT succeeded (op=="rotate", phase=="phase1", same newFp) and checkpoint PUT failed
+  # (404 or released), allow safe conditional If-Match takeover + checkpoint initialization instead of deadlock.
+  if (( remote_lock_found == 1 )); then
+    if [[ "$remote_lock_phase" == "phase1" && "$remote_lock_new_fp" == "$new_fp" ]]; then
+      recovering_lock_without_ckpt=1
+      echo "rotate-cloud-conv-secret: recovering from lock-without-checkpoint crash window in '${state_bucket}/${r2_key_ops_lock}' (op=rotate, phase=phase1, newFp=${new_fp}); will take over lock via If-Match and initialize checkpoint"
+    else
+      die "remote rotation lock already exists in R2 bucket '${state_bucket}' (${r2_key_ops_lock}, phase=${remote_lock_phase:-<unknown>}, newFp=${remote_lock_new_fp:-<unknown>}) without matching checkpoint; refusing to overwrite"
+    fi
+  elif [[ -e "$lock_file" ]]; then
+    local_lock_rec="$(
+      LOCK_FILE="$lock_file" NEW_FP="$new_fp" node --input-type=module -e '
+        import fs from "node:fs";
+        try {
+          const d = JSON.parse(fs.readFileSync(process.env.LOCK_FILE, "utf8"));
+          const opOk = !d.op || d.op === "rotate";
+          process.stdout.write(opOk && d.phase === "phase1" && d.newFp === process.env.NEW_FP ? "ok" : "no");
+        } catch {
+          process.stdout.write("no");
+        }
+      '
+    )"
+    if [[ "$local_lock_rec" == "ok" ]]; then
+      recovering_lock_without_ckpt=1
+      echo "rotate-cloud-conv-secret: recovering from local lock-without-checkpoint crash window ($lock_file, phase=phase1, newFp=${new_fp})"
+    else
+      die "rotation lock already exists at $lock_file without matching checkpoint $checkpoint_file; refusing to overwrite"
+    fi
+  elif (( require_resume == 1 )); then
+    die "--resume specified, but no checkpoint file found locally ($checkpoint_file) or remotely (bucket=${state_bucket:-<unset>})"
+  fi
+
+  [[ -n "$old_secret" ]] || die "PIKA_CLOUD_CONV_SECRET_OLD (or PIKA_CLOUD_CONV_SECRET) is required to start a new rotation (or recover a pre-checkpoint phase1 lock)"
 fi
 
 if (( dry_run == 1 )); then
@@ -1396,7 +1726,8 @@ if (( dry_run == 1 )); then
   exit 0
 fi
 
-# Starting fresh: assert clean pre-Phase 1 steady state BEFORE creating lock or mutating any secret!
+# Starting fresh (or recovering lock-without-checkpoint in phase1): assert clean pre-Phase 1 steady state
+# BEFORE creating/taking over lock or mutating any secret!
 if (( resuming == 0 )); then
   echo "rotate-cloud-conv-secret: verifying pre-Phase 1 steady state at ${edge_url}/__internal/cloud-conv/auth-status"
   if ! fetch_auth_status_strict "primary" "$old_secret"; then
@@ -1428,21 +1759,26 @@ if (( resuming == 0 )); then
   fi
   echo "rotate-cloud-conv-secret: pre-Phase 1 verified (${pre_res#ok:})"
 
-  # Acquire persistent lock via atomic conditional PUT (If-None-Match: * on missing, or
-  # If-Match: "<etag>" when transitioning from a released tombstone) + initial non-secret checkpoint.
-  # NOTE: Lock and checkpoint are intentionally preserved on crash/error so deploys remain
-  # blocked and a subsequent run resumes deterministically (including on another machine).
-  if (( remote_lock_released == 1 )); then
+  # Acquire persistent shared ops lock via atomic conditional PUT (If-None-Match: * on missing, or
+  # If-Match: "<etag>" when transitioning from a released tombstone, taking over an expired deploy lock,
+  # or recovering a pre-checkpoint phase1 rotation lock) + initial non-secret checkpoint.
+  if (( recovering_lock_without_ckpt == 1 && remote_lock_found == 1 )); then
+    acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "match" "$remote_lock_etag"
+  elif (( remote_lock_expired_deploy == 1 )); then
+    acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "match" "$remote_lock_expired_deploy_etag"
+  elif (( remote_lock_released == 1 )); then
     acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "match" "$remote_lock_released_etag"
   else
     acquire_or_takeover_lock_file "phase1" "$old_fp" "$new_fp" "create" ""
   fi
   init_checkpoint "$old_fp" "$new_fp"
 else
-  # Atomically take over (If-Match) or create (If-None-Match) remote lock lease, bind checkpoint leaseId,
-  # and probe live auth-status using active PRIMARY or NEXT.
+  # Atomically take over (If-Match) or create (If-None-Match) shared remote ops lock lease,
+  # bind checkpoint leaseId, and probe live auth-status using active PRIMARY or NEXT.
   if (( remote_lock_found == 1 )); then
     acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "match" "$remote_lock_etag"
+  elif (( remote_lock_expired_deploy == 1 )); then
+    acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "match" "$remote_lock_expired_deploy_etag"
   elif (( remote_lock_released == 1 )); then
     acquire_or_takeover_lock_file "$(ckpt_get_field "phase")" "$old_fp" "$new_fp" "match" "$remote_lock_released_etag"
   else
@@ -1518,6 +1854,7 @@ if [[ "$(ckpt_get_step "phase2_verified")" != "true" ]]; then
   # Require 2 consecutive clean strict Key-Id:next auth-status confirmations verifying
   # operator -> Edge -> Conv auth with Key-Id:next, both workers sendKey=="next", proto==1,
   # and zero primary-key telemetry / bidirectional check failures before advancing to Phase 3.
+  phase2_live_telemetry_passes=0
   for p2_pass in 1 2; do
     poll_assert_auth_status "phase2-pass${p2_pass}" "next" '
       if (String(d?.edge?.proto ?? "") !== "1" || String(d?.conv?.proto ?? "") !== "1") {
@@ -1537,18 +1874,94 @@ if [[ "$(ckpt_get_step "phase2_verified")" != "true" ]]; then
       } else if (d?.bidirectional?.c2eOk === false || (typeof d?.conv?.c2eKeyId === "string" && d.conv.c2eKeyId !== "next")) {
         process.stdout.write(`err:conv->edge bidirectional next-key verification failed (bidirectional=${JSON.stringify(d?.bidirectional ?? null)}, conv.c2eKeyId=${JSON.stringify(d?.conv?.c2eKeyId ?? null)})`);
       } else {
-        process.stdout.write(`ok:edge.sendKey=conv.sendKey=next proto=1 (Key-Id:next & telemetry/status gate verified)`);
+        const hasZeroPrimary =
+          (typeof d?.telemetry?.primaryKeyRequests === "number" && Number.isFinite(d.telemetry.primaryKeyRequests) && d.telemetry.primaryKeyRequests === 0) ||
+          (typeof d?.edge?.primaryKeyRequests === "number" && Number.isFinite(d.edge.primaryKeyRequests) && d.edge.primaryKeyRequests === 0 &&
+           typeof d?.conv?.primaryKeyRequests === "number" && Number.isFinite(d.conv.primaryKeyRequests) && d.conv.primaryKeyRequests === 0);
+        const hasBidir = d?.bidirectional?.c2eOk === true || d?.conv?.c2eKeyId === "next";
+        const telemState = hasZeroPrimary && hasBidir ? "present" : "absent";
+        process.stdout.write(`ok:edge.sendKey=conv.sendKey=next proto=1 (Key-Id:next auth-status verified; live_telemetry=${telemState})`);
       }
     '
+    p2_pass_has_live_telem="$(
+      BODY="$AUTH_STATUS_BODY" node --input-type=module -e '
+        try {
+          const d = JSON.parse(process.env.BODY);
+          const hasZeroPrimary =
+            (typeof d?.telemetry?.primaryKeyRequests === "number" && Number.isFinite(d.telemetry.primaryKeyRequests) && d.telemetry.primaryKeyRequests === 0) ||
+            (typeof d?.edge?.primaryKeyRequests === "number" && Number.isFinite(d.edge.primaryKeyRequests) && d.edge.primaryKeyRequests === 0 &&
+             typeof d?.conv?.primaryKeyRequests === "number" && Number.isFinite(d.conv.primaryKeyRequests) && d.conv.primaryKeyRequests === 0);
+          const hasBidir = d?.bidirectional?.c2eOk === true || d?.conv?.c2eKeyId === "next";
+          process.stdout.write(hasZeroPrimary && hasBidir ? "yes" : "no");
+        } catch {
+          process.stdout.write("no");
+        }
+      '
+    )"
+    if [[ "$p2_pass_has_live_telem" == "yes" ]]; then
+      phase2_live_telemetry_passes=$((phase2_live_telemetry_passes + 1))
+    fi
   done
+
+  # Opus P2-11: Honest Phase 2 telemetry gate! NEVER print "telemetry gate passed" when zero
+  # telemetry metrics were actually verified!
   if [[ -n "$telemetry_check_cmd" ]]; then
     echo "rotate-cloud-conv-secret: [phase2] running telemetry gate command before advancing to Phase 3..."
-    if ! PIKA_ROTATE_PHASE="phase2" PIKA_ROTATE_EDGE_URL="$edge_url" PIKA_ROTATE_OLD_FP="$old_fp" PIKA_ROTATE_NEW_FP="$new_fp" bash -c "$telemetry_check_cmd"; then
-      die "[phase2] telemetry gate command failed (non-zero exit); refusing to advance to Phase 3a while old PRIMARY usage may still be active"
+    telem_out_tmp="$(mktemp "${TMPDIR:-/tmp}/pika-rotate-telem.XXXXXX")"
+    telem_rc=0
+    PIKA_ROTATE_PHASE="phase2" PIKA_ROTATE_EDGE_URL="$edge_url" PIKA_ROTATE_OLD_FP="$old_fp" PIKA_ROTATE_NEW_FP="$new_fp" bash -c "$telemetry_check_cmd" >"$telem_out_tmp" || telem_rc=$?
+    telem_out="$(cat "$telem_out_tmp" 2>/dev/null || true)"
+    rm -f "$telem_out_tmp"
+    if (( telem_rc != 0 )); then
+      die "[phase2] telemetry gate command failed (exit ${telem_rc}); refusing to advance to Phase 3a while old PRIMARY usage may still be active"
     fi
-    echo "rotate-cloud-conv-secret: [phase2] telemetry gate command passed"
+    telem_verdict="$(
+      TELEM_OUT="$telem_out" node --input-type=module -e '
+        const raw = (process.env.TELEM_OUT ?? "").trim();
+        if (!raw) {
+          process.stdout.write("err:telemetry gate command produced empty stdout (must output JSON proving primaryKeyRequests === 0 and bidirectionalNextOk === true)");
+          process.exit(0);
+        }
+        let d;
+        try { d = JSON.parse(raw); } catch {
+          process.stdout.write(`err:telemetry gate command stdout is not valid JSON (${raw.slice(0, 120)})`);
+          process.exit(0);
+        }
+        if (!d || typeof d !== "object" || Array.isArray(d)) {
+          process.stdout.write("err:telemetry gate JSON must be an object");
+          process.exit(0);
+        }
+        if (d.ok === false) {
+          process.stdout.write(`err:telemetry gate JSON reported ok=false (${raw.slice(0, 160)})`);
+          process.exit(0);
+        }
+        const pk = typeof d.primaryKeyRequests === "number" ? d.primaryKeyRequests : d?.telemetry?.primaryKeyRequests;
+        if (typeof pk !== "number" || !Number.isFinite(pk) || pk < 0) {
+          process.stdout.write(`err:telemetry gate JSON missing valid numeric primaryKeyRequests (got ${JSON.stringify(pk)})`);
+          process.exit(0);
+        }
+        if (pk > 0) {
+          process.stdout.write(`err:telemetry gate JSON reports non-zero primaryKeyRequests=${pk}`);
+          process.exit(0);
+        }
+        const bidirOk = d.bidirectionalNextOk === true || d?.bidirectional?.c2eOk === true || d.c2eKeyId === "next";
+        if (!bidirOk) {
+          process.stdout.write(`err:telemetry gate JSON missing verified bidirectional next-key proof (expected bidirectionalNextOk:true, bidirectional.c2eOk:true, or c2eKeyId:"next")`);
+          process.exit(0);
+        }
+        process.stdout.write("ok:primaryKeyRequests=0 bidirectionalNextOk=true");
+      '
+    )"
+    if [[ "$telem_verdict" != ok:* ]]; then
+      die "[phase2] telemetry gate command output rejected: ${telem_verdict#err:}"
+    fi
+    echo "rotate-cloud-conv-secret: [phase2] telemetry gate passed (verified via --telemetry-check-cmd: ${telem_verdict#ok:})"
+  elif (( phase2_live_telemetry_passes == 2 )); then
+    echo "rotate-cloud-conv-secret: [phase2] telemetry gate passed (verified via live auth-status telemetry: primaryKeyRequests=0, bidirectional-next=true)"
+  elif (( skip_telemetry_gate == 1 )); then
+    echo "rotate-cloud-conv-secret: [phase2] WARNING: --skip-telemetry-gate enabled; advancing to Phase 3a WITHOUT zero-PRIMARY or bidirectional-next telemetry verification (operator assumes responsibility for checking Cloudflare Logs manually per RFC-010 §4.2.6)" >&2
   else
-    echo "rotate-cloud-conv-secret: [phase2] status/auth-status telemetry gate passed (tip: pass --telemetry-check-cmd to run automated Cloudflare Logs zero-PRIMARY query)"
+    die "[phase2] refusing to advance to Phase 3a: neither live auth-status telemetry (primaryKeyRequests === 0 + bidirectional next proof) nor --telemetry-check-cmd JSON proof is available. Supply --telemetry-check-cmd outputting JSON '{\"primaryKeyRequests\":0,\"bidirectionalNextOk\":true}' or pass --skip-telemetry-gate after manually verifying zero Key-Id: primary traffic in Cloudflare Logs."
   fi
   mark_step_done "phase3a" "phase2_verified"
 fi
@@ -1602,14 +2015,23 @@ if [[ "$(ckpt_get_step "phase3b_verified")" != "true" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3c (Cleanup): delete NEXT on both Workers, assert nextFp == null, release lock
+# Phase 3c (Cleanup): delete NEXT on both Workers (checking live nextFp first & tolerating 10056),
+# assert nextFp == null, release shared ops lock & checkpoint
 # ---------------------------------------------------------------------------
 if [[ "$(ckpt_get_step "phase3c_edge_next_delete")" != "true" ]]; then
-  delete_worker_secret "edge" "$edge_dir" "PIKA_CLOUD_CONV_SECRET_NEXT"
+  if live_worker_next_fp_is_null "edge"; then
+    echo "rotate-cloud-conv-secret: [edge] live edge.nextFp is already null; skipping redundant wrangler secret delete PIKA_CLOUD_CONV_SECRET_NEXT"
+  else
+    delete_worker_secret "edge" "$edge_dir" "PIKA_CLOUD_CONV_SECRET_NEXT"
+  fi
   mark_step_done "phase3c" "phase3c_edge_next_delete"
 fi
 if [[ "$(ckpt_get_step "phase3c_conv_next_delete")" != "true" ]]; then
-  delete_worker_secret "conv" "$conv_dir" "PIKA_CLOUD_CONV_SECRET_NEXT"
+  if live_worker_next_fp_is_null "conv"; then
+    echo "rotate-cloud-conv-secret: [conv] live conv.nextFp is already null; skipping redundant wrangler secret delete PIKA_CLOUD_CONV_SECRET_NEXT"
+  else
+    delete_worker_secret "conv" "$conv_dir" "PIKA_CLOUD_CONV_SECRET_NEXT"
+  fi
   mark_step_done "phase3c" "phase3c_conv_next_delete"
 fi
 if [[ "$(ckpt_get_step "phase3c_verified")" != "true" ]]; then
@@ -1643,7 +2065,10 @@ if [[ -n "$state_bucket" ]]; then
     fi
     r2_state_write_released_tombstone "$state_bucket" "$r2_key_rotation_ckpt" "$R2_OBJ_ETAG"
   fi
-  r2_state_write_released_tombstone "$state_bucket" "$r2_key_rotation_lock" "$lock_del_etag"
+  if (( legacy_rot_lock_active == 1 )) && [[ -n "$legacy_rot_lock_etag" ]]; then
+    r2_state_write_released_tombstone "$state_bucket" "$r2_key_rotation_lock" "$legacy_rot_lock_etag"
+  fi
+  r2_state_write_released_tombstone "$state_bucket" "$r2_key_ops_lock" "$lock_del_etag"
 fi
 rm -f "$checkpoint_file" "$lock_file"
 echo "rotate-cloud-conv-secret: rotation complete (primaryFp=${new_fp}, sendKey=primary, nextFp=null); local & remote checkpoint and lock released (tombstone)"
