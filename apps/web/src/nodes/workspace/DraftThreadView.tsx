@@ -69,6 +69,8 @@ export interface DraftThreadViewProps extends Omit<DraftTargetControllerOptions,
 	onOpenSpawnDialog?: () => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
+	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	compact?: boolean;
 	onSubmitDraft: (params: DraftThreadSubmitParams) => Promise<void>;
 	className?: string;
@@ -672,7 +674,7 @@ export function DraftFolderPickerModal({ nodeName, home, controller }: { nodeNam
 export function DraftThreadView(props: DraftThreadViewProps) {
 	const {
 		nodeName, home, providers = [], availableCommands = [], canManageProviders = false, onConnectProvider,
-		onOpenSpawnDialog, connected = true, surfaceChips, onDismissSurfaceChip, compact = false, onSubmitDraft, className,
+		onOpenSpawnDialog, connected = true, surfaceChips, onDismissSurfaceChip, onConsumeSurfaceChips, onSelectSurfaceChip, compact = false, onSubmitDraft, className,
 	} = props;
 	const controller = useDraftTargetController({ ...props, providers, connected, active: true });
 	const [submitting, setSubmitting] = useState(false);
@@ -736,6 +738,8 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 					availableCommands={resolvedCommands}
 					{...(surfaceChips ? { surfaceChips } : {})}
 					{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+					{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
+					{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
 					sending={submitting}
 					disabled={!connected}
 					autoFocus={!compact}

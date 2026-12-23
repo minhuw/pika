@@ -22,7 +22,6 @@ import { InboxBadge } from "../../nodes/workspace/AgentRail";
 import { AgentOverflowMenu } from "../../nodes/workspace/AgentThreadView";
 import type { FloatingHighlightsTerminalItem } from "../../nodes/workspace/FloatingHighlightsCard";
 import type { inboxBadge } from "../../nodes/workspace/inbox";
-import { LspStatusPill } from "../../nodes/workspace/LspStatusPill";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import type { WorkspaceTab } from "../../nodes/workspace/model";
 import { parseOrchestrationView } from "../../nodes/workspace/orchestration";
@@ -272,15 +271,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 		) : undefined;
 
 	const studioActions: ReactNode =
-		domain !== "agents" ? undefined : isSingleGroupCode && ready && activeWorkspaceTab?.kind === "file" ? (
-			<LspStatusPill
-				nodeId={ready.info.id}
-				nodeView={ready}
-				filePath={activeWorkspaceTab.path}
-				client={client}
-				{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
-			/>
-		) : layout.majorMode === "browser" ? (
+		domain !== "agents" ? undefined : layout.majorMode === "browser" ? (
 			<BrowserTopActions
 				interactive={surfaces.browserLiveState.mode === "interactive"}
 				busy={surfaces.browserLiveState.busy}

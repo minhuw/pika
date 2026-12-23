@@ -522,6 +522,17 @@ export class LspBridge implements LspBridgeController {
 		for (const l of [...this.#drawerListeners]) l();
 	}
 
+	getNodeMarkerCounts(nodeId: string): { errors: number; warnings: number } {
+		const markers = monaco.editor.getModelMarkers({ owner: `${MARKER_OWNER_PREFIX}${nodeId}` });
+		let errors = 0;
+		let warnings = 0;
+		for (const m of markers) {
+			if (m.severity === 8) errors++;
+			else if (m.severity === 4) warnings++;
+		}
+		return { errors, warnings };
+	}
+
 	getTabStatus(nodeId: string, rawPath: string): LspTabStatusSummary | undefined {
 		const reg = this.#nodes.get(nodeId);
 		if (!reg || !reg.lsp.supported) return undefined;
@@ -1517,7 +1528,18 @@ export class LspBridge implements LspBridgeController {
 	async installServer(nodeId: string, serverId: string): Promise<void> {
 		const reg = this.#nodes.get(nodeId);
 		if (!reg || !reg.lsp.supported) return;
-		await reg.lsp.install(serverId);
+		const res = await reg.lsp.install(serverId);
+		if (res.state === "installing") {
+			for (const binding of this.#bindingsByKey.values()) {
+				if (binding.nodeId === nodeId && binding.serverId === serverId && !binding.closed && !binding.opened) {
+					binding.state = "installing";
+					binding.error = undefined;
+				}
+			}
+			this.#emitStatus();
+			return;
+		}
+		void reg.lsp.status().catch(() => {});
 		for (const binding of this.#bindingsByKey.values()) {
 			if (binding.nodeId === nodeId && binding.serverId === serverId && !binding.closed && !binding.tooLarge) {
 				void this.#reopenBinding(binding);
@@ -1598,7 +1620,7 @@ export class LspBridge implements LspBridgeController {
 		if (!reg || !reg.lsp.supported || !binding || binding.closed) return;
 		const changed = binding.visible !== visible;
 		binding.visible = visible;
-		if (visible && !binding.opened && !binding.opening && !binding.tooLarge) {
+		if (visible && !binding.opened && !binding.opening && !binding.tooLarge && binding.state !== "installing") {
 			void this.#reopenBinding(binding);
 			return;
 		}
@@ -1663,10 +1685,23 @@ export class LspBridge implements LspBridgeController {
 			for (const b of this.#bindingsByKey.values()) {
 				if (b.nodeId !== nodeId) continue;
 				if (b.serverId === event.serverId && (!event.projectRoot || b.projectRoot === event.projectRoot)) {
+					const wasInstallingOrMissing = b.state === "installing" || b.state === "missing" || b.state === "not_installed";
 					b.state = event.state;
 					b.error = event.error;
 					b.retryAfterMs = event.retryAfterMs;
+					if (event.source) b.source = event.source;
+					if (event.version) b.version = event.version;
+					// When managed installation completes (`state: "stopped", source: "managed"`), auto-reopen visible tabs immediately!
 					if (
+						event.state === "stopped" &&
+						(wasInstallingOrMissing || event.source === "managed") &&
+						!b.opened &&
+						!b.opening &&
+						!b.tooLarge &&
+						b.visible
+					) {
+						void this.#reopenBinding(b);
+					} else if (
 						(event.state === "crashed" || event.state === "memory_pressured" || event.state === "starting") &&
 						event.retryAfterMs &&
 						b.visible &&

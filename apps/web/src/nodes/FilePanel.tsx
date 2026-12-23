@@ -41,6 +41,7 @@ import {
 } from "./workspace/DiffReviewControls";
 import { LspTargetHeader } from "./workspace/LspTargetView";
 import { computeDiffHunks, type DiffHunk, type ReviewComment } from "./workspace/reviewComments";
+import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 /**
  * Workspace's file views (NODE.md §4 "Files"): the explorer's tree under a project, git's changes, and the body
@@ -110,6 +111,8 @@ export interface ExplorerProps {
 	/** The file the focused group shows, marked in the tree. */
 	activePath?: string;
 	onOpenFile: (path: string, how: OpenHow) => void;
+	/** Pins the chosen file or folder path as a context chip in the active chat. */
+	onAddToChat?: (path: string) => void;
 }
 
 export type FlatTreeRow =
@@ -236,6 +239,7 @@ export function Explorer(props: ExplorerProps) {
 				? { id: "toggle", label: treeView.expanded.has(path) ? "Collapse" : "Expand", icon: "fold", run: () => void activeTree?.toggle(path) }
 				: { id: "open", label: "Open", icon: "file", run: () => void openEntry(path, kind, "open") },
 			"separator",
+			...(props.onAddToChat ? [{ id: "add-to-chat", label: "Add to Chat", run: () => props.onAddToChat?.(path) }, "separator" as const] : []),
 			{ id: "copy-path", label: "Copy Path", icon: "copy", run: () => void copyText(path) },
 			{ id: "copy-relative", label: "Copy Relative Path", icon: "copy", run: () => void copyText(relative) },
 			...(folder ? (["separator", { id: "refresh", label: "Refresh", icon: "restart", run: () => void activeTree?.refresh(path) }] as MenuEntry[]) : []),
@@ -370,6 +374,10 @@ export interface EditorTabBodyProps {
 	onEdit?: (key: string) => void;
 	/** Emits non-empty Monaco selection (or null) for Composer Context Chips. */
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	/** Explicit Cursor-style Add to Chat (selection or active file). */
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	/** Explicit Cursor-style Add to New Chat. */
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
 	/** Adds a batched inline review comment from a diff tab. */
 	onAddReviewComment?: (comment: ReviewComment) => void;
 	/** Refreshes git changes after a single-hunk revert writes to disk. */
@@ -745,6 +753,8 @@ function TabBody(
 				onSave={(key) => void store.save(key)}
 				onClearReveal={(key) => store.clearReveal(key)}
 				{...(props.onSelectionChange ? { onSelectionChange: props.onSelectionChange } : {})}
+				{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
+				{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
 				diffInline={props.diffInline}
 				onDiff={props.onDiff}
 			/>

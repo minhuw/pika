@@ -113,6 +113,8 @@ export interface AgentThreadViewProps {
 	onOpenShell?: () => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
+	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	telemetry?: ComposerTelemetryProp;
 	serviceTier?: ComposerServiceTierProp;
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
@@ -2153,7 +2155,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 		node, nodeName, home, agent, thread, connected, clientRole, providers = [], changedFileItems, projectTerminals,
 		onSelectTerminal, onNewProjectTerminal, onKillTerminal, onRestartTerminal,
 		onSelectChangedFile, onConnectProvider, onPrewarm, onStopTask,
-		surfaceChips, onDismissSurfaceChip, streamSource, surface = "agent", header, draft, toolsBar,
+		surfaceChips, onDismissSurfaceChip, onConsumeSurfaceChips, onSelectSurfaceChip, streamSource, surface = "agent", header, draft, toolsBar,
 		composerDisabled, composerPlaceholder, composerError, onDismissComposerError, composerClassName,
 		compact = false, hideHeader = false, mountKey, storeOwnedOptimistic = false,
 	} = props;
@@ -2339,6 +2341,8 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							{...(agent ? buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }) : {})}
 							{...(surfaceChips ? { surfaceChips } : {})}
 							{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+							{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
+							{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
 							filePaths={isConversation ? [] : ctrl.resolvedAgentFilePaths}
 							{...(!isConversation && ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
 							filePathsLoading={isConversation ? false : ctrl.agentFilesLoading}

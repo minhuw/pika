@@ -6,6 +6,7 @@ import type { PikaArchiveSection } from "../../nodes/chrome/PikaArchiveView";
 import { homePath, type NodesClient, type NodeView } from "../../nodes/client";
 import { sanitize } from "../../nodes/contract";
 import { diffControlAt } from "../../nodes/FilePanel";
+import { requestSearchFocus } from "../../nodes/search-helpers";
 import { focusNext, focusPrevious } from "../../nodes/panes/pane-tree";
 import type { useInbox } from "../../nodes/workspace/AgentRail";
 import { agentIdOfKey, flatLayout, nextNeeding, splitKey, stepKey } from "../../nodes/workspace/inbox";
@@ -64,7 +65,7 @@ export function useWorkspaceCommands(params: {
 	showAgent: (node: string, agentId: string, place?: string) => void;
 	openDraftThread: (node: string, where?: string) => void;
 	newTerminal: (node: string, place: string) => void;
-	openCodeSidebar: (sidebar: "files" | "changes", saveMode?: boolean) => void;
+	openCodeSidebar: (sidebar: "files" | "search" | "changes", saveMode?: boolean) => void;
 }) {
 	const {
 		shell,
@@ -400,6 +401,29 @@ export function useWorkspaceCommands(params: {
 			selectMajorMode("code");
 			shell.setLayout({ sidebar: "files" });
 		}
+	};
+	const openSearchInFiles = (replace: boolean) => {
+		if (!ready) return false;
+		const rawSelection = typeof window !== "undefined" ? window.getSelection()?.toString() ?? "" : "";
+		const seeded = rawSelection.trim();
+		const singleLineSeed = seeded && !seeded.includes("\n") && seeded.length <= 200 ? seeded : undefined;
+		openCodeSidebar("search");
+		requestSearchFocus({ replace, ...(singleLineSeed ? { query: singleLineSeed } : {}) });
+	};
+	page["search.files"] = () => openSearchInFiles(false);
+	page["search.replace"] = () => openSearchInFiles(true);
+	page["chat.addSelection"] = () => {
+		if (!ready) return false;
+		if (surfaces.codeSelection) {
+			surfaces.addCodeSelectionToChat(surfaces.codeSelection);
+			return;
+		}
+		const tab = workspace && activeTab(workspace);
+		if (tab && (tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target")) {
+			surfaces.addCodeSelectionToChat({ path: tab.path });
+			return;
+		}
+		return false;
 	};
 	page["mode.switcher"] = () => shell.setModeSwitcherOpen((open) => !open);
 	for (const mode of ["agent", "code", "writing", "browser", "desktop"] as const) {

@@ -495,7 +495,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	);
 
 	const openCodeSidebar = useCallback(
-		(sidebar: "files" | "changes", saveMode = true) => {
+		(sidebar: "files" | "search" | "changes", saveMode = true) => {
 			if (saveMode && activeSessionKey) saveSessionMajorMode(activeSessionKey, "code");
 			shell.setDomain("agents");
 			shell.setLayout({ domain: "agents", majorMode: "code", railOpen: true, sidebar });
@@ -784,6 +784,10 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const companionSessions = buildCompanionSessions(ready, place, placeFor, whereOf);
 	const desktopSidebarNodes = buildDesktopSidebarNodes(snapshot, client);
 	const { currentPlacePath, currentPlaceLabel } = resolvePlaceHeaderLabel(place, rail);
+	const codeBranch =
+		(changesView.status === "ready" ? changesView.branch : undefined) ??
+		(place ? rail?.places.get(place)?.worktree.meta : undefined);
+	const codeChangedCount = changedFiles?.count ?? 0;
 
 	return (
 		<AgentStreamProvider value={client}>
@@ -827,6 +831,10 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
 							onRefreshChanges={() => void changes?.refresh()}
 							onOpenFile={(path, how) => ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true })}
+							onOpenSearchMatch={(path, at, how) =>
+								ready && terminalCtrl.openEditor(ready.info.id, fileTab(path, how === "preview"), { focus: true, at })
+							}
+							onAddToChat={(selection) => surfaces.addCodeSelectionToChat(selection)}
 							desktopSidebarNodes={desktopSidebarNodes}
 							onSelectDesktopNode={(nextNodeId) => {
 								surfaces.setDesktopNodeId(nextNodeId);
@@ -978,6 +986,18 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					projectTerminals={projectTerminals}
 					onNewProjectTerminal={ready && place ? () => newTerminal(ready.info.id, place) : undefined}
 					onSelectChangedFile={onSelectChangedFile}
+					onOpenChangesSidebar={() => openCodeSidebar("changes")}
+					{...(place ? { onOpenPlaceMenu: cmd.openPlaceMenu } : {})}
+					onSelectSurfaceChip={(chip) => {
+						if (!ready || !chip.file) return;
+						if (layout.majorMode !== "code") openCodeSidebar("files");
+						terminalCtrl.openEditor(ready.info.id, fileTab(chip.file, false), {
+							focus: true,
+							...(chip.startLine ? { at: { line: chip.startLine, column: 1 } } : {}),
+						});
+					}}
+					{...(codeBranch ? { codeBranch } : {})}
+					codeChangedCount={codeChangedCount}
 					onSelectChatroom={cmd.handleSelectChatroom}
 					onConnectProvider={handleConnectProvider}
 					onRefreshChanges={() => void changes?.refresh()}

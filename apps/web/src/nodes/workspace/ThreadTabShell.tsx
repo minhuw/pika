@@ -84,6 +84,8 @@ export interface ThreadTabShellProps {
 	onOpenShell?: () => void;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
+	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	telemetry?: ComposerTelemetryProp;
 	serviceTier?: ComposerServiceTierProp;
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
@@ -135,6 +137,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 		onStopTask,
 		surfaceChips,
 		onDismissSurfaceChip,
+		onConsumeSurfaceChips,
+		onSelectSurfaceChip,
 		streamSource,
 		storeOwnedOptimistic = false,
 		compact = false,
@@ -422,6 +426,8 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								{...(isDraft ? {} : buildAgentLiveComposerProps({ agent, thread: liveThread, ctrl, onPrewarm, compact }))}
 								{...(surfaceChips ? { surfaceChips } : {})}
 								{...(onDismissSurfaceChip ? { onDismissSurfaceChip } : {})}
+								{...(onConsumeSurfaceChips ? { onConsumeSurfaceChips } : {})}
+								{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
 								filePaths={isDraft ? draftController.resolvedFilePaths : ctrl.resolvedAgentFilePaths}
 								{...(ctrl.recentFilePaths && ctrl.recentFilePaths.length > 0 ? { recentFilePaths: ctrl.recentFilePaths } : {})}
 								filePathsLoading={isDraft ? draftController.filePathsLoading : ctrl.agentFilesLoading}

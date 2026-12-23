@@ -4,6 +4,61 @@
  */
 
 import { type AgentImage, LIMITS } from "../contract";
+import { baseName } from "../files";
+
+export interface CodeContextSelection {
+	path: string;
+	startLine?: number;
+	endLine?: number;
+	snippet?: string;
+}
+
+/** Builds a deterministic persistent `CodeSelectionChip` for explicit `Add to Chat` actions. */
+export function buildCodeSelectionChip(selection: CodeContextSelection): CodeSelectionChip {
+	const name = baseName(selection.path);
+	const hasRange = typeof selection.startLine === "number" && Number.isFinite(selection.startLine);
+	const start = hasRange ? Math.max(1, Math.trunc(selection.startLine!)) : undefined;
+	const end =
+		start !== undefined && typeof selection.endLine === "number" && Number.isFinite(selection.endLine)
+			? Math.max(start, Math.trunc(selection.endLine))
+			: start;
+	const rangeSuffix = start !== undefined ? (end && end > start ? `:L${start}-${end}` : `:L${start}`) : "";
+	return {
+		id: `code-pin:${selection.path}${rangeSuffix}`,
+		kind: "code-selection",
+		label: `${name}${rangeSuffix}`,
+		file: selection.path,
+		...(start !== undefined ? { startLine: start } : {}),
+		...(end !== undefined ? { endLine: end } : {}),
+		...(selection.snippet ? { snippet: selection.snippet } : {}),
+		dismissible: true,
+	};
+}
+
+/** Focuses the active Companion chat composer (or visible main chat composer), retrying once if just opened. */
+export function focusActiveChatComposer(): void {
+	if (typeof document === "undefined") return;
+	const pick = (): HTMLTextAreaElement | null => {
+		const companion = document.querySelector<HTMLTextAreaElement>("[data-companion-agent] [data-composer-textarea]");
+		if (companion && !companion.disabled && companion.offsetParent !== null) return companion;
+		for (const el of document.querySelectorAll<HTMLTextAreaElement>("[data-composer-textarea]")) {
+			if (!el.disabled && el.offsetParent !== null) return el;
+		}
+		return null;
+	};
+	const first = pick();
+	if (first) {
+		first.focus();
+		return;
+	}
+	if (typeof requestAnimationFrame === "function") {
+		requestAnimationFrame(() => {
+			const next = pick();
+			if (next) next.focus();
+			else setTimeout(() => pick()?.focus(), 40);
+		});
+	}
+}
 
 export interface SurfaceContextBox {
 	x: number;

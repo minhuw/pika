@@ -193,7 +193,10 @@ export function NodeLspSettingsPanel({ nodeId, nodeName, client, clientRole, onF
 								const progress = snap.installProgress.get(entry.serverId);
 								const activeServer = running[0];
 								const hasManaged = Boolean(entry.installedVersion);
-								const isAvailable = hasManaged || entry.hostDetected || Boolean(activeServer && activeServer.state !== "not_installed");
+								const isAvailable =
+									hasManaged ||
+									entry.hostDetected ||
+									Boolean(activeServer && activeServer.state !== "missing" && activeServer.state !== "not_installed");
 								return (
 									<div
 										key={entry.serverId}

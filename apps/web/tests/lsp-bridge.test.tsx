@@ -37,6 +37,7 @@ import {
 import type { NodesClient, NodeView } from "../src/nodes/client";
 import type { LspRequestType, NodeEvent, Requests, Results } from "../src/nodes/contract";
 import { EditorStore } from "../src/nodes/editor";
+import { clearActiveEditorStatus, formatEditorLanguageLabel, setActiveEditorStatus } from "../src/nodes/editor-status";
 import type { NodeFiles } from "../src/nodes/files";
 import { resolveLspLanguageId } from "../src/nodes/language";
 import { setLspBridge } from "../src/nodes/lsp-bridge-handle";
@@ -58,6 +59,7 @@ import {
 	stripHoverIdFromUri,
 } from "../src/nodes/monaco/lspBridge";
 import { monaco } from "../src/nodes/monaco/setup";
+import { CodeStatusBar } from "../src/nodes/workspace/CodeStatusBar";
 import { LspReferenceDrawer } from "../src/nodes/workspace/LspReferenceDrawer";
 import { LspStatusPill } from "../src/nodes/workspace/LspStatusPill";
 import { LspTargetHeader } from "../src/nodes/workspace/LspTargetView";
@@ -109,6 +111,7 @@ function disposeAllMonacoModels(): void {
 
 afterEach(() => {
 	cleanup();
+	clearActiveEditorStatus();
 	setLspBridge(null);
 	for (const b of activeBridges.splice(0)) b.dispose();
 	modelRegistry.pruneModels(NODE_A, new Set());
@@ -1988,6 +1991,265 @@ describe("RFC-011 Step 3 — adapters, URIs, and unmocked Monaco 0.57.0 bridge",
 		detach();
 
 		editorStore.dispose();
+		lsp.dispose();
+	});
+
+	it("handles daemon state:'missing' installAvailable flow, preserves installing across tab flips, and auto-reopens when managed install finishes", async () => {
+		let installed = false;
+		let openCount = 0;
+		const installCalls: Array<Record<string, unknown>> = [];
+
+		const ch = new FakeLspChannel(["lsp"], (type, params) => {
+			if (type === "lsp.open") {
+				openCount++;
+				if (!installed) {
+					return {
+						promise: Promise.resolve({
+							status: "missing",
+							serverId: "vtsls",
+							projectRoot: "/repo",
+							canonicalFilePath: "/repo/index.ts",
+							state: "missing",
+							installAvailable: true,
+							catalogEntry: {
+								serverId: "vtsls",
+								displayName: "TypeScript (vtsls)",
+								languageIds: ["typescript"],
+								pinnedVersion: "0.3.0",
+								trustRequired: false,
+								installSupported: true,
+								hostDetected: false,
+							},
+						}),
+					};
+				}
+				return {
+					promise: Promise.resolve({
+						status: "opened",
+						serverId: "vtsls",
+						projectRoot: "/repo",
+						canonicalFilePath: "/repo/index.ts",
+						docInstanceId: 1,
+						serverDocVersion: 1,
+						isOwner: true,
+						inSync: true,
+						state: "ready",
+						source: "managed",
+						version: "0.3.0",
+					}),
+				};
+			}
+			if (type === "lsp.install") {
+				installCalls.push(params);
+				return { promise: Promise.resolve({ serverId: "vtsls", state: "installing" }) };
+			}
+			return { promise: Promise.resolve({}) };
+		});
+
+		const lsp = new NodeLspClient(NODE_A, ch);
+		const bridge = createBridge();
+		setLspBridge(bridge);
+		bridge.registerNode(NODE_A, lsp);
+
+		const entry = modelRegistry.modelFor(NODE_A, { key: "file:/repo/index.ts", path: "/repo/index.ts" }, "export const n = 1;\n");
+		await bridge.syncFileModel(NODE_A, "/repo/index.ts", entry.model, {
+			modelIncarnation: entry.modelIncarnation,
+			visible: true,
+			localRevision: 1,
+		});
+		expect(openCount).toBe(1);
+
+		render(
+			<LspStatusPill
+				nodeId={NODE_A}
+				nodeView={makeReadyNodeView(NODE_A, ["files", "lsp"])}
+				filePath="/repo/index.ts"
+				clientRole="admin"
+			/>,
+		);
+
+		// Missing + installAvailable shows `TS · Install`, opens popover with Install action and NO Restart action!
+		const pill = screen.getByRole("button", { name: /TS · Install/i });
+		expect(pill).toBeTruthy();
+		fireEvent.click(pill);
+		const installBtn = await screen.findByRole("button", { name: /Install TypeScript \(vtsls\)/i });
+		expect((installBtn as HTMLButtonElement).disabled).toBe(false);
+		expect(screen.queryByRole("button", { name: /Restart language server/i })).toBeNull();
+
+		// Clicking Install starts async install job -> binding transitions to `installing` WITHOUT premature reopen!
+		fireEvent.click(installBtn);
+		for (let i = 0; i < 20 && installCalls.length < 1; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(installCalls).toEqual([{ serverId: "vtsls" }]);
+		expect(openCount).toBe(1);
+		expect(bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state).toBe("installing");
+
+		// Flipping tab visibility while installing MUST NOT clobber `installing` back to `missing`!
+		bridge.setFileVisibility(NODE_A, "/repo/index.ts", false);
+		bridge.setFileVisibility(NODE_A, "/repo/index.ts", true);
+		expect(openCount).toBe(1);
+		expect(bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state).toBe("installing");
+
+		// Daemon finishes installing and broadcasts `lsp.state(stopped, source: managed)` -> auto-reopens binding to `ready`!
+		installed = true;
+		ch.emitEvent({
+			type: "lsp.state",
+			serverId: "vtsls",
+			state: "stopped",
+			source: "managed",
+			version: "0.3.0",
+		});
+		for (let i = 0; i < 25 && openCount < 2; i++) await new Promise((r) => setTimeout(r, 5));
+		expect(openCount).toBe(2);
+		for (let i = 0; i < 25 && bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state !== "ready"; i++) {
+			await new Promise((r) => setTimeout(r, 5));
+		}
+		expect(bridge.getTabStatus(NODE_A, "/repo/index.ts")?.state).toBe("ready");
+		expect(screen.getByRole("button", { name: /TS · Ready/i })).toBeTruthy();
+
+		lsp.dispose();
+	});
+
+	it("renders VS Code style CodeStatusBar with branch, changed count, clickable problems counter, inline LSP trigger, and live editor metadata", async () => {
+		const openedFiles: Array<{ nodeId: string; path: string; line?: number; column?: number }> = [];
+		const ch = new FakeLspChannel(["lsp"], (type) => {
+			if (type === "lsp.open") {
+				return {
+					promise: Promise.resolve({
+						status: "opened",
+						serverId: "vtsls",
+						projectRoot: "/repo",
+						canonicalFilePath: "/repo/app.tsx",
+						docInstanceId: 1,
+						serverDocVersion: 1,
+						isOwner: true,
+						inSync: true,
+						state: "ready",
+					}),
+				};
+			}
+			return { promise: Promise.resolve({}) };
+		});
+
+		const lsp = new NodeLspClient(NODE_A, ch);
+		const bridge = createBridge({
+			openFileTab: (nodeId, path, opts) => {
+				openedFiles.push({ nodeId, path, ...(opts?.line ? { line: opts.line } : {}), ...(opts?.column ? { column: opts.column } : {}) });
+			},
+		});
+		setLspBridge(bridge);
+		bridge.registerNode(NODE_A, lsp);
+
+		const entry = modelRegistry.modelFor(NODE_A, { key: "file:/repo/app.tsx", path: "/repo/app.tsx" }, "const x: number = 'bad';\n");
+		await bridge.syncFileModel(NODE_A, "/repo/app.tsx", entry.model, {
+			modelIncarnation: entry.modelIncarnation,
+			visible: true,
+			localRevision: 1,
+		});
+
+		// Emit 1 error + 1 warning marker on NODE_A
+		const docHash = await sha256TextHex(entry.model.getValue());
+		ch.emitEvent({
+			type: "lsp.diagnostics",
+			serverId: "vtsls",
+			projectRoot: "/repo",
+			filePath: "/repo/app.tsx",
+			docInstanceId: 1,
+			serverDocVersion: 1,
+			diagPubSeq: 1,
+			docHash,
+			truncated: false,
+			totalCount: 2,
+			diagnostics: [
+				{
+					range: { start: { line: 0, character: 6 }, end: { line: 0, character: 7 } },
+					severity: 1,
+					message: "Type 'string' is not assignable to type 'number'",
+				},
+				{
+					range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } },
+					severity: 2,
+					message: "Unused variable",
+				},
+			],
+		});
+
+		const onOpenPlaceMenu = vi.fn();
+		const onOpenChanges = vi.fn();
+		const tab = fileTab("/repo/app.tsx");
+
+		setActiveEditorStatus({
+			nodeId: NODE_A,
+			tabKey: tab.id,
+			path: "/repo/app.tsx",
+			line: 42,
+			column: 9,
+			selectedChars: 18,
+			selectedLines: 2,
+			insertSpaces: true,
+			tabSize: 2,
+			eol: "LF",
+			encoding: "UTF-8",
+			languageId: "typescript",
+			languageLabel: formatEditorLanguageLabel("typescript", "/repo/app.tsx"),
+		});
+
+		render(
+			<CodeStatusBar
+				nodeId={NODE_A}
+				nodeView={makeReadyNodeView(NODE_A, ["files", "lsp"])}
+				clientRole="admin"
+				activeTab={tab}
+				branch="main"
+				changedFileCount={3}
+				onOpenPlaceMenu={onOpenPlaceMenu}
+				onOpenChanges={onOpenChanges}
+			/>,
+		);
+
+		const branchBtn = screen.getByRole("button", { name: /main/i });
+		fireEvent.click(branchBtn);
+		expect(onOpenPlaceMenu).toHaveBeenCalledTimes(1);
+
+		const changesBtn = screen.getByRole("button", { name: /3 changed/i });
+		fireEvent.click(changesBtn);
+		expect(onOpenChanges).toHaveBeenCalledTimes(1);
+
+		const problemsBtn = screen.getByRole("button", { name: /Problems: 1 errors, 1 warnings/i });
+		fireEvent.click(problemsBtn);
+		expect(openedFiles).toHaveLength(1);
+		expect(openedFiles[0]!.path).toBe("/repo/app.tsx");
+
+		expect(screen.getByRole("button", { name: /TS · Ready/i })).toBeTruthy();
+		expect(screen.getByText(/Ln 42, Col 9 \(2 lines, 18 selected\)/)).toBeTruthy();
+		expect(screen.getByText("Spaces: 2")).toBeTruthy();
+		expect(screen.getByText("UTF-8")).toBeTruthy();
+		expect(screen.getByText("LF")).toBeTruthy();
+		expect(screen.getByText("TypeScript JSX")).toBeTruthy();
+
+		// Update editor status -> BOM + CRLF + Tabs + Read-only + YAML label reflect live!
+		setActiveEditorStatus({
+			nodeId: NODE_A,
+			tabKey: tab.id,
+			path: "/repo/config.yaml",
+			line: 723,
+			column: 1,
+			selectedChars: 0,
+			selectedLines: 0,
+			insertSpaces: false,
+			tabSize: 4,
+			eol: "CRLF",
+			encoding: "UTF-8 with BOM",
+			languageId: "yaml",
+			languageLabel: formatEditorLanguageLabel("yaml", "/repo/config.yaml"),
+			readOnly: true,
+		});
+		expect(await screen.findByText("Ln 723, Col 1")).toBeTruthy();
+		expect(screen.getByText("Read-only")).toBeTruthy();
+		expect(screen.getByText("Tab Size: 4")).toBeTruthy();
+		expect(screen.getByText("UTF-8 with BOM")).toBeTruthy();
+		expect(screen.getByText("CRLF")).toBeTruthy();
+		expect(screen.getByText("YAML")).toBeTruthy();
+
 		lsp.dispose();
 	});
 });

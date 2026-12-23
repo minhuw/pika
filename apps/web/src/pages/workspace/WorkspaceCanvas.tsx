@@ -22,7 +22,9 @@ import type { FloatingHighlightsChangedFile, FloatingHighlightsTerminalItem } fr
 import { LspReferenceDrawer } from "../../nodes/workspace/LspReferenceDrawer";
 import { type MajorMode, saveSessionMajorMode, type ShellDomain } from "../../nodes/workspace/majorMode";
 import { newId, tabTerminals, type Workspace, type WorkspaceTab } from "../../nodes/workspace/model";
+import { CodeStatusBar } from "../../nodes/workspace/CodeStatusBar";
 import { CodeTerminalDrawer } from "../../nodes/workspace/StudioBars";
+import type { CodeContextSelection, SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
 import type { SlotRegistry } from "../../nodes/workspace/slots";
 import { TerminalLayer } from "../../nodes/workspace/TerminalLayer";
 import { ThreadTabShell } from "../../nodes/workspace/ThreadTabShell";
@@ -167,6 +169,11 @@ export interface WorkspaceMainCanvasProps {
 	projectTerminals?: readonly FloatingHighlightsTerminalItem[];
 	onNewProjectTerminal?: (() => void) | undefined;
 	onSelectChangedFile: (path: string) => void;
+	onOpenChangesSidebar?: () => void;
+	onOpenPlaceMenu?: (anchor: HTMLElement) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
+	codeBranch?: string;
+	codeChangedCount?: number;
 	onSelectChatroom: (room: string) => void;
 	onConnectProvider: (nodeId: string, providerId?: string) => void;
 	onRefreshChanges: () => void;
@@ -232,6 +239,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		projectTerminals,
 		onNewProjectTerminal,
 		onSelectChangedFile,
+		onOpenChangesSidebar,
+		onOpenPlaceMenu,
+		onSelectSurfaceChip,
+		codeBranch,
+		codeChangedCount,
 		onSelectChatroom,
 		onConnectProvider,
 		onRefreshChanges,
@@ -576,6 +588,19 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								diffInline={layout.diffInline}
 								onDiffInline={(diffInline) => shell.setLayout({ diffInline })}
 								onEditorSelectionChange={surfaces.setCodeSelection}
+								onAddToChat={(selection: CodeContextSelection) => surfaces.addCodeSelectionToChat(selection)}
+								onAddToNewChat={(selection: CodeContextSelection) => {
+									agentCtrl.setCompanionDraftKeyByNode((prev) => ({
+										...prev,
+										[ready.info.id]: `companion-draft:${ready.info.id}:${newId("cd-")}`,
+									}));
+									agentCtrl.setCompanionDraft(true);
+									surfaces.addCodeSelectionToChat(selection);
+								}}
+								surfaceChips={surfaces.activeSurfaceChips}
+								onDismissSurfaceChip={surfaces.dismissSurfaceChip}
+								onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
+								{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
 								reviewComments={surfaces.reviewComments}
 								onAddReviewComment={(comment) => surfaces.setReviewComments((prev) => [...prev, comment])}
 								onRemoveReviewComment={(id) => surfaces.setReviewComments((prev) => prev.filter((item) => item.id !== id))}
@@ -622,6 +647,20 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 							onClose={() => shell.setCodeTermOpen(false)}
 							onLayout={onLayout}
 							{...(terminalCtrl.actions?.renamePane ? { onRename: terminalCtrl.actions.renamePane } : {})}
+						/>
+					)}
+
+					{ready && layout.majorMode === "code" && (
+						<CodeStatusBar
+							nodeId={ready.info.id}
+							nodeView={ready}
+							client={client}
+							{...(client?.clientRole(ready.info.id) ? { clientRole: client.clientRole(ready.info.id) } : {})}
+							activeTab={activeWorkspaceTab}
+							{...(codeBranch ? { branch: codeBranch } : {})}
+							{...(codeChangedCount !== undefined ? { changedFileCount: codeChangedCount } : {})}
+							{...(onOpenPlaceMenu ? { onOpenPlaceMenu } : {})}
+							{...(onOpenChangesSidebar ? { onOpenChanges: onOpenChangesSidebar } : {})}
 						/>
 					)}
 				</div>
@@ -723,6 +762,8 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 									storeOwnedOptimistic={Boolean(client)}
 									surfaceChips={surfaces.activeSurfaceChips}
 									onDismissSurfaceChip={surfaces.dismissSurfaceChip}
+									onConsumeSurfaceChips={surfaces.consumeSurfaceChips}
+									{...(onSelectSurfaceChip ? { onSelectSurfaceChip } : {})}
 									onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
 									{...(agentActions
 										? {

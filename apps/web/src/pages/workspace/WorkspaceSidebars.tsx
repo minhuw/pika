@@ -1,5 +1,7 @@
+import { Files, GitBranch, Search } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import type { CloudConversationsController } from "../../cloud/useCloudConversations";
+import { UI_ICON_STROKE } from "../../components/icons";
 import { BUTTON, Callout, cx } from "../../components/ui";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { type DesktopLocalNodeStatus, describeLocalNodeLinkIssue, useDesktop } from "../../lib/desktop";
@@ -20,6 +22,8 @@ import { BotsSidebar } from "../../nodes/workspace/BotsView";
 import { BrowserModeSidebar } from "../../nodes/workspace/BrowserModeSidebar";
 import { ConversationsSidebar } from "../../nodes/workspace/ConversationsView";
 import { DesktopModeSidebar, type DesktopSidebarNode } from "../../nodes/workspace/DesktopModeSidebar";
+import { SearchPanel } from "../../nodes/workspace/SearchPanel";
+import type { CodeContextSelection } from "../../nodes/workspace/surfaceContext";
 import { activeTab, type FileTab as FileTabSpec, type Workspace } from "../../nodes/workspace/model";
 import type { RailNode } from "../../nodes/workspace/places";
 import { enrolCommand, errorMessage } from "./store";
@@ -65,6 +69,8 @@ export interface WorkspaceSidebarProps {
 	onOpenChange: (change: Change) => void;
 	onRefreshChanges: () => void;
 	onOpenFile: (path: string, how: "preview" | "open") => void;
+	onOpenSearchMatch: (path: string, at: { line: number; column: number }, how: "preview" | "open") => void;
+	onAddToChat?: (selection: CodeContextSelection) => void;
 	desktopSidebarNodes: readonly DesktopSidebarNode[];
 	onSelectDesktopNode: (nodeId: string) => void;
 	onHoverInbox: (hovering: boolean) => void;
@@ -221,6 +227,8 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						onOpenChange={props.onOpenChange}
 						onRefreshChanges={props.onRefreshChanges}
 						onOpenFile={props.onOpenFile}
+						onOpenSearchMatch={props.onOpenSearchMatch}
+						{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
 					/>
 				) : isBrowserSidebar ? (
 					<BrowserModeSidebar
@@ -313,7 +321,9 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 	);
 }
 
-/** Mode-native Left Sidebar for Code / Writing modes: borderless Changes & Explorer switcher on the recessed shell ground. */
+const CODE_SIDEBAR_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
+/** Mode-native Left Sidebar for Code / Writing modes: Cursor-style single-row icon switcher (Files, Search, Changes). */
 export function CodeSidebar({
 	sidebar,
 	onSidebar,
@@ -334,9 +344,11 @@ export function CodeSidebar({
 	onOpenChange,
 	onRefreshChanges,
 	onOpenFile,
+	onOpenSearchMatch,
+	onAddToChat,
 }: {
-	sidebar: "files" | "changes";
-	onSidebar: (next: "files" | "changes") => void;
+	sidebar: "files" | "search" | "changes";
+	onSidebar: (next: "files" | "search" | "changes") => void;
 	onCollapse: () => void;
 	darwinDesktop?: boolean;
 	ready?: NodeView;
@@ -354,17 +366,68 @@ export function CodeSidebar({
 	onOpenChange: (change: Change) => void;
 	onRefreshChanges: () => void;
 	onOpenFile: (path: string, how: "preview" | "open") => void;
+	onOpenSearchMatch: (path: string, at: { line: number; column: number }, how: "preview" | "open") => void;
+	onAddToChat?: (selection: CodeContextSelection) => void;
 }) {
+	const changeCount = changesView.status === "ready" ? changesView.count : 0;
+	const tabBtn = (active: boolean) =>
+		cx(
+			"inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-[6px] transition-colors duration-[120ms] outline-none focus-visible:outline-2 focus-visible:outline-accent",
+			active
+				? "bg-[var(--ws-hover,var(--color-hover))] text-ink"
+				: "text-muted hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink",
+		);
+
 	return (
 		<>
 			<div
-				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2.5")}
+				className={cx("flex h-10 shrink-0 items-center gap-1 pr-2", darwinDesktop ? "pl-7" : "pl-2")}
 				data-rail-header=""
 				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 			>
-				<span className="truncate text-[13.5px] font-semibold tracking-[-0.015em] text-ink" data-sidebar-heading="">
-					Explorer
-				</span>
+				<div className="flex items-center gap-0.5" role="toolbar" aria-label="Explorer views">
+					<button
+						type="button"
+						aria-label="Files"
+						aria-pressed={sidebar === "files"}
+						data-active={sidebar === "files" ? "true" : undefined}
+						data-activity="files"
+						onClick={() => onSidebar("files")}
+						{...tip("Files")}
+						className={cx(tabBtn(sidebar === "files"), "w-7")}
+					>
+						<Files size={15} {...CODE_SIDEBAR_ICON} />
+					</button>
+					<button
+						type="button"
+						aria-label="Search"
+						aria-pressed={sidebar === "search"}
+						data-active={sidebar === "search" ? "true" : undefined}
+						data-activity="search"
+						onClick={() => onSidebar("search")}
+						{...tip("Search", "search.files")}
+						className={cx(tabBtn(sidebar === "search"), "w-7")}
+					>
+						<Search size={15} {...CODE_SIDEBAR_ICON} />
+					</button>
+					<button
+						type="button"
+						aria-label={changeCount > 0 ? `Changes (${changeCount})` : "Changes"}
+						aria-pressed={sidebar === "changes"}
+						data-active={sidebar === "changes" ? "true" : undefined}
+						data-activity="changes"
+						onClick={() => onSidebar("changes")}
+						{...tip("Changes")}
+						className={cx(tabBtn(sidebar === "changes"), changeCount > 0 ? "px-1.5" : "w-7")}
+					>
+						<GitBranch size={15} {...CODE_SIDEBAR_ICON} />
+						{changeCount > 0 && (
+							<span className="rounded-[4px] bg-accent-soft px-1 text-[11px] font-medium text-accent tnum">
+								{changeCount.toLocaleString("en")}
+							</span>
+						)}
+					</button>
+				</div>
 				<button
 					type="button"
 					className="ml-auto flex size-7 shrink-0 items-center justify-center rounded-[6px] ws-ghost"
@@ -377,46 +440,19 @@ export function CodeSidebar({
 					<SidebarGlyph open />
 				</button>
 			</div>
-			<div className="shrink-0 px-2 pb-2" role="toolbar" aria-label="Explorer views">
-				<div className="grid grid-cols-2 rounded-[4px] border border-[var(--ws-line,var(--color-line))] bg-[var(--ws-subtle,var(--color-soft))] p-0.5 text-[12px]">
-					{(
-						[
-							["files", "Files"],
-							["changes", "Changes"],
-						] as const
-					).map(([id, label]) => (
-						<button
-							key={id}
-							type="button"
-							aria-pressed={sidebar === id}
-							data-active={sidebar === id ? "true" : undefined}
-							data-activity={id}
-							onClick={() => onSidebar(id)}
-							className={cx(
-								"flex h-[26px] items-center justify-center rounded-[3px] transition-colors duration-[120ms]",
-								id === "changes" && "gap-1.5",
-								sidebar === id ? "bg-[var(--ws-pill,var(--color-raised))] font-medium text-ink" : "text-muted hover:text-ink",
-							)}
-						>
-							{id === "changes" ? (
-								<>
-									<span>{label}</span>
-									{changesView.status === "ready" && changesView.count > 0 && (
-										<span className="rounded-[3px] bg-accent-soft px-1.5 text-[11px] font-medium text-accent tnum">
-											{changesView.count.toLocaleString("en")}
-										</span>
-									)}
-								</>
-							) : (
-								label
-							)}
-						</button>
-					))}
-				</div>
-			</div>
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden border-t border-[var(--ws-line,var(--color-line))] ws-card">
 				{ready && editors ? (
-					sidebar === "changes" ? (
+					sidebar === "search" ? (
+						<SearchPanel
+							nodeView={ready}
+							files={readyFiles || undefined}
+							editors={editors}
+							root={root}
+							onOpenMatch={onOpenSearchMatch}
+							{...(onAddToChat ? { onAddToChat } : {})}
+							onRefreshChanges={onRefreshChanges}
+						/>
+					) : sidebar === "changes" ? (
 						<ChangesPanel
 							connected={Boolean(readyFiles)}
 							root={root}
@@ -437,6 +473,7 @@ export function CodeSidebar({
 							onHidden={onHidden}
 							{...(activePath ? { activePath } : {})}
 							onOpenFile={onOpenFile}
+							{...(onAddToChat ? { onAddToChat: (path: string) => onAddToChat({ path }) } : {})}
 						/>
 					)
 				) : (

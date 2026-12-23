@@ -71,6 +71,8 @@ export interface LspBridgeController {
 	getDrawerSnapshot(): LspDrawerState;
 	closeDrawer(): void;
 	getTabStatus(nodeId: string, rawPath: string): LspTabStatusSummary | undefined;
+	getNodeMarkerCounts(nodeId: string): { errors: number; warnings: number };
+	navigateNodeMarkers(nodeId: string, direction: 1 | -1, sourceGroupId?: string): boolean;
 	getNodeClient(nodeId: string): NodeLspClient | undefined;
 	claimOwnership(nodeId: string, rawPath: string): Promise<void>;
 	recheckDiagnostics(nodeId: string, rawPath: string): Promise<void>;

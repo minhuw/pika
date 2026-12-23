@@ -48,6 +48,14 @@ export class NodeFiles {
 		return this.request("fs.read", { path });
 	}
 
+	search(params: Requests["fs.search"]) {
+		return this.request("fs.search", params);
+	}
+
+	replace(params: Requests["fs.replace"]) {
+		return this.request("fs.replace", params);
+	}
+
 	/**
 	 * Calls `listener` on every `fs.changed` for `path` until the returned function runs. Resolves false when the node
 	 * refused the watch (the 64-watch limit, or the path is gone): the caller then shows that it does not refresh.

@@ -1,12 +1,22 @@
-import { useEffect, useRef } from "react";
+import { MessageSquarePlus, Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { UI_ICON_STROKE } from "../components/icons";
 import type { Theme } from "../lib/theme";
 import { type DiffTab, type EditorTab, type FileTab, isDirty, type LspTargetTab } from "./editor";
+import {
+	clearActiveEditorStatus,
+	type CodeEditorStatus,
+	formatEditorLanguageLabel,
+	setActiveEditorStatus,
+} from "./editor-status";
 import { normalizePosixPath } from "./files";
 import { MONO_FONT_FAMILY } from "./fonts";
+import { IS_MAC } from "./keys";
 import { languageFor } from "./language";
 import { getLspBridge, setLspBridge } from "./lsp-bridge-handle";
 import { LspBridge } from "./monaco/lspBridge";
 import { monaco, themeName } from "./monaco/setup";
+import type { CodeContextSelection } from "./workspace/surfaceContext";
 
 /**
  * Monaco for Workspace's editor tabs; this module is the page's lazily loaded Monaco chunk. Each file tab keeps
@@ -346,6 +356,199 @@ function readEditorSelection(
 	};
 }
 
+function readEditorStatus(
+	editor: monaco.editor.IStandaloneCodeEditor,
+	model: monaco.editor.ITextModel | null | undefined,
+	meta: {
+		nodeId: string;
+		tabKey: string;
+		path: string;
+		hasLeadingBom?: boolean;
+		lineOffset?: number;
+		readOnly?: boolean;
+	},
+): CodeEditorStatus | null {
+	if (!model || model.isDisposed?.()) return null;
+	const offset = meta.lineOffset ?? 0;
+	const pos = typeof editor.getPosition === "function" ? editor.getPosition() : null;
+	const sel = typeof editor.getSelection === "function" ? editor.getSelection() : null;
+	const opts = typeof model.getOptions === "function" ? model.getOptions() : undefined;
+	const eolStr = typeof model.getEOL === "function" ? model.getEOL() : "\n";
+	const languageId = typeof model.getLanguageId === "function" ? model.getLanguageId() : "plaintext";
+	let selectedChars = 0;
+	let selectedLines = 0;
+	if (sel && !sel.isEmpty() && typeof model.getValueLengthInRange === "function") {
+		selectedChars = model.getValueLengthInRange(sel);
+		selectedLines = sel.endLineNumber - sel.startLineNumber + 1;
+	}
+	return {
+		nodeId: meta.nodeId,
+		tabKey: meta.tabKey,
+		path: meta.path,
+		line: Math.max(1, (pos?.lineNumber ?? 1) + offset),
+		column: Math.max(1, pos?.column ?? 1),
+		selectedChars,
+		selectedLines,
+		insertSpaces: opts?.insertSpaces ?? true,
+		tabSize: opts?.tabSize ?? 4,
+		eol: eolStr === "\r\n" ? "CRLF" : "LF",
+		encoding: meta.hasLeadingBom ? "UTF-8 with BOM" : "UTF-8",
+		languageId,
+		languageLabel: formatEditorLanguageLabel(languageId, meta.path),
+		...(meta.readOnly ? { readOnly: true } : {}),
+	};
+}
+
+interface FloatingSelectionPillState {
+	selection: CodeEditorSelection;
+	top: number;
+	left: number;
+}
+
+const CHAT_PILL_ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
+function computeSelectionPill(
+	editor: monaco.editor.IStandaloneCodeEditor,
+	model: monaco.editor.ITextModel | null | undefined,
+	container: HTMLElement | null,
+	path: string,
+	lineOffset = 0,
+): FloatingSelectionPillState | null {
+	const raw = readEditorSelection(editor, model, path);
+	if (!raw) return null;
+	const sel = editor.getSelection();
+	if (!sel || sel.isEmpty() || typeof editor.getScrolledVisiblePosition !== "function") return null;
+	const visible = editor.getScrolledVisiblePosition({
+		lineNumber: sel.startLineNumber,
+		column: sel.startColumn,
+	});
+	if (!visible) return null;
+	const hostHeight = container?.clientHeight || 0;
+	const hostWidth = container?.clientWidth || 0;
+	if (hostHeight > 0 && (visible.top + visible.height < 0 || visible.top > hostHeight)) return null;
+	const top = visible.top >= 34 ? visible.top - 30 : visible.top + visible.height + 6;
+	const maxLeft = hostWidth > 220 ? hostWidth - 216 : Math.max(8, hostWidth - 120);
+	const left = Math.max(8, Math.min(maxLeft, visible.left));
+	return {
+		selection:
+			lineOffset > 0
+				? { ...raw, startLine: raw.startLine + lineOffset, endLine: raw.endLine + lineOffset }
+				: raw,
+		top,
+		left,
+	};
+}
+
+function attachEditorChatActions(
+	editor: monaco.editor.IStandaloneCodeEditor,
+	getContext: () => {
+		model: monaco.editor.ITextModel | null | undefined;
+		path: string;
+		lineOffset?: number;
+		onAddToChat?: (selection: CodeContextSelection) => void;
+		onAddToNewChat?: (selection: CodeContextSelection) => void;
+	},
+): monaco.IDisposable {
+	const disposables: monaco.IDisposable[] = [];
+	if (typeof editor.addAction === "function") {
+		const readCurrent = (): CodeContextSelection | null => {
+			const ctx = getContext();
+			if (!ctx.path) return null;
+			const raw = readEditorSelection(editor, ctx.model, ctx.path);
+			if (raw) {
+				const off = ctx.lineOffset ?? 0;
+				return off > 0 ? { ...raw, startLine: raw.startLine + off, endLine: raw.endLine + off } : raw;
+			}
+			return { path: ctx.path };
+		};
+		const hasKeys = Boolean(monaco.KeyMod?.CtrlCmd && monaco.KeyMod?.Alt && monaco.KeyCode?.KeyL);
+		disposables.push(
+			editor.addAction({
+				id: "pika.chat.addToChat",
+				label: "Add to Chat",
+				contextMenuGroupId: "1_modification",
+				contextMenuOrder: 0.1,
+				...(hasKeys
+					? {
+							keybindings: [
+								monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL,
+								monaco.KeyMod.CtrlCmd | monaco.KeyMod.Alt | monaco.KeyCode.KeyL,
+							],
+						}
+					: {}),
+				run: () => {
+					const payload = readCurrent();
+					if (payload) getContext().onAddToChat?.(payload);
+				},
+			}),
+		);
+		disposables.push(
+			editor.addAction({
+				id: "pika.chat.addToNewChat",
+				label: "Add to New Chat",
+				contextMenuGroupId: "1_modification",
+				contextMenuOrder: 0.2,
+				run: () => {
+					const payload = readCurrent();
+					if (payload) getContext().onAddToNewChat?.(payload);
+				},
+			}),
+		);
+	}
+	return {
+		dispose() {
+			for (const d of disposables) d.dispose();
+		},
+	};
+}
+
+function FloatingSelectionChatBar({
+	pill,
+	onAddToChat,
+	onAddToNewChat,
+}: {
+	pill: FloatingSelectionPillState | null;
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
+}) {
+	if (!pill || !onAddToChat) return null;
+	return (
+		<div
+			role="toolbar"
+			aria-label="Selection actions"
+			data-editor-selection-bar=""
+			style={{ top: `${Math.round(pill.top)}px`, left: `${Math.round(pill.left)}px` }}
+			onMouseDown={(e) => e.preventDefault()}
+			className="surface-popover pointer-events-auto absolute z-20 flex h-[28px] items-center gap-0.5 rounded-[6px] px-1 text-[11px] select-none"
+		>
+			<button
+				type="button"
+				onClick={() => onAddToChat(pill.selection)}
+				data-editor-add-to-chat=""
+				className="inline-flex h-[22px] items-center gap-1.5 rounded-[4px] px-1.5 font-medium text-ink transition-colors hover:bg-hover outline-none focus-visible:outline-2 focus-visible:outline-accent"
+			>
+				<MessageSquarePlus size={12} {...CHAT_PILL_ICON} className="shrink-0 text-accent" />
+				<span>Add to Chat</span>
+				<span className="font-mono text-[11px] text-subtle">{IS_MAC ? "⌘L" : "Ctrl+L"}</span>
+			</button>
+			{onAddToNewChat && (
+				<>
+					<span className="h-3.5 w-px bg-[var(--ws-line,var(--color-line))]" aria-hidden="true" />
+					<button
+						type="button"
+						onClick={() => onAddToNewChat(pill.selection)}
+						data-editor-add-to-new-chat=""
+						className="inline-flex h-[22px] items-center gap-1 rounded-[4px] px-1.5 text-muted transition-colors hover:bg-hover hover:text-ink outline-none focus-visible:outline-2 focus-visible:outline-accent"
+					>
+						<Plus size={12} {...CHAT_PILL_ICON} className="shrink-0" />
+						<span>New Chat</span>
+					</button>
+				</>
+			)}
+		</div>
+	);
+}
+
 export interface CodeEditorProps {
 	/** The node, which scopes Monaco's models. */
 	scope: string;
@@ -361,6 +564,10 @@ export interface CodeEditorProps {
 	onClearReveal?: (key: string) => void;
 	/** Emits non-empty selections from Monaco (or `null` when cleared) for Composer Context Chips. */
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	/** Cursor-style explicit Add to Chat (selection or active file). */
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	/** Cursor-style Add to New Chat (starts a fresh companion draft with context attached). */
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
 	/** Diffs one column above the other. */
 	diffInline?: boolean;
 	/** The diff on screen's controls whenever Monaco computes it; null when it goes. */
@@ -378,19 +585,25 @@ export default function CodeEditor(props: CodeEditorProps) {
 		tab.kind === "diff" ? (
 			<DiffView
 				key="diff"
+				scope={scope}
 				tab={tab}
 				theme={theme}
 				inline={props.diffInline === true}
 				onDiff={props.onDiff}
 				onSelectionChange={props.onSelectionChange}
+				onAddToChat={props.onAddToChat}
+				onAddToNewChat={props.onAddToNewChat}
 			/>
 		) : tab.kind === "lsp-target" ? (
 			<LspTargetEditorView
 				key={`lsp-target:${scope}\0${tab.key}`}
+				scope={scope}
 				tab={tab}
 				theme={theme}
 				onClearReveal={props.onClearReveal}
 				onSelectionChange={props.onSelectionChange}
+				onAddToChat={props.onAddToChat}
+				onAddToNewChat={props.onAddToNewChat}
 			/>
 		) : tab.body.kind !== "text" ? null : tab.compare && tab.disk && tab.disk.kind !== "deleted" && tab.disk.text !== undefined ? (
 			<CompareView key={`compare:${scope}\0${tab.key}`} {...props} tab={tab} disk={tab.disk.text} />
@@ -446,6 +659,7 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 	const current = useRef<ModelEntry | undefined>(undefined);
 	const handlers = useHandlers(props);
 	const initialTheme = useRef(theme);
+	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
 	const text = tab.body.kind === "text" ? tab.body.text : "";
 
 	useEffect(() => {
@@ -455,6 +669,12 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			const active = current.current;
 			if (active && active.scope === handlers.current.scope) handlers.current.onSave(active.key);
 		});
+		const chatActions = attachEditorChatActions(editor, () => ({
+			model: current.current?.model,
+			path: handlers.current.tab.path,
+			onAddToChat: handlers.current.onAddToChat,
+			onAddToNewChat: handlers.current.onAddToNewChat,
+		}));
 		const changes = editor.onDidChangeModelContent(() => {
 			const active = current.current;
 			if (!active || active.reloading || active.scope !== handlers.current.scope) return;
@@ -463,18 +683,62 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			active.text = next;
 			handlers.current.onChange(active.key, active.text);
 		});
+		const publishStatus = (active: ModelEntry | undefined) => {
+			if (!active || active.scope !== handlers.current.scope) return;
+			const currentTab = handlers.current.tab;
+			const hasBom = currentTab.kind === "file" && currentTab.body.kind === "text" ? currentTab.body.hasLeadingBom : false;
+			setActiveEditorStatus(
+				readEditorStatus(editor, active.model, {
+					nodeId: active.scope,
+					tabKey: active.key,
+					path: currentTab.path,
+					hasLeadingBom: hasBom,
+				}),
+			);
+		};
+		const refreshSelectionPill = () => {
+			const active = current.current;
+			if (!active || active.scope !== handlers.current.scope || !handlers.current.onAddToChat) {
+				setSelectionPill(null);
+				return;
+			}
+			setSelectionPill(computeSelectionPill(editor, active.model, host.current, handlers.current.tab.path));
+		};
 		const selection =
 			typeof editor.onDidChangeCursorSelection === "function"
 				? editor.onDidChangeCursorSelection(() => {
 						const active = current.current;
 						if (!active || active.scope !== handlers.current.scope) return;
+						publishStatus(active);
 						handlers.current.onSelectionChange?.(readEditorSelection(editor, active.model, handlers.current.tab.path));
+						refreshSelectionPill();
 					})
+				: undefined;
+		const scrollSub =
+			typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
+		const modelSwapSub =
+			typeof editor.onDidChangeModel === "function" ? editor.onDidChangeModel(() => setSelectionPill(null)) : undefined;
+		const focusSub =
+			typeof editor.onDidFocusEditorText === "function"
+				? editor.onDidFocusEditorText(() => publishStatus(current.current))
+				: undefined;
+		const optionsSub =
+			typeof editor.onDidChangeModelOptions === "function"
+				? editor.onDidChangeModelOptions(() => publishStatus(current.current))
 				: undefined;
 		return () => {
 			const active = current.current;
-			if (active) active.view = editor.saveViewState();
+			if (active) {
+				active.view = editor.saveViewState();
+				clearActiveEditorStatus(active.key);
+			}
+			setSelectionPill(null);
+			optionsSub?.dispose();
+			focusSub?.dispose();
+			modelSwapSub?.dispose();
+			scrollSub?.dispose();
 			selection?.dispose();
+			chatActions.dispose();
 			changes.dispose();
 			editor.setModel(null);
 			if (active) {
@@ -519,6 +783,15 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 			if (entry.view) editor.restoreViewState(entry.view);
 		}
 		const diskHash = tab.body.kind === "text" ? tab.body.stat.hash : undefined;
+		const hasBom = tab.body.kind === "text" ? tab.body.hasLeadingBom : false;
+		setActiveEditorStatus(
+			readEditorStatus(editor, entry.model, {
+				nodeId: scope,
+				tabKey: entry.key,
+				path: tab.path,
+				hasLeadingBom: hasBom,
+			}),
+		);
 		void bridge.syncFileModel(scope, tab.path, entry.model, {
 			modelIncarnation: entry.modelIncarnation,
 			visible: true,
@@ -538,7 +811,16 @@ function CodeView(props: CodeEditorProps & { tab: FileTab }) {
 		handlers.current.onClearReveal?.(handlers.current.tab.key);
 	}, [handlers, reveal]);
 
-	return <div ref={host} className="min-h-0 flex-1" data-code-editor={tab.path} />;
+	return (
+		<div className="relative flex min-h-0 flex-1 flex-col">
+			<div ref={host} className="min-h-0 flex-1" data-code-editor={tab.path} />
+			<FloatingSelectionChatBar
+				pill={selectionPill}
+				{...(props.onAddToChat ? { onAddToChat: props.onAddToChat } : {})}
+				{...(props.onAddToNewChat ? { onAddToNewChat: props.onAddToNewChat } : {})}
+			/>
+		</div>
+	);
 }
 
 /** The node's content on the left, read-only (excluded from LSP), against the shared editable buffer on the right. */
@@ -565,6 +847,22 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 		diff.setModel({ original, modified: buffer.model });
 		const modified = diff.getModifiedEditor();
 		modified.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => handlers.current.onSave(buffer.key));
+		const publishStatus = () => {
+			const cur = latest.current.tab;
+			const hasLeadingBom = cur.body.kind === "text" && cur.body.hasLeadingBom === true;
+			const status = readEditorStatus(modified, buffer.model, {
+				nodeId: scope,
+				tabKey: cur.key,
+				path: cur.path,
+				hasLeadingBom,
+			});
+			if (status) setActiveEditorStatus(status);
+		};
+		const statusCursor =
+			typeof modified.onDidChangeCursorSelection === "function" ? modified.onDidChangeCursorSelection(publishStatus) : undefined;
+		const statusFocus = typeof modified.onDidFocusEditorText === "function" ? modified.onDidFocusEditorText(publishStatus) : undefined;
+		const statusModelOpts =
+			typeof buffer.model.onDidChangeOptions === "function" ? buffer.model.onDidChangeOptions(publishStatus) : undefined;
 		const changes = buffer.model.onDidChangeContent(() => {
 			if (buffer.reloading) return;
 			const next = buffer.model.getValue();
@@ -572,8 +870,13 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
 			buffer.text = next;
 			handlers.current.onChange(buffer.key, buffer.text);
 		});
+		publishStatus();
 		modified.focus();
 		return () => {
+			statusCursor?.dispose();
+			statusFocus?.dispose();
+			statusModelOpts?.dispose();
+			clearActiveEditorStatus(buffer.key);
 			changes.dispose();
 			diff.setModel(null);
 			diff.dispose();
@@ -595,17 +898,23 @@ function CompareView(props: CodeEditorProps & { tab: FileTab; disk: string }) {
  * it follows the tab's text as the store refreshes it. Side by side stays side by side however narrow the panel.
  */
 function DiffView({
+	scope,
 	tab,
 	theme,
 	inline,
 	onDiff,
 	onSelectionChange,
+	onAddToChat,
+	onAddToNewChat,
 }: {
+	scope: string;
 	tab: DiffTab;
 	theme: Theme;
 	inline: boolean;
 	onDiff?: (control: DiffControl | null) => void;
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
 	const diffRef = useRef<{
@@ -615,10 +924,15 @@ function DiffView({
 	} | null>(null);
 	const initialTheme = useRef(theme);
 	const initialInline = useRef(inline);
+	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
 	const report = useRef(onDiff);
 	report.current = onDiff;
 	const reportSelection = useRef(onSelectionChange);
 	reportSelection.current = onSelectionChange;
+	const addToChatRef = useRef(onAddToChat);
+	addToChatRef.current = onAddToChat;
+	const addToNewChatRef = useRef(onAddToNewChat);
+	addToNewChatRef.current = onAddToNewChat;
 
 	useEffect(() => {
 		const id = language(tab.path);
@@ -649,14 +963,60 @@ function DiffView({
 			}
 			report.current?.({ go, changes });
 		});
+		const publishStatus = () => {
+			const status = readEditorStatus(modifiedEditor, modified, {
+				nodeId: scope,
+				tabKey: tab.key,
+				path: tab.path,
+				readOnly: true,
+			});
+			if (status) setActiveEditorStatus(status);
+		};
+		const chatActions = attachEditorChatActions(modifiedEditor, () => ({
+			model: modified,
+			path: tab.path,
+			onAddToChat: addToChatRef.current,
+			onAddToNewChat: addToNewChatRef.current,
+		}));
+		const refreshSelectionPill = () => {
+			if (!addToChatRef.current) {
+				setSelectionPill(null);
+				return;
+			}
+			const modDom = typeof modifiedEditor.getDomNode === "function" ? modifiedEditor.getDomNode() : null;
+			const pill = computeSelectionPill(modifiedEditor, modified, modDom ?? host.current, tab.path);
+			if (!pill) {
+				setSelectionPill(null);
+				return;
+			}
+			const hostRect = host.current?.getBoundingClientRect();
+			const modRect = modDom?.getBoundingClientRect();
+			const dx = hostRect && modRect ? modRect.left - hostRect.left : 0;
+			const dy = hostRect && modRect ? modRect.top - hostRect.top : 0;
+			setSelectionPill({ ...pill, top: pill.top + dy, left: pill.left + dx });
+		};
 		const selection =
 			typeof modifiedEditor.onDidChangeCursorSelection === "function"
 				? modifiedEditor.onDidChangeCursorSelection(() => {
 						reportSelection.current?.(readEditorSelection(modifiedEditor, modified, tab.path));
+						publishStatus();
+						refreshSelectionPill();
 					})
 				: undefined;
+		const scrollSub =
+			typeof modifiedEditor.onDidScrollChange === "function" ? modifiedEditor.onDidScrollChange(refreshSelectionPill) : undefined;
+		const statusFocus =
+			typeof modifiedEditor.onDidFocusEditorText === "function" ? modifiedEditor.onDidFocusEditorText(publishStatus) : undefined;
+		const statusModelOpts = typeof modified.onDidChangeOptions === "function" ? modified.onDidChangeOptions(publishStatus) : undefined;
+		publishStatus();
 		return () => {
+			setSelectionPill(null);
+			scrollSub?.dispose();
 			selection?.dispose();
+			chatActions.dispose();
+			statusFocus?.dispose();
+			statusModelOpts?.dispose();
+			clearActiveEditorStatus(tab.key);
 			updates.dispose();
 			report.current?.(null);
 			diff.setModel(null);
@@ -665,7 +1025,7 @@ function DiffView({
 			modified.dispose();
 			diffRef.current = null;
 		};
-	}, [tab.path]);
+	}, [scope, tab.key, tab.path]);
 
 	useEffect(() => {
 		diffRef.current?.diff.updateOptions({ renderSideBySide: !inline });
@@ -678,7 +1038,16 @@ function DiffView({
 		if (view.modified.getValue() !== tab.modified) view.modified.setValue(tab.modified);
 	}, [tab.original, tab.modified, tab.path]);
 
-	return <div ref={host} className="min-h-0 flex-1" data-diff-editor={tab.path} />;
+	return (
+		<div className="relative flex min-h-0 flex-1 flex-col">
+			<div ref={host} className="min-h-0 flex-1" data-diff-editor={tab.path} />
+			<FloatingSelectionChatBar
+				pill={selectionPill}
+				{...(onAddToChat ? { onAddToChat } : {})}
+				{...(onAddToNewChat ? { onAddToNewChat } : {})}
+			/>
+		</div>
+	);
 }
 
 /**
@@ -687,26 +1056,37 @@ function DiffView({
  * `lineNumbers: (n) => String(startLine + n - 1)`.
  */
 function LspTargetEditorView({
+	scope,
 	tab,
 	theme,
 	onClearReveal,
 	onSelectionChange,
+	onAddToChat,
+	onAddToNewChat,
 }: {
+	scope: string;
 	tab: LspTargetTab;
 	theme: Theme;
 	onClearReveal?: (key: string) => void;
 	onSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
 }) {
 	const host = useRef<HTMLDivElement>(null);
 	const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
 	const modelRef = useRef<monaco.editor.ITextModel | null>(null);
 	const initialTheme = useRef(theme);
+	const [selectionPill, setSelectionPill] = useState<FloatingSelectionPillState | null>(null);
 	const startLineRef = useRef(tab.startLine);
 	startLineRef.current = tab.startLine;
 	const clearRevealRef = useRef(onClearReveal);
 	clearRevealRef.current = onClearReveal;
 	const reportSelection = useRef(onSelectionChange);
 	reportSelection.current = onSelectionChange;
+	const addToChatRef = useRef(onAddToChat);
+	addToChatRef.current = onAddToChat;
+	const addToNewChatRef = useRef(onAddToNewChat);
+	addToNewChatRef.current = onAddToNewChat;
 
 	useEffect(() => {
 		const model = monaco.editor.createModel("", language(tab.path));
@@ -719,9 +1099,37 @@ function LspTargetEditorView({
 			lineNumbers: (n) => String(startLineRef.current + n - 1),
 		});
 		editorRef.current = editor;
+		const chatActions = attachEditorChatActions(editor, () => ({
+			model,
+			path: tab.path,
+			lineOffset: startLineRef.current - 1,
+			onAddToChat: addToChatRef.current,
+			onAddToNewChat: addToNewChatRef.current,
+		}));
+		const publishStatus = () => {
+			setActiveEditorStatus(
+				readEditorStatus(editor, model, {
+					nodeId: scope,
+					tabKey: tab.key,
+					path: tab.path,
+					lineOffset: startLineRef.current - 1,
+					readOnly: true,
+				}),
+			);
+		};
+		const refreshSelectionPill = () => {
+			if (!addToChatRef.current) {
+				setSelectionPill(null);
+				return;
+			}
+			setSelectionPill(computeSelectionPill(editor, model, host.current, tab.path, startLineRef.current - 1));
+		};
+		publishStatus();
 		const selection =
 			typeof editor.onDidChangeCursorSelection === "function"
 				? editor.onDidChangeCursorSelection(() => {
+						publishStatus();
+						refreshSelectionPill();
 						const raw = readEditorSelection(editor, model, tab.path);
 						if (!raw) {
 							reportSelection.current?.(null);
@@ -735,15 +1143,24 @@ function LspTargetEditorView({
 						});
 					})
 				: undefined;
+		const scrollSub =
+			typeof editor.onDidScrollChange === "function" ? editor.onDidScrollChange(refreshSelectionPill) : undefined;
+		const focusSub =
+			typeof editor.onDidFocusEditorText === "function" ? editor.onDidFocusEditorText(() => publishStatus()) : undefined;
 		return () => {
+			setSelectionPill(null);
+			clearActiveEditorStatus(tab.key);
+			focusSub?.dispose();
+			scrollSub?.dispose();
 			selection?.dispose();
+			chatActions.dispose();
 			editor.setModel(null);
 			editor.dispose();
 			model.dispose();
 			editorRef.current = null;
 			modelRef.current = null;
 		};
-	}, [tab.path]);
+	}, [scope, tab.key, tab.path]);
 
 	useEffect(() => {
 		const model = modelRef.current;
@@ -767,5 +1184,14 @@ function LspTargetEditorView({
 		clearRevealRef.current?.(tab.key);
 	}, [reveal, tab.key]);
 
-	return <div ref={host} className="min-h-0 flex-1" data-lsp-target-editor={tab.path} />;
+	return (
+		<div className="relative flex min-h-0 flex-1 flex-col">
+			<div ref={host} className="min-h-0 flex-1" data-lsp-target-editor={tab.path} />
+			<FloatingSelectionChatBar
+				pill={selectionPill}
+				{...(onAddToChat ? { onAddToChat } : {})}
+				{...(onAddToNewChat ? { onAddToNewChat } : {})}
+			/>
+		</div>
+	);
 }

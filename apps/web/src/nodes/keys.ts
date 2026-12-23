@@ -41,6 +41,9 @@ export type ActionId =
 	| "focus.files"
 	| "focus.editor"
 	| "files.toggle"
+	| "search.files"
+	| "search.replace"
+	| "chat.addSelection"
 	| "diff.next"
 	| "diff.previous"
 	| "rail.filter"
@@ -75,6 +78,9 @@ export const ACTIONS: readonly ActionSpec[] = [
 	{ id: "quickOpen", label: "Quick search (threads, conversations, files)", group: "General", mac: ["Cmd+K", "Cmd+P"], other: ["Ctrl+Shift+K", "Ctrl+Shift+P"], terminal: true, text: true },
 	{ id: "sidebar.left", label: "Show or hide the agent list", group: "General", mac: ["Cmd+Shift+\\"], other: ["Ctrl+Shift+Alt+B"], terminal: true, text: true },
 	{ id: "files.toggle", label: "Show or hide the explorer and changes", group: "General", mac: ["Cmd+\\"], other: ["Ctrl+Shift+\\"], terminal: true, text: true },
+	{ id: "search.files", label: "Search in files", group: "Files", mac: ["Cmd+Shift+F"], other: ["Ctrl+Shift+S"], terminal: true, text: true },
+	{ id: "search.replace", label: "Replace in files", group: "Files", mac: ["Cmd+Shift+H"], other: ["Ctrl+Shift+H"], terminal: true, text: true },
+	{ id: "chat.addSelection", label: "Add selected code or file to chat", group: "Files", mac: ["Cmd+Alt+L"], other: ["Ctrl+Shift+A"], terminal: true, text: true },
 	// Workspace v2 Major Modes and Minor Mode overlays:
 	// - Cmd+1..5 / Ctrl+1..5 are browser tab keys (RESERVED), Cmd+Alt+1..3 / Ctrl+Shift+1..3 focus panes,
 	//   Cmd+Ctrl+1..9 / Ctrl+Shift+Alt+1..9 jump tabs, and Cmd+Shift+3..5 are macOS screenshot chords.

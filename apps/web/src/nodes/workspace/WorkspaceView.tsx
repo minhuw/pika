@@ -47,6 +47,7 @@ import { LspStatusPill } from "./LspStatusPill";
 import type { MajorMode } from "./majorMode";
 import type { HarnessModelProvider } from "./modelPreferences";
 import type { ReviewComment } from "./reviewComments";
+import type { CodeContextSelection, SurfaceContextChip } from "./surfaceContext";
 import { dropZone, TAB_STRIP_HEIGHT, zonePreview, type Box, type DropZone } from "./drop-zone";
 import { clampRatio, type GroupTree, type Side, type TreePath } from "./layout-tree";
 import { activeTab, groupOf, tabTerminals, type AgentTab, type DraftTab, type Group, type TerminalTab, type Workspace, type WorkspaceTab } from "./model";
@@ -147,6 +148,12 @@ export interface WorkspaceViewProps {
 	diffInline: boolean;
 	onDiffInline: (inline: boolean) => void;
 	onEditorSelectionChange?: (selection: CodeEditorSelection | null) => void;
+	onAddToChat?: (selection: CodeContextSelection) => void;
+	onAddToNewChat?: (selection: CodeContextSelection) => void;
+	surfaceChips?: readonly SurfaceContextChip[];
+	onDismissSurfaceChip?: (id: string) => void;
+	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	reviewComments?: readonly ReviewComment[];
 	onAddReviewComment?: (comment: ReviewComment) => void;
 	onRemoveReviewComment?: (id: string) => void;
@@ -275,7 +282,12 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 		const tab = ws.tabs[at.tabId];
 		if (!tab) return;
 		const terminal = tab.kind === "terminal" ? terminalMenuOf(tab, props, onStartRename) : undefined;
-		tabMenu.open({ anchor: { x: at.x, y: at.y }, items: tabMenuItems(ws, at.tabId, actions, terminal), label: "Tab", attrs: { "data-tab-menu": at.tabId } });
+		tabMenu.open({
+			anchor: { x: at.x, y: at.y },
+			items: tabMenuItems(ws, at.tabId, actions, terminal, props.onAddToChat),
+			label: "Tab",
+			attrs: { "data-tab-menu": at.tabId },
+		});
 	};
 
 	const locate = (point: { x: number; y: number }, tabId: string): DragTarget | undefined => {
@@ -620,6 +632,8 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 			projectTerminals: view.projectTerminals, onSelectTerminal: view.onSelectTerminal,
 			onNewProjectTerminal: view.onNewProjectTerminal, onKillTerminal: view.onKillTerminal,
 			onRestartTerminal: view.onRestartTerminal,
+			surfaceChips: view.surfaceChips, onDismissSurfaceChip: view.onDismissSurfaceChip,
+			onConsumeSurfaceChips: view.onConsumeSurfaceChips, onSelectSurfaceChip: view.onSelectSurfaceChip,
 		}),
 	};
 
@@ -671,7 +685,13 @@ function TabBody({ tab, groupId, view }: { tab: WorkspaceTab; groupId: string; v
 			sourceGroupId={groupId}
 			tab={editorTab}
 			onEdit={() => actions.promote(tab.id)}
-			{...opt({ onSelectionChange: view.onEditorSelectionChange, onAddReviewComment: view.onAddReviewComment, onRefreshChanges: view.onRefreshChanges })}
+			{...opt({
+				onSelectionChange: view.onEditorSelectionChange,
+				onAddToChat: view.onAddToChat,
+				onAddToNewChat: view.onAddToNewChat,
+				onAddReviewComment: view.onAddReviewComment,
+				onRefreshChanges: view.onRefreshChanges,
+			})}
 		/>,
 		true,
 	);
@@ -715,7 +735,7 @@ function TabStrip({ group, view, focused, onMenu, rename }: { group: Group; view
 					return tab ? <TabItem key={id} tab={tab} active={group.activeTabId === id} view={view} onKeyDown={keyDown} onMenu={onMenu} rename={rename} /> : null;
 				})}
 			</div>
-			{active?.kind === "file" && view.nodeView && (
+			{active?.kind === "file" && view.nodeView && view.majorMode !== "code" && (
 				<div className="flex shrink-0 items-center px-1.5">
 					<LspStatusPill
 						nodeId={view.node}
@@ -962,11 +982,21 @@ const withShortcut = (action: ActionId): { shortcut?: string } => {
 	return keys ? { shortcut: keys } : {};
 };
 
-export function tabMenuItems(ws: Workspace, tabId: string, actions: WorkspaceActions, terminal?: TerminalMenu): MenuEntry[] {
+export function tabMenuItems(
+	ws: Workspace,
+	tabId: string,
+	actions: WorkspaceActions,
+	terminal?: TerminalMenu,
+	onAddToChat?: (selection: CodeContextSelection) => void,
+): MenuEntry[] {
 	const tab = ws.tabs[tabId]!;
 	const group = groupOf(ws, tab.id)!;
 	const alone = group.tabOrder.length === 1;
 	const others = group.tabOrder.some((id) => id !== tab.id && !ws.tabs[id]?.pinned);
+	const codeChat: MenuEntry[] =
+		onAddToChat && (tab.kind === "file" || tab.kind === "diff" || tab.kind === "lsp-target")
+			? [{ id: "add-to-chat", label: "Add to Chat", run: () => onAddToChat({ path: tab.path }) }, "separator"]
+			: [];
 	const own: MenuEntry[] = terminal
 		? [
 				...(terminal.rename ? [{ id: "rename", label: "Rename…", icon: "pencil" as const, run: () => terminal.rename!() }] : []),
@@ -977,7 +1007,7 @@ export function tabMenuItems(ws: Workspace, tabId: string, actions: WorkspaceAct
 				{ id: "split-pane-down", label: "Split Terminal Down", icon: "split-down", run: () => actions.splitPane(tab.id, "column"), ...withShortcut("split.down") },
 				"separator",
 			]
-		: [];
+		: codeChat;
 	const kill: MenuEntry[] = terminal
 		? [
 				"separator",

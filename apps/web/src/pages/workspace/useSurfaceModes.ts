@@ -10,7 +10,12 @@ import type { BrowserConsoleError, BrowserPageItem, BrowserPinnedElement } from 
 import type { DesktopSidebarDisplay, DesktopSidebarSnapshot } from "../../nodes/workspace/DesktopModeSidebar";
 import type { MajorMode } from "../../nodes/workspace/majorMode";
 import type { ReviewComment } from "../../nodes/workspace/reviewComments";
-import type { SurfaceContextChip } from "../../nodes/workspace/surfaceContext";
+import {
+	buildCodeSelectionChip,
+	type CodeContextSelection,
+	focusActiveChatComposer,
+	type SurfaceContextChip,
+} from "../../nodes/workspace/surfaceContext";
 import type { AgentThreadActions } from "../../nodes/workspace/WorkspaceView";
 import type { WorkspaceShellStore } from "./store";
 
@@ -59,6 +64,7 @@ function capInsertionOrderMap(map: Map<string, string>, maxSize: number): void {
 }
 
 const PINNED_KINDS_BY_MODE: Partial<Record<MajorMode, ReadonlySet<SurfaceContextChip["kind"]>>> = {
+	agent: new Set(["code-selection", "writing-range", "compile-error", "browser-pin", "desktop-frame"]),
 	code: new Set(["code-selection", "writing-range", "compile-error"]),
 	writing: new Set(["code-selection", "writing-range", "compile-error"]),
 	browser: new Set(["browser-pin", "compile-error"]),
@@ -261,10 +267,24 @@ export function useSurfaceModes(params: {
 				const next = [...prev.filter((item) => item.id !== chip.id), chip];
 				return next.length > MAX_PINNED_SURFACE_CHIPS ? next.slice(next.length - MAX_PINNED_SURFACE_CHIPS) : next;
 			});
-			if (!companionOpen) shell.setLayout({ companionOpen: true });
+			if (majorMode !== "agent" && !companionOpen) shell.setLayout({ companionOpen: true });
 		},
-		[companionOpen, shell],
+		[companionOpen, majorMode, shell],
 	);
+
+	const addCodeSelectionToChat = useCallback(
+		(selection: CodeContextSelection) => {
+			pinSurfaceChip(buildCodeSelectionChip(selection));
+			focusActiveChatComposer();
+		},
+		[pinSurfaceChip],
+	);
+
+	const consumeSurfaceChips = useCallback((consumed: readonly SurfaceContextChip[]) => {
+		if (consumed.length === 0) return;
+		const consumedIds = new Set(consumed.map((c) => c.id));
+		setPinnedSurfaceChips((prev) => prev.filter((chip) => !consumedIds.has(chip.id)));
+	}, []);
 
 	const handleBrowserInspectPin = useCallback(
 		(payload: BrowserInspectPinPayload) => {
@@ -429,20 +449,29 @@ export function useSurfaceModes(params: {
 		const kinds = PINNED_KINDS_BY_MODE[majorMode];
 		if (!kinds) return chips;
 		if ((majorMode === "code" || majorMode === "writing") && codeSelection) {
-			const label =
-				codeSelection.endLine > codeSelection.startLine
-					? `${baseName(codeSelection.path)}:L${codeSelection.startLine}-${codeSelection.endLine}`
-					: `${baseName(codeSelection.path)}:L${codeSelection.startLine}`;
-			chips.push({
-				id: "code-selection",
-				kind: "code-selection",
-				label,
-				file: codeSelection.path,
-				startLine: codeSelection.startLine,
-				endLine: codeSelection.endLine,
-				snippet: codeSelection.snippet,
-				dismissible: true,
-			});
+			const alreadyPinned = pinnedSurfaceChips.some(
+				(chip) =>
+					chip.kind === "code-selection" &&
+					chip.file === codeSelection.path &&
+					chip.startLine === codeSelection.startLine &&
+					chip.endLine === codeSelection.endLine,
+			);
+			if (!alreadyPinned) {
+				const label =
+					codeSelection.endLine > codeSelection.startLine
+						? `${baseName(codeSelection.path)}:L${codeSelection.startLine}-${codeSelection.endLine}`
+						: `${baseName(codeSelection.path)}:L${codeSelection.startLine}`;
+				chips.push({
+					id: "code-selection",
+					kind: "code-selection",
+					label,
+					file: codeSelection.path,
+					startLine: codeSelection.startLine,
+					endLine: codeSelection.endLine,
+					snippet: codeSelection.snippet,
+					dismissible: true,
+				});
+			}
 		} else if (majorMode === "browser") {
 			const url = browserLiveState.url.trim();
 			const autoId = url ? `browser-url:${url}` : "";
@@ -547,6 +576,8 @@ export function useSurfaceModes(params: {
 		activeDesktopDisplay,
 		activeSurfaceChips,
 		pinSurfaceChip,
+		addCodeSelectionToChat,
+		consumeSurfaceChips,
 		dismissSurfaceChip,
 		modeActivity,
 	};

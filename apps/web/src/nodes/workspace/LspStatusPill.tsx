@@ -1,6 +1,6 @@
 /**
  * Compact `11px` LSP Instrument Status Pill + `.surface-popover` menu (`RFC-011` §4.3.2 #3, `docs/specs/DESIGN_SYSTEM.md`).
- * Mounted in `WorkspaceTopBar` (`studioActions`) for single-group Code Mode and `WorkspaceView` `TabStrip` for multi-group splits.
+ * Mounted in `CodeStatusBar` for Code Mode and `WorkspaceView` `TabStrip` for non-code splits.
  * Zero `monaco-editor` imports; reads live status via `lsp-bridge-handle` + `NodeLspClient`.
  */
 import { AlertCircle, CheckCircle2, Download, Loader2, RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
@@ -32,6 +32,17 @@ interface PillPresentation {
 	spinning?: boolean;
 }
 
+function isMissingState(state: string): boolean {
+	return state === "missing" || state === "not_installed";
+}
+
+function canInstallStatus(status: LspTabStatusSummary): boolean {
+	if (!isMissingState(status.state) || !status.serverId) return false;
+	if (status.installAvailable === true) return true;
+	if (status.installAvailable === false) return false;
+	return status.provisioningSupported === true && status.catalogEntry?.installSupported !== false;
+}
+
 function describeStatus(status: LspTabStatusSummary): PillPresentation {
 	const short = shortServerCode(status.serverId);
 	if (status.tooLarge || status.state === "too_large") {
@@ -41,9 +52,9 @@ function describeStatus(status: LspTabStatusSummary): PillPresentation {
 		const pct = status.progressPercent !== undefined ? ` ${Math.round(status.progressPercent)}%` : "…";
 		return { label: `${short} · Installing${pct}`, tone: "accent", spinning: true };
 	}
-	if (status.state === "not_installed") {
+	if (isMissingState(status.state)) {
 		return {
-			label: status.provisioningSupported === false ? `${short} · Missing` : `${short} · Install`,
+			label: canInstallStatus(status) ? `${short} · Install` : `${short} · Missing`,
 			tone: "warn",
 		};
 	}
@@ -89,16 +100,39 @@ const TONE_CLASS: Record<PillTone, string> = {
 	danger: "bg-red-soft text-red hover:opacity-90",
 };
 
+const STATUS_BAR_TONE_CLASS: Record<PillTone, string> = {
+	neutral: "text-muted hover:bg-hover hover:text-ink",
+	ok: "text-muted hover:bg-hover hover:text-ink",
+	accent: "text-blue hover:bg-hover",
+	warn: "text-yellow hover:bg-hover",
+	danger: "text-red hover:bg-hover",
+};
+
 export interface LspStatusPillProps {
 	nodeId: string;
 	nodeView: NodeView | undefined;
 	filePath?: string;
 	client?: NodesClient | null;
 	clientRole?: ClientRole;
+	variant?: "pill" | "status-bar";
+	popoverSide?: "top" | "bottom";
+	popoverAlign?: "start" | "end";
+	hideDiagnosticsCount?: boolean;
 	className?: string;
 }
 
-export function LspStatusPill({ nodeId, nodeView, filePath, client, clientRole, className }: LspStatusPillProps) {
+export function LspStatusPill({
+	nodeId,
+	nodeView,
+	filePath,
+	client,
+	clientRole,
+	variant = "pill",
+	popoverSide = "bottom",
+	popoverAlign = "end",
+	hideDiagnosticsCount = false,
+	className,
+}: LspStatusPillProps) {
 	const [open, setOpen] = useState(false);
 	const [busyAction, setBusyAction] = useState<string | null>(null);
 	const [actionError, setActionError] = useState<string | null>(null);
@@ -128,13 +162,14 @@ export function LspStatusPill({ nodeId, nodeView, filePath, client, clientRole, 
 
 	const pill = describeStatus(status);
 	const isAdmin = clientRole === "admin";
-	const canInstall = status.state === "not_installed" && status.provisioningSupported !== false && Boolean(status.serverId);
+	const missing = isMissingState(status.state);
+	const canInstall = canInstallStatus(status);
 	const canTrust = status.state === "untrusted" && Boolean(status.projectRoot) && Boolean(status.serverId);
 	const canClaim = status.state === "ready" && !status.inSync;
 	const canRecheck = status.diagnosticsStale && status.inSync;
 	const canReopen = status.state === "stopped" || status.state === "crashed" || status.state === "memory_pressured";
 	const canFixWithAgent = status.errorCount > 0 || status.warningCount > 0;
-	const canRestart = Boolean(status.serverId) && Boolean(status.projectRoot) && status.state !== "not_installed" && status.state !== "installing";
+	const canRestart = Boolean(status.serverId) && Boolean(status.projectRoot) && !missing && status.state !== "installing";
 
 	return (
 		<Popover open={open} onOpenChange={setOpen}>
@@ -148,8 +183,10 @@ export function LspStatusPill({ nodeId, nodeView, filePath, client, clientRole, 
 				data-lsp-status-pill=""
 				data-lsp-state={status.state}
 				className={cx(
-					"inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent",
-					TONE_CLASS[pill.tone],
+					variant === "status-bar"
+						? "inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11px] font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent"
+						: "inline-flex h-[24px] shrink-0 items-center gap-1.5 rounded-[6px] px-2 text-[11px] font-medium transition-colors outline-none focus-visible:outline-2 focus-visible:outline-accent",
+					variant === "status-bar" ? STATUS_BAR_TONE_CLASS[pill.tone] : TONE_CLASS[pill.tone],
 					className,
 				)}
 			>
@@ -163,12 +200,12 @@ export function LspStatusPill({ nodeId, nodeView, filePath, client, clientRole, 
 					<ShieldAlert size={11} {...ICON} className="shrink-0" />
 				) : null}
 				<span className="tnum whitespace-nowrap">{pill.label}</span>
-				{status.errorCount > 0 && (
+				{!hideDiagnosticsCount && status.errorCount > 0 && (
 					<span className="tnum font-semibold text-red" data-lsp-errors={status.errorCount}>
 						{status.errorCount}E
 					</span>
 				)}
-				{status.warningCount > 0 && (
+				{!hideDiagnosticsCount && status.warningCount > 0 && (
 					<span className="tnum text-yellow" data-lsp-warnings={status.warningCount}>
 						{status.warningCount}W
 					</span>
@@ -177,8 +214,8 @@ export function LspStatusPill({ nodeId, nodeView, filePath, client, clientRole, 
 
 			<PopoverContent
 				anchor={triggerRef}
-				side="bottom"
-				align="end"
+				side={popoverSide}
+				align={popoverAlign}
 				sideOffset={6}
 				className="surface-popover w-[264px] p-2.5 text-[12px]"
 				data-lsp-status-popover=""

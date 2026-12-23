@@ -350,6 +350,8 @@ export interface ComposerDockProps {
 	mutationMeta?: AgentMutationMeta;
 	surfaceChips?: readonly SurfaceContextChip[];
 	onDismissSurfaceChip?: (id: string) => void;
+	onConsumeSurfaceChips?: (chips: readonly SurfaceContextChip[]) => void;
+	onSelectSurfaceChip?: (chip: SurfaceContextChip) => void;
 	filePaths?: readonly string[];
 	recentFilePaths?: readonly string[];
 	filePathsLoading?: boolean;
@@ -419,6 +421,8 @@ export const ComposerDock = memo(function ComposerDock({
 	mutationMeta,
 	surfaceChips,
 	onDismissSurfaceChip,
+	onConsumeSurfaceChips,
+	onSelectSurfaceChip,
 	filePaths = [],
 	recentFilePaths,
 	filePathsLoading = false,
@@ -881,6 +885,7 @@ export const ComposerDock = memo(function ComposerDock({
 			}
 			if (controlledValue !== undefined) onValueChange?.("");
 			if (controlledImages !== undefined) onImagesChange?.([]);
+			if (activeChips.length > 0) onConsumeSurfaceChips?.(activeChips);
 		} catch {
 			lastSubmittedRef.current = null;
 			if (controlledValue === undefined) setLocalDraft((cur) => (cur === "" ? rawDraft : cur));
@@ -1178,15 +1183,34 @@ export const ComposerDock = memo(function ComposerDock({
 								? classifyImageContent({ mimeType: chip.image.mimeType, data: chip.image.data.replace(/^data:[^;,]+;base64,/i, "") })
 								: undefined;
 							const chipThumb = chipCheck?.kind === "allowed" ? chipCheck.src : undefined;
+							const canJump = Boolean(chip.file && onSelectSurfaceChip);
+							const chipTitle = chip.file
+								? `${chip.file}${chip.startLine ? `:${chip.startLine}${chip.endLine && chip.endLine > chip.startLine ? `-${chip.endLine}` : ""}` : ""}`
+								: cleanLabel;
 							return (
 								<span
 									key={chip.id}
 									data-surface-chip={chip.id}
 									data-surface-chip-kind={chip.kind}
-									className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-soft py-0.5 pr-1.5 pl-2.5 text-[11px] text-muted"
+									title={chipTitle}
+									className="inline-flex max-w-full items-center gap-1 rounded-full bg-soft py-0.5 pr-1.5 pl-2 text-[11px] text-muted"
 								>
-									{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
-									<span className="max-w-[220px] truncate text-ink">{cleanLabel}</span>
+									{canJump ? (
+										<button
+											type="button"
+											onClick={() => onSelectSurfaceChip?.(chip)}
+											data-open-surface-chip={chip.id}
+											className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-left text-ink transition-colors hover:text-accent outline-none"
+										>
+											{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
+											<span className="truncate">{cleanLabel}</span>
+										</button>
+									) : (
+										<span className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 text-ink">
+											{chipThumb ? <img src={chipThumb} alt="" className="size-3.5 shrink-0 rounded-full object-cover" /> : <SurfaceChipGlyph kind={chip.kind} />}
+											<span className="truncate">{cleanLabel}</span>
+										</span>
+									)}
 									{chip.dismissible !== false && onDismissSurfaceChip && (
 										<button
 											type="button"

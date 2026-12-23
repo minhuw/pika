@@ -92,7 +92,7 @@ export function useTerminalPaneActions(params: {
 	openDraftThread: (node: string, where?: string, options?: OpenAgentDraftOptions) => void;
 	openBrowserTab: (node: string, agentId: string) => void;
 	openDesktopTab: (node: string) => void;
-	openCodeSidebar: (sidebar: "files" | "changes", saveMode?: boolean) => void;
+	openCodeSidebar: (sidebar: "files" | "search" | "changes", saveMode?: boolean) => void;
 	archiveAgent: (node: string, agentId: string, archived: boolean) => Promise<void>;
 	cancelSpawningTab: (node: string, agentId: string) => void;
 	clearAgentUnread: (node: string, agentId: string) => void;

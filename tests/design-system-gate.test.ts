@@ -21,6 +21,8 @@ const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/hud/WaterfallPopover.tsx",
 	"apps/web/src/nodes/workspace/hud/ToolStatsPopover.tsx",
 	"apps/web/src/nodes/workspace/LspStatusPill.tsx",
+	"apps/web/src/nodes/workspace/CodeStatusBar.tsx",
+	"apps/web/src/nodes/workspace/SearchPanel.tsx",
 	"apps/web/src/nodes/workspace/LspReferenceDrawer.tsx",
 	"apps/web/src/nodes/workspace/LspTargetView.tsx",
 	"apps/web/src/components/settings/NodeLspSettingsPanel.tsx",

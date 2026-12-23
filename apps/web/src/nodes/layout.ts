@@ -16,8 +16,8 @@ export interface NodesLayout {
 	filesOpen: boolean;
 	/** Dotfiles in the tree. */
 	hidden: boolean;
-	/** What the right sidebar shows: the explorer's tree, or git's changes. */
-	sidebar: "files" | "changes";
+	/** What the code sidebar shows: the file explorer, workspace search, or git changes. */
+	sidebar: "files" | "search" | "changes";
 	/** Diffs one column above the other, rather than side by side. */
 	diffInline: boolean;
 	/** Whether the Agent-mode docked right Session Inspector rail is open. */
@@ -80,7 +80,8 @@ export function loadLayout(storage: Pick<Storage, "getItem"> | undefined = globa
 		const value = stored[name];
 		return typeof value === "boolean" ? value : LAYOUT_DEFAULTS[name];
 	};
-	const sidebar = stored.sidebar === "changes" || stored.sidebar === "files" ? stored.sidebar : LAYOUT_DEFAULTS.sidebar;
+	const sidebar =
+		stored.sidebar === "changes" || stored.sidebar === "files" || stored.sidebar === "search" ? stored.sidebar : LAYOUT_DEFAULTS.sidebar;
 	const majorMode = isMajorMode(stored.majorMode) ? stored.majorMode : LAYOUT_DEFAULTS.majorMode;
 	const domain = isShellDomain(stored.domain) ? stored.domain : LAYOUT_DEFAULTS.domain;
 	return {
