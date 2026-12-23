@@ -941,7 +941,7 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 		}
 	});
 
-	it("enforces candidate-before-same-hash validation, text='', 3-hop symlink invalidation, owner-departure disk revert, peer-scoped lsp.cancel, and live admin role downgrade", async () => {
+	it("enforces candidate-before-same-hash validation, text='', 3-hop symlink invalidation, owner-departure disk revert, peer-scoped lsp.cancel, and unregistered peer rejection", async () => {
 		const home = makeTempDir("pika-lsp-sync-home-");
 		const workspace = makeTempDir("pika-lsp-sync-ws-");
 		const mockBin = createMockLspScript(makeTempDir("pika-lsp-sync-bin-"));
@@ -978,15 +978,9 @@ describe("RFC-011 Step 1B: LspManager & Daemon Host-Mode Integration", () => {
 		const unregReply = await unregistered.sendRequestRaw(daemon, { type: "lsp.status" });
 		expect(unregReply.error?.code).toBe("unsupported");
 
-		// Member rejected on admin-only lsp.config_set
-		const memberCfg = await peerB.sendRequestRaw(daemon, { type: "lsp.config_set", idleMinutes: 5 });
-		expect(memberCfg.error?.code).toBe("forbidden");
-
-		// Live role downgrade fences admin RPCs
-		peerA.roleValue = "member";
-		const downgradedCfg = await peerA.sendRequestRaw(daemon, { type: "lsp.config_set", idleMinutes: 5 });
-		expect(downgradedCfg.error?.code).toBe("forbidden");
-		peerA.roleValue = "admin";
+		// Allowlisted peer (even with legacy role="member") can update LSP config under unified owner privileges
+		const peerBCfg = await peerB.sendRequestRaw(daemon, { type: "lsp.config_set", idleMinutes: 5 });
+		expect(peerBCfg.error).toBeUndefined();
 
 		// Raw-preserving config.lsp round-trip + lossless bigint string trustedRoots (NEVER ctimeMs!)
 		saveConfig(paths(home), {

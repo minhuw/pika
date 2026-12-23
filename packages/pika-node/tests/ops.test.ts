@@ -1375,20 +1375,20 @@ describe("diagnostics (RFC-006 §3.3)", () => {
 		expect(result.logs).toBeUndefined();
 	});
 
-	it("rejects member clients requesting includeLogs: true with forbidden", async () => {
+	it("returns redacted logs when includeLogs: true for any authenticated client", async () => {
 		const home = makeTempHome();
-		await expect(
-			collectDiagnostics(
-				{
-					paths: home,
-					startedAt: Date.now(),
-					checkoutPaths: () => [],
-					workers: () => [],
-					activeProcessesCount: () => 0,
-				},
-				{ role: "member", includeLogs: true },
-			),
-		).rejects.toMatchObject({ code: "forbidden" });
+		const res = await collectDiagnostics(
+			{
+				paths: home,
+				startedAt: Date.now(),
+				checkoutPaths: () => [],
+				workers: () => [],
+				activeProcessesCount: () => 0,
+			},
+			{ role: "member", includeLogs: true },
+		);
+		expect(res.logs).toBeDefined();
+		expect(res.logs!.byteLength).toBeLessThanOrEqual(64 * 1024);
 	});
 
 	it("scrubs secrets and strictly caps admin logs at <= 64 KiB and <= 100 lines", async () => {

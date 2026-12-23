@@ -132,11 +132,11 @@ async fn step4b_native_pre_body_stage1_to_3_beats_413_and_sanitizes_ws_upgrades(
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(json_body(&body)["error"], "bad_request");
 
-    // - `POST /api/v1/nodes/join-tickets` with `Bearer pko_` -> `403 forbidden`
+    // - `POST /api/v1/auth/sessions/revoke-all` with `Bearer pko_` -> `403 forbidden` (BEFORE `413` body limit)
     let (st, _, _) = send(
         &app,
         Method::POST,
-        "/api/v1/nodes/join-tickets",
+        "/api/v1/auth/sessions/revoke-all",
         &[("authorization", &pko_auth), ("content-type", "application/json")],
         oversized.clone(),
     )

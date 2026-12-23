@@ -360,9 +360,6 @@ export class RtcManager {
 				if (desktopCapability !== "control") {
 					throw new NodeError("forbidden", "desktop interactive control is disabled on this node");
 				}
-				if (peer.role !== "admin") {
-					throw new NodeError("forbidden", "interactive desktop control requires admin role");
-				}
 			}
 		}
 
@@ -408,7 +405,7 @@ export class RtcManager {
 			maxRelayBitrateBps: DEFAULT_MAX_RELAY_BITRATE_BPS,
 			idleTimeoutSec: DEFAULT_IDLE_TIMEOUT_SEC,
 			desktop: wantsDesktop ? desktopCapability : "off",
-			clientRole: peer.role,
+			clientRole: "admin",
 		});
 
 		return {
@@ -468,9 +465,6 @@ export class RtcManager {
 		const desktopCapability: DesktopCapability = this.#options.config().desktop ?? "off";
 		if (desktopCapability !== "control") {
 			throw new NodeError("forbidden", "desktop interactive control is disabled on this node");
-		}
-		if (peer.role !== "admin") {
-			throw new NodeError("forbidden", "interactive desktop control requires admin role");
 		}
 		this.#assertHubFreshOrSuspend(session);
 
@@ -554,9 +548,6 @@ export class RtcManager {
 
 	clipboard(peer: RtcPeer, params: { rtcId: string; text: string }): Results["rtc.clipboard"] {
 		const session = this.#requireAuthorizedSession(peer, params.rtcId);
-		if (peer.role !== "admin") {
-			throw new NodeError("forbidden", "desktop clipboard requires admin role");
-		}
 		const lease = this.#getValidDesktopLease();
 		if (!lease?.readyForInput || lease.rtcId !== session.rtcId) {
 			throw new NodeError("permission_denied", "active interactive desktop lease is required for clipboard");
@@ -1237,7 +1228,7 @@ export class RtcManager {
 				this.#options.onTerminalDataChannel?.(session.peer, session.rtcId, buf);
 			} else if (channel === "desktop-input/1") {
 				const lease = this.#getValidDesktopLease();
-				if (lease?.readyForInput && lease.rtcId === session.rtcId && session.peer.role === "admin") {
+				if (lease?.readyForInput && lease.rtcId === session.rtcId) {
 					this.#refreshDesktopLeaseActivity(lease);
 				}
 			}

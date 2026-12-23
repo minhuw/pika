@@ -23,8 +23,8 @@ export interface AddNodeModalProps {
 }
 
 /**
- * RFC-004 Phase 3 "Add Node" modal: mints cookie-authenticated `POST /api/v1/nodes/join-tickets`
- * and locally appends `.${sha256_hex(adminSpki)}` to the displayed/copied ticket string.
+ * "Add Node" modal: mints a single-use join ticket (`POST /api/v1/nodes/join-tickets`)
+ * and locally appends `.${sha256_hex(adminSpki)}` so the enrolling node verifies this client's E2E key.
  */
 export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: AddNodeModalProps) {
 	const api = useApi();
@@ -46,7 +46,11 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 		setError(null);
 		setForbidden(false);
 		try {
-			const label = typeof navigator !== "undefined" ? shortUserAgent(navigator.userAgent).slice(0, 64) : "Browser admin";
+			const label = desktopBridge
+				? "Pika Desktop"
+				: typeof navigator !== "undefined"
+					? shortUserAgent(navigator.userAgent).slice(0, 64)
+					: "Browser";
 			const res = await api.createJoinTicket({
 				...(name.trim() ? { name: name.trim() } : {}),
 				...(adminSpki
@@ -64,7 +68,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 		} catch (cause) {
 			if (cause instanceof ApiError && cause.status === 403) {
 				setForbidden(true);
-				setError("Minting a join ticket requires interactive browser sign-in (cookie auth; Bearer pko_ tokens are not allowed).");
+				setError("This server version requires signing in on the web to create a join ticket.");
 			} else {
 				setError(cause instanceof Error ? cause.message : String(cause));
 			}
@@ -87,7 +91,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 						}}
 					>
 						<p className="text-muted">
-							Mint a short-lived single-use <code className="code-chip">pkt_</code> join ticket. Your browser&apos;s admin key SHA-256 digest is pinned locally to the ticket so the node verifies it end-to-end.
+							Generate a one-time join ticket valid for 10 minutes. Run <code className="code-chip">pika-node join</code> on the machine you want to add and paste the ticket when prompted.
 						</p>
 						<div>
 							<label htmlFor="add-node-name" className="block text-[12px] text-muted">
@@ -104,7 +108,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 						</div>
 						{!adminSpkiBytes && (
 							<Callout tone="yellow">
-								This browser&apos;s E2E key is still initializing; connect Workspace once to pin your admin key hash into the join ticket.
+								This device&apos;s E2E key is still initializing. Open Workspace once so the ticket automatically approves this device.
 							</Callout>
 						)}
 						{error && (
@@ -127,20 +131,20 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 								Cancel
 							</button>
 							<button type="submit" className={BUTTON.primary} disabled={busy} data-mint-join-ticket="">
-								{busy ? "Minting…" : "Generate Join Ticket"}
+								{busy ? "Generating…" : "Generate Join Ticket"}
 							</button>
 						</div>
 					</form>
 				) : (
 					<div className="space-y-3" data-join-ticket-result="">
 						<p className="text-muted">
-							Run the command below on the target machine and paste the join ticket when prompted (never pass the ticket as a CLI argument):
+							Run this command on the machine you want to add, then paste the ticket when prompted:
 						</p>
-						<div className="rounded-sm border border-line bg-code px-3 py-2 font-mono text-[12.5px] select-all" data-join-command="">
+						<div className="rounded-sm border border-line bg-code px-3 py-2 font-mono text-[12px] select-all" data-join-command="">
 							{joinCommand}
 						</div>
 						<div>
-							<div className="mb-1 text-[12px] text-muted">Join ticket (pinned with local admin SPKI SHA-256)</div>
+							<div className="mb-1 text-[12px] text-muted">One-time join ticket</div>
 							<div className="flex items-stretch rounded-sm border border-line bg-code">
 								<code className="min-w-0 flex-1 overflow-x-auto px-3 py-2 font-mono text-[12px] break-all select-all" data-pinned-join-ticket="">
 									{pinnedTicket}
@@ -154,7 +158,7 @@ export function AddNodeModal({ adminSpki, adminSpkiBytes, serverUrl, onClose }: 
 									{copied ? "Copied" : "Copy"}
 								</button>
 							</div>
-							{expiresAt && <div className="mt-1 text-[11.5px] text-muted">Expires at {expiresAt}</div>}
+							{expiresAt && <div className="mt-1 text-[12px] text-muted">Expires at {expiresAt}</div>}
 						</div>
 						<div className="flex justify-end pt-2">
 							<button type="button" className={BUTTON.primary} onClick={onClose}>

@@ -215,19 +215,15 @@ pub struct JoinTicketIssued {
 }
 
 /// Mints a short-lived `pkt_<43_chars>` join ticket (`10 min` TTL, max `16` active).
-/// Strictly requires interactive owner cookie auth (`Bearer pko_` returns `403` unconditionally).
+/// Accepts any authenticated Owner principal (interactive Cookie or Desktop `Bearer pko_`);
+/// physical node `Bearer pkn_` credentials are rejected upstream at Stage 2 with `403`.
 pub fn create_join_ticket<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
     id_gen: &dyn IdGen,
-    principal: &OwnerPrincipal,
+    _principal: &OwnerPrincipal,
     req: CreateJoinTicketRequest,
 ) -> Result<JoinTicketIssued, AuthError> {
-    // RFC-004 §3.1.2: `Bearer pko_` ALWAYS returns 403, zero exceptions.
-    if !principal.is_interactive_session() {
-        return Err(AuthError::new(403, "forbidden"));
-    }
-
     let clean_name = match req.name.as_deref() {
         Some(n) if !n.trim().is_empty() => {
             Some(validate_node_name(n).ok_or_else(|| AuthError::new(400, "invalid_name"))?.to_owned())

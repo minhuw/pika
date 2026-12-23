@@ -510,7 +510,7 @@ export class PikaApi {
 		return this.send(`nodes/${encodeURIComponent(id)}`, "DELETE");
 	}
 
-	/** RFC-004 mint a cookie-authenticated single-use `pkt_` join ticket (`POST /api/v1/nodes/join-tickets`). */
+	/** Mint a single-use `pkt_` join ticket (`POST /api/v1/nodes/join-tickets`; Owner Cookie or `Bearer pko_`). */
 	createJoinTicket(body: CreateJoinTicketRequest = {}): Promise<JoinTicketIssued> {
 		return this.send("nodes/join-tickets", "POST", body);
 	}

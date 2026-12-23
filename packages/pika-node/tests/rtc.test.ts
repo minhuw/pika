@@ -167,7 +167,7 @@ describe("RtcManager", () => {
 		expect(manager.stats().helperPid).toBeUndefined();
 	});
 
-	it("forbids member role from interactive desktop control and forbids interactive when desktop=view", async () => {
+	it("allows any allowlisted peer to control desktop when desktop=control, and still forbids interactive when desktop=view or off", async () => {
 		const helper = new MockHelperTransport();
 		let desktopPolicy: Config["desktop"] = "control";
 		const manager = makeManager({
@@ -175,26 +175,27 @@ describe("RtcManager", () => {
 			spawnHelper: () => helper,
 		});
 
-		const member = makePeer({ name: "member", channelId: "ch-m", clientFingerprint: "b".repeat(64), role: "member" });
+		const legacyPeer = makePeer({ name: "legacy", channelId: "ch-m", clientFingerprint: "b".repeat(64), role: "member" });
 		const admin = makePeer({ name: "admin", channelId: "ch-a", clientFingerprint: "a".repeat(64), role: "admin" });
 
-		// Member cannot open desktop in interactive mode
-		expect(() => manager.open(member, { targets: [{ kind: "desktop" }], desktopMode: "interactive" })).toThrowError(NodeError);
-		try {
-			manager.open(member, { targets: [{ kind: "desktop" }], desktopMode: "interactive" });
-		} catch (error) {
-			expect((error as NodeError).code).toBe("forbidden");
-		}
+		// Any allowlisted peer can open and control desktop when desktop="control"
+		const session = manager.open(legacyPeer, { targets: [{ kind: "desktop" }], desktopMode: "interactive" });
+		expect(helper.sent.at(-1)).toMatchObject({ type: "session.open", rtcId: session.rtcId, desktop: "control", clientRole: "admin" });
+		const ctrl = await manager.control(legacyPeer, { rtcId: session.rtcId, mode: "interactive" });
+		expect(ctrl.mode).toBe("interactive");
+		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(true);
+		manager.close(legacyPeer, session.rtcId);
 
-		// Member can open desktop in view_only mode, but rtc.control(interactive) returns forbidden
-		const memberSession = manager.open(member, { targets: [{ kind: "desktop" }] });
-		await expect(manager.control(member, { rtcId: memberSession.rtcId, mode: "interactive" })).rejects.toMatchObject({ code: "forbidden" });
-		expect(existsSync(join(home.leasesDir, "desktop.json"))).toBe(false);
-
-		// When desktop="view", even admin gets forbidden on interactive control
+		// When desktop="view", interactive control is strictly forbidden regardless of peer role
 		desktopPolicy = "view";
+		expect(() => manager.open(admin, { targets: [{ kind: "desktop" }], desktopMode: "interactive" })).toThrowError(NodeError);
 		const adminSession = manager.open(admin, { targets: [{ kind: "desktop" }] });
 		await expect(manager.control(admin, { rtcId: adminSession.rtcId, mode: "interactive" })).rejects.toMatchObject({ code: "forbidden" });
+		manager.close(admin, adminSession.rtcId);
+
+		// When desktop="off", even view-only desktop target is forbidden
+		desktopPolicy = "off";
+		expect(() => manager.open(admin, { targets: [{ kind: "desktop" }] })).toThrowError(NodeError);
 	});
 
 	it("strictly enforces single-fingerprint sha-256 DTLS SDP verification on inbound and outbound SDPs", () => {

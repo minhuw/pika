@@ -1216,8 +1216,8 @@ export class LspInstaller implements LspInstallerBridge {
 	async install(peer: Peer, serverId: string): Promise<LspInstallResult> {
 		await this.ready;
 		if (this.#disposed) throw new NodeError("exited", "daemon shutting down");
-		if (!this.#options.isPeerRegistered(peer) || peer.closed || (peer.role ?? "member") !== "admin") {
-			throw new NodeError("forbidden", "lsp.install requires a live admin peer");
+		if (!this.#options.isPeerRegistered(peer) || peer.closed) {
+			throw new NodeError("forbidden", "lsp.install requires a live authenticated peer");
 		}
 
 		const spec = findLspSpecById(serverId);
@@ -1353,8 +1353,8 @@ export class LspInstaller implements LspInstallerBridge {
 	}
 
 	async installCancel(peer: Peer, serverId: string): Promise<LspInstallCancelResult> {
-		if (!this.#options.isPeerRegistered(peer) || peer.closed || (peer.role ?? "member") !== "admin") {
-			throw new NodeError("forbidden", "lsp.install_cancel requires a live admin peer");
+		if (!this.#options.isPeerRegistered(peer) || peer.closed) {
+			throw new NodeError("forbidden", "lsp.install_cancel requires a live authenticated peer");
 		}
 		if (!this.#activeInstall || this.#activeInstall.serverId !== serverId) {
 			return { cancelled: false };
@@ -1393,8 +1393,8 @@ export class LspInstaller implements LspInstallerBridge {
 	 * `lsp.read_target` wait (never deadlocking because lease releases are synchronous & non-locking!).
 	 */
 	async uninstall(peer: Peer, serverId: string, forceClearQuarantine = false): Promise<LspUninstallResult> {
-		if (!this.#options.isPeerRegistered(peer) || peer.closed || (peer.role ?? "member") !== "admin") {
-			throw new NodeError("forbidden", "lsp.uninstall requires a live admin peer");
+		if (!this.#options.isPeerRegistered(peer) || peer.closed) {
+			throw new NodeError("forbidden", "lsp.uninstall requires a live authenticated peer");
 		}
 		if (!findLspSpecById(serverId)) {
 			throw new NodeError("not_found", `unknown LSP server ${serverId}`);
@@ -1718,8 +1718,8 @@ export class LspInstaller implements LspInstallerBridge {
 
 		// Forced in-mutex `Allowlist.reload(true)` bypassing `#CHECK_INTERVAL_MS = 250 ms`!
 		this.#allowlist.reload(true);
-		if (this.#allowlist.error || !this.#allowlist.isAdmin(initiator.fingerprint)) {
-			throw new NodeError("forbidden", "admin authorization revoked before LSP promotion");
+		if (this.#allowlist.error || !this.#allowlist.has(initiator.fingerprint)) {
+			throw new NodeError("forbidden", "client authorization revoked before LSP promotion");
 		}
 	}
 

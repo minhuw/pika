@@ -1,5 +1,5 @@
 // pika's v2 authentication end to end (RFC-004):
-// - Mint a single-use cookie-only `pkt_` join ticket via the Nodes page's Add Node modal (`POST /api/v1/nodes/join-tickets`).
+// - Mint a single-use `pkt_` join ticket via the Nodes page's Add Node modal (`POST /api/v1/nodes/join-tickets`).
 // - Redeem the ticket via `POST /api/node/join` with an ECDSA P-256 possession signature (`SHA-256("pika-node/1 join" || pkt || spki)`),
 //   verifying 60 s idempotent retry, bad-signature 401 rejection, and legacy `pika_` ingest 401 rejection.
 // - Upload a real Pi session under the joined `pkn_` credential, rename the node on `/settings/nodes`, toggle `Agents can read`

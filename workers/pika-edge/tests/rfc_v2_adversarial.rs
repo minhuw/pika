@@ -274,11 +274,11 @@ async fn adversarial_poison_job_half_split_and_3_strike_quarantine() {
 }
 
 // =========================================================================
-// 6. RFC-004: Bearer pko_ 403 on Join-Tickets, Max-16, P-256 Join & 60s Idempotency
+// 6. Join-Tickets (Cookie + Bearer pko_, pkn_ 403, Max-16), P-256 Join & 60s Idempotency
 // =========================================================================
 
 #[tokio::test]
-async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
+async fn adversarial_join_tickets_owner_auth_p256_verify_and_idempotency() {
     let mut h = WorkerHarness::adv(WorkerConfig {
         auth_mode: AuthMode::Password,
         password_hash: Some(pbkdf2_hash("pw-join-test")),
@@ -288,20 +288,31 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     let (_pko_id, pko_tok) = h.mint_pko("cli", Some(&cookie)).await;
     let pko_auth = format!("Bearer {pko_tok}");
 
-    // Bearer pko_ MUST receive 403 unconditionally on POST /api/v1/nodes/join-tickets
-    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &pko_auth)], json!({})).await.status, 403);
+    // Unauthenticated & cross-origin cookie MUST be rejected; Bearer pko_ AND interactive cookie
+    // share the 16-active ticket cap (17th fails with 429).
+    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![], json!({})).await.status, 401);
+    assert_eq!(
+        h.post_json(
+            "/api/v1/nodes/join-tickets",
+            vec![("cookie", &cookie), ("host", "pika.example"), ("origin", "https://evil.example")],
+            json!({}),
+        )
+        .await
+        .status,
+        403
+    );
 
-    // Interactive cookie can mint up to 16 active join tickets; 17th fails with 429
-    let mut first_ticket = String::new();
-    for i in 0..16 {
+    let jt0 = h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &pko_auth)], json!({ "name": "box-0" })).await;
+    assert_eq!(jt0.status, 201, "pko_ ticket #0 failed");
+    let first_ticket = json_body(&jt0)["ticket"].as_str().unwrap().to_owned();
+    assert!(first_ticket.starts_with("pkt_") && first_ticket.len() == 47);
+
+    for i in 1..16 {
         let jt = h.post_json("/api/v1/nodes/join-tickets", cookie_origin_hdrs(&cookie), json!({ "name": format!("box-{i}") })).await;
         assert_eq!(jt.status, 201, "ticket #{i} failed");
-        if i == 0 {
-            first_ticket = json_body(&jt)["ticket"].as_str().unwrap().to_owned();
-            assert!(first_ticket.starts_with("pkt_") && first_ticket.len() == 47);
-        }
     }
     assert_eq!(h.post_json("/api/v1/nodes/join-tickets", cookie_origin_hdrs(&cookie), json!({})).await.status, 429);
+    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &pko_auth)], json!({})).await.status, 429);
 
     let (spki_b64, mut bad_sig, sig_b64) = sign_node_join(&[9u8; 32], &[13u8; 32], &first_ticket);
     bad_sig[0] ^= 0xff;
@@ -324,7 +335,12 @@ async fn adversarial_join_tickets_pko_403_p256_verify_and_idempotency() {
     assert_eq!(ok_join.status, 200);
     let j1 = json_body(&ok_join);
     let node_id = j1["nodeId"].as_str().unwrap().to_owned();
-    assert!(j1["credential"].as_str().unwrap().starts_with("pkn_"));
+    let pkn_tok = j1["credential"].as_str().unwrap().to_owned();
+    assert!(pkn_tok.starts_with("pkn_"));
+    // Physical node `pkn_` credential MUST still receive 403 on owner `/api/v1/nodes*` & join-tickets
+    let pkn_auth = format!("Bearer {pkn_tok}");
+    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &pkn_auth)], json!({})).await.status, 403);
+    assert_eq!(h.get_auth("/api/v1/nodes", &pkn_auth).await.status, 403);
 
     // Idempotent retry within 60 s returns the SAME nodeId
     h.clock.advance(20_000);

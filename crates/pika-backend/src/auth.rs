@@ -758,9 +758,11 @@ pub fn enforce_owner_token_boundary(
     if p == "/api/v1/node/connect" {
         return Ok(());
     }
-    let blocked = p == "/api/v1/nodes"
-        || p.starts_with("/api/v1/nodes/")
-        || p == "/api/v1/auth/clients"
+    // Keep account/credential-management routes strictly interactive-cookie-only so a
+    // stolen `pko_` cannot change the password, mint new `pko_` tokens, or revoke browser
+    // sessions; everyday owner operations including `/api/v1/nodes*` and join-tickets are
+    // unified across Cookie and `Bearer pko_`.
+    let blocked = p == "/api/v1/auth/clients"
         || p.starts_with("/api/v1/auth/clients/")
         || p == "/api/v1/auth/sessions"
         || p.starts_with("/api/v1/auth/sessions/")

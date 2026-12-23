@@ -533,10 +533,11 @@ async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
         other => panic!("expected ShortCircuit 415, got {other:?}"),
     }
 
-    // (c) `POST /api/v1/nodes/join-tickets` with `Bearer pko_` (when nodes_enabled=true) -> `{ shortCircuit: 403 }`
+    // (c) `POST /api/v1/nodes/join-tickets` with `Bearer pko_` (when nodes_enabled=true) -> `Proceed`,
+    //     while account/credential management (`POST /api/v1/auth/sessions/revoke-all`) -> `{ shortCircuit: 403 }`
     let mut cfg_nodes_on = h.worker_cfg.clone();
     cfg_nodes_on.nodes_enabled = true;
-    let jt_403 = do_preflight(
+    let jt_ok = do_preflight(
         &cfg_nodes_on,
         &h.meta,
         &h.clock,
@@ -553,7 +554,28 @@ async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
             explicit_user_mount: false,
         },
     );
-    match jt_403 {
+    match jt_ok {
+        PreflightRpcResp::Proceed { .. } => {}
+        other => panic!("expected Proceed for Bearer pko_ on join-tickets, got {other:?}"),
+    }
+    let auth_403 = do_preflight(
+        &cfg_nodes_on,
+        &h.meta,
+        &h.clock,
+        "default",
+        &PreflightRpcReq {
+            method: "POST".into(),
+            rel_path: "/api/v1/auth/sessions/revoke-all".into(),
+            raw_query: String::new(),
+            headers: vec![
+                ("authorization".into(), format!("Bearer {}", pko.token)),
+                ("content-type".into(), "application/json".into()),
+            ],
+            url_scheme: "https".into(),
+            explicit_user_mount: false,
+        },
+    );
+    match auth_403 {
         PreflightRpcResp::ShortCircuit(sc) => assert_eq!(sc.status, 403),
         other => panic!("expected ShortCircuit 403, got {other:?}"),
     }

@@ -193,7 +193,7 @@ where
                 .map_or_else(map_hub_err, |v| HttpResponse::json(201, &v).with_no_store()),
         );
     }
-    // RFC-004 §3.2: Join tickets — strictly interactive cookie ONLY (`Bearer pko_` -> 403).
+    // Join tickets — authenticated Owner principal (Cookie or Desktop `Bearer pko_`; `Bearer pkn_` -> 403).
     if req.method == "POST" && subpath == "/nodes/join-tickets" {
         let body: CreateJoinTicketRequest = or_ret_some!(parse_json_or_default(req));
         return Some(

@@ -1,8 +1,7 @@
 /**
- * Security, privilege boundary, checkout hardening, FffHost, and `pika-term/1` failover dedupe tests:
- * - `"member"` receives `forbidden` on `clients.allow`, `clients.remove`, `models.*`, `checkout.clone`,
- *   `checkout.create`, `agent.delete`, `node.upgrade`, `node.diagnostics({ includeLogs: true })`, and
- *   `DesktopTab` `rtc.control({ mode: "interactive" })`
+ * Security, unified allowlist, path-deny, checkout hardening, FffHost, and `pika-term/1` failover dedupe tests:
+ * - Allowlisted clients (including legacy `"member"` SQLite rows) get unified owner privileges (`welcome.role === "admin"`,
+ *   `models.status`, redacted `node.diagnostics({ includeLogs: true })`, etc.), while unlisted/revoked keys fail closed.
  * - `$PIKA_NODE_HOME` (except `$PIKA_NODE_HOME/uploads/`) and `~/.pi/agent` realpath deny (including symlinks!)
  * - `checkout.clone` adversarial URL rejection (`user:pass@`, leading `-`, `ext::`, `file://`) + hardened git env
  *   (`GIT_ALLOW_PROTOCOL=https:ssh`, `GIT_TERMINAL_PROMPT=0`, `GIT_SSH_COMMAND="ssh -o BatchMode=yes"`)
@@ -16,6 +15,7 @@ import { isAgentModelProviderCatalog, isAgentModelsResult, type AgentModelProvid
 import { Checkouts, cloneGitEnv } from "../src/checkouts.ts";
 import { FFF_ALLOWED_METHODS } from "../src/fff-host.ts";
 import { ensureDirs } from "../src/paths.ts";
+import { Allowlist, upsertClient, removeClient } from "../src/store.ts";
 import { TerminalInputDeduper } from "../src/terminal.ts";
 import { connectDaemonPeer, createDaemonTestEnv, tempHome, tempWorkspace, until } from "./support.ts";
 
@@ -53,50 +53,60 @@ function createDaemonPair() {
 	};
 }
 
-describe("admin privilege boundary & path deny policy (RFC-004 §3.1.4 & §3.2.1)", () => {
-	it("returns forbidden for member on every admin-only RPC while allowing safe operations", async () => {
-		const { workspace, connect } = createDaemonPair();
-		const member = connect("member");
-		const fp = "a".repeat(64);
+describe("unified allowlisted privileges & path deny policy", () => {
+	it("grants unified owner privileges to every allowlisted client (including legacy member rows) while failing closed on revoked/unlisted keys", async () => {
+		const { home, connect } = createDaemonPair();
+		const legacyFp = "a".repeat(64);
+		const unknownFp = "c".repeat(64);
+		upsertClient(home, {
+			fingerprint: legacyFp,
+			publicKey: "pub-legacy",
+			label: "Legacy Browser",
+			addedAt: Date.now(),
+			role: "member",
+		});
 
-		const adminOnlyRpcs: ReadonlyArray<[string, Record<string, unknown>?]> = [
-			["clients.allow", { fingerprint: fp }],
-			["clients.remove", { fingerprint: fp }],
-			["models.status"],
-			["models.login_start", { providerId: "anthropic", authType: "api_key" }],
-			["models.login_respond", { loginId: "l1", promptId: "p1", cancelled: true }],
-			["models.login_cancel", { loginId: "l1" }],
-			["models.logout", { providerId: "anthropic" }],
-			["models.sync_magpie", { apiKey: "secret-key" }],
-			["checkout.clone", { url: "https://github.com/org/repo.git", targetPath: join(workspace.dir, "cloned") }],
-			["checkout.create", { targetPath: join(workspace.dir, "created") }],
-			["agent.delete", { sessionId: "sess-1" }],
-			["node.upgrade", {}],
-			["node.diagnostics", { includeLogs: true }],
-		];
-		for (const [method, params] of adminOnlyRpcs) {
-			expect((await member.requestError(method, params)).code, method).toBe("forbidden");
+		const allowlist = new Allowlist(home);
+		try {
+			// Legacy `"member"` SQLite row is treated as full owner (`"admin"` on the wire) without DB migration.
+			expect(allowlist.has(legacyFp)).toBe(true);
+			expect(allowlist.isAdmin(legacyFp)).toBe(true);
+			expect(allowlist.roleOf(legacyFp)).toBe("admin");
+			// Unlisted key fails closed.
+			expect(allowlist.has(unknownFp)).toBe(false);
+			expect(allowlist.isAdmin(unknownFp)).toBe(false);
+			// Revoked key immediately fails closed on forced reload.
+			removeClient(home, legacyFp);
+			allowlist.reload(true);
+			expect(allowlist.has(legacyFp)).toBe(false);
+			expect(allowlist.isAdmin(legacyFp)).toBe(false);
+		} finally {
+			allowlist.close();
 		}
 
-		// Member CAN call read-only `agent.models` (no credentials, tokens, or authTypes exposed) while `models.status` stays admin-only
-		const admin = connect("admin");
-		await admin.request("models.sync_magpie", { apiKey: "super-secret-magpie-key" });
-		const memberModels = await member.request<{ providers: AgentModelProviderCatalog[] }>("agent.models");
-		expect(isAgentModelsResult(memberModels)).toBe(true);
-		expect(Array.isArray(memberModels.providers)).toBe(true);
-		expect(memberModels.providers.length).toBeGreaterThan(0);
-		for (const p of memberModels.providers) {
+		// Connected allowlisted peer (even if constructed with legacy role "member") gets unified access and welcome.role="admin".
+		const peer = connect("member");
+		const welcome = peer.inbox.messages.find((m) => m.type === "welcome") as { role?: string } | undefined;
+		expect(welcome?.role).toBe("admin");
+
+		await peer.request("models.sync_magpie", { apiKey: "super-secret-magpie-key" });
+		const models = await peer.request<{ providers: AgentModelProviderCatalog[] }>("agent.models");
+		expect(isAgentModelsResult(models)).toBe(true);
+		expect(Array.isArray(models.providers)).toBe(true);
+		expect(models.providers.length).toBeGreaterThan(0);
+		for (const p of models.providers) {
 			expect(isAgentModelProviderCatalog(p)).toBe(true);
 			expect(Object.keys(p).sort()).toEqual(["configured", "models", "name", "providerId"]);
 		}
-		expect(JSON.stringify(memberModels)).not.toContain("super-secret-magpie-key");
-		expect(JSON.stringify(memberModels)).not.toContain("authTypes");
-		expect((await member.requestError("models.status")).code).toBe("forbidden");
+		expect(JSON.stringify(models)).not.toContain("super-secret-magpie-key");
+		expect(JSON.stringify(models)).not.toContain("authTypes");
 
-		// Member CAN call non-log diagnostics
-		const diag = await member.request<{ os: string; logs?: unknown }>("node.diagnostics", { includeLogs: false });
-		expect(diag.os).toBeTruthy();
-		expect(diag.logs).toBeUndefined();
+		// `models.status` and redacted `node.diagnostics({ includeLogs: true })` work for every allowlisted client.
+		const status = await peer.request<{ providers: unknown[] }>("models.status");
+		expect(Array.isArray(status.providers)).toBe(true);
+		const diagWithLogs = await peer.request<{ os: string; logs?: { daemonLog: string } }>("node.diagnostics", { includeLogs: true });
+		expect(diagWithLogs.os).toBeTruthy();
+		expect(diagWithLogs.logs).toBeDefined();
 	});
 
 	it("denies fs.*/git.*/checkout.* inside $PIKA_NODE_HOME (except uploads/) and ~/.pi/agent including symlinks", async () => {

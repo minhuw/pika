@@ -695,9 +695,6 @@ export class LspManager {
 		if (!this.#options.isPeerRegistered(peer) || peer.closed) {
 			throw new NodeError("unsupported", `${operation} requires a live registered peer`);
 		}
-		if ((peer.role ?? "member") !== "admin") {
-			throw new NodeError("forbidden", `${operation} requires admin role`);
-		}
 	}
 
 	#subKey(peerId: number, bindingId: string): SubscriberKey {
@@ -2916,8 +2913,8 @@ export class LspManager {
 		if (!hostBin && !managed) {
 			const catalogEntry = (await this.#buildCatalogEntries(projectRoot)).find((c) => c.serverId === spec.serverId);
 			const installAvailable = Boolean(this.#installer?.isProvisioningSupported() && spec.installSupported);
-			// Opt-in `"auto"` triggers install ONLY on deliberate visible file-open by an admin peer
-			if (cfg.installPolicy === "auto" && installAvailable && (peer.role ?? "member") === "admin" && this.#installer?.install) {
+			// Opt-in `"auto"` triggers install ONLY on deliberate visible file-open by a live peer
+			if (cfg.installPolicy === "auto" && installAvailable && this.#installer?.install) {
 				void this.#installer.install(peer, spec.serverId).catch(() => {});
 			}
 			return {

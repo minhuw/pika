@@ -670,7 +670,7 @@ export function NodesSettingsSection({
 				<div className="mt-3" data-nodes-fleet-token-notice="">
 					<Callout tone="neutral">
 						<p className="text-[12px] text-muted">
-							Signed in with a desktop token (<code className="code-chip">pko_</code>). Live fleet presence is shown below; enrolling, renaming, or revoking machines requires interactive browser sign-in
+							This server version requires interactive browser sign-in to add, rename, or revoke machines. Live fleet presence is shown below; manage nodes
 							{desktopBridge && manageInBrowserUrl ? (
 								<>
 									{" "}
@@ -685,7 +685,7 @@ export function NodesSettingsSection({
 									.
 								</>
 							) : (
-								"."
+								" in your browser."
 							)}
 						</p>
 					</Callout>
@@ -702,7 +702,7 @@ export function NodesSettingsSection({
 				</div>
 			) : items.length === 0 ? (
 				<EmptyState title="No nodes paired yet">
-					Click <strong className="text-ink">Add Node</strong> to mint a <code className="code-chip">pkt_</code> join ticket and enroll a Mac or Linux machine with{" "}
+					Click <strong className="text-ink">Add Node</strong> to generate a one-time join ticket and enroll a Mac or Linux machine with{" "}
 					<code className="code-chip">pika-node join</code>.
 				</EmptyState>
 			) : (

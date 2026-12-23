@@ -6,7 +6,7 @@ import { closeSync, existsSync, openSync, readFileSync, realpathSync } from "nod
 import { connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type ClientRole, type DesktopCapability } from "@pika/protocol/protocol";
+import { displayFingerprint, encodeLine, PROTOCOL_VERSION, type DesktopCapability } from "@pika/protocol/protocol";
 import { confirmDaemonIdle } from "./drain-probe.ts";
 import { joinNode } from "./join.ts";
 import { BUILD_NUMBER, ensureDirs, paths as defaultPaths, rotateLogIfOversizedSync, VERSION, type Paths } from "./paths.ts";
@@ -30,7 +30,7 @@ const USAGE = `pika-node ${VERSION}
   pika-node config set desktop <off|view|control>
                                            configure opt-in remote desktop capability (default: off)
   pika-node clients [list]                 allowed and pending client keys
-  pika-node clients add <prefix> [--admin] allow the pending client whose fingerprint starts with <prefix> (≥ 20 hex)
+  pika-node clients add <prefix>           allow the pending client whose fingerprint starts with <prefix> (≥ 20 hex)
   pika-node clients remove <prefix>
   pika-node identity                       print the node fingerprint (alias: fingerprint)
   pika-node server <url>                   set the pika server; reads the pkn_ node credential from stdin
@@ -166,15 +166,13 @@ async function attach(p: Paths): Promise<void> {
 }
 
 async function clients(p: Paths, args: string[]): Promise<void> {
-	const [action = "list", prefix, ...rest] = args;
+	const [action = "list", prefix] = args;
 	if (action === "list") {
 		const allowed = readClients(p).clients;
 		const pending = readPending(p);
 		const out = [`allowed (${allowed.length}):`];
 		for (const row of allowed)
-			out.push(
-				`  ${displayFingerprint(row.fingerprint)}  [${row.role ?? "member"}]  ${row.label || "(no label)"}  added ${new Date(row.addedAt).toISOString()}`,
-			);
+			out.push(`  ${displayFingerprint(row.fingerprint)}  ${row.label || "(no label)"}  added ${new Date(row.addedAt).toISOString()}`);
 		out.push(`pending (${pending.length}):`);
 		for (const row of pending)
 			out.push(`  ${displayFingerprint(row.fingerprint)}  ${row.label || "(no label)"}  at ${new Date(row.at).toISOString()}`);
@@ -184,16 +182,16 @@ async function clients(p: Paths, args: string[]): Promise<void> {
 	if (!prefix) fail(`usage: pika-node clients ${action} <fingerprint prefix>`);
 	try {
 		if (action === "add") {
-			const role: ClientRole = rest.includes("--admin") ? "admin" : "member";
-			const key = allowPending(p, prefix!, Date.now(), { role });
+			// Accept legacy `--admin` flag silently; every allowlisted client receives unified owner access (`role: "admin"` on the wire).
+			const key = allowPending(p, prefix!, Date.now(), { role: "admin" });
 			const node = await loadIdentity(p);
 			process.stdout.write(
 				[
-					`allowed client: ${key.label || "(no label)"} (${key.role ?? "member"})`,
+					`allowed client: ${key.label || "(no label)"}`,
 					`client fingerprint: ${key.fingerprint}`,
 					`node fingerprint:   ${node.fingerprint}`,
 					`                    ${displayFingerprint(node.fingerprint)}`,
-					"Confirm in the browser that the node fingerprint matches before you continue.",
+					"Confirm in the client that the node fingerprint matches before you continue.",
 				].join("\n") + "\n",
 			);
 		} else if (action === "remove") {

@@ -283,11 +283,9 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
         assert_eq!(h.call(p, m, vec![("cookie", &cookie), ("content-type", "application/json")], vec![]).await.status, 404, "{m} {p}");
     }
 
-    // Full Bearer pko_ 403 boundary check
+    // Bearer pko_ 403 boundary check: account/session/client management stays interactive-cookie-only
     let auth_pko = format!("Bearer {pko_tok}");
     for (m, p) in [
-        ("POST", "/api/v1/nodes/join-tickets"),
-        ("GET", "/api/v1/nodes"),
         ("GET", "/api/v1/auth/clients"),
         ("DELETE", "/api/v1/auth/clients/some-id"),
         ("GET", "/api/v1/auth/sessions"),
@@ -298,9 +296,11 @@ async fn group2_auth_rate_limits_pkce_owner_tokens_csrf_and_403_boundaries() {
         assert_eq!(h.call(p, m, vec![("authorization", &auth_pko), ("content-type", "application/json")], vec![]).await.status, 403, "pko_ on {m} {p}");
     }
 
-    // Allowed routes & self-revocation
+    // Allowed owner routes (including nodes & join-tickets) & self-revocation
     assert_eq!(h.get_auth("/api/v1/me", &auth_pko).await.status, 200);
     assert_eq!(h.get_auth("/api/v1/sessions", &auth_pko).await.status, 200);
+    assert_eq!(h.get_auth("/api/v1/nodes", &auth_pko).await.status, 200);
+    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &auth_pko)], json!({})).await.status, 201);
     assert_eq!(h.delete_hdrs("/api/v1/auth/clients/self", vec![("authorization", &auth_pko)]).await.status, 204);
     assert_eq!(h.get_auth("/api/v1/me", &auth_pko).await.status, 401);
 }
@@ -1560,7 +1560,10 @@ async fn group12_spec_contract_parity_regressions() {
     for (m, p) in [("POST", "/api/pair/v1/start"), ("POST", "/api/pair/v1/poll"), ("POST", "/api/pair/v1/bind"), ("GET", "/api/v1/pairings"), ("GET", "/api/v1/devices")] {
         assert_eq!(h.call(p, m, vec![("cookie", &cookie), ("content-type", "application/json")], b"{}".to_vec()).await.status, 404, "{m} {p}");
     }
-    assert_eq!(h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &auth_pko)], json!({})).await.status, 403);
+    // Bearer pko_ can mint join tickets; interactive cookie also works; pkn_ stays rejected (403) below
+    let pko_jt = h.post_json("/api/v1/nodes/join-tickets", vec![("authorization", &auth_pko)], json!({"name": "Desktop Enrolled"})).await;
+    assert_eq!(pko_jt.status, 201);
+    assert!(json_body(&pko_jt)["ticket"].as_str().unwrap().starts_with("pkt_"));
 
     let jt = h.post_json("/api/v1/nodes/join-tickets", cookie_origin_hdrs(&cookie), json!({"name": "Work MBP"})).await;
     assert_eq!(jt.status, 201);

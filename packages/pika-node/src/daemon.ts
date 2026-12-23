@@ -3,7 +3,7 @@
  * terminals (with `(writerEpoch, inSeq)` input dedupe across `pika-term/1` <-> Plane 1),
  * files & checkouts (with `$PIKA_NODE_HOME` / `~/.pi/agent` path deny), per-session `agent-host` pool,
  * cancelable `models.*`, CDP `browser.*`, parent-bound `rtc.*`, `node.diagnostics`, `node.upgrade`,
- * and explicit `admin` vs `"member"` privilege boundaries.
+ * and unified allowlisted client privileges.
  */
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
@@ -149,27 +149,6 @@ export interface DaemonOptions {
 }
 
 const newId = (): string => `t${randomBytes(8).toString("hex")}`;
-
-const ADMIN_ONLY_REQUESTS = new Set<Request["type"]>([
-	"clients.allow",
-	"clients.remove",
-	"checkout.clone",
-	"checkout.create",
-	"agent.delete",
-	"models.status",
-	"models.login_start",
-	"models.login_respond",
-	"models.login_cancel",
-	"models.logout",
-	"models.sync_magpie",
-	"node.upgrade",
-	"lsp.restart",
-	"lsp.trust_root",
-	"lsp.config_set",
-	"lsp.install",
-	"lsp.install_cancel",
-	"lsp.uninstall",
-]);
 
 const RTC_TERM_ALLOWED_TYPES = new Set<string>(["term.attach", "term.input", "term.resize", "term.detach"]);
 
@@ -417,7 +396,7 @@ export class Daemon {
 	// -----------------------------------------------------------------------------------------------------------
 	// Peers & Revocation Fencing
 
-	welcome(peer?: Peer): Welcome {
+	welcome(_peer?: Peer): Welcome {
 		return {
 			type: "welcome",
 			node: this.#options.nodeId?.() ?? "local",
@@ -428,7 +407,7 @@ export class Daemon {
 			buildNumber: BUILD_NUMBER,
 			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
-			role: peer?.role ?? "member",
+			role: "admin",
 			capabilities: projectCapabilities(CAPABILITIES, this.#lspEnabled),
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
@@ -514,12 +493,6 @@ export class Daemon {
 		}
 	}
 
-	#requireAdmin(peer: Peer, operation: string): void {
-		if ((peer.role ?? "member") !== "admin") {
-			throw new NodeError("forbidden", `${operation} requires admin role`);
-		}
-	}
-
 	#asRtcPeer(peer: Peer): RtcPeer | undefined {
 		if (!peer.channelId || !peer.clientFingerprint) return undefined;
 		return {
@@ -530,7 +503,7 @@ export class Daemon {
 			channelId: peer.channelId,
 			clientFingerprint: peer.clientFingerprint,
 			...(peer.clientLabel ? { clientLabel: peer.clientLabel } : {}),
-			role: peer.role ?? "member",
+			role: "admin",
 			send: (msg) => peer.send(msg),
 		};
 	}
@@ -627,9 +600,6 @@ export class Daemon {
 	}
 
 	async #request(peer: Peer, request: Request): Promise<object> {
-		if (ADMIN_ONLY_REQUESTS.has(request.type)) {
-			this.#requireAdmin(peer, request.type);
-		}
 		switch (request.type) {
 			// Terminals
 			case "term.create":
@@ -668,13 +638,13 @@ export class Daemon {
 			case "term.restart":
 				return { terminal: this.#restart(peer, this.#terminal(request.terminalId)) };
 
-			// Clients allowlist & roles (RFC-004 §3.1.4)
+			// Clients allowlist (every allowlisted client has unified owner privileges; `role` defaults to `"admin"` on the wire)
 			case "clients.list":
 				return { clients: readClients(this.paths).clients, pending: readPending(this.paths) };
 			case "clients.allow":
 				return mapNotFound(() => {
 					const client = allowPending(this.paths, request.fingerprint, Date.now(), {
-						role: request.role ?? "member",
+						role: request.role ?? "admin",
 						...(request.label ? { label: request.label } : {}),
 					});
 					this.#options.onClientsChanged?.();
@@ -786,7 +756,7 @@ export class Daemon {
 			case "bot.memory.undo":
 				return await this.bots.undoMemory(request, this.effectiveProducerBudget(peer));
 
-			// Models & provider auth (RFC-004 §3.3.3, admin-only)
+			// Models & provider auth
 			case "models.status":
 				return await this.models.status();
 			case "models.login_start":
@@ -821,7 +791,7 @@ export class Daemon {
 						}),
 						lingerStatus: () => this.#lingerStatus,
 					},
-					{ includeLogs: request.includeLogs === true, role: peer.role ?? "member" },
+					{ includeLogs: request.includeLogs === true },
 				);
 			case "node.upgrade": {
 				if (this.#upgradeInFlight) {

@@ -84,10 +84,10 @@ describe("RFC-004 v2 Nodes Management UI (/settings/nodes)", () => {
 			}),
 		);
 	});
-	it("surfaces 403 cookie-only rejection when minting join ticket with Bearer pko_", async () => {
+	it("surfaces graceful 403 fallback when an N-1 server rejects minting join tickets", async () => {
 		const dialog = await openAddNode(<NodesSettingsSection />, signedIn({ joinTicketForbidden: true }).fetch);
 		clickSel("[data-mint-join-ticket]", dialog);
-		expect(await within(dialog).findByText(/requires interactive browser sign-in/i)).toBeTruthy();
+		expect(await within(dialog).findByText(/requires signing in on the web/i)).toBeTruthy();
 	});
 	it("renders read-only notice instead of error state when /api/v1/nodes and /api/v1/auth/sessions return 403 for Bearer pko_", async () => {
 		const server = signedIn({ nodes: [], browserSessions: [] });
@@ -125,24 +125,25 @@ describe("RFC-004 Admin Client Approval, Cancelable Models & Providers, and Clon
 		await waitFor(() => expect(client.channel("n1")).toBeDefined());
 		return { fake, client, calls };
 	}
-	it("approves pending client with selected admin/member role and removes allowed client", async () => {
+	it("approves pending client with one click (defaulting wire role to admin) and removes allowed client", async () => {
 		const [fpA, fpB] = ["aa".repeat(32), "bb".repeat(32)];
 		const { client, calls } = await connectedClient({
 			"clients.list": { clients: [{ fingerprint: fpA, label: "Admin Laptop", role: "admin", addedAt: 1 }], pending: [{ fingerprint: fpB, label: "New Browser", firstSeen: 2 }] },
 			"clients.allow": { ok: true }, "clients.remove": { ok: true },
 		}, ["clients.allow", "clients.remove"]);
-		render(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="admin" />);
+		const view = render(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="admin" />);
 		await waitEl(`[data-pending-client='${fpB}']`);
-		fireEvent.click(q(`[data-pending-role='${fpB}']`)!);
-		const adminOpt = await screen.findByRole("option", { name: "admin" });
-		fireEvent.pointerDown(adminOpt);
-		fireEvent.click(adminOpt);
+		expect(q(`[data-pending-role='${fpB}']`)).toBeNull();
 		clickSel(`[data-allow-client='${fpB}']`);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "clients.allow", fingerprint: fpB, role: "admin" })));
 		const removeBtn = await waitEl<HTMLButtonElement>(`[data-remove-client='${fpA}']`);
 		await waitFor(() => expect(removeBtn.disabled).toBe(false));
 		fireEvent.click(removeBtn);
 		await waitFor(() => expect(calls).toContainEqual(expect.objectContaining({ type: "clients.remove", fingerprint: fpA })));
+		// Degrades gracefully if connected to an N-1 daemon reporting clientRole="member".
+		view.rerender(<NodeClientsPanel nodeId="n1" nodeName="mac" client={client} clientRole="member" />);
+		expect((await waitEl<HTMLButtonElement>(`[data-allow-client='${fpB}']`)).disabled).toBe(true);
+		expect(q(`[data-remove-client='${fpA}']`)).toBeNull();
 		client.dispose();
 	});
 	it("runs cancelable Models & Providers login flow (events + prompt + cancel)", async () => {

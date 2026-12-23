@@ -142,10 +142,13 @@ async fn password_login_cookies_csrf_and_pkce_owner_token_boundary() {
     let pko = json_body(&tok_body)["token"].as_str().unwrap().to_owned();
     assert!(pko.starts_with("pko_"), "{pko}");
 
-    // Owner token works on normal owner endpoints, blocked on join-tickets (RFC-004 boundary -> 403).
+    // Owner token works on everyday owner endpoints including nodes/join-tickets, while account/session management stays interactive-cookie-only (-> 403).
     let bearer = format!("Bearer {pko}");
     assert_eq!(send(&app, Method::GET, "/app/api/v1/sessions", &[("authorization", &bearer)], vec![]).await.0, StatusCode::OK);
-    let (st, _, err_body) = send_json(&app, Method::POST, "/app/api/v1/nodes/join-tickets", &[("authorization", &bearer)], &json!({ "name": "blocked" })).await;
+    let (st, _, jt_body) = send_json(&app, Method::POST, "/app/api/v1/nodes/join-tickets", &[("authorization", &bearer)], &json!({ "name": "desktop-box" })).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(json_body(&jt_body)["ticket"].as_str().unwrap().starts_with("pkt_"));
+    let (st, _, err_body) = send(&app, Method::GET, "/app/api/v1/auth/sessions", &[("authorization", &bearer)], vec![]).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(json_body(&err_body)["error"], "forbidden");
 

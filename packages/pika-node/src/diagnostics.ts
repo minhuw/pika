@@ -1,6 +1,6 @@
 /**
  * `node.diagnostics` (RFC-006 §3.3):
- * Reports host/daemon/worker health and `statfs` disk usage, with `admin`-only,
+ * Reports host/daemon/worker health and `statfs` disk usage, with optional
  * secret-redacted, `<= 64 KiB` (`<= 100` lines) log tails strictly over E2E `NodeSocket`.
  */
 import { open, statfs } from "node:fs/promises";
@@ -12,7 +12,6 @@ import {
 	type NodeDiskUsage,
 	type NodeWorkerDiagnostic,
 } from "@pika/protocol/protocol";
-import { NodeError } from "./errors.ts";
 import { type Paths, VERSION } from "./paths.ts";
 import type { LingerStatus } from "./service.ts";
 
@@ -236,15 +235,12 @@ async function collectRedactedLogs(ctx: DiagnosticsContext): Promise<NonNullable
 }
 
 /**
- * Collects node diagnostics (`statfs` disk usage, runtime stats, workers, optional `admin`-only redacted logs).
+ * Collects node diagnostics (`statfs` disk usage, runtime stats, workers, optional redacted logs).
  */
 export async function collectDiagnostics(
 	ctx: DiagnosticsContext,
-	options: { includeLogs?: boolean; role: ClientRole },
+	options: { includeLogs?: boolean; role?: ClientRole } = {},
 ): Promise<NodeDiagnosticsResult & { lingerStatus?: LingerStatus }> {
-	if (options.includeLogs && options.role !== "admin") {
-		throw new NodeError("forbidden", "diagnostics logs require admin role");
-	}
 
 	const disks = await readDiskUsage([ctx.paths.home, ...ctx.checkoutPaths()]);
 	const rttMs = ctx.rttMs?.();

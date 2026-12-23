@@ -30,8 +30,8 @@ Layers, outside in:
 ### Server hardening & unified `pkn_` credentials (v2)
 
 - **Unified `pkn_` node credentials:** A node credential is `pkn_` followed by 43 base64url characters (32 random bytes). The server stores only its SHA-256 in `nodes(id, name, token_hash, read_access, public_key, created_at, last_seen_at, last_host)` (`read_access` defaults to `0` until granted by the owner). `pkn_` is the sole per-machine credential: it authenticates the `/api/node/*` namespace (`WS /api/node/ws`, `/api/node/ingest/*`, `/api/node/sync/*`, and `/api/node/agent/*` when `read_access == 1`, else `403`). It is **never** accepted on owner `/api/v1/*` routes (including `/api/v1/rtc/ice-servers`, `/api/v1/telemetry`, and `/api/v1/nodes/*`).
-- **Getting a credential & zero-trust `admin` binding:**
-  - **Join Ticket (`pika-node join <PIKA_URL>`):** An interactive browser owner session mints a short-lived `pkt_<43_chars>` ticket via `POST /api/v1/nodes/join-tickets` with optional `adminClient: { publicKey, label? }` (cookie-only; `Bearer pko_` returns `403` unconditionally; `10 min` TTL, max `16` active). An `admin` client appends `.<sha256_hex(adminPublicKey)>` locally. `pika-node join <PIKA_URL>` reads the full ticket from prompt/stdin (never `argv`), signs `SHA-256("pika-node/1 join" || ticket || spki_der)` with `identity.json`, redeems it via `POST /api/node/join` (`{ ticket, nodePublicKey, signature, name?, host?, capabilities?, os?, arch?, version? }`, `60 s` idempotent retry for identical `(ticket, nodePublicKey)`), receives `{ nodeId, name, credential, adminClient? }`, and writes `adminClient` to `node.sqlite` (`clients` table, `role: "admin"`) **if and only if `sha256_hex(adminClient.publicKey) === expectedAdminHash`**.
+- **Getting a credential & pinned client binding:**
+  - **Join Ticket (`pika-node join <PIKA_URL>`):** An authenticated owner (Desktop `Bearer pko_` or interactive browser Cookie; `Bearer pkn_` returns `403` unconditionally) mints a short-lived `pkt_<43_chars>` ticket via `POST /api/v1/nodes/join-tickets` with optional `adminClient: { publicKey, label? }` (`10 min` TTL, max `16` active). The client appends `.<sha256_hex(adminPublicKey)>` locally. `pika-node join <PIKA_URL>` reads the full ticket from prompt/stdin (never `argv`), signs `SHA-256("pika-node/1 join" || ticket || spki_der)` with `identity.json`, redeems it via `POST /api/node/join` (`{ ticket, nodePublicKey, signature, name?, host?, capabilities?, os?, arch?, version? }`, `60 s` idempotent retry for identical `(ticket, nodePublicKey)`), receives `{ nodeId, name, credential, adminClient? }`, and writes `adminClient` to `node.sqlite` (`clients` table, `role: "admin"`) **if and only if `sha256_hex(adminClient.publicKey) === expectedAdminHash`**.
   - **Desktop local bootstrap:** During `apps/desktop`'s browser-approved PKCE flow (`/auth/client/authorize` + `/auth/clients/token`), a single-use `localJoinTicket` enrolls the local node while Electron writes its own P-256 `admin` key directly into local `$PIKA_NODE_HOME/node.sqlite` (`0600`) via `@pika/node/setup` without trusting hub-supplied `adminClient` payloads.
   - **CLI fallback:** `pika node create <name>` prints `pkn_…` once on stdout; on the node, `pika-node server <url>` reads it from stdin into `config.json`. `pika node list`, `revoke`, `rename`, and `read-access` manage nodes from the CLI. Revoking (`DELETE /api/v1/nodes/:id` or `pika node revoke`) deletes the node row and closes `/api/node/ws` with `4401` within `2 s`.
 - **Client socket:** Needs a valid owner session cookie (or `Bearer pko_` from `apps/desktop`) checked before the upgrade, and an `Origin` header equal to the accepted origin (when cookie-authenticated), else `403 { error: "forbidden_origin" }`. Two origins are accepted: `PIKA_PUBLIC_URL`'s, and the server's own as the request reached it. In `PIKA_AUTH=none` the route answers `404 nodes_disabled` unless `PIKA_NODES_INSECURE=1` is set.
@@ -70,7 +70,7 @@ Layers, outside in:
 | Agent delta coalescing interval | 33 ms (flushed synchronously before lifecycle barriers) |
 | Oversized `SessionEntry` stub threshold / `agent.entry_read` chunk | > 256 KiB stubbed / ≤ 512 KiB per read chunk |
 | `BrowserTab` CDP screencast frame cap (`maxBrowserFrameBytes`) | ≤ 256 KiB (≤ 12 fps Plane 1, 2-frame credit, 1,500 ms ack timeout) |
-| `node.diagnostics` log tail cap (`maxDiagnosticsLogBytes`) | ≤ 64 KiB / ≤ 100 lines (`admin`-only, secret-redacted) |
+| `node.diagnostics` log tail cap (`maxDiagnosticsLogBytes`) | ≤ 64 KiB / ≤ 100 lines (secret-redacted) |
 
 ## Conventions (every layer)
 
@@ -168,24 +168,14 @@ Other commands: `pika-node clients` (or `clients list`) lists allowed and pendin
 
 Allowlisted clients live in `$PIKA_NODE_HOME/node.sqlite` (`clients(fingerprint, public_key, label, added_at, role, extras_json)` and `pending_clients(fingerprint, public_key, label, at)`, mode `0600`, `PRAGMA user_version = 1`). A pending entry is created only after a valid `hs3` signature, so the server cannot add keys whose private half it does not hold. Even so, a compromised server can plant its own key as a pending entry. It cannot make the user's command match that entry without a 2⁸⁰ prefix collision.
 
-### Privilege matrix (`role: "admin" | "member"`)
+### Unified allowlisted client privileges (`role` wire compatibility)
 
-Each allowlisted entry in `node.sqlite` (`clients.role`) carries a required `role: "admin" | "member"` (and daemon inner `welcome` reports required `buildNumber`, `activeRuns`, and `role`). Under option B, browser clients are always `"member"`; `"admin"` is reserved for locally anchored clients (`apps/desktop` writing `$PIKA_NODE_HOME/node.sqlite` locally via `@pika/node/setup`) or remote join clients verified by SHA-256 hash inside `pkt_<secret>.<sha256_hex(adminPublicKey)>`. The daemon reports the negotiated `role` in `welcome.role` and enforces `role === "admin"` (answering error code `forbidden` to `"member"` clients) on:
+Pika is a single-owner system where any allowlisted client already holds interactive shell (`term.*`), filesystem (`fs.*`), and agent execution (`agent.*`) access on the node. Accordingly, **every allowlisted client key in `$PIKA_NODE_HOME/node.sqlite` has unified full owner privileges** — the hard security boundaries are the E2E allowlist itself (`clients` table + immediate `client_removed` revocation + fail-closed on DB errors), the `$PIKA_NODE_HOME` / `~/.pi/agent` path-deny policy, and explicit per-node opt-in policies such as `config.desktop = "control"` for interactive `DesktopTab` input.
 
-| Request / Operation | `"member"` | `"admin"` |
-| --- | --- | --- |
-| `term.*`, `fs.*`, `git.status`, `checkouts.list`, `checkout.add/hide/unhide/update`, `worktree.*`, `clients.list` | Allowed | Allowed |
-| `agent.list/spawn/prewarm/attach/entries/entry_read/detach/command/respond/archive/resume/stop/models`, `conversation.updateTools`, `bot.*` | Allowed | Allowed |
-| `browser.*`, `rtc.open` (`terminal`/`browser`/`desktop` view-only), `rtc.close`, `lsp.status/open/change/save/close/request/read_target/focus/cancel` | Allowed | Allowed |
-| `node.diagnostics({ includeLogs: false })` | Allowed (metrics only) | Allowed |
-| `clients.allow`, `clients.remove` | `forbidden` | Allowed |
-| `models.*` (`status`, `login_start`, `login_respond`, `login_cancel`, `logout`, `sync_magpie`) | `forbidden` | Allowed |
-| `checkout.clone`, `checkout.create` | `forbidden` | Allowed |
-| `agent.delete` | `forbidden` | Allowed |
-| `node.upgrade` | `forbidden` | Allowed |
-| `lsp.restart`, `lsp.trust_root`, `lsp.config_set`, `lsp.install`, `lsp.install_cancel`, `lsp.uninstall` | `forbidden` | Allowed |
-| `node.diagnostics({ includeLogs: true })` (redacted `<= 64 KiB` log tails) | `forbidden` | Allowed |
-| `DesktopTab` `rtc.control({ mode: "interactive" })` & `rtc.clipboard` | `forbidden` | Allowed (requires `desktop: "control"`) |
+For N/N-1 wire and SQLite compatibility (`COMPATIBILITY.md`), `clients.role` (`"admin" | "member"`) and `welcome.role` remain present:
+- New client approvals (`clients.allow`, `pika-node clients add`, `pika-node join`, Desktop local bootstrap) store `role: "admin"`.
+- The daemon treats every allowlisted row (including legacy `"member"` rows in existing `node.sqlite` files) as fully authorized and emits `welcome.role: "admin"`.
+- Interactive `DesktopTab` control (`rtc.control({ mode: "interactive" })` and `rtc.clipboard`) continues to require explicit `config.desktop === "control"` opt-in on the node.
 
 ## 4. Inner messages (client ↔ node)
 
@@ -401,20 +391,20 @@ Bridges cancelable `ModelRuntime.login(providerId, authType, AuthInteraction)` i
 | `models.sync_magpie` | `providerId?`, `apiKey`, `baseUrl?`, `env?` | `{ providerId, synced: boolean }` |
 
 - **Events:** `models.login_event` (`info`, `auth_url`, `device_code`, `progress`, `complete`, `error`, `cancelled`), `models.login_prompt` (`text`, `secret`, `select`, `manual_code`, with `60 s` prompt timeout), and `models.login_prompt_cancel`.
-- **Secret direction:** `models.sync_magpie` accepts only freshly entered credentials from the initiating `admin` client; the daemon never reads stored secrets back out of `auth.json`.
+- **Secret direction:** `models.sync_magpie` accepts only freshly entered credentials from the initiating client; the daemon never reads stored secrets back out of `auth.json`.
 
 ### Node operations (`clients.*`, `node.upgrade`, `node.diagnostics`)
 
 | Request | Params | Result |
 | --- | --- | --- |
 | `clients.list` | — | `{ clients: ClientKey[], pending: PendingClient[] }` |
-| `clients.allow` (`admin`) | `fingerprint`, `role?: "admin" \| "member"`, `label?` | `{ client: ClientKey }` |
-| `clients.remove` (`admin`) | `fingerprint` | `{ removed?: boolean }` |
-| `node.upgrade` (`admin`) | `version?`, `force?: boolean`, `drainTimeoutSec?` (default `300`) | `{ status: "upgrading" \| "up_to_date" \| "drained" \| "aborted", currentVersion, targetVersion?, buildNumber?, activeRuns?, message? }` |
-| `node.diagnostics` | `includeLogs?: boolean` (`admin`-only when `true`) | `NodeDiagnosticsResult` |
+| `clients.allow` | `fingerprint`, `role?: "admin" \| "member"` (defaults to `"admin"`), `label?` | `{ client: ClientKey }` |
+| `clients.remove` | `fingerprint` | `{ removed?: boolean }` |
+| `node.upgrade` | `version?`, `force?: boolean`, `drainTimeoutSec?` (default `300`) | `{ status: "upgrading" \| "up_to_date" \| "drained" \| "aborted", currentVersion, targetVersion?, buildNumber?, activeRuns?, message? }` |
+| `node.diagnostics` | `includeLogs?: boolean` | `NodeDiagnosticsResult` |
 
 - **Bounded monotonic `node.upgrade`:** fetches release manifests strictly from an independent release origin (default GitHub Releases `DEFAULT_RELEASE_URL`; **strictly rejects any origin matching `PIKA_URL`**), verifies an embedded Ed25519 publisher signature + artifact SHA-256 + **strictly increasing `buildNumber`** (downgrade protection), drains active runs up to `drainTimeoutSec` (default `300 s`, aborting cleanly unless `force: true`), and atomically flips the runtime symlink.
-- **Scrubbed `node.diagnostics` (RFC-006):** returns OS/arch, Node/daemon versions, uptime, daemon RSS, `$PIKA_NODE_HOME` + checkout `statfs` `disks[]` (`lowSpace: true` below `10%` free), per-session `workers[]` (`rootSessionId`, `pid`, `rssBytes`, `heapUsedBytes`, `runState`, `uptimeMs`), `activeProcessesCount`, `rttMs`, `iceCandidateType`, `rtcP2pBytes`, `rtcTurnBytes`, `rawSdkDeltas`, and `coalescedWsFrames`. When `includeLogs: true` (`role === "admin"` required; `"member"` receives `forbidden`), includes `daemon.log` + worker `stderr` redacted of secrets (`pkn_`, `pko_`, `pkt_`, `Bearer`, API keys) and capped at **`<= 64 KiB` / `<= 100` lines**.
+- **Scrubbed `node.diagnostics` (RFC-006):** returns OS/arch, Node/daemon versions, uptime, daemon RSS, `$PIKA_NODE_HOME` + checkout `statfs` `disks[]` (`lowSpace: true` below `10%` free), per-session `workers[]` (`rootSessionId`, `pid`, `rssBytes`, `heapUsedBytes`, `runState`, `uptimeMs`), `activeProcessesCount`, `rttMs`, `iceCandidateType`, `rtcP2pBytes`, `rtcTurnBytes`, `rawSdkDeltas`, and `coalescedWsFrames`. When `includeLogs: true`, includes `daemon.log` + worker `stderr` redacted of secrets (`pkn_`, `pko_`, `pkt_`, `Bearer`, API keys) and capped at **`<= 64 KiB` / `<= 100` lines**.
 
 ### Zero-display CDP `BrowserTab` (`browser.*` & `Human Browser Lease`, RFC-005)
 

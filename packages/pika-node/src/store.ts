@@ -744,7 +744,7 @@ export function allowPending(
 				publicKey: entry.publicKey,
 				label: options.label?.trim() || entry.label,
 				addedAt: now,
-				role: options.role ?? "member",
+				role: options.role ?? "admin",
 			});
 			db.prepare("DELETE FROM pending_clients WHERE fingerprint = ?").run(entry.fingerprint);
 			return saved;
@@ -857,13 +857,17 @@ export class Allowlist {
 	}
 
 	has(fingerprint: string): boolean {
-		return this.#roles.has(fingerprint);
+		return !this.error && this.#roles.has(fingerprint);
 	}
+	/**
+	 * Every allowlisted client has unified owner privileges (`"admin"` on the wire for N/N-1
+	 * compatibility, including legacy `"member"` SQLite rows). Fails closed when unlisted or on DB error.
+	 */
 	roleOf(fingerprint: string): ClientRole {
-		return this.#roles.get(fingerprint) ?? "member";
+		return !this.error && this.#roles.has(fingerprint) ? "admin" : "member";
 	}
 	isAdmin(fingerprint: string): boolean {
-		return this.#roles.get(fingerprint) === "admin";
+		return !this.error && this.#roles.has(fingerprint);
 	}
 
 	close(): void {
