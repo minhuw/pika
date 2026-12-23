@@ -2282,8 +2282,14 @@ async fn astra_p1_10_p0_05_p2_03_freeze_routes_order_id_stage1_capability_and_he
     assert!(agg_json["conv"].get("stage1Capable").is_none());
 
     // 4. P2-03: `/api/health` additive `cloudMode` alongside backward-compatible `cloudCapabilities`
-    // 4a. Cloud fully off -> `cloudMode` omitted
+    // 4a. Cloud fully off -> `cloudMode` omitted, `Cache-Control: no-store` always present
     let h_off = disabled_h.call("/api/health", "GET", vec![], vec![]).await;
+    assert!(
+        h_off
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store")
+    );
     let hv_off: Value = serde_json::from_slice(&h_off.body).unwrap();
     assert!(hv_off.get("cloudMode").is_none());
     assert!(hv_off.get("cloudCapabilities").is_none());
@@ -2296,6 +2302,12 @@ async fn astra_p1_10_p0_05_p2_03_freeze_routes_order_id_stage1_capability_and_he
     mixed_cfg.cloud_conv_pause_exec = true;
     let mut h_mixed = WorkerHarness::new(mixed_cfg);
     let hm_resp = h_mixed.call("/api/health", "GET", vec![], vec![]).await;
+    assert!(
+        hm_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store")
+    );
     let hv_mixed: Value = serde_json::from_slice(&hm_resp.body).unwrap();
     assert!(hv_mixed["cloudCapabilities"].is_array());
     assert_eq!(

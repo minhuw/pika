@@ -1851,6 +1851,43 @@ describe("RFC-010 Astra audit fixes (P0-01, P1-04, P2-02, P2-03, P2-04)", () => 
 		expect(document.querySelector("[data-cloud-readonly-composer]")).not.toBeNull();
 		expect(document.querySelector("[data-cloud-readonly-seal]")).toBeNull();
 
+		// 4b) Draft empty state under read-only modes does not instruct picking a model/tools below
+		const frozenDraftCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: { enabled: true, acceptNew: false, drainMode: false, pauseExec: false },
+			drainMode: false,
+			pauseExec: false,
+			acceptNew: false,
+			canSeal: false,
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			models: { providers: [], models: [] },
+		});
+		rerender(<CloudConversationCanvas ctrl={frozenDraftCtrl} onOpenCloudSettings={() => {}} />);
+		const frozenEmpty = document.querySelector("[data-cloud-draft-empty]");
+		expect(frozenEmpty?.textContent).toContain("New cloud messages paused");
+		expect(frozenEmpty?.textContent).not.toContain("Pick a model");
+		expect(document.querySelector("[data-cloud-configure-magpie]")).not.toBeNull();
+
+		const drainDraftCtrl = makeController({
+			capabilities: fullCaps,
+			cloudMode: { enabled: false, acceptNew: false, drainMode: true, pauseExec: false },
+			drainMode: true,
+			pauseExec: false,
+			acceptNew: false,
+			canSeal: true,
+			draftMode: true,
+			selectedId: undefined,
+			activeDetail: undefined,
+			models: { providers: [], models: [] },
+		});
+		rerender(<CloudConversationCanvas ctrl={drainDraftCtrl} onOpenCloudSettings={() => {}} />);
+		const drainEmpty = document.querySelector("[data-cloud-draft-empty]");
+		expect(drainEmpty?.textContent).toContain("Cloud Conversations are draining");
+		expect(drainEmpty?.textContent).not.toContain("Pick a model");
+		expect(document.querySelector("[data-cloud-configure-magpie]")).toBeNull();
+
 		// 5) End-to-end hook derivation: useCloudConversations + CloudConversationCanvas
 		cleanup();
 		const hookFetch: typeof fetch = async (input) => {

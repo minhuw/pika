@@ -1276,11 +1276,21 @@ export function CloudConversationCanvas({
 					{isDraft ? (
 						<div className="flex flex-col items-center justify-center py-14 text-center" data-cloud-draft-empty="">
 							<KubaiConversationHero size={48} className="mb-3" />
-							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">Start a conversation</h2>
+							<h2 className="text-[18px] font-semibold tracking-[-0.02em] text-ink">
+								{isReadOnly
+									? isDrainMode
+										? "Cloud Conversations are draining"
+										: isPausedExec
+											? "Cloud execution is paused"
+											: "New cloud messages paused"
+									: "Start a conversation"}
+							</h2>
 							<p className="mt-1.5 max-w-[440px] text-[13px] leading-[1.55] text-muted">
-								Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below.
+								{isReadOnly
+									? "Select an existing conversation in the sidebar to inspect transcripts or export NDJSON."
+									: "Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below."}
 							</p>
-							{!ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
+							{!isDrainMode && !ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
 								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
 									<Settings size={13} {...ICON} />
 									<span>Configure Cloud Magpie</span>

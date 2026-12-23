@@ -122,7 +122,7 @@ where
     {
         body["revision"] = json!(rev);
     }
-    ok_json(&body)
+    ok_json(&body).with_no_store()
 }
 
 pub(super) fn handle_node_magpie_sync_route<M, O, Z, T>(

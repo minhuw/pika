@@ -1696,6 +1696,142 @@ describe("scripts/deploy-edge.sh Cloudflare REST API probe, DAG, rollback, and s
 		expect(okCalls[1]?.args).toEqual(["deploy", "--var", `PIKA_CONV_VERSION:${expectedDefaultConvVersion}`]);
 	});
 
+	it("waits past the old 5-attempt propagation limit on Step A, sends Cache-Control: no-cache, and alerts loudly if aborted after Step A", async () => {
+		const primarySecret = "delayed-prop-primary-secret-0123456789abcdef";
+		const fp = sha256Fp(primarySecret);
+		const r2Store = new Map<string, string>();
+		const fixture = createDeployFixture(
+			renderedOutputs({
+				enable_cloud_conv: true,
+				pika_cloud_conv_enabled: true,
+				pika_cloud_conv_accept_new: true,
+			}),
+		);
+		let stepAHealthPolls = 0;
+		const seenCacheControl: Record<string, string[]> = { health: [], auth: [] };
+		const server = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, r2Store)) return;
+			const calls = readWranglerCalls(fixture.wranglerLog);
+			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
+			const convDeployed = calls.some((c) => c.worker === "pika-conv" && c.args[0] === "deploy");
+			const fullEdgeDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "full");
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// existing stage1-capable worker\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				seenCacheControl.health.push(String(req.headers["cache-control"] ?? ""));
+				if (nowriteDeployed && !convDeployed && !fullEdgeDeployed) {
+					stepAHealthPolls += 1;
+				}
+				// Simulate Cloudflare edge propagation lag: first 6 Step A probes still hit old 0.7.0 / acceptNew=true.
+				const propagatedStepA = nowriteDeployed && stepAHealthPolls >= 7;
+				const liveVersion = fullEdgeDeployed || propagatedStepA ? "0.8.0" : "0.7.0";
+				const liveAcceptNew = fullEdgeDeployed ? true : !propagatedStepA;
+				res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: liveVersion,
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: liveAcceptNew, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				seenCacheControl.auth.push(String(req.headers["cache-control"] ?? ""));
+				res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+						conv: {
+							primaryFp: fp,
+							nextFp: null,
+							sendKey: "primary",
+							proto: "1",
+							workerVersion: convDeployed ? expectedDefaultConvVersion : "0.7.0-old0000",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const res = await runDeploy(fixture, ["--verify-url", server.baseUrl, "--expected-health-version", "0.8.0"], {
+			CLOUDFLARE_API_BASE_URL: server.baseUrl,
+			PIKA_CLOUD_CONV_SECRET: primarySecret,
+			// Empty string exercises the script's built-in default (30 attempts) while keeping interval 0s for fast tests.
+			PIKA_VERIFY_ATTEMPTS: "",
+		});
+		expect(res.status, res.stdout + res.stderr).toBe(0);
+		expect(stepAHealthPolls).toBe(7);
+		expect(seenCacheControl.health.length).toBeGreaterThan(0);
+		expect(seenCacheControl.health.every((v) => v === "no-cache")).toBe(true);
+		expect(seenCacheControl.auth.length).toBeGreaterThan(0);
+		expect(seenCacheControl.auth.every((v) => v === "no-cache")).toBe(true);
+		expect(res.stderr).not.toContain("CRITICAL: aborted after Candidate Step A");
+
+		// Now verify that aborting after Step A deployed temporary ACCEPT_NEW="false" prints a loud CRITICAL warning + GH Actions annotation.
+		const failR2Store = new Map<string, string>();
+		const failFixture = createDeployFixture(
+			renderedOutputs({
+				enable_cloud_conv: true,
+				pika_cloud_conv_enabled: true,
+				pika_cloud_conv_accept_new: true,
+			}),
+		);
+		const failServer = await startMockServer((req, res, body) => {
+			if (handleMockR2Request(req, res, body, failR2Store)) return;
+			const calls = readWranglerCalls(failFixture.wranglerLog);
+			const nowriteDeployed = calls.some((c) => c.worker === "pika-edge" && c.args[0] === "deploy" && c.configKind === "nowrite");
+			if (req.url === "/accounts/0123456789abcdef0123456789abcdef/workers/scripts/pika") {
+				res.writeHead(200).end("// existing stage1-capable worker\n");
+				return;
+			}
+			if (req.url === "/api/health") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						ok: true,
+						version: nowriteDeployed ? "0.8.0" : "0.7.0",
+						features: ["nodes", "cloud_conversations"],
+						cloudMode: { enabled: true, acceptNew: !nowriteDeployed, drainMode: false, pauseExec: false },
+					}),
+				);
+				return;
+			}
+			if (req.url === "/__internal/cloud-conv/auth-status") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						edge: { primaryFp: fp, nextFp: null, sendKey: "primary", proto: "1", stage1Capable: true, pikaDoSchemaVersion: 1 },
+						conv: {
+							primaryFp: fp,
+							nextFp: null,
+							sendKey: "primary",
+							proto: "1",
+							// Stuck on old conv version so Step B fails verification after Step A deployed temporary no-write Edge.
+							workerVersion: "0.7.0-stuck00",
+						},
+					}),
+				);
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		const failRes = await runDeploy(failFixture, ["--verify-url", failServer.baseUrl], {
+			CLOUDFLARE_API_BASE_URL: failServer.baseUrl,
+			PIKA_CLOUD_CONV_SECRET: primarySecret,
+			GITHUB_ACTIONS: "true",
+		});
+		expect(failRes.status).not.toBe(0);
+		expect(failRes.stderr).toContain("CRITICAL: aborted after Candidate Step A deployed temporary PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\"");
+		expect(failRes.stdout).toContain("::error::deploy-edge: CRITICAL: aborted after Candidate Step A");
+	});
+
 	it("P1-13 + Astra P0-02: two-phase intent-first R2 high-water mark, shared atomic ops lock (If-None-Match / If-Match 412), and crash-mid-deploy pendingVersion downgrade block", async () => {
 		const r2Store = new Map<string, string>();
 		const r2Requests: MockR2RequestRecord[] = [];
@@ -3176,6 +3312,7 @@ describe("CI/CD workflows and COMPATIBILITY.md RFC-010 contract", () => {
 		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_S3_ENDPOINT:");
 		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_ACCESS_KEY_ID:");
 		expect(deployYml).toContain("PIKA_CLOUD_DEPLOY_R2_SECRET_ACCESS_KEY:");
+		expect(deployYml).toContain("--expected-health-version");
 
 		// Ensure all 3 Terraform steps wire all 5 TF_VAR_pika_cloud_conv_* variables.
 		expect(deployYml.match(/TF_VAR_pika_cloud_conv_enabled:/g)?.length).toBe(3);

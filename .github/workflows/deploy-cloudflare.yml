@@ -491,6 +491,10 @@ jobs:
             fi
             extra_flags+=(--sync-cloud-conv-secret)
           fi
+          expected_health_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/pika-backend/Cargo.toml | head -1)
+          if [[ -n "$expected_health_ver" ]]; then
+            extra_flags+=(--expected-health-version "$expected_health_ver")
+          fi
           ./scripts/deploy-edge.sh --tf-dir "$TF_DIR" "${extra_flags[@]}"
 
       - name: Verify live Worker /api/health version
@@ -527,14 +531,14 @@ jobs:
           url="${base_url}/api/health"
           echo "Verifying $url reports version $expected..."
           body=""
-          for attempt in $(seq 1 15); do
-            body=$(curl -fsS "$url" 2>/dev/null || true)
+          for attempt in $(seq 1 30); do
+            body=$(curl -fsS -H "Cache-Control: no-cache" "$url" 2>/dev/null || true)
             actual=$(jq -r '.version // empty' <<<"$body" 2>/dev/null || true)
             if [[ "$actual" == "$expected" ]]; then
               echo "Verified live health: $body"
               exit 0
             fi
-            echo "Attempt $attempt/15: got version='${actual:-<unreachable>}' (expected '$expected'), retrying in 2s..."
+            echo "Attempt $attempt/30: got version='${actual:-<unreachable>}' (expected '$expected'), retrying in 2s..."
             sleep 2
           done
           echo "::error::Live $url did not report expected version $expected (last body: ${body:-<empty>})"

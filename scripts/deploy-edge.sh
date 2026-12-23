@@ -38,8 +38,9 @@ verify_url="${PIKA_EDGE_URL:-}"
 expected_health_version="${PIKA_EXPECTED_HEALTH_VERSION:-}"
 conv_version_override="${PIKA_CONV_VERSION:-}"
 stage1_manifest="${PIKA_STAGE1_MANIFEST:-}"
-verify_attempts="${PIKA_VERIFY_ATTEMPTS:-5}"
+verify_attempts="${PIKA_VERIFY_ATTEMPTS:-30}"
 verify_interval_sec="${PIKA_VERIFY_INTERVAL_SEC:-2}"
+pre_probe_attempts="${PIKA_PRE_PROBE_ATTEMPTS:-${PIKA_VERIFY_ATTEMPTS:-5}}"
 owner_token="${PIKA_OWNER_TOKEN:-}"
 decomm_cookie="${PIKA_DECOMMISSION_COOKIE:-}"
 decomm_tokens_json="${PIKA_DECOMMISSION_TOKENS_JSON:-}"
@@ -179,6 +180,10 @@ Environment:
   R2_SECRET_ACCESS_KEY                R2 S3 secret access key (mapped to AWS_SECRET_ACCESS_KEY if unset; reused by R2 S3 ops state)
   PIKA_EDGE_URL                       Explicit Edge base URL for live verification
   PIKA_CUSTOM_DOMAIN                  Optional custom domain hostname for live verification
+  PIKA_EXPECTED_HEALTH_VERSION        Optional expected `version` asserted in post-deploy `/api/health` checks
+  PIKA_VERIFY_ATTEMPTS                Post-deploy `/api/health` & `auth-status` retry attempts (default: 30)
+  PIKA_VERIFY_INTERVAL_SEC            Seconds between post-deploy verification retries (default: 2)
+  PIKA_PRE_PROBE_ATTEMPTS             Pre-deploy Stage 1 probe retry attempts (default: PIKA_VERIFY_ATTEMPTS or 5)
   PIKA_CLOUD_CONV_ENABLED             When set, must match rendered wrangler.toml (and enable_cloud_conv when truthy)
   PIKA_CLOUD_CONV_ACCEPT_NEW          When set, must match rendered wrangler.toml (fails closed on drift)
   PIKA_CLOUD_CONV_DRAIN_MODE          When set, must match rendered wrangler.toml (fails closed on drift)
@@ -854,6 +859,7 @@ header = "X-Pika-Cloud-Conv-Proto: 1"
 header = "X-Pika-Cloud-Conv-Key-Id: ${candidate_key}"
 header = "X-Pika-Cloud-Conv-Timestamp: ${ts_ms}"
 header = "X-Pika-Cloud-Conv-Token: ${sig}"
+header = "Cache-Control: no-cache"
 header = "Accept: application/json"
 EOF
       )" || c_rc=$?
@@ -1155,7 +1161,15 @@ r2_tmp_file=""
 deploy_lease_id=""
 deploy_lock_held=0
 deploy_lock_etag=""
+temp_nowrite_edge_deployed=0
 cleanup() {
+  if (( temp_nowrite_edge_deployed == 1 )); then
+    local stranded_msg="deploy-edge: CRITICAL: aborted after Candidate Step A deployed temporary PIKA_CLOUD_CONV_ACCEPT_NEW=\"false\" to live Edge; Cloud Conversations remain PAUSED (read-only) until a subsequent deploy completes Step B/C (or rolls back)."
+    echo "$stranded_msg" >&2
+    if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+      echo "::error::${stranded_msg}"
+    fi
+  fi
   if (( deploy_lock_held == 1 )) && [[ -n "${state_bucket:-}" ]]; then
     release_remote_ops_lock "$state_bucket" 0 || true
   fi
@@ -2675,7 +2689,7 @@ verify_live_health() {
   local last_err=""
   while (( attempt <= verify_attempts )); do
     local body=""
-    if body="$(curl -fsS --max-time 15 "$health_url" 2>/dev/null)"; then
+    if body="$(curl -fsS --max-time 15 -H "Cache-Control: no-cache" -H "Accept: application/json" "$health_url" 2>/dev/null)"; then
       last_body="$body"
       local check_res=""
       check_res="$(
@@ -2761,7 +2775,7 @@ probe_live_health_writer_active() {
   local base_url="$1"
   local health_url="${base_url%/}/api/health"
   local body=""
-  if ! body="$(curl -fsS --max-time 10 "$health_url" 2>/dev/null)"; then
+  if ! body="$(curl -fsS --max-time 10 -H "Cache-Control: no-cache" -H "Accept: application/json" "$health_url" 2>/dev/null)"; then
     return 1
   fi
   local active=""
@@ -2818,12 +2832,12 @@ probe_live_stage1_and_auth_status() {
 
   local attempt=1
   local last_err=""
-  while (( attempt <= verify_attempts )); do
+  while (( attempt <= pre_probe_attempts )); do
     local tmp_health_body
     tmp_health_body="$(mktemp "${TMPDIR:-/tmp}/pika-pre-health.XXXXXX")"
     local h_code=""
     local h_rc=0
-    h_code="$(curl -sS --max-time 15 -H "Accept: application/json" -o "$tmp_health_body" -w '%{http_code}' "$health_url")" || h_rc=$?
+    h_code="$(curl -sS --max-time 15 -H "Cache-Control: no-cache" -H "Accept: application/json" -o "$tmp_health_body" -w '%{http_code}' "$health_url")" || h_rc=$?
     local health_body
     health_body="$(cat "$tmp_health_body" 2>/dev/null || true)"
     rm -f "$tmp_health_body"
@@ -2884,6 +2898,7 @@ header = "X-Pika-Cloud-Conv-Proto: 1"
 header = "X-Pika-Cloud-Conv-Key-Id: ${candidate_key}"
 header = "X-Pika-Cloud-Conv-Timestamp: ${ts_ms}"
 header = "X-Pika-Cloud-Conv-Token: ${sig}"
+header = "Cache-Control: no-cache"
 header = "Accept: application/json"
 EOF
           )" || c_rc=$?
@@ -3008,12 +3023,12 @@ EOF
       fi
     fi
 
-    if (( attempt < verify_attempts )); then
+    if (( attempt < pre_probe_attempts )); then
       local sleep_sec=$(( verify_interval_sec * attempt ))
       if (( sleep_sec > 15 )); then
         sleep_sec=15
       fi
-      echo "deploy-edge: pre-deploy Stage 1 probe attempt ${attempt}/${verify_attempts} (${last_err}), retrying in ${sleep_sec}s..."
+      echo "deploy-edge: pre-deploy Stage 1 probe attempt ${attempt}/${pre_probe_attempts} (${last_err}), retrying in ${sleep_sec}s..."
       if (( sleep_sec > 0 )); then
         sleep "$sleep_sec"
       fi
@@ -3086,6 +3101,7 @@ header = "X-Pika-Cloud-Conv-Proto: 1"
 header = "X-Pika-Cloud-Conv-Key-Id: ${candidate_key}"
 header = "X-Pika-Cloud-Conv-Timestamp: ${ts_ms}"
 header = "X-Pika-Cloud-Conv-Token: ${sig}"
+header = "Cache-Control: no-cache"
 header = "Accept: application/json"
 EOF
       )" || c_rc=$?
@@ -3909,6 +3925,7 @@ elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verifi
     cd "$worker_dir"
     "$wrangler_bin" deploy -c "$nowrite_toml" ${wrangler_args[@]+"${wrangler_args[@]}"}
   )
+  temp_nowrite_edge_deployed=1
   rm -f "$nowrite_toml"
   nowrite_toml=""
   verify_live_health "$resolved_live_url" "$target_cloud_enabled" "false" "$target_drain_mode" "$target_pause_exec"
@@ -3925,6 +3942,7 @@ elif (( cloud_conv_enabled == 1 && writer_enabled == 1 && live_stage1_pre_verifi
     cd "$worker_dir"
     "$wrangler_bin" deploy ${wrangler_args[@]+"${wrangler_args[@]}"}
   )
+  temp_nowrite_edge_deployed=0
 
   verify_live_health "$resolved_live_url" "$target_cloud_enabled" "true" "$target_drain_mode" "$target_pause_exec"
   verify_cloud_conv_auth_status "$resolved_live_url" "1" "$expected_conv_version"
