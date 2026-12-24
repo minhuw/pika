@@ -124,6 +124,9 @@ export interface WorkspaceViewProps {
 	onSelectChangedFile?: (path: string) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
+	onOpenMemory?: (scopeKey?: string) => void;
+	projectKey?: string;
+	projectName?: string;
 	onChangeServiceTier?: (agentId: string, tier: ServiceTier) => void | Promise<void>;
 	majorMode?: MajorMode;
 	highlightsOpen?: boolean;
@@ -368,6 +371,11 @@ export function WorkspaceView(props: WorkspaceViewProps) {
 								onNewTerminal: props.onNewProjectTerminal,
 								onKillTerminal: props.onKillTerminal,
 								onRestartTerminal: props.onRestartTerminal,
+								chatrooms: props.chatrooms,
+								onSelectChatroom: props.onSelectChatroom,
+								onOpenMemory: props.onOpenMemory,
+								projectKey: props.projectKey,
+								projectName: props.projectName,
 								changedFiles: props.changedFileItems,
 								onSelectChangedFile: props.onSelectChangedFile,
 							})}
@@ -593,8 +601,11 @@ function ThreadTabShellBody({ tab, view }: { tab: AgentTab | DraftTab; view: Wor
 	);
 
 	const hudContextValue = useMemo(
-		() => ({ ...opt({ telemetry, serviceTier, chatrooms, onSelectChatroom: view.onSelectChatroom }), onChangeServiceTier: handleChangeServiceTier }),
-		[chatrooms, handleChangeServiceTier, serviceTier, telemetry, view.onSelectChatroom],
+		() => ({
+			...opt({ telemetry, serviceTier, chatrooms, onSelectChatroom: view.onSelectChatroom, onOpenMemory: view.onOpenMemory }),
+			onChangeServiceTier: handleChangeServiceTier,
+		}),
+		[chatrooms, handleChangeServiceTier, serviceTier, telemetry, view.onOpenMemory, view.onSelectChatroom],
 	);
 	const aa = view.agentActions;
 	const {

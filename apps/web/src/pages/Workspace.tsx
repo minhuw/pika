@@ -64,6 +64,7 @@ import {
 	useWorkspaceProjects,
 } from "./workspace/useNodeWorkspaceHooks";
 import { useSurfaceModes } from "./workspace/useSurfaceModes";
+import { useChatroomsWorkspace } from "./workspace/useChatroomsWorkspace";
 import { useTerminalPaneActions } from "./workspace/useTerminalPaneActions";
 import { useWorkspaceCommands } from "./workspace/useWorkspaceCommands";
 import { WorkspaceFrame, WorkspaceMainCanvas } from "./workspace/WorkspaceCanvas";
@@ -176,6 +177,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const { keys, keysVersion, presentation, projects: workspaceProjects } = useWorkspaceProjects(api, snapshot);
 	const serverWorkspaces = useServerWorkspaces({ api, client, snapshot, domain, shell });
 	const botsCtrl = useBotsWorkspace({ api, client, snapshot, domain });
+	const chatroomsCtrl = useChatroomsWorkspace({ enabled: domain === "chatrooms", baseRoute: "/workspace/chatrooms" });
 	const cloudCtrl = useCloudConversations({
 		enabled: cloudEnabled,
 		capabilities: cloudCapabilities,
@@ -707,7 +709,6 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 			snapshot={snapshot}
 			darwinDesktop={darwinDesktop}
 			cloudEnabled={cloudEnabled}
-			relayOn={relayOn}
 			onlineSessions={onlineSessions}
 			needs={inbox.layout.needs.length}
 			failed={inbox.layout.failed.length}
@@ -773,7 +774,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 	const activeAgentRunning = isAgentRunning(activeAgentRunState);
 	const canAgent = Boolean(ready && client?.capabilities(ready.info.id).has("agent"));
 	const canRtc = Boolean(ready && client?.capabilities(ready.info.id).has("rtc"));
-	const sidebarShown = domain !== "chatrooms" && domain !== "fleet" && layout.railOpen;
+	const sidebarShown = domain !== "fleet" && layout.railOpen;
 
 	const singleGroupTabs: readonly WorkspaceTab[] = (() => {
 		if (!workspace) return [];
@@ -832,6 +833,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							serverWorkspaces={serverWorkspaces}
 							botsCtrl={botsCtrl}
 							cloudCtrl={cloudCtrl}
+							chatroomsCtrl={chatroomsCtrl}
 							onSelectPikaSection={cmd.handleSelectPikaSection}
 							onRoot={(next) => setPicked({ key: rootKey, root: next })}
 							onOpenChange={(change) => ready && terminalCtrl.openChange(ready.info.id, change)}
@@ -870,7 +872,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					) : undefined
 				}
 				topStrip={
-					domain === "bots" || (domain === "conversations" && sidebarShown) ? undefined : (
+					domain === "bots" || domain === "chatrooms" || (domain === "conversations" && sidebarShown) ? undefined : (
 						<WorkspaceTopBar
 							client={client}
 							darwinDesktop={darwinDesktop}
@@ -942,6 +944,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 						openPlace={openPlace}
 						openEditor={terminalCtrl.openEditor}
 						cloudConversations={cloudCtrl.enabled ? cloudCtrl.conversations : []}
+						relayOn={relayOn}
 						onSelectThread={(key) => {
 							if (domain !== "agents") {
 								shell.setDomain("agents");
@@ -955,6 +958,8 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 							cloudCtrl.selectConversation(id);
 							if (domain !== "conversations") cmd.handleSelectDomain("conversations");
 						}}
+						onSelectChatroom={cmd.handleSelectChatroom}
+						onOpenChatrooms={() => cmd.handleSelectDomain("chatrooms")}
 						newTerminal={newTerminal}
 						handleConnectProvider={handleConnectProvider}
 						refreshWorkspaces={serverWorkspaces.refreshWorkspaces}
@@ -1005,6 +1010,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					{...(codeBranch ? { codeBranch } : {})}
 					codeChangedCount={codeChangedCount}
 					onSelectChatroom={cmd.handleSelectChatroom}
+					onOpenMemory={cmd.handleOpenMemory}
 					onConnectProvider={handleConnectProvider}
 					onRefreshChanges={() => void changes?.refresh()}
 					onLayout={onLayout}
@@ -1021,6 +1027,7 @@ function NodesWorkspaceContent({ routeView }: { routeView: WorkspaceRouteView })
 					agentCtrl={agentCtrl}
 					botsCtrl={botsCtrl}
 					cloudCtrl={cloudCtrl}
+					chatroomsCtrl={chatroomsCtrl}
 					sidebarShown={sidebarShown}
 					darwinDesktop={darwinDesktop}
 					surfaces={surfaces}

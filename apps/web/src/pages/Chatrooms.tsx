@@ -45,8 +45,8 @@ export function ChatroomsPage({ baseRoute = "/chatrooms" }: { baseRoute?: string
 	if (availability === "loading") {
 		return (
 			<div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-				<div className="border-b border-line bg-sidebar px-4 py-2.5">
-					<h1 className="text-[16px] leading-6 font-semibold tracking-[-0.01em]">Chatrooms</h1>
+				<div className="flex h-11 items-center border-b border-line bg-sidebar px-4">
+					<h1 className="text-[14px] font-semibold tracking-[-0.015em] text-ink">Chatrooms</h1>
 				</div>
 				<div className="p-6">
 					<SkeletonLines lines={4} />

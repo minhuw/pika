@@ -29,6 +29,7 @@ import type { RailNode } from "../../nodes/workspace/places";
 import { enrolCommand, errorMessage } from "./store";
 import type { useAgentWorkspaceActions, useServerWorkspaces } from "./useAgentWorkspaceActions";
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
+import { ChatroomsWorkbenchSidebar, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
 import { DEFAULT_DESKTOP_DISPLAYS, type useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
 import { selectWorkspaceSidebar } from "./shellSelectors";
@@ -62,6 +63,7 @@ export interface WorkspaceSidebarProps {
 	serverWorkspaces: ReturnType<typeof useServerWorkspaces>;
 	botsCtrl: BotsWorkspaceController;
 	cloudCtrl: CloudConversationsController;
+	chatroomsCtrl: ChatroomsWorkspaceController;
 	onSelectPikaSection: (section: PikaArchiveSection) => void;
 	onRoot: (next: string) => void;
 	onOpenChange: (change: Change) => void;
@@ -103,13 +105,15 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 							? "Conversations"
 							: domain === "bots"
 								? "Bots"
-								: isCodeSidebar
-									? "Files"
-									: isBrowserSidebar
-										? "Browser"
-										: isDesktopSidebar
-											? "Displays"
-											: "Agents"
+								: domain === "chatrooms"
+									? "Chatrooms"
+									: isCodeSidebar
+										? "Files"
+										: isBrowserSidebar
+											? "Browser"
+											: isDesktopSidebar
+												? "Displays"
+												: "Agents"
 				}
 				data-agent-list={isAgentSidebar ? "" : undefined}
 				data-file-panel={isCodeSidebar ? "" : undefined}
@@ -173,6 +177,13 @@ export function WorkspaceSidebar(props: WorkspaceSidebarProps) {
 						darwinDesktop={props.darwinDesktop}
 						onSelectBot={props.botsCtrl.setSelectedBotId}
 						onCreateBot={props.botsCtrl.handleCreateBot}
+						onCollapse={collapseSidebar}
+						commands={shell.commands}
+					/>
+				) : domain === "chatrooms" ? (
+					<ChatroomsWorkbenchSidebar
+						ctrl={props.chatroomsCtrl}
+						darwinDesktop={props.darwinDesktop}
 						onCollapse={collapseSidebar}
 						commands={shell.commands}
 					/>

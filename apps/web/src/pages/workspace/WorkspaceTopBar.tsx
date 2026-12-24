@@ -38,7 +38,6 @@ export interface WorkspaceActivityRailProps {
 	snapshot: NodesSnapshot;
 	darwinDesktop: boolean;
 	cloudEnabled?: boolean;
-	relayOn: boolean;
 	onlineSessions: number;
 	botNeeds?: number;
 	needs: number;
@@ -51,7 +50,6 @@ export function WorkspaceActivityRail({
 	snapshot,
 	darwinDesktop,
 	cloudEnabled = true,
-	relayOn,
 	onlineSessions,
 	botNeeds = 0,
 	needs,
@@ -67,7 +65,6 @@ export function WorkspaceActivityRail({
 			onSelectDomain={onSelectDomain}
 			darwinDesktop={darwinDesktop}
 			showConversations={cloudEnabled}
-			showChatrooms={relayOn}
 			onlineSessions={onlineSessions}
 			botNeeds={botNeeds}
 			socket={snapshot.status}
@@ -353,6 +350,7 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 								})
 							: undefined;
 						const liveTerminals = projectTerminals.filter((item) => item.terminal.exited === undefined).length;
+						const hasUnreadChatrooms = Boolean(activeAgentInfo?.telemetry?.chatrooms?.some((room) => room.unread > 0));
 						return {
 							highlights: {
 								open: layout.highlightsOpen,
@@ -361,7 +359,8 @@ export function WorkspaceTopBar(props: WorkspaceTopBarProps) {
 								hasActivity:
 									Boolean(orchView?.summary.hasActivity) ||
 									(activeAgentThread?.processes?.length ?? 0) > 0 ||
-									liveTerminals > 0,
+									liveTerminals > 0 ||
+									hasUnreadChatrooms,
 							},
 						};
 					})()

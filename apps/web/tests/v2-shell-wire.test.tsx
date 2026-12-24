@@ -49,6 +49,8 @@ async function mountWiredWorkspace(gitFiles: readonly { path: string; x?: string
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", revision: "abc1234", basePath: "/", features: ["nodes", "relay"] });
 			if (url.includes("/api/v1/sessions")) return jsonResponse({ items: [], total: 0 });
 			if (url.includes("/api/v1/relay/sessions")) return jsonResponse({ items: [] });
+			if (url.includes("/api/v1/relay/events")) return jsonResponse({ items: [] });
+			if (url.includes("/api/v1/relay/rooms")) return jsonResponse({ items: [] });
 			if (url.includes("/api/v1/chatrooms")) return jsonResponse({ rooms: [] });
 		},
 		onMessage: (msg, node) => {
@@ -168,8 +170,10 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		await waitForEl("[data-agent-thread='ag-v2']");
 	});
 
-	it("switches ActivityRail domains cleanly between Agents, Pika Archive, Fleet, and Chatrooms", async () => {
+	it("switches ActivityRail domains cleanly between Agents, Pika Archive, Fleet, and Bots, and reaches Chatrooms via QuickOpen with a native sidebar", async () => {
 		await mountWiredWorkspace();
+		expect(q("[data-rail-domain='chatrooms']")).toBeNull();
+
 		fireEvent.click(q("[data-rail-domain='pika']")!);
 		await waitForEl("[data-pika-archive-sidebar]");
 		expect(q("[data-pika-archive-canvas='sessions']")).not.toBeNull();
@@ -187,8 +191,16 @@ describe("Workspace v2 Wave 2 full shell wiring", () => {
 		expect(q("[data-bots-canvas]")).not.toBeNull();
 		expect(q("[data-workspace-bar]")).toBeNull();
 
-		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
+		fireEvent.click(q("[data-rail-domain='agents']")!);
+		await waitForEl("[data-agent-thread='ag-v2']");
+		fireEvent.click(q("[data-quick-open-bar]")!);
+		const quickOpenDialog = await waitForEl("[data-quick-open]");
+		fireEvent.click(q("[data-quick-open-scope='chatrooms']", quickOpenDialog)!);
+		fireEvent.click(await waitForEl("[data-kind='open-chatrooms']"));
 		await waitForEl("[data-workspace-subview='chatrooms']");
+		const chatroomsSidebar = await waitForEl("[data-chatrooms-sidebar]");
+		expect(chatroomsSidebar.closest(".ws-inset-sheet")).toBeNull();
+		expect(q("[data-workspace-bar]")).toBeNull();
 		expectNone(["[data-agent-list]", "[data-pika-archive-sidebar]"]);
 
 		fireEvent.click(q("[data-rail-domain='agents']")!);

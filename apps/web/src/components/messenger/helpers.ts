@@ -42,7 +42,7 @@ export function formatError(cause: unknown): string {
 export const STATE_WORD: Record<PeerState, string> = { busy: "Busy", idle: "Idle", offline: "Offline" };
 
 export const FIELD =
-	"mt-1 block w-full rounded-[5px] border border-line-strong bg-page px-2.5 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-accent";
+	"mt-1 block h-7 w-full rounded-[6px] border border-line-strong bg-raised px-2.5 text-[13px] text-ink outline-none placeholder:text-subtle focus-visible:border-accent";
 
 export function senderName(sender: RelaySender): string {
 	return sender.kind === "web" ? "You" : relayName(sender);
@@ -104,6 +104,11 @@ export function threadSelectionKey(selection: ThreadSelection | null): string {
 	return selection.kind === "room" ? `room:${selection.room}` : `dm:${selection.sessionId}`;
 }
 
+/** Whether a 1:1 DM thread should appear in the resting Chatrooms sidebar (has Relay messages or is explicitly open). */
+export function isActiveDmThread(dm: Pick<DmThread, "sessionId" | "lastAt">, selectedDmId?: string | null): boolean {
+	return dm.lastAt > 0 || (Boolean(selectedDmId) && dm.sessionId === selectedDmId);
+}
+
 export function buildThreads({
 	sessions,
 	events,
@@ -134,7 +139,7 @@ export function buildThreads({
 			state: s.state,
 			recorded: s.recorded,
 			lastAt: 0,
-			preview: "No messages yet",
+			preview: "",
 		});
 	}
 	for (const ev of events) {
@@ -185,7 +190,7 @@ export function buildThreads({
 			state: "offline",
 			recorded: Boolean(dmSession),
 			lastAt: 0,
-			preview: "No messages yet",
+			preview: "",
 		});
 	}
 	const byRecent = (a: ThreadItem, b: ThreadItem) => b.lastAt - a.lastAt || a.key.localeCompare(b.key);
@@ -196,7 +201,7 @@ export function buildThreads({
 		lastAt: Date.parse(r.lastMessage?.at ?? r.updatedAt) || Date.parse(r.createdAt) || 0,
 		preview: r.lastMessage
 			? `${senderName(r.lastMessage.from)}: ${plainLine(r.lastMessage.text)}`
-			: r.topic || "No messages yet",
+			: r.topic || "",
 	}));
 	return [...roomThreads.sort(byRecent), ...[...dmMap.values()].sort(byRecent)];
 }

@@ -1,18 +1,18 @@
 import { formatDateTime } from "../../lib/format";
 import { reasonMessage, shortReason } from "../../lib/relay";
-import { cx, Pill } from "../ui";
+import { cx } from "../ui";
 import type { ChatMessage, PeerState } from "./types";
 
-/** Busy is a filled, pulsing dot; idle an open ring; offline a faint dashed ring. */
+/** Busy is a pulsing semantic blue dot; idle (online) is semantic green; offline is a subtle hollow ring. */
 export function StateDot({ state }: { state: PeerState }) {
 	return (
 		<span
 			aria-hidden="true"
 			className={cx(
-				"inline-block h-2 w-2 shrink-0 rounded-full",
-				state === "busy" && "running-dot bg-green-glyph",
-				state === "idle" && "border border-current",
-				state === "offline" && "border border-dashed border-current opacity-55",
+				"inline-block size-2 shrink-0 rounded-full",
+				state === "busy" && "running-dot bg-blue-glyph",
+				state === "idle" && "bg-green-glyph",
+				state === "offline" && "border border-subtle/75 bg-transparent",
 			)}
 		/>
 	);
@@ -28,15 +28,15 @@ export function SessionName({ label, title }: { label: string; title?: string })
 	);
 }
 
-/** Marks a room's representative; outlined in a subtle badge, or softened on inverted surfaces. */
+/** Marks a room's representative with a borderless micro badge matching Graphite Flat Compact. */
 export function RepBadge({ inverted = false }: { inverted?: boolean }) {
 	return (
 		<span
 			title="Representative"
 			data-imessage-representative=""
 			className={cx(
-				"inline-flex h-4 shrink-0 items-center rounded-sm border px-1 text-[11px] leading-none font-medium",
-				inverted ? "border-page/60 text-page" : "border-line-strong bg-soft text-muted",
+				"inline-flex h-4 shrink-0 items-center rounded-[4px] px-1.5 text-[11px] leading-none font-medium",
+				inverted ? "bg-page/20 text-page" : "bg-soft text-muted",
 			)}
 		>
 			rep
@@ -48,23 +48,36 @@ export function DeliveryStatus({ message }: { message: ChatMessage }) {
 	switch (message.status) {
 		case "delivered":
 			return (
-				<span className="text-muted" title={message.deliveredAt ? `Delivered ${formatDateTime(message.deliveredAt)}` : undefined}>
+				<span className="text-subtle" title={message.deliveredAt ? `Delivered ${formatDateTime(message.deliveredAt)}` : undefined}>
 					Delivered
 				</span>
 			);
 		case "queued":
 			return (
-				<Pill tone="yellow" title="Waiting for the session to take it; dropped after 5 minutes">
+				<span
+					className="inline-flex items-center rounded-[4px] bg-yellow-soft px-1.5 py-0.5 text-[11px] font-medium text-yellow"
+					title="Waiting for the session to take it; dropped after 5 minutes"
+				>
 					Queued
-				</Pill>
+				</span>
 			);
 		case "expired":
-			return <Pill title="Not delivered within 5 minutes, so it was dropped">Expired</Pill>;
+			return (
+				<span
+					className="inline-flex items-center rounded-[4px] bg-soft px-1.5 py-0.5 text-[11px] font-medium text-muted"
+					title="Not delivered within 5 minutes, so it was dropped"
+				>
+					Expired
+				</span>
+			);
 		case "rejected":
 			return (
-				<Pill tone="red" title={reasonMessage(message.reason ?? "")}>
+				<span
+					className="inline-flex items-center rounded-[4px] bg-red-soft px-1.5 py-0.5 text-[11px] font-medium text-red"
+					title={reasonMessage(message.reason ?? "")}
+				>
 					Not delivered: {shortReason(message.reason)}
-				</Pill>
+				</span>
 			);
 		default:
 			return null;

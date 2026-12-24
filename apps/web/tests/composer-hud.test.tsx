@@ -477,6 +477,13 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		for (const heading of h3s) expect(heading.className).not.toContain("uppercase");
 		expect(card.textContent).not.toContain("·");
 
+		const chatroomsToggle = q<HTMLButtonElement>(card, '[data-highlights-toggle="chatrooms"]');
+		expect(chatroomsToggle.getAttribute("aria-expanded")).toBe("false");
+		expect(txt(card, "[data-chatrooms-header-unread='2']")).toBe("2 new");
+		expect(card.querySelector("[data-highlights-chatroom]")).toBeNull();
+		fireEvent.click(chatroomsToggle);
+		expect(chatroomsToggle.getAttribute("aria-expanded")).toBe("true");
+
 		const activeRoom = q<HTMLButtonElement>(card, "[data-highlights-chatroom='ws-auth']");
 		expectContains(activeRoom.textContent, ["#ws-auth", "3 agents, rep: you"]);
 		expect(txt(activeRoom, "[data-chatroom-unread='2']")).toBe("2 new");
@@ -520,6 +527,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		expect(txt(container, "[data-hud-tps]")).toBe("84");
 		expect(txt(container, "[data-hud-total-tokens]")).toBe("82.6k");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Fast");
+		click(container, '[data-highlights-toggle="chatrooms"]');
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='ws-auth']");
 		expect(roomBtn).not.toBeNull();
 		fireEvent.click(roomBtn);
@@ -565,6 +573,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 
 		expect(txt(container, "[data-hud-tps]")).toBe("118");
 		expect(txt(container, "[data-hud-tier-pill]")).toContain("Flex");
+		click(container, '[data-highlights-toggle="chatrooms"]');
 		expect(container.querySelector("[data-highlights-chatroom='stale-room']")).toBeNull();
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ctx-room']");
 		expect(roomBtn).not.toBeNull();
@@ -593,6 +602,7 @@ describe("FloatingHighlightsCard Chatrooms & WorkspaceView tolerant telemetry pa
 		);
 
 		expect(txt(container, "[data-hud-tps]")).toBe("96");
+		click(container, '[data-highlights-toggle="chatrooms"]');
 		expect(container.querySelector("[data-highlights-chatroom='stale-agent-room']")).toBeNull();
 		const roomBtn = q<HTMLButtonElement>(container, "[data-highlights-chatroom='live-ws-room']");
 		expect(roomBtn).not.toBeNull();

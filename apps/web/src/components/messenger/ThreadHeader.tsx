@@ -1,17 +1,24 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type RefObject } from "react";
+import { ArrowLeft, Check, Copy, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { type RefObject, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { useApi } from "../../lib/api";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { plural } from "../../lib/format";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, shortId } from "../../lib/relay";
 import type { RelayRoom } from "../../lib/types";
-import { Icon } from "../icons";
+import { BAR_BUTTON, SidebarGlyph } from "../../nodes/chrome/Chrome";
+import { tip } from "../../nodes/chrome/Tooltips";
+import { UI_ICON_STROKE } from "../icons";
 import { ModelMark } from "../ModelName";
-import { BUTTON, cx, Segmented } from "../ui";
+import { cx } from "../ui";
+import { Button } from "../ui-shadcn/button";
+import { Input } from "../ui-shadcn/input";
 import { formatError, isManagedRoom, STATE_WORD } from "./helpers";
 import { RepBadge, SessionName, StateDot } from "./primitives";
 import type { DmThread } from "./types";
+
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export interface TopicEditorController {
 	editing: boolean;
@@ -101,6 +108,9 @@ export function RoomHeader({
 	onAskDelete,
 	topicEditor,
 	onBack,
+	sidebarOpen,
+	onToggleSidebar,
+	darwinDesktop = false,
 }: {
 	room: RelayRoom;
 	roomView: "messages" | "board";
@@ -110,6 +120,9 @@ export function RoomHeader({
 	onAskDelete: () => void;
 	topicEditor: TopicEditorController;
 	onBack: () => void;
+	sidebarOpen?: boolean;
+	onToggleSidebar?: () => void;
+	darwinDesktop?: boolean;
 }) {
 	const onlineMemberCount = room.members.filter((m) => m.online || m.state !== "offline").length;
 	const repMember = room.representative
@@ -118,79 +131,172 @@ export function RoomHeader({
 	const managed = isManagedRoom(room);
 
 	return (
-		<div data-imessage-header="" className="shrink-0">
-			<div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line bg-page px-5 py-3 max-sm:px-4">
+		<div data-imessage-header="" className="@container/room-hdr shrink-0">
+			<header
+				className="flex h-11 min-w-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3"
+				{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+			>
+				{sidebarOpen === false && onToggleSidebar && (
+					<button
+						type="button"
+						className={BAR_BUTTON}
+						aria-pressed={false}
+						aria-label="Show sidebar"
+						onClick={onToggleSidebar}
+						{...tip("Show sidebar", "sidebar.left")}
+						data-toggle-rail=""
+					>
+						<SidebarGlyph open={false} />
+					</button>
+				)}
 				<button
 					type="button"
 					onClick={onBack}
 					data-imessage-back=""
-					className="order-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-sm border border-line-strong bg-raised px-2 text-[12.5px] font-medium whitespace-nowrap text-ink hover:bg-hover md:hidden"
+					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink md:hidden"
 				>
-					<Icon name="arrowLeft" size={14} />
+					<ArrowLeft size={14} {...ICON} />
 					Threads
 				</button>
-				<h2
-					className="mono order-2 min-w-0 truncate !text-[17px] !leading-6 font-semibold tracking-[-0.01em] max-sm:flex-1"
-					data-imessage-active-title=""
-				>
-					#{room.name}
-				</h2>
-				<div className="order-3 ml-auto flex shrink-0 items-center gap-1.5 sm:order-5">
-					<Segmented
-						size="sm"
-						label="Room view"
-						value={roomView}
-						options={[
-							["messages", "Messages"],
-							["board", "Board"],
-						]}
-						onChange={onRoomViewChange}
-					/>
+
+				<div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+					<h2
+						className="min-w-0 shrink truncate text-[14px] leading-5 font-semibold tracking-[-0.01em] text-ink"
+						data-imessage-active-title=""
+					>
+						#{room.name}
+					</h2>
+
+					{!topicEditor.editing && (
+						<div className="hidden min-w-0 flex-1 items-center gap-1.5 @[520px]/room-hdr:flex">
+							<span className="shrink-0 text-line-strong" aria-hidden="true">
+								·
+							</span>
+							{room.topic ? (
+								managed ? (
+									<span data-imessage-topic="" className="min-w-0 truncate text-[12px] text-muted">
+										{room.topic}
+									</span>
+								) : (
+									<>
+										<span
+											onClick={() => topicEditor.startEdit(room.topic)}
+											data-imessage-topic=""
+											title="Click to edit topic"
+											className="min-w-0 cursor-pointer truncate text-[12px] text-muted transition-colors duration-[120ms] hover:text-ink"
+										>
+											{room.topic}
+										</span>
+										<button
+											type="button"
+											onClick={() => topicEditor.startEdit(room.topic)}
+											data-imessage-edit-topic=""
+											aria-label="Edit topic"
+											{...tip("Edit topic")}
+											className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+										>
+											<Pencil size={12} {...ICON} />
+										</button>
+									</>
+								)
+							) : managed ? (
+								<span className="min-w-0 truncate text-[12px] text-subtle">
+									{room.kind === "workspace" ? "Workspace room" : "Project peer room"}
+								</span>
+							) : (
+								<button
+									type="button"
+									onClick={() => topicEditor.startEdit(room.topic)}
+									data-imessage-edit-topic=""
+									aria-label="Add topic"
+									className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] px-1.5 text-[12px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+								>
+									<Plus size={12} {...ICON} />
+									<span>Add topic</span>
+								</button>
+							)}
+						</div>
+					)}
+				</div>
+
+				<div className="ml-auto flex shrink-0 items-center gap-1.5">
+					<div className="hidden items-center gap-2 pr-1 text-[12px] text-subtle @[780px]/room-hdr:flex">
+						<span className="tnum shrink-0">
+							{plural(room.members.length, "member")} · {onlineMemberCount} online
+						</span>
+						{repMember && (
+							<span className="inline-flex max-w-[200px] min-w-0 items-center gap-1">
+								<span>Rep:</span>
+								<span className="truncate font-medium text-ink">
+									<SessionName label={relayName(repMember)} title={relayTitle(repMember)} />
+								</span>
+								<RepBadge />
+							</span>
+						)}
+					</div>
+
+					<div
+						role="group"
+						aria-label="Room view"
+						className="inline-flex h-7 items-center rounded-[6px] bg-soft p-0.5 text-[12px]"
+					>
+						{(
+							[
+								["messages", "Messages"],
+								["board", "Board"],
+							] as const
+						).map(([val, label]) => {
+							const active = roomView === val;
+							return (
+								<button
+									key={val}
+									type="button"
+									aria-pressed={active}
+									onClick={() => onRoomViewChange(val)}
+									className={cx(
+										"inline-flex h-6 items-center rounded-[4px] px-2 font-medium transition-colors duration-[120ms]",
+										active ? "bg-raised text-ink shadow-xs" : "text-muted hover:text-ink",
+									)}
+								>
+									{label}
+								</button>
+							);
+						})}
+					</div>
+
 					<button
 						type="button"
 						onClick={onToggleMembers}
 						data-imessage-manage-members=""
 						aria-expanded={managingMembers}
+						{...tip("Room members")}
 						className={cx(
-							"inline-flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-[12.5px] font-medium whitespace-nowrap transition-colors duration-150",
-							managingMembers ? "border-accent/45 bg-accent-soft text-accent" : "border-line-strong bg-raised text-ink hover:bg-hover",
+							"inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap transition-colors duration-[120ms]",
+							managingMembers ? "bg-hover text-ink" : "text-muted hover:bg-hover hover:text-ink",
 						)}
 					>
-						<Icon name="users" size={13} />
+						<Users size={14} {...ICON} />
 						<span className="max-sm:sr-only">Members</span>
-						<span className="tnum opacity-80">{room.members.length}</span>
+						<span className="tnum text-[11px] text-subtle">{room.members.length}</span>
 					</button>
+
 					{!managed && (
 						<button
 							type="button"
 							onClick={onAskDelete}
 							data-imessage-delete-room-ask=""
 							aria-label={`Delete room #${room.name}`}
-							className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-raised px-2.5 text-[12.5px] font-medium whitespace-nowrap text-muted transition-colors duration-150 hover:border-red/40 hover:bg-red-soft hover:text-red"
+							{...tip("Delete room")}
+							className="inline-flex size-7 items-center justify-center rounded-[6px] text-subtle transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
 						>
-							<Icon name="trash" size={13} />
-							<span className="max-sm:sr-only">Delete</span>
+							<Trash2 size={14} {...ICON} />
 						</button>
 					)}
 				</div>
-				<div className="order-4 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-[12.5px] text-muted max-sm:basis-full">
-					<span className="tnum">
-						{plural(room.members.length, "member")} · {onlineMemberCount} online
-					</span>
-					{repMember && (
-						<span className="inline-flex min-w-0 items-center gap-1.5">
-							<span>Rep:</span>
-							<span className={cx("truncate font-medium text-ink", repMember.handle && "max-w-[40ch]")}>
-								<SessionName label={relayName(repMember)} title={relayTitle(repMember)} />
-							</span>
-							<RepBadge />
-						</span>
-					)}
-				</div>
-			</div>
+			</header>
 
-			<div className="border-b border-line bg-sidebar/75 px-5 py-2 max-sm:px-4">
-				{!managed && topicEditor.editing ? (
+			{!managed && topicEditor.editing && (
+				<div className="border-b border-line bg-soft/65 px-4 py-2 max-sm:px-3">
 					<form
 						data-imessage-topic-form=""
 						className="flex flex-wrap items-center gap-2"
@@ -199,8 +305,8 @@ export function RoomHeader({
 							void topicEditor.save(room.name);
 						}}
 					>
-						<span className="shrink-0 text-[12px] font-semibold text-muted">Topic</span>
-						<input
+						<span className="shrink-0 text-[12px] font-medium text-muted">Topic</span>
+						<Input
 							type="text"
 							value={topicEditor.draft}
 							onChange={(e) => topicEditor.setDraft(e.target.value)}
@@ -213,69 +319,22 @@ export function RoomHeader({
 							placeholder="What are these agents coordinating?"
 							aria-label="Room topic"
 							autoFocus
-							className="h-7 min-w-[200px] flex-1 rounded-[5px] border border-line-strong bg-raised px-2.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-accent"
+							className="min-w-[200px] flex-1"
 						/>
-						<button type="submit" disabled={topicEditor.saving} className={cx(BUTTON.primary, "!h-7 !px-2.5 !text-[12px]")}>
+						<Button type="submit" size="sm" disabled={topicEditor.saving}>
 							{topicEditor.saving ? "Saving…" : "Save"}
-						</button>
-						<button
-							type="button"
-							disabled={topicEditor.saving}
-							onClick={topicEditor.cancelEdit}
-							className="inline-flex h-7 items-center rounded-sm border border-line-strong bg-raised px-2.5 text-[12px] font-medium text-muted hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-45"
-						>
+						</Button>
+						<Button type="button" variant="outline" size="sm" disabled={topicEditor.saving} onClick={topicEditor.cancelEdit}>
 							Cancel
-						</button>
+						</Button>
 						{topicEditor.error && (
 							<span role="alert" data-imessage-topic-error="" className="w-full text-[12px] text-red">
 								{topicEditor.error}
 							</span>
 						)}
 					</form>
-				) : (
-					<div className="flex min-w-0 items-center gap-2.5 text-[13px]">
-						<span className="shrink-0 text-[12px] font-semibold text-muted">
-							{room.kind === "workspace" ? "Workspace" : room.kind === "project" ? "Project room" : "Topic"}
-						</span>
-						{room.topic ? (
-							managed ? (
-								<span data-imessage-topic="" className="min-w-0 flex-1 truncate text-[13px] text-ink">
-									{room.topic}
-								</span>
-							) : (
-								<span
-									onClick={() => topicEditor.startEdit(room.topic)}
-									data-imessage-topic=""
-									title="Click to edit topic"
-									className="min-w-0 flex-1 cursor-pointer truncate text-[13px] text-ink"
-								>
-									{room.topic}
-								</span>
-							)
-						) : (
-							<span className="min-w-0 flex-1 truncate text-[13px] text-subtle">
-								{room.kind === "workspace"
-									? "Managed automatically by Workspace membership"
-									: room.kind === "project"
-										? "Peer coding agents on this project join automatically"
-										: "No topic set"}
-							</span>
-						)}
-						{!managed && (
-							<button
-								type="button"
-								onClick={() => topicEditor.startEdit(room.topic)}
-								data-imessage-edit-topic=""
-								aria-label={room.topic ? "Edit topic" : "Add topic"}
-								className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-sm border border-line bg-raised px-2 py-0.5 text-[12px] font-medium text-ink hover:border-line-strong hover:bg-hover"
-							>
-								<Icon name={room.topic ? "edit" : "plus"} size={11} />
-								<span>{room.topic ? "Edit topic" : "Add topic"}</span>
-							</button>
-						)}
-					</div>
-				)}
-			</div>
+				</div>
+			)}
 		</div>
 	);
 }
@@ -283,9 +342,15 @@ export function RoomHeader({
 export function DmHeader({
 	dm,
 	onBack,
+	sidebarOpen,
+	onToggleSidebar,
+	darwinDesktop = false,
 }: {
 	dm: DmThread;
 	onBack: () => void;
+	sidebarOpen?: boolean;
+	onToggleSidebar?: () => void;
+	darwinDesktop?: boolean;
 }) {
 	const { copied: copiedDmId, copy: copyDmId, reset: resetCopy } = useCopyFeedback(1_600);
 	useEffect(() => {
@@ -293,57 +358,79 @@ export function DmHeader({
 	}, [dm.sessionId, resetCopy]);
 
 	return (
-		<div data-imessage-header="" className="shrink-0 border-b border-line bg-page px-5 py-3 max-sm:px-4">
-			<div className="flex flex-wrap items-center gap-2.5">
+		<header
+			data-imessage-header=""
+			className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4 max-sm:px-3"
+			{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+		>
+			{sidebarOpen === false && onToggleSidebar && (
 				<button
 					type="button"
-					onClick={onBack}
-					data-imessage-back=""
-					className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sm border border-line-strong bg-raised px-2 text-[12.5px] font-medium whitespace-nowrap text-ink hover:bg-hover md:hidden"
+					className={BAR_BUTTON}
+					aria-pressed={false}
+					aria-label="Show sidebar"
+					onClick={onToggleSidebar}
+					{...tip("Show sidebar", "sidebar.left")}
+					data-toggle-rail=""
 				>
-					<Icon name="arrowLeft" size={14} />
-					Threads
+					<SidebarGlyph open={false} />
 				</button>
-				<StateDot state={dm.state} />
-				<h2 className="flex min-w-0 items-center gap-2 text-[17px] leading-6 font-semibold tracking-[-0.01em]" data-imessage-active-title="">
-					{dm.recorded ? (
-						<Link
-							to={`/s/${encodeURIComponent(dm.sessionId)}`}
-							className={cx(
-								"min-w-0 truncate underline decoration-line underline-offset-[3px] hover:decoration-accent",
-								!dm.named && "mono",
-							)}
-						>
-							<SessionName label={dm.label} title={dm.title} />
-						</Link>
-					) : (
-						<span className={cx("min-w-0 truncate", !dm.named && "mono")}>
-							<SessionName label={dm.label} title={dm.title} />
-						</span>
-					)}
-				</h2>
-			</div>
-			<div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-muted">
-				<span className="font-medium text-ink">{STATE_WORD[dm.state]}</span>
-				{dm.project !== "—" && <span>{dm.project}</span>}
-				{dm.device && <span>{dm.device}</span>}
+			)}
+			<button
+				type="button"
+				onClick={onBack}
+				data-imessage-back=""
+				className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink md:hidden"
+			>
+				<ArrowLeft size={14} {...ICON} />
+				Threads
+			</button>
+
+			<StateDot state={dm.state} />
+
+			<h2
+				className="flex min-w-0 items-center gap-1.5 text-[14px] leading-5 font-semibold tracking-[-0.01em] text-ink"
+				data-imessage-active-title=""
+			>
+				{dm.recorded ? (
+					<Link
+						to={`/s/${encodeURIComponent(dm.sessionId)}`}
+						className={cx(
+							"min-w-0 truncate underline decoration-line underline-offset-[3px] hover:decoration-accent",
+							!dm.named && "mono",
+						)}
+					>
+						<SessionName label={dm.label} title={dm.title} />
+					</Link>
+				) : (
+					<span className={cx("min-w-0 truncate", !dm.named && "mono")}>
+						<SessionName label={dm.label} title={dm.title} />
+					</span>
+				)}
+			</h2>
+
+			<div className="flex min-w-0 items-center gap-2 text-[12px] text-subtle max-sm:hidden">
+				<span className="font-medium text-muted">{STATE_WORD[dm.state]}</span>
+				{dm.project !== "—" && <span className="truncate">{dm.project}</span>}
+				{dm.device && <span className="truncate">{dm.device}</span>}
 				{dm.model && (
-					<span className="inline-flex items-center gap-1">
-						<span className="mono !text-[12px]">{dm.model}</span>
+					<span className="inline-flex shrink-0 items-center gap-1">
+						<span className="mono !text-[11px]">{dm.model}</span>
 						<ModelMark model={dm.model} size={12} />
 					</span>
 				)}
-				<button
-					type="button"
-					onClick={() => void copyDmId(dm.sessionId)}
-					title={`Copy session ID ${dm.sessionId}`}
-					aria-label={copiedDmId ? "Copied session ID" : `Copy session ID ${dm.sessionId}`}
-					className="mono inline-flex items-center gap-1 rounded-sm border border-line bg-raised px-2 py-0.5 !text-[12px] text-muted hover:border-line-strong hover:bg-hover hover:text-ink"
-				>
-					<span>{shortId(dm.sessionId)}</span>
-					<Icon name={copiedDmId ? "check" : "copy"} size={11} />
-				</button>
 			</div>
-		</div>
+
+			<button
+				type="button"
+				onClick={() => void copyDmId(dm.sessionId)}
+				title={`Copy session ID ${dm.sessionId}`}
+				aria-label={copiedDmId ? "Copied session ID" : `Copy session ID ${dm.sessionId}`}
+				className="mono ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-[6px] px-2 !text-[11px] text-subtle transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+			>
+				<span>{shortId(dm.sessionId)}</span>
+				{copiedDmId ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
+			</button>
+		</header>
 	);
 }

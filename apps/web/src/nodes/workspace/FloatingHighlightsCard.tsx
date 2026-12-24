@@ -1,14 +1,16 @@
 /** Floating right Session Inspector card for `agent-mode` (`docs/specs/DESIGN_SYSTEM.md`). */
 
-import { FileDiff, GitBranch, GitFork, Hash, ListChecks, MessageSquare, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { ArrowUpRight, ChevronRight, FileDiff, GitBranch, GitFork, Hash, ListChecks, MessageSquare, Plus, RotateCw, Square, Terminal, Wrench, X } from "lucide-react";
+import { type ReactNode, useContext, useEffect, useState } from "react";
 import { UI_ICON_STROKE } from "../../components/icons";
 import { KubaiInspectorEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../../components/ui-shadcn/collapsible";
+import { ApiContext } from "../../lib/api";
 import { tip } from "../chrome/Tooltips";
 import { homePath, paneLabel } from "../client/normalize";
 import {
+	type AgentAttachEntry,
 	type AgentOrchestrationCommand,
 	type AgentStopTaskResult,
 	type OrchestrationStateSnapshot,
@@ -22,6 +24,10 @@ import { type AgentMutationMeta, stopTaskTargetKey } from "../optimistic-ledger"
 import { type AgentStreamTarget, useOptionalTargetAgentStream } from "./AgentStreamContext";
 import { useHudTelemetry } from "./hud/HudTelemetryContext";
 import { type AgentChatroomSummary, fmtRelativeTime } from "./hud/types";
+import { shortAgo } from "./inbox";
+import { useInspectorChatrooms } from "./inspectorChatrooms";
+import { InspectorMemoryDrilldown, InspectorRoomDrilldown } from "./InspectorDrilldown";
+import { type InspectorMemoryItem, MAX_MEMORY_OVERVIEW_ROWS, useInspectorMemory } from "./inspectorMemory";
 import {
 	isWorkerActiveStatus,
 	type OrchestrationSelection,
@@ -37,7 +43,8 @@ import type { WorkspaceSwarmCardStatus } from "./swarm-board";
 
 const MAX_PREVIEW_ROWS = 4;
 const MAX_ORCHESTRATION_PREVIEW = 8;
-type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "processes" | "changes";
+type CollapsibleSectionKey = "orchestration" | "terminals" | "chatrooms" | "memory" | "processes" | "changes";
+type InspectorDrilldownState = null | { kind: "room"; room: string } | { kind: "memory"; noteId?: string; scopeKey?: string };
 
 export interface FloatingHighlightsChangedFile {
 	path: string;
@@ -64,6 +71,15 @@ export interface FloatingHighlightsCardProps {
 	onRestartTerminal?: (terminal: TerminalInfo) => void;
 	chatrooms?: readonly AgentChatroomSummary[];
 	onSelectChatroom?: (room: string) => void;
+	/** Active session id used to match server chatroom membership and representative badges. */
+	agentSessionId?: string;
+	/** In-memory transcript entries for extracting this session's `memory_read` / `memory_save` references. */
+	entries?: readonly AgentAttachEntry[];
+	projectKey?: string;
+	projectName?: string;
+	/** Optional deterministic memory fixtures (for design playground and isolated tests). */
+	memories?: readonly InspectorMemoryItem[];
+	onOpenMemory?: (scopeKey?: string) => void;
 	swarmActive?: boolean;
 	onClearSwarmSettled?: () => void;
 	processes?: readonly Record<string, unknown>[];
@@ -195,7 +211,14 @@ function HighlightsSection(props: {
 						data-highlights-toggle={props.sectionKey}
 						className="group/hdr -mx-1 flex min-w-0 flex-1 items-center gap-2 rounded-[6px] px-1 py-0.5 text-left transition-colors outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
 					>
-						<span className="inline-flex min-w-0 items-center gap-2">
+						<span className="inline-flex min-w-0 items-center gap-1.5">
+							<ChevronRight
+								size={12}
+								strokeWidth={UI_ICON_STROKE}
+								absoluteStrokeWidth
+								aria-hidden="true"
+								className={cx("shrink-0 text-subtle transition-transform duration-[120ms]", props.open && "rotate-90")}
+							/>
 							<h3 className="font-sans text-[12px] font-medium tracking-[-0.005em] text-subtle">{props.title}</h3>
 							{props.count !== undefined && (
 								<span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-[var(--ws-hover,var(--color-hover))] px-1.5 font-sans text-[11px] font-medium text-subtle tnum">
@@ -305,6 +328,12 @@ export function FloatingHighlightsCard({
 	onRestartTerminal,
 	chatrooms: propChatrooms,
 	onSelectChatroom: propOnSelectChatroom,
+	agentSessionId,
+	entries,
+	projectKey,
+	projectName,
+	memories: injectedMemories,
+	onOpenMemory: propOnOpenMemory,
 	swarmActive = false,
 	onClearSwarmSettled,
 	processes: propProcesses,
@@ -318,11 +347,43 @@ export function FloatingHighlightsCard({
 	connected = true,
 	className,
 }: FloatingHighlightsCardProps) {
+	const api = useContext(ApiContext);
 	const hudCtx = useHudTelemetry();
 	const stream = useOptionalTargetAgentStream(open, streamTarget);
-	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
+	const [collapsedSections, setCollapsedSections] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({
+		chatrooms: true,
+		memory: true,
+	});
 	const [expandedLists, setExpandedLists] = useState<Partial<Record<CollapsibleSectionKey, boolean>>>({});
+	const [drilldown, setDrilldown] = useState<InspectorDrilldownState>(null);
 	const [localStopping, setLocalStopping] = useState<ReadonlySet<string>>(() => new Set());
+
+	const liveChatrooms = propChatrooms ?? stream?.telemetry?.chatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
+	const inspectorChatrooms = useInspectorChatrooms({
+		enabled: open,
+		telemetryChatrooms: liveChatrooms,
+		...(agentSessionId ? { sessionId: agentSessionId } : {}),
+		...(projectKey ? { projectKey } : {}),
+		disableFetch: propChatrooms !== undefined,
+	});
+	const chatroomsList = inspectorChatrooms.chatrooms;
+	const memory = useInspectorMemory({
+		enabled: open,
+		...(entries ? { entries } : {}),
+		...(projectKey ? { projectKey } : {}),
+		...(projectName ? { projectName } : {}),
+		chatrooms: chatroomsList,
+		...(injectedMemories !== undefined ? { injectedMemories } : {}),
+	});
+
+	useEffect(() => {
+		if (!open) setDrilldown(null);
+	}, [open]);
+
+	const targetAgentId = streamTarget?.agentId;
+	useEffect(() => {
+		setDrilldown(null);
+	}, [targetAgentId]);
 
 	const isStoppingTarget = (target: StopTaskTarget) => {
 		const key = stopTaskTargetKey(target);
@@ -404,28 +465,68 @@ export function FloatingHighlightsCard({
 				: terminalsList.length
 			: undefined;
 
-	const chatroomsList = propChatrooms ?? stream?.telemetry?.chatrooms ?? hudCtx?.chatrooms ?? hudCtx?.telemetry?.chatrooms ?? [];
 	const onSelectChatroom = propOnSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const onOpenMemory = propOnOpenMemory ?? hudCtx?.onOpenMemory;
+	const totalChatroomUnread = chatroomsList.reduce((acc, r) => acc + (r.unread > 0 ? r.unread : 0), 0);
+	const hasChatroomsSection = chatroomsList.length > 0 || Boolean(onSelectChatroom);
+	const totalMemoryNotes = memory.totalScopeNotes > 0 ? memory.totalScopeNotes : memory.totalAllNotes;
+	const memoryBadgeCount = memory.recentlyReferred.length > 0 ? memory.recentlyReferred.length : totalMemoryNotes;
+	const hasMemorySection = memoryBadgeCount > 0 || Boolean(onOpenMemory);
 	const processList = (stream?.hasProcesses ? stream.processes : propProcesses) ?? [];
 	const filesList = changedFiles ?? [];
 	const hasAnySection =
-		orchView.hasOrchestration || terminalsList.length > 0 || chatroomsList.length > 0 || processList.length > 0 || filesList.length > 0;
+		orchView.hasOrchestration
+		|| terminalsList.length > 0
+		|| hasChatroomsSection
+		|| hasMemorySection
+		|| processList.length > 0
+		|| filesList.length > 0;
 
 	const totalInsertions = filesList.reduce((acc, f) => acc + posNum(f.insertions), 0);
 	const totalDeletions = filesList.reduce((acc, f) => acc + posNum(f.deletions), 0);
 	const cap = <T,>(sec: CollapsibleSectionKey, list: readonly T[], limit = MAX_PREVIEW_ROWS) =>
 		expandedLists[sec] ? list : list.slice(0, limit);
+	const isDrilledDown = drilldown !== null;
+	const now = Date.now();
 
 	return (
 		<aside
 			aria-label="Session inspector"
 			data-floating-highlights=""
 			data-inspector-floating=""
+			data-inspector-mode={drilldown ? drilldown.kind : "overview"}
+			onKeyDown={(event) => {
+				if (event.key === "Escape" && drilldown) {
+					event.stopPropagation();
+					setDrilldown(null);
+				}
+			}}
 			className={cx(
-				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] w-[256px] flex-col overflow-hidden surface-inspector text-[12px] text-ink select-none xl:w-[272px] 2xl:w-[288px] min-[1920px]:w-[312px]",
+				"pointer-events-auto absolute top-3 right-3 z-20 flex max-h-[calc(100%-24px)] flex-col overflow-hidden surface-inspector text-[12px] text-ink select-none transition-[width] duration-[180ms] motion-reduce:transition-none",
+				isDrilledDown
+					? "h-[min(560px,calc(100%-24px))] w-[368px] xl:w-[392px]"
+					: "w-[256px] xl:w-[272px] 2xl:w-[288px] min-[1920px]:w-[312px]",
 				className,
 			)}
 		>
+			{drilldown?.kind === "room" ? (
+				<InspectorRoomDrilldown
+					roomName={drilldown.room}
+					onBack={() => setDrilldown(null)}
+					onClose={onClose}
+					{...(onSelectChatroom ? { onOpenFullRoom: (room) => onSelectChatroom(room) } : {})}
+				/>
+			) : drilldown?.kind === "memory" ? (
+				<InspectorMemoryDrilldown
+					memory={memory}
+					{...(drilldown.noteId ? { initialNoteId: drilldown.noteId } : {})}
+					{...(drilldown.scopeKey ? { initialScopeKey: drilldown.scopeKey } : {})}
+					onBack={() => setDrilldown(null)}
+					onClose={onClose}
+					{...(onOpenMemory ? { onOpenFullMemory: onOpenMemory } : {})}
+				/>
+			) : (
+				<>
 			<div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
 				<span className="font-sans text-[12px] font-medium tracking-[-0.005em] text-muted">Inspector</span>
 				<button
@@ -446,7 +547,7 @@ export function FloatingHighlightsCard({
 						<KubaiInspectorEmptyHero size={32} className="mb-2.5" />
 						<p className="font-sans text-[12px] font-medium text-muted">Nothing active</p>
 						<p className="mt-1 font-sans text-[11px] leading-[1.45] text-subtle">
-							Orchestration, terminals, chatrooms, processes, and changed files appear here while this session works.
+							Orchestration, terminals, chatrooms, memory, processes, and changed files appear here while this session works.
 						</p>
 						{onNewTerminal && (
 							<button
@@ -935,82 +1036,243 @@ export function FloatingHighlightsCard({
 					</HighlightsSection>
 				)}
 
-				{chatroomsList.length > 0 && (
+				{hasChatroomsSection && (
 					<HighlightsSection
 						sectionKey="chatrooms"
 						title="Chatrooms"
-						count={chatroomsList.length}
+						{...(chatroomsList.length > 0 ? { count: chatroomsList.length } : {})}
 						open={!collapsedSections.chatrooms}
 						onOpenChange={(o) => setSectionOpen("chatrooms", o)}
+						right={
+							totalChatroomUnread > 0 ? (
+								<span
+									data-chatrooms-header-unread={totalChatroomUnread}
+									className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-[11px] font-medium text-blue tnum"
+								>
+									{totalChatroomUnread} new
+								</span>
+							) : chatroomsList.length > 0 && onSelectChatroom ? (
+								<button
+									type="button"
+									onClick={() => onSelectChatroom("")}
+									aria-label="Open Chatrooms"
+									data-highlights-chatrooms-open=""
+									{...tip("Open Chatrooms")}
+									className="flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+								>
+									<ArrowUpRight size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							) : undefined
+						}
 					>
-						<div className="mt-2 space-y-1">
-							{cap("chatrooms", chatroomsList).map((room) => {
-								const cleanRoom = sanitize(room.room.replace(/^#/, ""));
-								const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
-								const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
-								const rich = room.unread > 0 || Boolean(cleanPreview);
-								const relTime = fmtRelativeTime(room.lastAt);
-								return (
+						{chatroomsList.length === 0 ? (
+							<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-chatrooms-empty="">
+								<span className="truncate font-sans text-[12px] text-subtle">
+									{inspectorChatrooms.loading ? "Loading…" : "No rooms yet"}
+								</span>
+								{onSelectChatroom && (
 									<button
-										key={room.room}
 										type="button"
-										onClick={() => onSelectChatroom?.(room.room)}
-										data-highlights-chatroom={room.room}
-										className={cx(
-											"-mx-1.5 w-[calc(100%+12px)] rounded-[6px] px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent",
-											rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
-										)}
+										onClick={() => onSelectChatroom("")}
+										data-highlights-chatrooms-open=""
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 font-sans text-[11px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
 									>
-										{rich ? (
-											<>
-												<div className="flex items-center justify-between gap-1.5">
-													<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
-														<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
-															{room.unread > 0 && <span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />}
-															<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
+										<span>Open</span>
+										<ArrowUpRight size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+									</button>
+								)}
+							</div>
+						) : (
+							<div className="mt-2 space-y-1">
+								{cap("chatrooms", chatroomsList).map((room) => {
+									const cleanRoom = sanitize(room.room.replace(/^#/, ""));
+									const cleanSender = room.lastSender ? sanitize(room.lastSender.replace(/^@/, "")) : "";
+									const cleanPreview = room.lastPreview ? sanitize(room.lastPreview) : "";
+									const rich = room.unread > 0 || Boolean(cleanPreview);
+									const relTime = fmtRelativeTime(room.lastAt);
+									return (
+										<button
+											key={room.room}
+											type="button"
+											onClick={() => {
+												if (api) setDrilldown({ kind: "room", room: room.room });
+												else onSelectChatroom?.(room.room);
+											}}
+											data-highlights-chatroom={room.room}
+											className={cx(
+												"-mx-1.5 w-[calc(100%+12px)] rounded-[6px] px-2 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent",
+												rich ? "block py-1.5" : "flex items-center justify-between gap-2 py-1",
+											)}
+										>
+											{rich ? (
+												<>
+													<div className="flex items-center justify-between gap-1.5">
+														<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+															<span className="relative flex size-2 shrink-0 items-center justify-center" aria-hidden="true">
+																{room.unread > 0 && <span className="hud-sonar-ring absolute inline-flex size-full rounded-full bg-blue-glyph" />}
+																<span className="relative inline-flex size-1.5 rounded-full bg-blue-glyph" />
+															</span>
+															<span className="truncate">#{cleanRoom}</span>
 														</span>
+														{room.unread > 0 && (
+															<span
+																data-chatroom-unread={room.unread}
+																className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-[11px] font-medium text-blue tnum"
+															>
+																{room.unread} new
+															</span>
+														)}
+													</div>
+													{cleanPreview && (
+														<p className="mt-0.5 truncate pl-4 font-reading text-[12px] text-muted" data-chatroom-preview="">
+															{cleanSender && <span className="font-mono text-[11px] text-ink">@{cleanSender}</span>}
+															{cleanSender ? ": " : ""}
+															{cleanPreview}
+														</p>
+													)}
+													<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-[11px] text-subtle tnum">
+														<span>
+															{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
+															{room.isRep ? ", rep: you" : ""}
+														</span>
+														{relTime && <span>{relTime}</span>}
+													</div>
+												</>
+											) : (
+												<>
+													<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
+														<Hash {...ICON_PROPS} className="shrink-0 text-muted" />
 														<span className="truncate">#{cleanRoom}</span>
 													</span>
-													{room.unread > 0 && (
-														<span
-															data-chatroom-unread={room.unread}
-															className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-sans text-[11px] font-medium text-blue tnum"
-														>
-															{room.unread} new
-														</span>
-													)}
-												</div>
-												{cleanPreview && (
-													<p className="mt-0.5 truncate pl-4 font-reading text-[12px] text-muted" data-chatroom-preview="">
-														{cleanSender && <span className="font-mono text-[11px] text-ink">@{cleanSender}</span>}
-														{cleanSender ? ": " : ""}
-														{cleanPreview}
-													</p>
-												)}
-												<div className="mt-0.5 flex items-center justify-between gap-2 pl-4 font-sans text-[11px] text-subtle tnum">
-													<span>
-														{room.peerCount} {room.peerCount === 1 ? "agent" : "agents"}
-														{room.isRep ? ", rep: you" : ""}
+													<span className="shrink-0 font-sans text-[11px] text-subtle tnum">
+														{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
 													</span>
-													{relTime && <span>{relTime}</span>}
-												</div>
-											</>
-										) : (
-											<>
-												<span className="inline-flex min-w-0 items-center gap-2.5 font-reading text-[13px] leading-[1.35] text-ink">
-													<Hash {...ICON_PROPS} className="shrink-0 text-muted" />
-													<span className="truncate">#{cleanRoom}</span>
-												</span>
-												<span className="shrink-0 font-sans text-[11px] text-subtle tnum">
-													{room.peerCount} {room.peerCount === 1 ? "peer" : "peers"}
-												</span>
-											</>
-										)}
+												</>
+											)}
+										</button>
+									);
+								})}
+								{renderSeeAll("chatrooms", chatroomsList.length)}
+							</div>
+						)}
+					</HighlightsSection>
+				)}
+
+				{hasMemorySection && (
+					<HighlightsSection
+						sectionKey="memory"
+						title="Memory"
+						{...(memoryBadgeCount > 0 ? { count: memoryBadgeCount } : {})}
+						open={!collapsedSections.memory}
+						onOpenChange={(o) => setSectionOpen("memory", o)}
+						right={
+							memory.hasSessionSave ? (
+								<span
+									data-memory-header-saved=""
+									className="shrink-0 rounded-[4px] bg-green-soft px-1.5 py-px font-sans text-[11px] font-medium text-green"
+								>
+									saved
+								</span>
+							) : totalMemoryNotes > 0 ? (
+								<button
+									type="button"
+									onClick={() => setDrilldown({ kind: "memory" })}
+									aria-label="Browse memory"
+									data-highlights-memory-browse=""
+									{...tip("Browse all memory")}
+									className="flex size-5 items-center justify-center rounded-[4px] text-subtle transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+								>
+									<ArrowUpRight size={12} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+								</button>
+							) : undefined
+						}
+					>
+						{memory.recentlyReferred.length === 0 ? (
+							<div className="mt-1.5 flex items-center justify-between gap-2 pl-[18px]" data-highlights-memory-empty="">
+								<span className="truncate font-sans text-[12px] text-subtle">
+									{memory.loading ? "Loading…" : totalMemoryNotes > 0 ? "None referred recently" : "No notes yet"}
+								</span>
+								{totalMemoryNotes > 0 ? (
+									<button
+										type="button"
+										onClick={() => setDrilldown({ kind: "memory" })}
+										data-highlights-memory-all=""
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 font-sans text-[11px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										<span>Browse ({totalMemoryNotes})</span>
 									</button>
-								);
-							})}
-							{renderSeeAll("chatrooms", chatroomsList.length)}
-						</div>
+								) : onOpenMemory ? (
+									<button
+										type="button"
+										onClick={() => onOpenMemory()}
+										data-highlights-memory-open=""
+										className="inline-flex h-6 shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 font-sans text-[11px] font-medium text-muted transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										<span>Manage</span>
+										<ArrowUpRight size={11} strokeWidth={UI_ICON_STROKE} absoluteStrokeWidth aria-hidden="true" />
+									</button>
+								) : null}
+							</div>
+						) : (
+							<div className="mt-2 space-y-1">
+								{memory.recentlyReferred.slice(0, MAX_MEMORY_OVERVIEW_ROWS).map((item) => {
+									const scopeTag = item.scopeKind === "room" ? `#${item.scopeLabel}` : item.scopeLabel;
+									const when = item.referredAt > 0 ? shortAgo(item.referredAt, now) : "";
+									return (
+										<button
+											key={item.id}
+											type="button"
+											onClick={() => setDrilldown({ kind: "memory", noteId: item.id, scopeKey: item.scopeKey })}
+											data-highlights-memory={item.id}
+											className="-mx-1.5 block w-[calc(100%+12px)] rounded-[6px] px-2 py-1.5 text-left transition-colors duration-[120ms] outline-none hover:bg-[var(--ws-hover,var(--color-hover))] focus-visible:outline-2 focus-visible:outline-accent"
+										>
+											<div className="flex items-center justify-between gap-2">
+												<span className="inline-flex min-w-0 items-center gap-2 font-reading text-[13px] leading-[1.35] text-ink">
+													<span
+														aria-hidden="true"
+														className={cx(
+															"size-1.5 shrink-0 rounded-full",
+															item.sessionAction === "saved"
+																? "bg-green-glyph"
+																: item.sessionAction === "read"
+																	? "bg-blue-glyph"
+																	: "bg-subtle",
+														)}
+													/>
+													<span className="truncate">{item.title}</span>
+												</span>
+												{item.sessionAction ? (
+													<span
+														className={cx(
+															"shrink-0 rounded-[4px] px-1.5 py-px font-sans text-[11px] font-medium",
+															item.sessionAction === "saved" ? "bg-green-soft text-green" : "bg-blue-soft text-blue",
+														)}
+													>
+														{item.sessionAction}
+													</span>
+												) : (
+													when && <span className="shrink-0 font-sans text-[11px] text-subtle tnum">{when}</span>
+												)}
+											</div>
+											<div className="mt-0.5 flex items-center justify-between gap-2 pl-3.5 font-sans text-[11px] text-subtle">
+												<span className="truncate">{scopeTag}</span>
+												{item.sessionAction && when && <span className="shrink-0 tnum">{when}</span>}
+											</div>
+										</button>
+									);
+								})}
+								{totalMemoryNotes > Math.min(MAX_MEMORY_OVERVIEW_ROWS, memory.recentlyReferred.length) && (
+									<button
+										type="button"
+										onClick={() => setDrilldown({ kind: "memory" })}
+										data-highlights-memory-all=""
+										className="mt-0.5 inline-flex items-center rounded-[6px] px-1 py-0.5 font-sans text-[12px] font-normal text-subtle transition-colors outline-none hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+									>
+										Browse all ({totalMemoryNotes})
+									</button>
+								)}
+							</div>
+						)}
 					</HighlightsSection>
 				)}
 
@@ -1077,6 +1339,8 @@ export function FloatingHighlightsCard({
 					</HighlightsSection>
 				)}
 			</div>
+				</>
+			)}
 		</aside>
 	);
 }

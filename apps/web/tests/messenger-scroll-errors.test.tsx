@@ -173,6 +173,9 @@ describe("Messenger async error handling", () => {
 	it("surfaces send rejections, resets sending state, preserves the draft, and clears stale errors on thread switch", async () => {
 		await withNoUnhandled(async () => {
 			const server = opsServer({ online: [onlineSession("s-web", { name: "Frontend" })], members: [member("s-web", "Frontend")] });
+			server.state.relayEvents.push(
+				relayEvent("dm-init", 60_000, { from: { kind: "web" }, to: { sessionId: "s-web", name: "Frontend" }, text: "Ping" }),
+			);
 			const pending = createDeferred<Response>();
 			renderApp("/chatrooms/ops", interceptFetch(server, (m, u) => (m === "POST" && u.includes("/api/v1/relay/messages") ? pending.promise : null)));
 

@@ -217,6 +217,8 @@ describe("Phase 1 Stream Isolation & Perf Guarantees", () => {
 			expect(streamingSurface?.textContent).toContain("t99");
 			expect(container.querySelector("[data-hud-tps]")?.textContent).toBe("80");
 			expect(container.querySelector("[data-hud-ctx-pct]")?.textContent).toBe("50%");
+			expect(container.querySelector("[data-chatrooms-header-unread='20']")?.textContent).toBe("20 new");
+			fireEvent.click(container.querySelector<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]')!);
 			expect(container.querySelector("[data-highlights-chatroom='live-room'] [data-chatroom-unread='20']")?.textContent).toBe("20 new");
 		} finally {
 			raf.restore();

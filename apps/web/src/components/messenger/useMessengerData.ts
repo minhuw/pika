@@ -8,28 +8,29 @@ import {
 	buildChatMessages,
 	buildThreads,
 	filterThreads,
+	isActiveDmThread,
 	isProjectRoomVisible,
 	MAX_ROOM_MESSAGES,
 	threadSelectionKey,
 } from "./helpers";
-import type { DmThread, RoomThread, ThreadFilter, ThreadSelection } from "./types";
+import type { DmThread, RoomThread, ThreadSelection } from "./types";
 
 export function useMessengerData({
+	enabled = true,
 	sessions,
 	events,
 	activeThread,
 	hasUrlSelection,
 	search,
-	filter,
 	onCloseDeleteDialog,
 	onClearSelection,
 }: {
+	enabled?: boolean;
 	sessions: readonly OnlineSession[];
 	events: readonly RelayEvent[];
 	activeThread: ThreadSelection | null;
 	hasUrlSelection: boolean;
 	search: string;
-	filter: ThreadFilter;
 	onCloseDeleteDialog: () => void;
 	onClearSelection: () => void;
 }) {
@@ -41,9 +42,9 @@ export function useMessengerData({
 	const roomsQuery = useQuery({
 		queryKey: RELAY_ROOMS_KEY,
 		queryFn: () => api.relayRooms(),
-		enabled: !signingOut,
+		enabled: enabled && !signingOut,
 		staleTime: 0,
-		refetchInterval: (query) => (signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
+		refetchInterval: (query) => (!enabled || signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
 	});
 	const rooms = roomsQuery.data?.items ?? [];
 
@@ -63,7 +64,7 @@ export function useMessengerData({
 	const dmSessionQuery = useQuery({
 		queryKey: ["session", "dm", requestedDmId],
 		queryFn: () => api.session(requestedDmId!),
-		enabled: Boolean(requestedDmId) && !knownDmPeer && !signingOut,
+		enabled: enabled && Boolean(requestedDmId) && !knownDmPeer && !signingOut,
 		retry: false,
 	});
 
@@ -78,21 +79,41 @@ export function useMessengerData({
 		[sessions, events, visibleRooms, rooms, requestedDmId, dmSessionQuery.data],
 	);
 
+	const roomThreads = useMemo(
+		() => threads.filter((item): item is RoomThread => item.kind === "room"),
+		[threads],
+	);
+	const allDmThreads = useMemo(
+		() => threads.filter((item): item is DmThread => item.kind === "dm"),
+		[threads],
+	);
+	const activeDmThreads = useMemo(
+		() => allDmThreads.filter((dm) => isActiveDmThread(dm, requestedDmId)),
+		[allDmThreads, requestedDmId],
+	);
+	const restingThreads = useMemo(() => [...roomThreads, ...activeDmThreads], [roomThreads, activeDmThreads]);
+
 	const searchMatchedThreads = useMemo(() => filterThreads(threads, search), [threads, search]);
 	const roomMatches = useMemo(
 		() => searchMatchedThreads.filter((item): item is RoomThread => item.kind === "room"),
 		[searchMatchedThreads],
 	);
 	const dmMatches = useMemo(
-		() => searchMatchedThreads.filter((item): item is DmThread => item.kind === "dm"),
-		[searchMatchedThreads],
+		() => searchMatchedThreads.filter((item): item is DmThread => item.kind === "dm" && isActiveDmThread(item, requestedDmId)),
+		[searchMatchedThreads, requestedDmId],
+	);
+	const idleOnlineMatches = useMemo(
+		() =>
+			search.trim()
+				? searchMatchedThreads.filter((item): item is DmThread => item.kind === "dm" && !isActiveDmThread(item, requestedDmId))
+				: [],
+		[search, searchMatchedThreads, requestedDmId],
 	);
 
-	const visibleThreads = useMemo(() => {
-		if (filter === "rooms") return roomMatches;
-		if (filter === "direct") return dmMatches;
-		return searchMatchedThreads;
-	}, [filter, roomMatches, dmMatches, searchMatchedThreads]);
+	const visibleThreads = useMemo(
+		() => [...roomMatches, ...dmMatches],
+		[roomMatches, dmMatches],
+	);
 
 	const resolvedSelection = useMemo<ThreadSelection | null>(() => {
 		if (activeThread) {
@@ -102,19 +123,20 @@ export function useMessengerData({
 				return activeThread;
 			}
 		}
-		const first = visibleThreads[0] ?? threads[0];
+		const first = visibleThreads[0] ?? restingThreads[0];
 		if (!first) return null;
 		return first.kind === "room" ? { kind: "room", room: first.room.name } : { kind: "dm", sessionId: first.sessionId };
-	}, [activeThread, hasUrlSelection, rooms, threads, visibleThreads]);
+	}, [activeThread, hasUrlSelection, rooms, threads, visibleThreads, restingThreads]);
 
 	const activeRoomName = resolvedSelection?.kind === "room" ? resolvedSelection.room : null;
 	const roomDetailQuery = useQuery({
 		queryKey: relayRoomKey(activeRoomName ?? ""),
 		queryFn: () => api.relayRoom(activeRoomName!, MAX_ROOM_MESSAGES),
-		enabled: Boolean(activeRoomName) && !signingOut,
+		enabled: enabled && Boolean(activeRoomName) && !signingOut,
 		staleTime: 0,
 		refetchInterval: (query) =>
-			signingOut
+			!enabled
+			|| signingOut
 			|| !activeRoomName
 			|| isRelayDisabled(query.state.error)
 			|| (query.state.error instanceof ApiError && query.state.error.status === 404)
@@ -223,9 +245,11 @@ export function useMessengerData({
 		dmSessionQuery,
 		roomDetailQuery,
 		threads,
+		restingThreads,
 		searchMatchedThreads,
 		roomMatches,
 		dmMatches,
+		idleOnlineMatches,
 		visibleThreads,
 		resolvedSelection,
 		resolvedKey,

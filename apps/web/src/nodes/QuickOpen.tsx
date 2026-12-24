@@ -1,4 +1,4 @@
-import { File, MessageSquare, Pin, Search } from "lucide-react";
+import { File, Hash, MessageSquare, MessagesSquare, Pin, Search } from "lucide-react";
 import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { UI_ICON_STROKE } from "../components/icons";
 import { cx } from "../components/ui";
@@ -33,17 +33,27 @@ export interface QuickOpenConversationItem {
 	updatedAt?: number;
 }
 
+export interface QuickOpenChatroomItem {
+	name: string;
+	topic?: string;
+	kind?: "workspace" | "project" | "custom";
+	memberCount: number;
+	onlineCount: number;
+}
+
 type Listing =
 	| { status: "idle" }
 	| { status: "loading" }
 	| { status: "ready"; root: string; paths: readonly string[]; truncated: boolean }
 	| { status: "failed"; root?: string; message: string };
 
-type QuickOpenScope = "all" | "threads" | "conversations" | "files";
+type QuickOpenScope = "all" | "threads" | "conversations" | "chatrooms" | "files";
 
 type QuickOpenRow =
 	| { kind: "thread"; item: QuickOpenThreadItem }
 	| { kind: "conversation"; item: QuickOpenConversationItem }
+	| { kind: "chatroom"; item: QuickOpenChatroomItem }
+	| { kind: "open-chatrooms" }
 	| { kind: "file"; path: string; root: string };
 
 const SHOWN = 50;
@@ -52,11 +62,16 @@ const ICON_PROPS = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "ar
 function quickOpenRowKey(row: QuickOpenRow): string {
 	if (row.kind === "thread") return `thread:${row.item.key}`;
 	if (row.kind === "conversation") return `conversation:${row.item.key}`;
+	if (row.kind === "chatroom") return `chatroom:${row.item.name}`;
+	if (row.kind === "open-chatrooms") return "action:open-chatrooms";
 	return `file:${row.path}`;
 }
 
 function quickOpenRowLabel(row: QuickOpenRow): string {
-	return row.kind === "file" ? row.path : row.item.label;
+	if (row.kind === "file") return row.path;
+	if (row.kind === "chatroom") return `#${row.item.name}`;
+	if (row.kind === "open-chatrooms") return "Open Chatrooms";
+	return row.item.label;
 }
 
 function rankByFields<T>(
@@ -97,9 +112,12 @@ export function QuickOpen({
 	cache = sharedFileListCache,
 	threads = [],
 	conversations = [],
+	chatrooms = [],
 	onPick,
 	onPickThread,
 	onPickConversation,
+	onPickChatroom,
+	onOpenChatrooms,
 	onClose,
 }: {
 	files?: NodeFiles;
@@ -116,12 +134,17 @@ export function QuickOpen({
 	threads?: readonly QuickOpenThreadItem[];
 	/** Repo-less conversations across connected nodes. */
 	conversations?: readonly QuickOpenConversationItem[];
+	/** Relay chatrooms across workspaces, projects, and custom rooms. */
+	chatrooms?: readonly QuickOpenChatroomItem[];
 	onPick?: (path: string) => void;
 	onPickThread?: (key: string) => void;
 	onPickConversation?: (key: string) => void;
+	onPickChatroom?: (roomName: string) => void;
+	onOpenChatrooms?: () => void;
 	onClose: () => void;
 }) {
 	const hasFiles = Boolean(files && onPick);
+	const hasChatrooms = Boolean(onPickChatroom || onOpenChatrooms);
 
 	// Listed once per opening: the pane's later status changes do not list again.
 	const [initialTarget] = useState(() => ({ place, terminal, roots }));
@@ -167,9 +190,10 @@ export function QuickOpen({
 			{ id: "threads", label: "Threads" },
 			{ id: "conversations", label: "Conversations" },
 		];
+		if (hasChatrooms) tabs.push({ id: "chatrooms", label: "Chatrooms" });
 		if (hasFiles) tabs.push({ id: "files", label: "Files" });
 		return tabs;
-	}, [hasFiles]);
+	}, [hasChatrooms, hasFiles]);
 
 	const effectiveScope: QuickOpenScope = availableScopes.some((tab) => tab.id === scope) ? scope : "all";
 
@@ -199,6 +223,26 @@ export function QuickOpen({
 		);
 	}, [conversations, effectiveScope, deferredQuery, hasQuery]);
 
+	const matchedChatrooms = useMemo(() => {
+		if (!hasChatrooms || (effectiveScope !== "all" && effectiveScope !== "chatrooms")) return [];
+		const limit = effectiveScope === "chatrooms" ? SHOWN : hasQuery ? 6 : 3;
+		const cleanQuery = deferredQuery.trim().replace(/^#/, "");
+		return rankByFields(
+			cleanQuery,
+			chatrooms,
+			(item) => `#${item.name}`,
+			(item) => [item.name, item.topic].filter(Boolean).join(" "),
+			limit,
+		);
+	}, [hasChatrooms, chatrooms, effectiveScope, deferredQuery, hasQuery]);
+
+	const includeOpenChatroomsRow = useMemo(() => {
+		if (!onOpenChatrooms) return false;
+		if (effectiveScope === "chatrooms") return true;
+		if (effectiveScope !== "all" || !hasQuery) return false;
+		return fuzzyScore(deferredQuery.trim(), "Open Chatrooms relay rooms direct messages") !== undefined;
+	}, [onOpenChatrooms, effectiveScope, hasQuery, deferredQuery]);
+
 	const matchedFiles = useMemo(() => {
 		if (listing.status !== "ready" || (effectiveScope !== "all" && effectiveScope !== "files")) return [];
 		const limit = effectiveScope === "files" ? SHOWN : hasQuery ? 25 : 15;
@@ -209,11 +253,13 @@ export function QuickOpen({
 		const out: QuickOpenRow[] = [];
 		for (const item of matchedThreads) out.push({ kind: "thread", item });
 		for (const item of matchedConversations) out.push({ kind: "conversation", item });
+		for (const item of matchedChatrooms) out.push({ kind: "chatroom", item });
+		if (includeOpenChatroomsRow) out.push({ kind: "open-chatrooms" });
 		if (listing.status === "ready") {
 			for (const entry of matchedFiles) out.push({ kind: "file", path: entry.path, root: listing.root });
 		}
 		return out;
-	}, [matchedThreads, matchedConversations, matchedFiles, listing]);
+	}, [matchedThreads, matchedConversations, matchedChatrooms, includeOpenChatroomsRow, matchedFiles, listing]);
 
 	const pickRow = (row: QuickOpenRow | undefined) => {
 		if (!row) return;
@@ -223,6 +269,14 @@ export function QuickOpen({
 		}
 		if (row.kind === "conversation") {
 			onPickConversation?.(row.item.key);
+			return;
+		}
+		if (row.kind === "chatroom") {
+			onPickChatroom?.(row.item.name);
+			return;
+		}
+		if (row.kind === "open-chatrooms") {
+			onOpenChatrooms?.();
 			return;
 		}
 		onPick?.(joinPath(row.root, row.path));
@@ -246,7 +300,13 @@ export function QuickOpen({
 	const filesSectionLoading = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "loading" && showLoading;
 	const filesSectionFailed = (effectiveScope === "all" || effectiveScope === "files") && listing.status === "failed";
 
-	const placeholder = hasFiles ? "Search threads, conversations, and files…" : "Search threads and conversations…";
+	const placeholder = hasFiles
+		? hasChatrooms
+			? "Search threads, conversations, chatrooms, and files…"
+			: "Search threads, conversations, and files…"
+		: hasChatrooms
+			? "Search threads, conversations, and chatrooms…"
+			: "Search threads and conversations…";
 
 	const emptyMessage = (() => {
 		if (rows.length > 0) return null;
@@ -254,27 +314,32 @@ export function QuickOpen({
 		if (hasQuery) return `No matches for “${deferredQuery.trim()}”.`;
 		if (effectiveScope === "threads") return "No threads yet.";
 		if (effectiveScope === "conversations") return "No conversations yet.";
+		if (effectiveScope === "chatrooms") return "No chatrooms yet.";
 		if (effectiveScope === "files") return listing.status === "ready" ? "No files here." : "No connected worktree.";
 		return "No threads, conversations, or files yet.";
 	})();
 
 	const groupedRows = useMemo(() => {
 		if (!showSectionHeaders) return null;
-		const groups: Array<{ kind: QuickOpenRow["kind"]; entries: Array<{ row: QuickOpenRow; index: number }> }> = [];
+		const groupOf = (kind: QuickOpenRow["kind"]): "thread" | "conversation" | "chatroom" | "file" =>
+			kind === "open-chatrooms" ? "chatroom" : kind;
+		const groups: Array<{ kind: "thread" | "conversation" | "chatroom" | "file"; entries: Array<{ row: QuickOpenRow; index: number }> }> = [];
 		for (const [index, row] of rows.entries()) {
+			const groupKind = groupOf(row.kind);
 			const prev = groups[groups.length - 1];
-			if (prev && prev.kind === row.kind) {
+			if (prev && prev.kind === groupKind) {
 				prev.entries.push({ row, index });
 			} else {
-				groups.push({ kind: row.kind, entries: [{ row, index }] });
+				groups.push({ kind: groupKind, entries: [{ row, index }] });
 			}
 		}
 		return groups;
 	}, [rows, showSectionHeaders]);
 
-	const sectionLabels: Record<QuickOpenRow["kind"], string> = {
+	const sectionLabels: Record<"thread" | "conversation" | "chatroom" | "file", string> = {
 		thread: "Threads",
 		conversation: "Conversations",
+		chatroom: "Chatrooms",
 		file: root ? `Files · ${homePath(sanitize(root), home)}` : "Files",
 	};
 
@@ -322,6 +387,48 @@ export function QuickOpen({
 					</span>
 					<span className="min-w-0 truncate font-medium">{row.item.label}</span>
 					{row.item.nodeName && <span className="ml-auto shrink-0 text-[11px] text-subtle">{row.item.nodeName}</span>}
+				</ComboboxItem>
+			);
+		}
+
+		if (row.kind === "chatroom") {
+			return (
+				<ComboboxItem
+					key={quickOpenRowKey(row)}
+					value={row}
+					index={index}
+					data-index={index}
+					data-kind={row.kind}
+					data-room-name={row.item.name}
+					className={itemClassName}
+				>
+					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
+						<Hash size={12} {...ICON_PROPS} />
+					</span>
+					<span className="min-w-0 truncate font-medium">{row.item.name}</span>
+					{row.item.topic && <span className="min-w-0 truncate text-[12px] text-muted">{row.item.topic}</span>}
+					<span className="ml-auto shrink-0 text-[11px] text-subtle tnum">
+						{row.item.memberCount === 0 ? "0 members" : `${row.item.onlineCount}/${row.item.memberCount} online`}
+					</span>
+				</ComboboxItem>
+			);
+		}
+
+		if (row.kind === "open-chatrooms") {
+			return (
+				<ComboboxItem
+					key={quickOpenRowKey(row)}
+					value={row}
+					index={index}
+					data-index={index}
+					data-kind="open-chatrooms"
+					className={itemClassName}
+				>
+					<span className="flex w-3.5 shrink-0 items-center justify-center text-muted">
+						<MessagesSquare size={12} {...ICON_PROPS} />
+					</span>
+					<span className="min-w-0 truncate font-medium">Open Chatrooms</span>
+					<span className="ml-auto shrink-0 text-[11px] text-subtle">Relay rooms &amp; DMs</span>
 				</ComboboxItem>
 			);
 		}

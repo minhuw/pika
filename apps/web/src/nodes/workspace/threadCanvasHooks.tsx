@@ -371,8 +371,9 @@ export function useResolvedAgentHud(opts: {
 	onChangeServiceTier?: (tier: ComposerServiceTierProp) => void | Promise<void>;
 	chatrooms?: HighlightsChatroomsProp;
 	onSelectChatroom?: (room: string) => void;
+	onOpenMemory?: (scopeKey?: string) => void;
 }) {
-	const { active = true, agent, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom } = opts;
+	const { active = true, agent, telemetry, serviceTier, onChangeServiceTier, chatrooms, onSelectChatroom, onOpenMemory } = opts;
 	const hudCtx = useHudTelemetry();
 
 	const resolvedTelemetry = active ? (telemetry ?? hudCtx?.telemetry ?? agent?.telemetry) : undefined;
@@ -387,9 +388,11 @@ export function useResolvedAgentHud(opts: {
 			? (resolvedTelemetry as { chatrooms?: HighlightsChatroomsProp }).chatrooms
 			: undefined);
 	const resolvedOnSelectChatroom = onSelectChatroom ?? hudCtx?.onSelectChatroom;
+	const resolvedOnOpenMemory = onOpenMemory ?? hudCtx?.onOpenMemory;
 	const highlightsHudProps = {
 		...(resolvedChatrooms !== undefined ? { chatrooms: resolvedChatrooms } : {}),
 		...(resolvedOnSelectChatroom ? { onSelectChatroom: resolvedOnSelectChatroom } : {}),
+		...(resolvedOnOpenMemory ? { onOpenMemory: resolvedOnOpenMemory } : {}),
 	} as unknown as Partial<FloatingHighlightsCardProps>;
 
 	return { resolvedTelemetry, resolvedServiceTier, resolvedOnChangeServiceTier, highlightsHudProps };

@@ -4,7 +4,12 @@ import {
 	observeElementOffset as defaultObserveElementOffset,
 	useVirtualizer,
 } from "@tanstack/react-virtual";
+import { ArrowDown, Check, Copy, PanelRight, Reply, Terminal, User } from "lucide-react";
 import {
+	type CSSProperties,
+	type ReactNode,
+	type Ref,
+	type RefObject,
 	useCallback,
 	useEffect,
 	useId,
@@ -12,29 +17,27 @@ import {
 	useMemo,
 	useRef,
 	useState,
-	type CSSProperties,
-	type ReactNode,
-	type Ref,
-	type RefObject,
 } from "react";
 import { Link } from "react-router";
 import { useCopyFeedback } from "../../lib/clipboard";
 import { formatDateTime, formatRelative, plural } from "../../lib/format";
 import { formatBytes, messageShape, plainLine, previewSource, relayName, relayTitle, shortId } from "../../lib/relay";
-import { Icon } from "../icons";
+import { UI_ICON_STROKE } from "../icons";
 import { Markdown } from "../Markdown";
-import { BUTTON, cx, Pill } from "../ui";
+import { cx } from "../ui";
+import { Button } from "../ui-shadcn/button";
 import { formatError, names, senderName, senderWhere, STICK_PX } from "./helpers";
 import { DeliveryStatus } from "./primitives";
 import type { ChatMessage } from "./types";
 
 const MESSAGE_OVERSCAN = 8;
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 function estimateMessageRow(message: ChatMessage | undefined, isExpanded: boolean): number {
-	if (!message) return 112;
-	let height = 96;
-	if (message.replyTo) height += 40;
-	if (message.notified || message.status) height += 36;
+	if (!message) return 104;
+	let height = 84;
+	if (message.replyTo) height += 38;
+	if (message.notified || message.status) height += 28;
 	const lines = Math.max(1, Math.min(isExpanded ? 40 : 10, message.text.split("\n").length));
 	height += lines * 22;
 	return height;
@@ -70,7 +73,6 @@ function MessageRecord({
 	selected,
 	highlighted,
 	expanded,
-	isLast,
 	rowRef,
 	dataIndex,
 	rowClassName,
@@ -125,192 +127,204 @@ function MessageRecord({
 			data-highlighted={highlighted ? "" : undefined}
 			style={rowStyle}
 			className={cx(
-				"min-w-0 px-5 py-4 max-sm:px-4",
-				!isLast && "border-b border-line",
-				selected && "bg-accent-soft",
-				highlighted && "bg-accent-soft/60 ring-1 ring-inset ring-accent/45",
+				"group min-w-0 px-5 py-3 transition-colors duration-[120ms] max-sm:px-4",
+				selected ? "bg-accent-soft" : highlighted ? "bg-accent-soft/75 ring-1 ring-inset ring-accent/35" : "hover:bg-soft/65",
 				rowClassName,
 			)}
 		>
-			<div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[13px] leading-5">
-				<span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-line bg-soft text-muted">
-					<Icon name={message.from.kind === "web" ? "user" : "terminal"} size={13} />
-				</span>
-				{message.from.kind === "session" && canLinkSender ? (
-					<Link
-						to={`/s/${encodeURIComponent(message.from.sessionId)}`}
-						data-sender=""
-						title={message.from.sessionId}
-						className={cx(
-							"text-[14px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
-							bareSender && "mono",
-						)}
-					>
-						{senderName(message.from)}
-					</Link>
-				) : (
-					<span
-						className={cx("text-[14px] font-semibold text-ink", bareSender && "mono")}
-						data-sender=""
-						title={message.from.kind === "session" ? message.from.sessionId : undefined}
-					>
-						{senderName(message.from)}
+			<div className="mx-auto w-full max-w-[780px]">
+				<div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] leading-5">
+					<span className="inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-soft text-muted">
+						{message.from.kind === "web" ? <User size={13} {...ICON} /> : <Terminal size={13} {...ICON} />}
 					</span>
-				)}
-				{senderTitle && (
-					<span className="max-w-[32ch] min-w-0 truncate text-[12px] text-muted" title={senderTitle}>
-						{senderTitle}
-					</span>
-				)}
-				{where && <span className="text-[12px] text-muted">{where}</span>}
-				{message.to && (
-					<>
-						<span aria-hidden="true" className="text-muted">
-							→
+					{message.from.kind === "session" && canLinkSender ? (
+						<Link
+							to={`/s/${encodeURIComponent(message.from.sessionId)}`}
+							data-sender=""
+							title={message.from.sessionId}
+							className={cx(
+								"text-[13px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
+								bareSender && "mono",
+							)}
+						>
+							{senderName(message.from)}
+						</Link>
+					) : (
+						<span
+							className={cx("text-[13px] font-semibold text-ink", bareSender && "mono")}
+							data-sender=""
+							title={message.from.kind === "session" ? message.from.sessionId : undefined}
+						>
+							{senderName(message.from)}
 						</span>
-						<span className="sr-only">to</span>
-						{canLinkRecipient ? (
-							<Link
-								to={`/s/${encodeURIComponent(message.to.sessionId)}`}
-								title={message.to.sessionId}
-								className={cx(
-									"text-[14px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
-									bareRecipient && "mono",
-								)}
-							>
-								{relayName(message.to)}
-							</Link>
-						) : (
-							<span className={cx("text-[14px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
-								{relayName(message.to)}
+					)}
+					{senderTitle && (
+						<span className="max-w-[30ch] min-w-0 truncate text-[12px] text-subtle" title={senderTitle}>
+							{senderTitle}
+						</span>
+					)}
+					{where && <span className="text-[12px] text-subtle">{where}</span>}
+					{message.to && (
+						<>
+							<span aria-hidden="true" className="text-subtle">
+								→
 							</span>
-						)}
-						{recipientTitle && (
-							<span className="max-w-[32ch] min-w-0 truncate text-[12px] text-muted max-sm:hidden" title={recipientTitle}>
-								{recipientTitle}
-							</span>
-						)}
-					</>
-				)}
-				{message.urgent && <Pill tone="red">Urgent</Pill>}
-				<span className="ml-auto flex shrink-0 items-center gap-2.5">
-					<time className="tnum text-[12px] text-subtle" dateTime={message.at} title={formatDateTime(message.at)}>
-						{formatRelative(message.at, now)}
-					</time>
-					<span className="inline-flex items-stretch divide-x divide-line overflow-hidden rounded-sm border border-line bg-raised text-[12px]">
-						<button
-							type="button"
-							onClick={() => onReply(message)}
-							data-imessage-reply={message.id}
-							title="Reply to this message"
-							className="inline-flex items-center gap-1 px-2 py-1 font-medium text-muted hover:bg-hover hover:text-ink focus-visible:outline-offset-[-2px]"
+							<span className="sr-only">to</span>
+							{canLinkRecipient ? (
+								<Link
+									to={`/s/${encodeURIComponent(message.to.sessionId)}`}
+									title={message.to.sessionId}
+									className={cx(
+										"text-[13px] font-semibold text-ink underline decoration-line underline-offset-[3px] hover:decoration-accent",
+										bareRecipient && "mono",
+									)}
+								>
+									{relayName(message.to)}
+								</Link>
+							) : (
+								<span className={cx("text-[13px] font-semibold text-ink", bareRecipient && "mono")} title={message.to.sessionId}>
+									{relayName(message.to)}
+								</span>
+							)}
+							{recipientTitle && (
+								<span className="max-w-[30ch] min-w-0 truncate text-[12px] text-subtle max-sm:hidden" title={recipientTitle}>
+									{recipientTitle}
+								</span>
+							)}
+						</>
+					)}
+					{message.urgent && (
+						<span className="inline-flex h-4 items-center rounded-[4px] bg-red-soft px-1.5 text-[11px] font-medium text-red">
+							Urgent
+						</span>
+					)}
+
+					<span className="ml-auto flex shrink-0 items-center gap-2">
+						<time className="tnum text-[11px] text-subtle" dateTime={message.at} title={formatDateTime(message.at)}>
+							{formatRelative(message.at, now)}
+						</time>
+						<span
+							className={cx(
+								"inline-flex items-center gap-0.5 transition-opacity duration-[120ms]",
+								selected ? "opacity-100" : "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
+							)}
 						>
-							<Icon name="reply" size={12} />
-							<span>Reply</span>
-						</button>
-						<button
-							type="button"
-							onClick={handleCopy}
-							aria-label={copied ? "Copied message" : "Copy message"}
-							title={copied ? "Copied" : "Copy message"}
-							className="inline-flex items-center justify-center px-2 py-1 text-muted hover:bg-hover hover:text-ink focus-visible:outline-offset-[-2px]"
-						>
-							<Icon name={copied ? "check" : "copy"} size={12} />
-						</button>
-						{readerMode && (
 							<button
 								type="button"
-								onClick={() => onInspect(message.id)}
-								data-imessage-inspect={message.id}
-								aria-label={selected ? "Close inspector" : "Inspect message"}
-								title={selected ? "Close inspector" : "Open in message reader"}
-								className={cx(
-									"inline-flex items-center justify-center px-2 py-1 focus-visible:outline-offset-[-2px]",
-									selected ? "bg-accent-soft text-accent hover:bg-accent-soft/80" : "text-muted hover:bg-hover hover:text-ink",
-								)}
+								onClick={() => onReply(message)}
+								data-imessage-reply={message.id}
+								title="Reply to this message"
+								className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[12px] font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 							>
-								<Icon name="sidebar" size={12} />
+								<Reply size={12} {...ICON} />
+								<span className="max-sm:sr-only">Reply</span>
 							</button>
-						)}
+							<button
+								type="button"
+								onClick={handleCopy}
+								aria-label={copied ? "Copied message" : "Copy message"}
+								title={copied ? "Copied" : "Copy message"}
+								className="inline-flex size-6 items-center justify-center rounded-[6px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+							>
+								{copied ? <Check size={12} {...ICON} /> : <Copy size={12} {...ICON} />}
+							</button>
+							{readerMode && (
+								<button
+									type="button"
+									onClick={() => onInspect(message.id)}
+									data-imessage-inspect={message.id}
+									aria-label={selected ? "Close inspector" : "Inspect message"}
+									title={selected ? "Close inspector" : "Open in message reader"}
+									className={cx(
+										"inline-flex size-6 items-center justify-center rounded-[6px] transition-colors duration-[120ms]",
+										selected ? "bg-accent-soft text-ink" : "text-muted hover:bg-hover hover:text-ink",
+									)}
+								>
+									<PanelRight size={12} {...ICON} />
+								</button>
+							)}
+						</span>
 					</span>
-				</span>
-			</div>
+				</div>
 
-			{message.replyTo && (
-				<div className="mt-2" data-imessage-reply-context={message.replyTo}>
-					{parentMessage ? (
+				<div className="sm:pl-8">
+					{message.replyTo && (
+						<div className="mt-1.5" data-imessage-reply-context={message.replyTo}>
+							{parentMessage ? (
+								<button
+									type="button"
+									onClick={() => onJumpToMessage(parentMessage.id)}
+									className="flex w-full items-center gap-2 rounded-[6px] border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+								>
+									<Reply size={12} {...ICON} className="shrink-0 text-subtle" />
+									<span className="sr-only">replying to </span>
+									<span className="shrink-0 font-medium text-ink">{senderName(parentMessage.from)}</span>
+									<span className="mono shrink-0 !text-[11px] text-subtle">{shortId(message.replyTo)}</span>
+									<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
+								</button>
+							) : (
+								<div className="flex w-full items-center gap-2 rounded-[6px] border-l-2 border-l-ink/35 bg-soft px-2.5 py-1 text-[12px] text-muted">
+									<Reply size={12} {...ICON} className="shrink-0 text-subtle" />
+									<span>replying to</span>
+									<span className="mono shrink-0 !text-[11px]">{shortId(message.replyTo)}</span>
+								</div>
+							)}
+						</div>
+					)}
+
+					<div
+						id={bodyId}
+						data-message-body=""
+						className={cx(
+							"font-reading mt-1.5 min-w-0 text-[14px] leading-[1.6] text-ink",
+							!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
+						)}
+					>
+						<Markdown text={whole ? message.text : previewSource(message.text)} highlightMentions />
+					</div>
+
+					{shape.long && (
 						<button
 							type="button"
-							onClick={() => onJumpToMessage(parentMessage.id)}
-							className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover hover:text-ink"
+							onClick={() => onRead(message.id)}
+							data-imessage-read={message.id}
+							aria-labelledby={readLabelId}
+							{...(readerMode
+								? { "aria-pressed": selected }
+								: { "aria-expanded": expanded, "aria-controls": bodyId })}
+							className={cx(
+								"mt-2 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-[6px] bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover",
+								!readerMode && expanded && "sticky bottom-2 z-10 border border-line-strong bg-raised shadow-xs",
+							)}
 						>
-							<Icon name="reply" size={13} className="shrink-0 text-accent" />
-							<span className="sr-only">replying to </span>
-							<span className="shrink-0 font-semibold text-ink">{senderName(parentMessage.from)}</span>
-							<span className="mono shrink-0 !text-[11px] text-subtle">{shortId(message.replyTo)}</span>
-							<span className="min-w-0 flex-1 truncate">{plainLine(parentMessage.text)}</span>
+							<span id={readLabelId} className="font-medium text-ink">
+								{readLabel}
+							</span>
+							<span className="tnum text-subtle">
+								{plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
+							</span>
+							{shape.sections.length > 0 && (
+								<span className="max-w-full min-w-0 truncate text-subtle" title={shape.sections.join(" · ")}>
+									{shape.sections.join(" · ")}
+								</span>
+							)}
 						</button>
-					) : (
-						<div className="flex w-full items-center gap-2 rounded-sm border border-line border-l-2 border-l-accent bg-soft px-3 py-1.5 text-[12px] text-muted">
-							<Icon name="reply" size={13} className="shrink-0 text-accent" />
-							<span>replying to</span>
-							<span className="mono shrink-0 !text-[11px]">{shortId(message.replyTo)}</span>
+					)}
+
+					{(message.notified || message.status) && (
+						<div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-subtle">
+							{message.status && <DeliveryStatus message={message} />}
+							{message.notified && (
+								<span data-notified="">
+									{message.notified.length > 0
+										? `Notified ${names(message.notified)}`
+										: "Room history only; no one notified"}
+								</span>
+							)}
 						</div>
 					)}
 				</div>
-			)}
-
-			<div
-				id={bodyId}
-				data-message-body=""
-				className={cx(
-					"mt-2.5 max-w-[78ch] min-w-0 text-[14px] leading-[1.6]",
-					!whole && "max-h-[12.5rem] overflow-hidden [mask-image:linear-gradient(to_bottom,#000_64%,transparent)]",
-				)}
-			>
-				<Markdown text={whole ? message.text : previewSource(message.text)} highlightMentions />
 			</div>
-
-			{shape.long && (
-				<button
-					type="button"
-					onClick={() => onRead(message.id)}
-					data-imessage-read={message.id}
-					aria-labelledby={readLabelId}
-					{...(readerMode
-						? { "aria-pressed": selected }
-						: { "aria-expanded": expanded, "aria-controls": bodyId })}
-					className={cx(
-						"mt-2.5 flex w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-sm border border-line bg-soft px-3 py-1.5 text-left text-[12px] text-muted transition-colors duration-100 hover:border-line-strong hover:bg-hover",
-						!readerMode && expanded && "sticky bottom-2 z-10 border-line-strong bg-raised shadow-xs",
-					)}
-				>
-					<span id={readLabelId} className="font-semibold text-accent">
-						{readLabel}
-					</span>
-					<span className="tnum">
-						{plural(shape.lines, "line")} · {formatBytes(shape.bytes)}
-					</span>
-					{shape.sections.length > 0 && (
-						<span className="max-w-full min-w-0 truncate" title={shape.sections.join(" · ")}>
-							{shape.sections.join(" · ")}
-						</span>
-					)}
-				</button>
-			)}
-
-			{(message.notified || message.status) && (
-				<div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-2 text-[12px] text-muted">
-					{message.status && <DeliveryStatus message={message} />}
-					{message.notified && (
-						<span data-notified="">
-							{message.notified.length > 0
-								? `Notified ${names(message.notified)}`
-								: "Room history only; no one notified"}
-						</span>
-					)}
-				</div>
-			)}
 		</li>
 	);
 }
@@ -510,7 +524,7 @@ export function MessageList({
 				<div
 					role="alert"
 					data-imessage-room-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[13px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12px] text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t refresh room history: {formatError(roomLoadError)}</span>
 					<button
@@ -527,7 +541,7 @@ export function MessageList({
 				<div
 					role="alert"
 					data-imessage-dm-error=""
-					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[13px] text-red max-sm:px-4"
+					className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-red-soft px-5 py-2 text-[12px] text-red max-sm:px-4"
 				>
 					<span className="min-w-0 flex-1">Couldn’t load session details: {formatError(dmLoadError)}</span>
 					<button
@@ -550,7 +564,7 @@ export function MessageList({
 					userScrolledUpRef.current = !atBottom;
 					onAtBottomChange(atBottom);
 				}}
-				className="min-h-0 flex-1 overflow-y-auto"
+				className="min-h-0 flex-1 overflow-y-auto py-3"
 			>
 				{messages.length === 0 ? (
 					roomLoadError !== null && roomLoadError !== undefined ? (
@@ -561,14 +575,9 @@ export function MessageList({
 						>
 							<p className="text-[14px] font-medium text-red">Couldn’t load room history</p>
 							<p className="mt-1">{formatError(roomLoadError)}</p>
-							<button
-								type="button"
-								disabled={retryingRoom}
-								onClick={onRetryRoom}
-								className={cx(BUTTON.secondary, "mt-3")}
-							>
+							<Button type="button" variant="outline" disabled={retryingRoom} onClick={onRetryRoom} className="mt-3">
 								{retryingRoom ? "Retrying…" : "Retry"}
-							</button>
+							</Button>
 						</div>
 					) : (
 						emptyConversation
@@ -635,9 +644,9 @@ export function MessageList({
 					type="button"
 					data-imessage-jump-latest=""
 					onClick={onJumpLatest}
-					className="absolute bottom-3 left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-strong bg-raised px-3 text-[12px] font-medium whitespace-nowrap text-ink shadow-float hover:bg-hover"
+					className="absolute bottom-3 left-1/2 z-10 inline-flex h-7 -translate-x-1/2 items-center gap-1.5 rounded-full border border-menu-line bg-float px-3 text-[12px] font-medium whitespace-nowrap text-ink shadow-[var(--shadow-float)] transition-colors duration-[120ms] hover:bg-hover"
 				>
-					<Icon name="arrowDown" size={12} />
+					<ArrowDown size={12} {...ICON} />
 					Jump to latest
 				</button>
 			)}

@@ -135,16 +135,16 @@ export function useInvalidateHealth(): () => Promise<void> {
  * The online sessions, polled every `pollMs` (paused while the tab is hidden, and never once relay answers
  * `relay_disabled`). Observers that pass `false` read what another one polls.
  */
-export function useOnlineSessions(pollMs: number | false) {
+export function useOnlineSessions(pollMs: number | false, enabledOverride = true) {
 	const api = useApi();
 	const health = useHealth();
-	const enabled = !api.publicView && health.data?.features?.includes("relay") === true;
+	const enabled = enabledOverride && !api.publicView && health.data?.features?.includes("relay") === true;
 	const sessions = useQuery({
 		queryKey: RELAY_SESSIONS_KEY,
 		queryFn: () => api.relaySessions(),
 		enabled,
 		staleTime: pollMs === false ? RELAY_BADGE_POLL_MS : 0,
-		refetchInterval: (query) => (pollMs === false || isRelayDisabled(query.state.error) ? false : pollMs),
+		refetchInterval: (query) => (!enabledOverride || pollMs === false || isRelayDisabled(query.state.error) ? false : pollMs),
 	});
 	return { health, sessions, availability: relayAvailability(health, sessions.error) };
 }
@@ -154,17 +154,25 @@ export function useOnlineSessions(pollMs: number | false) {
  * used by `/active`, `/chatrooms`, `/workspace/active`, and `/workspace/chatrooms`.
  * Polling stops while the tab is hidden, when relay answers `relay_disabled`, and once signing out starts.
  */
-export function useRelayLiveFeed(opts: { signingOut: boolean; cancelRoomQueries?: boolean; tickOnlyWhenOn?: boolean }) {
-	const { signingOut, cancelRoomQueries = false, tickOnlyWhenOn = false } = opts;
+export function useRelayLiveFeed(opts: {
+	signingOut: boolean;
+	enabled?: boolean;
+	cancelRoomQueries?: boolean;
+	tickOnlyWhenOn?: boolean;
+}) {
+	const { signingOut, enabled = true, cancelRoomQueries = false, tickOnlyWhenOn = false } = opts;
 	const api = useApi();
 	const queryClient = useQueryClient();
-	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(signingOut ? false : RELAY_POLL_MS);
+	const { health, sessions, availability: sessionsAvailability } = useOnlineSessions(
+		signingOut || !enabled ? false : RELAY_POLL_MS,
+		enabled,
+	);
 	const events = useQuery({
 		queryKey: RELAY_EVENTS_KEY,
 		queryFn: () => api.relayEvents(),
-		enabled: sessionsAvailability === "on" && !signingOut,
+		enabled: enabled && sessionsAvailability === "on" && !signingOut,
 		staleTime: 0,
-		refetchInterval: (query) => (signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
+		refetchInterval: (query) => (!enabled || signingOut || isRelayDisabled(query.state.error) ? false : RELAY_POLL_MS),
 	});
 	useEffect(() => {
 		if (!signingOut) return;
@@ -174,7 +182,7 @@ export function useRelayLiveFeed(opts: { signingOut: boolean; cancelRoomQueries?
 		if (cancelRoomQueries) void queryClient.cancelQueries({ queryKey: ["relay", "room"] });
 	}, [signingOut, queryClient, cancelRoomQueries]);
 	const availability = relayAvailability(health, sessions.error, events.error);
-	const now = useNow(tickOnlyWhenOn ? availability === "on" : true, RELAY_CLOCK_MS);
+	const now = useNow(enabled && (tickOnlyWhenOn ? availability === "on" : true), RELAY_CLOCK_MS);
 	return { health, sessions, events, availability, now };
 }
 

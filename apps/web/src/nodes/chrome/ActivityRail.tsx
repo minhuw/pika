@@ -1,16 +1,16 @@
 /**
  * Far-left 56 px Activity Rail for Pika Workbench (`RFC-008` §4.5, `docs/specs/DESIGN.workspace.v2.md` §2.1).
  *
- * Holds the four top-level work & archive domains at the top (`agents`, `conversations`, `chatrooms`,
- * `pika` Archive) with crisp 20 px Kubai icons and a 3 px active indicator pill, plus the calm two-icon
+ * Holds the four primary work & archive domains at the top (`agents`, `conversations`, `bots`,
+ * `pika` Archive) with crisp 20 px Kubai icons and a solid active indicator pill, plus the calm two-icon
  * operational cluster at the bottom (`fleet` live status & overview, and `Settings`).
+ * Chatrooms is reached contextually (Workspaces, Inspector, Bots, Active fleet, and `⌘K` Quick Search).
  */
 
 import {
 	KubaiAgentsIcon,
 	KubaiArchiveIcon,
 	KubaiBotsIcon,
-	KubaiChatroomsIcon,
 	KubaiConversationsIcon,
 	KubaiFleetIcon,
 	KubaiSettingsIcon,
@@ -28,12 +28,8 @@ export interface ActivityRailProps {
 	darwinDesktop?: boolean;
 	/** Whether to show the Conversations domain button (defaults to `true`). */
 	showConversations?: boolean;
-	/** Whether to show the Chatrooms domain button (defaults to `true`). */
-	showChatrooms?: boolean;
 	/** Count of currently online relay sessions surfaced in the Fleet tooltip & label. */
 	onlineSessions?: number;
-	/** Shows a subtle 6 px activity dot on the Chatrooms icon when true. */
-	unreadChatrooms?: boolean;
 	/** Total open Bot `Needs you` count across all bots (lights a subtle 6 px yellow dot when > 0). */
 	botNeeds?: number;
 	/** Live WebSocket connection status for the Fleet indicator dot and summary. */
@@ -74,9 +70,7 @@ export function ActivityRail({
 	onSelectDomain,
 	darwinDesktop = false,
 	showConversations = true,
-	showChatrooms = true,
 	onlineSessions = 0,
-	unreadChatrooms = false,
 	botNeeds = 0,
 	socket,
 	online,
@@ -180,29 +174,6 @@ export function ActivityRail({
 							/>
 						)}
 					</button>
-
-					{showChatrooms && (
-						<button
-							type="button"
-							aria-label={unreadChatrooms ? "Chatrooms (unread activity)" : "Chatrooms"}
-							aria-pressed={domain === "chatrooms"}
-							data-rail-domain="chatrooms"
-							data-active={domain === "chatrooms" ? "true" : undefined}
-							onClick={() => onSelectDomain("chatrooms")}
-							{...tip("Chatrooms")}
-							className={cx(RAIL_DOMAIN_BUTTON, domain === "chatrooms" && RAIL_DOMAIN_ACTIVE)}
-						>
-							{domain === "chatrooms" && <ActiveRailPill />}
-							<span className="relative z-10 flex items-center justify-center"><KubaiChatroomsIcon active={domain === "chatrooms"} /></span>
-							{unreadChatrooms && (
-								<span
-									className="pointer-events-none absolute top-1.5 right-1.5 z-20 size-[6px] rounded-full bg-signal ring-2 ring-[var(--ws-rail,var(--color-sidebar))]"
-									data-rail-dot="chatrooms"
-									aria-hidden="true"
-								/>
-							)}
-						</button>
-					)}
 
 					<button
 						type="button"

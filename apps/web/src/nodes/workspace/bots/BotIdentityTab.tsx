@@ -79,9 +79,10 @@ export interface BotIdentityTabProps {
 	onUpdateBot: (input: UpdateBotRequest) => Promise<void>;
 	onUndoMemory: () => Promise<void>;
 	onDeleteBot: () => Promise<void>;
+	onSelectChatroom?: (roomName: string) => void;
 }
 
-export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: BotIdentityTabProps) {
+export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot, onSelectChatroom }: BotIdentityTabProps) {
 	const soulId = useId();
 	const memoryId = useId();
 	const nameId = useId();
@@ -575,6 +576,24 @@ export function BotIdentityTab({ bot, onUpdateBot, onUndoMemory, onDeleteBot }: 
 										<p className="text-[12px] text-subtle">
 											Comma-separated room names. Mention <code className="code-chip">@{bot.slug}</code> in these rooms to wake this bot.
 										</p>
+										{onSelectChatroom && (bot.chatrooms?.length ?? 0) > 0 && (
+											<div className="flex flex-wrap items-center gap-1.5 pt-1" data-bot-chatroom-links="">
+												{(bot.chatrooms ?? []).map((room) => {
+													const clean = room.replace(/^#/, "");
+													return (
+														<button
+															key={clean}
+															type="button"
+															onClick={() => onSelectChatroom(clean)}
+															data-bot-open-chatroom={clean}
+															className="inline-flex h-6 items-center gap-1 rounded-[6px] bg-soft px-2 font-mono text-[12px] text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
+														>
+															<span>#{clean}</span>
+														</button>
+													);
+												})}
+											</div>
+										)}
 									</div>
 								)}
 							</settingsForm.Field>

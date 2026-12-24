@@ -249,6 +249,7 @@ export interface BotsCanvasProps {
 	onStopAgent: (nodeId: string, agentId: string, signal?: AgentSignal) => Promise<void>;
 	onStopAgentTask?: (nodeId: string, agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onChangeServiceTier?: (nodeId: string, agentId: string, tier: ServiceTier) => void | Promise<void>;
+	onSelectChatroom?: (roomName: string) => void;
 }
 
 export function BotsCanvas({
@@ -297,6 +298,7 @@ export function BotsCanvas({
 	onStopAgent,
 	onStopAgentTask,
 	onChangeServiceTier,
+	onSelectChatroom,
 }: BotsCanvasProps) {
 	const [createOpen, setCreateOpen] = useState(false);
 	const [pendingMoveTarget, setPendingMoveTarget] = useState<{ nodeId: string | null; name: string; online: boolean } | null>(null);
@@ -603,6 +605,7 @@ export function BotsCanvas({
 					onUpdateBot={(input) => onUpdateBot(bot.id, input)}
 					onUndoMemory={() => onUndoMemory(bot.id)}
 					onDeleteBot={() => onDeleteBot(bot.id)}
+					{...(onSelectChatroom ? { onSelectChatroom } : {})}
 				/>
 			)}
 

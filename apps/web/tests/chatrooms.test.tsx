@@ -103,7 +103,7 @@ describe("chatrooms page", () => {
 		expectContains($("[data-imessage-header]")?.textContent, ["pika-core", "Studio Mac"]);
 	});
 
-	it("supports 1:1 direct threads, room creation dialog, topic editing & clearing, and @mention notifications", async () => {
+	it("hides zero-message online sessions by default, starts 1:1 DMs via Message session picker, supports room creation, topic editing & clearing, and @mention notifications", async () => {
 		const server = createFakeServer({
 			online: [
 				onlineSession("s-backend", { name: "Backend", project: "pika-server", deviceName: "Studio Mac" }),
@@ -111,12 +111,22 @@ describe("chatrooms page", () => {
 			],
 		});
 		const messenger = await openChat("/chatrooms", server);
-		fireEvent.click(await waitSel('[data-imessage-thread="dm:s-web"]', messenger));
-		expect($("[data-imessage-active-title]", messenger)?.textContent).toBe("Frontend");
+		// Zero-message online agents do not clutter the resting sidebar.
+		await waitSel("[data-imessage-empty-canvas]", messenger);
+		expect($('[data-imessage-thread="dm:s-web"]', messenger)).toBeNull();
+		expect($('[data-imessage-thread="dm:s-backend"]', messenger)).toBeNull();
+
+		// Pick an online session via the Message session picker to open a direct relay thread.
+		click("[data-imessage-new-dm]", messenger);
+		const picker = screen.getByRole("dialog", { name: "Message session" });
+		fireEvent.click(await waitSel('[data-imessage-pick-session="s-web"]', picker));
+		await waitFor(() => expect($("[data-imessage-active-title]", messenger)?.textContent).toBe("Frontend"));
 
 		sendMsg(messenger, "Check the CSS tokens.", "ctrl");
 		await waitFor(() => expectLastPost(server, "messages", { to: "s-web", text: "Check the CSS tokens.", urgent: false }));
 		await waitFor(() => expect($("[data-imessage-bubble]", messenger)?.textContent).toContain("Check the CSS tokens."));
+		// Once a relay message exists, the DM stays visible in the Direct section.
+		expect($('[data-imessage-thread="dm:s-web"]', messenger)).toBeTruthy();
 
 		click("[data-imessage-new-room]", messenger);
 		const form = $("[data-imessage-room-form]", screen.getByRole("dialog", { name: "New room" }))!;
@@ -155,8 +165,7 @@ describe("chatrooms page", () => {
 
 	it("keeps an Edit topic click made as soon as a new room shows", async () => {
 		const server = createFakeServer({ online: [onlineSession("s-web", { name: "Frontend", project: "pika-web" })] });
-		const messenger = await openChat("/chatrooms", server);
-		fireEvent.click(await waitSel('[data-imessage-thread="dm:s-web"]', messenger));
+		const messenger = await openChat("/chatrooms?dm=s-web", server, "Frontend");
 		click("[data-imessage-new-room]", messenger);
 		const form = $("[data-imessage-room-form]", screen.getByRole("dialog", { name: "New room" }))!;
 		typeIn(within(form).getByLabelText("Room name"), "#auth-sync");
@@ -302,11 +311,11 @@ describe("chatrooms page", () => {
 		const server = opsServer();
 		renderApp("/chatrooms/ops", server.fetch);
 		fireEvent.click(await waitSel("[data-imessage-delete-room-ask]"));
-		const dialog = screen.getByRole("dialog", { name: "Delete #ops?" });
+		const dialog = screen.getByRole("alertdialog", { name: "Delete #ops?" });
 		expect(dialog.textContent).toContain("Deletes #ops, its room message history, and its memory. Sessions in the room are not stopped.");
 		expect(server.mutations).toEqual([]);
 		fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-		expect(screen.queryByRole("dialog")).toBeNull();
+		expect(screen.queryByRole("alertdialog")).toBeNull();
 		click("[data-imessage-delete-room-ask]");
 		click("[data-imessage-delete-room]");
 		await waitFor(() => expect(server.mutations.map((m) => `${m.method} ${m.path}`)).toEqual(["DELETE /api/v1/relay/rooms/ops"]));
@@ -337,7 +346,7 @@ describe("chatrooms page", () => {
 		expectLastPost(server, "rooms/ops/members", { sessionId: "s-bob", action: "add" });
 	});
 
-	it("filters threads by All/Rooms/Direct and search, supports Rep quick-notify, Add by session ID, and mobile back toggle", async () => {
+	it("filters rooms and surfaces matching online sessions during search, supports Rep quick-notify, Add by session ID, and mobile back toggle", async () => {
 		const server = opsServer({
 			sessions: [recorded("s-custom-id", { title: "Custom CLI session", project: "pika" })],
 			online: [onlineSession("s-lead", { name: "Lead", project: "pika-server" })],
@@ -345,12 +354,14 @@ describe("chatrooms page", () => {
 			representative: "s-lead",
 		});
 		const messenger = await openChat("/chatrooms/ops", server, "#ops");
-		const filterGroup = screen.getByRole("group", { name: "Filter conversations" });
-		fireEvent.click(within(filterGroup).getByRole("button", { name: "Direct 1" }));
-		expect([$('[data-imessage-thread="room:ops"]', messenger), Boolean($('[data-imessage-thread="dm:s-lead"]', messenger))]).toEqual([null, true]);
+		// Idle online session is hidden at rest; searching surfaces it under Online sessions.
+		expect($('[data-imessage-thread="dm:s-lead"]', messenger)).toBeNull();
 
-		fireEvent.click(within(filterGroup).getByRole("button", { name: "All 2" }));
-		const search = $<HTMLInputElement>("[data-imessage-search]", messenger)!;
+		click("[data-imessage-search-toggle]", messenger);
+		const search = await waitSel<HTMLInputElement>("[data-imessage-search]", messenger);
+		typeIn(search, "lead");
+		expect([Boolean($('[data-imessage-thread="room:ops"]', messenger)), Boolean($('[data-room-group="online"] [data-imessage-thread="dm:s-lead"]', messenger))]).toEqual([true, true]);
+
 		typeIn(search, "ops");
 		expect([Boolean($('[data-imessage-thread="room:ops"]', messenger)), $('[data-imessage-thread="dm:s-lead"]', messenger)]).toEqual([true, null]);
 		typeIn(search, "");
@@ -461,11 +472,15 @@ describe("chatroom handles", () => {
 		expect(row(MILO)?.textContent).toContain(`Milo ${TITLE}`);
 		expect(row(MILO)?.textContent).toContain("Milo: Is the client ready?");
 		expect(row(NORA)?.textContent).toContain("Nora Frontend");
-		expect(row("s-free")?.textContent).toMatch(/^Free/);
+		// Zero-message online session stays hidden at rest and appears on search.
+		expect(row("s-free")).toBeNull();
 		expect(messenger.querySelector<HTMLTextAreaElement>("[data-imessage-input]")!.placeholder).toBe("Message Milo");
 		expect(text(messenger, '[data-imessage-bubble="e-1"]')).toMatch(new RegExp(`^Milo${TITLE}pika-server · mini→toNoraFrontend`));
 
-		const search = messenger.querySelector<HTMLInputElement>("[data-imessage-search]")!;
+		click("[data-imessage-search-toggle]", messenger);
+		const search = await waitSel<HTMLInputElement>("[data-imessage-search]", messenger);
+		fireEvent.change(search, { target: { value: "free" } });
+		expect(row("s-free")?.textContent).toMatch(/^Free/);
 		for (const query of ["milo", "@Milo", "reconnect loop"]) {
 			fireEvent.change(search, { target: { value: query } });
 			expect(row(MILO)).toBeTruthy();

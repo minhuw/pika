@@ -151,12 +151,14 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		fireEvent.click(q("[data-rail-domain='fleet']")!);
 		await waitEl("[data-fleet-canvas]");
 		expect(q("[data-workspace-subview='active']")).not.toBeNull();
+		expect(q("[data-rail-domain='chatrooms']")).toBeNull();
 
-		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
+		fireEvent.click(await screen.findByRole("link", { name: /Chatrooms/i }, firstRender));
 		await waitLoc("/workspace/chatrooms", firstRender);
-		const chatroomsBar = q("[data-workspace-bar]")!;
-		expect([Boolean(q("[data-workspace-subview='chatrooms']")), chatroomsBar.getAttribute("data-shell-titlebar"), chatroomsBar.closest(".ws-inset-sheet")]).toEqual([true, "true", null]);
-		expect(chatroomsBar.className).toContain("pl-7");
+		const chatroomsSidebarHeader = await waitEl("[data-chatrooms-header]", firstRender);
+		expect([Boolean(q("[data-workspace-subview='chatrooms']")), Boolean(q("[data-workspace-bar]")), chatroomsSidebarHeader.closest(".ws-inset-sheet")]).toEqual([true, false, null]);
+		expect(chatroomsSidebarHeader.className).toContain("pl-7");
+		expect(chatroomsSidebarHeader.hasAttribute("data-electron-drag")).toBe(true);
 
 		pressDeckToggle();
 		await waitLoc("/sessions", firstRender);

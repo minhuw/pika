@@ -30,9 +30,9 @@ import type { SlotRegistry } from "../../nodes/workspace/slots";
 import { TerminalLayer } from "../../nodes/workspace/TerminalLayer";
 import { ThreadTabShell } from "../../nodes/workspace/ThreadTabShell";
 import { WorkspaceView } from "../../nodes/workspace/WorkspaceView";
-import { ChatroomsPage } from "../Chatrooms";
 import type { useAgentWorkspaceActions } from "./useAgentWorkspaceActions";
 import type { BotsWorkspaceController } from "./useBotsWorkspace";
+import { ChatroomsWorkbenchCanvas, type ChatroomsWorkspaceController } from "./useChatroomsWorkspace";
 import { EMPTY_MODEL_PROVIDERS } from "./useNodeWorkspaceHooks";
 import type { useSurfaceModes } from "./useSurfaceModes";
 import type { useTerminalPaneActions } from "./useTerminalPaneActions";
@@ -46,10 +46,17 @@ export function renderWorkspaceSharedDomain({
 	domain,
 	pikaSection,
 	fleet,
+	chatrooms,
 }: {
 	domain: ShellDomain;
 	pikaSection: PikaArchiveSection;
 	fleet: Omit<FleetCanvasProps, "chatroomsPath">;
+	chatrooms?: {
+		ctrl: ChatroomsWorkspaceController;
+		sidebarOpen?: boolean;
+		onToggleSidebar?: () => void;
+		darwinDesktop?: boolean;
+	};
 }): ReactNode | null {
 	if (domain === "pika") {
 		return (
@@ -65,10 +72,15 @@ export function renderWorkspaceSharedDomain({
 			</div>
 		);
 	}
-	if (domain === "chatrooms") {
+	if (domain === "chatrooms" && chatrooms) {
 		return (
 			<div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-page text-ink" data-workspace-subview="chatrooms">
-				<ChatroomsPage baseRoute="/workspace/chatrooms" />
+				<ChatroomsWorkbenchCanvas
+					ctrl={chatrooms.ctrl}
+					{...(chatrooms.sidebarOpen !== undefined ? { sidebarOpen: chatrooms.sidebarOpen } : {})}
+					{...(chatrooms.onToggleSidebar ? { onToggleSidebar: chatrooms.onToggleSidebar } : {})}
+					{...(chatrooms.darwinDesktop !== undefined ? { darwinDesktop: chatrooms.darwinDesktop } : {})}
+				/>
 			</div>
 		);
 	}
@@ -176,6 +188,7 @@ export interface WorkspaceMainCanvasProps {
 	codeBranch?: string;
 	codeChangedCount?: number;
 	onSelectChatroom: (room: string) => void;
+	onOpenMemory?: (scopeKey?: string) => void;
 	onConnectProvider: (nodeId: string, providerId?: string) => void;
 	onRefreshChanges: () => void;
 	onLayout: () => void;
@@ -192,6 +205,7 @@ export interface WorkspaceMainCanvasProps {
 	agentCtrl: ReturnType<typeof useAgentWorkspaceActions>;
 	botsCtrl: BotsWorkspaceController;
 	cloudCtrl: CloudConversationsController;
+	chatroomsCtrl: ChatroomsWorkspaceController;
 	sidebarShown: boolean;
 	darwinDesktop: boolean;
 	surfaces: ReturnType<typeof useSurfaceModes>;
@@ -251,6 +265,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		codeBranch,
 		codeChangedCount,
 		onSelectChatroom,
+		onOpenMemory,
 		onConnectProvider,
 		onRefreshChanges,
 		onLayout,
@@ -267,6 +282,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 		agentCtrl,
 		botsCtrl,
 		cloudCtrl,
+		chatroomsCtrl,
 		sidebarShown,
 		darwinDesktop,
 		surfaces,
@@ -323,6 +339,12 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 			...(healthRevision ? { revision: healthRevision } : {}),
 			onManageNodes: () => shell.openClientSettings("nodes"),
 			...(onSelectNode ? { onSelectNode } : {}),
+		},
+		chatrooms: {
+			ctrl: chatroomsCtrl,
+			sidebarOpen: sidebarShown,
+			onToggleSidebar: () => shell.setLayout({ railOpen: !layout.railOpen }),
+			darwinDesktop,
 		},
 	});
 	if (sharedDomainCanvas) return sharedDomainCanvas;
@@ -393,6 +415,7 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 						return client.stopAgentTask(targetNodeId, agentId, target);
 					}}
 					onChangeServiceTier={agentCtrl.handleChangeServiceTier}
+					onSelectChatroom={onSelectChatroom}
 				/>
 			</div>
 		);
@@ -544,6 +567,11 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 								onRestartTerminal={(terminal) => terminalCtrl.restartInspectorTerminal(ready.info.id, terminal)}
 								onSelectChangedFile={onSelectChangedFile}
 								onSelectChatroom={onSelectChatroom}
+								{...(onOpenMemory ? { onOpenMemory } : {})}
+								{...(boundAgentInfo?.projectKey ? { projectKey: boundAgentInfo.projectKey } : {})}
+								{...(boundAgentInfo?.projectName || placeRoot
+									? { projectName: boundAgentInfo?.projectName ?? (placeRoot?.split(/[\\/]/).filter(Boolean).at(-1) || placeRoot) }
+									: {})}
 								onChangeServiceTier={(agentId, tier) => agentCtrl.handleChangeServiceTier(ready.info.id, agentId, tier)}
 								onConnectProvider={(providerId) => onConnectProvider(ready.info.id, providerId)}
 								onSubmitDraft={(tabId, params) => agentCtrl.submitDraftThread(ready.info.id, place!, tabId, params)}

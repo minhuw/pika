@@ -1,183 +1,86 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useMediaQuery } from "../lib/hooks";
-import { plainLine } from "../lib/relay";
+import { AlertCircle, ArrowLeft, MessageSquarePlus, MessagesSquare, Plus } from "lucide-react";
+import type { MutableRefObject } from "react";
 import type { OnlineSession, RelayEvent } from "../lib/types";
-import { Icon } from "./icons";
+import { BAR_BUTTON, SidebarGlyph } from "../nodes/chrome/Chrome";
+import { tip } from "../nodes/chrome/Tooltips";
+import type { PageCommands } from "../nodes/keys";
+import { UI_ICON_STROKE } from "./icons";
 import { Composer } from "./messenger/Composer";
-import { formatError, isManagedRoom, READER_QUERY, ROOM_NAME_RE, senderName } from "./messenger/helpers";
+import { formatError, isManagedRoom, ROOM_NAME_RE } from "./messenger/helpers";
 import { MessageList } from "./messenger/MessageList";
 import { MessageReader } from "./messenger/MessageReader";
-import { DeleteRoomDialog, NewRoomDialog } from "./messenger/RoomDialogs";
+import { DeleteRoomDialog, MessageSessionDialog, NewRoomDialog } from "./messenger/RoomDialogs";
 import { RoomMembersRail } from "./messenger/RoomMembersRail";
 import { Sidebar } from "./messenger/Sidebar";
-import { DmHeader, RoomHeader, useTopicEditor } from "./messenger/ThreadHeader";
-import type { ChatMessage, ReplyDraft, ThreadFilter, ThreadSelection } from "./messenger/types";
-import { useComposer } from "./messenger/useComposer";
-import { useMessengerData } from "./messenger/useMessengerData";
+import { DmHeader, RoomHeader } from "./messenger/ThreadHeader";
+import type { ThreadSelection } from "./messenger/types";
+import { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
 import { RoomBoard } from "./RoomBoard";
-import { BUTTON, cx } from "./ui";
+import { cx } from "./ui";
+import { Button } from "./ui-shadcn/button";
 
 export type { ThreadSelection } from "./messenger/types";
+export { type MessengerController, useMessengerController } from "./messenger/useMessengerController";
 
-export function Messenger({
-	sessions,
-	events,
-	now,
-	selectedThread,
-	hasUrlSelection = false,
-	onSelectThread,
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
+
+export function MessengerSidebarView({
+	ctrl,
+	embeddedInShell = false,
+	darwinDesktop = false,
+	onCollapse,
+	commands,
 }: {
-	sessions: readonly OnlineSession[];
-	events: readonly RelayEvent[];
-	now: number;
-	selectedThread?: ThreadSelection | null;
-	hasUrlSelection?: boolean;
-	onSelectThread?: (thread: ThreadSelection | null) => void;
+	ctrl: MessengerController;
+	embeddedInShell?: boolean;
+	darwinDesktop?: boolean;
+	onCollapse?: () => void;
+	commands?: MutableRefObject<PageCommands>;
 }) {
-	const readerMode = useMediaQuery(READER_QUERY);
+	const { data } = ctrl;
+	return (
+		<Sidebar
+			embeddedInShell={embeddedInShell}
+			darwinDesktop={darwinDesktop}
+			onCollapse={onCollapse}
+			commands={commands}
+			hiddenOnMobile={!embeddedInShell && ctrl.mobileView === "chat"}
+			search={ctrl.search}
+			onSearchChange={ctrl.setSearch}
+			restingCount={data.restingThreads.length}
+			onlineSessionCount={ctrl.sessions.length}
+			roomMatches={data.roomMatches}
+			dmMatches={data.dmMatches}
+			idleOnlineMatches={data.idleOnlineMatches}
+			resolvedKey={data.resolvedKey}
+			now={ctrl.now}
+			roomsError={data.roomsError}
+			retryingRooms={data.roomsQuery.isFetching}
+			onRetryRooms={() => void data.roomsQuery.refetch()}
+			onNewRoom={() => ctrl.setNewRoomPrefill("")}
+			onMessageSession={() => ctrl.setNewDmOpen(true)}
+			onSelectThread={ctrl.selectThread}
+		/>
+	);
+}
 
-	const [filter, setFilter] = useState<ThreadFilter>("all");
-	const [search, setSearch] = useState("");
-	const [internalThread, setInternalThread] = useState<ThreadSelection | null>(null);
-	const [mobileView, setMobileView] = useState<"list" | "chat">(hasUrlSelection ? "chat" : "list");
+export function MessengerCanvasView({
+	ctrl,
+	embeddedInShell = false,
+	sidebarOpen,
+	onToggleSidebar,
+	darwinDesktop = false,
+}: {
+	ctrl: MessengerController;
+	embeddedInShell?: boolean;
+	sidebarOpen?: boolean;
+	onToggleSidebar?: () => void;
+	darwinDesktop?: boolean;
+}) {
+	const { data, composer, topicEditor } = ctrl;
+	const { resolvedSelection, activeRoom, activeDm, messages, messagesById } = data;
 
-	useEffect(() => {
-		if (hasUrlSelection) setMobileView("chat");
-	}, [hasUrlSelection, selectedThread]);
-
-	const activeThread = selectedThread !== undefined ? selectedThread : internalThread;
-	const selectThread = (next: ThreadSelection | null) => {
-		setInternalThread(next);
-		if (next) setMobileView("chat");
-		onSelectThread?.(next);
-	};
-
-	// Dialogs & room management
-	const [newRoomPrefill, setNewRoomPrefill] = useState<string | null>(null);
-	const [roomView, setRoomView] = useState<"messages" | "board">("messages");
-	const [managingMembers, setManagingMembers] = useState(false);
-	const [confirmingDelete, setConfirmingDelete] = useState(false);
-
-	// Reading, highlighting & scrolling
-	const [readerId, setReaderId] = useState<string | null>(null);
-	const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
-	const [highlightedId, setHighlightedId] = useState<string | null>(null);
-	const [scrolledUp, setScrolledUp] = useState(false);
-	const [replyTo, setReplyTo] = useState<ReplyDraft | null>(null);
-	const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-	const streamRef = useRef<HTMLDivElement>(null);
-	const stickToBottom = useRef(true);
-
-	useEffect(() => () => {
-		if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-	}, []);
-
-	useEffect(() => {
-		if (!readerMode) setReaderId(null);
-	}, [readerMode]);
-
-	const data = useMessengerData({
-		sessions,
-		events,
-		activeThread,
-		hasUrlSelection,
-		search,
-		filter,
-		onCloseDeleteDialog: () => setConfirmingDelete(false),
-		onClearSelection: () => selectThread(null),
-	});
-
-	const { resolvedSelection, resolvedKey, resolvedKeyRef, activeRoom, activeDm, messages, messagesById } = data;
-
-	// The thread's own UI state resets in the render that switches threads. As an effect it ran after the switch
-	// committed, so a click in between (Edit topic on a room just created) was undone.
-	const [stateKey, setStateKey] = useState(resolvedKey);
-	if (stateKey !== resolvedKey) {
-		setStateKey(resolvedKey);
-		setManagingMembers(false);
-		setRoomView("messages");
-		setConfirmingDelete(false);
-		setReaderId(null);
-		setReplyTo(null);
-		setExpanded(new Set());
-		setHighlightedId(null);
-		setScrolledUp(false);
-	}
-
-	const readerMessage = readerId ? messagesById.get(readerId) : undefined;
-	const lastMessage = messages[messages.length - 1];
-	const lastMessageKey = lastMessage ? `${lastMessage.id}:${lastMessage.seq ?? ""}:${lastMessage.at}` : "";
-	const prevScrollThreadKeyRef = useRef(resolvedKey);
-
-	useLayoutEffect(() => {
-		if (prevScrollThreadKeyRef.current !== resolvedKey) {
-			prevScrollThreadKeyRef.current = resolvedKey;
-			stickToBottom.current = true;
-		}
-		const node = streamRef.current;
-		if (node && stickToBottom.current) {
-			node.scrollTop = node.scrollHeight;
-			setScrolledUp(false);
-		}
-	}, [resolvedKey, roomView, messages.length, lastMessageKey]);
-
-	const topicEditor = useTopicEditor({ resolvedKey, resolvedKeyRef });
-
-	const composer = useComposer({
-		resolvedSelection,
-		resolvedKey,
-		resolvedKeyRef,
-		activeRoom,
-		activeDm,
-		replyTo,
-		onClearReply: () => setReplyTo(null),
-		onMessageSent: () => {
-			stickToBottom.current = true;
-		},
-	});
-
-	const onRead = (id: string) => {
-		if (readerMode) {
-			setManagingMembers(false);
-			setReaderId((current) => (current === id ? null : id));
-		} else {
-			setExpanded((current) => {
-				const next = new Set(current);
-				if (!next.delete(id)) next.add(id);
-				return next;
-			});
-		}
-	};
-
-	const onInspect = (id: string) => {
-		setManagingMembers(false);
-		setReaderId((current) => (current === id ? null : id));
-	};
-
-	const onReply = (message: ChatMessage) => {
-		setReplyTo({
-			id: message.id,
-			sender: senderName(message.from),
-			preview: plainLine(message.text),
-		});
-		composer.focusInput();
-	};
-
-	const jumpToMessage = (id: string) => {
-		const target = streamRef.current?.querySelector<HTMLElement>(`[data-imessage-bubble="${CSS.escape(id)}"]`);
-		target?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-		setHighlightedId(id);
-		if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
-		highlightTimerRef.current = setTimeout(() => {
-			setHighlightedId((current) => (current === id ? null : current));
-		}, 1_800);
-	};
-
-	const inspectorOpen = Boolean((managingMembers && activeRoom) || readerMessage);
-	const closeInspector = () => {
-		setManagingMembers(false);
-		setReaderId(null);
-	};
+	const showFallbackTopBar = sidebarOpen === false && Boolean(onToggleSidebar);
 
 	const emptyConversation =
 		resolvedSelection?.kind === "room" && activeRoom ? (
@@ -200,144 +103,187 @@ export function Messenger({
 		) : null;
 
 	return (
-		<section
-			aria-label="Messages and chatrooms"
-			data-imessage=""
-			className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-page md:flex-row"
-		>
-			<Sidebar
-				hiddenOnMobile={mobileView === "chat"}
-				filter={filter}
-				onFilterChange={setFilter}
-				search={search}
-				onSearchChange={setSearch}
-				totalThreads={data.threads.length}
-				searchMatchedCount={data.searchMatchedThreads.length}
-				roomMatches={data.roomMatches}
-				dmMatches={data.dmMatches}
-				visibleThreads={data.visibleThreads}
-				resolvedKey={resolvedKey}
-				now={now}
-				roomsError={data.roomsError}
-				retryingRooms={data.roomsQuery.isFetching}
-				onRetryRooms={() => void data.roomsQuery.refetch()}
-				onNewRoom={() => setNewRoomPrefill("")}
-				onSelectThread={selectThread}
-			/>
-
+		<div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-page">
 			{/* Center Conversation Sheet */}
 			<div
 				className={cx(
 					"flex min-h-0 min-w-0 flex-1 flex-col bg-page",
-					mobileView === "list" && "max-md:hidden",
+					!embeddedInShell && ctrl.mobileView === "list" && "max-md:hidden",
 				)}
 			>
 				{data.missingRoomName ? (
-					<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-						<button
-							type="button"
-							onClick={() => setMobileView("list")}
-							className={cx(BUTTON.secondary, "mb-4 md:hidden")}
-						>
-							<Icon name="arrowLeft" size={14} />
-							Threads
-						</button>
-						<Icon name="message" size={22} className="text-muted" />
-						<p className="mt-3 text-[15px] font-medium">
-							Room <span className="mono">#{data.missingRoomName}</span> does not exist
-						</p>
-						<p className="mt-1 max-w-[46ch] text-[13px] text-muted">
-							It may have been deleted, or hasn’t been created yet.
-						</p>
-						{ROOM_NAME_RE.test(data.missingRoomName) && (
-							<button
-								type="button"
-								onClick={() => setNewRoomPrefill(data.missingRoomName)}
-								className={cx(BUTTON.primary, "mt-4")}
+					<>
+						{showFallbackTopBar && (
+							<header
+								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
+								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
 							>
-								<Icon name="plus" size={14} />
-								Create #{data.missingRoomName}
-							</button>
+								<button
+									type="button"
+									className={BAR_BUTTON}
+									aria-pressed={false}
+									aria-label="Show sidebar"
+									onClick={onToggleSidebar}
+									{...tip("Show sidebar", "sidebar.left")}
+									data-toggle-rail=""
+								>
+									<SidebarGlyph open={false} />
+								</button>
+								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
+							</header>
 						)}
-					</div>
+						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+							{!embeddedInShell && (
+								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
+									<ArrowLeft size={14} {...ICON} />
+									Threads
+								</Button>
+							)}
+							<MessagesSquare size={22} {...ICON} className="text-subtle" />
+							<p className="mt-3 text-[15px] font-medium text-ink">
+								Room <span className="mono">#{data.missingRoomName}</span> does not exist
+							</p>
+							<p className="mt-1 max-w-[46ch] text-[13px] text-muted">
+								It may have been deleted, or hasn’t been created yet.
+							</p>
+							{ROOM_NAME_RE.test(data.missingRoomName) && (
+								<Button type="button" onClick={() => ctrl.setNewRoomPrefill(data.missingRoomName)} className="mt-4">
+									<Plus size={14} {...ICON} />
+									Create #{data.missingRoomName}
+								</Button>
+							)}
+						</div>
+					</>
 				) : resolvedSelection?.kind === "room" && !activeRoom && data.roomLoadError ? (
-					<div role="alert" data-imessage-room-error="" className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-						<button
-							type="button"
-							onClick={() => setMobileView("list")}
-							className={cx(BUTTON.secondary, "mb-4 md:hidden")}
-						>
-							<Icon name="arrowLeft" size={14} />
-							Threads
-						</button>
-						<Icon name="alert" size={22} className="text-red" />
-						<p className="mt-3 text-[15px] font-medium text-red">
-							Couldn’t load <span className="mono">#{resolvedSelection.room}</span>
-						</p>
-						<p className="mt-1 max-w-[46ch] text-[13px] text-muted">{formatError(data.roomLoadError)}</p>
-						<button
-							type="button"
-							disabled={data.roomDetailQuery.isFetching}
-							onClick={() => void Promise.all([data.roomsQuery.refetch(), data.roomDetailQuery.refetch()])}
-							className={cx(BUTTON.secondary, "mt-4")}
-						>
-							{data.roomDetailQuery.isFetching ? "Retrying…" : "Retry"}
-						</button>
-					</div>
+					<>
+						{showFallbackTopBar && (
+							<header
+								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
+								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+							>
+								<button
+									type="button"
+									className={BAR_BUTTON}
+									aria-pressed={false}
+									aria-label="Show sidebar"
+									onClick={onToggleSidebar}
+									{...tip("Show sidebar", "sidebar.left")}
+									data-toggle-rail=""
+								>
+									<SidebarGlyph open={false} />
+								</button>
+								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
+							</header>
+						)}
+						<div role="alert" data-imessage-room-error="" className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+							{!embeddedInShell && (
+								<Button type="button" variant="outline" onClick={() => ctrl.setMobileView("list")} className="mb-4 md:hidden">
+									<ArrowLeft size={14} {...ICON} />
+									Threads
+								</Button>
+							)}
+							<AlertCircle size={22} {...ICON} className="text-red" />
+							<p className="mt-3 text-[15px] font-medium text-red">
+								Couldn’t load <span className="mono">#{resolvedSelection.room}</span>
+							</p>
+							<p className="mt-1 max-w-[46ch] text-[13px] text-muted">{formatError(data.roomLoadError)}</p>
+							<Button
+								type="button"
+								variant="outline"
+								disabled={data.roomDetailQuery.isFetching}
+								onClick={() => void Promise.all([data.roomsQuery.refetch(), data.roomDetailQuery.refetch()])}
+								className="mt-4"
+							>
+								{data.roomDetailQuery.isFetching ? "Retrying…" : "Retry"}
+							</Button>
+						</div>
+					</>
 				) : !resolvedSelection || (!activeRoom && !activeDm) ? (
-					<div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-						<Icon name="message" size={22} className="text-muted" />
-						<p className="mt-3 text-[15px] font-medium">Nothing selected</p>
-						<p className="mt-1 max-w-[46ch] text-[13px] text-muted">
-							Message a session that is online, or create a room to coordinate agents across repositories.
-						</p>
-						<button
-							type="button"
-							onClick={() => setNewRoomPrefill("")}
-							className={cx(BUTTON.secondary, "mt-4")}
-						>
-							<Icon name="plus" size={14} />
-							New room
-						</button>
-					</div>
+					<>
+						{showFallbackTopBar && (
+							<header
+								className="flex h-11 shrink-0 items-center gap-2 border-b border-line bg-page px-4"
+								{...(darwinDesktop ? { "data-electron-drag": "" } : {})}
+							>
+								<button
+									type="button"
+									className={BAR_BUTTON}
+									aria-pressed={false}
+									aria-label="Show sidebar"
+									onClick={onToggleSidebar}
+									{...tip("Show sidebar", "sidebar.left")}
+									data-toggle-rail=""
+								>
+									<SidebarGlyph open={false} />
+								</button>
+								<span className="text-[14px] font-semibold text-ink">Chatrooms</span>
+							</header>
+						)}
+						<div className="flex flex-1 flex-col items-center justify-center p-8 text-center" data-imessage-empty-canvas="">
+							<MessagesSquare size={22} {...ICON} className="text-subtle" />
+							<p className="mt-3 text-[14px] font-semibold text-ink">No active chatrooms</p>
+							<p className="mt-1 max-w-[44ch] text-[13px] leading-[1.5] text-muted">
+								Create a room to coordinate agents across repositories, or message a running session directly over relay.
+							</p>
+							<div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+								<Button type="button" onClick={() => ctrl.setNewRoomPrefill("")}>
+									<Plus size={14} {...ICON} />
+									New room
+								</Button>
+								<Button type="button" variant="outline" onClick={() => ctrl.setNewDmOpen(true)}>
+									<MessageSquarePlus size={14} {...ICON} />
+									Message session
+								</Button>
+							</div>
+						</div>
+					</>
 				) : (
 					<>
 						{resolvedSelection.kind === "room" && activeRoom ? (
 							<RoomHeader
 								room={activeRoom}
-								roomView={roomView}
+								roomView={ctrl.roomView}
 								onRoomViewChange={(next) => {
-									setReaderId(null);
-									setRoomView(next);
+									ctrl.setReaderId(null);
+									ctrl.setRoomView(next);
 								}}
-								managingMembers={managingMembers}
+								managingMembers={ctrl.managingMembers}
 								onToggleMembers={() => {
-									setReaderId(null);
-									setManagingMembers((v) => !v);
+									ctrl.setReaderId(null);
+									ctrl.setManagingMembers((v) => !v);
 								}}
-								onAskDelete={() => setConfirmingDelete(true)}
+								onAskDelete={() => ctrl.setConfirmingDelete(true)}
 								topicEditor={topicEditor}
-								onBack={() => setMobileView("list")}
+								onBack={() => ctrl.setMobileView("list")}
+								{...(sidebarOpen !== undefined ? { sidebarOpen } : {})}
+								{...(onToggleSidebar ? { onToggleSidebar } : {})}
+								darwinDesktop={darwinDesktop}
 							/>
 						) : resolvedSelection.kind === "dm" && activeDm ? (
-							<DmHeader dm={activeDm} onBack={() => setMobileView("list")} />
+							<DmHeader
+								dm={activeDm}
+								onBack={() => ctrl.setMobileView("list")}
+								{...(sidebarOpen !== undefined ? { sidebarOpen } : {})}
+								{...(onToggleSidebar ? { onToggleSidebar } : {})}
+								darwinDesktop={darwinDesktop}
+							/>
 						) : null}
 
-						{resolvedSelection.kind === "room" && roomView === "board" ? (
-							<RoomBoard room={resolvedSelection.room} now={now} />
+						{resolvedSelection.kind === "room" && ctrl.roomView === "board" ? (
+							<RoomBoard room={resolvedSelection.room} now={ctrl.now} />
 						) : (
 							<>
 								<MessageList
-									streamRef={streamRef}
+									streamRef={ctrl.streamRef}
 									messages={messages}
 									messagesById={messagesById}
 									canLinkSession={data.canLinkSession}
-									now={now}
-									readerMode={readerMode}
-									readerMessageId={readerMessage?.id}
-									highlightedId={highlightedId}
-									expanded={expanded}
-									scrolledUp={scrolledUp}
+									now={ctrl.now}
+									readerMode={ctrl.readerMode}
+									readerMessageId={ctrl.readerMessage?.id}
+									highlightedId={ctrl.highlightedId}
+									expanded={ctrl.expanded}
+									scrolledUp={ctrl.scrolledUp}
 									roomLoadError={data.roomLoadError}
 									retryingRoom={data.roomDetailQuery.isFetching}
 									onRetryRoom={() => void data.roomDetailQuery.refetch()}
@@ -346,26 +292,26 @@ export function Messenger({
 									onRetryDm={() => void data.dmSessionQuery.refetch()}
 									emptyConversation={emptyConversation}
 									onAtBottomChange={(atBottom) => {
-										stickToBottom.current = atBottom;
-										setScrolledUp(!atBottom);
+										ctrl.stickToBottom.current = atBottom;
+										ctrl.setScrolledUp(!atBottom);
 									}}
 									onJumpLatest={() => {
-										stickToBottom.current = true;
-										setScrolledUp(false);
-										streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight, behavior: "smooth" });
+										ctrl.stickToBottom.current = true;
+										ctrl.setScrolledUp(false);
+										ctrl.streamRef.current?.scrollTo({ top: ctrl.streamRef.current.scrollHeight, behavior: "smooth" });
 									}}
-									onRead={onRead}
-									onInspect={onInspect}
-									onReply={onReply}
-									onJumpToMessage={jumpToMessage}
+									onRead={ctrl.onRead}
+									onInspect={ctrl.onInspect}
+									onReply={ctrl.onReply}
+									onJumpToMessage={ctrl.jumpToMessage}
 								/>
 
 								<Composer
 									selection={resolvedSelection}
 									activeRoom={activeRoom}
 									activeDm={activeDm}
-									replyTo={replyTo}
-									onClearReply={() => setReplyTo(null)}
+									replyTo={ctrl.replyTo}
+									onClearReply={() => ctrl.setReplyTo(null)}
 									composer={composer}
 								/>
 							</>
@@ -375,50 +321,98 @@ export function Messenger({
 			</div>
 
 			{/* Right Unified Inspector Rail (slide-over backdrop on <xl, docked 3rd column on xl+) */}
-			{inspectorOpen && (
+			{ctrl.inspectorOpen && (
 				<div
 					className="fixed inset-0 z-20 bg-black/25 dark:bg-black/50 xl:hidden"
-					onClick={closeInspector}
+					onClick={ctrl.closeInspector}
 					aria-hidden="true"
 				/>
 			)}
-			{managingMembers && activeRoom ? (
+			{ctrl.managingMembers && activeRoom ? (
 				<RoomMembersRail
 					room={activeRoom}
-					onlineSessions={sessions}
+					onlineSessions={ctrl.sessions}
 					memberBusyId={data.memberBusyId}
 					onToggleMember={data.handleToggleRoomMember}
 					onToggleRepresentative={data.handleToggleRepresentative}
-					onClose={() => setManagingMembers(false)}
+					onClose={() => ctrl.setManagingMembers(false)}
 				/>
-			) : readerMessage ? (
+			) : ctrl.readerMessage ? (
 				<MessageReader
-					message={readerMessage}
-					onClose={() => setReaderId(null)}
-					onJumpToMessage={jumpToMessage}
-					hasParentInStream={Boolean(readerMessage.replyTo && messagesById.has(readerMessage.replyTo))}
+					message={ctrl.readerMessage}
+					onClose={() => ctrl.setReaderId(null)}
+					onJumpToMessage={ctrl.jumpToMessage}
+					hasParentInStream={Boolean(ctrl.readerMessage.replyTo && messagesById.has(ctrl.readerMessage.replyTo))}
 				/>
 			) : null}
 
-			{newRoomPrefill !== null && (
+			{ctrl.newRoomPrefill !== null && (
 				<NewRoomDialog
-					initialName={newRoomPrefill}
-					sessions={sessions}
-					onCancel={() => setNewRoomPrefill(null)}
+					initialName={ctrl.newRoomPrefill}
+					sessions={ctrl.sessions}
+					onCancel={() => ctrl.setNewRoomPrefill(null)}
 					onCreated={(roomName) => {
-						setNewRoomPrefill(null);
-						selectThread({ kind: "room", room: roomName });
+						ctrl.setNewRoomPrefill(null);
+						ctrl.selectThread({ kind: "room", room: roomName });
 					}}
 				/>
 			)}
 
-			{confirmingDelete && activeRoom && !isManagedRoom(activeRoom) && (
+			{ctrl.newDmOpen && (
+				<MessageSessionDialog
+					sessions={ctrl.sessions}
+					onCancel={() => ctrl.setNewDmOpen(false)}
+					onSelectSession={(sessionId) => {
+						ctrl.setNewDmOpen(false);
+						ctrl.selectThread({ kind: "dm", sessionId });
+						requestAnimationFrame(() => composer.focusInput());
+					}}
+				/>
+			)}
+
+			{ctrl.confirmingDelete && activeRoom && !isManagedRoom(activeRoom) && (
 				<DeleteRoomDialog
 					room={activeRoom}
-					onCancel={() => setConfirmingDelete(false)}
+					onCancel={() => ctrl.setConfirmingDelete(false)}
 					onDelete={data.handleDeleteRoom}
 				/>
 			)}
+		</div>
+	);
+}
+
+export function Messenger({
+	sessions,
+	events,
+	now,
+	selectedThread,
+	hasUrlSelection = false,
+	onSelectThread,
+}: {
+	sessions: readonly OnlineSession[];
+	events: readonly RelayEvent[];
+	now: number;
+	selectedThread?: ThreadSelection | null;
+	hasUrlSelection?: boolean;
+	onSelectThread?: (thread: ThreadSelection | null) => void;
+}) {
+	const ctrl = useMessengerController({
+		sessions,
+		events,
+		now,
+		selectedThread,
+		hasUrlSelection,
+		onSelectThread,
+	});
+
+	return (
+		<section
+			aria-label="Messages and chatrooms"
+			data-imessage=""
+			className="relative flex h-full min-h-0 w-full flex-1 flex-col overflow-hidden bg-page md:flex-row"
+		>
+			<MessengerSidebarView ctrl={ctrl} />
+			<MessengerCanvasView ctrl={ctrl} />
 		</section>
 	);
 }

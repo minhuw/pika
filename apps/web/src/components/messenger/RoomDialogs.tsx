@@ -1,14 +1,22 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Search } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useApi } from "../../lib/api";
+import { deviceLabel } from "../../lib/devices";
 import { RELAY_ROOMS_KEY, relayName, relayRoomKey, relayTitle, sessionLabel } from "../../lib/relay";
 import type { OnlineSession, RelayRoom } from "../../lib/types";
-import { Icon } from "../icons";
+import { UI_ICON_STROKE } from "../icons";
 import { useSigningOut } from "../Layout";
-import { BUTTON, cx, Dialog } from "../ui";
-import { FIELD, formatError, ROOM_NAME_RE } from "./helpers";
+import { cx } from "../ui";
+import { AlertDialog, AlertDialogClose, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "../ui-shadcn/alert-dialog";
+import { Button } from "../ui-shadcn/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "../ui-shadcn/dialog";
+import { Input } from "../ui-shadcn/input";
+import { formatError, ROOM_NAME_RE, STATE_WORD } from "./helpers";
 import { SessionName, StateDot } from "./primitives";
 import type { PeerState } from "./types";
+
+const ICON = { strokeWidth: UI_ICON_STROKE, absoluteStrokeWidth: true, "aria-hidden": true as const };
 
 export function NewRoomDialog({
 	initialName,
@@ -103,127 +111,292 @@ export function NewRoomDialog({
 	};
 
 	return (
-		<Dialog title="New room" label="new-room" locked={saving} onCancel={onCancel}>
-			<form
-				data-imessage-room-form=""
-				className="mt-2"
-				onSubmit={(event) => {
-					event.preventDefault();
-					void handleSubmit();
-				}}
-			>
-				<p className="text-[13px] text-muted">
+		<Dialog open onOpenChange={(open) => !open && !saving && onCancel()}>
+			<DialogContent initialFocus={nameRef} className="max-w-[460px]" data-dialog="new-room">
+				<DialogTitle>New room</DialogTitle>
+				<DialogDescription className="mt-1">
 					Coordinate sessions across repositories. Agents can also join with <code className="code-chip">/relay join</code>.
-				</p>
-				<label htmlFor={roomNameId} className="mt-3 block text-[12.5px] font-medium text-ink">
-					Room name
-				</label>
-				<input
-					ref={nameRef}
-					id={roomNameId}
-					type="text"
-					value={roomName}
-					onChange={(e) => {
-						setRoomName(e.target.value);
-						setFormError(null);
+				</DialogDescription>
+				<form
+					data-imessage-room-form=""
+					className="mt-4 space-y-3"
+					onSubmit={(event) => {
+						event.preventDefault();
+						void handleSubmit();
 					}}
-					placeholder="auth-sync"
-					className={cx(FIELD, "mono")}
-				/>
-				<label htmlFor={roomTopicId} className="mt-3 block text-[12.5px] font-medium text-ink">
-					Topic (optional)
-				</label>
-				<input
-					id={roomTopicId}
-					type="text"
-					value={roomTopic}
-					onChange={(e) => setRoomTopic(e.target.value)}
-					placeholder="What are these agents coordinating?"
-					className={FIELD}
-				/>
+				>
+					<div>
+						<label htmlFor={roomNameId} className="mb-1 block text-[12px] font-medium text-ink">
+							Room name
+						</label>
+						<Input
+							ref={nameRef}
+							id={roomNameId}
+							type="text"
+							value={roomName}
+							onChange={(e) => {
+								setRoomName(e.target.value);
+								setFormError(null);
+							}}
+							placeholder="auth-sync"
+							className="mono"
+						/>
+					</div>
 
-				<fieldset className="mt-3 min-w-0">
-					<legend className="text-[12px] font-medium text-ink">Initial members (optional)</legend>
-					{(sessions.length > 0 || (recentQuery.data?.items.length ?? 0) > 0) && (
-						<div className="mt-1 flex h-7 items-center gap-1.5 rounded-[5px] border border-line-strong bg-page px-2 text-muted focus-within:border-accent">
-							<Icon name="search" size={12} className="shrink-0" />
-							<input
-								type="search"
-								value={filter}
-								onChange={(e) => setFilter(e.target.value)}
-								placeholder="Filter sessions"
-								aria-label="Filter sessions for room"
-								className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-subtle"
-							/>
-						</div>
-					)}
-					{recentQuery.isError && (
-						<div
-							role="alert"
-							className="mt-1.5 flex items-center justify-between gap-2 rounded-sm bg-red-soft px-2.5 py-1.5 text-[12px] text-red"
-						>
-							<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentQuery.error)}</span>
-							<button
-								type="button"
-								onClick={() => void recentQuery.refetch()}
-								className="shrink-0 font-medium underline hover:no-underline"
+					<div>
+						<label htmlFor={roomTopicId} className="mb-1 block text-[12px] font-medium text-ink">
+							Topic (optional)
+						</label>
+						<Input
+							id={roomTopicId}
+							type="text"
+							value={roomTopic}
+							onChange={(e) => setRoomTopic(e.target.value)}
+							placeholder="What are these agents coordinating?"
+						/>
+					</div>
+
+					<fieldset className="min-w-0">
+						<legend className="mb-1 text-[12px] font-medium text-ink">Initial members (optional)</legend>
+						{(sessions.length > 0 || (recentQuery.data?.items.length ?? 0) > 0) && (
+							<div className="relative flex items-center">
+								<Search size={13} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
+								<Input
+									type="search"
+									value={filter}
+									onChange={(e) => setFilter(e.target.value)}
+									placeholder="Filter sessions"
+									aria-label="Filter sessions for room"
+									className="pl-7 text-[12px]"
+								/>
+							</div>
+						)}
+						{recentQuery.isError && (
+							<div
+								role="alert"
+								className="mt-1.5 flex items-center justify-between gap-2 rounded-[6px] bg-red-soft px-2.5 py-1.5 text-[12px] text-red"
 							>
-								Retry
-							</button>
-						</div>
-					)}
-					{candidates.length === 0 ? (
-						<p className="mt-1.5 text-[12px] text-muted">
-							{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions available yet."}
-						</p>
-					) : (
-						<ul className="mt-1.5 max-h-44 overflow-y-auto rounded-sm border border-line">
-							{candidates.map((s) => (
-								<li key={s.id} className="border-b border-line last:border-b-0">
-									<label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[12.5px] hover:bg-hover">
-										<input
-											type="checkbox"
-											checked={members.has(s.id)}
-											onChange={() =>
-												setMembers((prev) => {
-													const next = new Set(prev);
-													if (!next.delete(s.id)) next.add(s.id);
-													return next;
-												})
-											}
-											className="accent-accent"
-										/>
-										<StateDot state={s.state} />
-										<span className={cx("min-w-0 truncate font-medium", !s.named && "mono")}>
-											<SessionName label={s.label} title={s.title} />
-										</span>
-										<span className="ml-auto shrink-0 text-[11px] text-muted">{s.project}</span>
-									</label>
-								</li>
-							))}
-						</ul>
-					)}
-				</fieldset>
+								<span className="min-w-0 flex-1">Couldn’t load recent sessions: {formatError(recentQuery.error)}</span>
+								<button
+									type="button"
+									onClick={() => void recentQuery.refetch()}
+									className="shrink-0 font-medium underline hover:no-underline"
+								>
+									Retry
+								</button>
+							</div>
+						)}
+						{candidates.length === 0 ? (
+							<p className="mt-2 text-[12px] text-subtle">
+								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions available yet."}
+							</p>
+						) : (
+							<ul className="mt-2 max-h-44 space-y-0.5 overflow-y-auto rounded-[6px] border border-line bg-soft/45 p-1">
+								{candidates.map((s) => (
+									<li key={s.id}>
+										<label className="flex cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[13px] transition-colors duration-[100ms] hover:bg-hover">
+											<input
+												type="checkbox"
+												checked={members.has(s.id)}
+												onChange={() =>
+													setMembers((prev) => {
+														const next = new Set(prev);
+														if (!next.delete(s.id)) next.add(s.id);
+														return next;
+													})
+												}
+												className="accent-accent"
+											/>
+											<StateDot state={s.state} />
+											<span className={cx("min-w-0 truncate font-medium text-ink", !s.named && "mono")}>
+												<SessionName label={s.label} title={s.title} />
+											</span>
+											<span className="ml-auto shrink-0 text-[11px] text-subtle">{s.project}</span>
+										</label>
+									</li>
+								))}
+							</ul>
+						)}
+					</fieldset>
 
-				{formError && (
-					<p role="alert" className="mt-2 text-[12.5px] text-red">
-						{formError}
-					</p>
-				)}
-				<div className="mt-4 flex justify-end gap-2">
-					<button type="button" disabled={saving} onClick={onCancel} className={BUTTON.secondary}>
-						Cancel
-					</button>
-					<button
-						type="submit"
-						disabled={saving || !roomName.trim()}
-						data-imessage-create-room=""
-						className={BUTTON.primary}
+					{formError && (
+						<p role="alert" className="text-[12px] text-red">
+							{formError}
+						</p>
+					)}
+
+					<DialogFooter>
+						<Button type="button" variant="outline" disabled={saving} onClick={onCancel}>
+							Cancel
+						</Button>
+						<Button type="submit" disabled={saving || !roomName.trim()} data-imessage-create-room="">
+							{saving ? "Creating…" : "Create room"}
+						</Button>
+					</DialogFooter>
+				</form>
+			</DialogContent>
+		</Dialog>
+	);
+}
+
+export function MessageSessionDialog({
+	sessions,
+	onCancel,
+	onSelectSession,
+}: {
+	sessions: readonly OnlineSession[];
+	onCancel: () => void;
+	onSelectSession: (sessionId: string) => void;
+}) {
+	const api = useApi();
+	const { signingOut } = useSigningOut();
+	const filterRef = useRef<HTMLInputElement>(null);
+	const [filter, setFilter] = useState("");
+	const [customSessionId, setCustomSessionId] = useState("");
+
+	const recentQuery = useQuery({
+		queryKey: ["sessions", "relay-picker"],
+		queryFn: () => api.sessions({}, undefined, 30),
+		enabled: !signingOut,
+	});
+
+	const candidates = useMemo(() => {
+		const list: { id: string; label: string; title?: string; named: boolean; project: string; device: string; state: PeerState }[] = [];
+		const seen = new Set<string>();
+		for (const s of sessions) {
+			seen.add(s.id);
+			list.push({
+				id: s.id,
+				label: relayName(s),
+				title: relayTitle(s),
+				named: Boolean(s.handle || s.name || s.title),
+				project: s.project || "—",
+				device: deviceLabel(s),
+				state: s.state,
+			});
+		}
+		for (const rec of recentQuery.data?.items ?? []) {
+			if (seen.has(rec.id)) continue;
+			seen.add(rec.id);
+			list.push({
+				id: rec.id,
+				label: sessionLabel(rec),
+				named: Boolean(rec.title),
+				project: rec.project || "—",
+				device: deviceLabel(rec),
+				state: "offline",
+			});
+		}
+		const q = filter.trim().toLowerCase();
+		if (!q) return list;
+		return list.filter(
+			(item) =>
+				item.label.toLowerCase().includes(q)
+				|| (item.title?.toLowerCase().includes(q) ?? false)
+				|| item.id.toLowerCase().includes(q)
+				|| item.project.toLowerCase().includes(q)
+				|| item.device.toLowerCase().includes(q),
+		);
+	}, [sessions, recentQuery.data, filter]);
+
+	const onlineCandidates = useMemo(() => candidates.filter((c) => c.state !== "offline"), [candidates]);
+	const offlineCandidates = useMemo(() => candidates.filter((c) => c.state === "offline"), [candidates]);
+
+	const renderRow = (c: (typeof candidates)[number]) => {
+		const meta = [c.project !== "—" ? c.project : "", c.device].filter(Boolean).join(" · ");
+		return (
+			<li key={c.id}>
+				<button
+					type="button"
+					onClick={() => onSelectSession(c.id)}
+					data-imessage-pick-session={c.id}
+					className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 text-left transition-colors duration-[100ms] hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent"
+				>
+					<StateDot state={c.state} />
+					<span className="min-w-0 flex-1">
+						<span className={cx("block truncate text-[13px] font-medium text-ink", !c.named && "mono")}>
+							<SessionName label={c.label} title={c.title} />
+						</span>
+						{meta && (
+							<span className="block truncate text-[11px] text-subtle">
+								<span className="sr-only">{STATE_WORD[c.state]} · </span>
+								{meta}
+							</span>
+						)}
+					</span>
+					<span className="shrink-0 text-[11px] text-subtle">{STATE_WORD[c.state]}</span>
+				</button>
+			</li>
+		);
+	};
+
+	return (
+		<Dialog open onOpenChange={(open) => !open && onCancel()}>
+			<DialogContent initialFocus={filterRef} className="max-w-[460px]" data-imessage-dm-dialog="">
+				<DialogTitle>Message session</DialogTitle>
+				<DialogDescription className="mt-1">
+					Send a direct relay message to an online or CLI session. Active relay threads stay in the sidebar automatically.
+				</DialogDescription>
+
+				<div className="mt-4 space-y-3">
+					<div className="relative flex items-center">
+						<Search size={13} {...ICON} className="pointer-events-none absolute left-2.5 text-subtle" />
+						<Input
+							ref={filterRef}
+							type="search"
+							value={filter}
+							onChange={(e) => setFilter(e.target.value)}
+							placeholder="Filter online or recent sessions…"
+							aria-label="Filter sessions to message"
+							className="pl-7"
+						/>
+					</div>
+
+					<div className="max-h-60 space-y-2 overflow-y-auto rounded-[6px] border border-line bg-soft/45 p-1.5">
+						{candidates.length === 0 ? (
+							<p className="px-2 py-4 text-center text-[12px] text-subtle">
+								{filter.trim() ? `No sessions matching “${filter.trim()}”.` : "No online or recent sessions yet."}
+							</p>
+						) : (
+							<>
+								{onlineCandidates.length > 0 && (
+									<div>
+										<div className="px-2 py-1 text-[11px] font-medium text-subtle">Online</div>
+										<ul className="space-y-0.5">{onlineCandidates.map(renderRow)}</ul>
+									</div>
+								)}
+								{offlineCandidates.length > 0 && (
+									<div>
+										<div className="px-2 py-1 text-[11px] font-medium text-subtle">Recent</div>
+										<ul className="space-y-0.5">{offlineCandidates.map(renderRow)}</ul>
+									</div>
+								)}
+							</>
+						)}
+					</div>
+
+					<form
+						className="flex items-center gap-1.5 border-t border-line pt-3"
+						onSubmit={(event) => {
+							event.preventDefault();
+							const clean = customSessionId.trim();
+							if (clean) onSelectSession(clean);
+						}}
 					>
-						{saving ? "Creating…" : "Create room"}
-					</button>
+						<Input
+							type="text"
+							value={customSessionId}
+							onChange={(e) => setCustomSessionId(e.target.value)}
+							placeholder="Or paste a session ID…"
+							aria-label="Session ID to message"
+							className="mono flex-1 text-[12px] placeholder:font-sans"
+						/>
+						<Button type="submit" variant="outline" disabled={!customSessionId.trim()}>
+							Open
+						</Button>
+					</form>
 				</div>
-			</form>
+			</DialogContent>
 		</Dialog>
 	);
 }
@@ -259,41 +432,33 @@ export function DeleteRoomDialog({
 	};
 
 	return (
-		<Dialog
-			title={`Delete #${room.name}?`}
-			label="delete-room"
-			locked={deleting}
-			onCancel={onCancel}
-		>
-			<p className="mt-2 text-[14px] text-muted">
-				Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room
-				are not stopped.
-			</p>
-			{error && (
-				<p role="alert" data-imessage-delete-error="" className="mt-3 text-[12.5px] text-red">
-					{error}
-				</p>
-			)}
-			<div className="mt-5 flex justify-end gap-2">
-				<button
-					ref={cancelRef}
-					type="button"
-					disabled={deleting}
-					onClick={onCancel}
-					className={BUTTON.secondary}
-				>
-					Cancel
-				</button>
-				<button
-					type="button"
-					disabled={deleting}
-					onClick={() => void handleConfirm()}
-					data-imessage-delete-room=""
-					className={BUTTON.danger}
-				>
-					{deleting ? "Deleting…" : "Delete room"}
-				</button>
-			</div>
-		</Dialog>
+		<AlertDialog open onOpenChange={(open) => !open && !deleting && onCancel()}>
+			<AlertDialogContent initialFocus={cancelRef} className="max-w-[440px]" data-dialog="delete-room">
+				<AlertDialogTitle>Delete #{room.name}?</AlertDialogTitle>
+				<AlertDialogDescription>
+					Deletes <span className="mono text-ink">#{room.name}</span>, its room message history, and its memory. Sessions in the room
+					are not stopped.
+				</AlertDialogDescription>
+				{error && (
+					<p role="alert" data-imessage-delete-error="" className="mt-3 text-[12px] text-red">
+						{error}
+					</p>
+				)}
+				<AlertDialogFooter>
+					<AlertDialogClose render={<Button ref={cancelRef} type="button" variant="outline" disabled={deleting} onClick={onCancel} />}>
+						Cancel
+					</AlertDialogClose>
+					<Button
+						type="button"
+						variant="destructive"
+						disabled={deleting}
+						onClick={() => void handleConfirm()}
+						data-imessage-delete-room=""
+					>
+						{deleting ? "Deleting…" : "Delete room"}
+					</Button>
+				</AlertDialogFooter>
+			</AlertDialogContent>
+		</AlertDialog>
 	);
 }

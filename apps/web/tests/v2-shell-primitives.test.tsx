@@ -84,45 +84,45 @@ const railEl = (overrides: Partial<ActivityRailProps> = {}) => (
 );
 
 describe("ActivityRail", () => {
-	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and no theme toggle or Archive fleet dot", () => {
+	it("renders 56px rail with macOS drag clearance, 20px domain icons, active indicator pill, and no Chatrooms, theme toggle, or Archive fleet dot", () => {
 		const onSelectDomain = vi.fn();
-		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, unreadChatrooms: true, botNeeds: 2 }));
+		const { container, rerender } = render(railEl({ onSelectDomain, darwinDesktop: true, onlineSessions: 3, botNeeds: 2 }));
 
 		const rail = q("[data-activity-rail]", container)!;
 		expect(rail).not.toBeNull();
 		expect(rail.className).toContain("w-[56px]");
 		expect(q("[data-electron-drag]", rail)).not.toBeNull();
 		expect(q("[data-theme-toggle]", rail)).toBeNull();
+		expect(q('[data-rail-domain="chatrooms"]', rail)).toBeNull();
 
-		const [agentsBtn, convBtn, botsBtn, chatBtn, pikaBtn, fleetBtn] = (["agents", "conversations", "bots", "chatrooms", "pika", "fleet"] as const).map(
+		const [agentsBtn, convBtn, botsBtn, pikaBtn, fleetBtn] = (["agents", "conversations", "bots", "pika", "fleet"] as const).map(
 			(d) => q<HTMLButtonElement>(`[data-rail-domain="${d}"]`, rail)!,
 		);
 		expect(agentsBtn.getAttribute("aria-pressed")).toBe("true");
 		expect(q("[data-rail-active-pill]", agentsBtn)).not.toBeNull();
 		expect(q("svg", agentsBtn)?.getAttribute("width")).toBe("20");
 		expect(q("[data-rail-active-pill]", convBtn)).toBeNull();
-		for (const btn of [convBtn, botsBtn, chatBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
+		for (const btn of [convBtn, botsBtn, pikaBtn, fleetBtn]) expect(btn.getAttribute("aria-pressed")).toBe("false");
 
-		// Verify Bots sits between Conversations and Chatrooms with a 6px yellow dot when botNeeds > 0
+		// Verify 4 core top domains + bottom Fleet, with Bots carrying a 6px yellow dot when botNeeds > 0
 		const railOrder = [...rail.querySelectorAll<HTMLElement>("[data-rail-domain]")].map((el) => el.dataset.railDomain);
-		expect(railOrder).toEqual(["agents", "conversations", "bots", "chatrooms", "pika", "fleet"]);
+		expect(railOrder).toEqual(["agents", "conversations", "bots", "pika", "fleet"]);
 		expect(q('[data-kubai-icon="bots"]', botsBtn)).not.toBeNull();
 		expect(q('[data-rail-dot="bots"]', botsBtn)).not.toBeNull();
 
-		expect(q('[data-rail-dot="chatrooms"]', chatBtn)).not.toBeNull();
 		expect(q('[data-rail-dot="pika"]', pikaBtn)).toBeNull();
 		expect(q('[data-kubai-icon="fleet"]', fleetBtn)).not.toBeNull();
-		expect([botsBtn.textContent?.trim(), pikaBtn.textContent?.trim(), chatBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", "", ""]);
+		expect([botsBtn.textContent?.trim(), pikaBtn.textContent?.trim(), fleetBtn.textContent?.trim()]).toEqual(["", "", ""]);
 
-		for (const [btn, domain] of [[convBtn, "conversations"], [botsBtn, "bots"], [chatBtn, "chatrooms"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
+		for (const [btn, domain] of [[convBtn, "conversations"], [botsBtn, "bots"], [pikaBtn, "pika"], [fleetBtn, "fleet"]] as const) {
 			fireEvent.click(btn);
 			expect(onSelectDomain).toHaveBeenCalledWith(domain);
 		}
 		expect(rail.textContent ?? "").not.toMatch(FORBIDDEN_GLYPHS);
 
-		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, unreadChatrooms: false, botNeeds: 0 }));
+		rerender(railEl({ domain: "fleet", darwinDesktop: false, onlineSessions: 0, botNeeds: 0 }));
 		expect(q('[data-rail-domain="fleet"] [data-rail-active-pill]', container)).not.toBeNull();
-		for (const sel of ["[data-electron-drag]", '[data-rail-dot="bots"]', '[data-rail-dot="chatrooms"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
+		for (const sel of ["[data-electron-drag]", '[data-rail-dot="bots"]', '[data-rail-dot="pika"]']) expect(q(sel, container)).toBeNull();
 	});
 
 	it("reflects socket, needs, and failed health tones on the Fleet icon status dot", () => {

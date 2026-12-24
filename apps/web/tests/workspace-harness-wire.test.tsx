@@ -502,8 +502,15 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		);
 		expect(q("[data-language-picker]", threadEl)?.getAttribute("data-active-language")).toBe("English");
 
-		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-toggle-highlights]"));
+		const toggleHighlightsBtn = await waitForEl<HTMLButtonElement>("[data-toggle-highlights]");
+		// Unread chatroom telemetry lights the Inspector button activity dot while closed.
+		expect(toggleHighlightsBtn.querySelector(".bg-blue-glyph")).not.toBeNull();
+		fireEvent.click(toggleHighlightsBtn);
+		fireEvent.click(await waitForEl<HTMLButtonElement>('[data-highlights-toggle="chatrooms"]'));
 		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-highlights-chatroom='ws-auth']"));
+		await waitForEl("[data-inspector-room-view='ws-auth']");
+		expect(q("[data-location-path]")?.getAttribute("data-location-path")).toBe("/workspace/n1");
+		fireEvent.click(await waitForEl<HTMLButtonElement>("[data-inspector-open-full-room='ws-auth']"));
 		await waitFor(() => expect(q("[data-location-path]")?.getAttribute("data-location-path")).toBe("/workspace/chatrooms/ws-auth"));
 
 		fireEvent.click(q("[data-rail-domain='agents']")!);

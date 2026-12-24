@@ -1,8 +1,12 @@
+import { useQuery } from "@tanstack/react-query";
 import { type Dispatch, type MutableRefObject, type ReactNode, type SetStateAction, useMemo } from "react";
 import type { NavigateFunction } from "react-router";
 import { cloudConversationTitle } from "../../cloud/useCloudConversations";
+import { useSigningOut } from "../../components/Layout";
+import { isProjectRoomVisible } from "../../components/messenger/helpers";
 import type { PikaApi } from "../../lib/api";
 import type { CloudConversationSummary } from "../../lib/cloud";
+import { RELAY_ROOMS_KEY } from "../../lib/relay";
 import { AddNodeModal } from "../../nodes/AddNodeModal";
 import { CloneCheckoutDialog } from "../../nodes/CloneCheckoutDialog";
 import { ClientSettingsView } from "../../nodes/chrome/ClientSettingsView";
@@ -18,7 +22,7 @@ import {
 } from "../../nodes/chrome/OnDemand";
 import { agentLabel, type NodesClient, type NodesSnapshot, type NodeView, paneLabel } from "../../nodes/client";
 import { type AgentModelProviderCatalog, type Checkout, sanitize, type TerminalInfo } from "../../nodes/contract";
-import type { QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes/QuickOpen";
+import type { QuickOpenChatroomItem, QuickOpenConversationItem, QuickOpenThreadItem } from "../../nodes/QuickOpen";
 import type { Renderer } from "../../nodes/renderer";
 import type { RailAgent } from "../../nodes/workspace/AgentRail";
 import { AgentSpawnDialog } from "../../nodes/workspace/AgentSpawnDialog";
@@ -139,8 +143,11 @@ export interface WorkspaceDialogsLayerProps extends ClientSettingsOverlayProps {
 		options?: { source?: string; focus?: boolean; at?: { line: number; column?: number } },
 	) => string;
 	cloudConversations?: readonly CloudConversationSummary[];
+	relayOn?: boolean;
 	onSelectThread: (key: string) => void;
 	onSelectConversation: (id: string) => void;
+	onSelectChatroom?: (roomName: string) => void;
+	onOpenChatrooms?: () => void;
 	newTerminal: (node: string, place: string, groupId?: string, argv?: string[]) => void;
 	handleConnectProvider: (nodeId: string, providerId?: string) => void;
 	refreshWorkspaces: () => Promise<void>;
@@ -176,6 +183,9 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		openEditor,
 		onSelectThread,
 		onSelectConversation,
+		onSelectChatroom,
+		onOpenChatrooms,
+		relayOn = false,
 		newTerminal,
 		handleConnectProvider,
 		refreshWorkspaces,
@@ -241,6 +251,27 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 		}));
 	}, [quickOpen, props.cloudConversations]);
 
+	const { signingOut } = useSigningOut();
+	const quickOpenRoomsQuery = useQuery({
+		queryKey: RELAY_ROOMS_KEY,
+		queryFn: () => api.relayRooms(),
+		enabled: quickOpen && relayOn && !signingOut,
+		staleTime: 10_000,
+	});
+	const quickOpenChatrooms = useMemo<QuickOpenChatroomItem[]>(() => {
+		if (!quickOpen || !relayOn) return [];
+		const items = quickOpenRoomsQuery.data?.items ?? [];
+		return items
+			.filter((room) => isProjectRoomVisible(room))
+			.map((room) => ({
+				name: room.name,
+				...(room.topic ? { topic: room.topic } : {}),
+				...(room.kind ? { kind: room.kind } : {}),
+				memberCount: room.members.length,
+				onlineCount: room.members.filter((m) => m.online || m.state !== "offline").length,
+			}));
+	}, [quickOpen, relayOn, quickOpenRoomsQuery.data]);
+
 	return (
 		<>
 			{placeMenuNode}
@@ -254,6 +285,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 					home={home}
 					threads={quickOpenThreads}
 					conversations={quickOpenConversations}
+					{...(relayOn ? { chatrooms: quickOpenChatrooms } : {})}
 					onClose={() => shell.setQuickOpen(false)}
 					onPickThread={(key) => {
 						shell.setQuickOpen(false);
@@ -263,6 +295,22 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 						shell.setQuickOpen(false);
 						onSelectConversation(key);
 					}}
+					{...(relayOn && onSelectChatroom
+						? {
+								onPickChatroom: (roomName: string) => {
+									shell.setQuickOpen(false);
+									onSelectChatroom(roomName);
+								},
+							}
+						: {})}
+					{...(relayOn && onOpenChatrooms
+						? {
+								onOpenChatrooms: () => {
+									shell.setQuickOpen(false);
+									onOpenChatrooms();
+								},
+							}
+						: {})}
 					{...(ready && readyFiles
 						? {
 								onPick: (path: string) => {

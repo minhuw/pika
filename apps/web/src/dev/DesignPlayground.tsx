@@ -1477,7 +1477,6 @@ export function DesignPlayground() {
 						needs={pendingRequests.length}
 						botNeeds={totalDemoBotNeeds}
 						onlineSessions={2}
-						unreadChatrooms={preset === "dense"}
 						settingsOpen={Boolean(settingsSection)}
 						onSettings={() => setSettingsSection((cur) => (cur ? null : "appearance"))}
 					/>

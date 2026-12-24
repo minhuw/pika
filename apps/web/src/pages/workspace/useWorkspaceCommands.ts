@@ -210,7 +210,7 @@ export function useWorkspaceCommands(params: {
 				shell.setLayout({ domain: "pika", railOpen: true });
 				if (routeView !== "workspace") navigate(lastWorkspacePathRef.current);
 			} else if (next === "chatrooms") {
-				shell.setLayout({ domain: "chatrooms" });
+				shell.setLayout({ domain: "chatrooms", railOpen: true });
 				if (routeView !== "chatrooms") navigate("/workspace/chatrooms");
 			} else if (next === "conversations") {
 				shell.setLayout({ domain: "conversations", railOpen: true });
@@ -229,10 +229,9 @@ export function useWorkspaceCommands(params: {
 	const handleSelectChatroom = useCallback(
 		(room: string) => {
 			const clean = room.trim().replace(/^#/, "");
-			if (!clean) return;
 			shell.setDomain("chatrooms");
-			shell.setLayout({ domain: "chatrooms" });
-			navigate(`/workspace/chatrooms/${encodeURIComponent(clean)}`);
+			shell.setLayout({ domain: "chatrooms", railOpen: true });
+			navigate(clean ? `/workspace/chatrooms/${encodeURIComponent(clean)}` : "/workspace/chatrooms");
 		},
 		[navigate, shell],
 	);
@@ -247,6 +246,16 @@ export function useWorkspaceCommands(params: {
 			shell.setPikaSection(next);
 		},
 		[shell],
+	);
+
+	const handleOpenMemory = useCallback(
+		(scopeKey?: string) => {
+			shell.setDomain("pika");
+			shell.setPikaSection("memory");
+			shell.setLayout({ domain: "pika", railOpen: true });
+			navigate(scopeKey ? `/workspace?scope=${encodeURIComponent(scopeKey)}` : "/workspace");
+		},
+		[navigate, shell],
 	);
 
 	const openPlaceMenu = (button: HTMLElement) => {
@@ -443,6 +452,7 @@ export function useWorkspaceCommands(params: {
 		handleSelectChatroom,
 		handleOpenWorkspaceChatroom,
 		handleSelectPikaSection,
+		handleOpenMemory,
 		openPlaceMenu,
 	};
 }

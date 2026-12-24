@@ -1823,6 +1823,12 @@ export const AgentHighlightsCard = memo(function AgentHighlightsCard(opts: {
 			{...(opts.onKillTerminal ? { onKillTerminal: opts.onKillTerminal } : {})}
 			{...(opts.onRestartTerminal ? { onRestartTerminal: opts.onRestartTerminal } : {})}
 			processes={opts.thread?.processes}
+			{...(opts.agent.sessionId ? { agentSessionId: opts.agent.sessionId } : {})}
+			{...(opts.thread?.entries ? { entries: opts.thread.entries } : {})}
+			{...(opts.agent.projectKey ? { projectKey: opts.agent.projectKey } : {})}
+			{...(opts.agent.projectName || opts.agent.cwd
+				? { projectName: opts.agent.projectName ?? (opts.agent.cwd.split(/[\\/]/).filter(Boolean).at(-1) || opts.agent.cwd) }
+				: {})}
 			changedFiles={opts.changedFileItems}
 			onSelectChangedFile={opts.onSelectChangedFile}
 			onSelectDescendant={opts.onSelectDescendant}

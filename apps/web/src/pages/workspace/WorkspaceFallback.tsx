@@ -16,6 +16,7 @@ import type { NodesSnapshot } from "../../nodes/client";
 import { currentKeymap, focusOf, resolveKey } from "../../nodes/keys";
 import type { MajorMode, ShellDomain } from "../../nodes/workspace/majorMode";
 import { useOpenSettingsEvent } from "./useNodeWorkspaceHooks";
+import { ChatroomsWorkbenchSidebar, useChatroomsWorkspace } from "./useChatroomsWorkspace";
 import { renderWorkspaceSharedDomain, WorkspaceEmpty, WorkspaceFrame } from "./WorkspaceCanvas";
 
 /** Fallback workspace shell rendered while `/api/v1/health` is loading or when `PIKA_NODES=off`. */
@@ -31,6 +32,7 @@ export function WorkspaceFallback() {
 	const darwinDesktop = desktop.bridge?.platform === "darwin";
 	const cloudEnabled = hasCloudConversationsFeature(health.data);
 	const relayOn = health.data?.features?.includes("relay") ?? false;
+	const chatroomsCtrl = useChatroomsWorkspace({ enabled: fallbackDomain === "chatrooms", baseRoute: "/workspace/chatrooms" });
 
 	useOpenSettingsEvent(setFallbackSettingsSection, true);
 	useEffect(() => {
@@ -54,7 +56,7 @@ export function WorkspaceFallback() {
 		return () => window.removeEventListener("keydown", onKeyDown, true);
 	}, []);
 
-	const showSidebar = fallbackDomain === "pika" && fallbackSidebarOpen;
+	const showSidebar = (fallbackDomain === "pika" || fallbackDomain === "chatrooms") && fallbackSidebarOpen;
 	return (
 		<WorkspaceFrame
 			darwinDesktop={darwinDesktop}
@@ -63,11 +65,10 @@ export function WorkspaceFallback() {
 					domain={fallbackDomain}
 					onSelectDomain={(next) => {
 						setFallbackDomain((current) => (next === "fleet" && current === "fleet" ? "agents" : next));
-						if (next === "pika") setFallbackSidebarOpen(true);
+						if (next === "pika" || next === "chatrooms") setFallbackSidebarOpen(true);
 					}}
 					darwinDesktop={darwinDesktop}
 					showConversations={cloudEnabled}
-					showChatrooms={relayOn}
 					socket="loading"
 					online={0}
 					nodes={0}
@@ -77,37 +78,48 @@ export function WorkspaceFallback() {
 			}
 			sidebar={
 				showSidebar ? (
-					<aside className="flex w-[264px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]" aria-label="Pika Archive">
-						<PikaArchiveSidebar
-							section={fallbackPikaSection}
-							onSelectSection={setFallbackPikaSection}
-							darwinDesktop={darwinDesktop}
-							onCollapse={() => setFallbackSidebarOpen(false)}
-						/>
+					<aside
+						className="flex w-[264px] shrink-0 flex-col bg-[var(--ws-shell,var(--color-sidebar))]"
+						aria-label={fallbackDomain === "chatrooms" ? "Chatrooms" : "Pika Archive"}
+					>
+						{fallbackDomain === "chatrooms" ? (
+							<ChatroomsWorkbenchSidebar
+								ctrl={chatroomsCtrl}
+								darwinDesktop={darwinDesktop}
+								onCollapse={() => setFallbackSidebarOpen(false)}
+							/>
+						) : (
+							<PikaArchiveSidebar
+								section={fallbackPikaSection}
+								onSelectSection={setFallbackPikaSection}
+								darwinDesktop={darwinDesktop}
+								onCollapse={() => setFallbackSidebarOpen(false)}
+							/>
+						)}
 					</aside>
 				) : undefined
 			}
 			topStrip={
-				<WorkspaceTopStrip
-					domain={fallbackDomain}
-					majorMode="agent"
-					sidebarOpen={showSidebar}
-					{...(fallbackDomain === "pika" ? { onToggleSidebar: () => setFallbackSidebarOpen((open) => !open) } : {})}
-					darwinDesktop={darwinDesktop}
-					title={
-						fallbackDomain === "pika"
-							? getPikaArchiveSectionLabel(fallbackPikaSection)
-							: fallbackDomain === "fleet"
-								? "Active fleet"
-								: fallbackDomain === "chatrooms"
-									? "Chatrooms"
+				fallbackDomain === "chatrooms" ? undefined : (
+					<WorkspaceTopStrip
+						domain={fallbackDomain}
+						majorMode="agent"
+						sidebarOpen={showSidebar}
+						{...(fallbackDomain === "pika" ? { onToggleSidebar: () => setFallbackSidebarOpen((open) => !open) } : {})}
+						darwinDesktop={darwinDesktop}
+						title={
+							fallbackDomain === "pika"
+								? getPikaArchiveSectionLabel(fallbackPikaSection)
+								: fallbackDomain === "fleet"
+									? "Active fleet"
 									: fallbackDomain === "bots"
 										? "Bots"
 										: fallbackDomain === "conversations"
 											? "Conversations"
 											: "Agents"
-					}
-				/>
+						}
+					/>
+				)
 			}
 			overlays={
 				fallbackSettingsSection ? (
@@ -148,6 +160,12 @@ export function WorkspaceFallback() {
 					...(health.data?.version ? { version: health.data.version } : {}),
 					...(health.data?.revision ? { revision: health.data.revision } : {}),
 					onManageNodes: () => setFallbackSettingsSection("nodes"),
+				},
+				chatrooms: {
+					ctrl: chatroomsCtrl,
+					sidebarOpen: showSidebar,
+					onToggleSidebar: () => setFallbackSidebarOpen((open) => !open),
+					darwinDesktop,
 				},
 			}) ??
 				(health.isPending ? (

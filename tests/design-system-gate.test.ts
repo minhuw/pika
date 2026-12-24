@@ -9,6 +9,9 @@ const workspaceCssPath = path.join(repoRoot, "apps", "web", "src", "nodes", "chr
 
 const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/FloatingHighlightsCard.tsx",
+	"apps/web/src/nodes/workspace/InspectorDrilldown.tsx",
+	"apps/web/src/nodes/workspace/inspectorChatrooms.ts",
+	"apps/web/src/nodes/workspace/inspectorMemory.ts",
 	"apps/web/src/nodes/chrome/Chrome.tsx",
 	"apps/web/src/nodes/workspace/AgentRail.tsx",
 	"apps/web/src/nodes/workspace/SidebarSearch.tsx",
@@ -27,6 +30,18 @@ const GUARDED_WORKSPACE_FILES = [
 	"apps/web/src/nodes/workspace/LspReferenceDrawer.tsx",
 	"apps/web/src/nodes/workspace/LspTargetView.tsx",
 	"apps/web/src/components/settings/NodeLspSettingsPanel.tsx",
+	"apps/web/src/components/Messenger.tsx",
+	"apps/web/src/components/RoomBoard.tsx",
+	"apps/web/src/components/messenger/Sidebar.tsx",
+	"apps/web/src/components/messenger/ThreadHeader.tsx",
+	"apps/web/src/components/messenger/MessageList.tsx",
+	"apps/web/src/components/messenger/Composer.tsx",
+	"apps/web/src/components/messenger/RoomMembersRail.tsx",
+	"apps/web/src/components/messenger/MessageReader.tsx",
+	"apps/web/src/components/messenger/RoomDialogs.tsx",
+	"apps/web/src/components/messenger/primitives.tsx",
+	"apps/web/src/pages/Chatrooms.tsx",
+	"apps/web/src/pages/workspace/useChatroomsWorkspace.tsx",
 ] as const;
 
 const RING_STROKE_RE = /\b0(?:px)?\s+0(?:px)?\s+0(?:px)?\s+1px\b/i;
