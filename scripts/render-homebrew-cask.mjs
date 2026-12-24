@@ -83,13 +83,15 @@ const cask = `cask "pika" do
   uninstall quit: "dev.pika.desktop"
 
   zap trash: [
-    "~/Library/Application Support/pika",
-    "~/Library/Caches/dev.pika.desktop",
-    "~/Library/Caches/dev.pika.desktop.ShipIt",
-    "~/Library/HTTPStorages/dev.pika.desktop",
-    "~/Library/Preferences/dev.pika.desktop.plist",
-    "~/Library/Saved Application State/dev.pika.desktop.savedState",
-  ]
+        "~/Library/Application Support/@pika/desktop",
+        "~/Library/Application Support/Pika",
+        "~/Library/Caches/dev.pika.desktop",
+        "~/Library/Caches/dev.pika.desktop.ShipIt",
+        "~/Library/HTTPStorages/dev.pika.desktop",
+        "~/Library/Preferences/dev.pika.desktop.plist",
+        "~/Library/Saved Application State/dev.pika.desktop.savedState",
+      ],
+      rmdir: "~/Library/Application Support/@pika"
 end
 `;
 
