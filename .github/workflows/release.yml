@@ -12,8 +12,9 @@ name: Release
 #   4. Atomic official deployment & publication (only after ALL stages above pass):
 #      - Cloudflare Edge deploy + `/api/health` version verification (`deploy-cloudflare.yml`)
 #      - GHCR multi-arch image publication (`<x.y.z>`, `<x.y>`, `latest`, `sha-<commit>`)
-#      - Unified immutable GitHub Release `vX.Y.Z` (Desktop + Node + combined `SHA256SUMS.txt`)
-#        and `node-stable` channel pointer update for `pika-node` self-upgrades.
+#      - Unified immutable GitHub Release `vX.Y.Z` (Desktop + Node + combined `SHA256SUMS.txt`),
+#        `node-stable` channel pointer update for `pika-node` self-upgrades, and Homebrew Cask
+#        update in `<owner>/homebrew-pika` (via `HOMEBREW_TAP_DEPLOY_KEY` or `HOMEBREW_TAP_TOKEN`).
 #
 # Dev/prerelease tags (e.g. `v0.5.0-dev`, `v0.5.0-rc.1`) are explicitly rejected.
 
@@ -289,3 +290,128 @@ jobs:
               --notes "Component-scoped stable channel pointer for \`pika-node\`. Current immutable release: \`${TAG}\`." \
               "${channel_assets[@]}"
           fi
+
+  publish-homebrew:
+    name: Update Homebrew Cask (homebrew-pika)
+    needs: [preflight, publish-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check Homebrew tap credentials
+        id: auth
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "${TAP_DEPLOY_KEY:-}" ]]; then
+            echo "mode=deploy_key" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${TAP_TOKEN:-}" ]]; then
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN is set; skipping Homebrew Cask update in ${GITHUB_REPOSITORY_OWNER}/homebrew-pika."
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Homebrew Cask renderer
+        if: steps.auth.outputs.mode != 'none'
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            scripts/render-homebrew-cask.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node.js
+        if: steps.auth.outputs.mode != 'none'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+
+      - name: Download notarized macOS Desktop release bundle
+        if: steps.auth.outputs.mode != 'none'
+        uses: actions/download-artifact@v8
+        with:
+          name: pika-desktop-macos-arm64
+          path: ${{ runner.temp }}/desktop-release
+
+      - name: Render and push Casks/pika.rb to Homebrew tap
+        if: steps.auth.outputs.mode != 'none'
+        env:
+          AUTH_MODE: ${{ steps.auth.outputs.mode }}
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || format('{0}/homebrew-pika', github.repository_owner) }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          DESKTOP_DIR: ${{ runner.temp }}/desktop-release
+        run: |
+          set -euo pipefail
+          dmg_name="pika-${VERSION}-arm64.dmg"
+          dmg_path="${DESKTOP_DIR}/${dmg_name}"
+          if [[ ! -f "$dmg_path" ]]; then
+            echo "::error::Expected DMG artifact ${dmg_path} not found."
+            exit 1
+          fi
+          (cd "$DESKTOP_DIR" && sha256sum -c SHA256SUMS.txt)
+          dmg_sha256="$(sha256sum "$dmg_path" | awk '{print tolower($1)}')"
+          node scripts/render-homebrew-cask.mjs \
+            --version "$VERSION" \
+            --sha256 "$dmg_sha256" \
+            --repo "$GH_REPO" \
+            --out "$RUNNER_TEMP/pika.rb"
+
+          if [[ "$AUTH_MODE" == "deploy_key" ]]; then
+            ssh_dir="$(mktemp -d "${RUNNER_TEMP}/homebrew-ssh-XXXXXX")"
+            tap_dir="$(mktemp -d "${RUNNER_TEMP}/homebrew-tap-XXXXXX")"
+            chmod 700 "$ssh_dir"
+            trap 'rm -rf "$ssh_dir" "$tap_dir"' EXIT
+
+            key_file="${ssh_dir}/id_ed25519"
+            known_hosts="${ssh_dir}/known_hosts"
+            printf '%s\n' "$TAP_DEPLOY_KEY" > "$key_file"
+            chmod 600 "$key_file"
+            # Pin GitHub's official Ed25519 SSH host key fingerprint.
+            printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$known_hosts"
+
+            export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${known_hosts}"
+            git clone --depth 1 "git@github.com:${TAP_REPO}.git" "$tap_dir"
+            mkdir -p "${tap_dir}/Casks"
+            cp "$RUNNER_TEMP/pika.rb" "${tap_dir}/Casks/pika.rb"
+            cd "$tap_dir"
+            if git diff --quiet -- Casks/pika.rb && [[ -n "$(git ls-files Casks/pika.rb)" ]]; then
+              echo "Casks/pika.rb in ${TAP_REPO} is already up to date for v${VERSION}."
+              exit 0
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Casks/pika.rb
+            git commit -m "pika ${VERSION}"
+            git push origin HEAD
+            echo "Updated ${TAP_REPO} Casks/pika.rb via deploy key -> v${VERSION} (${dmg_sha256})"
+            exit 0
+          fi
+
+          content_b64="$(base64 -w0 "$RUNNER_TEMP/pika.rb")"
+          existing_json="$(gh api "repos/${TAP_REPO}/contents/Casks/pika.rb" 2>/dev/null || true)"
+          existing_sha=""
+          existing_b64=""
+          if [[ -n "$existing_json" ]]; then
+            existing_sha="$(jq -r '.sha // empty' <<<"$existing_json")"
+            existing_b64="$(jq -r '.content // empty' <<<"$existing_json" | tr -d '\n')"
+          fi
+          if [[ -n "$existing_b64" && "$existing_b64" == "$content_b64" ]]; then
+            echo "Casks/pika.rb in ${TAP_REPO} is already up to date for v${VERSION}."
+            exit 0
+          fi
+
+          args=(
+            -X PUT
+            -f "message=pika ${VERSION}"
+            -f "content=${content_b64}"
+          )
+          if [[ -n "$existing_sha" ]]; then
+            args+=(-f "sha=${existing_sha}")
+          fi
+          gh api "repos/${TAP_REPO}/contents/Casks/pika.rb" "${args[@]}" --silent
+          echo "Updated ${TAP_REPO} Casks/pika.rb via token -> v${VERSION} (${dmg_sha256})"

@@ -27,9 +27,24 @@ Standalone control plane, trajectory store, relay, local node daemon, headless a
 
 ## Quickstart
 
-Requirements: Node `>=22.19.0`, `pnpm` `>=10` (`corepack enable`), stable Rust `>=1.89` (and `>=1.92` + `wasm32-unknown-unknown` target for `workers/pika-edge`), and git `>=2.38` for Herder worktrees.
+### Install Pika Desktop (macOS Apple Silicon)
+
+Signed and notarized builds are published via Homebrew and [GitHub Releases](https://github.com/minhuw/pika/releases/latest):
+
+```bash
+brew install --cask minhuw/pika/pika
+```
+
+### Install `pika-node` (Linux x64/arm64 & macOS arm64)
+
+```bash
+curl -fsSL https://github.com/minhuw/pika/releases/download/node-stable/install.sh | bash
+pika-node join https://<your-pika-host>
+```
 
 ### Build and run the server locally
+
+Requirements: Node `>=22.19.0`, `pnpm` `>=10` (`corepack enable`), stable Rust `>=1.89` (and `>=1.92` + `wasm32-unknown-unknown` target for `workers/pika-edge`), and git `>=2.38` for Herder worktrees.
 
 ```bash
 # 1. Install workspace dependencies and build the web UI (writes apps/web/dist)

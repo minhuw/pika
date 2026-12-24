@@ -1,5 +1,28 @@
 # Installation
 
+## Install Pika Desktop (macOS Apple Silicon)
+
+Signed and notarized builds are available via Homebrew or [GitHub Releases](https://github.com/minhuw/pika/releases/latest):
+
+```bash
+brew install --cask minhuw/pika/pika
+```
+
+To upgrade later:
+
+```bash
+brew upgrade --cask pika
+```
+
+## Install `pika-node` (Linux x64/arm64 & macOS arm64)
+
+```bash
+curl -fsSL https://github.com/minhuw/pika/releases/download/node-stable/install.sh | bash
+pika-node join https://<your-pika-host>
+```
+
+## Build from source
+
 Pika ships as a standalone workspace containing the shared core and backend crates (`crates/pika-core`, `crates/pika-backend`), Cloudflare Worker (`workers/pika-edge`), thin native standalone server (`crates/pika-server`), wire protocol (`packages/protocol`), local daemon (`packages/pika-node`), headless agent modules (`packages/agent-modules`), web UI (`apps/web`), and desktop app (`apps/desktop`). You need Node.js **22.19.0 or newer**, **pnpm 10 or newer**, and stable Rust **1.89 or newer**. [Herder](../packages/agent-modules/orchestration/README.md) additionally needs Git **2.38 or newer** and a repository with at least one commit.
 
 ## Clone and install dependencies
