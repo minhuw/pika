@@ -1222,4 +1222,87 @@ describe("setupNetworkAuth CORS & bearer injection for packaged app://pika and u
 			await srv.close();
 		}
 	});
+
+	it("skips localJoinTicket enrollment when autoEnrollLocalNode is false or another local node home is already registered for the server", async () => {
+		const mintedToken = `pko_${"r".repeat(43)}`;
+		const strayTicket = `pkt_${"s".repeat(43)}`;
+		let seenTokenBodies: string[] = [];
+		const srv = await startTestHttpServer((req, res) => {
+			if (req.url === "/api/v1/me") return void res.writeHead(401).end();
+			if (req.url === "/auth/clients/token" && req.method === "POST") {
+				let body = "";
+				req.on("data", (chunk) => (body += String(chunk)));
+				req.on("end", () => {
+					seenTokenBodies.push(body);
+					res.writeHead(200, { "content-type": "application/json" });
+					res.end(JSON.stringify({ id: "c-no-enroll", name: "pika Desktop", token: mintedToken, localJoinTicket: strayTicket }));
+				});
+				return;
+			}
+			res.writeHead(404).end();
+		});
+
+		try {
+			// Case 1: autoEnrollLocalNode: false (e.g. PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART=1)
+			const dir1 = makeTempDir("pika-no-enroll-1-");
+			const redeem1 = vi.fn();
+			const fakeLocalNode1 = {
+				isRegisteredForServer: vi.fn(async () => false),
+				findConflictingRegisteredNodeHome: vi.fn(async () => undefined),
+				redeemLocalJoinTicket: redeem1,
+				bootstrapLocalAdminKey: vi.fn(),
+				ensureRunning: vi.fn(),
+			} as unknown as LocalNodeController;
+			const h1 = createDesktopHarness({
+				userDataDir: dir1,
+				localNode: fakeLocalNode1,
+				controllerOptions: { autoStartLocalNode: false, autoEnrollLocalNode: false },
+			});
+			g.__lastExternalUrl = null;
+			try {
+				const pairPromise = h1.stateCtrl.startPairing(srv.url);
+				await waitUntil(() => Boolean(g.__lastExternalUrl));
+				expect(new URL(g.__lastExternalUrl as string).searchParams.get("local_join_ticket")).toBeNull();
+				expect((await completeCallback(g.__lastExternalUrl as string, "code-1")).status).toBe(200);
+				const res = await pairPromise;
+				expect(res.ok).toBe(true);
+				expect(res.localNodeBootstrap).toBeUndefined();
+				expect(redeem1).not.toHaveBeenCalled();
+			} finally {
+				h1.cleanup();
+			}
+
+			// Case 2: autoEnrollLocalNode: true, but another node home is already registered for srv.url
+			const dir2 = makeTempDir("pika-no-enroll-2-");
+			const redeem2 = vi.fn();
+			const fakeLocalNode2 = {
+				isRegisteredForServer: vi.fn(async () => false),
+				findConflictingRegisteredNodeHome: vi.fn(async () => "/Users/test/.pika-node"),
+				redeemLocalJoinTicket: redeem2,
+				bootstrapLocalAdminKey: vi.fn(),
+				ensureRunning: vi.fn(),
+			} as unknown as LocalNodeController;
+			const h2 = createDesktopHarness({
+				userDataDir: dir2,
+				localNode: fakeLocalNode2,
+				controllerOptions: { autoStartLocalNode: false, autoEnrollLocalNode: true },
+			});
+			g.__lastExternalUrl = null;
+			try {
+				const pairPromise = h2.stateCtrl.startPairing(srv.url);
+				await waitUntil(() => Boolean(g.__lastExternalUrl));
+				expect(new URL(g.__lastExternalUrl as string).searchParams.get("local_join_ticket")).toBeNull();
+				expect((await completeCallback(g.__lastExternalUrl as string, "code-2")).status).toBe(200);
+				const res = await pairPromise;
+				expect(res.ok).toBe(true);
+				expect(redeem2).not.toHaveBeenCalled();
+			} finally {
+				h2.cleanup();
+			}
+
+			expect(seenTokenBodies.every((b) => !b.includes('"localJoinTicket":true'))).toBe(true);
+		} finally {
+			await srv.close();
+		}
+	});
 });

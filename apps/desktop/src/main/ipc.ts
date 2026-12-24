@@ -41,6 +41,7 @@ export interface OpenDialogAdapter {
 
 export interface DesktopStateControllerOptions {
 	autoStartLocalNode?: boolean;
+	autoEnrollLocalNode?: boolean;
 	dialog?: OpenDialogAdapter;
 	homeDir?: () => string;
 	devOrigin?: string | null;
@@ -97,6 +98,7 @@ export class DesktopStateController {
 	private pendingProbe: { gen: number; promise: Promise<void> } | null = null;
 	private pickDirectoryInFlight = false;
 	private readonly autoStartLocalNode: boolean;
+	private readonly autoEnrollLocalNode: boolean;
 	private readonly dialogAdapter: OpenDialogAdapter;
 	private readonly getHomeDir: () => string;
 	private readonly devOrigin: string | null;
@@ -111,6 +113,7 @@ export class DesktopStateController {
 		options?: DesktopStateControllerOptions,
 	) {
 		this.autoStartLocalNode = options?.autoStartLocalNode === true;
+		this.autoEnrollLocalNode = options?.autoEnrollLocalNode ?? true;
 		this.dialogAdapter = options?.dialog ?? dialog;
 		this.getHomeDir = options?.homeDir ?? homedir;
 		this.devOrigin = options?.devOrigin ?? null;
@@ -301,6 +304,15 @@ export class DesktopStateController {
 		const { origin: targetOrigin, basePath: targetBasePath } = server;
 		const targetServerUrl = formatServerUrl(targetOrigin, targetBasePath);
 		const alreadyRegisteredForServer = Boolean(await this.localNode?.isRegisteredForServer(targetServerUrl));
+		const conflictingNodeHome =
+			!alreadyRegisteredForServer && this.autoEnrollLocalNode && options?.requestLocalJoinTicket === undefined
+				? await this.localNode?.findConflictingRegisteredNodeHome?.(targetServerUrl)
+				: undefined;
+		if (conflictingNodeHome) {
+			console.warn(
+				`[pika-desktop] skipping duplicate local pika-node enrollment for ${targetServerUrl}; existing node at ${conflictingNodeHome} is already registered to this server`,
+			);
+		}
 		if (
 			this.cancelGeneration !== cancelGen ||
 			this.pairingGeneration !== pairingGen ||
@@ -314,7 +326,8 @@ export class DesktopStateController {
 				config: this.getConfig(),
 			};
 		}
-		const requestLocalJoinTicket = options?.requestLocalJoinTicket ?? (Boolean(this.localNode) && !alreadyRegisteredForServer);
+		const requestLocalJoinTicket =
+			options?.requestLocalJoinTicket ?? (this.autoEnrollLocalNode && Boolean(this.localNode) && !alreadyRegisteredForServer && !conflictingNodeHome);
 
 		const outcome = await this.pairing.startPairing({
 			origin: targetOrigin,
@@ -344,7 +357,7 @@ export class DesktopStateController {
 		this.tokenStore.setToken(outcome.token, targetServerUrl);
 
 		let localNodeBootstrap: LocalNodeBootstrapSummary | undefined;
-		if (outcome.localJoinTicket && this.localNode) {
+		if (outcome.localJoinTicket && this.localNode && requestLocalJoinTicket) {
 			const joined = await this.localNode.redeemLocalJoinTicket({
 				origin: targetOrigin,
 				basePath: targetBasePath,

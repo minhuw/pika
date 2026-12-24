@@ -33,6 +33,7 @@ import {
 	type Paths,
 	POSIX_STANDARD_BINS,
 	parseLaunchctlServicePid,
+	parseServiceNodeHome,
 	paths as resolveNodePaths,
 	postJoinRequest,
 	probeDaemonOverSocket,
@@ -83,6 +84,7 @@ export {
 	LAUNCHD_LABEL,
 	LOCAL_JOIN_TICKET_RE,
 	parseLaunchctlServicePid,
+	parseServiceNodeHome,
 	readClientsFile as readLocalClientsFile,
 	renderLaunchdPlist,
 	renderSystemdUnit,
@@ -861,32 +863,64 @@ export class LocalNodeController {
 		}
 	}
 
+	private async readInstalledServiceNodeHome(spec: LocalNodeServiceSpec): Promise<string | undefined> {
+		if (!spec.targetPath) return undefined;
+		try {
+			return parseServiceNodeHome(await readFile(spec.targetPath, "utf8"), spec.platform);
+		} catch {
+			return undefined;
+		}
+	}
+
+	private readInstalledServiceNodeHomeSync(spec: LocalNodeServiceSpec): string | undefined {
+		if (!spec.targetPath || !existsSync(spec.targetPath)) return undefined;
+		try {
+			return parseServiceNodeHome(readFileSync(spec.targetPath, "utf8"), spec.platform);
+		} catch {
+			return undefined;
+		}
+	}
+
+	private isDifferentNodeHome(otherHome: string | undefined): boolean {
+		if (!otherHome) return false;
+		return resolve(otherHome) !== resolve(this.paths.home);
+	}
+
 	private async isServiceInstalled(spec: LocalNodeServiceSpec): Promise<boolean> {
-		if (spec.targetPath) return defaultPathExistsAsync(spec.targetPath);
+		if (spec.targetPath) {
+			if (!(await defaultPathExistsAsync(spec.targetPath))) return false;
+			const installedNodeHome = await this.readInstalledServiceNodeHome(spec);
+			return !this.isDifferentNodeHome(installedNodeHome);
+		}
 		return spec.platform === "win32" && (await this.execAsync("schtasks", ["/QUERY", "/TN", WINDOWS_TASK_NAME])) !== undefined;
 	}
 
 	private async detectRunningPid(spec: LocalNodeServiceSpec, daemonPid: number | undefined): Promise<number | undefined> {
 		if (daemonPid !== undefined && this.isPidAlive(daemonPid)) return daemonPid;
-		return spec.platform === "darwin" ? parseLaunchctlServicePid(await this.execAsync("launchctl", ["list", LAUNCHD_LABEL])) : undefined;
+		if (spec.platform !== "darwin") return undefined;
+		if (this.isDifferentNodeHome(await this.readInstalledServiceNodeHome(spec))) return undefined;
+		return parseLaunchctlServicePid(await this.execAsync("launchctl", ["list", LAUNCHD_LABEL]));
 	}
 
 	private async isServiceRunning(spec: LocalNodeServiceSpec, detectedPid: number | undefined): Promise<boolean> {
 		if (detectedPid !== undefined) return true;
-		return spec.platform === "linux" && (await this.execAsync("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME]))?.trim() === "active";
+		if (spec.platform !== "linux") return false;
+		if (this.isDifferentNodeHome(await this.readInstalledServiceNodeHome(spec))) return false;
+		return (await this.execAsync("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME]))?.trim() === "active";
 	}
 
 	private isServiceRunningSync(spec: LocalNodeServiceSpec, daemonPid: number | undefined): boolean {
 		if (daemonPid !== undefined && this.isPidAlive(daemonPid)) return true;
+		if (this.isDifferentNodeHome(this.readInstalledServiceNodeHomeSync(spec))) return false;
 		if (spec.platform === "darwin") {
 			return parseLaunchctlServicePid(this.syncExecFn("launchctl", ["list", LAUNCHD_LABEL])) !== undefined;
 		}
 		return spec.platform === "linux" && this.syncExecFn("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME])?.trim() === "active";
 	}
 
-	private async readConfigSummary(): Promise<ConfigSummary> {
+	private async readConfigSummaryAt(configPath: string): Promise<ConfigSummary> {
 		try {
-			const raw = JSON.parse(await readFile(this.paths.config, "utf8")) as unknown;
+			const raw = JSON.parse(await readFile(configPath, "utf8")) as unknown;
 			if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { desktopPolicy: "off" };
 			const rec = raw as Record<string, unknown>;
 			if (rec.version !== 1) return { desktopPolicy: "off" };
@@ -912,6 +946,10 @@ export class LocalNodeController {
 		}
 	}
 
+	private async readConfigSummary(): Promise<ConfigSummary> {
+		return this.readConfigSummaryAt(this.paths.config);
+	}
+
 	private async readRegisteredServerUrl(): Promise<string | undefined> {
 		return (await this.readConfigSummary()).serverUrl;
 	}
@@ -919,6 +957,26 @@ export class LocalNodeController {
 	async isRegisteredForServer(serverUrl: string): Promise<boolean> {
 		const registered = await this.readRegisteredServerUrl();
 		return Boolean(registered && registered === serverUrl.trim().replace(/\/+$/, ""));
+	}
+
+	/**
+	 * Checks whether another local node directory on this machine (the installed OS service's
+	 * `PIKA_NODE_HOME` or the default `~/.pika-node`) is already registered to `serverUrl`.
+	 * Prevents isolated dev/preview profiles from silently enrolling duplicate nodes for the same host.
+	 */
+	async findConflictingRegisteredNodeHome(serverUrl: string): Promise<string | undefined> {
+		const normalizedTarget = serverUrl.trim().replace(/\/+$/, "");
+		if (!normalizedTarget) return undefined;
+		const spec = await this.getServiceSpec();
+		const installedHome = await this.readInstalledServiceNodeHome(spec);
+		const defaultHome = join(this.homeDir, ".pika-node");
+		for (const candidate of dedupeStrings([installedHome, defaultHome])) {
+			if (!this.isDifferentNodeHome(candidate)) continue;
+			const candidateConfig = resolveNodePaths(candidate).config;
+			const summary = await this.readConfigSummaryAt(candidateConfig);
+			if (summary.serverUrl === normalizedTarget) return resolve(candidate);
+		}
+		return undefined;
 	}
 
 	private async rotateDaemonLogIfNeeded(): Promise<void> {
@@ -1218,6 +1276,9 @@ export class LocalNodeController {
 	private async stopLocked(): Promise<LocalNodeActionResult> {
 		const spec = await this.getServiceSpec();
 		try {
+			if (this.isDifferentNodeHome(await this.readInstalledServiceNodeHome(spec))) {
+				return { ok: true, status: await this.getStatus(true), spec };
+			}
 			if (spec.platform === "darwin" && spec.targetPath) {
 				await this.execAsync("launchctl", ["unload", spec.targetPath]);
 				const uid = currentUid();
@@ -1255,6 +1316,10 @@ export class LocalNodeController {
 			execFn: () => undefined,
 		});
 		try {
+			if (this.isDifferentNodeHome(this.readInstalledServiceNodeHomeSync(spec))) {
+				this.invalidateStatusCache();
+				return { ok: true, spec };
+			}
 			if (spec.platform === "darwin" && spec.targetPath) {
 				this.syncExecFn("launchctl", ["unload", spec.targetPath]);
 				const uid = currentUid();
@@ -1357,11 +1422,18 @@ export class LocalNodeController {
 		}
 
 		try {
+			const serverUrl = joinServerPath(options.origin, options.basePath, "").replace(/\/+$/, "");
+			const conflictingHome = await this.findConflictingRegisteredNodeHome(serverUrl);
+			if (conflictingHome) {
+				return {
+					ok: false,
+					error: `Local pika-node at ${conflictingHome} is already registered to ${serverUrl}; refusing to enroll a duplicate node at ${this.paths.home}. Set PIKA_NODE_HOME=${conflictingHome} or PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART=1 to reuse it.`,
+				};
+			}
 			ensureDirs(this.paths);
 			const nodeIdentity = await loadIdentity(this.paths, true);
 			const signature = await signJoinTicket(nodeIdentity, ticket);
 			const endpoint = joinServerPath(options.origin, options.basePath, "api/node/join");
-			const serverUrl = joinServerPath(options.origin, options.basePath, "").replace(/\/+$/, "");
 			const requestBody = JSON.stringify({
 				ticket,
 				nodePublicKey: toBase64Url(nodeIdentity.spki),

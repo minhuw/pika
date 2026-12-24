@@ -110,6 +110,39 @@ export function escapeXml(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 }
 
+function unescapeXml(value: string): string {
+	return value
+		.replace(/&apos;/g, "'")
+		.replace(/&quot;/g, '"')
+		.replace(/&gt;/g, ">")
+		.replace(/&lt;/g, "<")
+		.replace(/&amp;/g, "&");
+}
+
+/**
+ * Extracts `PIKA_NODE_HOME` from an installed macOS `launchd` plist or Linux `systemd` unit file.
+ * Returns `undefined` when the file does not declare `PIKA_NODE_HOME` or on unsupported platforms.
+ */
+export function parseServiceNodeHome(content: string, platform: ServicePlatform): string | undefined {
+	if (typeof content !== "string" || !content) return undefined;
+	if (platform === "darwin") {
+		const match = /<key>\s*PIKA_NODE_HOME\s*<\/key>\s*<string>([\s\S]*?)<\/string>/.exec(content);
+		const raw = match?.[1] ? unescapeXml(match[1]).trim() : "";
+		return raw || undefined;
+	}
+	if (platform === "linux") {
+		const match = /^\s*Environment=(?:"PIKA_NODE_HOME=((?:\\.|[^"\\])*)"|PIKA_NODE_HOME=([^\r\n]+))\s*$/m.exec(content);
+		const raw =
+			match?.[1] !== undefined
+				? match[1].replace(/\\(["\\])/g, "$1").trim()
+				: match?.[2] !== undefined
+					? match[2].trim()
+					: "";
+		return raw || undefined;
+	}
+	return undefined;
+}
+
 function quoteSystemdArg(arg: string): string {
 	if (/^[A-Za-z0-9_./:@+-]+$/.test(arg)) return arg;
 	return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;

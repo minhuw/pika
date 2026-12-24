@@ -31,6 +31,7 @@
 		"build:desktop:install": "pnpm run build:web && pnpm --filter @pika/desktop run build:install:mac",
 		"dev:web": "pnpm --filter @pika/web dev",
 		"dev:desktop": "pnpm --filter @pika/desktop dev",
+		"dev:hmr": "pnpm --filter @pika/desktop run dev:hmr",
 		"rust:test": "PIKA_PRICES=off cargo test --locked --workspace",
 		"rust:clippy": "cargo clippy --locked --no-deps -p edge-store -p pika-core -p pika-backend -p pika --all-targets -- -D warnings",
 		"worker:test": "cargo test --locked --manifest-path workers/pika-edge/Cargo.toml",

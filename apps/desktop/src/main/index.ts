@@ -175,6 +175,8 @@ if (hasSingleInstanceLock) {
 		wsBridge = new WebSocketBridge(tokenStore, () => stateController.handleAuthRevoked(), {
 			createMessageChannel: () => new MessageChannelMain(),
 		});
+		const disableLocalNodeAutostart = process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART === "1";
+		const disableLocalNodeEnroll = disableLocalNodeAutostart || process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_ENROLL === "1";
 		stateController = new DesktopStateController(
 			tokenStore,
 			pairingController,
@@ -183,8 +185,8 @@ if (hasSingleInstanceLock) {
 			() => mainWindow,
 			localNodeController,
 			{
-				autoStartLocalNode:
-					process.env.PIKA_DESKTOP_HEADLESS !== "1" && process.env.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART !== "1",
+				autoStartLocalNode: process.env.PIKA_DESKTOP_HEADLESS !== "1" && !disableLocalNodeAutostart,
+				autoEnrollLocalNode: !disableLocalNodeEnroll,
 				devOrigin,
 			},
 		);

@@ -1,5 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { openExternalMock, ipcHandleMock, ipcOnMock } = vi.hoisted(() => ({
@@ -23,6 +24,7 @@ import {
 	LAUNCHD_LABEL,
 	LocalNodeController,
 	parseLaunchctlServicePid,
+	parseServiceNodeHome,
 	readLocalClientsFile,
 	resolveLocalNodePaths,
 	resolveLocalNodeRuntime,
@@ -895,5 +897,147 @@ describe("Automatic local pika-node runtime resolution, launchd supervision, and
 		nowMs += 30_000;
 		expect(await linuxCtrl.getLingerStatus()).toEqual({ status: "enabled" });
 		expect(loginctlCalls).toBe(2);
+	});
+
+	it("parses PIKA_NODE_HOME from launchd plist and systemd unit files and isolates OS service status/stop/join by PIKA_NODE_HOME", async () => {
+		const fakeHome = makeTempDir("pika-own-home-");
+		const realNodeHome = join(fakeHome, ".pika-node");
+		const isolatedUserData = makeTempDir("pika-own-ud-");
+		const isolatedNodeHome = join(isolatedUserData, "pika-node");
+		const serverUrl = "https://pika-dev.example";
+
+		// 1. Round-trip parseServiceNodeHome for darwin XML (escaped chars) and linux (plain & quoted spaces).
+		const darwinSpec = buildLocalServiceSpec({
+			paths: resolveLocalNodePaths(join(fakeHome, "A & B", ".pika-node")),
+			binPath: "/opt/pika/pika-node",
+			homeDir: fakeHome,
+			platform: "darwin",
+		});
+		expect(parseServiceNodeHome(darwinSpec.content, "darwin")).toBe(join(fakeHome, "A & B", ".pika-node"));
+
+		const linuxPlain = buildLocalServiceSpec({
+			paths: resolveLocalNodePaths("/home/alice/.pika-node"),
+			binPath: "/opt/pika/pika-node",
+			homeDir: "/home/alice",
+			platform: "linux",
+		});
+		expect(parseServiceNodeHome(linuxPlain.content, "linux")).toBe("/home/alice/.pika-node");
+
+		const linuxSpaced = buildLocalServiceSpec({
+			paths: resolveLocalNodePaths("/home/alice/My Nodes/.pika-node"),
+			binPath: "/opt/pika/pika-node",
+			homeDir: "/home/alice",
+			platform: "linux",
+		});
+		expect(parseServiceNodeHome(linuxSpaced.content, "linux")).toBe("/home/alice/My Nodes/.pika-node");
+
+		// 2. Seed a real registered ~/.pika-node + installed com.pika.node plist pointing to ~/.pika-node.
+		seedRegisteredConfig(realNodeHome, serverUrl, "r");
+		const realPlistSpec = buildLocalServiceSpec({
+			paths: resolveLocalNodePaths(realNodeHome),
+			binPath: "/opt/pika/pika-node",
+			homeDir: fakeHome,
+			platform: "darwin",
+		});
+		mkdirSync(dirname(realPlistSpec.targetPath!), { recursive: true });
+		writeFileSync(realPlistSpec.targetPath!, realPlistSpec.content);
+
+		const execCalls: Array<{ cmd: string; args: string[] }> = [];
+		const fetchCalls: string[] = [];
+		const mockFetch: typeof fetch = async (input) => {
+			fetchCalls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+			return new Response(
+				JSON.stringify({
+					nodeId: "node-other-server",
+					name: "Isolated Node",
+					credential: `pkn_${"x".repeat(43)}`,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		};
+
+		const isolatedCtrl = new LocalNodeController({
+			userDataDir: isolatedUserData,
+			nodeHome: isolatedNodeHome,
+			homeDir: fakeHome,
+			platform: "darwin",
+			env: {},
+			fetchFn: mockFetch,
+			execFn: async (cmd, args) => {
+				execCalls.push({ cmd, args });
+				if (cmd === "launchctl" && args[0] === "list") return `{\n\t"Label" = "${LAUNCHD_LABEL}";\n\t"PID" = 99999;\n};\n`;
+				return "";
+			},
+		});
+
+		// Isolated nodeHome MUST NOT misattribute realNodeHome's installed/running launchd service!
+		const status = await isolatedCtrl.getStatus(true);
+		expect(status.installed).toBe(false);
+		expect(status.running).toBe(false);
+		expect(status.pid).toBeUndefined();
+		expect(execCalls.some((c) => c.cmd === "launchctl" && c.args[0] === "list")).toBe(false);
+
+		// stop() and stopSync() MUST NOT unload or bootout realNodeHome's launchd service!
+		await isolatedCtrl.stop();
+		isolatedCtrl.stopSync();
+		expect(execCalls.some((c) => c.cmd === "launchctl" && ["unload", "bootout"].includes(c.args[0] ?? ""))).toBe(false);
+
+		// Same serverUrl: redeemLocalJoinTicket refuses duplicate node enrollment before touching disk or network!
+		expect(await isolatedCtrl.findConflictingRegisteredNodeHome(serverUrl)).toBe(realNodeHome);
+		const blockedJoin = await isolatedCtrl.redeemLocalJoinTicket({
+			origin: serverUrl,
+			basePath: "/",
+			localJoinTicket: `pkt_${"d".repeat(43)}`,
+		});
+		expect(blockedJoin.ok).toBe(false);
+		expect(blockedJoin.error).toContain("already registered");
+		expect(fetchCalls).toHaveLength(0);
+		expect(existsSync(resolveLocalNodePaths(isolatedNodeHome).config)).toBe(false);
+
+		// Different serverUrl (e.g. isolated E2E mock hub): allowed cleanly!
+		expect(await isolatedCtrl.findConflictingRegisteredNodeHome("http://127.0.0.1:43210")).toBeUndefined();
+		const allowedJoin = await isolatedCtrl.redeemLocalJoinTicket({
+			origin: "http://127.0.0.1:43210",
+			basePath: "/",
+			localJoinTicket: `pkt_${"e".repeat(43)}`,
+		});
+		expect(allowedJoin.ok).toBe(true);
+		expect(fetchCalls).toHaveLength(1);
+	});
+
+	it("dev-hmr helper isolates userDataDir, pins PIKA_NODE_HOME to ~/.pika-node, disables auto-start/enroll, and inherits PIKA_URL", async () => {
+		const devHmrHref = pathToFileURL(resolve(dirname(fileURLToPath(import.meta.url)), "../../scripts/dev-hmr.mjs")).href;
+		const { buildDevHmrEnv } = (await import(devHmrHref)) as {
+			buildDevHmrEnv: (opts: { env: Record<string, string | undefined>; platform: NodeJS.Platform; homeDir: string }) => Record<string, string | undefined>;
+		};
+		const fakeHome = makeTempDir("pika-devhmr-home-");
+		const prodUserData = join(fakeHome, "Library", "Application Support", "@pika", "desktop");
+		mkdirSync(prodUserData, { recursive: true });
+		writeFileSync(join(prodUserData, "server-config.json"), JSON.stringify({ origin: "https://pika-dev.example", basePath: "/" }));
+
+		const defaults = buildDevHmrEnv({ env: {}, platform: "darwin", homeDir: fakeHome });
+		expect(defaults.PIKA_DESKTOP_DEV_URL).toBe("http://127.0.0.1:5173");
+		expect(defaults.PIKA_USER_DATA_DIR).toBe(join(fakeHome, "Library", "Application Support", "@pika", "desktop-dev"));
+		expect(defaults.PIKA_NODE_HOME).toBe(join(fakeHome, ".pika-node"));
+		expect(defaults.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART).toBe("1");
+		expect(defaults.PIKA_URL).toBe("https://pika-dev.example");
+
+		// Explicit overrides are respected verbatim.
+		const custom = buildDevHmrEnv({
+			env: {
+				PIKA_DESKTOP_DEV_URL: "http://127.0.0.1:5199",
+				PIKA_USER_DATA_DIR: "/tmp/custom-ud",
+				PIKA_NODE_HOME: "/tmp/custom-node",
+				PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART: "0",
+				PIKA_URL: "https://override.example",
+			},
+			platform: "darwin",
+			homeDir: fakeHome,
+		});
+		expect(custom.PIKA_DESKTOP_DEV_URL).toBe("http://127.0.0.1:5199");
+		expect(custom.PIKA_USER_DATA_DIR).toBe("/tmp/custom-ud");
+		expect(custom.PIKA_NODE_HOME).toBe("/tmp/custom-node");
+		expect(custom.PIKA_DESKTOP_DISABLE_LOCAL_NODE_AUTOSTART).toBe("0");
+		expect(custom.PIKA_URL).toBe("https://override.example");
 	});
 });

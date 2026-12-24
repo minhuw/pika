@@ -7,7 +7,7 @@
 	"main": "./out/main/index.js",
 	"scripts": {
 		"dev": "electron-vite dev",
-		"dev:hmr": "PIKA_DESKTOP_DEV_URL=http://127.0.0.1:5173 electron-vite dev",
+		"dev:hmr": "node scripts/dev-hmr.mjs",
 		"build": "electron-vite build && node scripts/copy-web-dist.mjs",
 		"icons:build": "node scripts/build-icons.mjs",
 		"typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.test.json --noEmit",
