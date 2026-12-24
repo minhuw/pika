@@ -11,16 +11,17 @@ import { SessionViewContext, type SessionViewContextValue } from "../../src/sess
  * unloaded lazy page or the lazy `AuthGate` workspace runtime on `/workspace` or `/settings`) until the page
  * shows its first content. The first render in each test file evaluates the route's chunk and any views it loads
  * on demand (Trajectory, Overview, AgentTree, WorkspaceRuntime) in a fresh worker, then lays it out in jsdom.
- * Run alone this took 0.4-1.6 s; under full-suite parallel load it can take several seconds past the default 1 s
- * Testing Library timeout. Use it on that first wait only; later waits in the test keep the default.
+ * Run alone this took 0.4-1.6 s; under full-suite parallel load on GitHub Actions runners, cold-loading the
+ * Workspace graph can exceed 10 s. Use it on that first wait only; later waits in the test keep the default.
  */
-export const firstRender = { timeout: 10_000 };
+export const firstRender = { timeout: 20_000 };
 
 /**
  * The test timeout for tests that scroll through a 5,000-entry session, page by page. Run alone they take 0.5-0.7 s;
- * in the full suite at load 76-117 on a 10-core Mac they took 2.3-5.1 s, past the default 5 s.
+ * in the full suite at load 76-117 on a 10-core Mac they took 2.3-5.1 s, and under heavy CI contention they sit above
+ * the default 30 s test timeout.
  */
-export const largeSessionTest = 15_000;
+export const largeSessionTest = 45_000;
 
 function testQueryClient() {
 	return new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });

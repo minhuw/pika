@@ -801,7 +801,8 @@ describe("R2 Dual-Review P1/P2 Regressions (Opus + Astra)", () => {
 		).toBe(202);
 		await startedFirst;
 
-		let fakeNow = Date.now() + 10_000;
+		// Anchor mocked clock safely in the future so slow CI runs never cross fakeNow and auto-fire alarms.
+		let fakeNow = Date.now() + 3_600_000;
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
 
 		// Simulate DO eviction right after Pi task persisted: clear outbox + meta_dirty = 0 so ONLY Pi open recovery keeps alarm alive!

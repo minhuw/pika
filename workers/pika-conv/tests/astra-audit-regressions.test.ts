@@ -1473,7 +1473,8 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 		});
 
 		const spinCheck = await runInDurableObject(stubSpin, async (instance: ConversationDO, state) => {
-			const now0 = 1_800_000_000_000;
+			// Anchor mocked clock safely in the future so Workerd never spontaneously fires scheduled DO alarms.
+			const now0 = Date.now() + 3_600_000;
 			instance._configureForTest({ now: () => now0 });
 
 			const almostFullBytes = MAX_OUTBOX_BYTES - 65_536; // 67_043_328 B
@@ -1529,7 +1530,7 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 		// Once archive ACK succeeds, projection_blocked_until_ack clears and entry #10 projects cleanly!
 		await configureMockEdge({ ingestBatchDefault: null });
 		const afterRecovery = await runInDurableObject(stubSpin, async (instance: ConversationDO, state) => {
-			const now1 = 1_800_000_010_000;
+			const now1 = spinCheck.now0 + 10_000;
 			instance._configureForTest({ now: () => now1 });
 			// Align watermark next_byte_offset to exact dummy line end so mock 200 OK ACKs it cleanly
 			const dummyWire = (
@@ -1713,7 +1714,9 @@ describe("RFC-010 Astra Audit P0 / P1 / P2 Regressions (§5.2 Matrix)", () => {
 		await initConv(uid, convId, { nonce });
 		const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
 
-		let mockNow = 1_700_000_000_000;
+		// Anchor mocked clock safely in the future so Workerd never spontaneously fires past-due DO alarms
+		// while the test inspects state.storage.getAlarm() and drives runDurableObjectAlarm() deterministically.
+		let mockNow = Date.now() + 3_600_000;
 		await runInDurableObject(stub, async (instance: ConversationDO) => {
 			instance._configureForTest({ now: () => mockNow });
 		});

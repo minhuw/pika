@@ -147,7 +147,7 @@ export default defineConfig(({ mode }) => ({
 		devPreview(mode),
 		react(),
 		babel({ presets: [reactCompilerPreset()] }),
-		tailwindcss(),
+		...(mode === "test" ? [] : [tailwindcss()]),
 	],
 	worker: {
 		format: "es",
@@ -185,6 +185,6 @@ export default defineConfig(({ mode }) => ({
 		setupFiles: ["tests/setup.ts"],
 		include: ["tests/**/*.test.{ts,tsx}"],
 		css: false,
-		testTimeout: 15_000,
+		testTimeout: 30_000,
 	},
 }));

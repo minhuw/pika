@@ -153,13 +153,13 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 		expect(q("[data-workspace-subview='active']")).not.toBeNull();
 
 		fireEvent.click(q("[data-rail-domain='chatrooms']")!);
-		await waitLoc("/workspace/chatrooms");
+		await waitLoc("/workspace/chatrooms", firstRender);
 		const chatroomsBar = q("[data-workspace-bar]")!;
 		expect([Boolean(q("[data-workspace-subview='chatrooms']")), chatroomsBar.getAttribute("data-shell-titlebar"), chatroomsBar.closest(".ws-inset-sheet")]).toEqual([true, "true", null]);
 		expect(chatroomsBar.className).toContain("pl-7");
 
 		pressDeckToggle();
-		await waitLoc("/sessions");
+		await waitLoc("/sessions", firstRender);
 		const signBand = q("[data-sign-band]")!;
 		expect(signBand.className).toContain("pl-[84px]");
 		expect(signBand.hasAttribute("data-electron-drag")).toBe(true);
@@ -182,11 +182,11 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 	it("toggles via native menu events (onNavigate & onToggleWorkspace)", async () => {
 		const { bridge, emitNavigate, emitToggle } = makeBridge(PAIRED);
 		mountDesktop(bridge, PAIRED, "/workspace");
-		await waitLoc("/workspace");
+		await waitLoc("/workspace", firstRender);
 		act(() => emitToggle());
-		await waitLoc("/sessions");
+		await waitLoc("/sessions", firstRender);
 		act(() => emitNavigate("/statistics"));
-		await waitLoc("/statistics");
+		await waitLoc("/statistics", firstRender);
 	});
 
 	it("syncs pika-api-base meta on runtime pairing and clears it on sign-out under app://pika", async () => {
@@ -227,16 +227,16 @@ describe("window.electronAPI desktop integration & Dashboard ⇄ Deck workspace"
 			relayEvents: [{ id: "ev-room", at: new Date().toISOString(), from: { kind: "web" }, to: { sessionId: "#general", title: "#general" }, room: "general", text: "Hello room", urgent: false, hops: 0, status: "delivered" }],
 		});
 		const docsView = mountDesktop(bridge, PAIRED, "/docs", server.fetch);
-		await waitLoc("/docs");
+		await waitLoc("/docs", firstRender);
 		pressDeckToggle();
 		expect(loc()).toBe("/docs");
 		docsView.unmount();
 
 		delete (window as { electronAPI?: PikaDesktopBridge }).electronAPI;
 		const pubView = renderWithApi(<><AppRoutes /><LocationProbe /><Link to="/public">Go Public</Link></>, fakeFetch(), "/");
-		await waitEl("[data-workspace-toggle]");
+		await waitEl("[data-workspace-toggle]", firstRender);
 		fireEvent.click(screen.getByRole("link", { name: "Go Public" }));
-		await waitLoc("/public");
+		await waitLoc("/public", firstRender);
 		expect(q("[data-workspace-toggle]")).toBeNull();
 		pressDeckToggle();
 		expect(loc()).toBe("/public");

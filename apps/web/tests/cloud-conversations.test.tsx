@@ -547,9 +547,9 @@ describe("Stage 4 client-sized image downscaler", () => {
 // 4. Zero-node Workspace gating, Sidebar, and CloudConversationCanvas UX
 
 describe("Zero-node Workspace & Cloud Conversations UI", () => {
-	it("shows Workspace nav link and opens Cloud Conversations directly when cloud_conversations is enabled without nodes", async () => {
+	function createZeroNodeCloudFetch(): typeof fetch {
 		const fake = createFakeServer({ features: ["cloud_conversations"] });
-		const wrappedFetch: typeof fetch = async (input, init) => {
+		return async (input, init) => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (url.includes("/api/v1/health") || url.endsWith("/api/health")) {
 				return jsonResponse(200, {
@@ -576,12 +576,16 @@ describe("Zero-node Workspace & Cloud Conversations UI", () => {
 			}
 			return fake.fetch(input, init);
 		};
-		renderApp("/", wrappedFetch);
+	}
+
+	it("shows Workspace nav link when cloud_conversations is enabled without nodes", async () => {
+		renderApp("/", createZeroNodeCloudFetch());
 		const link = await screen.findByRole("link", { name: "Workspace" }, firstRender);
 		expect(link.getAttribute("href")).toBe("/workspace");
+	});
 
-		cleanup();
-		renderApp("/workspace", wrappedFetch);
+	it("opens Cloud Conversations directly on /workspace when cloud_conversations is enabled without nodes", async () => {
+		renderApp("/workspace", createZeroNodeCloudFetch());
 		await waitFor(() => expect(document.querySelector("[data-cloud-conversation-canvas]")).not.toBeNull(), firstRender);
 		expect(screen.queryByText("Nodes are off on this server")).toBeNull();
 		await screen.findByText("Zero-Node Thread", {}, firstRender);
