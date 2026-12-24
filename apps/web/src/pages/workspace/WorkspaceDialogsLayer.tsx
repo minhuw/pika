@@ -301,6 +301,7 @@ export function WorkspaceDialogsLayer(props: WorkspaceDialogsLayerProps) {
 			{spawningAgent && (
 				<AgentSpawnDialog
 					key={`${spawningAgent.node}:${spawningAgent.place}`}
+					nodeId={spawningAgent.node}
 					{...folderPickerProps(spawningAgent.node, "Choose working directory on")}
 					defaultCwd={placePath(spawningAgent.place) ?? homeOf(spawningAgent.node)}
 					providers={modelCatalogs.get(spawningAgent.node) ?? EMPTY_MODEL_PROVIDERS}

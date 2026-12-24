@@ -50,8 +50,9 @@ pub(crate) mod wasm {
         CloudConvSealRpcReq, CloudConvSealRpcResp, CloudConvSyncPurgeDoneRpcReq,
         CloudConvSyncPurgeDoneRpcResp, CloudCronBackend, CloudCronListPage, CloudDoRpcResult,
         CloudMaintBeginRpcReq, CloudMaintCommitRpcReq, CloudMemoryReadRpcReq,
-        CloudModelSourcesResp, CloudStage1CapabilityResp, MAX_CLOUD_MODEL_PROBE_CONCURRENCY,
-        ReconcileAlarmResp, SealReconcileProbeOutcome, build_cloud_models_response,
+        CloudMagpieCredsResp, CloudModelSourcesResp, CloudStage1CapabilityResp,
+        MAX_CLOUD_MODEL_PROBE_CONCURRENCY, ReconcileAlarmResp, SealReconcileProbeOutcome,
+        build_cloud_magpie_quota_response, build_cloud_models_response,
         check_config_sync_upstream_result, classify_conv_status_for_seal_reconcile,
         delete_cloud_active_tenant_marker_guarded, is_cloud_purge_confirmed,
         list_cloud_tenants_page, merge_cloud_conv_status, normalize_direct_provider_models_list,
@@ -85,7 +86,9 @@ pub(crate) mod wasm {
     pub const MAX_CLOUD_CONTROL_BODY_BYTES: usize = 64 * 1024;
     /// Maximum response size for `GET /api/v1/cloud/models` upstream Magpie fetch (`2 MiB`).
     pub const MAX_CLOUD_MODELS_RESP_BYTES: usize = 2 * 1024 * 1024;
-    /// Timeout for `GET /api/v1/cloud/models` upstream Magpie fetch (`15 s`).
+    /// Maximum response size for `GET /api/v1/cloud/quota` upstream Magpie fetch (`1 MiB`).
+    pub const MAX_CLOUD_QUOTA_RESP_BYTES: usize = 1024 * 1024;
+    /// Timeout for `GET /api/v1/cloud/models` & `GET /api/v1/cloud/quota` upstream Magpie fetches (`15 s`).
     pub const CLOUD_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
     /// Timeout per `PIKA_CONV` call inside `CloudMaintenance` (`10 s`).
     pub const CLOUD_MAINT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -753,6 +756,163 @@ pub(crate) mod wasm {
     }
 
     // ========================================================================
+    // GET /api/v1/cloud/quota (EdgeWorker Direct Magpie Quota Fetch)
+    // ========================================================================
+
+    async fn fetch_magpie_endpoint_json(
+        url: &str,
+        api_key: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> std::result::Result<Value, ApiError> {
+        let headers = Headers::new();
+        let _ = headers.set("authorization", &format!("Bearer {api_key}"));
+        let _ = headers.set("accept", "application/json");
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get)
+            .with_headers(headers)
+            .with_redirect(RequestRedirect::Manual);
+        let up_req = Request::new_with_init(url, &init)
+            .map_err(|e| ApiError::new(502, "upstream_fetch_failed").with_message(e.to_string()))?;
+
+        let fetch_and_read = async {
+            let mut up_resp = Fetch::Request(up_req).send().await.map_err(|e| {
+                ApiError::new(502, "upstream_fetch_failed").with_message(e.to_string())
+            })?;
+            let status = up_resp.status_code();
+            if (300..400).contains(&status) {
+                return Err(ApiError::new(502, "upstream_redirect_rejected")
+                    .with_message("upstream Magpie endpoint attempted a redirect"));
+            }
+            let body = read_response_bounded(&mut up_resp, max_bytes)
+                .await
+                .map_err(|e| {
+                    let code = if e.to_string().contains("exceeded")
+                        || e.to_string().contains("413")
+                    {
+                        "upstream_response_too_large"
+                    } else {
+                        "upstream_read_failed"
+                    };
+                    ApiError::new(502, code).with_message(e.to_string())
+                })?;
+            if !(200..300).contains(&status) {
+                return Err(ApiError::new(502, "upstream_error")
+                    .with_message(format!("upstream Magpie returned HTTP {status}")));
+            }
+            serde_json::from_slice::<Value>(&body)
+                .map_err(|_| ApiError::new(502, "upstream_invalid_json"))
+        };
+
+        match select(pin!(fetch_and_read), pin!(Delay::from(timeout))).await {
+            Either::Left((res, _)) => res,
+            Either::Right((_, _)) => Err(ApiError::new(504, "upstream_timeout")
+                .with_message("Magpie quota request timed out")),
+        }
+    }
+
+    pub(crate) async fn handle_edge_cloud_quota(
+        is_head: bool,
+        stub: &Stub,
+        uid: &str,
+        req_id: &str,
+    ) -> Result<Response> {
+        let creds: CloudMagpieCredsResp = match call_do_cloud_rpc(
+            stub,
+            uid,
+            req_id,
+            "/__internal/cloud-magpie-creds",
+            &json!({}),
+            64 * 1024,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(api) => return api_err_resp(api, req_id),
+        };
+
+        let origin = match validate_cloud_https_origin(&creds.base_url) {
+            Ok(o) => o,
+            Err(msg) => {
+                return api_err_resp(
+                    ApiError::new(400, "invalid_magpie_cloud_origin").with_message(msg),
+                    req_id,
+                );
+            }
+        };
+        let base = origin.trim_end_matches('/');
+        let quotas_url = format!("{base}/v1/magpie/quotas");
+        let models_url = format!("{base}/v1/models");
+
+        // Fetch `/v1/magpie/quotas` (required) and `/v1/models` (best-effort for route/alias mapping) in parallel.
+        let (quotas_res, models_res) = futures_util::future::join(
+            fetch_magpie_endpoint_json(
+                &quotas_url,
+                &creds.api_key,
+                MAX_CLOUD_QUOTA_RESP_BYTES,
+                CLOUD_MODELS_TIMEOUT,
+            ),
+            fetch_magpie_endpoint_json(
+                &models_url,
+                &creds.api_key,
+                MAX_CLOUD_MODELS_RESP_BYTES,
+                CLOUD_MODELS_TIMEOUT,
+            ),
+        )
+        .await;
+
+        let quotas_val = match quotas_res {
+            Ok(v) => v,
+            Err(api) => return api_err_resp(api, req_id),
+        };
+        let models_val = models_res.ok();
+
+        let has_pins = quotas_val
+            .get("data")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|c| c.get("pin").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+            });
+        let accounts_val = if has_pins {
+            let accounts_url = format!("{base}/v1/magpie/accounts?models=1");
+            fetch_magpie_endpoint_json(
+                &accounts_url,
+                &creds.api_key,
+                MAX_CLOUD_QUOTA_RESP_BYTES,
+                Duration::from_secs(10),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+
+        let report = match build_cloud_magpie_quota_response(
+            &quotas_val,
+            accounts_val.as_ref(),
+            models_val.as_ref(),
+            WasmClock.now_ms(),
+        ) {
+            Ok(r) => r,
+            Err(api) => return api_err_resp(api, req_id),
+        };
+
+        if is_head {
+            return streamed_response(
+                200,
+                vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("cache-control".to_owned(), "no-store".to_owned()),
+                    (HEADER_REQ_ID.to_owned(), req_id.to_owned()),
+                ],
+                Vec::new(),
+            );
+        }
+        json_resp(200, req_id, Vec::new(), &report)
+    }
+
+    // ========================================================================
     // Public Cloud Routes Orchestration (`/api/v1/cloud/*`)
     // ========================================================================
 
@@ -774,6 +934,9 @@ pub(crate) mod wasm {
         match matched.id {
             RouteId::OwnerCloudModels => {
                 handle_edge_cloud_models(is_head, env, stub, uid, req_id).await
+            }
+            RouteId::OwnerCloudQuota => {
+                handle_edge_cloud_quota(is_head, stub, uid, req_id).await
             }
             RouteId::OwnerCloudFreeze if method_str == "GET" => {
                 let status: CloudFreezeStatus = match call_do_cloud_rpc(

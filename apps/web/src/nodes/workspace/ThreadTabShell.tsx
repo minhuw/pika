@@ -419,6 +419,7 @@ export function ThreadTabShell(props: ThreadTabShellProps) {
 								composerRef={composerRef}
 								onMentionTriggerChange={isDraft ? draftController.setMentionRequested : undefined}
 								onDraftActivity={isDraft && rollbackNudge ? clearRollbackNudge : undefined}
+								nodeId={node}
 								providers={providers}
 								provider={isDraft ? draftController.provider : agent?.provider}
 								modelId={isDraft ? draftController.modelId : agent?.model}

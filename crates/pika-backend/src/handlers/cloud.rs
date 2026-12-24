@@ -49,6 +49,7 @@ pub fn check_cloud_owner_feature_gate(
         | RouteId::OwnerSettingsCloudProviders
         | RouteId::OwnerSettingsCloudMcp
         | RouteId::OwnerCloudModels
+        | RouteId::OwnerCloudQuota
         | RouteId::OwnerCloudConversationArchiveRepair => {
             if !worker_cfg.cloud_conv_enabled {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));

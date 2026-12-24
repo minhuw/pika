@@ -26,6 +26,8 @@ import {
 	type ClipboardEvent,
 	type DragEvent,
 	type KeyboardEvent as ReactKeyboardEvent,
+	type MouseEvent as ReactMouseEvent,
+	useCallback,
 	useEffect,
 	useMemo,
 	useRef,
@@ -61,8 +63,16 @@ import { classifyImageContent } from "../lib/safe-image";
 import type { CloudCapability } from "../lib/types";
 import { BAR_BUTTON } from "../nodes/chrome/Chrome";
 import { tip } from "../nodes/chrome/Tooltips";
+import type { MagpieQuotaReport } from "../nodes/contract";
 import { actionShortcut } from "../nodes/keys";
-import { ComposerAlertBanner } from "../nodes/workspace/ComposerDock";
+import {
+	ComposerAlertBanner,
+	HUD_CLICK_AFTER_HOVER_GUARD_MS,
+	HUD_HOVER_OPEN_DELAY_MS,
+	HUD_POPOVER_LEAVE_CLOSE_DELAY_MS,
+	HUD_SIDE_LEAVE_CLOSE_DELAY_MS,
+	HUD_UPWARD_TRAVEL_GRACE_MS,
+} from "../nodes/workspace/ComposerDock";
 import { ComposerLanguagePicker } from "../nodes/workspace/ComposerLanguagePicker";
 import { inferMaker, MakerLogo, ServiceTierIcon } from "../nodes/workspace/hud/modelIcons";
 import { SERVICE_TIERS, TIER_META } from "../nodes/workspace/hud/types";
@@ -70,7 +80,7 @@ import { cleanModelLabel, ModelPickerPopover } from "../nodes/workspace/ModelPic
 import { findModelMetadata, type HarnessModelProvider, isThinkingLevel, loadModelPreferences } from "../nodes/workspace/modelPreferences";
 import { WorkingRing } from "../nodes/workspace/status";
 import { ThinkingEffortPicker } from "../nodes/workspace/ThinkingEffortPicker";
-import { useDraftLanguage } from "../nodes/workspace/threadCanvasHooks";
+import { useDraftLanguage, useHoverTimers } from "../nodes/workspace/threadCanvasHooks";
 import { CloudDeleteConfirmDialog } from "./CloudDeleteConfirmDialog";
 import { CloudStatusDot, cloudStatusLabel } from "./CloudStatusDot";
 import {
@@ -481,6 +491,11 @@ export function CloudConversationCanvas({
 	const [processingByKey, setProcessingByKey] = useState<Record<string, number>>({});
 	const [dragActive, setDragActive] = useState(false);
 	const [modelPickerOpen, setModelPickerOpen] = useState(false);
+	const [modelOpenedByHover, setModelOpenedByHover] = useState(false);
+	const [modelTriggerEl, setModelTriggerEl] = useState<HTMLDivElement | null>(null);
+	const [cloudQuota, setCloudQuota] = useState<MagpieQuotaReport | undefined>(undefined);
+	const openedByHoverAtRef = useRef(0);
+	const modelHover = useHoverTimers();
 	const [renaming, setRenaming] = useState(false);
 	const [renameDraft, setRenameDraft] = useState("");
 	const [confirmDelete, setConfirmDelete] = useState(false);
@@ -559,6 +574,67 @@ export function CloudConversationCanvas({
 	const textareaRef = useRef<HTMLTextAreaElement>(null);
 	const scrollRef = useRef<HTMLDivElement>(null);
 
+	const openModelPicker = useCallback(
+		(byHover: boolean) => {
+			modelHover.cancelClose();
+			modelHover.cancelOpen();
+			setModelOpenedByHover(byHover);
+			openedByHoverAtRef.current = byHover ? performance.now() : 0;
+			setModelPickerOpen(true);
+		},
+		[modelHover],
+	);
+
+	const closeModelPicker = useCallback(() => {
+		modelHover.cancelClose();
+		modelHover.cancelOpen();
+		openedByHoverAtRef.current = 0;
+		setModelOpenedByHover(false);
+		setModelPickerOpen(false);
+	}, [modelHover]);
+
+	const scheduleModelClose = useCallback(
+		(delayMs: number) => modelHover.scheduleClose(delayMs, closeModelPicker),
+		[closeModelPicker, modelHover],
+	);
+
+	const handleModelTriggerClick = useCallback(() => {
+		if (isReadOnly) return;
+		if (modelPickerOpen) {
+			if (modelOpenedByHover && performance.now() - openedByHoverAtRef.current < HUD_CLICK_AFTER_HOVER_GUARD_MS) {
+				setModelOpenedByHover(false);
+				openedByHoverAtRef.current = 0;
+				return;
+			}
+			closeModelPicker();
+			return;
+		}
+		openModelPicker(false);
+	}, [closeModelPicker, isReadOnly, modelOpenedByHover, modelPickerOpen, openModelPicker]);
+
+	const hasConfiguredCloudMagpie = useMemo(
+		() => providers.some((p) => p.providerId === "magpie" && p.configured),
+		[providers],
+	);
+
+	useEffect(() => {
+		if (!hasConfiguredCloudMagpie) {
+			setCloudQuota(undefined);
+			return;
+		}
+		if (!modelPickerOpen || !ctrl.fetchQuota) return;
+		const controller = new AbortController();
+		void ctrl
+			.fetchQuota(controller.signal)
+			.then((report) => {
+				if (!controller.signal.aborted && report) setCloudQuota(report);
+			})
+			.catch(() => {
+				// Degrade silently when Cloud quota is unavailable or N-1 server lacks `/api/v1/cloud/quota`.
+			});
+		return () => controller.abort();
+	}, [ctrl.fetchQuota, hasConfiguredCloudMagpie, modelPickerOpen]);
+
 	// Validate draft model against live `/api/v1/cloud/models`; fall back cleanly to first available Cloud model.
 	useEffect(() => {
 		setDraftModel((prev) => {
@@ -593,13 +669,13 @@ export function CloudConversationCanvas({
 			bumpAttachmentGen(prevComposerKeyRef.current);
 			prevComposerKeyRef.current = activeComposerKey;
 			setDragActive(false);
-			setModelPickerOpen(false);
+			closeModelPicker();
 			setRenaming(false);
 			setConfirmDelete(false);
 			setConfirmSeal(false);
 			setConfirmExternalTool(null);
 		}
-	}, [activeComposerKey]);
+	}, [activeComposerKey, closeModelPicker]);
 
 	// Keep transcript scrolled near bottom as new messages/stream arrive.
 	const transcriptScrollSignal = `${ctrl.messages.length}:${ctrl.streaming.text.length}:${ctrl.streaming.thinking.length}`;
@@ -1250,11 +1326,37 @@ export function CloudConversationCanvas({
 									? "Select an existing conversation in the sidebar to inspect transcripts or export NDJSON."
 									: "Cloud-hosted chat that works anywhere — no local node needed. Pick a model and toggle Memory, Web, or MCP tools below."}
 							</p>
-							{!isDrainMode && !ctrl.loadingModels && providers.length === 0 && onOpenCloudSettings && (
-								<Button type="button" variant="outline" className="mt-4" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
-									<Settings size={13} {...ICON} />
-									<span>Configure Magpie Gateway</span>
-								</Button>
+							{!isDrainMode && !ctrl.loadingModels && providers.length === 0 && (
+								<div className="mt-4 flex flex-col items-center gap-2.5">
+									{ctrl.modelsError && ctrl.modelsErrorCode !== "magpie_cloud_unconfigured" && (
+										<p
+											role="alert"
+											data-cloud-models-error=""
+											className="max-w-[460px] rounded-[8px] border border-yellow/30 bg-yellow-soft px-3 py-2 text-[12px] leading-snug text-yellow"
+										>
+											Could not load cloud models: {ctrl.modelsError}
+										</p>
+									)}
+									<div className="flex flex-wrap items-center justify-center gap-2">
+										{ctrl.modelsError && (
+											<Button
+												type="button"
+												variant="outline"
+												onClick={() => void ctrl.refreshModels()}
+												data-cloud-retry-models=""
+											>
+												<RefreshCw size={13} {...ICON} />
+												<span>Retry loading models</span>
+											</Button>
+										)}
+										{onOpenCloudSettings && (
+											<Button type="button" variant="outline" onClick={onOpenCloudSettings} data-cloud-configure-magpie="">
+												<Settings size={13} {...ICON} />
+												<span>Configure Magpie Gateway</span>
+											</Button>
+										)}
+									</div>
+								</div>
 							)}
 						</div>
 					) : detailFailed ? (
@@ -1567,14 +1669,33 @@ export function CloudConversationCanvas({
 										)}
 
 										{/* Model Picker */}
-										<div className="relative">
+										<div
+											ref={setModelTriggerEl}
+											onMouseEnter={() => {
+												modelHover.cancelClose();
+												if (!isReadOnly && !modelPickerOpen) {
+													modelHover.scheduleOpen(HUD_HOVER_OPEN_DELAY_MS, () => openModelPicker(true));
+												}
+											}}
+											onMouseLeave={(e: ReactMouseEvent<HTMLDivElement>) => {
+												modelHover.cancelOpen();
+												if (!modelPickerOpen) return;
+												const movingUp = e.clientY <= e.currentTarget.getBoundingClientRect().top + 4;
+												scheduleModelClose(movingUp ? HUD_UPWARD_TRAVEL_GRACE_MS : HUD_SIDE_LEAVE_CLOSE_DELAY_MS);
+											}}
+											className="relative inline-flex items-center"
+										>
 											<button
 												type="button"
-												onClick={() => setModelPickerOpen((open) => !open)}
+												onClick={handleModelTriggerClick}
+												aria-haspopup="dialog"
 												aria-expanded={modelPickerOpen}
 												aria-label="Select cloud model"
 												data-cloud-model-trigger=""
-												className="inline-flex h-[28px] max-w-[200px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-hover"
+												className={cx(
+													"inline-flex h-[28px] max-w-[220px] items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-ink transition-colors duration-[120ms] hover:bg-hover",
+													modelPickerOpen && "bg-hover",
+												)}
 											>
 												<MakerLogo maker={activeMaker} size={13} />
 												<span className="truncate">{activeCleanModel.title}</span>
@@ -1587,8 +1708,16 @@ export function CloudConversationCanvas({
 												thinking={activeThinking}
 												{...(supportsServiceTier ? { serviceTier: activeServiceTier, onChangeServiceTier: handleServiceTierChange } : {})}
 												open={modelPickerOpen}
-												onOpenChange={setModelPickerOpen}
+												onOpenChange={(next) => (next ? openModelPicker(false) : closeModelPicker())}
 												renderTrigger={false}
+												anchor={modelTriggerEl}
+												openedByHover={modelOpenedByHover}
+												onPopoverMouseEnter={() => modelHover.cancelClose()}
+												onPopoverMouseLeave={() => scheduleModelClose(HUD_POPOVER_LEAVE_CLOSE_DELAY_MS)}
+												{...(cloudQuota ? { magpieQuota: cloudQuota } : {})}
+												{...(ctrl.modelsError ? { modelsError: ctrl.modelsError, onRetryModels: () => void ctrl.refreshModels() } : {})}
+												side="top"
+												align="start"
 												onSelect={handleSelectModel}
 												canManageProviders={Boolean(onOpenCloudSettings)}
 												{...(onOpenCloudSettings ? { onConnectProvider: () => onOpenCloudSettings() } : {})}

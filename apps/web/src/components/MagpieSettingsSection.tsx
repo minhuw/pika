@@ -2,7 +2,7 @@ import { useForm, useSelector } from "@tanstack/react-form";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as v from "valibot";
-import { CLOUD_MODELS_KEY } from "../cloud/useCloudConversations";
+import { CLOUD_MODELS_KEY, CLOUD_QUOTA_KEY } from "../cloud/useCloudConversations";
 import { type MagpieSettingsResponse, type PutMagpieSettingsRequest, useApi } from "../lib/api";
 import { validateCloudHttpsOrigin } from "../lib/cloud";
 import { invalidateHealthCache } from "../lib/relay";
@@ -229,6 +229,7 @@ export function MagpieSettingsSection({
 			}
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MAGPIE_SETTINGS_KEY });
 			schedulePostSyncRefresh();
 		},
@@ -253,6 +254,7 @@ export function MagpieSettingsSection({
 			}
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MAGPIE_SETTINGS_KEY });
 			schedulePostSyncRefresh();
 		},

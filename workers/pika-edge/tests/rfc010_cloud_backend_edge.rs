@@ -27,7 +27,8 @@ use pika_backend::split_rpc::{
     CloudConvSyncPurgeDoneRpcReq, CloudCronBackend, CloudCronListPage, CloudMaintBeginRpcReq,
     CloudMaintCommitRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, CommitBatchRpc,
     CommitBatchRpcResp, IngestHeadsReq, JobBeginRpcResp, JobCommitRpcReq, ReconcileAlarmResp,
-    available_input_context_window, build_cloud_models_response, check_config_sync_upstream_result,
+    available_input_context_window, build_cloud_magpie_quota_response, build_cloud_models_response,
+    check_config_sync_upstream_result,
     cloud_active_tenant_key, delete_cloud_active_tenant_marker_guarded, do_cloud_conv_activate,
     do_cloud_conv_config, do_cloud_conv_create, do_cloud_conv_delete, do_cloud_conv_get,
     do_cloud_conv_list, do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
@@ -5499,4 +5500,126 @@ fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
     assert!(unconf_magpie["magpieCloud"].is_null());
     assert_eq!(unconf_magpie["directProviders"], json!([]));
     assert_eq!(unconf_magpie["remoteMcpServers"], json!([]));
+}
+
+#[test]
+fn cloud_magpie_quota_route_and_sanitized_builder() {
+    let RouteMatch::Matched(matched) = match_route("/api/v1/cloud/quota") else {
+        panic!("expected /api/v1/cloud/quota to match");
+    };
+    assert_eq!(matched.id, RouteId::OwnerCloudQuota);
+    assert!(matched.id.allows_method("GET"));
+    assert!(matched.id.allows_method("HEAD"));
+    assert!(!matched.id.allows_method("POST"));
+    assert!(matched.id.is_cloud_owner_route());
+    assert!(matched.id.is_api_v1());
+
+    let now_ms = 1_798_100_000_000_i64;
+    let future_reset = "2026-12-28T00:00:00Z";
+    let past_reset = "2025-01-01T00:00:00Z";
+    let quotas = json!({
+        "object": "list",
+        "data": [
+            {
+                "provider": "codex",
+                "kind": "subscription",
+                "pin": "codex/secret-acct-1",
+                "user": "owner@example.com",
+                "readAt": "2026-12-24T08:00:00Z",
+                "windows": [
+                    { "name": "weekly", "remaining": 56, "resetsAt": future_reset },
+                    { "name": "5h", "remaining": 90, "resetsAt": past_reset }
+                ]
+            },
+            {
+                "provider": "token-zhang-s-gateway/claude",
+                "kind": "subscription",
+                "readAt": "2026-12-24T07:30:00Z",
+                "windows": [{ "name": "weekly", "remaining": 100, "resetsAt": future_reset }]
+            },
+            {
+                "provider": "token-zhang-s-gateway/claude",
+                "kind": "subscription",
+                "readAt": "2026-12-24T07:30:00Z",
+                "windows": [{ "name": "weekly", "remaining": 20, "resetsAt": future_reset }]
+            },
+            {
+                "provider": "token-zhang-s-gateway/claude",
+                "kind": "subscription",
+                "stale": true,
+                "windows": [{ "name": "weekly", "remaining": 10 }]
+            }
+        ]
+    });
+    let accounts = json!({
+        "object": "list",
+        "data": [
+            {
+                "provider": "codex",
+                "pin": "codex/secret-acct-1",
+                "kind": "account",
+                "on": true,
+                "email": "owner@example.com",
+                "models": ["gpt-6.3-astra", "gpt-6.2-sol"]
+            }
+        ]
+    });
+    let models = json!({
+        "object": "list",
+        "data": [
+            { "id": "auto/gpt-6.2-sol", "owned_by": "codex" },
+            { "id": "codex/gpt-6.3-astra", "owned_by": "codex" },
+            { "id": "codex/gpt-6.2-sol", "owned_by": "codex" },
+            { "id": "gpt-6.3-astra", "owned_by": "codex" },
+            { "id": "gpt-6.2-sol", "owned_by": "codex" },
+            { "id": "token-zhang-s-gateway/claude/claude-opus-5-6", "owned_by": "token-zhang-s-gateway" }
+        ]
+    });
+
+    let report = build_cloud_magpie_quota_response(&quotas, Some(&accounts), Some(&models), now_ms)
+        .expect("valid quota report");
+    let raw_json = report.to_string();
+    assert!(!raw_json.contains("secret-acct-1"));
+    assert!(!raw_json.contains("owner@example.com"));
+    assert_eq!(report["fetchedAt"], now_ms);
+
+    let groups = report["groups"].as_array().unwrap();
+    let codex = groups.iter().find(|g| g["provider"] == "codex").unwrap();
+    assert_eq!(codex["shared"], true);
+    assert!(codex.get("uncertain").is_none());
+    let codex_ids: Vec<&str> = codex["catalogModelIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    // Concrete routes + non-auto bare alias map cleanly; auto-claimed bare/auto IDs stay excluded.
+    assert!(codex_ids.contains(&"codex/gpt-6.3-astra"));
+    assert!(codex_ids.contains(&"gpt-6.3-astra"));
+    assert!(codex_ids.contains(&"codex/gpt-6.2-sol"));
+    assert!(!codex_ids.contains(&"auto/gpt-6.2-sol"));
+    assert!(!codex_ids.contains(&"gpt-6.2-sol"));
+    // Expired past window dropped cleanly; only future weekly window remains.
+    assert_eq!(codex["cards"][0]["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(codex["cards"][0]["windows"][0]["remaining"], 56.0);
+
+    let claude = groups
+        .iter()
+        .find(|g| g["provider"] == "token-zhang-s-gateway/claude")
+        .unwrap();
+    assert_eq!(claude["uncertain"], true);
+    assert_eq!(claude["cards"].as_array().unwrap().len(), 3);
+    assert!(claude["cards"][2]["windows"].as_array().unwrap().is_empty());
+    let claude_ids: Vec<&str> = claude["catalogModelIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(claude_ids.contains(&"token-zhang-s-gateway/claude/claude-opus-5-6"));
+
+    // Rejects malformed upstream quota payload with 502.
+    let bad = build_cloud_magpie_quota_response(&json!({ "error": "nope" }), None, None, now_ms)
+        .unwrap_err();
+    assert_eq!(bad.status, 502);
 }

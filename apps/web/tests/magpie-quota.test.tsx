@@ -246,6 +246,54 @@ describe("Magpie quota helpers & tolerant reader", () => {
 
 		expect(resolveModelQuota(SAMPLE_REPORT, "auto/claude-sonnet-5-5", SAMPLE_NOW)).toBeUndefined();
 	});
+
+	it("uses min within each card and max across multiple subscription cards in the same provider pool", () => {
+		const multiCardReport: MagpieQuotaReport = {
+			fetchedAt: SAMPLE_NOW,
+			groups: [
+				{
+					provider: "token-zhang-s-gateway/claude",
+					models: ["claude-opus-5-6"],
+					catalogModelIds: ["token-zhang-s-gateway/claude/claude-opus-5-6", "claude-opus-5-6"],
+					uncertain: true,
+					note: "Provider-level only. Model applicability unknown.",
+					cards: [
+						{
+							label: "Subscription 1 (read 2026-12-24T07:30:11Z)",
+							windows: [
+								{ label: "5 hours", remaining: 100, resetsAt: SAMPLE_NOW + 3_600_000 },
+								{ label: "Weekly", remaining: 78, resetsAt: SAMPLE_NOW + 86_400_000 },
+							],
+						},
+						{
+							label: "Subscription 2 (read 2026-12-24T07:30:11Z)",
+							windows: [
+								{ label: "5 hours", remaining: 64, resetsAt: SAMPLE_NOW + 3_600_000 },
+								{ label: "Weekly", remaining: 20, resetsAt: SAMPLE_NOW + 86_400_000 },
+							],
+						},
+						{
+							label: "Subscription 3 (reading unavailable)",
+							windows: [],
+						},
+					],
+				},
+			],
+		};
+
+		// Card 1 binding = min(100, 78) = 78; Card 2 binding = min(64, 20) = 20; pool headroom = max(78, 20) = 78.
+		const summary = resolveModelQuota(multiCardReport, "claude-opus-5-6", SAMPLE_NOW);
+		expect(summary).toMatchObject({
+			badgeText: "~78%",
+			remaining: 78,
+			uncertain: true,
+			shared: true,
+			tone: "neutral",
+		});
+		expect(summary?.tooltip).toContain("Subscription 1 — Weekly: 78% remaining");
+		expect(summary?.tooltip).toContain("Subscription 2 — Weekly: 20% remaining");
+		expect(summary?.tooltip).not.toContain("·");
+	});
 });
 
 describe("NodesClient.fetchMagpieQuota capability gating & N-1 tolerance", () => {
@@ -366,6 +414,22 @@ describe("ModelPickerPopover Magpie quota badges", () => {
 		// Right-pane preview meta surfaces compact quota for the previewed Magpie model.
 		const metaQuota = popover.querySelector<HTMLElement>("[data-mc-quota]");
 		expect(metaQuota?.textContent).toContain("73% quota");
+	});
+
+	it("renders modelsError and Retry button inside the empty picker state", () => {
+		const onRetry = vi.fn();
+		render(
+			<ModelPickerPopover
+				providers={[]}
+				modelsError="upstream Magpie returned HTTP 502"
+				onRetryModels={onRetry}
+				onSelect={vi.fn()}
+			/>,
+		);
+		fireEvent.click(document.querySelector("[data-model-picker-trigger]")!);
+		expect(document.querySelector("[data-model-picker-error]")?.textContent).toContain("HTTP 502");
+		fireEvent.click(document.querySelector("[data-model-retry]")!);
+		expect(onRetry).toHaveBeenCalledTimes(1);
 	});
 
 	it("auto-fetches quota via capability-gated NodesClient on open and degrades silently on N-1 nodes", async () => {

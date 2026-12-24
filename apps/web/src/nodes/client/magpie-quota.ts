@@ -173,38 +173,41 @@ interface GroupBindingReading {
 	resetsAt?: number;
 }
 
-function bindingReadingForGroup(group: MagpieQuotaGroup): GroupBindingReading | undefined {
+interface CardBindingReading {
+	remaining?: number;
+	unlimited: boolean;
+	resetsAt?: number;
+}
+
+function bindingReadingForCard(card: MagpieQuotaCard): CardBindingReading | undefined {
 	let minRemaining: number | undefined;
 	let minReset: number | undefined;
 	let hasUnlimited = false;
 	let unlimitedReset: number | undefined;
 
-	for (const card of group.cards) {
-		for (const win of card.windows) {
-			if (win.unlimited || win.label.includes("Unlimited")) {
-				hasUnlimited = true;
-				if (win.resetsAt !== undefined && (unlimitedReset === undefined || win.resetsAt < unlimitedReset)) {
-					unlimitedReset = win.resetsAt;
-				}
-				continue;
+	for (const win of card.windows) {
+		if (win.unlimited || win.label.includes("Unlimited")) {
+			hasUnlimited = true;
+			if (win.resetsAt !== undefined && (unlimitedReset === undefined || win.resetsAt < unlimitedReset)) {
+				unlimitedReset = win.resetsAt;
 			}
-			if (typeof win.remaining !== "number" || !Number.isFinite(win.remaining)) continue;
-			if (
-				minRemaining === undefined ||
-				win.remaining < minRemaining ||
-				(win.remaining === minRemaining &&
-					win.resetsAt !== undefined &&
-					(minReset === undefined || win.resetsAt < minReset))
-			) {
-				minRemaining = win.remaining;
-				minReset = win.resetsAt;
-			}
+			continue;
+		}
+		if (typeof win.remaining !== "number" || !Number.isFinite(win.remaining)) continue;
+		if (
+			minRemaining === undefined ||
+			win.remaining < minRemaining ||
+			(win.remaining === minRemaining &&
+				win.resetsAt !== undefined &&
+				(minReset === undefined || win.resetsAt < minReset))
+		) {
+			minRemaining = win.remaining;
+			minReset = win.resetsAt;
 		}
 	}
 
 	if (minRemaining !== undefined) {
 		return {
-			group,
 			remaining: minRemaining,
 			unlimited: false,
 			...(minReset !== undefined ? { resetsAt: minReset } : {}),
@@ -212,7 +215,6 @@ function bindingReadingForGroup(group: MagpieQuotaGroup): GroupBindingReading | 
 	}
 	if (hasUnlimited) {
 		return {
-			group,
 			unlimited: true,
 			...(unlimitedReset !== undefined ? { resetsAt: unlimitedReset } : {}),
 		};
@@ -220,14 +222,55 @@ function bindingReadingForGroup(group: MagpieQuotaGroup): GroupBindingReading | 
 	return undefined;
 }
 
+function bindingReadingForGroup(group: MagpieQuotaGroup): GroupBindingReading | undefined {
+	// Within a single subscription/plan card, windows are AND-constrained (binding = min).
+	// Across multiple subscription/plan cards in the same provider pool, available headroom is the
+	// best card (max), matching how multiple active accounts serve the same model.
+	let best: CardBindingReading | undefined;
+	for (const card of group.cards) {
+		const candidate = bindingReadingForCard(card);
+		if (!candidate) continue;
+		if (!best) {
+			best = candidate;
+			continue;
+		}
+		if (candidate.unlimited && !best.unlimited) {
+			best = candidate;
+			continue;
+		}
+		if (
+			!best.unlimited &&
+			candidate.remaining !== undefined &&
+			(best.remaining === undefined ||
+				candidate.remaining > best.remaining ||
+				(candidate.remaining === best.remaining &&
+					candidate.resetsAt !== undefined &&
+					(best.resetsAt === undefined || candidate.resetsAt < best.resetsAt)))
+		) {
+			best = candidate;
+		}
+	}
+	if (!best) return undefined;
+	return {
+		group,
+		...(best.remaining !== undefined ? { remaining: best.remaining } : {}),
+		unlimited: best.unlimited,
+		...(best.resetsAt !== undefined ? { resetsAt: best.resetsAt } : {}),
+	};
+}
+
 function buildTooltip(groups: readonly MagpieQuotaGroup[], now: number): string {
 	const lines: string[] = [];
 	for (const group of groups) {
+		const multiCard = group.cards.length > 1;
 		for (const card of group.cards) {
+			const shortCardLabel = card.label.replace(/\s*\([^)]*\)\s*/g, "").replace(/\s*·.*$/, "").trim();
 			for (const win of card.windows) {
 				const pct = formatQuotaPercent(win.remaining, win.unlimited, false);
 				const reset = formatQuotaReset(win.resetsAt, now);
-				const parts = [`${win.label}: ${win.unlimited ? "Unlimited" : `${pct} remaining`}`];
+				const cleanLabel = win.label.replace(/\s*·\s*/g, " ");
+				const prefix = multiCard && shortCardLabel ? `${shortCardLabel} — ` : "";
+				const parts = [`${prefix}${cleanLabel}: ${win.unlimited ? "Unlimited" : `${pct} remaining`}`];
 				if (reset) parts.push(`resets ${reset}`);
 				if (win.credits) parts.push("credits may apply");
 				lines.push(parts.join(", "));
@@ -302,7 +345,7 @@ export function resolveModelQuota(
 	}
 
 	const uncertain = readings.every((r) => Boolean(r.group.uncertain));
-	const shared = readings.length > 1 || readings.some((r) => Boolean(r.group.shared));
+	const shared = readings.length > 1 || readings.some((r) => Boolean(r.group.shared) || r.group.cards.length > 1);
 	const rawBadge = formatQuotaPercent(best.remaining, best.unlimited, true);
 	const badgeText = uncertain ? `~${rawBadge}` : rawBadge;
 	const resetsLabel = formatQuotaReset(best.resetsAt, now);

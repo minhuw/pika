@@ -326,6 +326,8 @@ export interface ComposerDockProps {
 	providers?: readonly HarnessModelProvider[];
 	provider?: string;
 	modelId?: string;
+	/** Target node id for node-scoped lookups such as Magpie quota. */
+	nodeId?: string;
 	switchingModel?: boolean;
 	onSelectModel?: (provider: string, modelId: string, serviceTier?: ServiceTier, thinking?: AgentThinkingLevel) => void;
 	canManageProviders?: boolean;
@@ -398,6 +400,7 @@ export const ComposerDock = memo(function ComposerDock({
 	providers = [],
 	provider,
 	modelId,
+	nodeId,
 	switchingModel = false,
 	onSelectModel,
 	canManageProviders = false,
@@ -1027,6 +1030,7 @@ export const ComposerDock = memo(function ComposerDock({
 				providers={providers}
 				provider={provider}
 				modelId={modelId}
+				{...(nodeId ? { nodeId } : {})}
 				disabled={disabled || !onSelectModel}
 				open={modelPickerOpen}
 				onOpenChange={(next) => (next ? openModelPicker(false) : closeModelPicker())}

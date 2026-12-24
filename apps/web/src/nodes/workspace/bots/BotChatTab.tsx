@@ -270,6 +270,7 @@ export function BotChatTab({
 				</div>
 
 				<ComposerDock
+					nodeId={hostNode.info.id}
 					providers={providers}
 					provider={effectiveProvider}
 					modelId={modelId}

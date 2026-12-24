@@ -1,4 +1,6 @@
 import { type AgentRunState, type AgentThinkingLevel, normalizeAgentLanguage, type ServiceTier } from "@pika/protocol";
+import { normalizeMagpieQuotaReport } from "../nodes/client/magpie-quota";
+import type { MagpieQuotaReport } from "../nodes/contract";
 import type { HarnessModelOption, HarnessModelProvider } from "../nodes/workspace/modelPreferences";
 import { ApiError, apiErrorCode, type PikaApi } from "./api";
 import { CLOUD_NODE_ID } from "./devices";
@@ -1391,6 +1393,23 @@ export class CloudApiClient {
 	async listModels(): Promise<CloudModelsResponse> {
 		const raw = await this.requestJson<unknown>("cloud/models");
 		return normalizeModelsResponse(raw);
+	}
+
+	/**
+	 * Queries Cloud Magpie subscription quota directly from the server (`GET /api/v1/cloud/quota`).
+	 * Degrades silently to `undefined` on N-1 servers (404), unconfigured Cloud Magpie (400), or
+	 * transient upstream errors without triggering `/api/health` degradation checks (`COMPATIBILITY.md` §1.2).
+	 */
+	async getMagpieQuota(signal?: AbortSignal): Promise<MagpieQuotaReport | undefined> {
+		try {
+			const response = await this.api.fetchRaw("cloud/quota", {}, signal ? { signal } : undefined, "application/json");
+			const text = await response.text();
+			if (!text) return undefined;
+			return normalizeMagpieQuotaReport(JSON.parse(text));
+		} catch (error) {
+			if (error instanceof DOMException && error.name === "AbortError") throw error;
+			return undefined;
+		}
 	}
 
 	// --- Conversations CRUD & Lifecycle ----------------------------------------------------------------------

@@ -150,6 +150,10 @@ export interface ModelPickerPopoverProps {
 	nodeId?: string;
 	/** Optional `NodesClient` override for Magpie quota lookup (defaults to workspace runtime client). */
 	nodesClient?: NodesClient | null;
+	/** Optional error message shown when model loading failed and no providers are available. */
+	modelsError?: string;
+	/** Optional retry callback paired with `modelsError`. */
+	onRetryModels?: () => void;
 	side?: "top" | "bottom";
 	align?: "start" | "center" | "end";
 	className?: string;
@@ -351,6 +355,8 @@ export function ModelPickerPopover({
 	magpieQuota,
 	nodeId,
 	nodesClient,
+	modelsError,
+	onRetryModels,
 	side = "top",
 	align = "start",
 	className,
@@ -988,8 +994,8 @@ export function ModelPickerPopover({
 									: rowQuota.tone === "yellow"
 										? "bg-yellow-soft text-yellow"
 										: rowQuota.uncertain
-											? "text-subtle"
-											: "bg-soft text-muted",
+											? "bg-soft text-muted"
+											: "bg-green-soft text-green",
 							)}
 						>
 							{rowQuota.badgeText}
@@ -1149,23 +1155,39 @@ export function ModelPickerPopover({
 							sections.favoriteRows.length === 0 &&
 							sections.recentRows.length === 0 && (
 								<div className="mb-1.5 rounded-[8px] bg-soft px-3 py-2.5" data-model-picker-unconfigured-cta="">
-									<div className="text-[12px] font-medium text-ink">No model providers configured</div>
-									<p className="mt-0.5 text-[11px] leading-snug text-muted">
-										Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider.
+									<div className="text-[12px] font-medium text-ink">
+										{modelsError ? "Could not load models" : "No model providers configured"}
+									</div>
+									<p className="mt-0.5 text-[11px] leading-snug text-muted" data-model-picker-error={modelsError ? "" : undefined}>
+										{modelsError
+											? modelsError
+											: "Configure your Magpie gateway once in Settings to sync models across all nodes, or sign in to a direct provider."}
 									</p>
-									{canManageProviders && onConnectProvider && (
-										<button
-											type="button"
-											data-model-configure-magpie=""
-											onClick={() => {
-												closePopover(false);
-												onConnectProvider("magpie");
-											}}
-											className="mt-2 inline-flex h-[28px] items-center rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
-										>
-											Configure Magpie &amp; Models →
-										</button>
-									)}
+									<div className="mt-2 flex flex-wrap items-center gap-1.5">
+										{modelsError && onRetryModels && (
+											<button
+												type="button"
+												data-model-retry=""
+												onClick={() => onRetryModels()}
+												className="inline-flex h-[28px] items-center rounded-[6px] border border-line-strong bg-raised px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+											>
+												Retry
+											</button>
+										)}
+										{canManageProviders && onConnectProvider && (
+											<button
+												type="button"
+												data-model-configure-magpie=""
+												onClick={() => {
+													closePopover(false);
+													onConnectProvider("magpie");
+												}}
+												className="inline-flex h-[28px] items-center rounded-[6px] bg-ink px-2.5 text-[12px] font-medium text-page transition-opacity hover:opacity-90"
+											>
+												Configure Magpie &amp; Models →
+											</button>
+										)}
+									</div>
 								</div>
 							)}
 
@@ -1402,8 +1424,8 @@ export function ModelPickerPopover({
 													: previewQuota.tone === "yellow"
 														? "text-yellow"
 														: previewQuota.uncertain
-															? "text-subtle"
-															: "text-muted",
+															? "text-muted"
+															: "text-green",
 											)}
 										>
 											<span>{previewQuota.badgeText} quota</span>

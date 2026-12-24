@@ -2331,6 +2331,7 @@ export function AgentThreadView(props: AgentThreadViewProps) {
 							textareaRef={composerTextareaRef}
 							composerRef={composerRef}
 							resetKey={ctrl.agentId ?? "draft"}
+							nodeId={node}
 							providers={providers}
 							provider={isDraft ? draft?.provider : agent.provider}
 							modelId={isDraft ? draft?.modelId : agent.model}

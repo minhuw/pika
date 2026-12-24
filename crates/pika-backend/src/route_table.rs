@@ -173,6 +173,7 @@ pub enum RouteId {
     OwnerSettingsCloudMcp,
     OwnerSettingsPublishing,
     OwnerCloudModels,
+    OwnerCloudQuota,
     OwnerCloudFreeze,
     OwnerCloudConversations,
     OwnerCloudConversation,
@@ -476,6 +477,7 @@ fn build_router() -> matchit::Router<RouteId> {
             RouteId::OwnerSettingsPublishing,
         ),
         ("/api/v1/cloud/models", RouteId::OwnerCloudModels),
+        ("/api/v1/cloud/quota", RouteId::OwnerCloudQuota),
         ("/api/v1/cloud/freeze", RouteId::OwnerCloudFreeze),
         (
             "/api/v1/cloud/conversations",
@@ -763,7 +765,7 @@ impl RouteId {
             | Self::OwnerCloudConversationExport
             | Self::OwnerCloudConversationEvents => "GET",
 
-            Self::OwnerModelCatalog | Self::OwnerCloudModels => "GET, HEAD",
+            Self::OwnerModelCatalog | Self::OwnerCloudModels | Self::OwnerCloudQuota => "GET, HEAD",
             Self::OwnerCloudConversations | Self::OwnerCloudConversationMessages => {
                 "GET, HEAD, POST"
             }
@@ -817,6 +819,7 @@ impl RouteId {
                 | Self::OwnerSettingsCloudProviders
                 | Self::OwnerSettingsCloudMcp
                 | Self::OwnerCloudModels
+                | Self::OwnerCloudQuota
                 | Self::OwnerCloudFreeze
                 | Self::OwnerCloudConversations
                 | Self::OwnerCloudConversation
@@ -888,6 +891,7 @@ impl RouteId {
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerSettingsPublishing
             | Self::OwnerCloudModels
+            | Self::OwnerCloudQuota
             | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation
@@ -1074,6 +1078,7 @@ impl RouteId {
             | Self::OwnerSettingsCloudProviders
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerCloudModels
+            | Self::OwnerCloudQuota
             | Self::OwnerCloudFreeze
             | Self::OwnerCloudConversations
             | Self::OwnerCloudConversation

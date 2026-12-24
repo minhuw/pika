@@ -937,6 +937,7 @@ where
             )
         }
         RouteId::OwnerCloudModels
+        | RouteId::OwnerCloudQuota
         | RouteId::OwnerCloudConversations
         | RouteId::OwnerCloudConversation
         | RouteId::OwnerCloudConversationSeal

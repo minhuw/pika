@@ -4411,4 +4411,155 @@ describe("RFC-010 R3 dual-review Web regressions", () => {
 		const delBtn = document.querySelector<HTMLButtonElement>("[data-cloud-readonly-delete]");
 		expect(delBtn?.disabled).toBe(true);
 	});
+
+	it("opens Cloud model picker on hover over the model button, fetches /api/v1/cloud/quota, and shows per-model quota badges without any node", async () => {
+		let quotaCalls = 0;
+		const futureReset = Date.now() + 2 * 3_600_000;
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				return jsonResponse(200, {
+					providers: [
+						{
+							id: "magpie",
+							providerId: "magpie",
+							name: "Cloud Magpie",
+							configured: true,
+							models: [
+								{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true, contextWindow: 1_000_000 },
+								{ id: "grok-4.7@500k", name: "Grok 4.7 @ 500k", reasoning: true, contextWindow: 500_000 },
+							],
+						},
+					],
+					models: [
+						{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", provider: "magpie", reasoning: true, contextWindow: 1_000_000 },
+						{ id: "grok-4.7@500k", name: "Grok 4.7 @ 500k", provider: "magpie", reasoning: true, contextWindow: 500_000 },
+					],
+				});
+			}
+			if (url.includes("/cloud/quota")) {
+				quotaCalls += 1;
+				return jsonResponse(200, {
+					fetchedAt: Date.now(),
+					groups: [
+						{
+							provider: "codex",
+							models: ["gpt-6.3-astra"],
+							catalogModelIds: ["codex/gpt-6.3-astra", "gpt-6.3-astra"],
+							shared: true,
+							note: "Account quota shared across models.",
+							cards: [{ label: "Subscription 1", windows: [{ label: "Weekly", remaining: 56, resetsAt: futureReset }] }],
+						},
+						{
+							provider: "grok",
+							models: ["grok-4.7@500k"],
+							catalogModelIds: ["grok/grok-4.7@500k", "grok-4.7@500k"],
+							shared: true,
+							note: "Account quota shared across models.",
+							cards: [{ label: "Subscription 1", windows: [{ label: "Weekly", remaining: 14, resetsAt: futureReset }] }],
+						},
+					],
+				});
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		function HoverQuotaHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "closed",
+			});
+			return <CloudConversationCanvas ctrl={ctrl} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<HoverQuotaHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toContain("GPT-6.3 Astra"));
+		expect(quotaCalls).toBe(0);
+
+		// Hovering the model trigger opens the popover automatically and loads /api/v1/cloud/quota.
+		const triggerWrap = document.querySelector("[data-cloud-model-trigger]")!.parentElement!;
+		fireEvent.mouseEnter(triggerWrap);
+
+		await waitFor(() => expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull());
+		await waitFor(() => {
+			expect(document.querySelector("[data-model-row='magpie/gpt-6.3-astra'] [data-model-quota]")?.textContent).toBe("56%");
+			expect(document.querySelector("[data-model-row='magpie/grok-4.7@500k'] [data-model-quota]")?.textContent).toBe("14%");
+		});
+		expect(quotaCalls).toBe(1);
+	});
+
+	it("surfaces /api/v1/cloud/models failures with retry controls instead of silently showing empty Select model, and tolerates 404 /api/v1/cloud/quota", async () => {
+		let modelAttempts = 0;
+		const mockFetch: typeof fetch = async (input) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("/cloud/conversations")) {
+				return jsonResponse(200, { items: [], nextCursor: null });
+			}
+			if (url.includes("/cloud/models")) {
+				modelAttempts += 1;
+				if (modelAttempts === 1) {
+					return jsonResponse(502, { error: "upstream_error", message: "upstream Magpie returned HTTP 502" });
+				}
+				return jsonResponse(200, {
+					providers: [
+						{
+							id: "magpie",
+							providerId: "magpie",
+							name: "Cloud Magpie",
+							configured: true,
+							models: [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", reasoning: true }],
+						},
+					],
+					models: [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", provider: "magpie", reasoning: true }],
+				});
+			}
+			if (url.includes("/cloud/quota")) {
+				return jsonResponse(404, { error: "not_found" });
+			}
+			return jsonResponse(200, {});
+		};
+
+		const caps = new Set<CloudCapability>(["messages", "sse"]);
+		function ModelsErrorHarness() {
+			const ctrl = useCloudConversations({
+				enabled: true,
+				capabilities: caps,
+				client: null,
+				socketStatus: "closed",
+			});
+			return <CloudConversationCanvas ctrl={ctrl} onOpenCloudSettings={vi.fn()} />;
+		}
+
+		const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		render(
+			<ApiContext.Provider value={new PikaApi("/", mockFetch)}>
+				<QueryClientProvider client={qc}>
+					<ModelsErrorHarness />
+				</QueryClientProvider>
+			</ApiContext.Provider>,
+		);
+
+		await waitFor(() => expect(document.querySelector("[data-cloud-models-error]")?.textContent).toContain("HTTP 502"));
+		fireEvent.click(document.querySelector("[data-cloud-retry-models]")!);
+		await waitFor(() => expect(document.querySelector("[data-cloud-model-trigger]")?.textContent).toContain("GPT-6.3 Astra"));
+
+		// Opening picker against an N-1 server returning 404 on /api/v1/cloud/quota degrades cleanly without errors.
+		fireEvent.click(document.querySelector("[data-cloud-model-trigger]")!);
+		await waitFor(() => expect(document.querySelector("[data-model-picker-popover]")).not.toBeNull());
+		expect(document.querySelector("[data-model-quota]")).toBeNull();
+	});
 });

@@ -42,9 +42,11 @@ import {
 } from "../lib/relay";
 import type { CloudCapability, CloudMode } from "../lib/types";
 import type { NodesClient, NodesSnapshot } from "../nodes/client";
+import type { MagpieQuotaReport } from "../nodes/contract";
 
 export const CLOUD_CONVERSATIONS_KEY = ["cloud", "conversations"] as const;
 export const CLOUD_MODELS_KEY = ["cloud", "models"] as const;
+export const CLOUD_QUOTA_KEY = ["cloud", "quota"] as const;
 
 const CLOUD_MESSAGES_PAGE_LIMIT = 100;
 const MAX_CLOUD_CATCHUP_PAGES = 50;
@@ -278,6 +280,9 @@ export interface CloudConversationsController {
 	listError: unknown;
 	models: CloudModelsResponse | undefined;
 	loadingModels: boolean;
+	modelsError?: string | null;
+	modelsErrorCode?: string | undefined;
+	fetchQuota?: (signal?: AbortSignal) => Promise<MagpieQuotaReport | undefined>;
 	selectedId: string | undefined;
 	draftMode: boolean;
 	activeSummary: CloudConversationSummary | undefined;
@@ -2088,8 +2093,24 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 	}, [queryClient]);
 
 	const refreshModels = useCallback(async () => {
-		await queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+		await Promise.all([
+			queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY }),
+			queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY }),
+		]);
 	}, [queryClient]);
+
+	const fetchQuota = useCallback(
+		async (signal?: AbortSignal): Promise<MagpieQuotaReport | undefined> => {
+			if (!enabled) return undefined;
+			const result = await queryClient.fetchQuery<MagpieQuotaReport | null>({
+				queryKey: CLOUD_QUOTA_KEY,
+				queryFn: async ({ signal: querySignal }) => (await cloudApi.getMagpieQuota(signal ?? querySignal)) ?? null,
+				staleTime: 30_000,
+			});
+			return result ?? undefined;
+		},
+		[cloudApi, enabled, queryClient],
+	);
 
 	const activeSummary = useMemo(
 		() => (selectedId ? conversations.find((item) => item.id === selectedId) : undefined),
@@ -2120,6 +2141,9 @@ export function useCloudConversations(options: UseCloudConversationsOptions): Cl
 		listError: listQuery.error,
 		models: modelsQuery.data,
 		loadingModels: modelsQuery.isPending,
+		modelsError: modelsQuery.error ? errorMessage(modelsQuery.error) : null,
+		modelsErrorCode: modelsQuery.error ? apiErrorCode(modelsQuery.error) : undefined,
+		fetchQuota,
 		selectedId,
 		draftMode,
 		activeSummary,

@@ -2789,6 +2789,7 @@ mod entrypoints {
         if matches!(
             matched.id,
             RouteId::OwnerCloudModels
+                | RouteId::OwnerCloudQuota
                 | RouteId::OwnerCloudFreeze
                 | RouteId::OwnerCloudConversations
                 | RouteId::OwnerCloudConversation

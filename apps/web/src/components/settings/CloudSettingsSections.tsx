@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cloud, Lock, Plus, Plug, Server, ShieldAlert, Trash2, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
-import { CLOUD_MODELS_KEY } from "../../cloud/useCloudConversations";
+import { CLOUD_MODELS_KEY, CLOUD_QUOTA_KEY } from "../../cloud/useCloudConversations";
 import { useApi } from "../../lib/api";
 import {
 	CLOUD_MCP_MAX_SERVERS,
@@ -139,6 +139,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 			}
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			onSynced?.();
 		},
 		onError: (cause: unknown) => {
@@ -163,6 +164,7 @@ export function CloudMagpieSettingsSection({ onSynced, onFeedback }: CloudMagpie
 			}
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			onSynced?.();
 		},
 		onError: (cause: unknown) => {
@@ -516,6 +518,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 			}
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			onSynced?.();
 		},
 		onError: (cause: unknown) => setFormError(errorMessage(cause)),
@@ -531,6 +534,7 @@ export function CloudProvidersSettingsSection({ onSynced, onFeedback }: CloudMag
 			onFeedback?.("Cleared direct cloud providers.");
 			void invalidateHealthCache(queryClient);
 			void queryClient.invalidateQueries({ queryKey: CLOUD_MODELS_KEY });
+			void queryClient.invalidateQueries({ queryKey: CLOUD_QUOTA_KEY });
 			onSynced?.();
 		},
 		onError: (cause: unknown) => setFormError(errorMessage(cause)),

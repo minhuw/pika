@@ -23,7 +23,7 @@ use pika_core::telemetry::{AnomalyDetail, AnomalyKind, insert_telemetry_anomaly}
 use pika_core::traits::{
     Clock, IdGen, Meta, MetaReadExt, MetaTx, QueryTag, SqlReadTagExt, SqlTxTagExt,
 };
-use pika_core::util::sha256_hex;
+use pika_core::util::{format_iso_ms, parse_iso_ms, sha256_hex};
 use pika_core::{EngineConfig, sql_params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1223,6 +1223,750 @@ pub fn build_cloud_models_response(
         "models": models,
         "updatedAt": now_ms,
     })
+}
+
+// ============================================================================
+// 1b. Cloud Magpie Subscription Quota Normalization (`GET /api/v1/cloud/quota`)
+// ============================================================================
+
+const MAX_QUOTA_GROUPS: usize = 128;
+const MAX_QUOTA_CARDS_PER_GROUP: usize = 64;
+const MAX_QUOTA_WINDOWS_PER_CARD: usize = 32;
+const MAX_QUOTA_MODELS_PER_GROUP: usize = 2048;
+
+fn is_valid_quota_id(value: &str) -> bool {
+    if value.is_empty() || value.len() > 256 {
+        return false;
+    }
+    value.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '.' | '_' | ':' | '+' | '@' | '-')
+            })
+    })
+}
+
+fn is_valid_quota_provider_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value == value.trim()
+        && !value.chars().any(char::is_control)
+        && value.split('/').all(|seg| !seg.is_empty())
+}
+
+fn is_display_quota_provider(id: &str) -> bool {
+    is_valid_quota_id(id)
+        && !id.contains(':')
+        && !id.contains('@')
+        && id != "auto"
+        && id != "group"
+        && !id.starts_with("auto/")
+        && !id.starts_with("group/")
+}
+
+fn quota_provider_for<'a>(
+    model: &str,
+    providers: &'a std::collections::HashSet<String>,
+) -> Option<&'a str> {
+    if model.len() < 3 {
+        return None;
+    }
+    let mut end = model.len() - 1;
+    while let Some(slash) = model[..end].rfind('/') {
+        if slash == 0 {
+            break;
+        }
+        let prefix = &model[..slash];
+        if let Some(found) = providers.get(prefix) {
+            return Some(found.as_str());
+        }
+        end = slash;
+    }
+    None
+}
+
+fn quota_local_pin<'a>(provider: &str, row: &'a serde_json::Map<String, Value>) -> Option<&'a str> {
+    if let Some(from) = row.get("from")
+        && !from.is_null()
+        && from.as_str() != Some("")
+    {
+        return None;
+    }
+    if provider.is_empty()
+        || !provider
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    let pin = row.get("pin").and_then(Value::as_str)?;
+    let rest = pin.strip_prefix(provider)?.strip_prefix('/')?;
+    if rest.is_empty() || rest.chars().any(|c| c == '/' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(pin)
+}
+
+fn quota_name_key(value: Option<&str>) -> String {
+    let Some(s) = value else {
+        return String::new();
+    };
+    if s.chars().count() > 64 {
+        return String::new();
+    }
+    s.to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '·' | '(' | ')' | '-'))
+        .collect()
+}
+
+fn quota_period_label(key: &str) -> Option<&'static str> {
+    match key {
+        "5h" | "5hour" | "5hours" | "fivehour" => Some("5 hours"),
+        "daily" | "1day" | "24hours" | "24h" => Some("Daily"),
+        "week" | "weekly" | "7d" | "7days" | "sevenday" => Some("Weekly"),
+        "month" | "monthly" => Some("Monthly"),
+        "allowance" => Some("Allowance"),
+        "spendinglimit" => Some("Spending limit"),
+        _ => None,
+    }
+}
+
+fn quota_window_label(win: &serde_json::Map<String, Value>, index: usize) -> String {
+    let fallback = format!("Window {}", index + 1);
+    if win
+        .get("group")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)) && v.as_str() != Some(""))
+    {
+        return fallback;
+    }
+    let key = quota_name_key(win.get("name").and_then(Value::as_str));
+    let period = quota_period_label(&key);
+    let pool_key = quota_name_key(win.get("pool").and_then(Value::as_str));
+    const FAMILIES: &[&str] = &[
+        "Opus",
+        "Sonnet",
+        "Haiku",
+        "Claude",
+        "GPT",
+        "Gemini",
+        "Claude & GPT",
+        "All models",
+    ];
+    for &family in FAMILIES {
+        let part = quota_name_key(Some(family));
+        if key == part {
+            return family.to_owned();
+        }
+        if let Some(p) = period
+            && pool_key == part
+        {
+            return format!("{family} · {p}");
+        }
+        let other = key
+            .strip_prefix(&part)
+            .or_else(|| key.strip_suffix(&part));
+        if let Some(rest) = other
+            && let Some(dur) = quota_period_label(rest)
+        {
+            return format!("{family} · {dur}");
+        }
+    }
+    period.map(str::to_owned).unwrap_or(fallback)
+}
+
+fn is_truthy_json(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && f.is_finite()),
+        Some(_) => true,
+    }
+}
+
+fn parse_quota_window(win: &Value, index: usize, now_ms: i64) -> Option<Value> {
+    let obj = win.as_object()?;
+    if is_truthy_json(obj.get("stale"))
+        || obj.get("notReadSince").is_some_and(|v| !v.is_null())
+        || is_truthy_json(obj.get("lane"))
+        || is_truthy_json(obj.get("aside"))
+        || is_truthy_json(obj.get("apart"))
+    {
+        return None;
+    }
+    let resets_at = match obj.get("resetsAt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let parsed = parse_iso_ms(s)?;
+            if parsed <= now_ms {
+                return None;
+            }
+            Some(parsed)
+        }
+        Some(_) => return None,
+    };
+    let label = quota_window_label(obj, index);
+    let credits = obj.get("credits").and_then(Value::as_bool) == Some(true);
+    let text_absent = matches!(obj.get("text"), None | Some(Value::Null) | Some(Value::Bool(false)));
+    let balance_absent = matches!(obj.get("balance"), None | Some(Value::Null));
+
+    if obj.get("unlimited").and_then(Value::as_bool) == Some(true) && text_absent && balance_absent {
+        let mut out = json!({
+            "label": format!("{label} · Unlimited"),
+            "unlimited": true,
+        });
+        if let Some(r) = resets_at {
+            out["resetsAt"] = Value::from(r);
+        }
+        if credits {
+            out["credits"] = Value::Bool(true);
+        }
+        return Some(out);
+    }
+
+    if !matches!(obj.get("unlimited"), None | Some(Value::Null) | Some(Value::Bool(false)))
+        || !text_absent
+        || !balance_absent
+    {
+        return None;
+    }
+    let rem_opt = match obj.get("remaining") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_f64()?;
+            if !n.is_finite() || !(0.0..=100.0).contains(&n) {
+                return None;
+            }
+            Some(n)
+        }
+    };
+    let used_opt = match obj.get("used") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_f64()?;
+            if !n.is_finite() || n < 0.0 || (n > 100.0 && rem_opt != Some(0.0)) {
+                return None;
+            }
+            Some(n)
+        }
+    };
+    if rem_opt.is_none() && used_opt.is_none() {
+        return None;
+    }
+    if let (Some(rem), Some(used)) = (rem_opt, used_opt)
+        && (rem - (100.0 - used).max(0.0)).abs() > 1e-6
+    {
+        return None;
+    }
+    let remaining = rem_opt.unwrap_or_else(|| (100.0 - used_opt.unwrap_or(0.0)).clamp(0.0, 100.0));
+    let mut out = json!({
+        "label": label,
+        "remaining": remaining,
+    });
+    if let Some(r) = resets_at {
+        out["resetsAt"] = Value::from(r);
+    }
+    if credits {
+        out["credits"] = Value::Bool(true);
+    }
+    Some(out)
+}
+
+/// Builds a sanitized `MagpieQuotaReport` (`{ fetchedAt, groups }`) for `GET /api/v1/cloud/quota`,
+/// matching `packages/agent-modules/magpie-provider/quota-report.ts` and `packages/pika-node/src/models.ts`
+/// while stripping all pins, account names, emails, secrets, and untrusted window labels.
+pub fn build_cloud_magpie_quota_response(
+    quotas_raw: &Value,
+    accounts_raw: Option<&Value>,
+    models_raw: Option<&Value>,
+    now_ms: i64,
+) -> Result<Value, ApiError> {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+    let Some(q_obj) = quotas_raw.as_object() else {
+        return Err(ApiError::new(502, "upstream_invalid_quota_response")
+            .with_message("Magpie quotas returned an invalid payload"));
+    };
+    if q_obj.get("object").and_then(Value::as_str) != Some("list") {
+        return Err(ApiError::new(502, "upstream_invalid_quota_response")
+            .with_message("Magpie quotas returned an invalid list"));
+    }
+    let Some(raw_cards) = q_obj.get("data").and_then(Value::as_array) else {
+        return Err(ApiError::new(502, "upstream_invalid_quota_response")
+            .with_message("Magpie quotas missing data array"));
+    };
+
+    let mut all_providers: HashSet<String> = HashSet::new();
+    for item in raw_cards {
+        if let Some(p) = item
+            .as_object()
+            .and_then(|o| o.get("provider"))
+            .and_then(Value::as_str)
+            && is_valid_quota_provider_id(p)
+        {
+            all_providers.insert(p.to_owned());
+        }
+    }
+
+    // Parse optional accounts index (`pin -> Option<(provider, on, models)>`); duplicated pins invalidate.
+    struct AccountInfo {
+        provider: String,
+        on: bool,
+        models: Vec<String>,
+    }
+    let mut accounts_map: HashMap<String, Option<AccountInfo>> = HashMap::new();
+    let mut has_accounts = false;
+    if let Some(acc_obj) = accounts_raw.and_then(Value::as_object)
+        && acc_obj.get("object").and_then(Value::as_str) == Some("list")
+        && let Some(rows) = acc_obj.get("data").and_then(Value::as_array)
+    {
+        has_accounts = true;
+        for row_val in rows {
+            let Some(row) = row_val.as_object() else {
+                continue;
+            };
+            let Some(pin_raw) = row.get("pin").and_then(Value::as_str) else {
+                continue;
+            };
+            let provider = row.get("provider").and_then(Value::as_str).unwrap_or("");
+            if accounts_map.contains_key(pin_raw)
+                || !is_valid_quota_provider_id(provider)
+                || quota_local_pin(provider, row) != Some(pin_raw)
+            {
+                accounts_map.insert(pin_raw.to_owned(), None);
+                continue;
+            }
+            let on = row.get("on").and_then(Value::as_bool);
+            let kind = row.get("kind").and_then(Value::as_str);
+            if on == Some(false) {
+                accounts_map.insert(
+                    pin_raw.to_owned(),
+                    Some(AccountInfo {
+                        provider: provider.to_owned(),
+                        on: false,
+                        models: Vec::new(),
+                    }),
+                );
+            } else if on == Some(true)
+                && matches!(kind, Some("account" | "key"))
+                && let Some(ms) = row.get("models").and_then(Value::as_array)
+                && ms
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(is_valid_quota_id))
+            {
+                let models = ms
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                accounts_map.insert(
+                    pin_raw.to_owned(),
+                    Some(AccountInfo {
+                        provider: provider.to_owned(),
+                        on: true,
+                        models,
+                    }),
+                );
+            } else {
+                accounts_map.insert(pin_raw.to_owned(), None);
+            }
+        }
+    }
+
+    // Parse optional `/v1/models` catalog to map concrete routes and proven non-auto bare aliases.
+    #[derive(Default)]
+    struct ProviderData {
+        models: BTreeMap<String, bool>,
+        pinned: bool,
+        unverified_cards: Vec<(Option<String>, Value)>,
+        assigned: HashSet<String>,
+    }
+    let mut by_provider: BTreeMap<Option<String>, ProviderData> = BTreeMap::new();
+    let mut route_to_catalog_ids: HashMap<String, BTreeSet<String>> = HashMap::new();
+
+    if let Some(m_arr) = models_raw
+        .and_then(|v| v.get("data").or_else(|| v.get("models")))
+        .and_then(Value::as_array)
+    {
+        // Collect all advertised IDs & lowercase auto/<name> targets so auto-claimed bare names stay unassigned.
+        let mut advertised_ids: HashSet<&str> = HashSet::new();
+        let mut auto_bare_names: HashSet<String> = HashSet::new();
+        for item in m_arr {
+            if let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim)
+                && !id.is_empty()
+            {
+                advertised_ids.insert(id);
+                if let Some(rest) = id
+                    .strip_prefix("auto/")
+                    .or_else(|| id.strip_prefix("group/"))
+                {
+                    auto_bare_names.insert(rest.to_lowercase());
+                }
+            }
+        }
+
+        for item in m_arr {
+            let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if !is_valid_quota_id(id) || id.contains('@') && id.split('@').nth(1).is_some_and(|s| s.contains('.')) {
+                continue;
+            }
+            let owned_by = item
+                .get("owned_by")
+                .or_else(|| item.get("ownedBy"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let is_group_route = id.starts_with("auto/") || id.starts_with("group/");
+            if is_group_route {
+                let entry = by_provider.entry(None).or_default();
+                entry.models.insert(id.to_owned(), false);
+                continue;
+            }
+
+            if id.contains('/') {
+                if let Some(prov) = quota_provider_for(id, &all_providers)
+                    && is_display_quota_provider(prov)
+                {
+                    let suffix = &id[prov.len() + 1..];
+                    let owned = owned_by == Some(prov);
+                    let entry = by_provider.entry(Some(prov.to_owned())).or_default();
+                    let prev = entry.models.get(suffix).copied();
+                    entry
+                        .models
+                        .insert(suffix.to_owned(), owned && prev != Some(false));
+                    route_to_catalog_ids
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(id.to_owned());
+                } else {
+                    let entry = by_provider.entry(None).or_default();
+                    entry.models.insert(id.to_owned(), false);
+                }
+            } else {
+                // Bare model ID: map to `<owner>/<id>` ONLY when no `auto/<id>` exists and `<owner>/<id>`
+                // is advertised as a concrete provider route in `/v1/models`.
+                let auto_claimed = auto_bare_names.contains(&id.to_lowercase());
+                if !auto_claimed
+                    && let Some(owner) = owned_by
+                {
+                    let candidate = format!("{owner}/{id}");
+                    if advertised_ids.contains(candidate.as_str())
+                        && let Some(prov) = quota_provider_for(&candidate, &all_providers)
+                        && is_display_quota_provider(prov)
+                    {
+                        route_to_catalog_ids
+                            .entry(candidate)
+                            .or_default()
+                            .insert(id.to_owned());
+                        continue;
+                    }
+                }
+                let entry = by_provider.entry(None).or_default();
+                entry.models.insert(id.to_owned(), false);
+            }
+        }
+    }
+
+    // Parse quota cards per provider, excluding disabled accounts and stripping all PII/pins.
+    let mut by_pin_card: HashMap<String, Option<Value>> = HashMap::new();
+    for raw_card in raw_cards {
+        let Some(card) = raw_card.as_object() else {
+            continue;
+        };
+        let Some(provider) = card.get("provider").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(kind) = card.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_valid_quota_provider_id(provider)
+            || !is_display_quota_provider(provider)
+            || !matches!(kind, "subscription" | "plan")
+        {
+            continue;
+        }
+        let pin = quota_local_pin(provider, card).map(str::to_owned);
+        if let Some(ref p) = pin
+            && let Some(Some(acc)) = accounts_map.get(p)
+            && !acc.on
+        {
+            continue;
+        }
+
+        let entry = by_provider.entry(Some(provider.to_owned())).or_default();
+        if pin.is_some() {
+            entry.pinned = true;
+        }
+
+        let as_of = card
+            .get("asOf")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms);
+        let read_at = card
+            .get("readAt")
+            .and_then(Value::as_str)
+            .and_then(parse_iso_ms);
+        let bad_as_of = card.get("asOf").is_some_and(|v| !v.is_null())
+            && as_of.is_none_or(|t| t > now_ms);
+        let bad_read_at = card.get("readAt").is_some_and(|v| !v.is_null())
+            && read_at.is_none_or(|t| t > now_ms);
+        let raw_windows = card.get("windows").and_then(Value::as_array);
+        let unavailable = is_truthy_json(card.get("stale"))
+            || is_truthy_json(card.get("error"))
+            || is_truthy_json(card.get("readError"))
+            || raw_windows.is_none_or(Vec::is_empty)
+            || bad_as_of
+            || bad_read_at;
+
+        let kind_label = if kind == "plan" { "Plan" } else { "Subscription" };
+        let card_num = entry.unverified_cards.len() + 1;
+        let card_val = if unavailable {
+            let suffix = if is_truthy_json(card.get("stale")) {
+                " (stale)"
+            } else {
+                " (reading unavailable)"
+            };
+            json!({
+                "label": format!("{kind_label} {card_num}{suffix}"),
+                "windows": [],
+            })
+        } else {
+            let observed = read_at.or(as_of);
+            let cached = card.get("asOf").is_some_and(|v| !v.is_null())
+                || is_truthy_json(card.get("readDeferred"))
+                || is_truthy_json(card.get("readWhenAsked"));
+            let mut info_parts = Vec::new();
+            if cached {
+                info_parts.push("cached".to_owned());
+            }
+            if let Some(obs) = observed {
+                info_parts.push(format!("read {}", format_iso_ms(obs)));
+            } else if cached {
+                info_parts.push("reading time unknown".to_owned());
+            }
+            let info = if info_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", info_parts.join(", "))
+            };
+            let raw_w = raw_windows.map_or(&[][..], Vec::as_slice);
+            let mut windows = Vec::new();
+            for (idx, w) in raw_w.iter().take(MAX_QUOTA_WINDOWS_PER_CARD).enumerate() {
+                if let Some(parsed) = parse_quota_window(w, idx, now_ms) {
+                    windows.push(parsed);
+                }
+            }
+            let mut label = format!("{kind_label} {card_num}{info}");
+            if windows.len() < raw_w.len() {
+                label.push_str(if windows.is_empty() {
+                    " · no current reading"
+                } else {
+                    " · other windows unavailable"
+                });
+            }
+            json!({
+                "label": label,
+                "windows": windows,
+            })
+        };
+
+        if let Some(ref p) = pin {
+            if by_pin_card.contains_key(p) {
+                by_pin_card.insert(p.clone(), None);
+            } else {
+                by_pin_card.insert(p.clone(), Some(card_val.clone()));
+            }
+        }
+        if entry.unverified_cards.len() < MAX_QUOTA_CARDS_PER_GROUP {
+            entry.unverified_cards.push((pin, card_val));
+        }
+    }
+
+    let make_group = |provider: &str,
+                      models: Vec<String>,
+                      cards: Vec<Value>,
+                      note: String,
+                      route_to_catalog_ids: &HashMap<String, BTreeSet<String>>|
+     -> Value {
+        let mut catalog_ids: BTreeSet<String> = BTreeSet::new();
+        if provider != "Unassigned" {
+            for m in &models {
+                if let Some(ids) = route_to_catalog_ids.get(&format!("{provider}/{m}")) {
+                    for id in ids {
+                        if catalog_ids.len() >= MAX_QUOTA_MODELS_PER_GROUP {
+                            break;
+                        }
+                        catalog_ids.insert(id.clone());
+                    }
+                }
+            }
+        }
+        let has_readable_window = cards.iter().any(|c| {
+            c.get("windows").and_then(Value::as_array).is_some_and(|ws| {
+                ws.iter().any(|w| {
+                    w.get("remaining").and_then(Value::as_f64).is_some()
+                        || w.get("unlimited").and_then(Value::as_bool) == Some(true)
+                })
+            })
+        });
+        let shared = note.to_lowercase().contains("shared across models");
+        let lower_note = note.to_lowercase();
+        let uncertain = !has_readable_window
+            || lower_note.contains("provider-level only")
+            || lower_note.contains("applicability unknown")
+            || lower_note.contains("quota unknown")
+            || lower_note.contains("unavailable");
+
+        let mut g = json!({
+            "provider": provider,
+            "models": models.into_iter().take(MAX_QUOTA_MODELS_PER_GROUP).collect::<Vec<_>>(),
+            "cards": cards.into_iter().take(MAX_QUOTA_CARDS_PER_GROUP).collect::<Vec<_>>(),
+            "note": note,
+        });
+        if !catalog_ids.is_empty() {
+            g["catalogModelIds"] = Value::Array(
+                catalog_ids.into_iter().map(Value::String).collect(),
+            );
+        }
+        if shared {
+            g["shared"] = Value::Bool(true);
+        }
+        if uncertain {
+            g["uncertain"] = Value::Bool(true);
+        }
+        g
+    };
+
+    let mut groups: Vec<(String, Value)> = Vec::new();
+    let mut consumed_pins: HashSet<String> = HashSet::new();
+
+    // Per-account verified groups first (sorted by pin for deterministic output).
+    let mut sorted_pins: Vec<&String> = accounts_map.keys().collect();
+    sorted_pins.sort();
+    for pin in sorted_pins {
+        let Some(Some(acc)) = accounts_map.get(pin) else {
+            continue;
+        };
+        if !acc.on {
+            continue;
+        }
+        let Some(entry) = by_provider.get_mut(&Some(acc.provider.clone())) else {
+            continue;
+        };
+        if !entry.pinned {
+            continue;
+        }
+        let mut models: BTreeSet<String> = BTreeSet::new();
+        for m in &acc.models {
+            if entry.models.get(m) == Some(&true) {
+                models.insert(m.clone());
+            }
+        }
+        if models.is_empty() {
+            continue;
+        }
+        for m in &models {
+            entry.assigned.insert(m.clone());
+        }
+        let card_opt = by_pin_card.get(pin).and_then(Option::as_ref).cloned();
+        if card_opt.is_some() {
+            consumed_pins.insert(pin.clone());
+        }
+        let (cards, note) = match card_opt {
+            Some(c) => (
+                vec![c],
+                "Account quota shared across models. Individual windows may apply to different models."
+                    .to_owned(),
+            ),
+            None => (
+                Vec::new(),
+                "Quota unknown. No unique reading for this active account.".to_owned(),
+            ),
+        };
+        groups.push((
+            acc.provider.clone(),
+            make_group(
+                &acc.provider,
+                models.into_iter().collect(),
+                cards,
+                note,
+                &route_to_catalog_ids,
+            ),
+        ));
+    }
+
+    let has_catalog = !route_to_catalog_ids.is_empty()
+        || by_provider.values().any(|e| !e.models.is_empty());
+    for (prov_opt, entry) in &by_provider {
+        let remaining_models: Vec<String> = entry
+            .models
+            .keys()
+            .filter(|m| !entry.assigned.contains(*m))
+            .cloned()
+            .collect();
+        let fallback_cards: Vec<Value> = entry
+            .unverified_cards
+            .iter()
+            .filter(|(pin, _)| pin.as_ref().is_none_or(|p| !consumed_pins.contains(p)))
+            .map(|(_, card)| card.clone())
+            .collect();
+        let provider_name = prov_opt.as_deref().unwrap_or("Unassigned");
+        if !fallback_cards.is_empty() {
+            let checked = has_accounts && entry.pinned;
+            let reason = if !has_catalog {
+                " Model catalog unavailable."
+            } else if entry.pinned && !has_accounts {
+                " Account lookup unavailable."
+            } else {
+                ""
+            };
+            let note = format!("Provider-level only. Model applicability unknown.{reason}");
+            groups.push((
+                provider_name.to_owned(),
+                make_group(
+                    provider_name,
+                    if checked { Vec::new() } else { remaining_models.clone() },
+                    fallback_cards,
+                    note,
+                    &route_to_catalog_ids,
+                ),
+            ));
+            if !checked {
+                continue;
+            }
+        }
+        if !remaining_models.is_empty() {
+            let note = if prov_opt.is_some() {
+                "Quota unknown. No verified account reading.".to_owned()
+            } else {
+                "Quota unknown for automatic, group and unmatched routes.".to_owned()
+            };
+            groups.push((
+                provider_name.to_owned(),
+                make_group(
+                    provider_name,
+                    remaining_models,
+                    Vec::new(),
+                    note,
+                    &route_to_catalog_ids,
+                ),
+            ));
+        }
+    }
+
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let out_groups: Vec<Value> = groups
+        .into_iter()
+        .take(MAX_QUOTA_GROUPS)
+        .map(|(_, v)| v)
+        .collect();
+
+    Ok(json!({
+        "fetchedAt": now_ms,
+        "groups": out_groups,
+    }))
 }
 
 /// Parses a non-2xx JSON error payload returned by `workers/pika-conv` (`ConversationDO`),

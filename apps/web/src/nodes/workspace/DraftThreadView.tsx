@@ -720,6 +720,7 @@ export function DraftThreadView(props: DraftThreadViewProps) {
 				/>
 
 				<ComposerDock
+					{...(props.nodeId ? { nodeId: props.nodeId } : {})}
 					providers={providers}
 					provider={controller.provider}
 					modelId={controller.modelId}

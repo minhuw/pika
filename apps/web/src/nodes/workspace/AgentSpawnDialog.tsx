@@ -14,6 +14,7 @@ import { errorMessage } from "./threadCanvasHooks";
 const IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 export function AgentSpawnDialog({
+	nodeId,
 	nodeName,
 	defaultCwd,
 	home,
@@ -26,6 +27,7 @@ export function AgentSpawnDialog({
 	onSpawn,
 	onCancel,
 }: {
+	nodeId?: string;
 	nodeName: string;
 	defaultCwd: string;
 	home: string;
@@ -151,6 +153,7 @@ export function AgentSpawnDialog({
 								providers={providers}
 								provider={provider}
 								modelId={model}
+								{...(nodeId ? { nodeId } : {})}
 								disabled={busy}
 								onSelect={(nextProvider, nextModelId, nextServiceTier, nextThinking) => {
 									setProvider(nextProvider);
