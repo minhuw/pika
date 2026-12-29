@@ -80,7 +80,7 @@ wrangler r2 bucket create pika-tfstate
   - `PIKA_CUSTOM_DOMAIN` → `TF_VAR_custom_domain` *(setting it automatically attaches the custom domain; pass `TF_VAR_custom_domain=""` on initial bootstrap if it's already in `.env.op`)*
   - `PIKA_TURN_KEY_ID` → `TF_VAR_cloudflare_turn_key_id`
   - `PIKA_TAIL_INGEST_SECRET` → sets `TF_VAR_enable_tail_worker=true` when non-empty *(the secret value itself is never passed to Terraform or stored in state)*
-  - `PIKA_CLOUD_CONV_INFRA_ENABLED` / `PIKA_CLOUD_CONV_{ENABLED,ACCEPT_NEW,PAUSE_EXEC,DRAIN_MODE,INSECURE}` → mapped to `TF_VAR_enable_cloud_conv` and `TF_VAR_pika_cloud_conv_*` consistently with CI (validated against invalid flag combinations in Terraform)
+  - `PIKA_CLOUD_CONV_INFRA_ENABLED` / `PIKA_CLOUD_EMERGENCY_DRAIN` / `PIKA_CLOUD_CONV_INSECURE` → mapped to `TF_VAR_enable_cloud_conv`, `TF_VAR_pika_cloud_emergency_drain`, and `TF_VAR_pika_cloud_conv_insecure` consistently with CI (validated against invalid flag combinations in Terraform; Cloud Conversations & Cloud Bots derive availability automatically from the `PIKA_CONV` binding per RFC-016 §7.2)
 
   On `./scripts/tf-edge.sh init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and you do not pass `-backend=false` or `-backend-config`), it automatically passes `-backend-config` for `bucket`, `key` (`${TF_STATE_KEY:-pika/edge/terraform.tfstate}`), and the R2 S3 endpoint.
 
@@ -230,7 +230,7 @@ Finish a rotation that was started with 0.9.1 (`scripts/rotate-cloud-conv-secret
 
 Before destroying `workers/pika-conv`, `PIKA_CLOUD_JOBS`, or the `ConversationDO` namespace:
 
-1. **Enter drain + pause mode:** Set `pika_cloud_conv_accept_new = false`, `pika_cloud_conv_drain_mode = true`, and `pika_cloud_conv_pause_exec = true` in Terraform and deploy via `./scripts/deploy-edge.sh`.
+1. **Enter emergency drain mode:** Set `pika_cloud_emergency_drain = true` in Terraform and deploy via `./scripts/deploy-edge.sh`.
 2. **Enumerate all conversations (including sealed):** Follow `nextCursor` on `GET /api/v1/cloud/conversations?order=id&includeSealed=true&limit=100` until exhausted.
 3. **Seal, export-verify, and conditionally delete each conversation:**
    - `POST /api/v1/cloud/conversations/:id/seal`
@@ -270,4 +270,4 @@ The script deploys `pika-raster` (draws slides and diagrams for agents; no state
 
 ## CI / GitHub Actions
 
-See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`, with `confirm_disable_cloud_conv` and `sync_cloud_conv_secret` inputs). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_EDGE_URL`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_CLOUD_CONV_INFRA_ENABLED`, `PIKA_CLOUD_CONV_ENABLED`, `PIKA_CLOUD_CONV_ACCEPT_NEW`, `PIKA_CLOUD_CONV_PAUSE_EXEC`, `PIKA_CLOUD_CONV_DRAIN_MODE`, `PIKA_CLOUD_CONV_INSECURE`, `PIKA_CLOUD_CONV_SECRET`). Setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state, CI guards against accidental disablement of any live Cloud Conversations flag unless `confirm_disable_cloud_conv=true` is passed, and CI passes `--sync-cloud-conv-secret` when `sync_cloud_conv_secret=true`. 1Password is never invoked in CI.
+See `.github/workflows/deploy-cloudflare.yml` for automated PR validation (`fmt`, `validate`, guarded `plan`) and manual `workflow_dispatch` (`plan`, `apply`, `deploy`, `apply-and-deploy`, with `confirm_disable_cloud_conv` and `sync_cloud_conv_secret` inputs). CI sets `CI=true` / `GITHUB_ACTIONS=true` and injects credentials directly via GitHub Secrets/Variables (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `TF_STATE_BUCKET`, plus optional `TF_STATE_KEY`, `CLOUDFLARE_ZONE_ID`, `PIKA_CUSTOM_DOMAIN`, `PIKA_EDGE_URL`, `PIKA_TURN_KEY_ID`, `PIKA_TURN_API_TOKEN`, `PIKA_TAIL_INGEST_SECRET`, `PIKA_CLOUD_CONV_INFRA_ENABLED`, `PIKA_CLOUD_EMERGENCY_DRAIN`, `PIKA_CLOUD_CONV_INSECURE`, `PIKA_CLOUD_CONV_SECRET`). Setting `PIKA_TAIL_INGEST_SECRET` automatically enables `pika-tail` (`TF_VAR_enable_tail_worker=true`) without storing the secret in Terraform state, CI guards against accidental disablement of any live Cloud Conversations flag unless `confirm_disable_cloud_conv=true` is passed, and CI passes `--sync-cloud-conv-secret` when `sync_cloud_conv_secret=true`. 1Password is never invoked in CI.

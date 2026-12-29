@@ -77,44 +77,38 @@ pub fn e0_bootstrap_health_body(uid: &str, base_path: &str) -> serde_json::Value
     })
 }
 
-/// Derives Cloud Conversations / Cloud Bots availability from whether the `PIKA_CONV`
-/// Service Binding is present (`RFC-016` §7.2 / `P1-9`).
+/// Resolves effective Cloud emergency drain state from `PIKA_CLOUD_EMERGENCY_DRAIN`
+/// plus legacy pre-0.11.0 `PIKA_CLOUD_CONV_DRAIN_MODE` and `PIKA_CLOUD_CONV_PAUSE_EXEC` flags.
 ///
-/// - When `pika_conv_bound == true`, Cloud Conversations & Cloud Bots derive availability
-///   truthfully from the `PIKA_CONV` binding + emergency drain/pause flags ONLY (ignoring stale
-///   legacy `PIKA_CLOUD_CONV_ENABLED = "false"` / `PIKA_CLOUD_CONV_ACCEPT_NEW = "false"` vars).
-/// - When `pika_conv_bound == false` (E0 bootstrap or unbound/standalone deploys), legacy flags
-///   all default to `false` so Cloud Bots stay off automatically.
-#[allow(clippy::too_many_arguments)]
+/// Fails closed: if any of the three flags is `true`, emergency drain remains active so upgrading
+/// a Worker whose live Wrangler env vars still carry legacy drain/pause flags never silently lifts
+/// an active drain or pause.
+pub fn resolve_cloud_emergency_drain(
+    emergency_drain: bool,
+    legacy_drain_mode: bool,
+    legacy_pause_exec: bool,
+) -> bool {
+    emergency_drain || legacy_drain_mode || legacy_pause_exec
+}
+
+/// Derives Cloud Conversations / Cloud Bots availability from whether the `PIKA_CONV`
+/// Service Binding is present (`RFC-016` §7.2).
+///
+/// - When `pika_conv_bound == true`, Cloud Conversations & Cloud Bots are automatically available
+///   and `cloud_emergency_drain` reflects `emergency_drain` (`PIKA_CLOUD_EMERGENCY_DRAIN`, or
+///   legacy `PIKA_CLOUD_CONV_DRAIN_MODE` / `PIKA_CLOUD_CONV_PAUSE_EXEC` via
+///   [`resolve_cloud_emergency_drain`]).
+/// - When `pika_conv_bound == false` (E0 bootstrap or unbound/standalone deploys), both
+///   `cloud_conv_bound` and `cloud_emergency_drain` are `false`.
 pub fn derive_cloud_conv_config(
     cfg: &mut auth::WorkerConfig,
     pika_conv_bound: bool,
-    legacy_enabled: Option<bool>,
-    legacy_accept_new: Option<bool>,
-    legacy_pause_exec: Option<bool>,
-    legacy_drain_mode: Option<bool>,
     emergency_drain: bool,
     insecure: bool,
 ) {
-    if pika_conv_bound {
-        cfg.cloud_conv_bound = true;
-        cfg.cloud_emergency_drain = emergency_drain
-            || legacy_drain_mode.unwrap_or(false)
-            || legacy_pause_exec.unwrap_or(false);
-        cfg.cloud_conv_drain_mode = cfg.cloud_emergency_drain;
-        cfg.cloud_conv_pause_exec = cfg.cloud_emergency_drain;
-        cfg.cloud_conv_enabled = !cfg.cloud_emergency_drain;
-        cfg.cloud_conv_accept_new = cfg.cloud_conv_enabled;
-        cfg.cloud_conv_insecure = insecure;
-    } else {
-        cfg.cloud_conv_bound = false;
-        cfg.cloud_emergency_drain = emergency_drain;
-        cfg.cloud_conv_enabled = legacy_enabled.unwrap_or(false);
-        cfg.cloud_conv_accept_new = legacy_accept_new.unwrap_or(false);
-        cfg.cloud_conv_pause_exec = legacy_pause_exec.unwrap_or(false);
-        cfg.cloud_conv_drain_mode = legacy_drain_mode.unwrap_or(false);
-        cfg.cloud_conv_insecure = insecure;
-    }
+    cfg.cloud_conv_bound = pika_conv_bound;
+    cfg.cloud_emergency_drain = pika_conv_bound && emergency_drain;
+    cfg.cloud_conv_insecure = insecure;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -195,15 +189,18 @@ pub fn worker_config_from_env(env: &worker::Env) -> auth::WorkerConfig {
     cfg.allowed_uids = env_opt_str(env, "PIKA_ALLOWED_UIDS")
         .and_then(|raw| auth::parse_allowed_uids(&raw));
     // RFC-016 §7.2: derive Cloud Conversations & Cloud Bots availability automatically from
-    // `PIKA_CONV` binding presence, consolidating drain/pause into `PIKA_CLOUD_EMERGENCY_DRAIN`.
+    // `PIKA_CONV` binding presence, consolidating drain/pause into `PIKA_CLOUD_EMERGENCY_DRAIN`
+    // while failing closed on legacy pre-0.11.0 `PIKA_CLOUD_CONV_DRAIN_MODE` /
+    // `PIKA_CLOUD_CONV_PAUSE_EXEC` env vars so an upgrade never silently lifts an active drain.
+    let emergency_drain = resolve_cloud_emergency_drain(
+        env_bool_default_false(env, "PIKA_CLOUD_EMERGENCY_DRAIN"),
+        env_bool_default_false(env, "PIKA_CLOUD_CONV_DRAIN_MODE"),
+        env_bool_default_false(env, "PIKA_CLOUD_CONV_PAUSE_EXEC"),
+    );
     derive_cloud_conv_config(
         &mut cfg,
         env.service("PIKA_CONV").is_ok(),
-        env_opt_bool(env, "PIKA_CLOUD_CONV_ENABLED"),
-        env_opt_bool(env, "PIKA_CLOUD_CONV_ACCEPT_NEW"),
-        env_opt_bool(env, "PIKA_CLOUD_CONV_PAUSE_EXEC"),
-        env_opt_bool(env, "PIKA_CLOUD_CONV_DRAIN_MODE"),
-        env_bool_default_false(env, "PIKA_CLOUD_EMERGENCY_DRAIN"),
+        emergency_drain,
         env_bool_default_false(env, "PIKA_CLOUD_CONV_INSECURE"),
     );
     cfg.cloud_conv_secret = env_opt_str(env, "PIKA_CLOUD_CONV_SECRET");
@@ -2811,7 +2808,7 @@ mod entrypoints {
                 if let Some(conv_id) =
                     crate::cloud_edge::match_edge_cloud_release_route(&resolved.rel_path)
                 {
-                    if !cfg.cloud_conv_enabled && !cfg.cloud_conv_drain_mode {
+                    if !cfg.cloud_conv_bound {
                         return api_err_response(
                             ApiError::new(404, "cloud_conv_disabled"),
                             &req_id,

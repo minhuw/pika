@@ -53,8 +53,7 @@ const TEST_VAULT_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef01
 fn setup_harness() -> WorkerHarness {
     let mut h = WorkerHarness::rfc008();
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
-    h.worker_cfg.cloud_conv_enabled = true;
-    h.worker_cfg.cloud_conv_accept_new = true;
+    h.worker_cfg.cloud_conv_bound = true;
     put_magpie_settings(
         &h.meta,
         &h.clock,

@@ -53,8 +53,7 @@ fn harness() -> WorkerHarness {
     let h = WorkerHarness::new(WorkerConfig {
         auth_mode: AuthMode::None,
         vault_key: Some("0123456789abcdef".repeat(4)),
-        cloud_conv_enabled: true,
-        cloud_conv_accept_new: true,
+        cloud_conv_bound: true,
         cloud_conv_insecure: true,
         cloud_conv_secret: Some(["cloud", "conv", "test", "value"].join("-")),
         ..Default::default()

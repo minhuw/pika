@@ -140,15 +140,13 @@ export type ErrorCode = typeof ERROR_CODES[number];
 
 /**
  * What a daemon offers, in `welcome.capabilities`: core (`terminal`, `files`, `agent`) and optional
- * (`bots`, `browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`, `safe-write`, `dismiss-interruption`,
- * `webhook-run-again`, `file-review`, `fs-read-bytes`, `review-folder`) capability flags.
+ * (`browser`, `desktop`, `rtc`, `lsp`, `search`, `magpie-quota`, `safe-write`, `dismiss-interruption`,
+ * `file-review`, `fs-read-bytes`, `review-folder`) capability flags.
  *
  * `safe-write`: `fs.write` keeps a symbolic link, and of two writes from the same content it accepts one. A client saves
  * a file by itself, without a key press of the owner, only where this is offered.
  *
  * `dismiss-interruption`: the node answers `agent.dismiss_interruption`.
- *
- * `webhook-run-again`: the node answers `bot.webhook.run_again`.
  *
  * `file-review`: Review of local Markdown files. Older nodes have only Direct.
  *
@@ -171,7 +169,7 @@ export const REVIEW_FOLDER_CAPABILITY = "review-folder";
 export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "webhook-run-again", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY,
+	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -193,7 +191,7 @@ export const SETUP_ROLE = "setup";
 /** Environment of a `worktree.create` setup terminal. */
 export const SETUP_ENV = { worktree: "PIKA_WORKTREE_PATH", checkout: "PIKA_CHECKOUT_PATH", branch: "PIKA_WORKTREE_BRANCH" } as const;
 export const SERVICE_TIERS = ["standard", "fast", "flex"] as const;
-export const AGENT_KINDS = ["agent", "conversation", "bot"] as const;
+export const AGENT_KINDS = ["agent", "conversation"] as const;
 export const BOT_PERMISSION_MODES = ["read-only", "propose-only", "full-access"] as const;
 export const BOT_TRIGGER_KINDS = [
 	"chat", "cron", "interval", "once", "webhook", "chatroom", "look_around", "memory_upkeep",
@@ -1296,8 +1294,6 @@ const serverToNodeSchemas = {
 	pong: s.empty,
 	pending_deletes: s.obj({ sessionIds: s.arr(safeId, 1_000) }),
 	settings_sync: s.obj({ scope: label(64), revision: int(0) }),
-	bot_sync: s.obj({ botId: s.opt(safeId), revision: s.opt(int(0)) }),
-	bot_webhook: s.obj({ delivery: botWebhookDeliveryRecordSchema }),
 	"agent.sync.ok": s.openObj({
 		assignments: s.opt(s.arr(anyObj, LIMITS.maxCatalogAgents)),
 		rooms: s.opt(s.arr(anyObj, 512)),
@@ -1744,7 +1740,6 @@ const agentInfoSchema = s.obj(
 		sessionModes: s.opt(s.arr(label(64), 64)), kind: s.opt(agentKindSchema), workspaceId: s.opt(safeId),
 		projectKey: s.opt(projectKey), projectName: s.opt(label(1_024)), projectRoot: s.opt(absPath),
 		conversationTools: s.opt(conversationToolsSchema), activeDescendants: s.opt(int(0)),
-		botId: s.opt(safeId), botPermissionMode: s.opt(botPermissionModeSchema), botTriggerKind: s.opt(botTriggerKindSchema),
 		interruptedByRestart: s.opt(interruptedByRestartSchema), failedTurn: s.opt(failedTurnSchema), sandbox: s.opt(agentSandboxStateSchema),
 		controller: s.opt(agentControllerInfoSchema),
 	},
@@ -1753,14 +1748,9 @@ const agentInfoSchema = s.obj(
 			if (utf8Length(JSON.stringify(info)) > LIMITS.maxAgentEventBytes) return false;
 			if (info.kind === "conversation") {
 				return info.workspaceId === undefined && info.projectKey === undefined && info.projectName === undefined
-					&& info.projectRoot === undefined && info.botId === undefined && info.botPermissionMode === undefined
-					&& info.botTriggerKind === undefined;
+					&& info.projectRoot === undefined;
 			}
-			if (info.kind === "bot") {
-				return info.conversationTools === undefined;
-			}
-			return info.conversationTools === undefined && info.botId === undefined && info.botPermissionMode === undefined
-				&& info.botTriggerKind === undefined;
+			return info.conversationTools === undefined;
 		},
 	},
 );
@@ -2472,7 +2462,6 @@ export function parseLspReply<K extends LspRequestType>(
 const agentSpawnProfileSchema = s.disc("kind", {
 	coding: s.obj({ cwd: absPath }),
 	conversation: s.obj({ tools: s.opt(conversationToolsSchema) }),
-	bot: s.obj({ botId: safeId }),
 });
 export type AgentSpawnProfile = Infer<typeof agentSpawnProfileSchema>;
 export const isAgentSpawnProfile = s.guard(agentSpawnProfileSchema);
@@ -2487,7 +2476,6 @@ const spawnBase = {
 const providerRequiresModel = (m: { provider?: string; model?: string }) => m.provider === undefined || m.model !== undefined;
 const byTermId = s.obj({ terminalId: id });
 const byAgentId = s.obj({ agentId: id });
-const byBotId = s.obj({ botId: safeId });
 const bySessionId = s.obj({ sessionId: safeId });
 const byPath = s.obj({ path: absPath });
 const byCheckoutId = s.obj({ checkoutId: checkoutIdSchema });
@@ -2595,34 +2583,6 @@ const requestSchemas = {
 	),
 	"agent.models": s.empty,
 	"conversation.updateTools": s.obj({ agentId: id, conversationTools: conversationToolsSchema }),
-	"bot.list": s.empty,
-	"bot.sync": s.obj({ botId: s.opt(safeId) }),
-	"bot.run.trigger": s.obj({
-		botId: safeId,
-		automationId: s.opt(safeId),
-		triggerKind: s.opt(botRunTriggerKindSchema),
-		prompt: s.opt(nonBlankString(LIMITS.maxAgentCommandBytes)),
-	}),
-	/**
-	 * Runs a webhook's failed delivery of an entry in "Needs you" again (`botNeedFailure`), or the next older one when its
-	 * payload is gone. It only names the delivery: the node asks the server for the payload, which stays untrusted.
-	 */
-	"bot.webhook.run_again": s.obj({ botId: safeId, needId: safeId, deliveryId: safeId }),
-	"bot.run.stop": s.obj({ botId: safeId, runId: safeId }),
-	"bot.runs.list": s.obj({ botId: safeId, limit: s.opt(int(1, LIMITS.maxBotPageLimit)) }),
-	"bot.needs.list": s.obj({ botId: s.opt(safeId), status: s.opt(botNeedStatusSchema) }),
-	"bot.needs.resolve": s.obj({
-		botId: safeId,
-		needId: safeId,
-		status: botNeedResolutionStatusSchema,
-		resolution: s.opt(str(16 * KiB)),
-	}),
-	"bot.memory.read": byBotId,
-	"bot.memory.write": s.obj(
-		{ botId: safeId, soulMd: s.opt(str(LIMITS.maxBotMemoryBytes)), memoryMd: s.opt(str(LIMITS.maxBotMemoryBytes)) },
-		{ refine: m => m.soulMd !== undefined || m.memoryMd !== undefined },
-	),
-	"bot.memory.undo": byBotId,
 	"models.status": s.empty,
 	"models.login_start": s.obj({ providerId: agentIdent, authType: modelAuthType }),
 	"models.login_respond": s.obj(
@@ -2952,17 +2912,6 @@ export interface Results {
 	"agent.take_over": AgentTakeOverResult;
 	"agent.models": Infer<typeof agentModelsResultSchema>;
 	"conversation.updateTools": { agent: AgentInfo };
-	"bot.list": { bots: BotRecord[]; truncated?: boolean };
-	"bot.sync": { synced: number };
-	"bot.run.trigger": { run: BotRunRecord };
-	"bot.webhook.run_again": { run: BotRunRecord };
-	"bot.run.stop": { ok: true };
-	"bot.runs.list": { runs: BotRunRecord[]; truncated?: boolean };
-	"bot.needs.list": { needs: BotNeedRecord[]; truncated?: boolean };
-	"bot.needs.resolve": { need: BotNeedRecord };
-	"bot.memory.read": BotMemorySnapshot;
-	"bot.memory.write": BotMemorySnapshot;
-	"bot.memory.undo": BotMemoryUndoResult;
 	"models.status": { providers: ModelProviderStatus[] };
 	"models.login_start": { loginId: string; providerId: string; authType: ModelAuthType };
 	"models.login_respond": Empty;
@@ -3091,9 +3040,6 @@ const nodeEventSchemas = {
 		desktopMode: s.opt(controlMode), leaseActive: s.opt(s.bool), reason: s.opt(str(512)),
 		p2pBytes: s.opt(int(0)), turnBytes: s.opt(int(0)),
 	}),
-	"bot.updated": s.obj({ bot: botRecordSchema }),
-	"bot.run.updated": s.obj({ run: botRunRecordSchema }),
-	"bot.need.updated": s.obj({ need: botNeedRecordSchema }),
 	/** Sent ONLY inside an AES-256-GCM encrypted record after the node accepts `hs3` for a `confirm_on_approver` token. */
 	hs_wait: s.obj({ pid: pairPid, checkCode: pairCheckCode, remainingMs: s.opt(int(0)), expiresAt: s.opt(time) }),
 	/** Additive signal sent to open authorized channels whenever the node's allowlist or pending clients change. */

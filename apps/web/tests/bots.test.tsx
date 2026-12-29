@@ -10,18 +10,16 @@ import type {
 	BotRunRecord,
 	BotWebhookDeliveryRecord,
 	BotWebhookRecord,
-	ClientMessage,
-	NodeMessage,
 } from "../src/nodes/contract";
 import { railAgents } from "../src/nodes/workspace/AgentRail";
-import { type BotDetailData, BotsCanvas, type BotsCanvasProps, BotsSidebar, type BotWorkspaceTab } from "../src/nodes/workspace/BotsView";
+import { type BotDetailData, BotsCanvas, type BotsCanvasProps, BotsSidebar } from "../src/nodes/workspace/BotsView";
 import { parseLookAroundScheduleInput } from "../src/nodes/workspace/bots/BotAutomationsTab";
 import { resolveBotChatModelSelection } from "../src/nodes/workspace/bots/BotChatTab";
 import { saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { renderHook } from "@testing-library/react";
 import { mergeBotNeeds, useBotsWorkspace } from "../src/pages/workspace/useBotsWorkspace";
 import { nodeCrypto, settle } from "./support/fakeNode";
-import { connectFakeClient, jsonResponse, makeAgent, reply } from "./support/workspace";
+import { connectFakeClient, jsonResponse, makeAgent } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 beforeAll(() => {
@@ -172,7 +170,7 @@ function makeNode(
 	opts: { online?: boolean; capabilities?: string[]; agents?: AgentInfo[]; threads?: Map<string, AgentThreadState> } = {},
 ): NodeView {
 	const online = opts.online ?? true;
-	const capabilities = opts.capabilities ?? ["agent", "bots"];
+	const capabilities = opts.capabilities ?? ["agent"];
 	return {
 		info: { id, name, online },
 		link: online
@@ -219,7 +217,6 @@ function makeBotCanvasProps(overrides: Partial<BotsCanvasProps> = {}): BotsCanva
 		onCreateBot: vi.fn(async () => {}),
 		onUpdateBot: vi.fn(async () => {}),
 		onDeleteBot: vi.fn(async () => {}),
-		onMoveBot: vi.fn(async () => {}),
 		onUndoMemory: vi.fn(async () => {}),
 		onCreateAutomation: vi.fn(async () => {}),
 		onUpdateAutomation: vi.fn(async () => {}),
@@ -310,101 +307,21 @@ describe("PikaApi /api/v1/bots/* HTTP client", () => {
 	});
 });
 
-describe("NodesClient bot.* RPCs & live events", () => {
-	it("wires bot.* RPCs, reduces bot.updated / bot.run.updated / bot.need.updated events, and excludes bot agents from AgentRail", async () => {
-		const bot = sampleBot();
-		const run = sampleRun();
-		const need = sampleNeed();
-		const botAgent = makeAgent({ agentId: "ag-bot-1", kind: "bot", botId: "bot_1", botPermissionMode: "propose-only", name: "Release Shepherd" });
+describe("AgentRail agent filtering", () => {
+	it("includes coding agents and excludes conversation agents from AgentRail", async () => {
+		const convAgent = makeAgent({ agentId: "ag-conv-1", kind: "conversation", name: "Scratchpad" });
 		const codingAgent = makeAgent({ agentId: "ag-code-1", name: "Feature Work" });
-		const sent: ClientMessage[] = [];
 
-		const { fake, client } = await connectFakeClient({
+		const { client } = await connectFakeClient({
 			nodeId: "n1",
-			capabilities: ["agent", "bots"],
-			agents: [codingAgent, botAgent],
+			capabilities: ["agent"],
+			agents: [codingAgent, convAgent],
 			checkouts: [],
-			onMessage: (msg, node) => {
-				sent.push(msg);
-				if (!("id" in msg)) return;
-				switch (msg.type) {
-					case "bot.list":
-						reply(node, msg.id, { bots: [bot] });
-						return true;
-					case "bot.sync":
-						reply(node, msg.id, { synced: 1 });
-						return true;
-					case "agent.spawn":
-						if (msg.profile.kind === "bot") {
-							reply(node, msg.id, { agent: botAgent, attached: true, promptAccepted: true });
-							return true;
-						}
-						return;
-					case "bot.run.trigger":
-						reply(node, msg.id, { run });
-						return true;
-					case "bot.webhook.run_again":
-						reply(node, msg.id, { run: { ...run, id: `again_${msg.needId}_${msg.deliveryId}` } });
-						return true;
-					case "bot.run.stop":
-						reply(node, msg.id, { ok: true });
-						return true;
-					case "bot.runs.list":
-						reply(node, msg.id, { runs: [run] });
-						return true;
-					case "bot.needs.list":
-						reply(node, msg.id, { needs: [need] });
-						return true;
-					case "bot.needs.resolve":
-						reply(node, msg.id, { need: { ...need, status: msg.status, resolution: msg.resolution ?? null } });
-						return true;
-					case "bot.memory.read":
-						reply(node, msg.id, { soulMd: bot.soulMd ?? "", memoryMd: bot.memoryMd ?? "", hasUndo: true });
-						return true;
-					case "bot.memory.write":
-						reply(node, msg.id, { soulMd: msg.soulMd ?? "", memoryMd: msg.memoryMd ?? "", hasUndo: true });
-						return true;
-					case "bot.memory.undo":
-						reply(node, msg.id, { memoryMd: "previous memory", hasUndo: false });
-						return true;
-				}
-			},
 		});
 
-		// AgentRail must not mix bot agents into coding threads
 		const snap0 = client.getSnapshot();
 		const listedRail = railAgents(snap0.nodes, () => "other", () => undefined);
 		expect(listedRail.map((item) => item.agent?.agentId)).toEqual(["ag-code-1"]);
-		expect(snap0.nodes[0]?.agents?.find((a) => a.agentId === "ag-bot-1")).toMatchObject({
-			kind: "bot",
-			botId: "bot_1",
-			botPermissionMode: "propose-only",
-		});
-
-		expect(await client.listBots("n1")).toHaveLength(1);
-		expect(await client.syncBots("n1", "bot_1")).toBe(1);
-		expect((await client.spawnBotChat("n1", { botId: "bot_1", autoAttach: true, initialPrompt: { message: "Check main" } })).agentId).toBe("ag-bot-1");
-		expect((await client.triggerBotRun("n1", { botId: "bot_1", automationId: "auto_1", triggerKind: "cron" })).id).toBe("run_1");
-		expect((await client.runBotWebhookAgain("n1", { botId: "bot_1", needId: "need_1", deliveryId: "whd_1" })).id).toBe("again_need_1_whd_1");
-		expect(await client.stopBotRun("n1", "bot_1", "run_1")).toBe(true);
-		expect(await client.listBotRuns("n1", "bot_1")).toHaveLength(1);
-		expect(await client.listBotNeeds("n1", { botId: "bot_1" })).toHaveLength(1);
-		expect((await client.resolveBotNeed("n1", { botId: "bot_1", needId: "need_1", status: "resolved", resolution: "Done" })).status).toBe("resolved");
-		expect((await client.readBotMemory("n1", "bot_1")).hasUndo).toBe(true);
-		expect((await client.writeBotMemory("n1", { botId: "bot_1", memoryMd: "updated" })).memoryMd).toBe("updated");
-		expect((await client.undoBotMemory("n1", "bot_1")).hasUndo).toBe(false);
-
-		// Live events update NodeView state
-		await fake.send({ type: "bot.updated", bot: { ...bot, name: "Live Updated Bot" } } as NodeMessage);
-		await fake.send({ type: "bot.run.updated", run: { ...run, status: "succeeded", finishedAt: NOW_MS } } as NodeMessage);
-		await fake.send({ type: "bot.need.updated", need: { ...need, id: "need_live", title: "Live question", status: "open" } } as NodeMessage);
-		await settle(15);
-
-		const snap = client.getSnapshot().nodes[0]!;
-		expect(snap.bots?.find((b) => b.id === "bot_1")?.name).toBe("Live Updated Bot");
-		expect(snap.botRuns?.get("bot_1")?.find((r) => r.id === "run_1")?.status).toBe("succeeded");
-		expect(snap.botNeeds?.get("bot_1")?.some((n) => n.id === "need_live")).toBe(true);
-		expect(sent.some((m) => m.type === "agent.spawn" && m.profile.kind === "bot" && m.profile.botId === "bot_1")).toBe(true);
 
 		client.dispose();
 		await act(() => settle(10));
@@ -428,70 +345,6 @@ describe("the link to a bot (`?bot=`)", () => {
 		await waitFor(() => expect(q("[data-bot-title]")?.textContent).toBe("Linked Bot"), { timeout: 5_000 });
 		expect(q("[data-bot-run-row='run_f']")?.textContent).toContain("401 invalid key");
 		expect(screen.getByTestId("loc").textContent).toBe("/workspace");
-	});
-
-	it("offers Dismiss beside Continue in a chat that a restart cut off, and only with a node that knows it", async () => {
-		const bot = sampleBot();
-		const chat = makeAgent({
-			agentId: "ag-chat", kind: "bot", botId: bot.id, botTriggerKind: "chat", botPermissionMode: "propose-only", name: "Chat",
-			runState: "interrupted", interruptedByRestart: { at: 1, doing: "Running bash" },
-		});
-		for (const knows of [true, false]) {
-			const { rpcCalls, view, client } = await mountWorkspacePage({
-				agents: [chat],
-				capabilities: ["agent", "bots", ...(knows ? ["dismiss-interruption"] : [])],
-				initialPath: `/workspace?bot=${bot.id}`,
-				fetchOverride: (url) => {
-					if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [bot] });
-					if (url.endsWith(`/api/v1/bots/${bot.id}`)) return jsonResponse({ bot, automations: [], webhooks: [], runs: [], needs: [] });
-					return undefined;
-				},
-				onMessage: (msg, node) => {
-					if (msg.type !== "agent.dismiss_interruption") return;
-					const { interruptedByRestart: _gone, ...rest } = chat;
-					reply(node, msg.id, { agent: { ...rest, runState: "hibernated" } });
-					return true;
-				},
-			});
-			await waitFor(() => expect(q("[data-bot-tab='chat']")).not.toBeNull(), { timeout: 5_000 });
-			fireEvent.click(q("[data-bot-tab='chat']")!);
-			await waitFor(() => expect(q("[data-agent-continue]")).not.toBeNull(), { timeout: 5_000 });
-			expect(q("[data-agent-dismiss]") !== null).toBe(knows);
-			if (knows) {
-				fireEvent.click(q("[data-agent-dismiss]")!);
-				await waitFor(() => expect(q("[data-agent-interrupted]")).toBeNull());
-				expect(rpcCalls.filter((call) => call.type === "agent.dismiss_interruption")).toEqual([expect.objectContaining({ agentId: "ag-chat" })]);
-				expect(rpcCalls.some((call) => call.type === "agent.command")).toBe(false);
-			}
-			view.unmount();
-			client.dispose();
-		}
-	});
-
-	it("asks the node for Run again of a webhook's event by its name only", async () => {
-		const bot = sampleBot();
-		const failure = { kind: "failed", task: "webhook:wh_1", triggerKind: "webhook", count: 1, lastAt: NOW_MS, deliveries: [{ id: "whd_1", expiresAt: EXPIRES_MS }] };
-		const need = sampleNeed({ id: "need_h", kind: "suggestion", title: "GitHub webhook failed", metadata: { failure } });
-		const { rpcCalls } = await mountWorkspacePage({
-			capabilities: ["agent", "bots", "webhook-run-again"],
-			initialPath: `/workspace?bot=${bot.id}`,
-			fetchOverride: (url) => {
-				if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [bot] });
-				if (url.endsWith(`/api/v1/bots/${bot.id}`)) return jsonResponse({ bot, automations: [], webhooks: [], runs: [], needs: [need] });
-				return undefined;
-			},
-			onMessage: (msg, node) => {
-				if (msg.type !== "bot.webhook.run_again") return;
-				reply(node, msg.id, { run: sampleRun({ id: "run_again", status: "queued", triggerKind: "webhook" }) });
-				return true;
-			},
-		});
-		await waitFor(() => expect(q<HTMLButtonElement>("[data-bot-need-run-again='need_h']")?.disabled).toBe(false), { timeout: 5_000 });
-		fireEvent.click(q("[data-bot-need-run-again='need_h']")!);
-		await waitFor(() => expect(q("[data-bot-run-row='run_again']")).not.toBeNull());
-		const { id: _id, ...asked } = rpcCalls.find((call) => call.type === "bot.webhook.run_again")!;
-		expect(asked).toEqual({ type: "bot.webhook.run_again", botId: "bot_1", needId: "need_h", deliveryId: "whd_1" });
-		expect(rpcCalls.some((call) => call.type === "bot.run.trigger")).toBe(false);
 	});
 });
 
@@ -550,21 +403,14 @@ describe("BotsSidebar & NewBotDialog", () => {
 });
 
 describe("BotsCanvas 4-tab workspace", () => {
-	it("handles Host Machine Switcher ('Move to machine…') with clear non-carryover warning", async () => {
+	it("renders top strip with host badge and needs count without legacy MoveHostDialog switcher", () => {
 		const props = makeBotCanvasProps();
 		render(<BotsCanvas {...props} />);
 
 		expect(q("[data-bots-top-strip]")?.className).toContain("h-11");
 		expect(q("[data-bot-tab-needs-count]")?.textContent).toBe("1");
-
-		fireEvent.click(q("[data-bot-host-switcher]")!);
-		fireEvent.click(await waitForEl("[data-bot-host-option='n2']"));
-		const dialog = await waitForEl("[data-move-bot-dialog]");
-		expect(dialog.textContent).toContain("do not carry over");
-		expect(dialog.textContent).toContain("informed of this machine change");
-
-		fireEvent.click(q("[data-confirm-move-bot]", dialog)!);
-		await waitFor(() => expect(props.onMoveBot).toHaveBeenCalledWith("bot_1", "n2"));
+		expect(q("[data-bot-host-badge]")?.textContent).toContain("mac-studio");
+		expect(q("[data-bot-host-switcher]")).toBeNull();
 	});
 
 	it("renders Overview tab with Needs you resolution and Recent runs Stop action", async () => {
@@ -748,47 +594,12 @@ describe("BotsCanvas 4-tab workspace", () => {
 		await waitFor(() => expect(props.onDeleteBot).toHaveBeenCalledWith("bot_1"));
 	});
 
-	it("renders Chat tab with active AgentThreadView + botPermissionMode pill (no selfdrive pill), draft spawn, and graceful offline notice", async () => {
-		const botAgent = makeAgent({
-			agentId: "ag-bot-1",
-			kind: "bot",
-			botId: "bot_1",
-			botPermissionMode: "propose-only",
-			name: "Release Shepherd",
-		});
-		const botThread: AgentThreadState = {
-			agentId: "ag-bot-1",
-			attached: true,
-			hydrationState: "hydrated",
-			generation: 1,
-			sessionId: botAgent.sessionId,
-			leafId: null,
-			entries: [],
-			hasMoreBefore: false,
-			resync: false,
-			runState: "idle",
-			streamingMessages: [],
-			bashExecutions: [],
-			processes: [],
-			loadedEntries: {},
-			notices: [],
-		};
-		const activeProps = makeBotCanvasProps({
-			activeTab: "chat" as BotWorkspaceTab,
-			nodes: [
-				makeNode("n1", "mac-studio", { agents: [botAgent], threads: new Map([["ag-bot-1", botThread]]) }),
-				makeNode("n2", "gpu-dev-01", { online: false }),
-			],
-		});
-		const view = render(<BotsCanvas {...activeProps} />);
-		expect(q("[data-bot-chat-active='ag-bot-1']")).not.toBeNull();
-		expect(q("[data-bot-permission-pill='propose-only']")).not.toBeNull();
-		expect(q("[data-mode-pill]")).toBeNull();
-		view.unmount();
-
+	it("renders Chat tab draft spawn and graceful offline notice", async () => {
 		// Draft chat spawn when no chat agent exists yet
 		const draftProps = makeBotCanvasProps({ activeTab: "chat" });
 		const draftView = render(<BotsCanvas {...draftProps} />);
+		expect(q("[data-bot-permission-pill='propose-only']")).not.toBeNull();
+		expect(q("[data-mode-pill]")).toBeNull();
 		fireEvent.change(q<HTMLTextAreaElement>("[data-composer-textarea]")!, { target: { value: "Summarize nightly status" } });
 		fireEvent.click(q("[data-composer-send]")!);
 		await waitFor(() =>
@@ -796,7 +607,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 		);
 		draftView.unmount();
 
-		// Offline host machine notice with Move to another machine CTA
+		// Offline host machine notice
 		const offlineBot = sampleBot({ hostNodeId: "n2" });
 		const offlineProps = makeBotCanvasProps({
 			activeTab: "chat",
@@ -807,10 +618,10 @@ describe("BotsCanvas 4-tab workspace", () => {
 		render(<BotsCanvas {...offlineProps} />);
 		const offlineEl = q("[data-bot-chat-offline]")!;
 		expect(offlineEl.textContent).toContain("gpu-dev-01 is offline");
-		expect(q("[data-bot-move-cta]", offlineEl)?.textContent).toContain("Move to another machine");
+		expect(q("[data-bot-move-cta]", offlineEl)).toBeNull();
 	});
 
-	it("prevents stale open live needs from overwriting server-resolved needs and syncs NodesClient cache", async () => {
+	it("prevents stale open live needs from overwriting server-resolved needs", () => {
 		const serverResolved = sampleNeed({
 			id: "need_1",
 			status: "resolved",
@@ -824,25 +635,9 @@ describe("BotsCanvas 4-tab workspace", () => {
 		expect(merged.find((n) => n.id === "need_1")?.status).toBe("resolved");
 		expect(merged.find((n) => n.id === "need_1")?.resolution).toBe("Approved via HTTP");
 		expect(merged.find((n) => n.id === "need_2")?.status).toBe("open");
-
-		// NodesClient.syncBotNeed updates cached botNeeds immediately upon HTTP resolve
-		const { client, node } = await connectFakeClient({
-			nodeId: "n1",
-			capabilities: ["terminal", "files", "agent", "bots"],
-			agents: [],
-			checkouts: [],
-		});
-		await node.send({ type: "bot.need.updated", need: staleLiveOpen } as NodeMessage);
-		await settle(15);
-		expect(client.getSnapshot().nodes[0]?.botNeeds?.get("bot_1")?.[0]?.status).toBe("open");
-
-		client.syncBotNeed("n1", serverResolved);
-		expect(client.getSnapshot().nodes[0]?.botNeeds?.get("bot_1")?.[0]?.status).toBe("resolved");
-		client.dispose();
-		await act(() => settle(10));
 	});
 
-	it("parses provider/model & bare defaultModel cleanly, resets BotChatTab on bot switch, and ignores automated runs in Chat tab", async () => {
+	it("parses provider/model & bare defaultModel cleanly and resets BotChatTab on bot switch", async () => {
 		const providers = [
 			{
 				providerId: "anthropic",
@@ -910,32 +705,6 @@ describe("BotsCanvas 4-tab workspace", () => {
 			),
 		);
 		unmount();
-
-		// Automated background bot runs do NOT hijack the interactive Chat tab
-		const interactiveChat = makeAgent({
-			agentId: "ag-chat",
-			kind: "bot",
-			botId: "bot_1",
-			botPermissionMode: "propose-only",
-			botTriggerKind: "chat",
-			updatedAt: 1_000,
-		});
-		const newerAutomatedRun = makeAgent({
-			agentId: "ag-look-around",
-			kind: "bot",
-			botId: "bot_1",
-			botPermissionMode: "read-only",
-			botTriggerKind: "look_around",
-			updatedAt: 9_999,
-		});
-		const autoProps = makeBotCanvasProps({
-			activeTab: "chat",
-			nodes: [makeNode("n1", "mac-studio", { agents: [interactiveChat, newerAutomatedRun] })],
-		});
-		const autoView = render(<BotsCanvas {...autoProps} />);
-		expect(q("[data-bot-chat-active='ag-chat']")).not.toBeNull();
-		expect(q("[data-bot-chat-active='ag-look-around']")).toBeNull();
-		autoView.unmount();
 	});
 
 	it("normalizes Look around interval schedules, preserves maxProposalsPerDay = 0, and validates absolute CWD in Identity tab", async () => {
@@ -998,7 +767,7 @@ describe("BotsCanvas 4-tab workspace", () => {
 			metadata: { failureKind: "failed", triggerKind: "cron", automationId: "auto_1", lastAt: NOW_MS + 10_000 },
 		});
 
-		// 1. Stale "running" entry in hostNode.botRuns must not regress a terminal "failed" run from /api/v1/bots/:id.
+		// Stale "running" entry in hostNode.botRuns must not regress a terminal "failed" run from /api/v1/bots/:id.
 		const api = {
 			bots: vi.fn(async () => ({ bots: [bot] })),
 			bot: vi.fn(async () => ({
@@ -1019,22 +788,5 @@ describe("BotsCanvas 4-tab workspace", () => {
 		expect(result.current.detail?.runs[0]?.status).toBe("failed");
 		expect(result.current.detail?.runs[0]?.error).toContain("daemon stopped");
 		unmount();
-
-		// 2. NodesClient clears stale cached botRuns when a node's channel closes (e.g. daemon restart).
-		const { client, node } = await connectFakeClient({
-			nodeId: "n1",
-			capabilities: ["terminal", "files", "agent", "bots"],
-			agents: [],
-			checkouts: [],
-		});
-		await node.send({ type: "bot.run.updated", run: runningRun } as NodeMessage);
-		await settle(15);
-		expect(client.getSnapshot().nodes[0]?.botRuns?.get("bot_1")?.[0]?.status).toBe("running");
-
-		node.closeChannel("node_offline");
-		await settle(15);
-		expect(client.getSnapshot().nodes[0]?.botRuns?.get("bot_1")).toBeUndefined();
-		client.dispose();
-		await act(() => settle(10));
 	});
 });

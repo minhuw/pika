@@ -5,20 +5,16 @@
  * 3. `pika-term/1` DataChannel restriction to documented `term.*` operations only
  * 4. `snapshot.ts` `fitsSnapshotLimits` (`<= 700 KiB` + `argv` metadata), `term.attach` rollback on overflow, `term.list` `<= 700 KiB`
  * 5. `files.ts` (`fs.read`/`fs.gitShow` 400 KiB newlines, `fs.readDir` byte cap, `fs.list`/`git.status` JSON cap) & `checkouts.listOf` `<= 700 KiB`
- * 6. `bot.ts` (`bot.memory.write` preflight before disk/DB/server mutation, `bot.runs.list` 50x16 KiB cap, `bot.list`/`bot.needs.list` 700 KiB + no first-item bypass)
  */
 import { randomBytes } from "node:crypto";
 import { createServer, type Server as HttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 import { finishClientHandshake, generateIdentity, startHandshake, type Identity, type Session } from "@pika/protocol/crypto";
 import {
-	isBotNeedRecord,
-	isBotRecord,
-	isBotRunRecord,
 	LIMITS,
 	maxInnerJsonForFrame,
 	parseNodeMessage,
@@ -26,8 +22,6 @@ import {
 	producerJsonBudgetForFrame,
 	utf8Length,
 	type Body,
-	type BotNeedRecord,
-	type BotRecord,
 	type Checkout,
 	type Hs2,
 	type NodeMessage,
@@ -36,7 +30,6 @@ import {
 	type TerminalInfo,
 } from "@pika/protocol/protocol";
 import type { CatalogAgentRecord } from "../src/agent.ts";
-import { botDirectory } from "../src/bot.ts";
 import { listOf } from "../src/checkouts.ts";
 import { Daemon, type Peer } from "../src/daemon.ts";
 import { Files } from "../src/files.ts";
@@ -429,34 +422,19 @@ describe("Step 0: Link welcome.limits.maxFrameBytes, Daemon.handle reply guard, 
 		expect(h.daemon.effectiveMaxInnerJson(h.channelPeer)).toBe(expectedMaxInner);
 		expect(h.channelPeer.maxInnerJsonBytes?.()).toBe(expectedMaxInner);
 
-		// 1. Daemon.handle reply overflow guard: seed a bot whose on-disk MEMORY.md was edited past 800 KiB
-		await h.daemon.bots!.applyServerSyncSnapshot({
-			bots: [
-				{
-					id: "bot_bigdisk",
-					slug: "big-disk",
-					name: "Big Disk",
-					hostNodeId: "node-1",
-					hostGeneration: 1,
-					soulMd: "ok",
-					memoryMd: "ok",
-					hasUndo: false,
-					permissionMode: "propose-only",
-					memoryUpkeep: { enabled: false },
-					enabled: true,
-					revision: 1,
-					createdAt: 1,
-					updatedAt: 1,
-				},
-			],
-			automations: [],
-		});
-		writeFileSync(join(botDirectory(h.home, "bot_bigdisk"), "MEMORY.md"), "M".repeat(820 * 1024));
-
-		const readErr = await h.client.requestError("bot.memory.read", { botId: "bot_bigdisk" });
-		expect(readErr.code).toBe("too_large");
-		expect(h.isWsClosed()).toBe(false);
-		expect(h.isChannelClosed()).toBe(false);
+		// 1. Daemon.handle reply overflow guard: force an oversized agent.list reply (> max inner JSON)
+		const origList = h.daemon.agents.list.bind(h.daemon.agents);
+		h.daemon.agents.list = (() => ({
+			agents: [{ agentId: "a_oversized", huge: "M".repeat(expectedMaxInner + 10_000) }],
+		})) as unknown as typeof h.daemon.agents.list;
+		try {
+			const listErr = await h.client.requestError("agent.list");
+			expect(listErr.code).toBe("too_large");
+			expect(h.isWsClosed()).toBe(false);
+			expect(h.isChannelClosed()).toBe(false);
+		} finally {
+			h.daemon.agents.list = origList;
+		}
 
 		// 2. Channel.send defensive guard for oversized EVENT (never seals oversized frame, emits compact too_large error notice)
 		const oversizedEvent = {
@@ -570,7 +548,6 @@ describe("Step 0: pika-term/1 DataChannel strict terminal-only boundary (daemon.
 			{ type: "term.create", id: "bad-term-create", cols: 80, rows: 24, cwd: env.workspace.dir },
 			{ type: "term.list", id: "bad-term-list" },
 			{ type: "clients.list", id: "bad-clients-list" },
-			{ type: "bot.list", id: "bad-bot-list" },
 		];
 		for (const rpc of disallowedRpcs) {
 			emitTermChannel(rpc);
@@ -807,203 +784,5 @@ describe("Step 0: Files & Checkouts 700 KiB budgets (files.ts, checkouts.ts)", (
 		const singleHuge = listOf([mkCheckout(0, 3_800)], 2_048);
 		expect(singleHuge.truncated).toBe(true);
 		expect(singleHuge.checkouts).toHaveLength(0);
-	});
-});
-
-describe("Step 0: Bot budgets & bot.memory.write preflight (bot.ts)", () => {
-	function makeBot(id: string, overrides: Partial<BotRecord> = {}): BotRecord {
-		return {
-			id,
-			slug: id.replace(/[^a-z0-9_-]/g, "-"),
-			name: `Bot ${id}`,
-			hostNodeId: "node-1",
-			hostGeneration: 1,
-			soulMd: "Initial soul",
-			memoryMd: "Initial memory",
-			hasUndo: false,
-			permissionMode: "propose-only",
-			// Disable built-in nightly 03:00 UTC memory_upkeep catch-up so tests running
-			// during 03:00–04:00 UTC do not fire an unrelated run sync during applyServerSyncSnapshot.
-			memoryUpkeep: { enabled: false },
-			enabled: true,
-			revision: 1,
-			createdAt: 1_700_000_000_000,
-			updatedAt: 1_700_000_000_000,
-			...overrides,
-		};
-	}
-
-	it("preflights bot.memory.write combined soulMd + memoryMd reply against <= 700 KiB BEFORE mutating disk, SQLite, or syncing", async () => {
-		const home = tempHome();
-		cleanups.push(() => home.cleanup());
-		ensureDirs(home);
-
-		let serverSyncCalls = 0;
-		const daemon = new Daemon({
-			paths: home,
-			nodeId: () => "node-1",
-			agentOptions: { workerPath: MOCK_AGENT_WORKER },
-			botOptions: {
-				getServer: () => ({ url: "http://127.0.0.1:9999", credential: `pkn_${"a".repeat(43)}` }),
-				fetchFn: (async () => {
-					serverSyncCalls++;
-					return new Response(JSON.stringify({ ok: true, bot: { revision: 2 } }), { status: 200 });
-				}) as typeof fetch,
-			},
-		});
-		cleanups.push(() => daemon.shutdown());
-
-		await daemon.bots!.applyServerSyncSnapshot({
-			bots: [makeBot("bot_mem", { soulMd: "original soul", memoryMd: "original memory" })],
-			automations: [],
-		});
-		const dir = botDirectory(home, "bot_mem");
-
-		// Each is 200 KiB raw (<= 256 KiB per-field limit), but newlines escape 2x -> 400 KiB + 400 KiB = 800 KiB JSON > 700 KiB!
-		const bigNewlines = "\n".repeat(200 * 1024);
-		await expect(
-			daemon.bots!.writeMemory({ botId: "bot_mem", soulMd: bigNewlines, memoryMd: bigNewlines }),
-		).rejects.toMatchObject({ code: "too_large" });
-
-		// NOTHING committed to disk, memory, or server!
-		expect(readFileSync(join(dir, "SOUL.md"), "utf8")).toBe("original soul");
-		expect(readFileSync(join(dir, "MEMORY.md"), "utf8")).toBe("original memory");
-		expect(daemon.bots!.readMemory({ botId: "bot_mem" })).toEqual({
-			soulMd: "original soul",
-			memoryMd: "original memory",
-			hasUndo: false,
-		});
-		expect(serverSyncCalls).toBe(0);
-
-		// Writing soulMd alone (200 KiB newlines = 400 KiB JSON <= 700 KiB) succeeds...
-		await daemon.bots!.writeMemory({ botId: "bot_mem", soulMd: bigNewlines });
-		expect(serverSyncCalls).toBe(1);
-
-		// ...then writing memoryMd alone (another 200 KiB newlines -> combined 800 KiB > 700 KiB) MUST fail BEFORE mutating MEMORY.md!
-		await expect(daemon.bots!.writeMemory({ botId: "bot_mem", memoryMd: bigNewlines })).rejects.toMatchObject({ code: "too_large" });
-		expect(readFileSync(join(dir, "MEMORY.md"), "utf8")).toBe("original memory");
-		expect(daemon.bots!.readMemory({ botId: "bot_mem" }).hasUndo).toBe(false);
-		expect(serverSyncCalls).toBe(1);
-	});
-
-	it("caps bot.runs.list (50 x 16 KiB summaries) to <= 700 KiB with truncated: true", async () => {
-		const home = tempHome();
-		cleanups.push(() => home.cleanup());
-		ensureDirs(home);
-
-		let runIdx = 0;
-		const daemon = new Daemon({
-			paths: home,
-			nodeId: () => "node-1",
-			agentOptions: { workerPath: MOCK_AGENT_WORKER },
-			botOptions: {
-				now: () => 1_700_000_000_000 + runIdx * 1000,
-				runExecutor: async () => ({
-					ok: true,
-					summary: `R${runIdx++}_`.padEnd(16 * 1024, "S"),
-				}),
-			},
-		});
-		cleanups.push(() => daemon.shutdown());
-
-		await daemon.bots!.applyServerSyncSnapshot({
-			bots: [makeBot("bot_runs")],
-			automations: [],
-		});
-
-		// Produce 50 completed runs each with a full 16 KiB summary (~800 KiB total > 700 KiB)
-		const runIds: string[] = [];
-		for (let i = 0; i < 50; i++) {
-			const { run } = daemon.bots!.triggerRun({ botId: "bot_runs", triggerKind: "once", prompt: `p${i}` });
-			runIds.push(run.id);
-		}
-		for (const id of runIds) {
-			const done = await daemon.bots!.awaitRun(id);
-			expect(done?.status).toBe("succeeded");
-		}
-
-		const listed = daemon.bots!.listRuns({ botId: "bot_runs", limit: 50 });
-		expect(listed.truncated).toBe(true);
-		expect(listed.runs.length).toBeGreaterThan(0);
-		expect(listed.runs.length).toBeLessThan(50);
-		for (const r of listed.runs) expect(isBotRunRecord(r)).toBe(true);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: listed }))).toBeLessThanOrEqual(LIMITS.maxProducerJsonBytes);
-
-		// Tight budget cannot be bypassed by item #0 either (compacts summary cleanly)
-		const tiny = daemon.bots!.listRuns({ botId: "bot_runs", limit: 50 }, 2_048);
-		expect(tiny.truncated).toBe(true);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: tiny }))).toBeLessThanOrEqual(2_048);
-		for (const r of tiny.runs) expect(isBotRunRecord(r)).toBe(true);
-	});
-
-	it("lowers bot.list and bot.needs.list ceilings to <= 700 KiB and eliminates first-item bypasses", async () => {
-		const home = tempHome();
-		cleanups.push(() => home.cleanup());
-		ensureDirs(home);
-
-		const daemon = new Daemon({
-			paths: home,
-			nodeId: () => "node-1",
-			agentOptions: { workerPath: MOCK_AGENT_WORKER },
-		});
-		cleanups.push(() => daemon.shutdown());
-
-		// Seed 4 bots each with 200 KiB soulMd + 200 KiB memoryMd (~1.6 MiB total)
-		const bots: BotRecord[] = Array.from({ length: 4 }, (_, i) =>
-			makeBot(`bot_large_${i}`, {
-				soulMd: "S".repeat(200 * 1024),
-				memoryMd: "M".repeat(200 * 1024),
-			}),
-		);
-		const needs: BotNeedRecord[] = Array.from({ length: 20 }, (_, i) => ({
-			id: `need_${String(i).padStart(3, "0")}`,
-			botId: "bot_large_0",
-			hostNodeId: "node-1",
-			kind: "proposal",
-			title: `Need ${i}`,
-			body: "B".repeat(50 * 1024),
-			status: "open",
-			createdAt: 1_700_000_000_000 + i,
-		}));
-
-		await daemon.bots!.applyServerSyncSnapshot({ bots, automations: [], needs });
-
-		const listedBots = daemon.bots!.list();
-		expect(listedBots.truncated).toBe(true);
-		expect(listedBots.bots!.length).toBeGreaterThan(0);
-		expect(listedBots.bots!.length).toBeLessThan(4);
-		for (const b of listedBots.bots) expect(isBotRecord(b)).toBe(true);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: listedBots }))).toBeLessThanOrEqual(LIMITS.maxProducerJsonBytes);
-
-		// Tight budget on bot.list compacts oversized fields rather than bypassing the ceiling
-		const tightBots = daemon.bots!.list(4 * 1024);
-		expect(tightBots.bots!.length).toBeGreaterThan(0);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: tightBots }))).toBeLessThanOrEqual(4 * 1024);
-		for (const b of tightBots.bots) expect(isBotRecord(b)).toBe(true);
-
-		// Uncompactably tiny budget still enforces zero first-item bypass
-		const zeroFitBots = daemon.bots!.list(256);
-		expect(zeroFitBots.truncated).toBe(true);
-		expect(zeroFitBots.bots).toHaveLength(0);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: zeroFitBots }))).toBeLessThanOrEqual(256);
-
-		const listedNeeds = daemon.bots!.listNeeds({ botId: "bot_large_0" });
-		expect(listedNeeds.truncated).toBe(true);
-		expect(listedNeeds.needs.length).toBeGreaterThan(0);
-		expect(listedNeeds.needs.length).toBeLessThan(20);
-		for (const n of listedNeeds.needs) expect(isBotNeedRecord(n)).toBe(true);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: listedNeeds }))).toBeLessThanOrEqual(LIMITS.maxProducerJsonBytes);
-
-		// Tight budget on bot.needs.list compacts item #0 rather than bypassing the ceiling
-		const tightNeeds = daemon.bots!.listNeeds({ botId: "bot_large_0" }, 4 * 1024);
-		expect(tightNeeds.truncated).toBe(true);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: tightNeeds }))).toBeLessThanOrEqual(4 * 1024);
-		for (const n of tightNeeds.needs) expect(isBotNeedRecord(n)).toBe(true);
-
-		// Uncompactably tiny budget on bot.needs.list enforces zero first-item bypass
-		const zeroFitNeeds = daemon.bots!.listNeeds({ botId: "bot_large_0" }, 256);
-		expect(zeroFitNeeds.truncated).toBe(true);
-		expect(zeroFitNeeds.needs).toHaveLength(0);
-		expect(utf8Length(JSON.stringify({ type: "reply", id: "r1", result: zeroFitNeeds }))).toBeLessThanOrEqual(256);
 	});
 });

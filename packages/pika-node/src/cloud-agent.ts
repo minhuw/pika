@@ -326,15 +326,23 @@ export function isActivationActivated(paths: Paths, options: { entryPath?: strin
 	return evaluateActivationGate(paths, options).activated;
 }
 
-/** Deletes `$PIKA_NODE_HOME/file-review.json` ONLY after `user_version = 2` commits. */
+/**
+ * Path to `$PIKA_NODE_HOME/file-review.json` (live `LocalReview` Document Review registry).
+ * Passed to `commitNodeDbV2` solely so an empty v1 stub may be cleaned up once during the
+ * one-shot `user_version = 1 → 2` transition; live or unreadable `LocalReview` registries are
+ * always preserved, and normal v2 commits (`user_version >= 2`) never touch the file.
+ */
 export function fileReviewPath(paths: Pick<Paths, "home">): string {
 	return join(paths.home, "file-review.json");
 }
 
 /**
- * Commits a Cloud controller write inside the atomic `user_version = 1 → 2` transaction. Re-verifies
- * the unified 3-point activation gate inside the SQLite transaction and throws retryable
- * `upgrade_activation_pending` while unactivated (keeping `bots` tables & `file-review.json` intact).
+ * Commits a Cloud controller write inside the atomic `user_version = 1 → 2` transaction (or a
+ * normal v2 transaction once already at `user_version >= 2`). Re-verifies the unified 3-point
+ * activation gate inside the SQLite transaction and throws retryable `upgrade_activation_pending`
+ * while unactivated (keeping `bots` tables & `file-review.json` intact). Preserves live or
+ * unreadable `LocalReview` registries across both the `1 → 2` transition and all subsequent v2
+ * commits.
  */
 export function commitCloudControllerActivation<T>(
 	paths: Paths,

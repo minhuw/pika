@@ -165,8 +165,7 @@ fn test_cfg() -> WorkerConfig {
         auth_mode: AuthMode::None,
         nodes_enabled: true,
         nodes_insecure: true,
-        cloud_conv_enabled: true,
-        cloud_conv_accept_new: true,
+        cloud_conv_bound: true,
         cloud_conv_insecure: true,
         vault_key: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into()),
         ..Default::default()

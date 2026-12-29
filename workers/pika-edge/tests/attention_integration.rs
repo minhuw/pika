@@ -51,8 +51,7 @@ const SHARED_SECRET: &str = "edge-attention-shared-secret-0123456789";
 fn setup_edge_harness() -> WorkerHarness {
     let mut h = WorkerHarness::none_auth();
     h.clock.set(1_780_400_000_000);
-    h.worker_cfg.cloud_conv_enabled = true;
-    h.worker_cfg.cloud_conv_accept_new = true;
+    h.worker_cfg.cloud_conv_bound = true;
     h.worker_cfg.cloud_conv_insecure = true;
     h.worker_cfg.cloud_conv_secret = Some(SHARED_SECRET.into());
     h.worker_cfg.vault_key =

@@ -4,21 +4,14 @@
  * - `AGENT_RUNTIME_MODULES` lists the 15 always-on runtime modules loaded by
  *   `agent-host` for coding Agents in order, with `./pika/index.ts` strictly
  *   last so payload capture runs last.
- * - `AGENT_BOT_MODULES` lists the 13 default runtime modules loaded for
- *   `propose-only` and `full-access` Bots (`kind: "bot"`), with `./bot/index.ts`
- *   ahead of orchestration/file modules and `./pika/index.ts` strictly last.
- *   `resolveBotManifest()` selects the lightweight read-only profile (no
- *   `orchestration`, `processes`, or `scratch`) for `permissionMode: "read-only"`
- *   and inserts optional `agent-browser` / `agent-desktop` strictly before
- *   `./pika/index.ts`.
  * - `AGENT_OPTIONAL_MODULES` lists opt-in runtime modules (`herder`, `arena`, and
  *   `council` from `./orchestration/{herder,arena,council}.ts`) loaded only when
  *   explicitly enabled via `$PIKA_NODE_HOME/config.json` (`optionalModules`) or
  *   `PIKA_OPTIONAL_MODULES`, always inserted before `./pika/index.ts`. The core
  *   `./orchestration/index.ts` entry is `Worker` + `Board` only (RFC-016 Phase C).
- * - `createRuntimeExtensions` and `createBotExtensions` statically instantiate
- *   each module's typed `createModule(host: AgentHostContext): ExtensionFactory`
- *   with zero dynamic path loading and zero `Symbol.for` process globals.
+ * - `createRuntimeExtensions` statically instantiates each module's typed
+ *   `createModule(host: AgentHostContext): ExtensionFactory` with zero dynamic
+ *   path loading and zero `Symbol.for` process globals.
  * - `AGENT_SKILL_DIRS` lists the 5 static prompt/skill-only module directories
  *   (no runtime entry point).
  */
@@ -26,7 +19,6 @@ import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { createModule as createAgentBrowserModule } from "./agent-browser/index.ts";
 import { createModule as createAgentDesktopModule } from "./agent-desktop/index.ts";
 import { createModule as createAgentsMdModule } from "./agents-md/index.ts";
-import { createModule as createBotModule } from "./bot/index.ts";
 import { createModule as createFffModule } from "./fff/index.ts";
 import { createModule as createExecFloorModule } from "./exec-floor/index.ts";
 import { createModule as createGoalModule } from "./goal/index.ts";
@@ -62,41 +54,12 @@ export const AGENT_RUNTIME_MODULES = [
 	"./pika/index.ts",
 ] as const;
 
-export const AGENT_BOT_READ_ONLY_MODULES = [
-	"./magpie-provider/index.ts",
-	"./molt/index.ts",
-	"./language/index.ts",
-	"./spokesman/index.ts",
-	"./bot/index.ts",
-	"./session-name/index.ts",
-	"./fff/index.ts",
-	"./exec-floor/index.ts",
-	"./pika/index.ts",
-] as const;
-
-export const AGENT_BOT_MODULES = [
-	"./magpie-provider/index.ts",
-	"./molt/index.ts",
-	"./language/index.ts",
-	"./spokesman/index.ts",
-	"./bot/index.ts",
-	"./orchestration/index.ts",
-	"./session-name/index.ts",
-	"./agents-md/index.ts",
-	"./fff/index.ts",
-	"./exec-floor/index.ts",
-	"./scratch/index.ts",
-	"./processes/index.ts",
-	"./pika/index.ts",
-] as const;
-
 export const AGENT_MODULE_FACTORIES: Readonly<Record<string, AgentModuleFactory>> = {
 	"./magpie-provider/index.ts": createMagpieProviderModule,
 	"./goal/index.ts": createGoalModule,
 	"./molt/index.ts": createMoltModule,
 	"./language/index.ts": createLanguageModule,
 	"./spokesman/index.ts": createSpokesmanModule,
-	"./bot/index.ts": createBotModule,
 	"./orchestration/index.ts": createOrchestrationModule,
 	"./orchestration/herder.ts": createHerderModule,
 	"./orchestration/arena.ts": createArenaModule,
@@ -111,21 +74,6 @@ export const AGENT_MODULE_FACTORIES: Readonly<Record<string, AgentModuleFactory>
 	"./processes/index.ts": createProcessesModule,
 	"./pika/index.ts": createPikaModule,
 };
-
-export type BotManifestPermissionMode = "read-only" | "propose-only" | "full-access";
-
-export interface BotManifestTools {
-	browser?: boolean;
-	mcp?: boolean;
-	memory?: boolean;
-	web?: boolean;
-	desktop?: boolean;
-}
-
-export interface ResolveBotManifestOptions {
-	permissionMode?: BotManifestPermissionMode;
-	tools?: BotManifestTools;
-}
 
 export interface OptionalAgentModule {
 	readonly entry: string;
@@ -254,63 +202,5 @@ export function createRuntimeExtensions(
 		skills: resolved.skills,
 		prompts: resolved.prompts,
 		enabledOptional: resolved.enabledOptional,
-	};
-}
-
-/**
- * Resolves the effective runtime module, skill, and prompt entries for a Bot
- * session (`kind: "bot"`), always keeping `./pika/index.ts` strictly last:
- * - `read-only`: lightweight read/search/memory profile (no `orchestration`,
- *   `processes`, or `scratch`), optionally adding `./agent-browser/index.ts`.
- * - `propose-only` (default) and `full-access`: includes `orchestration`,
- *   `agents-md`, `fff`, `scratch`, `processes`, and `bot`, optionally adding
- *   `./agent-browser/index.ts` and `./agent-desktop/index.ts`.
- */
-export function resolveBotManifest(options: ResolveBotManifestOptions = {}): {
-	runtimeModules: string[];
-	skills: string[];
-	prompts: string[];
-} {
-	const mode: BotManifestPermissionMode = options.permissionMode ?? "propose-only";
-	const includeBrowser = options.tools?.browser === true;
-	const includeDesktop = mode !== "read-only" && options.tools?.desktop === true;
-
-	const base = mode === "read-only" ? AGENT_BOT_READ_ONLY_MODULES : AGENT_BOT_MODULES;
-	const coreWithoutPika = base.slice(0, -1);
-	const pikaEntry = base.at(-1)!;
-	const extras: string[] = [];
-	// Bots never load Herder/audit skills (RFC-016 Phase C: Herder is a Human opt-in).
-	const skills: string[] = [];
-
-	if (includeBrowser) {
-		extras.push("./agent-browser/index.ts");
-		skills.push("./agent-browser/skills");
-	}
-	if (includeDesktop) {
-		extras.push("./agent-desktop/index.ts");
-		skills.push("./agent-desktop/skills");
-	}
-
-	return {
-		runtimeModules: [...coreWithoutPika, ...extras, pikaEntry],
-		skills,
-		prompts: [],
-	};
-}
-
-/** Statically creates ordered bot `InlineExtension` factories bound to `host` (with `pika` strictly last). */
-export function createBotExtensions(
-	host: AgentHostContext,
-	options: ResolveBotManifestOptions = {},
-): {
-	extensions: InlineExtension[];
-	skills: string[];
-	prompts: string[];
-} {
-	const resolved = resolveBotManifest(options);
-	return {
-		extensions: createExtensionsForEntries(resolved.runtimeModules, host),
-		skills: resolved.skills,
-		prompts: resolved.prompts,
 	};
 }

@@ -75,10 +75,7 @@ const edgeVars: Vars = {
 	conv_worker_name: "pika-conv",
 	cloud_queue_name: "pika-cloud-jobs",
 	cloud_dlq_name: "pika-cloud-jobs-dlq",
-	pika_cloud_conv_enabled: false,
-	pika_cloud_conv_accept_new: false,
-	pika_cloud_conv_pause_exec: false,
-	pika_cloud_conv_drain_mode: false,
+	pika_cloud_emergency_drain: false,
 	pika_cloud_conv_insecure: false,
 	enable_documents: false,
 	docs_worker_name: "pika-docs",
@@ -184,66 +181,49 @@ describe("documents in Terraform", () => {
 		expect(plan({ docs_worker_name: "Pika_Docs" }).stderr).toContain("docs_worker_name must be 1-63");
 	}, 120_000);
 
-	it("derives Cloud Conversations enabled & accept_new truthfully from enable_cloud_conv and emergency drain/pause flags", () => {
+	it("derives Cloud Conversations availability from PIKA_CONV binding and consolidated emergency drain flag", () => {
 		const unbound = render("wrangler.toml.tftpl", edgeVars);
 		expect(unbound).not.toContain('binding = "PIKA_CONV"');
-		expect(unbound).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(unbound).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(unbound).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
-		expect(unbound).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+		expect(unbound).not.toContain("PIKA_CLOUD_CONV_ENABLED");
+		expect(unbound).not.toContain("PIKA_CLOUD_CONV_ACCEPT_NEW");
+		expect(unbound).not.toContain("PIKA_CLOUD_CONV_PAUSE_EXEC");
+		expect(unbound).not.toContain("PIKA_CLOUD_CONV_DRAIN_MODE");
+		expect(unbound).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
+		expect(unbound).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 
-		// Setting only enable_cloud_conv = true (with legacy flags at default false) must enable bound Cloud dispatch.
+		// Setting enable_cloud_conv = true attaches PIKA_CONV with emergency drain false.
 		const boundDefault = render("wrangler.toml.tftpl", {
 			...edgeVars,
 			enable_cloud_conv: true,
-			pika_cloud_conv_enabled: false,
-			pika_cloud_conv_accept_new: false,
 		});
 		expect(boundDefault).toContain('binding = "PIKA_CONV"');
-		expect(boundDefault).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
-		expect(boundDefault).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
-		expect(boundDefault).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
-		expect(boundDefault).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+		expect(boundDefault).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
+		expect(boundDefault).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 
-		// Emergency drain or pause disables enabled & accept_new while keeping PIKA_CONV bound.
+		// Consolidated emergency drain keeps PIKA_CONV bound and sets PIKA_CLOUD_EMERGENCY_DRAIN = "true".
 		const boundDrain = render("wrangler.toml.tftpl", {
 			...edgeVars,
 			enable_cloud_conv: true,
-			pika_cloud_conv_drain_mode: true,
+			pika_cloud_emergency_drain: true,
 		});
 		expect(boundDrain).toContain('binding = "PIKA_CONV"');
-		expect(boundDrain).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(boundDrain).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(boundDrain).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "true"');
-		expect(boundDrain).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
-
-		const boundPause = render("wrangler.toml.tftpl", {
-			...edgeVars,
-			enable_cloud_conv: true,
-			pika_cloud_conv_pause_exec: true,
-		});
-		expect(boundPause).toContain('binding = "PIKA_CONV"');
-		expect(boundPause).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(boundPause).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(boundPause).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "true"');
-		expect(boundPause).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+		expect(boundDrain).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "true"');
 
 		const boundInsecure = render("wrangler.toml.tftpl", {
 			...edgeVars,
 			enable_cloud_conv: true,
 			pika_cloud_conv_insecure: true,
 		});
-		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
-		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
+		expect(boundInsecure).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
 		expect(boundInsecure).toContain('PIKA_CLOUD_CONV_INSECURE = "true"');
 
-		// Validate Terraform variable rules do not require legacy pika_cloud_conv_enabled = true for pause/insecure/accept_new.
 		const variablesTf = read("deploy", "terraform", "variables.tf");
+		expect(variablesTf).toContain("!var.pika_cloud_emergency_drain || var.enable_cloud_conv");
+		expect(variablesTf).toContain("!var.pika_cloud_conv_drain_mode || var.enable_cloud_conv");
 		expect(variablesTf).toContain("!var.pika_cloud_conv_pause_exec || var.enable_cloud_conv");
 		expect(variablesTf).toContain("!var.pika_cloud_conv_insecure || var.enable_cloud_conv");
-		expect(variablesTf).toContain(
-			"!var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)",
-		);
+		expect(variablesTf).not.toContain('variable "pika_cloud_conv_enabled"');
+		expect(variablesTf).not.toContain('variable "pika_cloud_conv_accept_new"');
 
 		const terraform = ["terraform", "tofu"].find((bin) => spawnSync(bin, ["version"]).error === undefined);
 		if (!terraform) return;
@@ -266,7 +246,7 @@ describe("documents in Terraform", () => {
 		const varsSource = supportsCrossVarValidation
 			? variablesTf
 			: variablesTf.replace(
-					/(variable "pika_cloud_conv_(?:enabled|accept_new|pause_exec|drain_mode|insecure)" \{[\s\S]*?)\n\s*validation \{[\s\S]*?\n {2}\}\n\}/g,
+					/(variable "pika_cloud_(?:emergency_drain|conv_drain_mode|conv_pause_exec|conv_insecure)" \{[\s\S]*?)\n\s*validation \{[\s\S]*?\n {2}\}\n\}/g,
 					"$1\n}",
 				);
 		writeFileSync(path.join(dir, "variables.tf"), varsSource);
@@ -311,44 +291,36 @@ describe("documents in Terraform", () => {
 		expect(plan({})).toEqual({ status: 0, stderr: "" });
 		expect(plan({ enable_cloud_conv: "true" })).toEqual({ status: 0, stderr: "" });
 		expect(plan({ enable_cloud_conv: "true", enable_documents: "true", enable_tail_worker: "true" })).toEqual({ status: 0, stderr: "" });
-		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true" })).toEqual({ status: 0, stderr: "" });
-		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" })).toEqual({ status: 0, stderr: "" });
+		expect(plan({ enable_cloud_conv: "true", pika_cloud_emergency_drain: "true" })).toEqual({ status: 0, stderr: "" });
 		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_insecure: "true" })).toEqual({ status: 0, stderr: "" });
-		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_enabled: "false", pika_cloud_conv_accept_new: "false" })).toEqual({
-			status: 0,
-			stderr: "",
-		});
 
 		// Invalid combinations must still fail closed.
-		expect(plan({ enable_cloud_conv: "false", pika_cloud_conv_enabled: "true" }).status).not.toBe(0);
-		expect(plan({ enable_cloud_conv: "false", pika_cloud_conv_pause_exec: "true" }).status).not.toBe(0);
-		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_accept_new: "true", pika_cloud_conv_drain_mode: "true" }).status).not.toBe(0);
-		expect(plan({ enable_cloud_conv: "true", pika_cloud_conv_accept_new: "true", pika_cloud_conv_pause_exec: "true" }).status).not.toBe(0);
+		expect(plan({ enable_cloud_conv: "false", pika_cloud_emergency_drain: "true" }).status).not.toBe(0);
+		expect(plan({ enable_cloud_conv: "false", pika_cloud_conv_insecure: "true" }).status).not.toBe(0);
 
-		// Verify real Terraform `templatefile()` output matches derived semantics.
+		// Verify real Terraform `templatefile()` output matches consolidated semantics.
 		const tfDefault = renderWithTerraform({});
 		expect(tfDefault).not.toContain('binding = "PIKA_CONV"');
-		expect(tfDefault).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(tfDefault).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
+		expect(tfDefault).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
+		expect(tfDefault).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 
 		const tfEnabled = renderWithTerraform({ enable_cloud_conv: "true" });
 		expect(tfEnabled).toContain('binding = "PIKA_CONV"');
-		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_ENABLED = "true"');
-		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "true"');
-		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "false"');
-		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "false"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
+		expect(tfEnabled).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 
-		const tfPaused = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" });
-		expect(tfPaused).toContain('binding = "PIKA_CONV"');
-		expect(tfPaused).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(tfPaused).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(tfPaused).toContain('PIKA_CLOUD_CONV_PAUSE_EXEC = "true"');
-
-		const tfDrained = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true" });
+		const tfDrained = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_emergency_drain: "true" });
 		expect(tfDrained).toContain('binding = "PIKA_CONV"');
-		expect(tfDrained).toContain('PIKA_CLOUD_CONV_ENABLED = "false"');
-		expect(tfDrained).toContain('PIKA_CLOUD_CONV_ACCEPT_NEW = "false"');
-		expect(tfDrained).toContain('PIKA_CLOUD_CONV_DRAIN_MODE = "true"');
+		expect(tfDrained).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "true"');
+
+		// Deprecated v0.10.0 tfvars compatibility flags fold fail-closed into PIKA_CLOUD_EMERGENCY_DRAIN = "true".
+		const tfLegacyDrain = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_drain_mode: "true" });
+		expect(tfLegacyDrain).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "true"');
+		expect(tfLegacyDrain).not.toContain("PIKA_CLOUD_CONV_DRAIN_MODE");
+
+		const tfLegacyPause = renderWithTerraform({ enable_cloud_conv: "true", pika_cloud_conv_pause_exec: "true" });
+		expect(tfLegacyPause).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "true"');
+		expect(tfLegacyPause).not.toContain("PIKA_CLOUD_CONV_PAUSE_EXEC");
 	}, 120_000);
 });
 
@@ -574,9 +546,8 @@ echo "$(basename "$PWD") $1\${3:+ \${3#$PWD/}}$input$config" | sed -E 's/ [^ ]*\
 		for (const flag of ["NODES", "RELAY", "AGENT", "PUBLIC", "DOCS"]) {
 			expect(bootstrap).toContain(`PIKA_${flag}_ENABLED = "false"`);
 		}
-		for (const flag of ["ENABLED", "ACCEPT_NEW", "PAUSE_EXEC", "DRAIN_MODE", "INSECURE"]) {
-			expect(bootstrap).toContain(`PIKA_CLOUD_CONV_${flag} = "false"`);
-		}
+		expect(bootstrap).toContain('PIKA_CLOUD_EMERGENCY_DRAIN = "false"');
+		expect(bootstrap).toContain('PIKA_CLOUD_CONV_INSECURE = "false"');
 	});
 
 	it("leaves the documents Worker alone with --edge-only and deploys nothing with --sync-only", async () => {

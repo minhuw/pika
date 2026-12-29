@@ -3766,7 +3766,7 @@ pub fn do_cloud_conv_config<M: Meta>(
     catalog: Option<&ModelCatalogResponse>,
     req: &CloudConvConfigRpcReq,
 ) -> CloudDoRpcResult<Value> {
-    if worker_cfg.cloud_conv_pause_exec {
+    if worker_cfg.cloud_emergency_drain {
         return CloudDoRpcResult::err(
             CloudDoRpcError::new(503, "cloud_conv_paused")
                 .with_message("cloud conversation execution is temporarily paused"),

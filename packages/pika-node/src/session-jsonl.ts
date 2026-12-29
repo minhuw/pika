@@ -368,7 +368,7 @@ export function readSessionKindFromFile(filePath: string): AgentKind | undefined
 		if (
 			parsed.type === "custom" &&
 			parsed.customType === "pi-extensions.session-kind" &&
-			(data?.kind === "conversation" || data?.kind === "agent" || data?.kind === "bot")
+			(data?.kind === "conversation" || data?.kind === "agent")
 		) {
 			kind = data.kind;
 		}
@@ -837,7 +837,7 @@ export async function readSessionFileIndexAsync(filePath: string): Promise<Sessi
 		}
 		if (parsed.type === "custom" && parsed.customType === "pi-extensions.session-kind") {
 			const data = parsed.data as { kind?: unknown } | undefined;
-			if (data?.kind === "conversation" || data?.kind === "agent" || data?.kind === "bot") {
+			if (data?.kind === "conversation" || data?.kind === "agent") {
 				kind = data.kind;
 			}
 		}

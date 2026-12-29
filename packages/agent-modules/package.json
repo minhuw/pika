@@ -2,7 +2,7 @@
 	"name": "@pika/agent-modules",
 	"version": "0.10.0",
 	"private": true,
-	"description": "23 headless Pi agent runtime modules, skills, and prompt templates for Pika.",
+	"description": "20 headless Pi agent runtime modules, skills, and prompt templates for Pika.",
 	"type": "module",
 	"license": "MIT",
 	"exports": {
@@ -12,12 +12,11 @@
 		"./orchestration-contract": "./orchestration-contract.ts",
 		"./shared/quiet-git": "./shared/quiet-git.ts",
 		"./shared/path-policy": "./shared/path-policy.ts",
-		"./shared/secret-screen": "./shared/secret-screen.ts",
 		"./sandbox-contract": "./sandbox-contract.ts",
 		"./sandbox-backend": "./sandbox-backend.ts"
 	},
 	"scripts": {
-		"test": "vitest run magpie-provider goal/tests molt language spokesman bot pika scratch agent-browser agents-md fff exec-floor processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
+		"test": "vitest run magpie-provider goal/tests molt language spokesman pika scratch agent-browser agents-md fff exec-floor processes session-name agent-desktop commit continue-session recap quality writer && pnpm run test:orchestration",
 		"test:agent-browser": "vitest run agent-browser",
 		"test:agent-desktop": "vitest run agent-desktop",
 		"test:agents-md": "vitest run agents-md",
@@ -35,7 +34,6 @@
 		"test:goal": "vitest run goal/tests",
 		"test:molt": "vitest run molt",
 		"test:language": "vitest run language",
-		"test:bot": "vitest run bot",
 		"test:spokesman": "vitest run spokesman",
 		"test:session-name": "vitest run session-name",
 		"test:pika": "vitest run pika/",

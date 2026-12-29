@@ -4,7 +4,7 @@
  *
  * Shared by `pika-node` daemon, `pika-node` CLI, and Electron Desktop (`@pika/node/setup`).
  */
-import { chmodSync, existsSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { NodeError } from "./errors.ts";
@@ -416,17 +416,46 @@ export interface CommitNodeDbV2Options<T> {
 	isActivated: (db: DatabaseSync, userVersion: number) => boolean;
 	/** Writes the controller row (and any op row) inside the same transaction. */
 	write: (db: DatabaseSync) => T;
-	/** `$PIKA_NODE_HOME/file-review.json`, deleted ONLY after the `user_version = 2` commit succeeds. */
+	/**
+	 * Optional `$PIKA_NODE_HOME/file-review.json` path checked ONLY during the one-shot
+	 * `user_version = 1 → 2` transition after the transaction commits. Live `LocalReview`
+	 * registries (active `review` paths, active proposal `copies`, or unreadable/corrupt JSON
+	 * preserved for recovery) are NEVER deleted; only an empty v1 stub is removed once on that
+	 * transition. Subsequent v2 commits (`user_version >= 2`) never touch this file.
+	 */
 	fileReviewPath?: string;
 }
 
+function isRemovableEmptyFileReviewStub(filePath: string): boolean {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(filePath, "utf8"));
+	} catch {
+		return false;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+	const record = parsed as Record<string, unknown>;
+	if (record.version !== undefined && record.version !== 1) return false;
+	const { review, copies } = record;
+	if (review !== undefined && !Array.isArray(review)) return false;
+	if (copies !== undefined && !Array.isArray(copies)) return false;
+	if ((Array.isArray(review) && review.length > 0) || (Array.isArray(copies) && copies.length > 0)) {
+		return false;
+	}
+	return Array.isArray(review) || Array.isArray(copies);
+}
+
 /**
- * Atomically commits the first Cloud controller row, drops legacy local Bot tables, and raises
- * `PRAGMA user_version` `1 → 2` in ONE transaction. Throws retryable `upgrade_activation_pending`
- * while the unified 3-point activation gate does not pass, keeping `user_version = 1`, the legacy
- * Bot tables, and `file-review.json` intact for `0.10.0` rollback safety.
+ * Atomically commits a Cloud controller write; when `PRAGMA user_version < 2`, drops legacy local
+ * Bot tables and raises `PRAGMA user_version` `1 → 2` in ONE transaction. Throws retryable
+ * `upgrade_activation_pending` while the unified 3-point activation gate does not pass, keeping
+ * `user_version = 1`, the legacy Bot tables, and `file-review.json` intact for `0.10.0` rollback
+ * safety. Post-commit, ONLY on the one-shot `1 → 2` transition, cleans up an empty `file-review.json`
+ * stub while strictly preserving any live or unreadable `LocalReview` registry; normal v2 commits
+ * (`user_version >= 2`) never touch `file-review.json`.
  */
 export function commitNodeDbV2<T>(db: DatabaseSync, options: CommitNodeDbV2Options<T>): T {
+	let transitionedToV2 = false;
 	const result = runInTransaction(db, () => {
 		const version = readUserVersion(db);
 		if (version < 2) {
@@ -447,14 +476,17 @@ export function commitNodeDbV2<T>(db: DatabaseSync, options: CommitNodeDbV2Optio
 		if (version < 2) {
 			for (const table of LEGACY_BOT_TABLES) db.exec(`DROP TABLE IF EXISTS ${table}`);
 			db.exec("PRAGMA user_version = 2");
+			transitionedToV2 = true;
 		}
 		return value;
 	});
-	if (options.fileReviewPath) {
+	if (transitionedToV2 && options.fileReviewPath && existsSync(options.fileReviewPath)) {
 		try {
-			if (existsSync(options.fileReviewPath)) rmSync(options.fileReviewPath, { force: true });
+			if (isRemovableEmptyFileReviewStub(options.fileReviewPath)) {
+				rmSync(options.fileReviewPath, { force: true });
+			}
 		} catch {
-			// Best effort cleanup after a committed v2 activation.
+			// Best effort cleanup of an empty stub after a committed v1 → v2 activation.
 		}
 	}
 	return result;

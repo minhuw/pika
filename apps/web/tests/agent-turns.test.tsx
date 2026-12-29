@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /** The read positions of finished turns beside the notice of a restart: alerts, rows, and the talk with the server. */
-import { act, cleanup, fireEvent, render, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type AgentRead, type PikaApi } from "../src/lib/api";
@@ -13,9 +13,8 @@ import { BotsSidebar } from "../src/nodes/workspace/BotsView";
 import { agentInboxKey, agentRawSection } from "../src/nodes/workspace/inbox";
 import { usePaneAlerts } from "../src/pages/workspace/useNodeWorkspaceHooks";
 import { gitCheckout, rail } from "./support/checkouts";
-import { nodeCrypto, settle } from "./support/fakeNode";
-import { DEFAULT_REPO, jsonResponse, makeAgent, makeNodeView } from "./support/workspace";
-import { mountWorkspacePage, RailHarness } from "./support/workspaceMount";
+import { DEFAULT_REPO, makeAgent, makeNodeView } from "./support/workspace";
+import { RailHarness } from "./support/workspaceMount";
 
 const REASON = "The model provider refused the request: the key is not valid.";
 const REPO = gitCheckout("a", DEFAULT_REPO);
@@ -203,11 +202,6 @@ describe("a bot whose chats have unread turns", () => {
 		id, slug: id, name: `Bot ${id}`, description: "", hostNodeId: "n1", hostGeneration: 1, soulMd: "", memoryMd: "", hasUndo: false,
 		permissionMode: "read-only", defaultModel: null, enabled: true, openNeedsCount: 0, createdAt: 1, updatedAt: 1, ...over,
 	}) as unknown as BotRecord;
-	const chat = (id: string, botId: string, over: Partial<AgentInfo> = {}) => {
-		const { checkoutId: _c, worktreePath: _w, ...info } = agent({ completedTurn: 1, ...over }, id);
-		return { ...info, kind: "bot", botId, botTriggerKind: "chat", ...over } as AgentInfo;
-	};
-	const failed = { failedTurn: { turn: 1 } };
 	const sidebar = (bots: BotRecord[], chats: ComponentProps<typeof BotsSidebar>["unreadChats"]) =>
 		render(<BotsSidebar bots={bots} nodes={[view()]} unreadChats={chats} onSelectBot={() => {}} onCreateBot={async () => {}} />);
 	const mark = (id: string) => {
@@ -221,47 +215,6 @@ describe("a bot whose chats have unread turns", () => {
 		const dot = row.querySelector("[data-rail-dot='bots']");
 		return [row.getAttribute("aria-label"), row.dataset.tip, dot?.parentElement?.textContent, dot?.className.match(/bg-(\w+)/)?.[1]];
 	};
-
-	const homes = ["x", "y", "z"].map((id) => ({ id, hostNodeId: "n1" }));
-	const counted = (...chats: AgentInfo[]) => openWindow(makeServer(), snapshot(...chats), undefined, homes);
-
-	it("counts for each bot the chat that its page opens: not an archived one, not a run, and a read one no more", async () => {
-		const page = counted(
-			chat("x1", "x", { ...failed, updatedAt: 20 }), chat("x2", "x", { updatedAt: 10 }), chat("y1", "y"),
-			chat("z1", "z", { ...failed, archived: true }), chat("z2", "z", { ...failed, botTriggerKind: "cron" }),
-		);
-		await flush();
-		expect([...page.result.current.botChats]).toEqual([["x", "failed"], ["y", "finished"]]);
-		expect([page.result.current.botFailed, page.result.current.botUnread]).toEqual([1, 1]);
-		act(() => page.result.current.store.mark("n1", "x1", 1));
-		expect([...page.result.current.botChats]).toEqual([["y", "finished"]]);
-	});
-
-	it("goes to the older chat when the newest is archived, and away from it when a new chat begins; each still alerts once", async () => {
-		const older = chat("older", "x", { completedTurn: 0, runState: "running", updatedAt: 10 });
-		const done = chat("older", "x", { updatedAt: 11 });
-		const page = counted(older);
-		await flush();
-		page.rerender(snapshot(done));
-		expect(page.result.current.botChats.get("x")).toBe("finished");
-		const begun = (over: Partial<AgentInfo>) => chat("newer", "x", { completedTurn: 0, runState: "running", updatedAt: 20, ...over });
-		page.rerender(snapshot(done, begun({})));
-		expect(page.result.current.botChats.size).toBe(0);
-		page.rerender(snapshot(done, begun({ runState: "idle", completedTurn: 1, ...failed })));
-		expect(page.result.current.botChats.get("x")).toBe("failed");
-		page.rerender(snapshot(done, begun({ runState: "idle", completedTurn: 1, ...failed, archived: true })));
-		expect(page.result.current.botChats.get("x")).toBe("finished");
-		expect(page.says()).toEqual(["Finished on studio", "Failed on studio"]);
-	});
-
-	it("alerts once for an older chat that has no mark", async () => {
-		const newer = chat("newer", "x", { completedTurn: 0, updatedAt: 20 });
-		const page = counted(chat("older", "x", { completedTurn: 0, runState: "running", updatedAt: 10 }), newer);
-		await flush();
-		for (let i = 0; i < 2; i++) page.rerender(snapshot(chat("older", "x", { ...failed, updatedAt: 11 }), newer));
-		expect(page.says()).toEqual(["Failed on studio"]);
-		expect(page.result.current.botChats.size).toBe(0);
-	});
 
 	it("says in its row that it failed or is unread, beside what needs the owner", () => {
 		sidebar([bot("x", { openNeedsCount: 3 }), bot("y"), bot("q")], new Map([["x", "failed"], ["y", "finished"]]));
@@ -277,55 +230,6 @@ describe("a bot whose chats have unread turns", () => {
 		expect(bots({ botNeeds: 1, botFailed: 1, botUnread: 2 })).toEqual(["Bots (1 needs you, 1 failed, 2 unread)", "1 needs you, 1 failed, 2 unread", "4", "yellow"]);
 		expect(bots({ botNeeds: 1 })).toEqual(["Bots (1 needs you)", "1 needs you", "1", "yellow"]);
 		expect(bots({})).toEqual(["Bots", undefined, undefined, undefined]);
-	});
-
-	/** The real page, at the front, with room for its transcript, so that a chat that is shown gets read. */
-	const openPage = async (host: string, chats: AgentInfo[]) => {
-		vi.useRealTimers();
-		vi.stubGlobal("crypto", nodeCrypto);
-		Element.prototype.scrollIntoView = () => {};
-		vi.spyOn(document, "hasFocus").mockReturnValue(true);
-		vi.spyOn(Element.prototype, "getClientRects").mockReturnValue([new DOMRect()] as unknown as DOMRectList);
-		const record = bot("x", { hostNodeId: host });
-		const page = await mountWorkspacePage({
-			agents: chats, capabilities: ["agent", "bots"], initialPath: "/workspace?bot=x",
-			fetchOverride: (url) => {
-				if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [record] });
-				if (url.endsWith("/api/v1/bots/x")) return jsonResponse({ bot: record, automations: [], webhooks: [], runs: [], needs: [] });
-				return undefined;
-			},
-		});
-		await waitFor(() => expect(document.querySelector("[data-bot-tab='chat']")).not.toBeNull(), { timeout: 5_000 });
-		await act(() => settle(50));
-		return page;
-	};
-	const beside = () => document.querySelector("[data-rail-domain='bots']")!.getAttribute("aria-label");
-	const openChat = async () => {
-		fireEvent.click(document.querySelector("[data-bot-tab='chat']")!);
-		await act(() => settle(300));
-	};
-	const close = async ({ view: page, client }: Awaited<ReturnType<typeof openPage>>) => {
-		page.unmount();
-		client.dispose();
-		await act(() => settle(10));
-	};
-
-	it("shows on the page the mark of the chat that it opens, and opening clears it although an older chat is unread", async () => {
-		const page = await openPage("n1", [chat("old", "x", { ...failed, updatedAt: 10 }), chat("new", "x", { updatedAt: 20 })]);
-		await waitFor(() => expect(mark("x")).toEqual(["1 unread", "green"]), { timeout: 5_000 });
-		expect(beside()).toBe("Bots (1 unread)");
-		await openChat();
-		expect(document.querySelector("[data-bot-chat-active='new']")).not.toBeNull();
-		expect([mark("x"), beside()]).toEqual([null, "Bots"]);
-		await close(page);
-	});
-
-	it("has no mark for a chat that a move left on the old machine", async () => {
-		const page = await openPage("n2", [chat("left", "x", failed)]);
-		await openChat();
-		expect(document.querySelector("[data-bot-chat-offline]")).not.toBeNull();
-		expect([mark("x"), beside()]).toEqual([null, "Bots"]);
-		await close(page);
 	});
 });
 

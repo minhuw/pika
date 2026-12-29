@@ -88,11 +88,7 @@ where
             features.push(flag);
         }
     }
-    let cloud_mode_visible = env.worker_cfg.cloud_conv_bound
-        || env.worker_cfg.cloud_conv_enabled
-        || env.worker_cfg.cloud_conv_drain_mode
-        || env.worker_cfg.cloud_conv_pause_exec
-        || env.worker_cfg.cloud_emergency_drain;
+    let cloud_mode_visible = env.worker_cfg.cloud_conv_bound;
     if cloud_mode_visible {
         features.push("cloud_conversations");
     }
@@ -117,19 +113,21 @@ where
         "auth_mode": env.worker_cfg.auth_mode.as_str(),
         "features": features,
     });
-    if env.worker_cfg.cloud_conv_enabled {
-        body["cloudCapabilities"] = json!(["messages", "sse", "memory", "web", "images", "drain"]);
-    } else if env.worker_cfg.cloud_conv_drain_mode {
-        body["cloudCapabilities"] = json!(["drain"]);
-    }
     if cloud_mode_visible {
+        let normal_active = env.worker_cfg.cloud_conv_normal_active();
+        let drain = env.worker_cfg.cloud_emergency_drain;
+        if normal_active {
+            body["cloudCapabilities"] = json!(["messages", "sse", "memory", "web", "images", "drain"]);
+        } else {
+            body["cloudCapabilities"] = json!(["drain"]);
+        }
         body["cloudMode"] = json!({
-            "enabled": env.worker_cfg.cloud_conv_enabled,
-            "acceptNew": env.worker_cfg.cloud_conv_accept_new,
-            "drainMode": env.worker_cfg.cloud_conv_drain_mode,
-            "pauseExec": env.worker_cfg.cloud_conv_pause_exec,
-            "emergencyDrain": env.worker_cfg.cloud_emergency_drain,
-            "bound": env.worker_cfg.cloud_conv_bound,
+            "enabled": normal_active,
+            "acceptNew": normal_active,
+            "drainMode": drain,
+            "pauseExec": drain,
+            "emergencyDrain": drain,
+            "bound": true,
         });
     }
     if let Some(rev) = env

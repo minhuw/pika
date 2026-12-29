@@ -4,7 +4,6 @@ import type { Health } from "../lib/types";
 import type { NodesSnapshot } from "./client";
 import type { AgentInfo, BotRecord } from "./contract";
 import { isOnScreen, onScreenChange } from "./onScreen";
-import { openBotChat } from "./workspace/bots/chat";
 import { agentInboxKey, agentRawSection, cutOffByRestart, type UnreadTurn } from "./workspace/inbox";
 
 /** Only a read on another browser or computer waits this long: windows of one browser hear of it by the storage event. */
@@ -54,7 +53,6 @@ export class AgentReads {
 		for (const [key, agent] of this.agents) {
 			// An interrupted agent that another one woke may have finished a turn since.
 			if (agent.archived || (!cutOffByRestart(agent) && agentRawSection(agent, "finished") !== "done")) continue;
-			if (agent.kind === "bot" && agent.botTriggerKind && agent.botTriggerKind !== "chat") continue;
 			const through = this.seen.get(key) ?? 0;
 			const unread = agent.completedTurn === undefined ? this.legacy.has(key) : this.loaded && agent.completedTurn > through;
 			if (unread) next.set(key, (agent.failedTurn?.turn ?? 0) > through ? "failed" : "finished");
@@ -231,7 +229,7 @@ export function useAgentReads(
 	snapshot: NodesSnapshot,
 	api: PikaApi,
 	health: Pick<Health, "uid" | "features"> | undefined,
-	bots: readonly Pick<BotRecord, "id" | "hostNodeId">[],
+	_bots: readonly Pick<BotRecord, "id" | "hostNodeId">[],
 ) {
 	const uid = health?.uid ?? "";
 	const enabled = Boolean(uid && health?.features?.includes("agent_reads"));
@@ -240,14 +238,7 @@ export function useAgentReads(
 	useEffect(store.start, [store]);
 	useEffect(() => store.observe(snapshot), [store, snapshot]);
 	const botChats = new Map<string, UnreadTurn>();
-	for (const bot of bots) {
-		const chat = openBotChat(bot, snapshot.nodes);
-		const how = chat && unread.get(agentInboxKey(bot.hostNodeId!, chat.agentId));
-		if (how) botChats.set(bot.id, how);
-	}
-	const botFailed = [...botChats.values()].filter((how) => how === "failed").length;
-	const botUnread = botChats.size - botFailed;
-	return { store, unread, botUnread, botFailed, botChats };
+	return { store, unread, botUnread: 0, botFailed: 0, botChats };
 }
 
 /** Only a displayed transcript can acknowledge its own rendered turn. A

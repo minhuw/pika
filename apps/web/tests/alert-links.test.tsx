@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PikaDesktopBridge } from "../src/lib/desktop";
-import type { AgentInfo, BotNeedRecord, BotRecord, ClientMessage, NodeMessage } from "../src/nodes/contract";
+import type { AgentInfo, BotRecord, ClientMessage, NodeMessage } from "../src/nodes/contract";
 import { SETTLE_MS } from "../src/nodes/onScreen";
 import { saveSessionMajorMode } from "../src/nodes/workspace/majorMode";
 import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
@@ -46,14 +46,8 @@ const bot = (id: string) => ({
 	id, slug: id, name: `Bot ${id}`, description: "", hostNodeId: "n1", hostGeneration: 1, soulMd: "", memoryMd: "", hasUndo: false,
 	permissionMode: "read-only", defaultModel: null, enabled: true, openNeedsCount: 0, createdAt: 1, updatedAt: 1,
 }) as unknown as BotRecord;
-const chat = (id: string, over: Partial<AgentInfo> = {}) =>
-	makeAgent(id, { kind: "bot", botId: "b1", botTriggerKind: "chat", botPermissionMode: "read-only", completedTurn: 0, ...over } as Partial<AgentInfo>);
 const target = (over: Partial<AgentInfo> = {}) => makeAgent("t", { runState: "running", completedTurn: 0, ...over });
 const cut = (agents: number) => target({ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash", restart: { id: `r${agents}`, agents } } });
-const need: BotNeedRecord = {
-	id: "need-1", botId: "b2", kind: "suggestion", title: "Nightly sweep failed", body: "Why.", status: "open", createdAt: 1_000,
-	metadata: { failure: { kind: "failed", task: "a1", triggerKind: "cron", automationId: "a1", count: 1, lastAt: 1_000 } },
-};
 
 interface Kind { event: NodeMessage; lands: string; url: string }
 const status = (agent: AgentInfo): NodeMessage => ({ type: "agent.status", agent });
@@ -63,8 +57,6 @@ const KINDS: Record<string, Kind> = {
 	failed: { event: status(target({ runState: "idle", completedTurn: 1, failedTurn: { turn: 1 } })), lands: "[data-agent-thread='t']", url: "/workspace/n1/agent:t" },
 	interrupted: { event: status(cut(1)), lands: "[data-agent-thread='t']", url: "/workspace/n1/agent:t" },
 	"interrupted, many": { event: status(cut(4)), lands: "[data-machine-agent-row='t']", url: "/workspace/n1" },
-	"older chat with a bot": { event: status(chat("older", { runState: "idle", completedTurn: 1, updatedAt: 10 })), lands: "[data-agent-thread='older']", url: "/workspace/n1/agent:older" },
-	bot: { event: { type: "bot.need.updated", need } as NodeMessage, lands: "[data-bot-id='b2']", url: "/workspace" },
 };
 const PLACES: Record<string, () => Promise<unknown>> = {
 	Agents: () => see("[data-agent-thread='here']"),
@@ -74,9 +66,9 @@ const PLACES: Record<string, () => Promise<unknown>> = {
 };
 
 const open = async (initialPath = "/workspace/n1/agent:here", server: { bots: BotRecord[]; archived?: AgentInfo[] } = { bots: [bot("b1"), bot("b2")] }) => {
-	const agents = [makeAgent("here"), target(), chat("older", { runState: "running", updatedAt: 9 }), chat("newer", { updatedAt: 20 })];
+	const agents = [makeAgent("here"), target()];
 	const page = await mountWorkspacePage({
-		agents, capabilities: ["agent", "bots"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
+		agents, capabilities: ["agent"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
 		fetchOverride: (url) => {
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", features: ["nodes", "documents"] });
 			if (url.includes("/api/v1/documents")) return jsonResponse({ items: [] });
@@ -87,8 +79,6 @@ const open = async (initialPath = "/workspace/n1/agent:here", server: { bots: Bo
 			return undefined;
 		},
 		onMessage: (msg: ClientMessage, node: FakeNode) => {
-			if (msg.type === "bot.list") { reply(node, msg.id, { bots: server.bots }); return true; }
-			if (msg.type === "bot.needs.list") { reply(node, msg.id, { needs: [] }); return true; }
 			if (msg.type === "agent.list" && msg.includeArchived) { reply(node, msg.id, { agents: [makeAgent("here"), ...(server.archived ?? [])] }); return true; }
 			return undefined;
 		},
@@ -217,19 +207,11 @@ describe("what an alert speaks of is gone", () => {
 		await page.close();
 	});
 
-	it("says that the bot was deleted and shows no other, from Agents and from Bots", async () => {
-		for (const place of ["Agents", "Bots"]) {
-			localStorage.clear();
-			shown.length = 0;
-			const page = await open();
-			await PLACES[place]!();
-			await page.push(KINDS.bot!.event);
-			page.server.bots = [bot("b1")];
-			await page.press();
-			await waitFor(() => expect(q("[data-bots-canvas]")).not.toBeNull());
-			alone("This bot was deleted.");
-			await page.close();
-		}
+	it("says that the bot was deleted and shows no other", async () => {
+		const page = await open("/workspace?bot=b2", { bots: [bot("b1")] });
+		await waitFor(() => expect(q("[data-bots-canvas]")).not.toBeNull());
+		alone("This bot was deleted.");
+		await page.close();
 	});
 });
 
@@ -270,8 +252,6 @@ describe("words at the place that an alert leaves", () => {
 	});
 
 	it("meet the same as at any other change of place", async () => {
-		const toBots = [await round(() => rail("bots")), await round(async (page) => { await page.push(KINDS.bot!.event); await page.press(); })];
-		expect(toBots[1]).toBe(toBots[0]);
 		const toChat = [
 			await round(async () => { fireEvent.click(q("[data-agent-row*='t']:not([data-agent-row*='here'])")!); await act(() => settle(40)); }),
 			await round(async (page) => { await page.push(KINDS.finished!.event); await page.press(); }),

@@ -360,7 +360,7 @@ export function agentsForCheckoutRemoval(
 	const repoKey = isSoleCheckoutOfProject && checkout.repository ? normalizeRepoProjectKey(checkout.repository) : "";
 
 	return nodeView.agents.filter((agent) => {
-		if (agent.archived || agent.kind === "conversation" || agent.kind === "bot") return false;
+		if (agent.archived || agent.kind === "conversation") return false;
 		if (agent.checkoutId === checkout.id) return true;
 		const placed = placeOf(agent);
 		const placedCheckoutId = placed !== OTHER ? splitPlace(placed)?.checkoutId : undefined;

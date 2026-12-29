@@ -79,15 +79,17 @@ describe("public documentation", () => {
 	});
 	it("preserves fenced code text when rendering Markdown examples", async () => {
 		const writeText = mockClipboard();
-		openDocs("/docs/extensions/bot");
-		await findH1("Bot");
+		openDocs("/docs/extensions/language");
+		await findH1("Language");
 		fireEvent.click(screen.getAllByRole("button", { name: "Copy code" })[0]);
 		await waitFor(() => expect(writeText).toHaveBeenCalled());
 		expect(writeText.mock.calls[0][0]).toBe([
-			"pnpm --filter @pika/agent-modules run test:bot",
-			"pnpm run test:gates",
-			"pnpm --filter @pika/agent-modules typecheck",
-			"pnpm run lint",
+			"/language                  show the active language, this session's default, and the default for new sessions",
+			"/language <name>           switch this session to <name>",
+			"/language reset            return to this session's default",
+			"/language default          show the default for new sessions",
+			"/language default <name>   set the default for new sessions",
+			"/language default off      remove the default for new sessions",
 		].join("\n"));
 	});
 	it("exposes the directory as a disclosure and retains theme preference", async () => {

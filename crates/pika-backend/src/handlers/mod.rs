@@ -338,8 +338,7 @@ pub fn preflight_http_request<M: Meta>(
             PreflightAuth::None
         }
         RouteId::OwnerNodeBrowserWs => {
-            let cloud_ws_eligible =
-                worker_cfg.cloud_conv_enabled || worker_cfg.cloud_conv_drain_mode;
+            let cloud_ws_eligible = worker_cfg.cloud_conv_bound;
             if !worker_cfg.nodes_enabled && !cloud_ws_eligible {
                 return PreflightOutcome::ShortCircuit(
                     ApiError::new(404, "nodes_disabled").into_http_response(),
@@ -842,10 +841,10 @@ where
         | RouteId::NodeSyncBotRun
         | RouteId::NodeSyncBotNeeds
         | RouteId::NodeSyncBotNeed => {
-            let PreflightAuth::Node(ref node) = passed.auth else {
+            let PreflightAuth::Node(_) = passed.auth else {
                 return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
             };
-            (bot_routes::handle_node_bot_sync_routes(env, node, req, path), effects)
+            (bot_routes::handle_node_bot_sync_routes(req, path), effects)
         }
         RouteId::AgentSessions
         | RouteId::AgentSession

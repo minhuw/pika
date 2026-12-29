@@ -116,11 +116,10 @@ export interface UseBotsWorkspaceParams {
 }
 
 /**
- * Coordinates server-authoritative Bots HTTP state (`/api/v1/bots/*`) with live node E2E events
- * (`bot.updated`, `bot.run.updated`, `bot.need.updated`) and node RPC actions (`agent.spawn` with
- * `profile: { kind: "bot", botId }`, `bot.run.trigger`, `bot.run.stop`).
+ * Coordinates server-authoritative Bots HTTP state (`/api/v1/bots/*`).
+ * Node-hosted Bot v1 RPCs/events were deleted in RFC-016 Phase C; Cloud Bot execution UI lands in Track 7B.
  */
-export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorkspaceParams) {
+export function useBotsWorkspace({ api, client: _client, snapshot, domain }: UseBotsWorkspaceParams) {
 	const [bots, setBots] = useState<BotRecord[]>([]);
 	const [selectedBotId, setSelectedBotId] = useState<string | undefined>(undefined);
 	const [activeTab, setActiveTab] = useState<BotWorkspaceTab>("overview");
@@ -263,49 +262,6 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 		}
 	}, [domain, hostNodeId, hostLinkKind, refreshBotDetail, refreshBots]);
 
-	// Subscribe to live node bot events (`bot.updated`, `bot.run.updated`, `bot.need.updated`).
-	useEffect(() => {
-		if (!client) return;
-		return client.onEvent((_nodeId, event) => {
-			if (event.type === "bot.updated") {
-				const incoming = event.bot;
-				setBots((prev) => {
-					const idx = prev.findIndex((item) => item.id === incoming.id);
-					if (idx < 0) return prev;
-					const existing = prev[idx]!;
-					return prev.map((item, i) =>
-						i === idx
-							? {
-									...existing,
-									...incoming,
-									openNeedsCount: incoming.openNeedsCount ?? existing.openNeedsCount,
-								}
-							: item,
-					);
-				});
-				setDetail((prev) => (prev && prev.bot.id === incoming.id ? { ...prev, bot: { ...prev.bot, ...incoming } } : prev));
-			} else if (event.type === "bot.run.updated") {
-				const run = event.run;
-				setDetail((prev) => {
-					if (!prev || prev.bot.id !== run.botId) return prev;
-					return { ...prev, runs: mergeBotRuns(prev.runs, [run], 100) };
-				});
-			} else if (event.type === "bot.need.updated") {
-				const need = event.need;
-				setDetail((prev) => {
-					if (!prev || prev.bot.id !== need.botId) return prev;
-					const nextNeeds = mergeBotNeeds(prev.needs, [need], 200);
-					const openCount = nextNeeds.filter((item) => item.status === "open").length;
-					setBots((list) => list.map((b) => (b.id === need.botId ? { ...b, openNeedsCount: openCount } : b)));
-					return { ...prev, needs: nextNeeds };
-				});
-				if (selectedBotIdRef.current !== need.botId) {
-					void refreshBots();
-				}
-			}
-		});
-	}, [client, refreshBots]);
-
 	// Overlay live node runs/needs snapshots if present on the selected bot's host node.
 	const effectiveDetail = useMemo<BotDetailData | null>(() => {
 		if (!detail) return null;
@@ -362,16 +318,6 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				return remaining;
 			});
 			setDetail((prev) => (prev?.bot.id === botId ? null : prev));
-		},
-		[api],
-	);
-
-	const handleMoveBot = useCallback(
-		async (botId: string, hostNodeId: string | null) => {
-			setError(null);
-			const moved = await api.moveBot(botId, hostNodeId);
-			setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, ...moved } : b)));
-			setDetail((prev) => (prev && prev.bot.id === botId ? { ...prev, bot: { ...prev.bot, ...moved } } : prev));
 		},
 		[api],
 	);
@@ -490,10 +436,6 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				status,
 				...(resolution ? { resolution } : {}),
 			});
-			const hostNodeId =
-				(detail?.bot.id === botId ? detail.bot.hostNodeId : bots.find((b) => b.id === botId)?.hostNodeId) ??
-				resolved.hostNodeId;
-			client?.syncBotNeed(hostNodeId, resolved);
 			setDetail((prev) => {
 				if (!prev || prev.bot.id !== botId) return prev;
 				const exists = prev.needs.some((n) => n.id === needId);
@@ -503,69 +445,31 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 				return { ...prev, needs: nextNeeds };
 			});
 		},
-		[api, bots, client, detail?.bot.hostNodeId, detail?.bot.id],
+		[api],
 	);
 
 	const handleTriggerRun = useCallback(
-		async (botId: string, input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string; webhookAgain?: { needId: string; deliveryId: string } }) => {
-			setError(null);
-			const targetBot = detail?.bot.id === botId ? detail.bot : bots.find((b) => b.id === botId);
-			const hostNodeId = targetBot?.hostNodeId;
-			if (!client || !hostNodeId) throw new Error("Assign this bot to an online host machine first.");
-			const run = input.webhookAgain
-				? await client.runBotWebhookAgain(hostNodeId, { botId, ...input.webhookAgain })
-				: await client.triggerBotRun(hostNodeId, {
-						botId,
-						...(input.automationId ? { automationId: input.automationId } : {}),
-						...(input.triggerKind ? { triggerKind: input.triggerKind } : {}),
-						...(input.prompt ? { prompt: input.prompt } : {}),
-					});
-			setDetail((prev) =>
-				prev && prev.bot.id === botId ? { ...prev, runs: mergeBotRuns(prev.runs, [run], 100) } : prev,
-			);
+		async (
+			_botId: string,
+			_input: { automationId?: string; triggerKind?: BotRunTriggerKind; prompt?: string; webhookAgain?: { needId: string; deliveryId: string } },
+		) => {
+			throw new Error("Node-hosted Bot v1 runs have been removed; Cloud Bot UI is coming soon.");
 		},
-		[bots, client, detail?.bot],
+		[],
 	);
 
 	const handleStopRun = useCallback(
-		async (botId: string, runId: string) => {
-			setError(null);
-			const targetBot = detail?.bot.id === botId ? detail.bot : bots.find((b) => b.id === botId);
-			const hostNodeId = targetBot?.hostNodeId;
-			if (!client || !hostNodeId) throw new Error("Host machine is not connected.");
-			await client.stopBotRun(hostNodeId, botId, runId);
-			setDetail((prev) =>
-				prev && prev.bot.id === botId
-					? { ...prev, runs: prev.runs.map((r) => (r.id === runId ? { ...r, status: "stopped" } : r)) }
-					: prev,
-			);
+		async (_botId: string, _runId: string) => {
+			throw new Error("Node-hosted Bot v1 runs have been removed; Cloud Bot UI is coming soon.");
 		},
-		[bots, client, detail?.bot],
+		[],
 	);
 
 	const handleSpawnBotChat = useCallback(
-		async (nodeId: string, botId: string, input: BotChatSpawnInput) => {
-			if (!client) throw new Error("Workspace is not connected.");
-			setError(null);
-			const res = await client.spawnBotChatDetailed(nodeId, {
-				botId,
-				autoAttach: true,
-				initialPrompt: {
-					message: input.message,
-					...(input.images && input.images.length > 0 ? { images: input.images } : {}),
-					...(input.messageId ? { messageId: input.messageId } : {}),
-				},
-				...(input.provider ? { provider: input.provider } : {}),
-				...(input.model ? { model: input.model } : {}),
-				...(input.thinking ? { thinking: input.thinking } : {}),
-				...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-				...(input.language ? { language: input.language } : {}),
-			});
-			if (!res.attached) {
-				await client.attachAgent(nodeId, res.agent.agentId).catch(() => {});
-			}
+		async (_nodeId: string, _botId: string, _input: BotChatSpawnInput) => {
+			throw new Error("Node-hosted Bot v1 chats have been removed; Cloud Bot UI is coming soon.");
 		},
-		[client],
+		[],
 	);
 
 	return {
@@ -590,7 +494,6 @@ export function useBotsWorkspace({ api, client, snapshot, domain }: UseBotsWorks
 		handleCreateBot,
 		handleUpdateBot,
 		handleDeleteBot,
-		handleMoveBot,
 		handleUndoMemory,
 		handleCreateAutomation,
 		handleUpdateAutomation,

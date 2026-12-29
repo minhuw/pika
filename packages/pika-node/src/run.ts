@@ -91,12 +91,10 @@ export async function runDaemon(
 		paths: p,
 		getServer,
 		getCatalog: () => daemon.agents.catalogRecords(),
-		getBotCatalog: () => daemon.bots?.relayCatalogEntries() ?? [],
 		deliverMessage: async (message) => {
 			const woke = await daemon.agents.wakeSession(message.toSessionId);
 			if (!woke) throw new Error(`target session ${message.toSessionId} not found on node`);
 		},
-		handleBotRoomMessage: (message) => daemon.bots?.handleChatroomMessage(message) ?? Promise.resolve(false),
 		onWorkspaceSync: (updates) => {
 			daemon.agents.applyWorkspaceSync(updates);
 		},
@@ -109,16 +107,6 @@ export async function runDaemon(
 	link.setRelay(relay);
 	daemon.agents.setRelayBridge(relay.createWorkerBridge());
 	daemon.agents.setIngestBridge(ingest.createWorkerBridge());
-	daemon.bots?.setChatroomReplySender((reply) =>
-		relay.sendRoomMessage({
-			fromSessionId: reply.fromSessionId,
-			room: reply.room,
-			text: reply.text,
-			...(reply.replyTo ? { replyTo: reply.replyTo } : {}),
-		}),
-	);
-	daemon.bots?.setSessionUploadWait((sessionId, ms) => ingest.waitUploaded(sessionId, ms));
-	daemon.bots?.setOnBotsChanged(() => relay.syncCatalog());
 
 	let stopped = false;
 	const writeState = () =>

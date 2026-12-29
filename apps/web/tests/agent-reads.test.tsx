@@ -8,11 +8,10 @@ import type { NodesSnapshot } from "../src/nodes/client";
 import { agentInboxKey } from "../src/nodes/workspace/inbox";
 
 const key = agentInboxKey("node", "agent");
-const snapshot = (turn: number | undefined, running = false, bot = false) => ({
+const snapshot = (turn: number | undefined, running = false) => ({
 	nodes: [{ info: { id: "node" }, agents: [{
 		agentId: "agent", sessionId: "s", runState: running ? "running" : "idle",
 		leafId: running ? "old" : "new", pendingRequests: [], completedTurn: turn,
-		...(bot ? { kind: "bot", botId: "bot" } : {}),
 	}] }],
 }) as unknown as NodesSnapshot;
 
@@ -58,13 +57,7 @@ it("keeps a finished agent unread in the next window and after reload", async ()
 	await flush(31_000);
 	expect(through()).toBe(1);
 	expect(reload.result.current.unread.has(key)).toBe(false);
-	reload.rerender(snapshot(2, false, true));
-	await flush();
-	expect(reload.result.current.botUnread).toBe(1);
-	act(() => reload.result.current.store.mark("node", "agent", 2));
-	await flush();
 	expect(reload.result.current.botUnread).toBe(0);
-	expect(through()).toBe(2);
 });
 
 it("retries offline reads across reload, isolates accounts and never regresses", async () => {

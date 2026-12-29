@@ -1,20 +1,9 @@
-import { Check, ChevronDown, Plus, Server } from "lucide-react";
+import { Plus, Server } from "lucide-react";
 import { type MutableRefObject, useMemo, useRef, useState } from "react";
 import { uiIcon } from "../../components/icons";
 import { KubaiBotsEmptyHero } from "../../components/KubaiIcons";
 import { cx } from "../../components/ui";
 import { Button } from "../../components/ui-shadcn/button";
-import {
-	DropdownMenu,
-	DropdownMenuContent,
-	DropdownMenuGroup,
-	DropdownMenuHint,
-	DropdownMenuIcon,
-	DropdownMenuItem,
-	DropdownMenuLabel,
-	DropdownMenuSeparator,
-	DropdownMenuTrigger,
-} from "../../components/ui-shadcn/dropdown-menu";
 import { Tabs, TabsList, TabsTab } from "../../components/ui-shadcn/tabs";
 import type {
 	BotWebhookSecretResponse,
@@ -26,7 +15,7 @@ import type {
 	UpdateBotWebhookRequest,
 } from "../../lib/api";
 import { ShowSidebarButton, useTopBar } from "../chrome/SidebarColumn";
-import type { AgentThreadState, NodeView } from "../client";
+import type { NodeView } from "../client";
 import {
 	type AgentCommand,
 	type AgentContextCategory,
@@ -45,13 +34,10 @@ import {
 	sanitize,
 } from "../contract";
 import type { PageCommands } from "../keys";
-import type { AgentMutationMeta } from "../optimistic-ledger";
 import { BotAutomationsTab } from "./bots/BotAutomationsTab";
 import { type BotChatSpawnInput, BotChatTab } from "./bots/BotChatTab";
-import { openBotChat } from "./bots/chat";
 import { BotIdentityTab } from "./bots/BotIdentityTab";
 import { BotOverviewTab } from "./bots/BotOverviewTab";
-import { MoveHostDialog } from "./bots/MoveHostDialog";
 import { NewBotDialog } from "./bots/NewBotDialog";
 import { BOT_WORKSPACE_TABS, type BotDetailData, type BotWorkspaceTab, resolveNodeName, type WebhookDeliveriesMap } from "./bots/types";
 import type { UnreadTurn } from "./inbox";
@@ -60,7 +46,6 @@ import { SidebarSearch } from "./SidebarSearch";
 import { SidebarHeader, useSidebarSearch } from "./sidebarShared";
 
 export type { BotChatSpawnInput } from "./bots/BotChatTab";
-export { MoveHostDialog } from "./bots/MoveHostDialog";
 export { NewBotDialog } from "./bots/NewBotDialog";
 export type { BotDetailData, BotWorkspaceTab, WebhookDeliveriesMap } from "./bots/types";
 
@@ -226,7 +211,6 @@ export interface BotsCanvasProps {
 	onCreateBot: (input: CreateBotRequest) => Promise<void>;
 	onUpdateBot: (botId: string, input: UpdateBotRequest) => Promise<void>;
 	onDeleteBot: (botId: string) => Promise<void>;
-	onMoveBot: (botId: string, hostNodeId: string | null) => Promise<void>;
 	onUndoMemory: (botId: string) => Promise<void>;
 	onCreateAutomation: (botId: string, input: CreateBotAutomationRequest) => Promise<void>;
 	onUpdateAutomation: (botId: string, autoId: string, input: UpdateBotAutomationRequest) => Promise<void>;
@@ -274,7 +258,6 @@ export function BotsCanvas({
 	onCreateBot,
 	onUpdateBot,
 	onDeleteBot,
-	onMoveBot,
 	onUndoMemory,
 	onCreateAutomation,
 	onUpdateAutomation,
@@ -299,35 +282,21 @@ export function BotsCanvas({
 	onStopAgent,
 	dismissInterruptionOn,
 	onStopAgentTask,
-	onChangeServiceTier,
+	onChangeServiceTier: _onChangeServiceTier,
 	onSelectChatroom,
 }: BotsCanvasProps) {
 	const topBar = useTopBar();
 	const [createOpen, setCreateOpen] = useState(false);
-	const [pendingMoveTarget, setPendingMoveTarget] = useState<{ nodeId: string | null; name: string; online: boolean } | null>(null);
-	const [hostMenuOpen, setHostMenuOpen] = useState(false);
 
 	const bot = detail?.bot ?? null;
 	const hostNode = useMemo(() => (bot?.hostNodeId ? nodes.find((n) => n.info.id === bot.hostNodeId) : undefined), [bot?.hostNodeId, nodes]);
 	const hostCanRpc = Boolean(hostNode && hostNode.link.kind === "ready");
-	const sortedNodes = useMemo(
-		() => [...nodes].sort((a, b) => Number(b.info.online) - Number(a.info.online) || a.info.name.localeCompare(b.info.name)),
-		[nodes],
-	);
-	const otherOnlineNodes = useMemo(
-		() => sortedNodes.filter((n) => n.info.online && n.info.id !== bot?.hostNodeId),
-		[bot?.hostNodeId, sortedNodes],
-	);
 
 	const openNeedsCount = useMemo(() => {
 		if (!detail) return 0;
 		return detail.needs.filter((item) => item.status === "open").length;
 	}, [detail]);
 
-	const chatAgent = useMemo(() => (bot ? openBotChat(bot, nodes) : undefined), [bot, nodes]);
-
-	const chatThread: AgentThreadState | undefined = chatAgent ? hostNode?.agentThreads?.get(chatAgent.agentId) : undefined;
-	const chatMutationMeta: AgentMutationMeta | undefined = chatAgent ? hostNode?.agentMutationMeta?.get(chatAgent.agentId) : undefined;
 	const hostProviders = hostNode && providersByNode ? (providersByNode.get(hostNode.info.id) ?? []) : [];
 
 	const errorBar = error && (
@@ -406,68 +375,19 @@ export function BotsCanvas({
 
 					<span className="mx-0.5 h-3.5 w-px shrink-0 bg-line" aria-hidden="true" />
 
-					{/* Compact Host Machine Switcher */}
-					<DropdownMenu open={hostMenuOpen} onOpenChange={setHostMenuOpen} modal={false}>
-						<DropdownMenuTrigger
-							type="button"
-							aria-label={`Host machine: ${hostName}. Move to machine`}
-							data-bot-host-switcher=""
-							className={cx(
-								"inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-sm px-2 text-ui ws-ghost",
-								hostMenuOpen && "bg-[var(--ws-active,var(--color-hover))] text-ink",
-							)}
-						>
-							<span
-								className={cx("size-1.5 shrink-0 rounded-full", bot.hostNodeId ? (hostOnline ? "bg-green-glyph" : "bg-subtle") : "bg-subtle/60")}
-								aria-hidden="true"
-							/>
-							<Server {...uiIcon(14)} className="shrink-0 text-muted" />
-							<span className="min-w-0 truncate text-ink">{sanitize(hostName)}</span>
-							{bot.hostNodeId && !hostOnline && <span className="shrink-0 text-meta text-subtle">offline</span>}
-							<ChevronDown {...uiIcon(14)} className="shrink-0 opacity-65" />
-						</DropdownMenuTrigger>
-						<DropdownMenuContent side="bottom" align="start" sideOffset={6} className="min-w-[230px]" data-bot-host-menu="">
-							<DropdownMenuGroup>
-								<DropdownMenuLabel>Move to machine…</DropdownMenuLabel>
-								{sortedNodes.map((node) => {
-									const isCurrent = node.info.id === bot.hostNodeId;
-									return (
-										<DropdownMenuItem
-											key={node.info.id}
-											onClick={() => {
-												if (isCurrent) return;
-												setPendingMoveTarget({ nodeId: node.info.id, name: node.info.name, online: node.info.online });
-											}}
-											data-bot-host-option={node.info.id}
-											data-selected={isCurrent ? "true" : undefined}
-										>
-											<DropdownMenuIcon>{isCurrent ? <Check {...uiIcon(14)} /> : null}</DropdownMenuIcon>
-											<span
-												className={cx("size-1.5 shrink-0 rounded-full", node.info.online ? "bg-green-glyph" : "bg-subtle")}
-												aria-hidden="true"
-											/>
-											<span className={cx("min-w-0 truncate", isCurrent && "font-medium")}>{node.info.name}</span>
-											<DropdownMenuHint className="ml-auto">
-												{!node.info.online ? "Offline" : "Online"}
-											</DropdownMenuHint>
-										</DropdownMenuItem>
-									);
-								})}
-								{bot.hostNodeId && (
-									<>
-										<DropdownMenuSeparator />
-										<DropdownMenuItem
-											onClick={() => setPendingMoveTarget({ nodeId: null, name: "Unassigned", online: false })}
-											data-bot-host-option="unassign"
-										>
-											<DropdownMenuIcon />
-											<span className="text-muted">Unassign machine</span>
-										</DropdownMenuItem>
-									</>
-								)}
-							</DropdownMenuGroup>
-						</DropdownMenuContent>
-					</DropdownMenu>
+					{/* Host Machine Status */}
+					<span
+						className="inline-flex h-7 max-w-[240px] min-w-0 items-center gap-1.5 rounded-sm px-2 text-ui text-muted"
+						data-bot-host-badge=""
+					>
+						<span
+							className={cx("size-1.5 shrink-0 rounded-full", bot.hostNodeId ? (hostOnline ? "bg-green-glyph" : "bg-subtle") : "bg-subtle/60")}
+							aria-hidden="true"
+						/>
+						<Server {...uiIcon(14)} className="shrink-0 text-muted" />
+						<span className="min-w-0 truncate text-ink">{sanitize(hostName)}</span>
+						{bot.hostNodeId && !hostOnline && <span className="shrink-0 text-meta text-subtle">offline</span>}
+					</span>
 				</div>
 
 				{/* 4 clean borderless tabs */}
@@ -506,12 +426,12 @@ export function BotsCanvas({
 					key={bot.id}
 					bot={bot}
 					hostNode={hostNode}
-					chatAgent={chatAgent}
-					chatThread={chatThread}
+					chatAgent={undefined}
+					chatThread={undefined}
 					providers={hostProviders}
 					clientRole={hostNode && clientRoleOf ? clientRoleOf(hostNode.info.id) : undefined}
-					mutationMeta={chatMutationMeta}
-					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, chatAgent?.agentId) : undefined}
+					mutationMeta={undefined}
+					availableCommands={hostNode && resolveCommands ? resolveCommands(hostNode.info.id, undefined) : undefined}
 					storeOwnedOptimistic={storeOwnedOptimistic}
 					onConnectProvider={hostNode && onConnectProvider ? (providerId) => onConnectProvider(hostNode.info.id, providerId) : undefined}
 					onSpawnChat={(input) => (hostNode ? onSpawnBotChat(hostNode.info.id, bot.id, input) : Promise.resolve())}
@@ -532,20 +452,6 @@ export function BotsCanvas({
 					onStopTask={
 						hostNode && onStopAgentTask ? (agentId, target) => onStopAgentTask(hostNode.info.id, agentId, target) : undefined
 					}
-					onChangeServiceTier={
-						hostNode && chatAgent && onChangeServiceTier
-							? (tier) => onChangeServiceTier(hostNode.info.id, chatAgent.agentId, tier)
-							: undefined
-					}
-					onRequestMoveMachine={() => {
-						const candidate = otherOnlineNodes[0] ?? sortedNodes.find((n) => n.info.id !== bot.hostNodeId);
-						if (candidate) {
-							setPendingMoveTarget({ nodeId: candidate.info.id, name: candidate.info.name, online: candidate.info.online });
-						} else {
-							setHostMenuOpen(true);
-						}
-					}}
-					hasOtherOnlineNodes={otherOnlineNodes.length > 0}
 				/>
 			)}
 
@@ -592,21 +498,6 @@ export function BotsCanvas({
 					onUndoMemory={() => onUndoMemory(bot.id)}
 					onDeleteBot={() => onDeleteBot(bot.id)}
 					{...(onSelectChatroom ? { onSelectChatroom } : {})}
-				/>
-			)}
-
-			{pendingMoveTarget && (
-				<MoveHostDialog
-					open={Boolean(pendingMoveTarget)}
-					botName={bot.name}
-					fromNodeName={hostName}
-					targetNodeId={pendingMoveTarget.nodeId}
-					targetNodeName={pendingMoveTarget.name}
-					targetNodeOnline={pendingMoveTarget.online}
-					onOpenChange={(open) => {
-						if (!open) setPendingMoveTarget(null);
-					}}
-					onConfirm={(nextHostId) => onMoveBot(bot.id, nextHostId)}
 				/>
 			)}
 		</div>

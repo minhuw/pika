@@ -47,16 +47,16 @@ pub fn check_cloud_owner_feature_gate(
         | RouteId::OwnerCloudModels
         | RouteId::OwnerCloudQuota
         | RouteId::OwnerCloudConversationArchiveRepair => {
-            if !worker_cfg.cloud_conv_enabled {
+            if !worker_cfg.cloud_conv_normal_active() {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));
             }
             Ok(())
         }
         RouteId::OwnerCloudConversations => {
-            if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
+            if !worker_cfg.cloud_conv_bound {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));
             }
-            if method == "POST" && !worker_cfg.cloud_conv_accept_new {
+            if method == "POST" && worker_cfg.cloud_emergency_drain {
                 return Err(ApiError::new(503, "cloud_conv_frozen").with_message(
                     "creating new cloud conversations is currently disabled",
                 ));
@@ -66,10 +66,10 @@ pub fn check_cloud_owner_feature_gate(
         RouteId::OwnerCloudConversation => match method {
             "DELETE" => Ok(()),
             "PATCH" => {
-                if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
+                if !worker_cfg.cloud_conv_bound {
                     return Err(ApiError::new(404, "cloud_conv_disabled"));
                 }
-                if worker_cfg.cloud_conv_drain_mode || !worker_cfg.cloud_conv_enabled {
+                if worker_cfg.cloud_emergency_drain {
                     return Err(ApiError::new(409, "cloud_conv_drain_mode").with_message(
                         "conversation configuration cannot be modified in drain mode",
                     ));
@@ -77,35 +77,35 @@ pub fn check_cloud_owner_feature_gate(
                 Ok(())
             }
             _ => {
-                if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
+                if !worker_cfg.cloud_conv_bound {
                     return Err(ApiError::new(404, "cloud_conv_disabled"));
                 }
                 Ok(())
             }
         },
         RouteId::OwnerCloudConversationSeal => {
-            if worker_cfg.cloud_conv_drain_mode {
+            if !worker_cfg.cloud_conv_bound {
+                Err(ApiError::new(404, "cloud_conv_disabled"))
+            } else if worker_cfg.cloud_emergency_drain {
                 Ok(())
-            } else if worker_cfg.cloud_conv_enabled {
+            } else {
                 Err(ApiError::new(409, "cloud_conv_drain_required")
                     .with_message("sealing conversations requires drain mode"))
-            } else {
-                Err(ApiError::new(404, "cloud_conv_disabled"))
             }
         }
         RouteId::OwnerCloudConversationExport
         | RouteId::OwnerCloudConversationEvents
         | RouteId::OwnerCloudConversationCommands => {
-            if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
+            if !worker_cfg.cloud_conv_bound {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));
             }
             Ok(())
         }
         RouteId::OwnerCloudConversationMessages => {
-            if !worker_cfg.cloud_conv_enabled && !worker_cfg.cloud_conv_drain_mode {
+            if !worker_cfg.cloud_conv_bound {
                 return Err(ApiError::new(404, "cloud_conv_disabled"));
             }
-            if method == "POST" && !worker_cfg.cloud_conv_accept_new {
+            if method == "POST" && worker_cfg.cloud_emergency_drain {
                 return Err(ApiError::new(503, "cloud_conv_frozen")
                     .with_message("new cloud messages are currently disabled"));
             }
@@ -267,7 +267,7 @@ where
     let rpc_req = CloudConvDeleteRpcReq {
         uid: env.uid.to_owned(),
         id: conv_id.to_owned(),
-        drain_mode: env.worker_cfg.cloud_conv_drain_mode,
+        drain_mode: env.worker_cfg.cloud_conv_bound && env.worker_cfg.cloud_emergency_drain,
         expected_sealed_entry_id: parsed.expected_sealed_entry_id,
         expected_sealed_sha256: parsed.expected_sealed_sha256,
     };

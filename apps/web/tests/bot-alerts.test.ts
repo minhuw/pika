@@ -1,4 +1,4 @@
-import { renderHook, waitFor } from "@testing-library/react";
+import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BotAlerts, useBotAlerts } from "../src/nodes/bot-alerts";
 import type { NodesClient, NodesSnapshot, NodeView } from "../src/nodes/client";
@@ -48,12 +48,9 @@ describe("BotAlerts", () => {
 describe("useBotAlerts", () => {
 	const snapshot = (epoch: number, ...needs: BotNeedRecord[]) =>
 		({ status: "open", nodes: nodes(...needs).map((view) => ({ ...view, link: { kind: "ready" }, epoch })) }) as unknown as NodesSnapshot;
-	const fakeClient = (capabilities: string[]) => {
-		const client = { capabilities: () => new Set(capabilities), listBots: vi.fn(async () => []), listBotNeeds: vi.fn(async () => []) };
-		return { client: client as unknown as NodesClient, asked: client.listBotNeeds };
-	};
+	const fakeClient = () => ({ capabilities: () => new Set<string>() }) as unknown as NodesClient;
 
-	it("asks each connection once for what is open, never a node without bots, and opens the bot on a click", async () => {
+	it("shows a notification once per open failure need and opens the bot on a click", () => {
 		const shown: { title: string; body?: string; onclick?: () => void }[] = [];
 		class FakeNotification {
 			static permission = "granted";
@@ -67,28 +64,20 @@ describe("useBotAlerts", () => {
 		}
 		vi.stubGlobal("Notification", FakeNotification);
 		const open = vi.fn();
-		const { client, asked } = fakeClient(["bots"]);
+		const client = fakeClient();
 		const view = renderHook(({ snap }) => useBotAlerts(snap, client, open), { initialProps: { snap: snapshot(1) } });
-		await waitFor(() => expect(asked).toHaveBeenCalledWith("n1", { status: "open" }));
 		view.rerender({ snap: snapshot(1, need("x")) });
 		view.rerender({ snap: snapshot(1, need("x", 2)) });
-		expect(asked).toHaveBeenCalledTimes(1);
 		expect(shown.map((n) => [n.title, n.body])).toEqual([["Release Shepherd", "Nightly sweep failed. The model provider could not be reached."]]);
 		shown[0]!.onclick!();
 		expect(open).toHaveBeenCalledWith("/workspace?bot=b1");
-		view.rerender({ snap: snapshot(2) });
-		await waitFor(() => expect(asked).toHaveBeenCalledTimes(2));
-
-		const old = fakeClient(["agent"]);
-		renderHook(() => useBotAlerts(snapshot(1), old.client, open));
-		expect(old.asked).not.toHaveBeenCalled();
 	});
 
 	it("keeps an alert until the browser may show it", () => {
 		const shown: string[] = [];
 		const Fake = Object.assign(function (title: string) { shown.push(title); }, { permission: "default" });
 		vi.stubGlobal("Notification", Fake);
-		const { client } = fakeClient([]);
+		const client = fakeClient();
 		const view = renderHook(({ snap }) => useBotAlerts(snap, client, vi.fn()), { initialProps: { snap: snapshot(1, need("x")) } });
 		expect(shown).toEqual([]);
 		Fake.permission = "granted";

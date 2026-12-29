@@ -2074,7 +2074,6 @@ export function buildAgentLiveComposerProps(opts: {
 	const isSpawning = isSpawningPhase(thread?.spawnPhase);
 	return {
 		sessionModes: agent?.sessionModes,
-		...(agent?.botPermissionMode ? { botPermissionMode: agent.botPermissionMode } : {}),
 		onToggleSwarm: ctrl.handleToggleSwarm,
 		...(ctrl.responseLanguage ? { responseLanguage: ctrl.responseLanguage } : {}),
 		...(ctrl.languageState.base ? { sessionDefaultLanguage: ctrl.languageState.base } : {}),

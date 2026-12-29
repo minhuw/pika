@@ -71,8 +71,8 @@ export interface BotChatTabProps {
 	onDismissInterruption?: (agentId: string) => Promise<void>;
 	onStopTask?: (agentId: string, target: StopTaskTarget) => Promise<AgentStopTaskResult>;
 	onChangeServiceTier?: (tier: ServiceTier) => void | Promise<void>;
-	onRequestMoveMachine: () => void;
-	hasOtherOnlineNodes: boolean;
+	onRequestMoveMachine?: () => void;
+	hasOtherOnlineNodes?: boolean;
 }
 
 /** Finds the best matching provider ID for a bare model ID (preferring configured providers). */
@@ -138,7 +138,7 @@ export function BotChatTab({
 	onStopTask,
 	onChangeServiceTier,
 	onRequestMoveMachine,
-	hasOtherOnlineNodes,
+	hasOtherOnlineNodes = false,
 }: BotChatTabProps) {
 	const [prefs, setPrefs] = useState(() => loadModelPreferences());
 	const initialSelection = resolveBotChatModelSelection(bot.defaultModel, providers, prefs.lastModel);
@@ -163,11 +163,6 @@ export function BotChatTab({
 	const hostOnline = Boolean(hostNode?.info.online);
 	const home = hostNode?.link.kind === "ready" ? hostNode.link.welcome.home : "/";
 
-	const effectiveChatAgent = useMemo<AgentInfo | undefined>(() => {
-		if (!chatAgent) return undefined;
-		return chatAgent.botPermissionMode ? chatAgent : { ...chatAgent, botPermissionMode: bot.permissionMode };
-	}, [bot.permissionMode, chatAgent]);
-
 	if (!hostNode || !hostOnline || !hostReady) {
 		const headline = !bot.hostNodeId
 			? "No host machine assigned"
@@ -177,7 +172,7 @@ export function BotChatTab({
 		const body = !bot.hostNodeId
 			? "Assign this bot to an online machine to start direct chat and run automations."
 			: !hostNode || !hostOnline
-				? "Direct chat requires this bot's assigned host machine to be online. You can wait for it to reconnect or explicitly move the bot to another machine."
+				? "Direct chat requires this bot's assigned host machine to be online."
 				: "Pair or wait for the encrypted channel to this host machine to become ready before chatting.";
 
 		return (
@@ -188,25 +183,27 @@ export function BotChatTab({
 					</div>
 					<h2 className="text-ui font-semibold text-ink">{headline}</h2>
 					<p className="text-talk text-muted">{body}</p>
-					<div className="pt-1">
-						<Button type="button" variant="default" size="md" onClick={onRequestMoveMachine} data-bot-move-cta="">
-							<ArrowRightLeft {...uiIcon(14)} />
-							<span>{hasOtherOnlineNodes ? "Move to another machine" : "Assign host machine"}</span>
-						</Button>
-					</div>
+					{onRequestMoveMachine && (
+						<div className="pt-1">
+							<Button type="button" variant="default" size="md" onClick={onRequestMoveMachine} data-bot-move-cta="">
+								<ArrowRightLeft {...uiIcon(14)} />
+								<span>{hasOtherOnlineNodes ? "Move to another machine" : "Assign host machine"}</span>
+							</Button>
+						</div>
+					)}
 				</div>
 			</div>
 		);
 	}
 
-	if (effectiveChatAgent) {
+	if (chatAgent) {
 		return (
-			<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={effectiveChatAgent.agentId}>
+			<div className="flex min-h-0 min-w-0 flex-1 flex-col" data-bot-chat-active={chatAgent.agentId}>
 				<AgentThreadView
 					node={hostNode.info.id}
 					nodeName={hostNode.info.name}
 					home={home}
-					agent={effectiveChatAgent}
+					agent={chatAgent}
 					thread={chatThread}
 					connected={hostReady}
 					clientRole={clientRole}
@@ -312,7 +309,7 @@ export function BotChatTab({
 					onChangeResponseLanguage={setResponseLanguage}
 					botPermissionMode={bot.permissionMode}
 					availableCommands={availableCommands}
-					slashCommandKind="bot"
+					slashCommandKind="agent"
 					sending={spawning}
 					disabled={!hostReady}
 					error={spawnError}

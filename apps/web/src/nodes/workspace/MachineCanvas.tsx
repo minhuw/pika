@@ -231,7 +231,7 @@ export function MachineCanvas({
 	};
 
 	const visibleAgents = useMemo(() => {
-		const list = (nodeView.agents ?? []).filter((a) => !a.archived && a.kind !== "bot" && a.kind !== "conversation");
+		const list = (nodeView.agents ?? []).filter((a) => !a.archived && a.kind !== "conversation");
 		return [...list].sort((a, b) => {
 			const rankDiff = agentSortRank(a) - agentSortRank(b);
 			if (rankDiff !== 0) return rankDiff;

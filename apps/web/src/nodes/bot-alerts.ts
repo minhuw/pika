@@ -56,31 +56,11 @@ export class BotAlerts {
 }
 
 /** Shows `BotAlerts`; a click opens the bot. */
-export function useBotAlerts(snapshot: NodesSnapshot, client: NodesClient | null, open: (url: string) => void) {
+export function useBotAlerts(snapshot: NodesSnapshot, _client: NodesClient | null, open: (url: string) => void) {
 	const { bridge } = useDesktop();
 	const alerts = useRef<BotAlerts>(null);
 	const openRef = useRef(open);
 	openRef.current = open;
-	const asked = useRef(new Map<string, number>());
-
-	// Nodes push only changes, so what failed while no page was open is asked for on each connection.
-	useEffect(() => {
-		if (!client) return;
-		for (const view of snapshot.nodes) {
-			const node = view.info.id;
-			if (view.link.kind !== "ready" || asked.current.get(node) === view.epoch || !client.capabilities(node).has("bots")) continue;
-			asked.current.set(node, view.epoch);
-			// The bots first, for the name in the alert.
-			const load = async () => {
-				await client.listBots(node);
-				await client.listBotNeeds(node, { status: "open" });
-			};
-			load().catch((error) => {
-				asked.current.delete(node);
-				console.warn("pika: the open needs of the bots could not be read", error);
-			});
-		}
-	}, [client, snapshot]);
 
 	useEffect(() => {
 		// While the browser may not notify, the alerts wait for the permission.

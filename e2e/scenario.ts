@@ -17,7 +17,7 @@ export const PROVIDER = "pika-e2e-openai";
 /** A provider whose API exposes no request payload. */
 export const LOCAL_PROVIDER = "pika-e2e-local";
 /** The repository's direct-factory module keys in load order, pika last. */
-export const E2E_MODULE_KEYS = ["./orchestration/index.ts", "./pika/index.ts"] as const;
+export const E2E_MODULE_KEYS = ["./orchestration/index.ts", "./orchestration/herder.ts", "./pika/index.ts"] as const;
 
 /** A word that only a tool result contains, for the search check. */
 export const SEARCH_WORD = "zephyrine";

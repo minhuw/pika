@@ -559,14 +559,13 @@ export function WorkspaceMainCanvas(props: WorkspaceMainCanvasProps) {
 					providersByNode={modelCatalogs}
 					clientRoleOf={(targetNodeId) => client?.clientRole(targetNodeId)}
 					resolveCommands={(targetNodeId, agentId) =>
-						client?.resolveCommands(targetNodeId, agentId, "bot") ?? resolveSlashCommands("bot")
+						client?.resolveCommands(targetNodeId, agentId, "agent") ?? resolveSlashCommands("agent")
 					}
 					storeOwnedOptimistic={Boolean(client)}
 					onConnectProvider={onConnectProvider}
 					onCreateBot={botsCtrl.handleCreateBot}
 					onUpdateBot={botsCtrl.handleUpdateBot}
 					onDeleteBot={botsCtrl.handleDeleteBot}
-					onMoveBot={botsCtrl.handleMoveBot}
 					onUndoMemory={botsCtrl.handleUndoMemory}
 					onCreateAutomation={botsCtrl.handleCreateAutomation}
 					onUpdateAutomation={botsCtrl.handleUpdateAutomation}

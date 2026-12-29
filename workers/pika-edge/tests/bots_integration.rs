@@ -6,8 +6,8 @@
 //!   `/resume`), `bot_epoch_sync` delivery ONLY to `"cloud_agent_v1"` nodes, non-blocking offline nodes
 //! - Signed HMAC-SHA256 webhook ingest (GitHub & generic, 413 cap, event filter, dedup, ciphertext at
 //!   rest, `Cache-Control: no-store`, rotation, 60-minute `bot_webhook_outbox` TTL expiry)
-//! - Clean Bot v1 retirement (`GET /api/node/sync/bots` empty bundle, `410 bot_v1_retired`,
-//!   `409 approval_owned_by_conversation_do`) and strict `pkn_` / `pko_` auth boundaries
+//! - Clean Bot v1 retirement (non-pruning `410 bot_v1_retired` on `GET /api/node/sync/bots` and
+//!   all v1 sync subpaths, `409 approval_owned_by_conversation_do`) and strict `pkn_` / `pko_` auth boundaries
 
 mod common;
 
@@ -58,8 +58,7 @@ fn has_no_store(resp: &pika_edge::handlers::HttpResponse) -> bool {
 
 fn configure_cloud_for_bot_conv(h: &mut WorkerHarness) {
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
-    h.worker_cfg.cloud_conv_enabled = true;
-    h.worker_cfg.cloud_conv_accept_new = true;
+    h.worker_cfg.cloud_conv_bound = true;
     put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -83,6 +82,7 @@ fn configure_cloud_for_bot_conv(h: &mut WorkerHarness) {
 async fn bots_v2_health_crud_soul_cap_slugs_projects_automations_and_cascade_delete() {
     let mut h = WorkerHarness::rfc008();
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
+    h.worker_cfg.cloud_conv_bound = true;
 
     // 1. `/api/health` advertises `"bots"`
     let health = json_body(&h.get("/api/health").await);
@@ -417,6 +417,7 @@ async fn bots_v2_pause_epoch_fence_drain_status_and_resume_gate() {
 async fn bots_v2_webhooks_hmac_filters_dedup_expiry_and_rotation() {
     let mut h = WorkerHarness::rfc008();
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
+    h.worker_cfg.cloud_conv_bound = true;
 
     let created = h.post_json("/api/v1/bots", vec![], json!({ "name": "PR Reviewer" })).await;
     assert_eq!(created.status, 201);
@@ -633,6 +634,7 @@ async fn bots_v2_webhooks_hmac_filters_dedup_expiry_and_rotation() {
 #[tokio::test]
 async fn bots_v2_auth_boundaries_retired_v1_endpoints_and_fallback_encryption() {
     let mut h = WorkerHarness::rfc008();
+    h.worker_cfg.cloud_conv_bound = true;
     // Deliberately leave vault_key = None to verify fallback encryption works cleanly.
     h.worker_cfg.vault_key = None;
 
@@ -678,14 +680,26 @@ async fn bots_v2_auth_boundaries_retired_v1_endpoints_and_fallback_encryption() 
     assert_eq!(h.get("/api/node/sync/bots").await.status, 401);
     assert_eq!(h.get_auth("/api/node/sync/bots", &auth_pko).await.status, 401);
 
-    // 2. `GET /api/node/sync/bots` returns empty bundle cleanly for `< 0.11.0` nodes (zero queries to dropped v1 tables)
+    // 2. `GET /api/node/sync/bots` MUST return non-pruning `410 bot_v1_retired` with `no-store`
+    //    (NEVER a `200` empty bundle, which causes `v0.10.0` nodes to prune local Bot rows & Markdown!).
     let bundle_resp = h.get_auth("/api/node/sync/bots", &auth_node).await;
-    assert_eq!(bundle_resp.status, 200);
-    let bundle = json_body(&bundle_resp);
-    assert!(bundle["bots"].as_array().unwrap().is_empty());
-    assert!(bundle["automations"].as_array().unwrap().is_empty());
-    assert!(bundle["deliveries"].as_array().unwrap().is_empty());
-    assert!(bundle["needs"].as_array().unwrap().is_empty());
+    assert_eq!(bundle_resp.status, 410);
+    assert_eq!(json_body(&bundle_resp)["error"], "bot_v1_retired");
+    assert!(
+        bundle_resp
+            .header("cache-control")
+            .is_some_and(|v| v.contains("no-store"))
+    );
+    let post_root_resp = h
+        .call(
+            "/api/node/sync/bots",
+            "POST",
+            vec![("authorization", &auth_node)],
+            vec![],
+        )
+        .await;
+    assert_eq!(post_root_resp.status, 405);
+    assert_eq!(post_root_resp.header("allow"), Some("GET"));
 
     // 3. Retired Bot v1 endpoints return `410 bot_v1_retired`
     for (method, path, payload) in [
@@ -737,6 +751,7 @@ async fn bots_v2_auth_boundaries_retired_v1_endpoints_and_fallback_encryption() 
 async fn bots_v2_validation_and_128_automation_cap_no_deadlock() {
     let mut h = WorkerHarness::rfc008();
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
+    h.worker_cfg.cloud_conv_bound = true;
 
     // Invalid model / thinking / budgetPeriod / negative cap rejected
     assert_eq!(

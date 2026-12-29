@@ -271,7 +271,6 @@ describe("RelayV2Client daemon-owned Swarm Board publishing", () => {
 		for (const badPath of [
 			"/api/node/sync/providers",
 			"/api/node/sync/providers/ack",
-			"/api/node/sync/bots",
 			"/api/node/ingest/batch",
 			"/api/v1/nodes",
 			"/api/node/relay/../sync/providers",

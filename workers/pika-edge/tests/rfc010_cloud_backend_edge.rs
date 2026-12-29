@@ -62,8 +62,7 @@ fn cloud_cfg() -> WorkerConfig {
         nodes_enabled: false,
         relay_enabled: true,
         vault_key: Some(TEST_VAULT_KEY.to_owned()),
-        cloud_conv_enabled: true,
-        cloud_conv_accept_new: true,
+        cloud_conv_bound: true,
         cloud_conv_insecure: true,
         cloud_conv_secret: Some("primary-secret-alpha-0123456789".to_owned()),
         ..Default::default()
@@ -491,7 +490,7 @@ async fn auth_mode_none_gate_cloud_browser_ws_csp_and_health() {
             .any(|v| v["type"] == "close" && v["channel"] == "ch-7" && v["code"] == "nodes_disabled")
     );
 
-    // 3. CSP emitted by serve_ui when nodes_enabled=false && cloud_conv_enabled=true
+    // 3. CSP emitted by serve_ui when nodes_enabled=false && cloud_conv_bound=true
     let mut cloud_only = WorkerHarness::new(cloud_cfg());
     let ui_resp = cloud_only.call("/", "GET", vec![], vec![]).await;
     assert_eq!(ui_resp.status, 200);
@@ -514,7 +513,8 @@ async fn auth_mode_none_gate_cloud_browser_ws_csp_and_health() {
 
     // Drain-only health emits `["drain"]`
     let mut drain_cfg = WorkerConfig {
-        cloud_conv_drain_mode: true,
+        cloud_conv_bound: true,
+        cloud_emergency_drain: true,
         nodes_enabled: false,
         ..Default::default()
     };
@@ -1946,31 +1946,28 @@ async fn astra_p1_10_p2_03_order_id_and_health_cloud_mode() {
     assert!(hv_off.get("cloudMode").is_none());
     assert!(hv_off.get("cloudCapabilities").is_none());
 
-    // 4b. Simultaneous enabled + drain + pause -> `cloudCapabilities` preserved AND `cloudMode` exact!
-    let mut mixed_cfg = cloud_cfg();
-    mixed_cfg.cloud_conv_enabled = true;
-    mixed_cfg.cloud_conv_accept_new = false;
-    mixed_cfg.cloud_conv_drain_mode = true;
-    mixed_cfg.cloud_conv_pause_exec = true;
-    let mut h_mixed = WorkerHarness::new(mixed_cfg);
-    let hm_resp = h_mixed.call("/api/health", "GET", vec![], vec![]).await;
+    // 4b. Bound + consolidated emergency drain -> `cloudCapabilities: ["drain"]` AND `cloudMode` exact!
+    let mut drained_cfg = cloud_cfg();
+    drained_cfg.cloud_emergency_drain = true;
+    let mut h_drained = WorkerHarness::new(drained_cfg);
+    let hm_resp = h_drained.call("/api/health", "GET", vec![], vec![]).await;
     assert!(
         hm_resp
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store")
     );
-    let hv_mixed: Value = serde_json::from_slice(&hm_resp.body).unwrap();
-    assert!(hv_mixed["cloudCapabilities"].is_array());
+    let hv_drained: Value = serde_json::from_slice(&hm_resp.body).unwrap();
+    assert_eq!(hv_drained["cloudCapabilities"], json!(["drain"]));
     assert_eq!(
-        hv_mixed["cloudMode"],
+        hv_drained["cloudMode"],
         json!({
-            "enabled": true,
+            "enabled": false,
             "acceptNew": false,
             "drainMode": true,
             "pauseExec": true,
-            "emergencyDrain": false,
-            "bound": false,
+            "emergencyDrain": true,
+            "bound": true,
         })
     );
 }
@@ -3155,14 +3152,11 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
         );
     }
 
-    // 5. Astra P2-05: `/api/health` includes `"cloud_conversations"` in `features` in
-    //    `pauseExec`-only mode (matching `cloudMode`)!
-    let mut pause_only_cfg = cloud_cfg();
-    pause_only_cfg.cloud_conv_enabled = false;
-    pause_only_cfg.cloud_conv_accept_new = false;
-    pause_only_cfg.cloud_conv_drain_mode = false;
-    pause_only_cfg.cloud_conv_pause_exec = true;
-    let mut h_pause = WorkerHarness::new(pause_only_cfg);
+    // 5. Astra P2-05: `/api/health` includes `"cloud_conversations"` and `"cloud_bots"` in
+    //    `features` in consolidated emergency-drain mode (matching `cloudMode`)!
+    let mut drain_only_cfg = cloud_cfg();
+    drain_only_cfg.cloud_emergency_drain = true;
+    let mut h_pause = WorkerHarness::new(drain_only_cfg);
     let health_resp = h_pause.call("/api/health", "GET", vec![], Vec::new()).await;
     assert_eq!(health_resp.status, 200);
     let hv: Value = serde_json::from_slice(&health_resp.body).unwrap();
@@ -3174,17 +3168,21 @@ async fn astra_p1_07_p1_11_p2_03_p2_05_and_opus_p2_6_p2_9_p2_11_status_defer_aut
         .collect();
     assert!(
         feats.contains(&"cloud_conversations"),
-        "pauseExec-only mode must include cloud_conversations in /api/health features: {feats:?}"
+        "emergency drain mode must include cloud_conversations in /api/health features: {feats:?}"
+    );
+    assert!(
+        feats.contains(&"cloud_bots"),
+        "emergency drain mode must include cloud_bots in /api/health features: {feats:?}"
     );
     assert_eq!(
         hv["cloudMode"],
         json!({
             "enabled": false,
             "acceptNew": false,
-            "drainMode": false,
+            "drainMode": true,
             "pauseExec": true,
-            "emergencyDrain": false,
-            "bound": false,
+            "emergencyDrain": true,
+            "bound": true,
         })
     );
 

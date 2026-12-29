@@ -106,11 +106,6 @@ import {
 	type AgentSlashCommand,
 	type AgentStopTaskResult,
 	type AgentUIResponse,
-	type BotMemorySnapshot,
-	type BotMemoryUndoResult,
-	type BotNeedRecord,
-	type BotRecord,
-	type BotRunRecord,
 	type BrowserInputEvent,
 	type Checkout,
 	type CheckoutSettings,
@@ -157,7 +152,6 @@ export {
 	cleanTerminal,
 	compareCheckouts,
 	homePath,
-	isBotAgent,
 	isConversationAgent,
 	nodeHasCapability,
 	paneCwd,
@@ -1355,116 +1349,6 @@ export class NodesClient {
 		return normalizeAgentModelProviders(await this.#ask(node, "agent.models", {}));
 	}
 
-	// --- Pika Bots E2E RPCs (`docs/specs/BOTS.md` §6) --------------------------------------------------------
-
-	async listBots(node: string): Promise<BotRecord[]> {
-		const { bots } = await this.#ask(node, "bot.list", {});
-		const entry = this.#entry(node);
-		entry.bots = bots;
-		this.#emit();
-		return bots;
-	}
-
-	async syncBots(node: string, botId?: string): Promise<number> {
-		const { synced } = await this.#ask(node, "bot.sync", botId ? { botId } : {});
-		return synced;
-	}
-
-	spawnBotChatDetailed(
-		node: string,
-		params: Omit<AgentSpawnParams, "profile"> & { botId: string },
-	): Promise<SpawnAgentDetailedResult> {
-		const { botId, ...base } = params;
-		return this.#spawnDetailed(node, { profile: { kind: "bot", botId }, ...base });
-	}
-
-	async spawnBotChat(
-		node: string,
-		params: Omit<AgentSpawnParams, "profile"> & { botId: string },
-	): Promise<AgentInfo> {
-		return (await this.spawnBotChatDetailed(node, params)).agent;
-	}
-
-	async triggerBotRun(node: string, params: Requests["bot.run.trigger"]): Promise<BotRunRecord> {
-		const { run } = await this.#ask(node, "bot.run.trigger", params);
-		this.#upsertBotRun(node, run);
-		return run;
-	}
-
-	/** Only where the node has `webhook-run-again`. */
-	async runBotWebhookAgain(node: string, params: Requests["bot.webhook.run_again"]): Promise<BotRunRecord> {
-		const { run } = await this.#ask(node, "bot.webhook.run_again", params);
-		this.#upsertBotRun(node, run);
-		return run;
-	}
-
-	async stopBotRun(node: string, botId: string, runId: string): Promise<boolean> {
-		const { ok } = await this.#ask(node, "bot.run.stop", { botId, runId });
-		return ok;
-	}
-
-	async listBotRuns(node: string, botId: string, limit?: number): Promise<BotRunRecord[]> {
-		const { runs } = await this.#ask(node, "bot.runs.list", { botId, ...(limit !== undefined ? { limit } : {}) });
-		const entry = this.#entry(node);
-		const next = new Map(entry.botRuns);
-		next.set(botId, runs);
-		entry.botRuns = next;
-		this.#emit();
-		return runs;
-	}
-
-	async listBotNeeds(node: string, params: Requests["bot.needs.list"] = {}): Promise<BotNeedRecord[]> {
-		const { needs } = await this.#ask(node, "bot.needs.list", params);
-		const entry = this.#entry(node);
-		const next = new Map(entry.botNeeds);
-		if (params.botId) {
-			next.set(params.botId, needs);
-		} else {
-			const grouped = new Map<string, BotNeedRecord[]>();
-			for (const need of needs) {
-				const list = grouped.get(need.botId) ?? [];
-				list.push(need);
-				grouped.set(need.botId, list);
-			}
-			for (const [id, list] of grouped) next.set(id, list);
-		}
-		entry.botNeeds = next;
-		this.#emit();
-		return needs;
-	}
-
-	async resolveBotNeed(node: string, params: Requests["bot.needs.resolve"]): Promise<BotNeedRecord> {
-		const { need } = await this.#ask(node, "bot.needs.resolve", params);
-		this.#upsertBotNeed(node, need);
-		return need;
-	}
-
-	/** Synchronizes an HTTP-authoritative need update (e.g. resolve/dismiss) into cached node snapshots. */
-	syncBotNeed(node: string | null | undefined, need: BotNeedRecord): void {
-		if (node && this.#entries.has(node)) {
-			this.#upsertBotNeed(node, need);
-			return;
-		}
-		for (const [nodeId, entry] of this.#entries.entries()) {
-			const cached = entry.botNeeds.get(need.botId);
-			if (cached?.some((item) => item.id === need.id)) {
-				this.#upsertBotNeed(nodeId, need);
-			}
-		}
-	}
-
-	readBotMemory(node: string, botId: string): Promise<BotMemorySnapshot> {
-		return this.#ask(node, "bot.memory.read", { botId });
-	}
-
-	writeBotMemory(node: string, params: Requests["bot.memory.write"]): Promise<BotMemorySnapshot> {
-		return this.#ask(node, "bot.memory.write", params);
-	}
-
-	undoBotMemory(node: string, botId: string): Promise<BotMemoryUndoResult> {
-		return this.#ask(node, "bot.memory.undo", { botId });
-	}
-
 	// --- RFC-004 Clients, Models, Upgrade, Diagnostics -------------------------------------------------------
 
 	async listClients(node: string): Promise<Results["clients.list"]> {
@@ -2157,15 +2041,6 @@ export class NodesClient {
 				if (entry.cancelledSpawns.has(event.agentId)) return;
 				applyAgentEvent(this.#reducerCtx, node, event.agentId, event.event);
 				return;
-			case "bot.updated":
-				this.#upsertBot(node, event.bot);
-				return;
-			case "bot.run.updated":
-				this.#upsertBotRun(node, event.run);
-				return;
-			case "bot.need.updated":
-				this.#upsertBotNeed(node, event.need);
-				return;
 			case "clients.pair_requested": {
 				const expiresMono = resolvePairRequestDeadlineMono(event);
 				this.#upsertPairRequest(node, {
@@ -2206,40 +2081,6 @@ export class NodesClient {
 		if (!entry) return;
 		if (!entry.pairRequests.some((item) => item.pid === pid)) return;
 		entry.pairRequests = entry.pairRequests.filter((item) => item.pid !== pid);
-		this.#emit();
-	}
-
-	#upsertBot(node: string, bot: BotRecord): void {
-		const entry = this.#entry(node);
-		const existing = entry.bots ?? [];
-		const idx = existing.findIndex((item) => item.id === bot.id);
-		entry.bots = idx < 0 ? [...existing, bot] : existing.map((item, i) => (i === idx ? bot : item));
-		this.#emit();
-	}
-
-	#upsertBotRun(node: string, run: BotRunRecord): void {
-		const entry = this.#entry(node);
-		const prev = entry.botRuns.get(run.botId) ?? [];
-		const filtered = prev.filter((item) => item.id !== run.id);
-		const sorted = [run, ...filtered]
-			.sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
-			.slice(0, 100);
-		const next = new Map(entry.botRuns);
-		next.set(run.botId, sorted);
-		entry.botRuns = next;
-		this.#emit();
-	}
-
-	#upsertBotNeed(node: string, need: BotNeedRecord): void {
-		const entry = this.#entry(node);
-		const prev = entry.botNeeds.get(need.botId) ?? [];
-		const filtered = prev.filter((item) => item.id !== need.id);
-		const sorted = [need, ...filtered]
-			.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-			.slice(0, 200);
-		const next = new Map(entry.botNeeds);
-		next.set(need.botId, sorted);
-		entry.botNeeds = next;
 		this.#emit();
 	}
 

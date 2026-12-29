@@ -1,7 +1,7 @@
 /**
  * The node's single multiplexed WebSocket to `/api/node/ws` (NODE.md §1, RFC-006 §3.2.A, Wave 2):
- * carries end-to-end encrypted channels (§3), sync pushes (`pending_deletes`, `settings_sync`,
- * `bot_sync`, `bot_webhook`), AND Relay/catalog/board/workspace frames over ONE connection.
+ * carries end-to-end encrypted channels (§3), sync pushes (`pending_deletes`, `settings_sync`),
+ * AND Relay/catalog/board/workspace frames over ONE connection.
  */
 import { hostname } from "node:os";
 import WebSocket from "ws";
@@ -480,7 +480,6 @@ export class Link {
 		if (this.#relayOpenedForWelcome === this.#welcome) return;
 		this.#relayOpenedForWelcome = this.#welcome;
 		this.#relay?.onTransportOpen(this.#welcome);
-		void this.#daemon.bots?.syncFromServer();
 	}
 
 	async #handleCloudAgentRequest(raw: Record<string, unknown>): Promise<void> {
@@ -705,12 +704,6 @@ export class Link {
 					}
 					return;
 				}
-				return;
-			case "bot_sync":
-				void this.#daemon.bots?.syncFromServer(frame.botId ? { botId: frame.botId } : {});
-				return;
-			case "bot_webhook":
-				void this.#daemon.bots?.handleWebhookDelivery(frame.delivery);
 				return;
 			default:
 				// Multiplexed Relay/catalog/room/workspace/board frames on `/api/node/ws`.

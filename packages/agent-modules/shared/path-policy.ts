@@ -1,6 +1,6 @@
 /**
  * Shared symlink-safe path canonicalization, git-root discovery, and `unbash` AST helpers
- * deduplicated across `packages/agent-modules/bot/policy.ts` and `packages/agent-modules/scratch/policy.ts`.
+ * used by `packages/agent-modules/scratch/policy.ts` and `packages/agent-modules/exec-floor/`.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";

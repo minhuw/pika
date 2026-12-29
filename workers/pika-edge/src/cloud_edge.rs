@@ -2452,7 +2452,7 @@ pub(crate) mod wasm {
                 let del_req = CloudConvDeleteRpcReq {
                     uid: uid.to_owned(),
                     id: conv_id.to_owned(),
-                    drain_mode: cfg.cloud_conv_drain_mode,
+                    drain_mode: cfg.cloud_conv_bound && cfg.cloud_emergency_drain,
                     expected_sealed_entry_id: parsed.expected_sealed_entry_id,
                     expected_sealed_sha256: parsed.expected_sealed_sha256,
                 };
@@ -2852,7 +2852,7 @@ pub(crate) mod wasm {
                 ) {
                     return api_err_resp(api, req_id);
                 }
-                if cfg.cloud_conv_drain_mode
+                if cfg.cloud_emergency_drain
                     && matches!(cmd_type, "compact" | "continue" | "approval_approve")
                 {
                     return api_err_resp(
@@ -3064,7 +3064,7 @@ pub(crate) mod wasm {
                     req_id,
                 );
             };
-            if !cfg.cloud_conv_enabled && !cfg.cloud_conv_drain_mode {
+            if !cfg.cloud_conv_bound {
                 return api_err_resp(ApiError::new(404, "cloud_conv_disabled"), req_id);
             }
             if !validate_cloud_uid(uid) {
@@ -3078,7 +3078,7 @@ pub(crate) mod wasm {
             }
             let forward_body = match action {
                 "approve" => {
-                    if cfg.cloud_conv_drain_mode {
+                    if cfg.cloud_emergency_drain {
                         return api_err_resp(
                             ApiError::new(409, "cloud_conv_drain_mode")
                                 .with_message("approval_approve is blocked in drain mode"),
@@ -3161,15 +3161,15 @@ pub(crate) mod wasm {
                     req_id,
                 );
             };
-            if cfg.cloud_conv_pause_exec {
+            if !cfg.cloud_conv_bound {
+                return api_err_resp(ApiError::new(404, "cloud_conv_disabled"), req_id);
+            }
+            if cfg.cloud_emergency_drain {
                 return api_err_resp(
                     ApiError::new(503, "cloud_conv_paused")
                         .with_message("cloud conversation execution is temporarily paused"),
                     req_id,
                 );
-            }
-            if !cfg.cloud_conv_enabled {
-                return api_err_resp(ApiError::new(404, "cloud_conv_disabled"), req_id);
             }
             if !validate_cloud_uid(uid) {
                 return api_err_resp(ApiError::new(400, "unsupported_cloud_uid"), req_id);
@@ -3806,17 +3806,17 @@ pub(crate) mod wasm {
                     req_id,
                 )?));
             }
-            if cfg.cloud_conv_pause_exec {
+            if !cfg.cloud_conv_bound {
+                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
+                    ApiError::new(503, "cloud_conv_disabled").with_no_store(),
+                    req_id,
+                )?));
+            }
+            if cfg.cloud_emergency_drain {
                 return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
                     ApiError::new(503, "cloud_conv_paused")
                         .with_message("cloud conversation execution is temporarily paused")
                         .with_no_store(),
-                    req_id,
-                )?));
-            }
-            if !cfg.cloud_conv_enabled {
-                return Ok(CloudInternalDispatchOutcome::Responded(api_err_resp(
-                    ApiError::new(503, "cloud_conv_disabled").with_no_store(),
                     req_id,
                 )?));
             }

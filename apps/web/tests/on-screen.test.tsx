@@ -1,13 +1,13 @@
 /** One rule says whether a chat is on screen: its events then make no alert, and only then can it be read. */
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentInfo, BotRecord, ClientMessage } from "../src/nodes/contract";
+import type { AgentInfo, BotRecord } from "../src/nodes/contract";
 import { SETTLE_MS } from "../src/nodes/onScreen";
 import { splitTab } from "../src/nodes/workspace/model";
 import { type NodeWorkspaces, WorkspaceHub } from "../src/nodes/workspace/store";
-import { type FakeNode, nodeCrypto, settle } from "./support/fakeNode";
+import { nodeCrypto, settle } from "./support/fakeNode";
 import { firstRender } from "./support/render";
-import { jsonResponse, makeAgent, reply } from "./support/workspace";
+import { jsonResponse, makeAgent } from "./support/workspace";
 import { mountWorkspacePage } from "./support/workspaceMount";
 
 const q = <T extends Element = HTMLElement>(selector: string) => document.querySelector<T>(selector);
@@ -64,8 +64,6 @@ const bot = {
 	permissionMode: "read-only", defaultModel: null, enabled: true, openNeedsCount: 0, createdAt: 1, updatedAt: 1,
 } as unknown as BotRecord;
 const running = (id: string, over: Partial<AgentInfo> = {}) => makeAgent(id, { runState: "running", completedTurn: 0, ...over });
-const chat = (over: Partial<AgentInfo> = {}) =>
-	running("chat", { kind: "bot", botId: "b1", botTriggerKind: "chat", botPermissionMode: "read-only", ...over } as Partial<AgentInfo>);
 const DOCUMENT = { id: "doc_1", type: "text", title: "Notes", createdAt: 1_000, updatedAt: 2_000, openThreads: 0 };
 
 /** What can happen to a chat, and what its alert says. */
@@ -76,10 +74,10 @@ const EVENTS: Record<string, [Partial<AgentInfo>, string]> = {
 	interrupted: [{ runState: "interrupted", interruptedByRestart: { at: 100, doing: "Running bash" } }, "Interrupted by a restart on mac: Running bash"],
 };
 
-const openPage = async (initialPath = "/workspace/n1/agent:here", agents = [running("here"), running("other"), chat()]) => {
+const openPage = async (initialPath = "/workspace/n1/agent:here", agents = [running("here"), running("other")]) => {
 	const read: string[] = [];
 	const page = await mountWorkspacePage({
-		agents, capabilities: ["agent", "bots", "files", "terminal"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
+		agents, capabilities: ["agent", "files", "terminal"], initialPath, moreRoutes: ["/workspace/documents/:documentId?"],
 		fetchOverride: (url, init) => {
 			if (url.includes("/api/health")) return jsonResponse({ ok: true, version: "0.4.0", basePath: "/", uid: "alice", features: ["nodes", "documents", "agent_reads"] });
 			if (url.includes("/agent-reads")) {
@@ -89,11 +87,6 @@ const openPage = async (initialPath = "/workspace/n1/agent:here", agents = [runn
 			if (url.includes("/api/v1/documents")) return jsonResponse(url.includes("doc_1") ? DOCUMENT : { items: [DOCUMENT] });
 			if (url.endsWith("/api/v1/bots")) return jsonResponse({ bots: [bot] });
 			if (url.endsWith("/api/v1/bots/b1")) return jsonResponse({ bot, automations: [], webhooks: [], runs: [], needs: [] });
-			return undefined;
-		},
-		onMessage: (msg: ClientMessage, node: FakeNode) => {
-			if (msg.type === "bot.list") { reply(node, msg.id, { bots: [bot] }); return true; }
-			if (msg.type === "bot.needs.list") { reply(node, msg.id, { needs: [] }); return true; }
 			return undefined;
 		},
 	} as Parameters<typeof mountWorkspacePage>[0]);
@@ -199,19 +192,6 @@ describe("a chat on screen", () => {
 		for (const id of ["here", "other"]) await page.push(running(id, EVENTS.finished![0]));
 		expect(says()).toEqual([]);
 		expect(page.read.sort()).toEqual(["here", "other"]);
-		await page.close();
-	});
-
-	it("is the bot's own chat on the Bots page, and only while its tab is open", async () => {
-		const page = await openPage("/workspace?bot=b1");
-		await see("[data-bot-tab='chat']");
-		await page.push(chat(EVENTS.waiting![0]));
-		expect(says()).toEqual(["chat: Run it?"]);
-		fireEvent.click(q("[data-bot-tab='chat']")!);
-		await see("[data-bot-chat-active='chat']");
-		await waitFor(() => expect(shown[0]!.closed).toBe(true));
-		shown.length = 0;
-		await quiet(page, chat);
 		await page.close();
 	});
 

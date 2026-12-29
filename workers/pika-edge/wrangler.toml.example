@@ -76,11 +76,8 @@ PIKA_NODES_INSECURE = "false"
 PIKA_RELAY_ENABLED = "true"
 PIKA_AGENT_ENABLED = "true"
 PIKA_PUBLIC_ENABLED = "true"
-# Optional Cloud Conversations feature/ops flags (all default "false" when omitted):
-PIKA_CLOUD_CONV_ENABLED = "false"
-PIKA_CLOUD_CONV_ACCEPT_NEW = "false"
-PIKA_CLOUD_CONV_PAUSE_EXEC = "false"
-PIKA_CLOUD_CONV_DRAIN_MODE = "false"
+# Optional Cloud Conversations ops flags (Cloud Conversations & Cloud Bots derive availability automatically from the PIKA_CONV binding; RFC-016 §7.2):
+PIKA_CLOUD_EMERGENCY_DRAIN = "false"
 PIKA_CLOUD_CONV_INSECURE = "false"
 # Optional documents; "true" needs the PIKA_DOCS binding above and the PIKA_DOCS_SECRET secret:
 PIKA_DOCS_ENABLED = "false"

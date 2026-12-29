@@ -2,16 +2,13 @@
  * Direct typed host-context contract for Pika agent modules (`createModule(ctx: AgentHostContext): ExtensionFactory`).
  *
  * Replaces all `Symbol.for("pi-extensions.*" | "pi-pika.*")` process-global slots and removes
- * duplicated domain types by importing canonical `Orchestration*` and `Bot*` types directly from `@pika/protocol`.
+ * duplicated domain types by importing canonical `Orchestration*` types directly from `@pika/protocol`.
  *
  * Security invariant: `AgentHostConfig` and `AgentHostContext` NEVER carry `pkn_` credentials or
  * direct server authorization tokens; all server HTTP/WS operations flow through typed daemon IPC (`ctx.daemon`).
  */
 import type { ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
-	BOT_NEED_KINDS,
-	BOT_PERMISSION_MODES,
-	BOT_TRIGGER_KINDS,
 	ORCHESTRATION_CARD_STATUSES,
 	ORCHESTRATION_COMMAND_ACTIONS,
 	ORCHESTRATION_HERDER_STOP_SCOPES,
@@ -20,10 +17,6 @@ import {
 	ORCHESTRATION_WORKTREE_STATUSES,
 	STOP_TASK_KINDS,
 	type AgentKind,
-	type BotNeedKind,
-	type BotPermissionMode,
-	type BotToolsConfig,
-	type BotTriggerKind,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -44,9 +37,6 @@ import {
 } from "@pika/protocol/protocol";
 
 export {
-	BOT_NEED_KINDS,
-	BOT_PERMISSION_MODES,
-	BOT_TRIGGER_KINDS,
 	ORCHESTRATION_CARD_STATUSES,
 	ORCHESTRATION_COMMAND_ACTIONS,
 	ORCHESTRATION_HERDER_STOP_SCOPES,
@@ -55,10 +45,6 @@ export {
 	ORCHESTRATION_WORKTREE_STATUSES,
 	STOP_TASK_KINDS as ORCHESTRATION_STOP_TARGET_KINDS,
 	type AgentKind as RuntimeSessionKind,
-	type BotNeedKind,
-	type BotPermissionMode,
-	type BotToolsConfig as RuntimeBotTools,
-	type BotTriggerKind,
 	type OrchestrationBoard,
 	type OrchestrationBoardCard,
 	type OrchestrationBoardCardStatus,
@@ -165,8 +151,6 @@ export interface AgentHostConfig {
 	agentDir?: string;
 	optionalModules?: readonly string[];
 	sessionKind?: AgentKind;
-	botId?: string;
-	botPermissionMode?: BotPermissionMode;
 	sandbox?: RuntimeHostSandboxConfig;
 	memory?: RuntimeHostMemoryConfig;
 	relay?: RuntimeHostRelayConfig;
@@ -437,62 +421,7 @@ export class ProposeOnlyPolicyStore {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Bot Host Bridge
-
-export interface BotSessionMetadata {
-	botId: string;
-	name: string;
-	slug: string;
-	hostNodeId: string;
-	hostNodeName: string;
-	previousHostNodeName?: string;
-	hostMovedAt?: number | string;
-	permissionMode: BotPermissionMode;
-	tools?: BotToolsConfig;
-	soulMd: string;
-	memoryMd: string;
-	triggerKind: BotTriggerKind;
-	triggerSummary?: string;
-	untrustedPayload?: boolean;
-	runId?: string;
-	automationId?: string;
-	botDir?: string;
-}
-
-export interface BotReportNeedInput {
-	kind: BotNeedKind;
-	title: string;
-	body: string;
-	workerBranch?: string;
-	runId?: string;
-	url?: string;
-}
-
-export interface BotReportNeedResult {
-	ok: boolean;
-	needId?: string;
-	error?: string;
-}
-
-export interface BotUpdateMemoryInput {
-	memoryMd: string;
-	reason?: string;
-}
-
-export interface BotUpdateMemoryResult {
-	ok: boolean;
-	hasUndo?: boolean;
-	error?: string;
-}
-
-export interface BotHostBridge {
-	metadata: BotSessionMetadata;
-	reportNeed(input: BotReportNeedInput): Promise<BotReportNeedResult>;
-	updateMemory(input: BotUpdateMemoryInput): Promise<BotUpdateMemoryResult>;
-}
-
-// ---------------------------------------------------------------------------
-// 9. Active Descendants Store
+// 8. Active Descendants Store
 
 export type ActiveDescendantsContributor = () => number;
 
@@ -658,7 +587,6 @@ export interface AgentHostContext {
 	browserHumanLease?: unknown;
 	desktopHumanLease?: unknown;
 	fffBackend?: unknown;
-	botBridge?: BotHostBridge;
 	sandboxBridge?: SandboxHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
 	foremanQuota?: ForemanQuotaBridge;
@@ -676,7 +604,6 @@ export interface CreateAgentHostContextOptions {
 	browserHumanLease?: unknown;
 	desktopHumanLease?: unknown;
 	fffBackend?: unknown;
-	botBridge?: BotHostBridge;
 	sandboxBridge?: SandboxHostBridge;
 	orchestrationBridge?: OrchestrationHostBridge;
 	foremanQuota?: ForemanQuotaBridge;
@@ -696,7 +623,6 @@ export function createAgentHostContext(options: CreateAgentHostContextOptions = 
 		...(options.browserHumanLease !== undefined ? { browserHumanLease: options.browserHumanLease } : {}),
 		...(options.desktopHumanLease !== undefined ? { desktopHumanLease: options.desktopHumanLease } : {}),
 		...(options.fffBackend !== undefined ? { fffBackend: options.fffBackend } : {}),
-		...(options.botBridge ? { botBridge: options.botBridge } : {}),
 		...(options.sandboxBridge ? { sandboxBridge: options.sandboxBridge } : {}),
 		...(options.orchestrationBridge ? { orchestrationBridge: options.orchestrationBridge } : {}),
 		...(options.foremanQuota ? { foremanQuota: options.foremanQuota } : {}),

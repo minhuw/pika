@@ -12,7 +12,6 @@ const extensions = [
 	["agent-browser", "Agent Browser", "Automate web browsers with isolated per-session daemons and inline screenshots."],
 	["agent-desktop", "Agent Desktop", "Automate native desktop apps with headless accessibility refs and inline screenshots."],
 	["orchestration", "Orchestration", "Unified WorkerRuntime, git worktree auto-land, Swarm board, Herder verified runs, and opt-in Council deliberation."],
-	["bot", "Bot", "Runtime-enforced Bot identity, permission modes, machine-change awareness, and structured memory and needs tools."],
 	["goal", "Goal", "Work toward an objective within a session."],
 	["molt", "Molt", "Start a fresh session keeping model and thinking level, or hand off work to a clean session."],
 	["language", "Language", "Choose the response language for current and future sessions."],

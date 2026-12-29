@@ -2,7 +2,7 @@
  * "Same id twice, one effect" tests for `pika-node`:
  * - `welcome.capabilities` advertises `"message-id"`
  * - `prompt`, `steer`, `follow_up` with optional ASCII `messageId`
- * - `agent.spawn` (regular agent & bot) with `initialPrompt.messageId` (with/without `agentId`, deferred hydration)
+ * - `agent.spawn` with `initialPrompt.messageId` (with/without `agentId`, deferred hydration)
  * - Concurrent duplicate while first request is in flight (reserves on arrival before waking worker)
  * - Persistence across daemon restart + 64-entry FIFO cap per agent + cleanup on `agent.delete`
  * - Legacy client omitting `messageId` unchanged
@@ -20,7 +20,7 @@ import {
 import { MAX_REMEMBERED_MESSAGE_IDS } from "../src/agent.ts";
 import { openNodeDb } from "../src/node-db.ts";
 import { RelayV2Client } from "../src/relay.ts";
-import { createDaemonTestEnv, ROOT, tempHome, type DaemonTestEnv } from "./support.ts";
+import { createDaemonTestEnv, ROOT, tempHome, until, type DaemonTestEnv } from "./support.ts";
 
 const COUNTING_WORKER = join(ROOT, "tests", "fixtures", "counting-agent-host.mjs");
 
@@ -198,8 +198,8 @@ describe("pika-node idempotent messageId", () => {
 		expect(def2.agent.agentId).toBe(def1.agent.agentId);
 		expect(def2.promptAccepted).toBe(true);
 
-		// Wait briefly for deferred worker to flush its single initialPrompt call
-		await new Promise((r) => setTimeout(r, 250));
+		// Wait for deferred worker to flush its single initialPrompt call
+		await until(() => readCalls(env).some((x) => x.messageId === "start-deferred-1"), 5_000, "deferred initialPrompt flushed");
 		const calls = readCalls(env);
 		expect(calls.filter((x) => x.messageId === "start-id-1")).toHaveLength(1);
 		expect(calls.filter((x) => x.messageId === "start-no-agent-id")).toHaveLength(1);
@@ -320,157 +320,6 @@ describe("pika-node idempotent messageId", () => {
 			command: { type: "prompt", message: "repeat me" },
 		});
 		expect(readCalls(env)).toHaveLength(2);
-	});
-
-	it("deduplicates bot spawnChat and bot chat commands with the same messageId", async () => {
-		const env = createEnv();
-		const botWorkspace = join(env.home.botsDir, "bot-1", "workspace");
-		const metadata = {
-			botId: "bot-1",
-			name: "Helper Bot",
-			slug: "helper",
-			hostNodeId: "node-1",
-			hostNodeName: "local",
-			botDir: join(env.home.botsDir, "bot-1"),
-			permissionMode: "read-only" as const,
-			triggerKind: "chat" as const,
-			soulMd: "",
-			memoryMd: "",
-		};
-		const [b1, b2] = await Promise.all([
-			env.daemon.agents.spawnBotSession(undefined, {
-				agentId: "bot_chat_1",
-				botId: "bot-1",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: metadata,
-				cwd: botWorkspace,
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "DELAY:100 bot hello", messageId: "bot-start-1" },
-			}),
-			env.daemon.agents.spawnBotSession(undefined, {
-				agentId: "bot_chat_1",
-				botId: "bot-1",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: metadata,
-				cwd: botWorkspace,
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "DELAY:100 bot hello", messageId: "bot-start-1" },
-			}),
-		]);
-		expect(b2.agent.agentId).toBe(b1.agent.agentId);
-		expect(b2.promptAccepted).toBe(true);
-
-		const cmd1 = await env.daemon.agents.command("bot_chat_1", {
-			type: "prompt",
-			message: "bot follow",
-			messageId: "bot-msg-1",
-		});
-		const cmd2 = await env.daemon.agents.command("bot_chat_1", {
-			type: "prompt",
-			message: "bot follow",
-			messageId: "bot-msg-1",
-		});
-		expect(cmd2.response).toEqual(cmd1.response);
-		const calls = readCalls(env);
-		expect(calls.filter((x) => x.messageId === "bot-start-1")).toHaveLength(1);
-		expect(calls.filter((x) => x.messageId === "bot-msg-1")).toHaveLength(1);
-	});
-
-	it("rejects cross-kind and cross-bot spawn hijacking when agentId is omitted (in-flight and persisted)", async () => {
-		const env = createEnv();
-		const botMeta = (botId: string) => ({
-			botId,
-			name: `Bot ${botId}`,
-			slug: botId,
-			hostNodeId: "node-1",
-			hostNodeName: "local",
-			botDir: join(env.home.botsDir, botId),
-			permissionMode: "read-only" as const,
-			triggerKind: "chat" as const,
-			soulMd: "",
-			memoryMd: "",
-		});
-
-		// 1. In-flight: coding agent spawn vs bot spawn with same messageId and omitted agentId -> conflict
-		const inFlightAgent = env.daemon.agents.spawn(undefined, {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			initialPrompt: { message: "DELAY:150 agent inflight", messageId: "cross-inflight-kind" },
-		});
-		await expect(
-			env.daemon.agents.spawnBotSession(undefined, {
-				botId: "bot-a",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: botMeta("bot-a"),
-				cwd: join(env.home.botsDir, "bot-a", "workspace"),
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "hijack", messageId: "cross-inflight-kind" },
-			}),
-		).rejects.toMatchObject({ code: "conflict" });
-		const spawnedAgent = await inFlightAgent;
-		expect(spawnedAgent.agent.kind).toBe("agent");
-
-		// 2. Persisted (and after restart): bot spawn reusing coding agent's messageId -> conflict
-		await env.daemon.shutdown();
-		env.restart();
-		await expect(
-			env.daemon.agents.spawnBotSession(undefined, {
-				botId: "bot-a",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: botMeta("bot-a"),
-				cwd: join(env.home.botsDir, "bot-a", "workspace"),
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "hijack persisted", messageId: "cross-inflight-kind" },
-			}),
-		).rejects.toMatchObject({ code: "conflict" });
-
-		// 3. In-flight: bot B1 vs bot B2 with same messageId and omitted agentId -> conflict
-		const inFlightBot1 = env.daemon.agents.spawnBotSession(undefined, {
-			botId: "bot-1",
-			botPermissionMode: "read-only",
-			botTriggerKind: "chat",
-			botMetadata: botMeta("bot-1"),
-			cwd: join(env.home.botsDir, "bot-1", "workspace"),
-			allowManagedBotWorkspace: true,
-			initialPrompt: { message: "DELAY:150 bot1 start", messageId: "cross-bot-id" },
-		});
-		await expect(
-			env.daemon.agents.spawnBotSession(undefined, {
-				botId: "bot-2",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: botMeta("bot-2"),
-				cwd: join(env.home.botsDir, "bot-2", "workspace"),
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "bot2 hijack", messageId: "cross-bot-id" },
-			}),
-		).rejects.toMatchObject({ code: "conflict" });
-		const bot1Result = await inFlightBot1;
-		expect(bot1Result.agent.botId).toBe("bot-1");
-
-		// 4. Persisted (and after restart): bot B2 or coding agent reusing bot B1's messageId -> conflict
-		await env.daemon.shutdown();
-		env.restart();
-		await expect(
-			env.daemon.agents.spawnBotSession(undefined, {
-				botId: "bot-2",
-				botPermissionMode: "read-only",
-				botTriggerKind: "chat",
-				botMetadata: botMeta("bot-2"),
-				cwd: join(env.home.botsDir, "bot-2", "workspace"),
-				allowManagedBotWorkspace: true,
-				initialPrompt: { message: "bot2 hijack persisted", messageId: "cross-bot-id" },
-			}),
-		).rejects.toMatchObject({ code: "conflict" });
-		await expect(
-			env.daemon.agents.spawn(undefined, {
-				profile: { kind: "coding", cwd: env.workspace.dir },
-				initialPrompt: { message: "coding hijack bot", messageId: "cross-bot-id" },
-			}),
-		).rejects.toMatchObject({ code: "conflict" });
 	});
 
 	it("deduplicates local-agent comment batches delivered through Relay across restarts", async () => {

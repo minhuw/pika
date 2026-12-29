@@ -41,14 +41,14 @@ const shared = (host: AgentHostContext): SharedCaptureState =>
 
 export function sessionKindOf(ctx?: ExtensionContext, host?: AgentHostContext): RuntimeSessionKind {
 	const configured = host?.config.sessionKind;
-	if (configured === "agent" || configured === "bot") return configured;
+	if (configured === "agent") return configured;
 	if (ctx) {
 		const entries = ctx.sessionManager.getEntries();
 		for (let i = entries.length - 1; i >= 0; i--) {
 			const entry = entries[i];
 			if (entry?.type === "custom" && entry.customType === SESSION_KIND_TYPE) {
 				const kind = (entry.data as { kind?: unknown } | undefined)?.kind;
-				if (kind === "agent" || kind === "bot") return kind;
+				if (kind === "agent") return kind;
 			}
 		}
 	}

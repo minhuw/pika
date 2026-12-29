@@ -109,7 +109,6 @@ The `pika` server serves repository documentation publicly at `/docs` under its 
 | [Language](packages/agent-modules/language/README.md) | Cache-safe response language control (`/language`). |
 | [Spokesman](packages/agent-modules/spokesman/README.md) | Optional secondary communicator rewrite layer (`/spokesman`). |
 | [Session Name](packages/agent-modules/session-name/README.md) | Automatic background session naming and title refreshes. |
-| [Bot](packages/agent-modules/bot/README.md) | Runtime-enforced Bot identity, permission modes (`read-only`, `propose-only`, `full-access`), machine-change awareness, and structured memory/needs tools. |
 | [Scratch](packages/agent-modules/scratch/README.md) | Project-bounded writes and `.pi/scratch/<name>` isolation (`/scratch`). |
 | [Processes](packages/agent-modules/processes/README.md) | Background service/job manager with readiness notifications and `/ps`. |
 | [FFF](packages/agent-modules/fff/README.md) | Out-of-process fuzzy file search (`fffind`), content search (`ffgrep`), and `@` mentions. |

@@ -1,6 +1,6 @@
 /**
  * Astra 6.3 Phase-1 regressions:
- * - P0-1 v2 restart: daemon must not construct legacy BotManager after v2 activation.
+ * - P0-1 v2 restart: daemon boots cleanly at user_version=2 with legacy bots removed.
  * - P0-2 empty allowlist = deny-all (agent-host filter), pre-hydration bounds, allocation cwd.
  * - P1-5 post-await Assign CAS + Take over receipt dedup.
  * - P1-6 same-account credential rotation (no wipe; daemon-staged switch).
@@ -119,8 +119,8 @@ async function readyEnv(home: any, entry: string, wsDir?: string) {
 	return env;
 }
 
-describe("Astra 6.3 P0-1 — v2 restart never constructs legacy BotManager", () => {
-	it("boots cleanly at user_version=2 with bots retired, and bot.list answers empty instead of crashing", async () => {
+describe("Astra 6.3 P0-1 — v2 restart boots cleanly without legacy BotManager", () => {
+	it("boots cleanly at user_version=2 without legacy bots, and bot.list returns unsupported", async () => {
 		const home = tempHome();
 		const ws = tempWorkspace();
 		cleanups.push(home.cleanup, ws.cleanup);
@@ -149,14 +149,13 @@ describe("Astra 6.3 P0-1 — v2 restart never constructs legacy BotManager", () 
 		}
 		await env1.cleanup();
 
-		// Restart: a fresh Daemon on the same home must not crash constructing BotManager.
+		// Restart: a fresh Daemon on the same home boots cleanly at user_version=2 with legacy Bot v1 removed.
 		const env2 = createDaemonTestEnv({ home, cloudEntryPath: entry });
 		cleanups.push(() => void env2.cleanup());
-		expect(env2.daemon.bots).toBeUndefined();
+		expect("bots" in env2.daemon).toBe(false);
 		const client2 = env2.connect("admin");
-		const list = await client2.request<{ bots: unknown[]; truncated: boolean }>("bot.list").catch((e) => e);
-		// v2-retired bots answer empty (never a crash / no such table: bots).
-		expect(list).toMatchObject({ bots: [] });
+		const err = await client2.requestError("bot.list");
+		expect(err.code).toBe("unsupported");
 	});
 });
 

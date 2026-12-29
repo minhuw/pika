@@ -44,7 +44,6 @@ import {
 } from "@pika/protocol/protocol";
 import { AgentManager, type AgentManagerOptions } from "./agent.ts";
 import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
-import { BotManager, type BotManagerOptions } from "./bot.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import {
@@ -99,7 +98,7 @@ import { LspManager, type LspManagerOptions } from "./lsp.ts";
 import { LspInstaller, type LspInstallerOptions } from "./lsp-installer.ts";
 import { MemoryBudget } from "./memory.ts";
 import { ModelsManager, type ModelsManagerOptions } from "./models.ts";
-import { openNodeDb, readNodeDbUserVersion, runInTransaction } from "./node-db.ts";
+import { openNodeDb, runInTransaction } from "./node-db.ts";
 import { BUILD_NUMBER, LATEX_SUPPORTED, LSP_ENABLED, LSP_PLATFORM_SUPPORTED, projectCapabilities, VERSION, writeAtomic, type Paths } from "./paths.ts";
 import { PairTokens } from "./pair-tokens.ts";
 import { RtcManager, type RtcManagerOptions, type RtcPeer } from "./rtc.ts";
@@ -192,7 +191,6 @@ export interface DaemonOptions {
 	account?: Account;
 	/** Optional overrides for tests. */
 	agentOptions?: Partial<AgentManagerOptions>;
-	botOptions?: Partial<BotManagerOptions>;
 	modelsOptions?: Partial<ModelsManagerOptions>;
 	browserOptions?: Partial<BrowserManagerOptions>;
 	rtcOptions?: Partial<RtcManagerOptions>;
@@ -260,11 +258,6 @@ function mapNotFound<T>(fn: () => T): T {
 }
 
 export class Daemon {
-	/** Legacy bots handle; throws `unsupported` once retired at v2. */
-	#legacyBots(): BotManager {
-		if (!this.bots) throw new NodeError("unsupported", "legacy local bots are retired after node.sqlite v2 activation; use Cloud Bots (RFC-015)");
-		return this.bots;
-	}
 	readonly paths: Paths;
 	readonly account: Account;
 	readonly memoryBudget: MemoryBudget;
@@ -273,8 +266,6 @@ export class Daemon {
 	readonly checkouts: Checkouts;
 	readonly fffHost: FffHost;
 	readonly agents: AgentManager;
-	/** Legacy local Bot manager; `undefined` once `node.sqlite` is activated at v2 (bots tables dropped). */
-	readonly bots: BotManager | undefined;
 	readonly models: ModelsManager;
 	readonly browser: BrowserManager;
 	readonly rtc: RtcManager;
@@ -399,27 +390,6 @@ export class Daemon {
 			memoryBudget: this.memoryBudget,
 			...(onMemoryPressure ? { onMemoryPressure } : {}),
 		});
-
-
-		// P0 (Astra 6.3): once `node.sqlite` is at `user_version = 2` the legacy Bot tables are
-		// gone, so constructing `BotManager` (which queries them in its constructor load) crashes
-		// every restart. Only materialize legacy bots while still pre-activation at v1.
-		if (readNodeDbUserVersion(this.paths.db) < 2) {
-			this.bots = new BotManager({
-				paths: this.paths,
-				agents: this.agents,
-				broadcast: (message) => {
-					this.#broadcast(message);
-				},
-				nodeId: () => this.#options.nodeId?.() ?? "local",
-				nodeName: () => this.#options.nodeName?.(),
-				userHome: this.account.home,
-				maxJsonBytes: () => this.effectiveProducerBudget(),
-				log: this.#log,
-				...options.botOptions,
-			});
-			this.agents.setBotBridge(this.bots.createAgentBridge());
-		}
 
 		this.rtc = new RtcManager({
 			paths: this.paths,
@@ -1059,23 +1029,6 @@ export class Daemon {
 			case "agent.list":
 				return this.agents.list({ includeArchived: request.includeArchived });
 			case "agent.spawn":
-				if (request.profile.kind === "bot") {
-					if (!this.bots) throw new NodeError("unsupported", "legacy local bots are retired after node.sqlite v2 activation; use Cloud Bots (RFC-015)");
-					const { profile, ...rest } = request;
-					return await this.bots.spawnChat(peer, {
-						botId: profile.botId,
-						...(rest.agentId !== undefined ? { agentId: rest.agentId } : {}),
-						...(rest.name !== undefined ? { name: rest.name } : {}),
-						...(rest.provider !== undefined ? { provider: rest.provider } : {}),
-						...(rest.model !== undefined ? { model: rest.model } : {}),
-						...(rest.thinking !== undefined ? { thinking: rest.thinking } : {}),
-						...(rest.serviceTier !== undefined ? { serviceTier: rest.serviceTier } : {}),
-						...(rest.clientNonce !== undefined ? { clientNonce: rest.clientNonce } : {}),
-						...(rest.autoAttach !== undefined ? { autoAttach: rest.autoAttach } : {}),
-						...(rest.initialPrompt !== undefined ? { initialPrompt: rest.initialPrompt } : {}),
-						...(rest.deferHydration !== undefined ? { deferHydration: rest.deferHydration } : {}),
-					});
-				}
 				return await this.agents.spawn(peer, request);
 			case "agent.prewarm":
 				return this.agents.prewarm(request.agentId);
@@ -1111,31 +1064,6 @@ export class Daemon {
 				return await this.models.catalog();
 			case "conversation.updateTools":
 				throw new NodeError("unsupported", "Local node conversations have been removed; use Cloud Conversations");
-
-			// Native Pika Bots (`docs/specs/BOTS.md` §6.2) — retired once node.sqlite is at v2
-			// (legacy tables dropped). Guarded so a v2 daemon answers empty/unsupported, never crashes.
-			case "bot.list":
-				return this.bots ? this.bots.list(this.effectiveProducerBudget(peer)) : { bots: [], truncated: false };
-			case "bot.sync":
-				return this.bots ? await this.bots.sync(request) : { synced: 0 };
-			case "bot.run.trigger":
-				return this.#legacyBots().triggerRun(request);
-			case "bot.webhook.run_again":
-				return this.#legacyBots().runWebhookAgain(request);
-			case "bot.run.stop":
-				return this.#legacyBots().stopRun(request);
-			case "bot.runs.list":
-				return this.#legacyBots().listRuns(request, this.effectiveProducerBudget(peer));
-			case "bot.needs.list":
-				return this.#legacyBots().listNeeds(request, this.effectiveProducerBudget(peer));
-			case "bot.needs.resolve":
-				return this.#legacyBots().resolveNeed(request);
-			case "bot.memory.read":
-				return this.#legacyBots().readMemory(request);
-			case "bot.memory.write":
-				return this.#legacyBots().writeMemory(request, this.effectiveProducerBudget(peer));
-			case "bot.memory.undo":
-				return this.#legacyBots().undoMemory(request, this.effectiveProducerBudget(peer));
 
 			// Models & provider auth
 			case "models.status":
@@ -3655,7 +3583,6 @@ export class Daemon {
 		if (this.#pumpTimer) clearTimeout(this.#pumpTimer);
 		this.browser.dispose();
 		this.rtc.dispose();
-		const botsDone = this.bots?.dispose() ?? Promise.resolve();
 		const modelsDone = this.models.dispose();
 		const lspDone = this.lsp ? this.lsp.dispose() : Promise.resolve();
 		const ptys = [...this.#terminals.values()];
@@ -3668,7 +3595,7 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([botsDone, agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose()]);
+		await Promise.allSettled([agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose()]);
 		await this.review.close();
 		this.files.shutdown();
 	}

@@ -492,6 +492,7 @@ async fn audit_22_an_insert_that_fails_removes_nothing() {
 
 /// Creates a cloud-hosted Bot v2 with a webhook that takes only `deploy` events; returns the webhook.
 async fn create_webhook(h: &mut WorkerHarness) -> Value {
+    h.worker_cfg.cloud_conv_bound = true;
     let bot = json_body(&h.post_json("/api/v1/bots", vec![], json!({ "name": "Reviewer" })).await);
     let hook = h
         .post_json(

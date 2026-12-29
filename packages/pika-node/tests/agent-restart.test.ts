@@ -134,14 +134,39 @@ describe("agents cut off by a restart of the daemon", () => {
 		expect([background!.runState, background!.interruptedByRestart?.doing]).toEqual(["interrupted", "Working in the background"]);
 	});
 
-	it("leaves the runs of bots to their own record, and marks the chat with a bot", async () => {
+	it("cleanly skips legacy v1 kind='bot' session rows on startup without crashing", async () => {
 		const env = createEnv({
-			beforeDaemon: (home, workspace) => seedSessionRows(home, (["schedule", "chat"] as const).map((trigger) => ({
-				agentId: trigger, name: trigger, kind: "bot" as const, botId: "bot-1", botTriggerKind: trigger, botPermissionMode: "read_only",
-				cwd: workspace.dir, runState: "running",
-			}))),
+			beforeDaemon: (home, workspace) => seedSessionRows(home, [
+				{
+					agentId: "legacy-bot-schedule",
+					name: "legacy-bot-schedule",
+					kind: "bot",
+					botId: "bot-1",
+					botTriggerKind: "schedule",
+					botPermissionMode: "read-only",
+					cwd: workspace.dir,
+					runState: "running",
+				},
+				{
+					agentId: "legacy-bot-chat",
+					name: "legacy-bot-chat",
+					kind: "bot",
+					botId: "bot-1",
+					botTriggerKind: "chat",
+					botPermissionMode: "read-only",
+					cwd: workspace.dir,
+					runState: "running",
+				},
+				{
+					agentId: "real-agent",
+					name: "real-agent",
+					kind: "agent",
+					cwd: workspace.dir,
+					runState: "running",
+				},
+			]),
 		});
-		expect(states(await listed(env.connect("admin")))).toEqual({ schedule: "hibernated", chat: "interrupted" });
+		expect(states(await listed(env.connect("admin")))).toEqual({ "real-agent": "interrupted" });
 	});
 
 	it("never runs an open tool call again: typing leaves it interrupted, and Continue goes on after it", async () => {

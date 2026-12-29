@@ -299,7 +299,7 @@ pub fn do_doc_batch_admit_resolve<M: pika_core::traits::Meta>(
     };
     use pika_core::policy::TriggerKind;
 
-    if worker_cfg.cloud_conv_pause_exec {
+    if worker_cfg.cloud_emergency_drain {
         return CloudDoRpcResult::err(
             CloudDoRpcError::new(503, "cloud_conv_paused")
                 .with_message("cloud conversation execution is temporarily paused"),

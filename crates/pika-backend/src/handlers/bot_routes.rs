@@ -5,21 +5,17 @@ use pika_core::traits::{Meta, Objects, ZstdCodec};
 use serde::Serialize;
 
 use crate::api_error::ApiError;
-use crate::auth::{NodePrincipal, TurnHttpClient};
+use crate::auth::TurnHttpClient;
 use crate::bots::{
-    AckDeliveryRequest, BotError, BotProjectGrantRequest, CreateAutomationRequest,
-    CreateBotRequest, CreateWebhookRequest, MoveBotRequest, NodeBotMemoryRequest,
-    NodeCreateNeedRequest, NodeCreateRunRequest, NodePatchNeedRequest, NodePatchRunRequest,
-    PatchAutomationRequest, PatchBotRequest, PatchWebhookRequest, ResolveNeedRequest,
-    WebhookContext, WebhookIngestInput, ack_bot_delivery_from_node, create_bot,
-    create_bot_automation, create_bot_need_from_node, create_bot_run_from_node,
-    create_bot_webhook, delete_bot, delete_bot_automation, delete_bot_webhook, get_bot_detail,
-    get_bot_pause_status, get_node_bots_bundle, grant_bot_project_access, ingest_signed_webhook,
-    list_bot_automations, list_bot_needs, list_bot_projects, list_bot_runs,
+    BotError, BotProjectGrantRequest, CreateAutomationRequest, CreateBotRequest,
+    CreateWebhookRequest, MoveBotRequest, PatchAutomationRequest, PatchBotRequest,
+    PatchWebhookRequest, ResolveNeedRequest, WebhookContext, WebhookIngestInput, create_bot,
+    create_bot_automation, create_bot_webhook, delete_bot, delete_bot_automation,
+    delete_bot_webhook, get_bot_detail, get_bot_pause_status, grant_bot_project_access,
+    ingest_signed_webhook, list_bot_automations, list_bot_needs, list_bot_projects, list_bot_runs,
     list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot, patch_bot,
-    patch_bot_automation, patch_bot_need_from_node, patch_bot_run_from_node, patch_bot_webhook,
-    resolve_bot_need, resume_bot_with_transport, revoke_bot_project_access,
-    rotate_bot_webhook_secret, stop_bot, undo_bot_memory, update_bot_memory_from_node,
+    patch_bot_automation, patch_bot_webhook, resolve_bot_need, resume_bot_with_transport,
+    revoke_bot_project_access, rotate_bot_webhook_secret, stop_bot, undo_bot_memory,
 };
 use crate::query::{QueryParams, parse_bot_runs_limit};
 use crate::route_table::parse_empty_or_empty_json_object_body;
@@ -27,8 +23,8 @@ use crate::ui::user_mount_base;
 
 use super::DispatchEnv;
 use super::http::{
-    DispatchEffects, HttpRequest, HttpResponse, is_https, is_single_segment, or_ret, or_ret_some,
-    parse_json_body_no_store, parse_json_or_default, pct_decode, strip_api_prefix,
+    DispatchEffects, HttpRequest, HttpResponse, is_https, is_single_segment, or_ret_some,
+    parse_json_body_no_store, pct_decode, strip_api_prefix,
 };
 
 fn map_bot_err(err: BotError) -> HttpResponse {
@@ -111,6 +107,9 @@ where
             .with_header("allow", "POST")
             .with_no_store();
     }
+    if !env.worker_cfg.cloud_bots_available() {
+        return HttpResponse::err(404, "bots_cloud_required").with_no_store();
+    }
     let hook_id = pct_decode(hook_raw);
     let wh_ctx = webhook_ctx(env);
     match ingest_signed_webhook(
@@ -133,112 +132,25 @@ where
     }
 }
 
-/// Node-authenticated Bot sync routes (`/api/node/sync/bots*`, strictly `Bearer pkn_`).
-pub(super) fn handle_node_bot_sync_routes<M, O, Z, T>(
-    env: &DispatchEnv<'_, '_, M, O, Z, T>,
-    node: &NodePrincipal,
-    req: &HttpRequest,
-    path: &str,
-) -> HttpResponse
-where
-    M: Meta,
-    O: Objects,
-    Z: ZstdCodec,
-    T: TurnHttpClient,
-{
+/// Retired legacy Bot v1 node-sync routes (`/api/node/sync/bots*`, strictly `Bearer pkn_`):
+/// `GET /` and all subpaths return HTTP `410 bot_v1_retired` (`Cache-Control: no-store`).
+///
+/// IMPORTANT: `GET /api/node/sync/bots` MUST NEVER return an authoritative `200` empty snapshot!
+/// Shipped `v0.10.0` `pika-node` (`packages/pika-node/src/bot.ts`) treats any HTTP `200` bundle
+/// as authoritative and calls `applyServerSyncSnapshot(payload, { pruneMissing: true })`, which
+/// deletes local Bot SQLite rows and `SOUL.md` / `MEMORY.md` files on disk. On non-2xx (`410`),
+/// `v0.10.0` logs `bot sync: server returned HTTP 410` and returns without pruning local state.
+pub(super) fn handle_node_bot_sync_routes(req: &HttpRequest, path: &str) -> HttpResponse {
     let sub = strip_api_prefix(path, "/api/node/sync/bots");
-    let method = req.method.as_str();
-
-    if sub == "/" {
-        if method == "GET" {
-            return resp_bot(200, get_node_bots_bundle(env.meta, env.clock, &node.node_id));
-        }
+    if sub == "/" && req.method != "GET" {
         return HttpResponse::err(405, "method_not_allowed")
             .with_header("allow", "GET")
             .with_no_store();
     }
-
-    let trimmed = sub.trim_start_matches('/');
-    let segs: Vec<&str> = trimmed.split('/').collect();
-    if segs.iter().any(|s| s.is_empty()) {
-        return HttpResponse::err(404, "not_found").with_no_store();
-    }
-
-    match (method, segs.as_slice()) {
-        ("POST", ["deliveries", delivery_raw, "ack"]) => {
-            let delivery_id = pct_decode(delivery_raw);
-            let body: AckDeliveryRequest =
-                or_ret!(parse_json_or_default(req).map_err(|r| Box::new(r.with_no_store())));
-            resp_bot(
-                200,
-                ack_bot_delivery_from_node(env.meta, env.clock, &node.node_id, &delivery_id, body),
-            )
-        }
-        ("POST", [bot_raw, "memory"]) => {
-            let bot_id = pct_decode(bot_raw);
-            let body: NodeBotMemoryRequest = or_ret!(parse_json_body_no_store(req));
-            resp_bot(
-                200,
-                update_bot_memory_from_node(env.meta, env.clock, &node.node_id, &bot_id, body),
-            )
-        }
-        ("POST", [bot_raw, "runs"]) => {
-            let bot_id = pct_decode(bot_raw);
-            let body: NodeCreateRunRequest = or_ret!(parse_json_body_no_store(req));
-            resp_bot(
-                201,
-                create_bot_run_from_node(
-                    env.meta,
-                    env.clock,
-                    env.id_gen,
-                    &node.node_id,
-                    &bot_id,
-                    body,
-                ),
-            )
-        }
-        ("PATCH", [bot_raw, "runs", run_raw]) => {
-            let bot_id = pct_decode(bot_raw);
-            let run_id = pct_decode(run_raw);
-            let body: NodePatchRunRequest = or_ret!(parse_json_body_no_store(req));
-            resp_bot(
-                200,
-                patch_bot_run_from_node(env.meta, env.clock, &node.node_id, &bot_id, &run_id, body),
-            )
-        }
-        ("POST", [bot_raw, "needs"]) => {
-            let bot_id = pct_decode(bot_raw);
-            let body: NodeCreateNeedRequest = or_ret!(parse_json_body_no_store(req));
-            resp_bot(
-                201,
-                create_bot_need_from_node(
-                    env.meta,
-                    env.clock,
-                    env.id_gen,
-                    &node.node_id,
-                    &bot_id,
-                    body,
-                ),
-            )
-        }
-        ("PATCH", [bot_raw, "needs", need_raw]) => {
-            let bot_id = pct_decode(bot_raw);
-            let need_id = pct_decode(need_raw);
-            let body: NodePatchNeedRequest = or_ret!(parse_json_body_no_store(req));
-            resp_bot(
-                200,
-                patch_bot_need_from_node(
-                    env.meta,
-                    env.clock,
-                    &node.node_id,
-                    &bot_id,
-                    &need_id,
-                    body,
-                ),
-            )
-        }
-        _ => HttpResponse::err(404, "not_found").with_no_store(),
-    }
+    ApiError::new(410, "bot_v1_retired")
+        .with_message("legacy node-hosted bot v1 sync endpoints are retired in 0.11.0; upgrade pika-node")
+        .with_no_store()
+        .into_http_response()
 }
 
 /// Owner-authenticated Bot routes under `/api/v1/bots*`.
@@ -254,6 +166,13 @@ where
     Z: ZstdCodec,
     T: TurnHttpClient,
 {
+    if subpath != "/bots" && !subpath.starts_with("/bots/") {
+        return None;
+    }
+    if !env.worker_cfg.cloud_bots_available() {
+        return Some(HttpResponse::err(404, "bots_cloud_required").with_no_store());
+    }
+
     let method = req.method.as_str();
     if subpath == "/bots" {
         return Some(match method {

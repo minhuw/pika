@@ -348,44 +348,20 @@ variable "cloud_dlq_name" {
   }
 }
 
-variable "pika_cloud_conv_enabled" {
-  description = "Legacy compatibility variable for PIKA_CLOUD_CONV_ENABLED (RFC-016 §7.2 derives PIKA_CLOUD_CONV_ENABLED automatically from enable_cloud_conv unless pika_cloud_conv_drain_mode or pika_cloud_conv_pause_exec is true)."
+variable "pika_cloud_emergency_drain" {
+  description = "PIKA_CLOUD_EMERGENCY_DRAIN Worker var (consolidated emergency drain & execution pause knob when enable_cloud_conv = true, RFC-016 §7.2)."
   type        = bool
   default     = false
   nullable    = false
 
   validation {
-    condition     = !var.pika_cloud_conv_enabled || var.enable_cloud_conv
-    error_message = "pika_cloud_conv_enabled = true requires enable_cloud_conv = true so PIKA_CONV and PIKA_CLOUD_JOBS are provisioned."
-  }
-}
-
-variable "pika_cloud_conv_accept_new" {
-  description = "Legacy compatibility variable for PIKA_CLOUD_CONV_ACCEPT_NEW (RFC-016 §7.2 derives PIKA_CLOUD_CONV_ACCEPT_NEW automatically from enable_cloud_conv unless pika_cloud_conv_drain_mode or pika_cloud_conv_pause_exec is true)."
-  type        = bool
-  default     = false
-  nullable    = false
-
-  validation {
-    condition     = !var.pika_cloud_conv_accept_new || (var.enable_cloud_conv && !var.pika_cloud_conv_drain_mode && !var.pika_cloud_conv_pause_exec)
-    error_message = "pika_cloud_conv_accept_new = true requires enable_cloud_conv = true, pika_cloud_conv_drain_mode = false, and pika_cloud_conv_pause_exec = false."
-  }
-}
-
-variable "pika_cloud_conv_pause_exec" {
-  description = "PIKA_CLOUD_CONV_PAUSE_EXEC Worker var (reversibly pause ConversationDO execution via emergency drain / 503 cloud_conv_paused when enable_cloud_conv = true)."
-  type        = bool
-  default     = false
-  nullable    = false
-
-  validation {
-    condition     = !var.pika_cloud_conv_pause_exec || var.enable_cloud_conv
-    error_message = "pika_cloud_conv_pause_exec = true requires enable_cloud_conv = true."
+    condition     = !var.pika_cloud_emergency_drain || var.enable_cloud_conv
+    error_message = "pika_cloud_emergency_drain = true requires enable_cloud_conv = true."
   }
 }
 
 variable "pika_cloud_conv_drain_mode" {
-  description = "PIKA_CLOUD_CONV_DRAIN_MODE Worker var (enable read/export/seal/conditional-delete emergency drain mode when enable_cloud_conv = true)."
+  description = "Deprecated v0.10.0 compatibility input folded fail-closed into PIKA_CLOUD_EMERGENCY_DRAIN (RFC-016 §7.2); migrate to pika_cloud_emergency_drain."
   type        = bool
   default     = false
   nullable    = false
@@ -393,6 +369,18 @@ variable "pika_cloud_conv_drain_mode" {
   validation {
     condition     = !var.pika_cloud_conv_drain_mode || var.enable_cloud_conv
     error_message = "pika_cloud_conv_drain_mode = true requires enable_cloud_conv = true."
+  }
+}
+
+variable "pika_cloud_conv_pause_exec" {
+  description = "Deprecated v0.10.0 compatibility input folded fail-closed into PIKA_CLOUD_EMERGENCY_DRAIN (RFC-016 §7.2); migrate to pika_cloud_emergency_drain."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.pika_cloud_conv_pause_exec || var.enable_cloud_conv
+    error_message = "pika_cloud_conv_pause_exec = true requires enable_cloud_conv = true."
   }
 }
 

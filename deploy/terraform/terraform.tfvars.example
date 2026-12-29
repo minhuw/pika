@@ -44,17 +44,16 @@ account_id = "<32-char-cloudflare-account-id>"
 
 # Optional Cloud-Hosted Durable Conversations Worker (workers/pika-conv, RFC-010 §4.2.1, §4.2.6; RFC-016 §7.2)
 # Set PIKA_CLOUD_CONV_SECRET via wrangler secret put.
-# Setting enable_cloud_conv = true automatically enables Cloud Conversations & Cloud Bots
-# (PIKA_CLOUD_CONV_ENABLED = "true", PIKA_CLOUD_CONV_ACCEPT_NEW = "true") unless
-# pika_cloud_conv_drain_mode or pika_cloud_conv_pause_exec is true.
+# Cloud Conversations & Cloud Bots derive availability automatically from the PIKA_CONV binding
+# attached when enable_cloud_conv = true; set pika_cloud_emergency_drain = true only for emergency
+# drain / execution pause.
 # enable_cloud_conv          = false
 # conv_worker_name           = "pika-conv"
 # conv_compatibility_date    = "2026-10-01"
 # conv_max_db_bytes          = 805306368 # 768 MiB
 # cloud_queue_name           = "pika-cloud-jobs"
 # cloud_dlq_name             = "pika-cloud-jobs-dlq"
-# pika_cloud_conv_pause_exec = false
-# pika_cloud_conv_drain_mode = false
+# pika_cloud_emergency_drain = false
 # pika_cloud_conv_insecure   = false
 
 # Optional documents Worker (workers/pika-docs) with a private R2 bucket.

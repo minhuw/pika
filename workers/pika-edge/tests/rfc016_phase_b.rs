@@ -42,7 +42,7 @@ use pika_core::catalog::{
 use pika_core::traits::{Clock, Meta, SqlVal};
 use pika_core::util::hmac_sha256;
 use pika_edge::cloud_edge::{InternalAdmitSendOutcome, build_webhook_admit_body};
-use pika_edge::derive_cloud_conv_config;
+use pika_edge::{derive_cloud_conv_config, resolve_cloud_emergency_drain};
 use pika_edge::durable_object::{
     CLOUD_DISABLED_DEFER_MS, CONTROL_PLANE_ALARM_RETRY_MS, CloudAgentWakePrep,
     commit_late_or_pending_cloud_agent_res_tx, compute_alarm_next_ms,
@@ -62,16 +62,7 @@ fn sign_sha256(secret: &str, body: &[u8]) -> String {
 
 fn configure_cloud(h: &mut WorkerHarness) {
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
-    derive_cloud_conv_config(
-        &mut h.worker_cfg,
-        true,
-        None,
-        None,
-        None,
-        None,
-        false,
-        false,
-    );
+    derive_cloud_conv_config(&mut h.worker_cfg, true, false, false);
     put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -225,6 +216,7 @@ async fn phase_b_migration_4_allows_n_rooms_sharing_same_logical_project() {
 #[tokio::test]
 async fn phase_b_bot_slugs_reserve_all_and_everyone_and_tombstones_never_wake() {
     let mut h = WorkerHarness::rfc008();
+    h.worker_cfg.cloud_conv_bound = true;
 
     // Create rejects lowercase & mixed-case reserved slugs with `400 invalid_slug` (never mangles!).
     for reserved in ["all", "ALL", "All", "everyone", "Everyone", "EVERYONE"] {
@@ -1071,18 +1063,15 @@ async fn phase_b_webhook_ingest_filtering_bound_automation_immediate_alarm_and_a
 
 #[tokio::test]
 async fn phase_b_pika_conv_binding_derives_cloud_availability_and_health_flags() {
-    // 5a. Bound `PIKA_CONV` with ZERO legacy flags -> `enabled = true`, `accept_new = true`,
+    // 5a. Bound `PIKA_CONV` with `emergency_drain = false` -> `cloud_conv_normal_active() == true`,
     //     `cloud_bots_available() == true`, `/api/health` emits `"cloud_bots"` + `"cloud_conversations"`!
     let mut bound_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(&mut bound_cfg, true, None, None, None, None, false, false);
+    derive_cloud_conv_config(&mut bound_cfg, true, false, false);
     assert!(bound_cfg.cloud_conv_bound);
-    assert!(bound_cfg.cloud_conv_enabled);
-    assert!(bound_cfg.cloud_conv_accept_new);
     assert!(!bound_cfg.cloud_emergency_drain);
-    assert!(!bound_cfg.cloud_conv_drain_mode);
-    assert!(!bound_cfg.cloud_conv_pause_exec);
     assert!(bound_cfg.cloud_bots_available());
     assert!(bound_cfg.cloud_conv_any_active());
+    assert!(bound_cfg.cloud_conv_normal_active());
 
     let mut h_bound = WorkerHarness::new(bound_cfg);
     let health_bound = json_body(&h_bound.get("/api/health").await);
@@ -1113,16 +1102,13 @@ async fn phase_b_pika_conv_binding_derives_cloud_availability_and_health_flags()
 
     // 5b. Bound `PIKA_CONV` with `emergency_drain = true` -> drains cleanly, keeps `cloudMode` non-breaking!
     let mut drain_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(&mut drain_cfg, true, None, None, None, None, true, true);
+    derive_cloud_conv_config(&mut drain_cfg, true, true, true);
     assert!(drain_cfg.cloud_conv_bound);
     assert!(drain_cfg.cloud_emergency_drain);
-    assert!(drain_cfg.cloud_conv_drain_mode);
-    assert!(drain_cfg.cloud_conv_pause_exec);
-    assert!(!drain_cfg.cloud_conv_enabled);
-    assert!(!drain_cfg.cloud_conv_accept_new);
     assert!(drain_cfg.cloud_conv_insecure);
     assert!(drain_cfg.cloud_bots_available());
     assert!(drain_cfg.cloud_conv_any_active());
+    assert!(!drain_cfg.cloud_conv_normal_active());
 
     let mut h_drain = WorkerHarness::new(drain_cfg);
     let health_drain = json_body(&h_drain.get("/api/health").await);
@@ -1148,14 +1134,15 @@ async fn phase_b_pika_conv_binding_derives_cloud_availability_and_health_flags()
     );
 
     // 5c. Unbound (`PIKA_CONV` absent, e.g. E0 bootstrap or standalone `pika-server`) ->
-    //     all default `false`, `/api/health` omits `"cloud_bots"`, `"cloud_conversations"`, `cloudMode`!
+    //     both `cloud_conv_bound` and `cloud_emergency_drain` stay `false`, `/api/health` omits
+    //     `"cloud_bots"`, `"cloud_conversations"`, `cloudMode`, and Bot routes return `404 bots_cloud_required`!
     let mut unbound_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(&mut unbound_cfg, false, None, None, None, None, false, false);
+    derive_cloud_conv_config(&mut unbound_cfg, false, true, false);
     assert!(!unbound_cfg.cloud_conv_bound);
-    assert!(!unbound_cfg.cloud_conv_enabled);
-    assert!(!unbound_cfg.cloud_conv_accept_new);
+    assert!(!unbound_cfg.cloud_emergency_drain);
     assert!(!unbound_cfg.cloud_bots_available());
     assert!(!unbound_cfg.cloud_conv_any_active());
+    assert!(!unbound_cfg.cloud_conv_normal_active());
 
     let mut h_unbound = WorkerHarness::new(unbound_cfg);
     let health_unbound = json_body(&h_unbound.get("/api/health").await);
@@ -1174,73 +1161,71 @@ async fn phase_b_pika_conv_binding_derives_cloud_availability_and_health_flags()
     assert!(health_unbound.get("cloudMode").is_none());
     assert!(health_unbound.get("cloudCapabilities").is_none());
 
-    // 5d. P1-9: Bound `PIKA_CONV` MUST stay enabled & accepting new turns even when stale
-    //     Terraform/legacy `PIKA_CLOUD_CONV_ENABLED = "false"` / `ACCEPT_NEW = "false"` vars
-    //     are present!
-    let mut legacy_false_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(
-        &mut legacy_false_cfg,
-        true,
-        Some(false),
-        Some(false),
-        Some(false),
-        Some(false),
-        false,
-        false,
-    );
-    assert!(legacy_false_cfg.cloud_conv_bound);
-    assert!(legacy_false_cfg.cloud_conv_enabled);
-    assert!(legacy_false_cfg.cloud_conv_accept_new);
-    assert!(!legacy_false_cfg.cloud_emergency_drain);
-    assert!(legacy_false_cfg.cloud_bots_available());
-    assert!(legacy_false_cfg.cloud_conv_any_active());
+    let bots_404 = h_unbound.get("/api/v1/bots").await;
+    assert_eq!(bots_404.status, 404);
+    assert_eq!(json_body(&bots_404)["error"], "bots_cloud_required");
+    let hook_404 = h_unbound
+        .post_json("/api/public/webhooks/hook-1", vec![], json!({ "ping": true }))
+        .await;
+    assert_eq!(hook_404.status, 404);
+    assert_eq!(json_body(&hook_404)["error"], "bots_cloud_required");
+}
 
-    // Legacy `drain_mode = Some(true)` or `pause_exec = Some(true)` still engages emergency drain.
-    let mut legacy_drain_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(
-        &mut legacy_drain_cfg,
-        true,
-        Some(true),
-        Some(true),
-        Some(false),
-        Some(true),
-        false,
-        false,
-    );
-    assert!(legacy_drain_cfg.cloud_emergency_drain);
-    assert!(!legacy_drain_cfg.cloud_conv_enabled);
-    assert!(!legacy_drain_cfg.cloud_conv_accept_new);
+#[tokio::test]
+async fn phase_b_p1_5_legacy_drain_and_pause_env_flags_fail_closed_into_emergency_drain() {
+    // Truth table for `resolve_cloud_emergency_drain`:
+    // fail closed whenever new `PIKA_CLOUD_EMERGENCY_DRAIN` OR legacy
+    // `PIKA_CLOUD_CONV_DRAIN_MODE` / `PIKA_CLOUD_CONV_PAUSE_EXEC` is true.
+    assert!(!resolve_cloud_emergency_drain(false, false, false));
+    assert!(resolve_cloud_emergency_drain(true, false, false));
+    assert!(resolve_cloud_emergency_drain(false, true, false));
+    assert!(resolve_cloud_emergency_drain(false, false, true));
+    assert!(resolve_cloud_emergency_drain(false, true, true));
+    assert!(resolve_cloud_emergency_drain(true, true, true));
 
-    let mut legacy_pause_cfg = WorkerConfig::default();
-    derive_cloud_conv_config(
-        &mut legacy_pause_cfg,
-        true,
-        Some(true),
-        Some(true),
-        Some(true),
-        Some(false),
-        false,
-        false,
-    );
-    assert!(legacy_pause_cfg.cloud_emergency_drain);
-    assert!(!legacy_pause_cfg.cloud_conv_enabled);
-    assert!(!legacy_pause_cfg.cloud_conv_accept_new);
+    // Bound `PIKA_CONV` with `PIKA_CLOUD_EMERGENCY_DRAIN=false` but legacy drain OR pause = true
+    // MUST keep `cloud_emergency_drain == true` (never silently lifting drain on Worker upgrade!).
+    for (label, legacy_drain, legacy_pause) in [
+        ("legacy PIKA_CLOUD_CONV_DRAIN_MODE=true", true, false),
+        ("legacy PIKA_CLOUD_CONV_PAUSE_EXEC=true", false, true),
+        ("both legacy flags true", true, true),
+    ] {
+        let mut cfg = WorkerConfig::default();
+        let effective_drain = resolve_cloud_emergency_drain(false, legacy_drain, legacy_pause);
+        assert!(effective_drain, "{label} must resolve to emergency drain");
+        derive_cloud_conv_config(&mut cfg, true, effective_drain, false);
+        assert!(cfg.cloud_conv_bound, "{label}");
+        assert!(cfg.cloud_emergency_drain, "{label} must keep cloud_emergency_drain=true");
+        assert!(!cfg.cloud_conv_normal_active(), "{label} must not resume normal active mode");
+        assert!(cfg.cloud_conv_any_active(), "{label}");
 
-    // Unbound with explicit legacy false flags stays disabled.
-    let mut unbound_legacy_false = WorkerConfig::default();
+        let mut h = WorkerHarness::new(cfg);
+        let health = json_body(&h.get("/api/health").await);
+        assert_eq!(health["cloudCapabilities"], json!(["drain"]), "{label}");
+        assert_eq!(
+            health["cloudMode"],
+            json!({
+                "enabled": false,
+                "acceptNew": false,
+                "drainMode": true,
+                "pauseExec": true,
+                "emergencyDrain": true,
+                "bound": true,
+            }),
+            "{label}"
+        );
+    }
+
+    // Unbound `PIKA_CONV` still keeps both `cloud_conv_bound` and `cloud_emergency_drain` false.
+    let mut unbound = WorkerConfig::default();
     derive_cloud_conv_config(
-        &mut unbound_legacy_false,
+        &mut unbound,
         false,
-        Some(false),
-        Some(false),
-        Some(false),
-        Some(false),
-        false,
+        resolve_cloud_emergency_drain(false, true, true),
         false,
     );
-    assert!(!unbound_legacy_false.cloud_conv_bound);
-    assert!(!unbound_legacy_false.cloud_conv_enabled);
-    assert!(!unbound_legacy_false.cloud_conv_accept_new);
+    assert!(!unbound.cloud_conv_bound);
+    assert!(!unbound.cloud_emergency_drain);
 }
 
 // ============================================================================

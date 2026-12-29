@@ -9,7 +9,6 @@
 //! - Clean retirement of legacy `< 0.11.0` node-hosted Bot v1 sync endpoints
 
 mod crud;
-mod node_sync;
 #[cfg(test)]
 mod tests;
 mod webhooks;
@@ -35,12 +34,6 @@ pub use crud::{
     list_bot_projects, list_bot_runs, list_bots, move_bot, patch_bot, patch_bot_automation,
     record_bot_usage, resolve_bot_need, resume_bot, resume_bot_with_transport,
     revoke_bot_project_access, settle_schedule_claim, stop_bot, undo_bot_memory,
-};
-pub use node_sync::{
-    AckDeliveryRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
-    NodePatchNeedRequest, NodePatchRunRequest, ack_bot_delivery_from_node,
-    create_bot_need_from_node, create_bot_run_from_node, get_node_bots_bundle,
-    patch_bot_need_from_node, patch_bot_run_from_node, update_bot_memory_from_node,
 };
 pub use webhooks::{
     CreateWebhookRequest, PatchWebhookRequest, WebhookContext, WebhookIngestInput,
@@ -821,15 +814,6 @@ impl From<&AttentionItemRow> for BotAttentionView {
 #[serde(rename_all = "camelCase")]
 pub struct BotsListResponse {
     pub bots: Vec<BotView>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NodeBotsBundleResponse {
-    pub bots: Vec<BotView>,
-    pub automations: Vec<BotAutomationView>,
-    pub deliveries: Vec<BotWebhookDeliveryView>,
-    pub needs: Vec<BotAttentionView>,
 }
 
 pub(crate) fn to_view_value<T: Serialize>(view: T) -> Value {

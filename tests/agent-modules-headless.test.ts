@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import {
-	type BotHostBridge,
 	type ChildSessionHook,
 	createAgentHostContext,
 	type OrchestrationHostBridge,
@@ -12,12 +11,7 @@ import {
 	resolveHostAgentDir,
 	resolveHostNodeHome,
 } from "../packages/agent-modules/host-context.ts";
-import {
-	AGENT_BOT_MODULES,
-	AGENT_BOT_READ_ONLY_MODULES,
-	AGENT_RUNTIME_MODULES,
-	resolveBotManifest,
-} from "../packages/agent-modules/manifest.ts";
+import { AGENT_RUNTIME_MODULES } from "../packages/agent-modules/manifest.ts";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const modulesRoot = path.join(repoRoot, "packages", "agent-modules");
@@ -374,18 +368,9 @@ describe("agent-modules headless Stage-1 & Wave 2 direct-factory boundary gates"
 		).toEqual([]);
 	});
 
-	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES or AGENT_BOT_MODULES", () => {
+	it("hard-fails if pika/index.ts is not strictly last in AGENT_RUNTIME_MODULES", () => {
 		expect(AGENT_RUNTIME_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
 		expect(AGENT_RUNTIME_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(AGENT_BOT_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
-		expect(AGENT_BOT_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(AGENT_BOT_READ_ONLY_MODULES.filter((entry) => entry === "./pika/index.ts")).toHaveLength(1);
-		expect(AGENT_BOT_READ_ONLY_MODULES.at(-1)).toBe("./pika/index.ts");
-		expect(resolveBotManifest({ permissionMode: "read-only" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
-		expect(
-			resolveBotManifest({ permissionMode: "propose-only", tools: { browser: true, desktop: true } }).runtimeModules.at(-1),
-		).toBe("./pika/index.ts");
-		expect(resolveBotManifest({ permissionMode: "full-access" }).runtimeModules.at(-1)).toBe("./pika/index.ts");
 	});
 
 	it("hard-fails on any process.env write or process.chdir() call in production sources", () => {
@@ -561,35 +546,9 @@ describe("AgentHostContext direct-factory contract", () => {
 		expect(host.proposeOnly.hasActive()).toBe(false);
 	});
 
-	it("binds BotHostBridge and OrchestrationHostBridge directly on AgentHostContext", async () => {
+	it("binds OrchestrationHostBridge directly on AgentHostContext", async () => {
 		const host = createAgentHostContext();
-		expect(host.botBridge).toBeUndefined();
 		expect(host.orchestrationBridge).toBeUndefined();
-
-		const botBridge: BotHostBridge = {
-			metadata: {
-				botId: "bot-1",
-				name: "Release Watcher",
-				slug: "release-watcher",
-				hostNodeId: "node-a",
-				hostNodeName: "Mac Studio",
-				permissionMode: "propose-only",
-				soulMd: "Watch release health.",
-				memoryMd: "Keep notes concise.",
-				triggerKind: "cron",
-			},
-			reportNeed: async () => ({ ok: true, needId: "need-1" }),
-			updateMemory: async () => ({ ok: true, hasUndo: true }),
-		};
-		host.botBridge = botBridge;
-		expect(await host.botBridge.reportNeed({ kind: "proposal", title: "Fix CI", body: "Ready" })).toEqual({
-			ok: true,
-			needId: "need-1",
-		});
-		expect(await host.botBridge.updateMemory({ memoryMd: "# Notes" })).toEqual({
-			ok: true,
-			hasUndo: true,
-		});
 
 		const listeners = new Set<(snapshot: OrchestrationStateSnapshot) => void>();
 		const snapshot: OrchestrationStateSnapshot = {

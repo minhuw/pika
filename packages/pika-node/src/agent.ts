@@ -22,18 +22,11 @@ import { dirname, join } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type {
-	BotReportNeedInput,
-	BotReportNeedResult,
-	BotSessionMetadata,
-	BotUpdateMemoryInput,
-	BotUpdateMemoryResult,
 	DaemonAgentHttpRequest,
 	DaemonAgentHttpResponse,
 	DaemonIngestIpcBridge,
 } from "@pika/agent-modules/host-context";
 import {
-	isBotPermissionMode,
-	isBotTriggerKind,
 	isServiceTier,
 	LIMITS,
 	normalizeAgentLanguage,
@@ -58,9 +51,6 @@ import {
 	type AgentSlashCommand,
 	type AgentTelemetrySnapshot,
 	type AgentUIResponse,
-	type BotPermissionMode,
-	type BotToolsConfig,
-	type BotTriggerKind,
 	type Checkout,
 	type FailedTurn,
 	type InterruptedByRestart,
@@ -83,7 +73,7 @@ import {
 	type WorkerToParentMessage,
 } from "./agent-host.ts";
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
-import { turnFailureReason } from "./bot-failure.ts";
+import { turnFailureReason } from "./agent-summary.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
 import type { LocalReview } from "./local-review.ts";
@@ -124,7 +114,6 @@ const MAX_LIST_WIRE_BYTES = producerJsonBudgetForFrame();
 const MAX_AGENT_REPLY_WIRE_BYTES = producerJsonBudgetForFrame();
 const REPLY_WRAPPER_OVERHEAD_BYTES = 160;
 const ATTACH_MIN_ENTRIES_HEADROOM_BYTES = 256 * 1024;
-const MAX_COMPLETED_AUTOMATED_BOT_RUNS = 64;
 /** The daemon's end cuts these off: a turn, a question that is open (`waiting_input` is one, too), a place in the queue. */
 const CUT_OFF_STATES: ReadonlySet<string> = new Set<AgentRunState>(["running", "waiting_approval", "waiting_input", "queued"]);
 const CATALOG_COALESCE_FLUSH_MS = 250;
@@ -216,10 +205,6 @@ async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => 
 	await Promise.all(workers);
 }
 
-export function isAutomatedBotRecord(record: Pick<CatalogAgentRecord, "kind" | "botTriggerKind">): boolean {
-	return normalizeAgentKind(record.kind) === "bot" && record.botTriggerKind !== undefined && record.botTriggerKind !== "chat";
-}
-
 export interface AgentPeer {
 	readonly name: string;
 	readonly closed: boolean;
@@ -250,12 +235,6 @@ export interface RelayWorkerBridge {
 	getChatrooms?(sessionId: string): AgentChatroomSummary[] | undefined;
 }
 
-export interface BotWorkerBridge {
-	reportNeed(botId: string, runId: string | undefined, input: BotReportNeedInput): Promise<BotReportNeedResult>;
-	updateMemory(botId: string, runId: string | undefined, input: BotUpdateMemoryInput): Promise<BotUpdateMemoryResult>;
-	resolveBotSessionConfig?(botId: string): { metadata: BotSessionMetadata; tools?: BotToolsConfig } | undefined;
-}
-
 export interface AgentManagerOptions {
 	review?: LocalReview;
 	paths: Paths;
@@ -271,7 +250,6 @@ export interface AgentManagerOptions {
 	fffHost?: FffHost;
 	relayBridge?: RelayWorkerBridge;
 	ingestBridge?: DaemonIngestIpcBridge;
-	botBridge?: BotWorkerBridge;
 	/** Optional override for `/api/node/agent/*` HTTP proxy calls in tests. */
 	agentHttpHandler?: (request: DaemonAgentHttpRequest) => Promise<DaemonAgentHttpResponse>;
 	fetchFn?: typeof fetch;
@@ -325,10 +303,6 @@ export interface CatalogAgentRecord {
 	projectName?: string;
 	projectRoot?: string;
 	workspaceId?: string;
-	botId?: string;
-	botPermissionMode?: BotPermissionMode;
-	botTriggerKind?: BotTriggerKind;
-	botTools?: BotToolsConfig;
 	createdAt: number;
 	updatedAt: number;
 	runState: AgentRunState;
@@ -389,8 +363,6 @@ interface HydrateOptions {
 	prewarm?: boolean;
 	deferredHydration?: boolean;
 	initialPrompt?: AgentInitialPrompt;
-	botMetadata?: BotSessionMetadata;
-	botTools?: BotToolsConfig;
 	maxTurns?: number;
 }
 
@@ -530,7 +502,6 @@ interface ManagedSession {
 	workspaceRooms?: string[];
 	sessionModes?: string[];
 	availableCommands?: AgentSlashCommand[];
-	botMetadata?: BotSessionMetadata;
 	initialLanguage?: string;
 	worker?: LiveWorker;
 	hydrating?: Promise<void>;
@@ -554,7 +525,7 @@ interface ManagedSession {
 }
 
 function normalizeAgentKind(kind: unknown): AgentKind {
-	return kind === "conversation" ? "conversation" : kind === "bot" ? "bot" : "agent";
+	return kind === "conversation" ? "conversation" : "agent";
 }
 
 const safeRealpath = (p: string): string => {
@@ -712,7 +683,7 @@ export class AgentManager {
 	#inFlightSpawnsByAgentId = new Map<string, { messageId?: string; promise: Promise<Results["agent.spawn"]> }>();
 	#inFlightSpawnsByMessageId = new Map<
 		string,
-		{ agentId: string; kind: "agent" | "bot"; botId?: string; promise: Promise<Results["agent.spawn"]> }
+		{ agentId: string; kind: "agent"; promise: Promise<Results["agent.spawn"]> }
 	>();
 	#hydrationQueue: QueuedHydration[] = [];
 	#browserLeases = new Map<string, unknown>();
@@ -746,10 +717,6 @@ export class AgentManager {
 		let n = 0;
 		for (const s of this.#sessions.values()) if (pred(s)) n++;
 		return n;
-	}
-
-	#interactiveCatalogCount(): number {
-		return this.#countSessions((s) => !isAutomatedBotRecord(s.record));
 	}
 
 	get count(): number {
@@ -822,20 +789,19 @@ export class AgentManager {
 
 	#joinExistingSpawn(
 		peer: AgentPeer | undefined,
-		scope: { kind: "agent" | "bot"; botId?: string },
+		scope: { kind: "agent" },
 		params: { agentId?: string; autoAttach?: boolean; clientNonce?: string; initialPrompt?: AgentInitialPrompt },
 	): Promise<Results["agent.spawn"]> | undefined {
 		const messageId = params.initialPrompt?.messageId;
 		const requestedAgentId = params.agentId;
-		const matchesScope = (kind: AgentKind, botId?: string): boolean =>
-			kind === scope.kind && (scope.kind !== "bot" || botId === scope.botId);
+		const matchesScope = (kind: AgentKind): boolean => kind === scope.kind;
 
 		if (messageId) {
 			const inFlightByMsg = this.#inFlightSpawnsByMessageId.get(messageId);
 			if (inFlightByMsg) {
 				if (
 					(requestedAgentId && requestedAgentId !== inFlightByMsg.agentId) ||
-					!matchesScope(inFlightByMsg.kind, inFlightByMsg.botId)
+					!matchesScope(inFlightByMsg.kind)
 				) {
 					throw new NodeError("conflict", `messageId ${messageId} conflicts with in-flight spawn`);
 				}
@@ -856,7 +822,7 @@ export class AgentManager {
 			}
 			const existing = this.#sessions.get(requestedAgentId);
 			if (existing) {
-				if (messageId && matchesScope(normalizeAgentKind(existing.record.kind), existing.record.botId)) {
+				if (messageId && matchesScope(normalizeAgentKind(existing.record.kind))) {
 					const remembered = existing.rememberedMessages.get(messageId);
 					if (remembered?.spawn) {
 						return Promise.resolve(this.#spawnReplayResult(peer, existing, remembered, params));
@@ -872,7 +838,7 @@ export class AgentManager {
 				if (!remembered?.spawn) continue;
 				if (
 					(requestedAgentId && requestedAgentId !== existing.record.agentId) ||
-					!matchesScope(normalizeAgentKind(existing.record.kind), existing.record.botId)
+					!matchesScope(normalizeAgentKind(existing.record.kind))
 				) {
 					throw new NodeError("conflict", `messageId ${messageId} already belongs to another agent`);
 				}
@@ -885,7 +851,7 @@ export class AgentManager {
 
 	async #runReservedSpawn(
 		resolvedAgentId: string,
-		scope: { kind: "agent" | "bot"; botId?: string },
+		scope: { kind: "agent" },
 		messageId: string | undefined,
 		run: () => Promise<Results["agent.spawn"]>,
 	): Promise<Results["agent.spawn"]> {
@@ -907,7 +873,6 @@ export class AgentManager {
 			this.#inFlightSpawnsByMessageId.set(messageId, {
 				agentId: resolvedAgentId,
 				kind: scope.kind,
-				...(scope.botId ? { botId: scope.botId } : {}),
 				promise,
 			});
 		}
@@ -1062,16 +1027,6 @@ export class AgentManager {
 		this.#options.ingestBridge = bridge;
 	}
 
-	setBotBridge(bridge: BotWorkerBridge | undefined): void {
-		this.#options.botBridge = bridge;
-	}
-
-	/** Returns true when `sessionId` belongs to a bot session for `botId` (used for Chatroom loop prevention). */
-	isBotSession(sessionId: string, botId: string): boolean {
-		const session = this.#resolveSessionBySid(sessionId);
-		return Boolean(session && session.record.kind === "bot" && session.record.botId === botId);
-	}
-
 	#nodeId(): string {
 		const id = this.#options.nodeId?.();
 		return typeof id === "string" && id.trim().length > 0 ? id.trim() : "local";
@@ -1193,7 +1148,7 @@ export class AgentManager {
 			session_file: string | null;
 		}
 		for (const row of db.prepare("SELECT session_id, agent_id, kind, session_file FROM session_index").all() as unknown as IndexRow[]) {
-			if (!row.session_id || !row.agent_id || (row.kind !== "agent" && row.kind !== "conversation" && row.kind !== "bot")) continue;
+			if (!row.session_id || !row.agent_id || (row.kind !== "agent" && row.kind !== "conversation")) continue;
 			this.#sessionIndex.set(row.session_id, {
 				agentId: row.agent_id,
 				kind: row.kind,
@@ -1240,29 +1195,19 @@ export class AgentManager {
 			updated_at: number;
 		}
 
-		const interactiveRows = db
+		// Load only `kind = 'agent'` sessions, cleanly skipping legacy v1 'conversation' and 'bot' rows.
+		const rows = db
 			.prepare(
 				`SELECT * FROM sessions
-				 WHERE kind != 'conversation'
-				   AND NOT (kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat')
+				 WHERE kind = 'agent'
 				 ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
 			)
 			.all(this.maxCatalogAgents) as unknown as SessionRow[];
-		const automatedBotRows = db
-			.prepare(
-				`SELECT * FROM sessions
-				 WHERE kind = 'bot' AND bot_trigger_kind IS NOT NULL AND bot_trigger_kind != 'chat'
-				 ORDER BY updated_at DESC, created_at DESC LIMIT ?`,
-			)
-			.all(MAX_COMPLETED_AUTOMATED_BOT_RUNS) as unknown as SessionRow[];
-		const rows = [...interactiveRows, ...automatedBotRows];
 		for (const row of rows) {
 			if (!row.agent_id || !row.session_id || !row.cwd) continue;
-			const resolvedKind: AgentKind = normalizeAgentKind(row.kind);
-			// Skip legacy local conversation rows cleanly without touching on-disk JSONL archives.
-			if (resolvedKind === "conversation") continue;
-			const isAutoBot = resolvedKind === "bot" && row.bot_trigger_kind !== null && row.bot_trigger_kind !== "chat";
-			if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) continue;
+			if (row.kind !== "agent") continue;
+			if (this.#sessions.size >= this.maxCatalogAgents) continue;
+			const resolvedKind: AgentKind = "agent";
 			const rootSessionId = row.root_session_id || row.session_id;
 			let parsedSids: string[] | undefined;
 			try {
@@ -1273,15 +1218,6 @@ export class AgentManager {
 			}
 			const sessionIds = normalizeSessionIds(rootSessionId, row.session_id, parsedSids);
 			const resolvedName = normalizeAgentSessionName(row.name ?? undefined);
-			let parsedBotTools: BotToolsConfig | undefined;
-			if (resolvedKind === "bot" && row.bot_tools_json) {
-				try {
-					const obj = JSON.parse(row.bot_tools_json) as unknown;
-					if (obj && typeof obj === "object" && !Array.isArray(obj)) parsedBotTools = obj as BotToolsConfig;
-				} catch {
-					/* fallback */
-				}
-			}
 
 			const normalized: CatalogAgentRecord = {
 				agentId: row.agent_id,
@@ -1305,26 +1241,17 @@ export class AgentManager {
 					? { contextWindow: Math.round(row.context_window) }
 					: {}),
 				...(row.session_file ? { sessionFile: row.session_file } : {}),
-				...(resolvedKind === "agent"
-					? {
-							...(row.project_key ? { projectKey: row.project_key } : {}),
-							...(row.project_name ? { projectName: row.project_name } : {}),
-							...(row.project_root ? { projectRoot: row.project_root } : {}),
-							...(row.workspace_id ? { workspaceId: row.workspace_id } : {}),
-						}
-					: {
-							...(row.bot_id ? { botId: row.bot_id } : {}),
-							...(isBotPermissionMode(row.bot_permission_mode) ? { botPermissionMode: row.bot_permission_mode } : {}),
-							...(isBotTriggerKind(row.bot_trigger_kind) ? { botTriggerKind: row.bot_trigger_kind } : {}),
-							...(parsedBotTools ? { botTools: parsedBotTools } : {}),
-						}),
+				...(row.project_key ? { projectKey: row.project_key } : {}),
+				...(row.project_name ? { projectName: row.project_name } : {}),
+				...(row.project_root ? { projectRoot: row.project_root } : {}),
+				...(row.workspace_id ? { workspaceId: row.workspace_id } : {}),
 				createdAt: typeof row.created_at === "number" ? row.created_at : Date.now(),
 				updatedAt: typeof row.updated_at === "number" ? row.updated_at : Date.now(),
 				// No workers survive a daemon restart. What was cut off is told apart from what had finished below.
 				runState: row.run_state === "interrupted" ? "interrupted" : "hibernated",
 			};
 
-			const session = this.#makeSession(normalized, resolvedKind === "agent" ? this.#options.place(normalized.realCwd) : undefined);
+			const session = this.#makeSession(normalized, this.#options.place(normalized.realCwd));
 			// P0 (Astra 6.3): restore durable Cloud controller bounds BEFORE any hydration so a
 			// restarted daemon never wakes a Cloud-controlled session unbounded.
 			try {
@@ -1371,7 +1298,7 @@ export class AgentManager {
 				this.#options.log(`unreadable activity_json of ${normalized.agentId}: ${errMsg(error)}`);
 			}
 			if (activity?.failedTurn) session.record.failedTurn = activity.failedTurn;
-			if (!isAutoBot && (CUT_OFF_STATES.has(row.run_state) || activity?.background)) {
+			if (CUT_OFF_STATES.has(row.run_state) || activity?.background) {
 				// The daemon had no time to say it: a crash, a power cut, a SIGKILL. The last thing written is the last sign of life.
 				const written = normalized.sessionFile && existsSync(normalized.sessionFile) ? Math.round(statSync(normalized.sessionFile).mtimeMs) : 0;
 				const at = Math.min(Date.now(), Math.max(normalized.updatedAt, written));
@@ -1429,10 +1356,10 @@ export class AgentManager {
 			kind === "agent" ? (r.projectName ?? null) : null,
 			kind === "agent" ? (r.projectRoot ?? null) : null,
 			null,
-			kind === "bot" ? (r.botId ?? null) : null,
-			kind === "bot" ? (r.botPermissionMode ?? null) : null,
-			kind === "bot" ? (r.botTriggerKind ?? null) : null,
-			kind === "bot" && r.botTools ? JSON.stringify(r.botTools) : null,
+			null,
+			null,
+			null,
+			null,
 			this.#shownState(session),
 			serializeTelemetrySummary(session),
 			this.#serializeActivity(session),
@@ -1802,7 +1729,6 @@ export class AgentManager {
 		const r = session.record;
 		const runState = this.#shownState(session);
 		const kind = normalizeAgentKind(r.kind);
-		const isBot = kind === "bot";
 		const activeDescendants = session.worker ? Math.max(0, Math.floor(session.worker.activeDescendants)) : 0;
 		const telemetry = this.#telemetryForInfo(session);
 		const safeName = normalizeAgentSessionName(r.name);
@@ -1830,20 +1756,17 @@ export class AgentManager {
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
 			...(session.exited ? { exited: session.exited } : {}),
 			...(runState === "interrupted" && session.interruptedByRestart ? { interruptedByRestart: session.interruptedByRestart } : {}),
-			...(!isBot && session.placed
+			...(session.placed
 				? { checkoutId: session.placed.checkoutId, worktreePath: session.placed.worktreePath }
 				: {}),
 			...(session.contextUsage ? { contextUsage: session.contextUsage } : {}),
 			...(telemetry ? { telemetry } : {}),
 			...(session.sessionModes !== undefined ? { sessionModes: session.sessionModes } : {}),
 			kind,
-			...(!isBot && r.workspaceId ? { workspaceId: r.workspaceId } : {}),
-			...(!isBot && r.projectKey ? { projectKey: r.projectKey } : {}),
-			...(!isBot && r.projectName ? { projectName: r.projectName } : {}),
-			...(!isBot && r.projectRoot ? { projectRoot: r.projectRoot } : {}),
-			...(isBot && r.botId ? { botId: r.botId } : {}),
-			...(isBot && r.botPermissionMode ? { botPermissionMode: r.botPermissionMode } : {}),
-			...(isBot && r.botTriggerKind ? { botTriggerKind: r.botTriggerKind } : {}),
+			...(r.workspaceId ? { workspaceId: r.workspaceId } : {}),
+			...(r.projectKey ? { projectKey: r.projectKey } : {}),
+			...(r.projectName ? { projectName: r.projectName } : {}),
+			...(r.projectRoot ? { projectRoot: r.projectRoot } : {}),
 			activeDescendants,
 			...(() => { const s = this.#sandboxStateFor(session); return s ? { sandbox: s } : {}; })(),
 			...(session.cloud
@@ -2115,7 +2038,6 @@ export class AgentManager {
 			...r,
 			kind: normalizeAgentKind(r.kind),
 			sessionIds: normalizeSessionIds(r.rootSessionId, r.sessionId, r.sessionIds),
-			...(r.botTools ? { botTools: { ...r.botTools } } : {}),
 		};
 	}
 
@@ -2340,7 +2262,7 @@ export class AgentManager {
 		cleanEnv.PIKA_AGENT_SESSION = "1";
 
 		const sessionKind: AgentKind = normalizeAgentKind(session.record.kind);
-		const isBot = sessionKind === "bot";
+		const isBotControlled = Boolean(session.cloud?.botId || session.cloud?.controllerActor?.startsWith("actor:bot:"));
 
 		if (sessionKind === "agent") {
 			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
@@ -2349,15 +2271,6 @@ export class AgentManager {
 			chmodSync(session.record.cwd, 0o700);
 		}
 
-		const resolvedBotConfig =
-			isBot && session.record.botId && !options.botMetadata && !session.botMetadata
-				? this.#options.botBridge?.resolveBotSessionConfig?.(session.record.botId)
-				: undefined;
-		const botMetadata = isBot ? (options.botMetadata ?? session.botMetadata ?? resolvedBotConfig?.metadata) : undefined;
-		const botTools = isBot ? (options.botTools ?? session.record.botTools ?? resolvedBotConfig?.tools) : undefined;
-		if (isBot && botMetadata) {
-			session.botMetadata = botMetadata;
-		}
 		const prewarmedOnly = Boolean(options.prewarm && !session.prewarmPromoted);
 		if (!prewarmedOnly) {
 			session.prewarmPromoted = false;
@@ -2468,11 +2381,7 @@ export class AgentManager {
 			nodeHome: this.#options.paths.home,
 			agentDir: this.#options.paths.agentDir,
 			sessionKind,
-			...(isBot && session.record.botId ? { botId: session.record.botId } : {}),
-			...(isBot && (botMetadata?.permissionMode ?? session.record.botPermissionMode)
-				? { botPermissionMode: botMetadata?.permissionMode ?? session.record.botPermissionMode }
-				: {}),
-			...(sessionKind === "agent" && cfg.optionalModules?.length ? { optionalModules: cfg.optionalModules } : {}),
+			...(!isBotControlled && sessionKind === "agent" && cfg.optionalModules?.length ? { optionalModules: cfg.optionalModules } : {}),
 			...(memoryConfig ? { memory: memoryConfig } : {}),
 			...(cfg.relay ? { relay: { ...cfg.relay } } : {}),
 			...(session.initialLanguage ? { defaultLanguage: session.initialLanguage } : {}),
@@ -2489,8 +2398,6 @@ export class AgentManager {
 			agentDir: this.#options.paths.agentDir,
 			sessionDir,
 			sessionKind,
-			...(botMetadata ? { botMetadata } : {}),
-			...(botTools ? { botTools } : {}),
 			...(session.cloud ? { cloudControl: session.cloud } : {}),
 			...(typeof options.maxTurns === "number" && options.maxTurns > 0 ? { maxTurns: options.maxTurns } : {}),
 			...(session.record.sessionFile ? { sessionFile: session.record.sessionFile } : {}),
@@ -2723,46 +2630,6 @@ export class AgentManager {
 		session.evictPromise = evict;
 		await evict;
 		return evicted;
-	}
-
-	/**
-	 * Ring-buffers completed automated bot run catalog records (`kind === "bot"` with non-`"chat"` trigger)
-	 * so automated cron/webhook/chatroom runs never exhaust the interactive `maxCatalogAgents` cap.
-	 */
-	pruneAutomatedBotSessions(maxCompleted = MAX_COMPLETED_AUTOMATED_BOT_RUNS): number {
-		const candidates: ManagedSession[] = [];
-		for (const s of this.#sessions.values()) {
-			if (!isAutomatedBotRecord(s.record)) continue;
-			if (s.worker || s.hydrating || s.attachments.size > 0 || s.record.pinned) continue;
-			if (
-				s.record.runState === "running" ||
-				s.record.runState === "queued" ||
-				s.record.runState === "waiting_input" ||
-				s.record.runState === "waiting_approval"
-			) {
-				continue;
-			}
-			candidates.push(s);
-		}
-		const excess = candidates.length - Math.max(0, maxCompleted);
-		if (excess <= 0) return 0;
-		candidates.sort((a, b) => a.record.updatedAt - b.record.updatedAt || (a.record.agentId < b.record.agentId ? -1 : 1));
-		const toRemove = candidates.slice(0, excess);
-		for (const session of toRemove) {
-			const sids = normalizeSessionIds(session.record.rootSessionId, session.record.sessionId, session.record.sessionIds);
-			for (const sid of sids) {
-				this.#bySessionId.delete(sid);
-				this.#sessionIndex.delete(sid);
-				this.#markIndexDeleted(sid);
-			}
-			this.#sessions.delete(session.record.agentId);
-			this.#options.review?.release(session.record.agentId);
-			this.#markSessionDeleted(session.record.agentId);
-			this.#options.broadcast({ type: "agent.removed", agentId: session.record.agentId });
-			this.#options.relayBridge?.onAgentRemoved?.(session.record.agentId);
-		}
-		this.#flushDirtyCatalog();
-		return toRemove.length;
 	}
 
 	#applyWorkerMetadata(
@@ -3397,48 +3264,6 @@ export class AgentManager {
 				);
 				return;
 			}
-			case "bot.report_need": {
-				const bridge = this.#options.botBridge;
-				if (!bridge) {
-					this.#sendToWorker(worker, {
-						type: "bot.report_need_reply",
-						callId: msg.callId,
-						result: { ok: false, error: "bot host bridge unavailable" },
-					});
-					return;
-				}
-				void bridge.reportNeed(msg.botId, msg.runId, msg.input).then(
-					(result) => this.#sendToWorker(worker, { type: "bot.report_need_reply", callId: msg.callId, result }),
-					(error) =>
-						this.#sendToWorker(worker, {
-							type: "bot.report_need_reply",
-							callId: msg.callId,
-							result: { ok: false, error: errMsg(error) },
-						}),
-				);
-				return;
-			}
-			case "bot.update_memory": {
-				const bridge = this.#options.botBridge;
-				if (!bridge) {
-					this.#sendToWorker(worker, {
-						type: "bot.update_memory_reply",
-						callId: msg.callId,
-						result: { ok: false, error: "bot host bridge unavailable" },
-					});
-					return;
-				}
-				void bridge.updateMemory(msg.botId, msg.runId, msg.input).then(
-					(result) => this.#sendToWorker(worker, { type: "bot.update_memory_reply", callId: msg.callId, result }),
-					(error) =>
-						this.#sendToWorker(worker, {
-							type: "bot.update_memory_reply",
-							callId: msg.callId,
-							result: { ok: false, error: errMsg(error) },
-						}),
-				);
-				return;
-			}
 			case "stats.reply": {
 				worker.rssBytes = msg.rssBytes;
 				worker.heapUsedBytes = msg.heapUsedBytes;
@@ -3736,8 +3561,6 @@ export class AgentManager {
 			realCwd: string;
 			placed: Placement | undefined;
 			extraRecord: Partial<CatalogAgentRecord>;
-			botMetadata?: BotSessionMetadata;
-			botTools?: BotToolsConfig;
 			maxTurns?: number;
 			/** Durable Cloud controller bounds, installed BEFORE any hydration (P0 pre-hydration bounds). */
 			cloud?: CloudAgentSessionBinding;
@@ -3761,10 +3584,7 @@ export class AgentManager {
 			setup.onFailCleanup?.();
 			throw new NodeError("conflict", `agent ${setup.agentId} already exists`);
 		}
-		const isAutoBot = isAutomatedBotRecord({ kind: setup.kind, botTriggerKind: setup.extraRecord.botTriggerKind });
-		if (isAutoBot) {
-			this.pruneAutomatedBotSessions(Math.max(0, MAX_COMPLETED_AUTOMATED_BOT_RUNS - 1));
-		} else if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
+		if (this.#sessions.size >= this.maxCatalogAgents) {
 			setup.onFailCleanup?.();
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
@@ -3796,7 +3616,6 @@ export class AgentManager {
 		const session = this.#makeSession(record, setup.placed);
 		const normalizedLanguage = normalizeAgentLanguage(params.language);
 		if (normalizedLanguage) session.initialLanguage = normalizedLanguage;
-		if (setup.botMetadata) session.botMetadata = setup.botMetadata;
 		// P0 (Astra 6.3): durable Cloud bounds must be live before `#ensureHydrated` spawns the
 		// worker, otherwise the first turn runs with the worker's default (unbounded) launch.
 		if (setup.cloud) session.cloud = { ...setup.cloud, agentId: setup.agentId, sessionId: setup.sessionId };
@@ -3829,8 +3648,6 @@ export class AgentManager {
 		};
 
 		const hydrateOpts: HydrateOptions = {
-			...(setup.botMetadata ? { botMetadata: setup.botMetadata } : {}),
-			...(setup.botTools ? { botTools: setup.botTools } : {}),
 			...(setup.maxTurns ? { maxTurns: setup.maxTurns } : {}),
 			...(params.initialPrompt ? { initialPrompt: params.initialPrompt } : {}),
 		};
@@ -4168,7 +3985,7 @@ export class AgentManager {
 	): Promise<Results["agent.spawn"]> {
 		const spawnScope = { kind: "agent" as const };
 		const resolvedAgentId = params.agentId ?? newId();
-		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
+		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, params.initialPrompt?.messageId, async () => {
@@ -4243,27 +4060,11 @@ export class AgentManager {
 		if (profile.kind === "conversation") {
 			throw new NodeError("unsupported", "Local node conversations have been removed; use Cloud Conversations");
 		}
-		if (profile.kind === "bot") {
-			const resolved = this.#options.botBridge?.resolveBotSessionConfig?.(profile.botId);
-			if (!resolved) {
-				throw new NodeError("not_found", `bot ${profile.botId} is not materialized on this node`);
-			}
-			return await this.spawnBotSession(peer, {
-				...base,
-				botId: profile.botId,
-				botPermissionMode: resolved.metadata.permissionMode,
-				botTriggerKind: resolved.metadata.triggerKind,
-				botMetadata: resolved.metadata,
-				...(resolved.tools ? { botTools: resolved.tools } : {}),
-				cwd: resolved.metadata.botDir ? join(resolved.metadata.botDir, "workspace") : this.#options.paths.home,
-				allowManagedBotWorkspace: true,
-			});
-		}
 		const spawnScope = { kind: "agent" as const };
 		const joined = this.#joinExistingSpawn(peer, spawnScope, base);
 		if (joined) return await joined;
 		const resolvedAgentId = base.agentId ?? newId();
-		if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
+		if (this.#sessions.size >= this.maxCatalogAgents) {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, base.initialPrompt?.messageId, async () => {
@@ -4300,84 +4101,6 @@ export class AgentManager {
 					},
 				},
 				base,
-			);
-		});
-	}
-
-	/** Spawns a managed `"bot"` Pi RPC session with `resolveBotManifest` and `BotHostBridge` injected. */
-	async spawnBotSession(
-		peer: AgentPeer | undefined,
-		params: {
-			agentId?: string;
-			botId: string;
-			botPermissionMode: BotPermissionMode;
-			botTriggerKind?: BotTriggerKind;
-			botMetadata: BotSessionMetadata;
-			botTools?: BotToolsConfig;
-			cwd: string;
-			allowManagedBotWorkspace?: boolean;
-			maxTurns?: number;
-			name?: string;
-			provider?: string;
-			model?: string;
-			thinking?: string;
-			serviceTier?: ServiceTier;
-			language?: string;
-			clientNonce?: string;
-			autoAttach?: boolean;
-			initialPrompt?: AgentInitialPrompt;
-			deferHydration?: boolean;
-		},
-	): Promise<Results["agent.spawn"]> {
-		const spawnScope = { kind: "bot" as const, botId: params.botId };
-		const joined = this.#joinExistingSpawn(peer, spawnScope, params);
-		if (joined) return await joined;
-		const resolvedAgentId = params.agentId ?? newId();
-		const resolvedTriggerKind = params.botTriggerKind ?? params.botMetadata.triggerKind;
-		const isAutoBot = resolvedTriggerKind !== undefined && resolvedTriggerKind !== "chat";
-		if (!isAutoBot && this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
-			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
-		}
-		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, params.initialPrompt?.messageId, async () => {
-			if (!params.allowManagedBotWorkspace) {
-				assertAllowedNodePath(params.cwd, {
-					nodeHome: this.#options.paths.home,
-					uploadsDir: this.#options.paths.uploads,
-					...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
-				});
-			} else if (!existsSync(params.cwd)) {
-				mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
-				chmodSync(params.cwd, 0o700);
-			}
-			let stat;
-			try {
-				stat = statSync(params.cwd);
-			} catch {
-				throw new NodeError("not_found", `no directory ${params.cwd}`);
-			}
-			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
-
-			const realCwd = safeRealpath(params.cwd);
-			return this.#spawnSession(
-				peer,
-				{
-					kind: "bot",
-					agentId: resolvedAgentId,
-					sessionId: `sess_${randomBytes(12).toString("hex")}`,
-					cwd: params.cwd,
-					realCwd,
-					placed: undefined,
-					extraRecord: {
-						botId: params.botId,
-						botPermissionMode: params.botPermissionMode,
-						botTriggerKind: resolvedTriggerKind,
-						...(params.botTools ? { botTools: { ...params.botTools } } : {}),
-					},
-					botMetadata: params.botMetadata,
-					...(params.botTools ? { botTools: params.botTools } : {}),
-					...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
-				},
-				params,
 			);
 		});
 	}
@@ -5134,7 +4857,7 @@ export class AgentManager {
 			if (kind === "conversation") {
 				throw new NodeError("unsupported", "Legacy local conversations are read-only in Pika Archive; use Cloud Conversations for new chats");
 			}
-			if (this.#interactiveCatalogCount() >= this.maxCatalogAgents) {
+			if (this.#sessions.size >= this.maxCatalogAgents) {
 				throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 			}
 			const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : this.#options.paths.home;
@@ -5466,7 +5189,7 @@ export class AgentManager {
 		for (const session of this.#sessions.values()) {
 			const { runState } = session.record;
 			const background = (session.worker?.activeDescendants ?? 0) > 0;
-			if (isAutomatedBotRecord(session.record) || !(CUT_OFF_STATES.has(runState) || (background && runState !== "interrupted"))) continue;
+			if (!(CUT_OFF_STATES.has(runState) || (background && runState !== "interrupted"))) continue;
 			const request = session.pendingRequests.values().next().value;
 			this.#markCutOff(session, runState, request && waitingLine(request), now);
 			this.#markSessionDirty(session.record.agentId);

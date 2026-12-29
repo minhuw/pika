@@ -7,7 +7,6 @@ import type {
 	BotRunRecord,
 	BotWebhookDeliveryRecord,
 	BotWebhookRecord,
-	SessionEntryRecord,
 } from "../nodes/contract";
 import type { BotDetailData } from "../nodes/workspace/BotsView";
 
@@ -510,77 +509,6 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 		],
 	};
 
-	const now = Date.now();
-	const releaseChatAgent: AgentInfo = {
-		agentId: "bot-chat-release-shepherd",
-		sessionId: "sess-bot-release-shepherd",
-		rootSessionId: "sess-bot-release-shepherd",
-		cwd: `${home}/Code/pika`,
-		name: "Release Shepherd",
-		kind: "bot",
-		botId: releaseBot.id,
-		botPermissionMode: "propose-only",
-		runState: "idle",
-		archived: false,
-		pinned: false,
-		generation: 2,
-		leafId: "bc-2",
-		pendingRequests: [],
-		createdAt: now - 1_800_000,
-		updatedAt: now - 120_000,
-		provider: "anthropic",
-		model: "claude-sonnet-5-5",
-		thinking: "medium",
-		serviceTier: "standard",
-	};
-
-	const releaseChatEntries: SessionEntryRecord[] = [
-		{
-			id: "bc-1",
-			type: "message",
-			parentId: null,
-			timestamp: new Date(now - 240_000).toISOString(),
-			message: {
-				role: "user",
-				content: [{ type: "text", text: "Can we cut v0.4.2 today, or is anything blocking?" }],
-			},
-		},
-		{
-			id: "bc-2",
-			type: "message",
-			parentId: "bc-1",
-			timestamp: new Date(now - 120_000).toISOString(),
-			message: {
-				role: "assistant",
-				content: [
-					{
-						type: "text",
-						text: "Everything in the Rust workspace and Cloudflare Worker build is green on `mac-studio`.\n\nTwo items are queued in **Needs you**:\n1. Proposal branch `bot/release-shepherd/webhook-skew-fix` (adds clearer diagnostics for HMAC clock skew).\n2. Final approval to tag `v0.4.2` once the Bots web workspace merges.\n\nBecause I'm running in `propose-only` mode, I haven't touched `main` or pushed any tags.",
-					},
-				],
-			},
-		},
-	];
-
-	const releaseChatThread: AgentThreadState = {
-		agentId: releaseChatAgent.agentId,
-		attached: true,
-		hydrationState: "hydrated",
-		generation: 2,
-		sessionId: releaseChatAgent.sessionId,
-		leafId: "bc-2",
-		entries: releaseChatEntries,
-		hasMoreBefore: false,
-		resync: false,
-		runState: "idle",
-		streamingMessages: [],
-		bashExecutions: [],
-		processes: [],
-		loadedEntries: {},
-		notices: [],
-		availableCommands: [],
-	};
-
 	return {
 		details: {
 			[releaseBot.id]: {
@@ -606,7 +534,7 @@ export function buildDesignBotsFixture(home: string): DesignBotsFixture {
 			},
 		},
 		deliveriesByWebhook,
-		botAgents: [releaseChatAgent],
-		botThreads: new Map([[releaseChatAgent.agentId, releaseChatThread]]),
+		botAgents: [],
+		botThreads: new Map(),
 	};
 }

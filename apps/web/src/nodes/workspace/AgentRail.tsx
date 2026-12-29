@@ -2268,7 +2268,7 @@ export function railAgents(
 ): RailAgent[] {
 	return nodes.flatMap((view) =>
 		(view.agents ?? [])
-			.filter((agent) => !agent.archived && agent.kind !== "conversation" && agent.kind !== "bot")
+			.filter((agent) => !agent.archived && agent.kind !== "conversation")
 			.map((agent) => {
 				const place = placeOf(view.info.id, agent);
 				const where = place === OTHER ? undefined : whereOf(view.info.id, place);

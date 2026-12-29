@@ -115,10 +115,8 @@ Environment:
   PIKA_EXPECTED_HEALTH_VERSION        Optional expected `version` asserted in post-deploy `/api/health` checks
   PIKA_VERIFY_ATTEMPTS                Post-deploy `/api/health` retry attempts (default: 30)
   PIKA_VERIFY_INTERVAL_SEC            Seconds between post-deploy verification retries (default: 2)
-  PIKA_CLOUD_CONV_ENABLED             When set, must match rendered wrangler.toml (and enable_cloud_conv when truthy)
-  PIKA_CLOUD_CONV_ACCEPT_NEW          When set, must match rendered wrangler.toml (fails closed on drift)
-  PIKA_CLOUD_CONV_DRAIN_MODE          When set, must match rendered wrangler.toml (fails closed on drift)
-  PIKA_CLOUD_CONV_PAUSE_EXEC          When set, must match rendered wrangler.toml (fails closed on drift)
+  PIKA_CLOUD_CONV_INFRA_ENABLED       When truthy, Terraform output enable_cloud_conv must be true (fails closed on drift)
+  PIKA_CLOUD_EMERGENCY_DRAIN          When set (or legacy PIKA_CLOUD_CONV_DRAIN_MODE / PIKA_CLOUD_CONV_PAUSE_EXEC is set), must match rendered wrangler.toml (fails closed on drift)
   PIKA_CLOUD_CONV_INSECURE            When set, must match rendered wrangler.toml (fails closed on drift)
   PIKA_CLOUD_CONV_SECRET              Shared HMAC secret (for --sync-cloud-conv-secret)
   PIKA_AUTH_PASSWORD_HASH             Optional PBKDF2/SHA-256 auth hash pushed by --sync-auth-secret
@@ -1067,8 +1065,8 @@ strip_wrangler_build_section() {
 }
 
 # Helper: build temporary no-write E0 bootstrap wrangler.toml (strips tail_consumers and PIKA_CONV
-# service binding, and forces all 5 PIKA_CLOUD_CONV_* vars to "false"; also strips [build] when
-# deploying from --prebuilt-dir).
+# service binding, and forces PIKA_CLOUD_EMERGENCY_DRAIN / PIKA_CLOUD_CONV_INSECURE to "false";
+# also strips [build] when deploying from --prebuilt-dir).
 build_e0_bootstrap_toml() {
   local src_toml="$1"
   local dst_toml="$2"
@@ -1122,7 +1120,7 @@ build_e0_bootstrap_toml() {
         out.push(...block);
         continue;
       }
-      const m = /^(\s*PIKA_CLOUD_CONV_(?:ENABLED|ACCEPT_NEW|PAUSE_EXEC|DRAIN_MODE|INSECURE)\s*=\s*).+$/.exec(line);
+      const m = /^(\s*PIKA_CLOUD_(?:EMERGENCY_DRAIN|CONV_INSECURE)\s*=\s*).+$/.exec(line);
       if (m) {
         out.push(`${m[1]}"false"`);
         i++;
@@ -1452,32 +1450,72 @@ verify_cloud_conv_env_matches_rendered_toml() {
   local toml_src="$1"
   local tf_cc_enabled="$2"
   local var_name=""
-  if [[ -n "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" ]]; then
-    local exp_infra=""
-    exp_infra="$(normalize_bool_env "PIKA_CLOUD_CONV_INFRA_ENABLED" "$PIKA_CLOUD_CONV_INFRA_ENABLED")"
-    if [[ "$exp_infra" == "true" ]] && ! is_truthy "$tf_cc_enabled"; then
-      die "config mismatch: PIKA_CLOUD_CONV_INFRA_ENABLED=true but Terraform output enable_cloud_conv='${tf_cc_enabled}'. Run Terraform apply before deploying."
-    fi
-  fi
   for var_name in \
-    PIKA_CLOUD_CONV_ENABLED \
-    PIKA_CLOUD_CONV_ACCEPT_NEW \
+    PIKA_CLOUD_CONV_INFRA_ENABLED \
+    PIKA_CLOUD_CONV_ENABLED; do
+    local infra_val="${!var_name:-}"
+    [[ -n "$infra_val" ]] || continue
+    local exp_infra=""
+    exp_infra="$(normalize_bool_env "$var_name" "$infra_val")"
+    if [[ "$exp_infra" == "true" ]] && ! is_truthy "$tf_cc_enabled"; then
+      die "config mismatch: ${var_name}=true but Terraform output enable_cloud_conv='${tf_cc_enabled}'. Run Terraform apply before deploying."
+    fi
+  done
+
+  # Fail-closed drain/pause drift check: legacy PIKA_CLOUD_CONV_DRAIN_MODE /
+  # PIKA_CLOUD_CONV_PAUSE_EXEC map into PIKA_CLOUD_EMERGENCY_DRAIN so an operator
+  # running deploy scripts with legacy drain/pause env vars can never silently unpause/undrain.
+  local drain_env_set=0
+  local exp_drain="false"
+  local drain_sources=()
+  for var_name in \
+    PIKA_CLOUD_EMERGENCY_DRAIN \
     PIKA_CLOUD_CONV_DRAIN_MODE \
-    PIKA_CLOUD_CONV_PAUSE_EXEC \
-    PIKA_CLOUD_CONV_INSECURE; do
+    PIKA_CLOUD_CONV_PAUSE_EXEC; do
     local env_val="${!var_name:-}"
     [[ -n "$env_val" ]] || continue
+    drain_env_set=1
+    local norm_val=""
+    norm_val="$(normalize_bool_env "$var_name" "$env_val")"
+    if [[ "$norm_val" == "true" ]]; then
+      exp_drain="true"
+      drain_sources+=("${var_name}=true")
+    fi
+  done
+  if (( drain_env_set == 1 )); then
+    local rendered_drain="false"
+    local toml_key=""
+    for toml_key in \
+      PIKA_CLOUD_EMERGENCY_DRAIN \
+      PIKA_CLOUD_CONV_DRAIN_MODE \
+      PIKA_CLOUD_CONV_PAUSE_EXEC; do
+      local toml_val=""
+      toml_val="$(read_toml_string_var "$toml_src" "$toml_key")"
+      if [[ "$toml_val" == "true" ]]; then
+        rendered_drain="true"
+      fi
+    done
+    if [[ "$rendered_drain" != "$exp_drain" ]]; then
+      local src_desc="PIKA_CLOUD_EMERGENCY_DRAIN=${exp_drain}"
+      if (( ${#drain_sources[@]} > 0 )); then
+        src_desc="${drain_sources[*]}"
+      fi
+      die "config mismatch: env ${src_desc} expects PIKA_CLOUD_EMERGENCY_DRAIN=${exp_drain}, which does not match Terraform-rendered wrangler.toml (PIKA_CLOUD_EMERGENCY_DRAIN=${rendered_drain}). Run Terraform apply (action=apply or action=apply-and-deploy) before deploying so runtime flags match."
+    fi
+  fi
+
+  if [[ -n "${PIKA_CLOUD_CONV_INSECURE:-}" ]]; then
     local exp_bool=""
-    exp_bool="$(normalize_bool_env "$var_name" "$env_val")"
+    exp_bool="$(normalize_bool_env "PIKA_CLOUD_CONV_INSECURE" "$PIKA_CLOUD_CONV_INSECURE")"
     local rendered_val=""
-    rendered_val="$(read_toml_string_var "$toml_src" "$var_name")"
+    rendered_val="$(read_toml_string_var "$toml_src" "PIKA_CLOUD_CONV_INSECURE")"
     if [[ -z "$rendered_val" ]]; then
       rendered_val="false"
     fi
     if [[ "$rendered_val" != "$exp_bool" ]]; then
-      die "config mismatch: env ${var_name}=${exp_bool} does not match Terraform-rendered wrangler.toml (${var_name}=${rendered_val}). Run Terraform apply (action=apply or action=apply-and-deploy) before deploying so runtime flags match."
+      die "config mismatch: env PIKA_CLOUD_CONV_INSECURE=${exp_bool} does not match Terraform-rendered wrangler.toml (PIKA_CLOUD_CONV_INSECURE=${rendered_val}). Run Terraform apply (action=apply or action=apply-and-deploy) before deploying so runtime flags match."
     fi
-  done
+  fi
 }
 
 tf_custom_domain="$("$tf_bin" -chdir="$tf_dir" output -raw custom_domain_hostname 2>/dev/null || true)"
@@ -1522,7 +1560,7 @@ if (( tf_cloud_conv_rc != 0 )); then
   if is_truthy "${TF_VAR_enable_cloud_conv:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}" \
-    || is_truthy "${PIKA_CLOUD_CONV_ACCEPT_NEW:-}" \
+    || is_truthy "${PIKA_CLOUD_EMERGENCY_DRAIN:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
     die "Terraform output 'enable_cloud_conv' is missing from $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' BEFORE deploying"
@@ -1532,16 +1570,14 @@ elif ! is_truthy "$tf_cloud_conv_enabled"; then
   if is_truthy "${TF_VAR_enable_cloud_conv:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}" \
-    || is_truthy "${PIKA_CLOUD_CONV_ACCEPT_NEW:-}" \
+    || is_truthy "${PIKA_CLOUD_EMERGENCY_DRAIN:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
     die "Terraform output 'enable_cloud_conv' is '${tf_cloud_conv_enabled}' in $tf_dir state, but Cloud Conversations is enabled in env; run 'terraform apply' first"
   fi
 fi
 
-if (( edge_only == 0 )); then
-  verify_cloud_conv_env_matches_rendered_toml "$tmp_file" "$tf_cloud_conv_enabled"
-fi
+verify_cloud_conv_env_matches_rendered_toml "$tmp_file" "$tf_cloud_conv_enabled"
 
 if is_truthy "$tf_cloud_conv_enabled"; then
   cloud_conv_enabled=1

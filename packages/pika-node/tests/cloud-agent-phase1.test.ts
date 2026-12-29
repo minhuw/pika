@@ -22,10 +22,11 @@ import {
 	type CloudAuthorityContext,
 	type ConcreteNodeBounds,
 } from "../src/cloud-agent.ts";
-import { openNodeDb } from "../src/node-db.ts";
+import { LocalReview } from "../src/local-review.ts";
+import { commitNodeDbV2, openNodeDb } from "../src/node-db.ts";
 import { BUILD_NUMBER, type Paths } from "../src/paths.ts";
 import { assertRuntimeSelectableForNodeDb, loadConfig, saveConfig } from "../src/store.ts";
-import { createDaemonTestEnv, tempHome, tempWorkspace } from "./support.ts";
+import { createDaemonTestEnv, git, tempHome, tempWorkspace } from "./support.ts";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -653,5 +654,300 @@ describe("RFC-015 Phase 1 — zero-brick handshake, legacy server welcome tolera
 		const badDigest = { ...stale, authority: { ...authority, controller: { ...authority.controller, botEpoch: 6 } } };
 		const digestRes = await env.daemon.handleCloudAgentRequest(badDigest as unknown as Record<string, unknown>);
 		expect(digestRes.error?.code).toBe("op_digest_mismatch");
+	});
+});
+
+describe("RFC-015 Phase 1 — P1-6 live LocalReview file-review.json preservation", () => {
+	it("preserves live LocalReview registry across v1→v2 activation, subsequent v2 agent.spawn and agent.assign, and LocalReview restart", async () => {
+		const home = tempHome();
+		const ws = tempWorkspace();
+		cleanups.push(home.cleanup, ws.cleanup);
+		const entry = stagedFixture(home);
+		git(ws.dir, "init", "-q");
+		const notePath = join(ws.dir, "Note.md");
+		writeFileSync(notePath, "# Review Doc\n\ninitial body\n");
+		git(ws.dir, "add", ".");
+		git(ws.dir, "commit", "-qm", "initial");
+
+		const env = createDaemonTestEnv({
+			home,
+			workspace: ws,
+			beforeDaemon: (h, w) => {
+				const db = openNodeDb(h.db);
+				try {
+					db.prepare(
+						"INSERT OR REPLACE INTO bots (id, slug, name, record_json, updated_at) VALUES ('bot_1', 'b1', 'Bot One', '{}', 1)",
+					).run();
+				} finally {
+					db.close();
+				}
+				const cfg = loadConfig(h);
+				cfg.roots = [w.dir];
+				cfg.buildNumber = BUILD_NUMBER;
+				saveConfig(h, cfg);
+			},
+			cloudEntryPath: entry,
+		});
+		cleanups.push(() => void env.cleanup());
+		await env.daemon.handleCloudWelcome({ tenantId: TENANT, pairingGen: PAIRING_GEN, snapshotRev: 0, botMinEpochs: {} });
+		env.daemon.setCloudControlReady(true, true);
+
+		// Put workspace Markdown file into Review mode via real LocalReview (writes live file-review.json).
+		const reviewPath = join(home.home, "file-review.json");
+		const initialReview = await env.daemon.review.request({
+			id: "rev-mode",
+			type: "review.set",
+			path: notePath,
+			change: { kind: "mode", mode: "review" },
+		});
+		expect(initialReview.mode).toBe("review");
+		expect(existsSync(reviewPath)).toBe(true);
+		expect(JSON.parse(readFileSync(reviewPath, "utf8"))).toMatchObject({
+			version: 1,
+			review: [notePath],
+			copies: [],
+		});
+
+		// 1. Trigger one-shot v1 → v2 transition via Cloud agent.assign.
+		const client = env.connect("admin");
+		const { agent: localAgent } = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ws.dir },
+		});
+		const assign1 = makeRequest({
+			op: "agent.assign",
+			authority: authorityFor(),
+			params: { sessionId: localAgent.sessionId, agentId: localAgent.agentId, botId: "bot_1" },
+			taskId: "p1-6-assign-1",
+		});
+		const assign1Res = await env.daemon.handleCloudAgentRequest(assign1 as unknown as Record<string, unknown>);
+		expect(assign1Res.ok).toBe(true);
+		const v2Db = new DatabaseSync(home.db);
+		try {
+			expect((v2Db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(2);
+			expect(v2Db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='bots'").get()).toBeUndefined();
+		} finally {
+			v2Db.close();
+		}
+		expect(existsSync(reviewPath)).toBe(true);
+		expect(JSON.parse(readFileSync(reviewPath, "utf8")).review).toContain(notePath);
+
+		// 2. Subsequent v2 Cloud agent.spawn must NEVER delete or modify file-review.json.
+		const spawnReq = makeRequest({
+			op: "agent.spawn",
+			authority: authorityFor(),
+			params: { cwd: ws.dir },
+			taskId: "p1-6-spawn-v2",
+		});
+		const spawnRes = await env.daemon.handleCloudAgentRequest(spawnReq as unknown as Record<string, unknown>);
+		expect(spawnRes.ok).toBe(true);
+		expect(existsSync(reviewPath)).toBe(true);
+		expect(JSON.parse(readFileSync(reviewPath, "utf8")).review).toContain(notePath);
+
+		// 3. Second v2 Cloud agent.assign must NEVER delete or modify file-review.json.
+		const { agent: localAgent2 } = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
+			profile: { kind: "coding", cwd: ws.dir },
+		});
+		const assign2 = makeRequest({
+			op: "agent.assign",
+			authority: authorityFor(),
+			params: { sessionId: localAgent2.sessionId, agentId: localAgent2.agentId, botId: "bot_2" },
+			taskId: "p1-6-assign-2",
+		});
+		const assign2Res = await env.daemon.handleCloudAgentRequest(assign2 as unknown as Record<string, unknown>);
+		expect(assign2Res.ok).toBe(true);
+		expect(existsSync(reviewPath)).toBe(true);
+		expect(JSON.parse(readFileSync(reviewPath, "utf8")).review).toContain(notePath);
+
+		// 4. Restart LocalReview against the same nodeHome and verify Review mode persisted.
+		const restartedReview = new LocalReview({
+			nodeHome: home.home,
+			files: env.daemon.files,
+			changed: () => {},
+			log: () => {},
+			inUse: () => false,
+		});
+		try {
+			const listed = await restartedReview.request({ id: "rev-list-after-restart", type: "review.list", path: notePath });
+			expect(listed.mode).toBe("review");
+		} finally {
+			await restartedReview.close();
+		}
+	});
+
+	it("preserves active copies and corrupt/unreadable registries on v1→v2, and never touches post-v2 empty or populated file-review.json", async () => {
+		// Case A: Active proposal copies (even with empty review[]) survive v1 → v2 untouched.
+		const homeCopies = tempHome();
+		cleanups.push(homeCopies.cleanup);
+		const entryCopies = stagedFixture(homeCopies);
+		const cfgCopies = loadConfig(homeCopies);
+		cfgCopies.buildNumber = BUILD_NUMBER;
+		saveConfig(homeCopies, cfgCopies);
+		const activeCopiesPayload = JSON.stringify({
+			version: 1,
+			review: [],
+			copies: [{ id: "prop-1", agentId: "a1", path: "/tmp/Note.md" }],
+		});
+		const copiesReviewPath = join(homeCopies.home, "file-review.json");
+		writeFileSync(copiesReviewPath, activeCopiesPayload);
+		commitCloudControllerActivation(
+			homeCopies,
+			(db) => {
+				upsertAgentController(db, {
+					sessionId: "s-copies",
+					agentId: "a-copies",
+					pairingGen: PAIRING_GEN,
+					controllerActor: "actor:human:owner",
+					botId: null,
+					conversationId: null,
+					controllerGeneration: 1,
+					trustClass: "owner_trusted",
+					execFloor: "propose-only",
+					allowedTools: ["read"],
+					allowedMemoryScopes: [],
+				});
+			},
+			{ entryPath: entryCopies },
+		);
+		expect(existsSync(copiesReviewPath)).toBe(true);
+		expect(readFileSync(copiesReviewPath, "utf8")).toBe(activeCopiesPayload);
+
+		// Case B: Corrupt/unreadable file-review.json preserved by LocalReview for recovery survives v1 → v2 untouched.
+		const homeCorrupt = tempHome();
+		cleanups.push(homeCorrupt.cleanup);
+		const entryCorrupt = stagedFixture(homeCorrupt);
+		const cfgCorrupt = loadConfig(homeCorrupt);
+		cfgCorrupt.buildNumber = BUILD_NUMBER;
+		saveConfig(homeCorrupt, cfgCorrupt);
+		const corruptReviewPath = join(homeCorrupt.home, "file-review.json");
+		writeFileSync(corruptReviewPath, "{bad");
+		commitCloudControllerActivation(
+			homeCorrupt,
+			(db) => {
+				upsertAgentController(db, {
+					sessionId: "s-corrupt",
+					agentId: "a-corrupt",
+					pairingGen: PAIRING_GEN,
+					controllerActor: "actor:human:owner",
+					botId: null,
+					conversationId: null,
+					controllerGeneration: 1,
+					trustClass: "owner_trusted",
+					execFloor: "propose-only",
+					allowedTools: ["read"],
+					allowedMemoryScopes: [],
+				});
+			},
+			{ entryPath: entryCorrupt },
+		);
+		expect(existsSync(corruptReviewPath)).toBe(true);
+		expect(readFileSync(corruptReviewPath, "utf8")).toBe("{bad");
+
+		// Case C: Once at v2, even newly-written empty or populated file-review.json is NEVER touched by
+		// commitNodeDbV2 / commitCloudControllerActivation / Cloud agent.spawn / Cloud agent.assign.
+		const homeV2 = tempHome();
+		const wsV2 = tempWorkspace();
+		cleanups.push(homeV2.cleanup, wsV2.cleanup);
+		const entryV2 = stagedFixture(homeV2);
+		const envV2 = createDaemonTestEnv({
+			home: homeV2,
+			workspace: wsV2,
+			beforeDaemon: (h, w) => {
+				seedLegacyBotsAndReview(h);
+				const cfg = loadConfig(h);
+				cfg.roots = [w.dir];
+				cfg.buildNumber = BUILD_NUMBER;
+				saveConfig(h, cfg);
+			},
+			cloudEntryPath: entryV2,
+		});
+		cleanups.push(() => void envV2.cleanup());
+		await envV2.daemon.handleCloudWelcome({ tenantId: TENANT, pairingGen: PAIRING_GEN, snapshotRev: 0, botMinEpochs: {} });
+		envV2.daemon.setCloudControlReady(true, true);
+
+		const v2ReviewPath = join(homeV2.home, "file-review.json");
+		// First v1 → v2 transition cleans up the pre-v2 empty stub once.
+		commitCloudControllerActivation(
+			homeV2,
+			(db) => {
+				upsertAgentController(db, {
+					sessionId: "s-init",
+					agentId: "a-init",
+					pairingGen: PAIRING_GEN,
+					controllerActor: "actor:human:owner",
+					botId: null,
+					conversationId: null,
+					controllerGeneration: 1,
+					trustClass: "owner_trusted",
+					execFloor: "propose-only",
+					allowedTools: ["read"],
+					allowedMemoryScopes: [],
+				});
+			},
+			{ entryPath: entryV2 },
+		);
+		expect(existsSync(v2ReviewPath)).toBe(false);
+
+		// Write a brand-new empty file-review.json AFTER v2 activation.
+		const postV2Empty = JSON.stringify({ version: 1, review: [], copies: [] });
+		writeFileSync(v2ReviewPath, postV2Empty);
+
+		// Direct commitNodeDbV2 at v2 must NOT delete the post-v2 empty file-review.json.
+		const directDb = openNodeDb(homeV2.db);
+		try {
+			commitNodeDbV2(directDb, {
+				isActivated: () => true,
+				write: (tx) => {
+					upsertAgentController(tx, {
+						sessionId: "s-v2-direct",
+						agentId: "a-v2-direct",
+						pairingGen: PAIRING_GEN,
+						controllerActor: "actor:human:owner",
+						botId: null,
+						conversationId: null,
+						controllerGeneration: 1,
+						trustClass: "owner_trusted",
+						execFloor: "propose-only",
+						allowedTools: ["read"],
+						allowedMemoryScopes: [],
+					});
+				},
+				fileReviewPath: v2ReviewPath,
+			});
+		} finally {
+			directDb.close();
+		}
+		expect(existsSync(v2ReviewPath)).toBe(true);
+		expect(readFileSync(v2ReviewPath, "utf8")).toBe(postV2Empty);
+
+		// Cloud agent.spawn and agent.assign at v2 must NOT touch post-v2 empty or populated file-review.json.
+		const spawnV2 = await envV2.daemon.handleCloudAgentRequest(
+			makeRequest({
+				op: "agent.spawn",
+				authority: authorityFor(),
+				params: { cwd: wsV2.dir },
+				taskId: "p1-6-postv2-spawn",
+			}) as unknown as Record<string, unknown>,
+		);
+		expect(spawnV2.ok).toBe(true);
+		expect(existsSync(v2ReviewPath)).toBe(true);
+		expect(readFileSync(v2ReviewPath, "utf8")).toBe(postV2Empty);
+
+		const postV2Populated = JSON.stringify({ version: 1, review: [join(wsV2.dir, "Doc.md")], copies: [] });
+		writeFileSync(v2ReviewPath, postV2Populated);
+		const clientV2 = envV2.connect("admin");
+		const { agent: localV2 } = await clientV2.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
+			profile: { kind: "coding", cwd: wsV2.dir },
+		});
+		const assignV2 = await envV2.daemon.handleCloudAgentRequest(
+			makeRequest({
+				op: "agent.assign",
+				authority: authorityFor(),
+				params: { sessionId: localV2.sessionId, agentId: localV2.agentId, botId: "bot_1" },
+				taskId: "p1-6-postv2-assign",
+			}) as unknown as Record<string, unknown>,
+		);
+		expect(assignV2.ok).toBe(true);
+		expect(existsSync(v2ReviewPath)).toBe(true);
+		expect(readFileSync(v2ReviewPath, "utf8")).toBe(postV2Populated);
 	});
 });

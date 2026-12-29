@@ -2,20 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
 	AGENT_KINDS, BOT_NEED_KINDS, BOT_NEED_RESOLUTION_STATUSES, BOT_NEED_STATUSES, BOT_PERMISSION_MODES,
 	BOT_RUN_STATUSES, BOT_RUN_TRIGGER_KINDS, BOT_TRIGGER_KINDS, BOT_WEBHOOK_DELIVERY_STATUSES,
-	BOT_WEBHOOK_PROVIDERS, botRunSummary, CAPABILITIES, DEFAULT_BOT_LOOK_AROUND_CONFIG, DEFAULT_BOT_MEMORY_UPKEEP_CONFIG,
-	DEFAULT_CONVERSATION_TOOLS, isAgentInfo, isAgentKind, isAgentModelId, isAgentThinkingLevel, isBotAutomation,
+	BOT_WEBHOOK_PROVIDERS, botNeedFailure, botRunSummary, CAPABILITIES, DEFAULT_BOT_LOOK_AROUND_CONFIG,
+	DEFAULT_BOT_MEMORY_UPKEEP_CONFIG, isAgentInfo, isAgentKind, isAgentModelId, isAgentThinkingLevel, isBotAutomation,
 	isBotEventFilter, isBotLookAroundConfig, isBotMemorySnapshot, isBotMemoryUndoResult, isBotMemoryUpkeepConfig,
-	botNeedFailure, isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord, isBotRunSummaryCut,
-	isBotRunStatus, isBotRunTriggerKind, isBotSlug, isBotToolsConfig, isBotTriggerKind, isBotWebhookDeliveryRecord,
-	isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isSafeBranch, isSafeId, isUnixMs,
-	LIMITS, PROTOCOL_VERSION,
-	PROTOCOL_VERSIONS, parseClientMessage, parseNodeMessage,
-	type AgentInfo, type AgentSpawnResult, type BotAutomation, type BotEventFilter, type BotLookAroundConfig,
+	isBotNeedKind, isBotNeedRecord, isBotNeedStatus, isBotPermissionMode, isBotRecord, isBotRunRecord,
+	isBotRunStatus, isBotRunSummaryCut, isBotRunTriggerKind, isBotSlug, isBotToolsConfig, isBotTriggerKind,
+	isBotWebhookDeliveryRecord, isBotWebhookDeliveryStatus, isBotWebhookProvider, isBotWebhookRecord, isSafeBranch,
+	isSafeId, isUnixMs, LIMITS, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseClientMessage, parseNodeMessage,
+	parseServerToNode,
+	type AgentInfo, type BotAutomation, type BotEventFilter, type BotLookAroundConfig,
 	type BotMemorySnapshot, type BotMemoryUndoResult, type BotMemoryUpkeepConfig, type BotNeedKind,
 	type BotNeedRecord, type BotNeedResolutionStatus, type BotNeedStatus, type BotPermissionMode, type BotRecord,
 	type BotRunRecord, type BotRunStatus, type BotRunTriggerKind, type BotToolsConfig, type BotTriggerKind,
 	type BotWebhookDeliveryRecord, type BotWebhookDeliveryStatus, type BotWebhookProvider, type BotWebhookRecord,
-	type NodeEvent, type Parsed, type Request, type Results,
 } from "../src/index.ts";
 
 const NOW_MS = 1_796_743_961_000;
@@ -40,17 +39,6 @@ const expectPred = (fn: (v: unknown) => boolean, valid: readonly unknown[], inva
 	for (const v of invalid) {
 		const ok = fn(v);
 		expect(ok, !ok ? undefined : `invalid: ${describeVal(v)}`).toBe(false);
-	}
-};
-
-const expectParsed = <T,>(parse: (v: unknown) => Parsed<T>, valid: readonly unknown[], invalid: readonly unknown[]) => {
-	for (const v of valid) {
-		const r = parse(v);
-		expect(r.ok, r.ok ? undefined : `valid: ${JSON.stringify(v)}`).toBe(true);
-	}
-	for (const v of invalid) {
-		const r = parse(v);
-		expect(r.ok, !r.ok ? undefined : `invalid: ${JSON.stringify(v)}`).toBe(false);
 	}
 };
 
@@ -190,13 +178,14 @@ const makeDelivery = (overrides: Partial<BotWebhookDeliveryRecord> = {}): BotWeb
 	...overrides,
 });
 
-describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
-	it("keeps PROTOCOL_VERSION = 1 and exposes canonical Bot constants, capabilities, and limits", () => {
+describe("Pika Bots HTTP DTO schemas & Bot v1 node-wire removal (RFC-016 Phase C)", () => {
+	it("keeps PROTOCOL_VERSION = 1, removes legacy Bot v1 node capabilities/agent kind, and retains Bot DTO constants", () => {
 		expect(PROTOCOL_VERSION).toBe(1);
 		expect(PROTOCOL_VERSIONS).toEqual([1]);
-		expect(CAPABILITIES).toContain("bots");
-		expect(AGENT_KINDS).toEqual(["agent", "conversation", "bot"]);
-		expect(isAgentKind("bot")).toBe(true);
+		expect(CAPABILITIES).not.toContain("bots");
+		expect(CAPABILITIES).not.toContain("webhook-run-again");
+		expect(AGENT_KINDS).toEqual(["agent", "conversation"]);
+		expect(isAgentKind("bot")).toBe(false);
 
 		expect(BOT_PERMISSION_MODES).toEqual(["read-only", "propose-only", "full-access"]);
 		expect(BOT_TRIGGER_KINDS).toEqual(["chat", "cron", "interval", "once", "webhook", "chatroom", "look_around", "memory_upkeep"]);
@@ -493,68 +482,22 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		]);
 	});
 
-	it("validates AgentInfo with kind === 'bot', optional botId/botPermissionMode, and enforces triad separation", () => {
-		const botAgentFull: AgentInfo = makeAgent({
-			agentId: "b1",
-			cwd: "/home/u/.pika-node/bots/bot_01JBOT0001/workspace",
-			kind: "bot",
-			botId: "bot_01JBOT0001",
-			botPermissionMode: "propose-only",
-		});
-		const botAgentMinimal: AgentInfo = makeAgent({
-			agentId: "b2",
-			cwd: "/home/u/.pika-node/bots/bot_01JBOT0001/workspace",
-			kind: "bot",
-		});
-		const botAgentWithRepo: AgentInfo = makeAgent({
-			agentId: "b3",
-			cwd: "/work/pika",
-			kind: "bot",
-			botId: "bot_01JBOT0001",
-			botPermissionMode: "read-only",
-			projectKey: "repo:https://github.com/org/pika",
-			projectName: "pika",
-			projectRoot: "/work/pika",
-		});
+	it("rejects removed legacy Bot v1 AgentInfo kind, bot.* node RPCs, events, and server-to-node frames", () => {
+		expect(isAgentInfo(makeAgent({ kind: "bot" as never }))).toBe(false);
+		expect(parseNodeMessage({ type: "agent.status", agent: makeAgent({ kind: "bot" as never }) }).ok).toBe(false);
+		expect(parseNodeMessage({ type: "agent.created", agent: makeAgent({ kind: "bot" as never }) }).ok).toBe(false);
 
-		for (const valid of [botAgentFull, botAgentMinimal, botAgentWithRepo]) {
-			expect(isAgentInfo(roundTrip(valid)), valid.agentId).toBe(true);
-			expect(parseNodeMessage(roundTrip({ type: "agent.status", agent: valid }))).toEqual({
-				ok: true,
-				message: { type: "agent.status", agent: valid },
-			});
-			expect(parseNodeMessage(roundTrip({ type: "agent.created", agent: valid, clientNonce: "nonce-bot-1" }))).toEqual({
-				ok: true,
-				message: { type: "agent.created", agent: valid, clientNonce: "nonce-bot-1" },
-			});
-		}
+		// Legacy agent.spawn bot profile is rejected.
+		expect(parseClientMessage({ type: "agent.spawn", id: "b-spawn", profile: { kind: "bot", botId: "bot_01JBOT0001" } }))
+			.toEqual({ ok: false, reason: "invalid", type: "agent.spawn", id: "b-spawn" });
 
-		// Triad invariants: bot forbids conversationTools; agent/legacy/conversation forbid botId & botPermissionMode.
-		const invalidAgentInfos: unknown[] = [
-			{ ...botAgentFull, conversationTools: DEFAULT_CONVERSATION_TOOLS },
-			{ ...botAgentFull, botId: "../escape" },
-			{ ...botAgentFull, botPermissionMode: "sudo" },
-			makeAgent({ kind: "agent", botId: "bot_1" }),
-			makeAgent({ kind: "agent", botPermissionMode: "read-only" }),
-			makeAgent({ botId: "bot_1" }),
-			makeAgent({ botPermissionMode: "full-access" }),
-			makeAgent({ kind: "conversation", botId: "bot_1" }),
-			makeAgent({ kind: "conversation", botPermissionMode: "read-only" }),
-		];
-		for (const bad of invalidAgentInfos) {
-			expect(isAgentInfo(bad), JSON.stringify(bad)).toBe(false);
-			expect(parseNodeMessage({ type: "agent.status", agent: bad }).ok, JSON.stringify(bad)).toBe(false);
-		}
-	});
-
-	it("strips retired selfdrive field on polymorphic agent.spawn via tolerant parsing", () => {
-		const spawnWithRetiredSelfdrive = {
+		// Retired selfdrive field on coding agent.spawn is still stripped via tolerant parsing.
+		expect(parseClientMessage(roundTrip({
 			type: "agent.spawn",
 			id: "sd-1",
 			profile: { kind: "coding", cwd: "/work/pika" },
 			selfdrive: true,
-		};
-		expect(parseClientMessage(roundTrip(spawnWithRetiredSelfdrive))).toEqual({
+		}))).toEqual({
 			ok: true,
 			message: {
 				type: "agent.spawn",
@@ -562,145 +505,53 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 				profile: { kind: "coding", cwd: "/work/pika" },
 			},
 		});
-	});
 
-	it("validates all bot.* E2E Node RPC requests and polymorphic bot agent.spawn", () => {
-		const sampleImg = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
-		const validRequests: Request<
-			| "bot.list"
-			| "bot.sync"
-			| "agent.spawn"
-			| "bot.run.trigger"
-			| "bot.webhook.run_again"
-			| "bot.run.stop"
-			| "bot.runs.list"
-			| "bot.needs.list"
-			| "bot.needs.resolve"
-			| "bot.memory.read"
-			| "bot.memory.write"
-			| "bot.memory.undo"
-		>[] = [
+		// All legacy node bot.* RPC requests parse as unknown (cleanly answerable with unsupported by id).
+		const removedRequests = [
 			{ type: "bot.list", id: "b-1" },
 			{ type: "bot.sync", id: "b-2" },
-			{ type: "bot.sync", id: "b-3", botId: "bot_01JBOT0001" },
-			{ type: "agent.spawn", id: "b-4", profile: { kind: "bot", botId: "bot_01JBOT0001" } },
-			{
-				type: "agent.spawn",
-				id: "b-5",
-				profile: { kind: "bot", botId: "bot_01JBOT0001" },
-				initialPrompt: { message: "Check latest CI run", images: [sampleImg] },
-				provider: "anthropic",
-				model: "claude-sonnet-4-5",
-				thinking: "high",
-				serviceTier: "fast",
-				language: "简体中文",
-				clientNonce: "nonce-bot-chat-1",
-			},
+			{ type: "bot.chat.spawn", id: "b-old", botId: "bot_1" },
 			{ type: "bot.run.trigger", id: "b-6", botId: "bot_01JBOT0001" },
-			{ type: "bot.run.trigger", id: "b-7", botId: "bot_01JBOT0001", automationId: "auto_1", triggerKind: "cron", prompt: "Run sweep" },
-			{ type: "bot.run.trigger", id: "b-8", botId: "bot_01JBOT0001", triggerKind: "interval" },
-			{ type: "bot.run.trigger", id: "b-9", botId: "bot_01JBOT0001", triggerKind: "once" },
-			{ type: "bot.run.trigger", id: "b-10", botId: "bot_01JBOT0001", triggerKind: "look_around" },
-			{ type: "bot.run.trigger", id: "b-11", botId: "bot_01JBOT0001", triggerKind: "memory_upkeep" },
 			{ type: "bot.webhook.run_again", id: "b-11b", botId: "bot_01JBOT0001", needId: "need_1", deliveryId: "whd_1" },
 			{ type: "bot.run.stop", id: "b-12", botId: "bot_01JBOT0001", runId: "run_01JBOTRUN001" },
 			{ type: "bot.runs.list", id: "b-13", botId: "bot_01JBOT0001" },
-			{ type: "bot.runs.list", id: "b-14", botId: "bot_01JBOT0001", limit: 50 },
 			{ type: "bot.needs.list", id: "b-15" },
-			{ type: "bot.needs.list", id: "b-16", botId: "bot_01JBOT0001", status: "open" },
-			{ type: "bot.needs.resolve", id: "b-17", botId: "bot_01JBOT0001", needId: "need_1", status: "resolved", resolution: "Merged PR #42" },
-			{ type: "bot.needs.resolve", id: "b-18", botId: "bot_01JBOT0001", needId: "need_2", status: "dismissed" },
+			{ type: "bot.needs.resolve", id: "b-17", botId: "bot_01JBOT0001", needId: "need_1", status: "resolved" },
 			{ type: "bot.memory.read", id: "b-19", botId: "bot_01JBOT0001" },
 			{ type: "bot.memory.write", id: "b-20", botId: "bot_01JBOT0001", soulMd: "# Soul" },
-			{ type: "bot.memory.write", id: "b-21", botId: "bot_01JBOT0001", memoryMd: "" },
-			{ type: "bot.memory.write", id: "b-22", botId: "bot_01JBOT0001", soulMd: "# Soul", memoryMd: "# Memory" },
 			{ type: "bot.memory.undo", id: "b-23", botId: "bot_01JBOT0001" },
 		];
-
-		for (const req of validRequests) {
-			expect(parseClientMessage(roundTrip(req)), req.id).toEqual({ ok: true, message: req });
+		for (const req of removedRequests) {
+			expect(parseClientMessage(roundTrip(req)), req.type).toEqual({
+				ok: false,
+				reason: "unknown",
+				type: req.type,
+				id: req.id,
+			});
 		}
 
-		// Legacy bot.chat.spawn is removed.
-		expect(parseClientMessage({ type: "bot.chat.spawn", id: "b-old", botId: "bot_1" }))
-			.toEqual({ ok: false, reason: "unknown", type: "bot.chat.spawn", id: "b-old" });
-
-		// Tolerant reader: unknown future fields on agent.spawn are cleanly stripped.
-		expect(parseClientMessage({ type: "agent.spawn", id: "b-tol", profile: { kind: "bot", botId: "bot_1" }, selfdrive: true, futureOpt: 1 }))
-			.toEqual({ ok: true, message: { type: "agent.spawn", id: "b-tol", profile: { kind: "bot", botId: "bot_1" } } });
-
-		expectParsed(parseClientMessage, [], [
-			{ type: "bot.list" }, // missing id
-			{ type: "bot.sync", id: "x1", botId: "../escape" },
-			{ type: "agent.spawn", id: "x2", profile: { kind: "bot" } }, // missing botId
-			{ type: "agent.spawn", id: "x3", profile: { kind: "bot", botId: "../escape" } },
-			{ type: "agent.spawn", id: "x4", profile: { kind: "bot", botId: "bot_1" }, initialPrompt: { message: "" } },
-			{ type: "agent.spawn", id: "x5", profile: { kind: "bot", botId: "bot_1" }, provider: "anthropic" }, // provider requires model
-			{ type: "agent.spawn", id: "x6", profile: { kind: "bot", botId: "bot_1" }, thinking: "turbo" },
-			{ type: "agent.spawn", id: "x7", profile: { kind: "bot", botId: "bot_1" }, serviceTier: "ultra" },
-			{ type: "agent.spawn", id: "x7b", profile: { kind: "bot", botId: "bot_1" }, language: "" },
-			{ type: "agent.spawn", id: "x7c", profile: { kind: "bot", botId: "bot_1" }, language: "reset" },
-			{ type: "agent.spawn", id: "x7d", profile: { kind: "bot", botId: "bot_1" }, language: "DEFAULT" },
-			{ type: "agent.spawn", id: "x7e", profile: { kind: "bot", botId: "bot_1" }, language: "English\n" },
-			{ type: "agent.spawn", id: "x7f", profile: { kind: "bot", botId: "bot_1" }, language: "x".repeat(41) },
-			{ type: "agent.spawn", id: "x8", profile: { kind: "bot", botId: "bot_1" }, initialPrompt: { message: "hi", images: Array.from({ length: LIMITS.maxAgentImages + 1 }, () => sampleImg) } },
-			{ type: "bot.run.trigger", id: "x9", botId: "bot_1", triggerKind: "chat" },
-			{ type: "bot.run.trigger", id: "x10", botId: "bot_1", triggerKind: "webhook" },
-			{ type: "bot.run.trigger", id: "x11", botId: "bot_1", triggerKind: "chatroom" },
-			{ type: "bot.run.trigger", id: "x12", botId: "bot_1", prompt: "   \n\t " },
-			{ type: "bot.webhook.run_again", id: "x12b", botId: "bot_1", needId: "need_1" },
-			{ type: "bot.webhook.run_again", id: "x12c", botId: "bot_1", needId: "need_1", deliveryId: "../ack" },
-			{ type: "bot.run.stop", id: "x13", botId: "bot_1" },
-			{ type: "bot.run.stop", id: "x14", botId: "bot_1", runId: "../escape" },
-			{ type: "bot.runs.list", id: "x15", botId: "bot_1", limit: 0 },
-			{ type: "bot.runs.list", id: "x16", botId: "bot_1", limit: LIMITS.maxBotPageLimit + 1 },
-			{ type: "bot.needs.list", id: "x17", status: "closed" },
-			{ type: "bot.needs.resolve", id: "x18", botId: "bot_1", needId: "need_1", status: "open" },
-			{ type: "bot.needs.resolve", id: "x19", botId: "bot_1", status: "resolved" },
-			{ type: "bot.memory.read", id: "x20" },
-			{ type: "bot.memory.write", id: "x21", botId: "bot_1" }, // must provide soulMd or memoryMd
-			{ type: "bot.memory.write", id: "x22", botId: "bot_1", memoryMd: "x".repeat(LIMITS.maxBotMemoryBytes + 1) },
-			{ type: "bot.memory.undo", id: "x23", botId: "../bad" },
-		]);
-
-		// Verify typed Results shapes and memory guards + reply parsing.
+		// Legacy node bot.* events parse as unknown (never fatal).
 		const bot = makeBot();
 		const run = makeRun();
-		const need = makeNeed({ status: "resolved", resolution: "Done", resolvedAt: LATER_MS });
-		const botAgent = makeAgent({ kind: "bot", botId: bot.id, botPermissionMode: bot.permissionMode });
-		const spawnRes: AgentSpawnResult = { agent: botAgent, clientNonce: "nonce-bot-chat-1", attached: true, promptAccepted: true };
+		const need = makeNeed();
+		for (const ev of [
+			{ type: "bot.updated", bot },
+			{ type: "bot.run.updated", run },
+			{ type: "bot.need.updated", need },
+			{ type: "bot.webhook.received", botId: bot.id },
+		]) {
+			expect(parseNodeMessage(roundTrip(ev)), ev.type).toEqual({ ok: false, reason: "unknown", type: ev.type });
+		}
+
+		// Legacy server-to-node bot_sync and bot_webhook frames parse as unknown (ignored cleanly).
+		expect(parseServerToNode({ type: "bot_sync", botId: "bot_1", revision: 2 }))
+			.toEqual({ ok: false, reason: "unknown", type: "bot_sync" });
+		expect(parseServerToNode({ type: "bot_webhook", delivery: makeDelivery() }))
+			.toEqual({ ok: false, reason: "unknown", type: "bot_webhook" });
+
+		// Bot memory DTO guards remain intact for HTTP/UI callers.
 		const memSnap: BotMemorySnapshot = { soulMd: "# Soul", memoryMd: "# Memory", hasUndo: true };
 		const memUndo: BotMemoryUndoResult = { memoryMd: "# Prior Memory", hasUndo: false };
-
-		const typedResults: {
-			"bot.list": Results["bot.list"];
-			"bot.sync": Results["bot.sync"];
-			"agent.spawn": Results["agent.spawn"];
-			"bot.run.trigger": Results["bot.run.trigger"];
-			"bot.run.stop": Results["bot.run.stop"];
-			"bot.runs.list": Results["bot.runs.list"];
-			"bot.needs.list": Results["bot.needs.list"];
-			"bot.needs.resolve": Results["bot.needs.resolve"];
-			"bot.memory.read": Results["bot.memory.read"];
-			"bot.memory.write": Results["bot.memory.write"];
-			"bot.memory.undo": Results["bot.memory.undo"];
-		} = {
-			"bot.list": { bots: [bot] },
-			"bot.sync": { synced: 3 },
-			"agent.spawn": spawnRes,
-			"bot.run.trigger": { run },
-			"bot.run.stop": { ok: true },
-			"bot.runs.list": { runs: [run] },
-			"bot.needs.list": { needs: [need] },
-			"bot.needs.resolve": { need },
-			"bot.memory.read": memSnap,
-			"bot.memory.write": memSnap,
-			"bot.memory.undo": memUndo,
-		};
-
-		for (const [k, result] of Object.entries(typedResults)) {
-			expect(parseNodeMessage(roundTrip({ type: "reply", id: `res-${k}`, result })).ok, k).toBe(true);
-		}
 		expectPred(isBotMemorySnapshot, [roundTrip(memSnap), { soulMd: "", memoryMd: "", hasUndo: false }], [
 			null, { soulMd: "# S", hasUndo: true }, { soulMd: "# S", memoryMd: "# M", hasUndo: "yes" },
 			{ soulMd: "x".repeat(LIMITS.maxBotMemoryBytes + 1), memoryMd: "", hasUndo: false },
@@ -711,67 +562,7 @@ describe("Pika Bots additive wire contract (docs/specs/BOTS.md)", () => {
 		]);
 	});
 
-	it("validates additive bot.updated, bot.run.updated, and bot.need.updated Node events with N/N-1 tolerance", () => {
-		const bot = makeBot();
-		const run = makeRun();
-		const need = makeNeed();
-		const events: NodeEvent[] = [
-			{ type: "bot.updated", bot },
-			{ type: "bot.run.updated", run },
-			{ type: "bot.need.updated", need },
-		];
-
-		for (const ev of events) {
-			expect(parseNodeMessage(roundTrip(ev))).toEqual({ ok: true, message: ev });
-		}
-
-		// Tolerant reader: unknown future fields on event envelope are stripped; unknown inner fields are accepted & preserved.
-		const tolBot = parseNodeMessage(roundTrip({ type: "bot.updated", futureOuter: 1, bot: { ...bot, futureInner: "v2" } }));
-		expect(tolBot).toEqual({ ok: true, message: { type: "bot.updated", bot: { ...bot, futureInner: "v2" } } });
-		const tolRun = parseNodeMessage(roundTrip({ type: "bot.run.updated", futureOuter: 1, run: { ...run, futureInner: "v2" } }));
-		expect(tolRun).toEqual({ ok: true, message: { type: "bot.run.updated", run: { ...run, futureInner: "v2" } } });
-		const tolNeed = parseNodeMessage(roundTrip({ type: "bot.need.updated", futureOuter: 1, need: { ...need, futureInner: "v2" } }));
-		expect(tolNeed).toEqual({ ok: true, message: { type: "bot.need.updated", need: { ...need, futureInner: "v2" } } });
-
-		expectParsed(parseNodeMessage, [], [
-			{ type: "bot.updated" },
-			{ type: "bot.updated", bot: { ...bot, slug: "INVALID SLUG" } },
-			{ type: "bot.run.updated", run: { ...run, status: "bogus" } },
-			{ type: "bot.need.updated", need: { ...need, kind: "bogus" } },
-			withGetter({ type: "bot.updated" }, "bot"),
-			withGetter({ type: "bot.run.updated" }, "run"),
-			withGetter({ type: "bot.need.updated" }, "need"),
-		]);
-
-		// N / N-1 compatibility: an older daemon lacking `"bot"` answers `"unsupported"` cleanly by id.
-		const unsupportedReply = { type: "reply", id: "bot-old-1", error: { code: "unsupported", message: "unknown request bot.list" } };
-		expect(parseNodeMessage(roundTrip(unsupportedReply))).toEqual({ ok: true, message: unsupportedReply });
-
-		// Unknown future bot notification type parses cleanly as `reason: "unknown"` (never fatal).
-		expect(parseNodeMessage({ type: "bot.webhook.received", botId: bot.id }))
-			.toEqual({ ok: false, reason: "unknown", type: "bot.webhook.received" });
-	});
-
-	it("validates additive AgentInfo.botTriggerKind strictly for kind: 'bot' and exports canonical leaf guards", () => {
-		for (const triggerKind of BOT_TRIGGER_KINDS) {
-			const botAgent = makeAgent({
-				kind: "bot",
-				botId: "bot_1",
-				botPermissionMode: "propose-only",
-				botTriggerKind: triggerKind,
-			});
-			expect(isAgentInfo(roundTrip(botAgent)), triggerKind).toBe(true);
-			expect(parseNodeMessage(roundTrip({ type: "agent.created", agent: botAgent })).ok, triggerKind).toBe(true);
-		}
-		// Omitted botTriggerKind remains valid for N-1 daemons
-		expect(isAgentInfo(roundTrip(makeAgent({ kind: "bot", botId: "bot_1", botPermissionMode: "read-only" })))).toBe(true);
-
-		// Forbidden on non-bot kinds and invalid values rejected
-		expect(isAgentInfo(makeAgent({ kind: "agent", botTriggerKind: "chat" } as never))).toBe(false);
-		expect(isAgentInfo(makeAgent({ kind: "conversation", botTriggerKind: "chat" } as never))).toBe(false);
-		expect(isAgentInfo(makeAgent({ botTriggerKind: "chat" } as never))).toBe(false);
-		expect(isAgentInfo(makeAgent({ kind: "bot", botId: "bot_1", botTriggerKind: "bogus" } as never))).toBe(false);
-
+	it("exports canonical leaf guards used by Bot HTTP DTOs and node sanitization", () => {
 		// Canonical leaf validators used by pika-node sanitization
 		expect(isAgentModelId("anthropic/claude-sonnet-4-5")).toBe(true);
 		expect(isAgentModelId("claude-sonnet-4-5")).toBe(true);

@@ -946,7 +946,7 @@ export function DesignPlayground() {
 						role: "admin",
 						buildNumber: 2,
 						activeRuns: 0,
-						capabilities: ["terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "webhook-run-again"],
+						capabilities: ["terminal", "files", "agent", "browser", "desktop", "rtc"],
 					},
 				} as unknown as NodeView["link"],
 				terminals: [],
@@ -1067,27 +1067,6 @@ export function DesignPlayground() {
 			const remaining = Object.keys(next);
 			setSelectedBotId((cur) => (cur === botId ? remaining[0] : cur));
 			return next;
-		});
-	}, []);
-
-	const handleDemoMoveBot = useCallback(async (botId: string, hostNodeId: string | null) => {
-		setBotDetails((prev) => {
-			const cur = prev[botId];
-			if (!cur) return prev;
-			return {
-				...prev,
-				[botId]: {
-					...cur,
-					bot: {
-						...cur.bot,
-						previousHostNodeId: cur.bot.hostNodeId ?? null,
-						hostNodeId,
-						hostGeneration: cur.bot.hostGeneration + 1,
-						hostMovedAt: Date.now(),
-						updatedAt: Date.now(),
-					},
-				},
-			};
 		});
 	}, []);
 
@@ -1591,7 +1570,6 @@ export function DesignPlayground() {
 								onCreateBot={handleDemoCreateBot}
 								onUpdateBot={handleDemoUpdateBot}
 								onDeleteBot={handleDemoDeleteBot}
-								onMoveBot={handleDemoMoveBot}
 								onUndoMemory={handleDemoUndoMemory}
 								onCreateAutomation={handleDemoCreateAutomation}
 								onUpdateAutomation={handleDemoUpdateAutomation}

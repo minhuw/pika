@@ -7,16 +7,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pika_backend::auth::{WorkerConfig, authenticate_node_pkn};
+use pika_backend::handlers::{HandlerContext, HttpRequest, handle_http_request_with_ctx};
+use pika_backend::platform::IsolateCaps;
 use pika_backend::bots::{
-    AckDeliveryRequest, CreateAutomationRequest, CreateBotRequest, CreateWebhookRequest,
-    MoveBotRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
+    CreateAutomationRequest, CreateBotRequest, CreateWebhookRequest, MoveBotRequest,
     PatchBotRequest, ResolveNeedRequest, WebhookContext, WebhookIngestInput,
-    ack_bot_delivery_from_node, claim_due_schedule_slot, create_bot, create_bot_automation,
-    create_bot_need_from_node, create_bot_run_from_node, create_bot_webhook, delete_bot,
-    dispatch_schedule_claim, get_bot_detail, get_bot_pause_status, get_node_bots_bundle,
-    grant_bot_project_access, ingest_signed_webhook, list_bot_needs, list_bot_projects, list_bots,
-    move_bot, patch_bot, resolve_bot_need, resume_bot, revoke_bot_project_access,
-    settle_schedule_claim, stop_bot, undo_bot_memory, update_bot_memory_from_node,
+    claim_due_schedule_slot, create_bot, create_bot_automation, create_bot_webhook, delete_bot,
+    dispatch_schedule_claim, get_bot_detail, get_bot_pause_status, grant_bot_project_access,
+    ingest_signed_webhook, list_bot_needs, list_bot_projects, list_bots, move_bot, patch_bot,
+    resolve_bot_need, resume_bot, revoke_bot_project_access, settle_schedule_claim, stop_bot,
+    undo_bot_memory,
 };
 use pika_backend::maintenance::plan_alarm_jobs;
 use pika_backend::memory::{
@@ -36,7 +36,7 @@ use pika_backend::split_rpc::{
     CloudConvCreateRpcResp, CloudConvLatchRpcReq, CloudConvMetaRpcReq, CloudConvPatchRpcReq,
     CloudConvPauseCutoffAckRpcReq, CloudConvPolicyDecisionRpcReq, CloudConvReleaseRpcReq,
     CloudConvSealRpcReq, CloudConvWaitAction, CloudConvWaitSettleRpcReq, CloudConvWaitsRpcReq,
-    CloudLatchSource, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch,
+    CloudLatchSource, CloudMemoryCreateRpcReq, CloudMemoryReadRpcReq, CloudToolsPatch, NoObjects,
     PolicyTargetInput, do_cloud_conv_activate, do_cloud_conv_approval_projection,
     do_cloud_conv_approval_snapshot, do_cloud_conv_begin_release, do_cloud_conv_begin_seal,
     do_cloud_conv_bot_budget_check, do_cloud_conv_bot_budget_record,
@@ -61,10 +61,14 @@ use pika_core::catalog::{
     CloudDataAccessMode, CloudLifecycleState, CloudOwnerKind, CloudSealManifest, CloudTrustClass,
     DispatchScheduleClaimOutcome, WaitState, WaitWinner, init_schema,
 };
+use pika_core::mem_cap::IsolateRole;
 use pika_core::memory_search::MemoryScope;
 use pika_core::policy::{DocumentWriteMode, PolicyEffect, TriggerKind};
+use pika_core::pricing::PriceTable;
 use pika_core::rusqlite_meta::RusqliteMeta;
-use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
+use pika_core::traits::{
+    Clock, IdGen, Meta, MetaReadExt, ZstdCodec, ZstdStreamDecoder, ZstdStreamEncoder,
+};
 use pika_core::util::{hmac_sha256, local_project_key};
 use serde_json::{Value, json};
 
@@ -185,8 +189,7 @@ fn new_meta() -> RusqliteMeta {
 fn test_worker_cfg() -> WorkerConfig {
     WorkerConfig {
         vault_key: Some("test-vault-secret-32-bytes-0123456789".to_owned()),
-        cloud_conv_enabled: true,
-        cloud_conv_accept_new: true,
+        cloud_conv_bound: true,
         nodes_enabled: true,
         ..WorkerConfig::default()
     }
@@ -396,47 +399,7 @@ fn bot_crud_reserved_slugs_soul_cap_projects_mn_and_v1_retirement() {
     assert!(slugs.iter().any(|s| s["slug"] == "gardener" && s["status"] == "tombstone"));
     assert!(slugs.iter().any(|s| s["slug"] == "gardener-v2" && s["status"] == "active"));
 
-    // Legacy v1 sync & retired endpoints fail cleanly without touching dropped tables.
-    let bundle = get_node_bots_bundle(&meta, &clock, "node-legacy").unwrap();
-    assert!(bundle.bots.is_empty());
-    assert_eq!(
-        ack_bot_delivery_from_node(&meta, &clock, "n1", "d1", AckDeliveryRequest::default())
-            .unwrap_err()
-            .code,
-        "bot_v1_retired"
-    );
-    assert_eq!(
-        update_bot_memory_from_node(&meta, &clock, "n1", &bot_id, NodeBotMemoryRequest::default())
-            .unwrap_err()
-            .code,
-        "bot_v1_retired"
-    );
-    assert_eq!(
-        create_bot_run_from_node(
-            &meta,
-            &clock,
-            &ids,
-            "n1",
-            &bot_id,
-            NodeCreateRunRequest::default()
-        )
-        .unwrap_err()
-        .code,
-        "bot_v1_retired"
-    );
-    assert_eq!(
-        create_bot_need_from_node(
-            &meta,
-            &clock,
-            &ids,
-            "n1",
-            &bot_id,
-            NodeCreateNeedRequest::default()
-        )
-        .unwrap_err()
-        .code,
-        "bot_v1_retired"
-    );
+    // Legacy v1 retired owner endpoints fail cleanly without touching dropped tables.
     assert_eq!(
         move_bot(&meta, &clock, &transport, &bot_id, MoveBotRequest { host_node_id: None })
             .unwrap_err()
@@ -3801,4 +3764,157 @@ fn astra63_p1_release_requires_bot_automated_before_freeze_and_at_commit() {
             .unwrap();
         assert_eq!(row.lifecycle_state, CloudLifecycleState::Active);
     }
+}
+
+struct NoopZstd;
+impl ZstdCodec for NoopZstd {
+    fn compress(&self, input: &[u8], _level: i32) -> anyhow::Result<Vec<u8>> {
+        Ok(input.to_vec())
+    }
+    fn decompress(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        Ok(input.to_vec())
+    }
+    fn new_stream_encoder(&self, _level: i32) -> anyhow::Result<Box<dyn ZstdStreamEncoder>> {
+        anyhow::bail!("unused")
+    }
+    fn new_stream_decoder(&self) -> anyhow::Result<Box<dyn ZstdStreamDecoder>> {
+        anyhow::bail!("unused")
+    }
+}
+
+#[tokio::test]
+async fn astra63_p1_7_node_bot_sync_returns_non_pruning_410_bot_v1_retired() {
+    let meta = new_meta();
+    let clock = TestClock::new(960_000);
+    let ids = SeqIds::new();
+    let cfg = test_worker_cfg();
+    let engine_cfg = EngineConfig::edge_default();
+    let caps = IsolateCaps::for_role(IsolateRole::PikaDo);
+    let prices = PriceTable::default();
+    let transport = RecordingTransport::default();
+
+    let node = http_node_create(&meta, &clock, &ids, "legacy-v010-node", None).unwrap();
+    let node_token = node["token"].as_str().unwrap().to_owned();
+    let auth_header = format!("Bearer {node_token}");
+
+    // `GET /api/node/sync/bots` MUST return `410 bot_v1_retired` with `Cache-Control: no-store`
+    // (NEVER a `200` empty bundle, which would trigger `pruneMissing: true` in `v0.10.0` nodes
+    // and delete local Bot SQLite rows + `SOUL.md` / `MEMORY.md` on disk!).
+    let get_req = HttpRequest {
+        method: "GET".to_owned(),
+        rel_path: "/api/node/sync/bots".to_owned(),
+        query: String::new(),
+        headers: vec![("authorization".to_owned(), auth_header.clone())],
+        body: Vec::new(),
+        url_scheme: "https".to_owned(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (get_resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &get_req,
+    )
+    .await;
+    assert_eq!(get_resp.status, 410);
+    assert_ne!(get_resp.status, 200);
+    let get_json: Value = serde_json::from_slice(&get_resp.body).unwrap();
+    assert_eq!(get_json["error"], "bot_v1_retired");
+    assert!(get_json.get("bots").is_none());
+    assert!(
+        get_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store")),
+        "expected Cache-Control: no-store on 410 response: {:?}",
+        get_resp.headers
+    );
+
+    // Non-GET on `/api/node/sync/bots` preserves `405 method_not_allowed` + `Allow: GET`.
+    let post_root_req = HttpRequest {
+        method: "POST".to_owned(),
+        rel_path: "/api/node/sync/bots".to_owned(),
+        query: String::new(),
+        headers: vec![("authorization".to_owned(), auth_header.clone())],
+        body: Vec::new(),
+        url_scheme: "https".to_owned(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (post_root_resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &post_root_req,
+    )
+    .await;
+    assert_eq!(post_root_resp.status, 405);
+    assert!(
+        post_root_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("allow") && v == "GET")
+    );
+
+    // Subpaths also return `410 bot_v1_retired` with `Cache-Control: no-store`.
+    let sub_req = HttpRequest {
+        method: "POST".to_owned(),
+        rel_path: "/api/node/sync/bots/bot_1/memory".to_owned(),
+        query: String::new(),
+        headers: vec![
+            ("authorization".to_owned(), auth_header),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ],
+        body: br#"{"memoryMd":"x"}"#.to_vec(),
+        url_scheme: "https".to_owned(),
+        explicit_user_mount: false,
+        peer_ip: None,
+    };
+    let (sub_resp, _) = handle_http_request_with_ctx(
+        &cfg,
+        &engine_cfg,
+        &meta,
+        &NoObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        &transport,
+        None,
+        &HandlerContext::default(),
+        "default",
+        &sub_req,
+    )
+    .await;
+    assert_eq!(sub_resp.status, 410);
+    let sub_json: Value = serde_json::from_slice(&sub_resp.body).unwrap();
+    assert_eq!(sub_json["error"], "bot_v1_retired");
+    assert!(
+        sub_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store"))
+    );
 }

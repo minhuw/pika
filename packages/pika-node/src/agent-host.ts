@@ -5,10 +5,10 @@
  * - Disables `process.chdir` (`process.chdir.disabled === true`)
  * - Receives ONLY non-secret `AgentHostConfig` over Node IPC (ZERO `pkn_` tokens or direct server HTTP/WS!)
  * - Instantiates ONE typed `AgentHostContext` per worker and binds all modules statically via
- *   `createRuntimeExtensions` / `createBotExtensions` (zero `Symbol.for`
+ *   `createRuntimeExtensions` (zero `Symbol.for`
  *   process globals, zero `DefaultResourceLoader` dynamic `additionalExtensionPaths`, `pika` strictly last)
  * - Delegates `/api/node/agent/*` HTTP, JSONL/Herder ingest, multiplexed Relay RPCs, dream preemption,
- *   `fff` IPC, structured UI, bot bridges, and human leases strictly through typed daemon IPC
+ *   `fff` IPC, structured UI, and human leases strictly through typed daemon IPC
  * - Coalesces delta-only `message_update` & `bash_execution_update` events at `33 ms` and flushes synchronously
  *   before lifecycle barriers (`message_end`, `entry_appended`, `turn_end`, `extension_ui_request`, `host_exit`)
  * - Cleanly hibernates after `15 min` idle via `await runtime.dispose()`, keeping `kind: "service"` alive
@@ -46,11 +46,6 @@ import {
 	createAgentHostContext,
 	type AgentHostConfig,
 	type AgentHostContext,
-	type BotReportNeedInput,
-	type BotReportNeedResult,
-	type BotSessionMetadata,
-	type BotUpdateMemoryInput,
-	type BotUpdateMemoryResult,
 	type DaemonAgentHttpRequest,
 	type DaemonAgentHttpResponse,
 	type DaemonIngestStatus,
@@ -60,12 +55,8 @@ import {
 	type SessionModesStore,
 } from "@pika/agent-modules/host-context";
 import {
-	createBotExtensions,
 	createRuntimeExtensions,
-	resolveBotManifest,
 	resolveRuntimeManifest,
-	type BotManifestPermissionMode,
-	type BotManifestTools,
 } from "@pika/agent-modules/manifest";
 import {
 	isServiceTier,
@@ -88,7 +79,6 @@ import {
 	type AskUserOption,
 	type AskUserPayload,
 	type AskUserQuestion,
-	type BotToolsConfig,
 	type DiffReviewPayload,
 	type ErrorCode,
 	type FindingsPickerPayload,
@@ -170,8 +160,6 @@ export interface WorkerInitMessage {
 	agentDir: string;
 	sessionDir: string;
 	sessionKind?: AgentKind;
-	botMetadata?: BotSessionMetadata;
-	botTools?: BotToolsConfig;
 	/** RFC-015 Cloud controller binding (Bot-controlled core `kind: "agent"`). */
 	cloudControl?: CloudAgentSessionBinding;
 	/** Maximum completed turns before aborting an automated bot run. */
@@ -218,8 +206,6 @@ export type ParentToWorkerMessage =
 	| { type: "relay.close"; handleId: string; code?: number; reason?: string }
 	| { type: "relay.http_reply"; callId: string; response: DaemonAgentHttpResponse }
 	| { type: "dream.preempt"; cwd: string }
-	| { type: "bot.report_need_reply"; callId: string; result: BotReportNeedResult }
-	| { type: "bot.update_memory_reply"; callId: string; result: BotUpdateMemoryResult }
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
 	| { type: "lease.desktop"; lease: unknown }
 	| { type: "models.refresh" }
@@ -271,8 +257,6 @@ export type WorkerToParentMessage =
 	| { type: "relay.disconnect"; handleId: string }
 	| { type: "relay.http"; callId: string; options: Record<string, unknown> }
 	| { type: "dream.activity"; cwd: string }
-	| { type: "bot.report_need"; callId: string; botId: string; runId?: string; input: BotReportNeedInput }
-	| { type: "bot.update_memory"; callId: string; botId: string; runId?: string; input: BotUpdateMemoryInput }
 	| { type: "stats.reply"; reqId: string; rssBytes: number; heapUsedBytes: number; rawSdkDeltas: number; coalescedWsFrames: number; activeOneShotProcesses: number; activeServiceProcesses: number; activeDescendants?: number }
 	| { type: "context_details.reply"; reqId: string; ok: boolean; result?: AgentContextDetailsResult; code?: string; message?: string }
 	| { type: "hibernating" }
@@ -665,34 +649,6 @@ export function resolveAgentModulePaths(enabledOptional: readonly string[] = [])
 	return resolveManifestPaths(resolveRuntimeManifest(enabledOptional), "AGENT_RUNTIME_MODULES");
 }
 
-export const MAGPIE_WEB_SEARCH_PREFIX = "mcp__magpie_web_search__";
-export const MAGPIE_WEB_SEARCH_TOOLS = new Set<string>([
-	"mcp__magpie_web_search__web_search",
-	"mcp__magpie_web_search__web_fetch",
-]);
-
-const MCP_RESOURCE_TOOL_NAMES = new Set<string>([
-	"list_mcp_resources",
-	"list_mcp_resource_templates",
-	"read_mcp_resource",
-]);
-
-/**
- * Resolves the `packages/agent-modules/` paths for a Bot session (`kind: "bot"`),
- * enforcing `./pika/index.ts` strictly last and permission-mode profile selection.
- */
-export function resolveBotModulePaths(options: {
-	permissionMode?: BotManifestPermissionMode;
-	tools?: BotManifestTools;
-} = {}): {
-	modulesDir: string;
-	extensionPaths: string[];
-	skillPaths: string[];
-	promptPaths: string[];
-} {
-	return resolveManifestPaths(resolveBotManifest(options), "AGENT_BOT_MODULES");
-}
-
 /**
  * Builds the static formatting guidance injected into `systemPromptOptions.sections.formatting`
  * (pinned for the lifetime of the session so prompt prefix caches hold).
@@ -1046,111 +1002,6 @@ export function createAskUserExtension(host: AgentHostContext): ExtensionFactory
 			},
 		});
 	};
-}
-
-/** Shared defense-in-depth active-tool allowlist + `tool_call` barrier for restricted Bot profiles. */
-export function createToolGuardExtension(options: {
-	syncActiveTools: (pi: ExtensionAPI) => void;
-	isAllowed: (toolName: string) => boolean;
-	stripMcpSection: boolean;
-	blockedReason: (toolName: string) => string;
-}): ExtensionFactory {
-	return (pi) => {
-		pi.on("before_agent_start", (event) => {
-			options.syncActiveTools(pi);
-			if (options.stripMcpSection && event.systemPromptOptions?.sections) {
-				delete event.systemPromptOptions.sections.mcp_servers;
-			}
-		});
-		pi.on("turn_start", () => {
-			options.syncActiveTools(pi);
-		});
-		pi.on("mcp_servers_change", () => {
-			options.syncActiveTools(pi);
-		});
-		pi.on("tool_call", (event) => {
-			if (!options.isAllowed(event.toolName)) {
-				return {
-					block: true,
-					reason: options.blockedReason(event.toolName),
-				};
-			}
-			return undefined;
-		});
-	};
-}
-
-/**
- * Effective Bot tool capabilities resolved for a given `permissionMode` and `bot.tools`:
- * - `mcp` / `web`: opt-in (`=== true`) in `read-only` mode, enabled unless explicitly `false` in `propose-only`/`full-access`.
- * - `memory`: enabled unless explicitly `false` (explicit `memory_upkeep` runs always allow `bot_update_memory`).
- */
-export interface BotEffectiveTools {
-	browser: boolean;
-	desktop: boolean;
-	mcp: boolean;
-	memory: boolean;
-	web: boolean;
-}
-
-export function resolveBotEffectiveTools(
-	permissionMode: BotManifestPermissionMode = "propose-only",
-	tools?: BotToolsConfig,
-): BotEffectiveTools {
-	return {
-		browser: tools?.browser === true,
-		desktop: permissionMode !== "read-only" && tools?.desktop === true,
-		mcp: permissionMode === "read-only" ? tools?.mcp === true : tools?.mcp !== false,
-		memory: tools?.memory !== false,
-		web: permissionMode === "read-only" ? tools?.web === true : tools?.web !== false,
-	};
-}
-
-/** Whether `toolName` is permitted by `effective` Bot tool capabilities. */
-export function isBotToolAllowedByConfig(
-	toolName: string,
-	effective: BotEffectiveTools,
-	isMemoryUpkeep = false,
-): boolean {
-	if (isMemoryUpkeep) {
-		return toolName === "bot_update_memory";
-	}
-	if (toolName === "bot_update_memory") {
-		return effective.memory;
-	}
-	if (toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) {
-		return effective.web && MAGPIE_WEB_SEARCH_TOOLS.has(toolName);
-	}
-	if (
-		(toolName.startsWith("mcp__") && !toolName.startsWith(MAGPIE_WEB_SEARCH_PREFIX)) ||
-		toolName === "tool_search" ||
-		toolName === "codemode" ||
-		MCP_RESOURCE_TOOL_NAMES.has(toolName)
-	) {
-		return effective.mcp;
-	}
-	return true;
-}
-
-/**
- * Extension factory enforcing `bot.tools` (`mcp`, `web`, `memory`) across ALL permission modes:
- * filters disallowed active tools after async MCP discovery (`before_agent_start`, `turn_start`,
- * `mcp_servers_change`), strips `sections.mcp_servers` when MCP is disabled, and blocks disallowed
- * `tool_call` invocations as defense-in-depth.
- */
-export function createBotToolGuardExtension(effective: BotEffectiveTools, isMemoryUpkeep = false): ExtensionFactory {
-	return createToolGuardExtension({
-		syncActiveTools: (pi) => {
-			const current = pi.getActiveTools();
-			const filtered = current.filter((name) => isBotToolAllowedByConfig(name, effective, isMemoryUpkeep));
-			if (filtered.length !== current.length) {
-				pi.setActiveTools(filtered);
-			}
-		},
-		isAllowed: (toolName) => isBotToolAllowedByConfig(toolName, effective, isMemoryUpkeep),
-		stripMcpSection: !effective.mcp,
-		blockedReason: (toolName) => `Tool "${toolName}" is disabled by this Bot's tools configuration.`,
-	});
 }
 
 export interface InitialModelLookupRuntime {
@@ -1923,8 +1774,6 @@ async function runWorkerMain(): Promise<void> {
 	const pendingAgentHttp = new Map<string, { resolve: (v: DaemonAgentHttpResponse) => void; timer?: NodeJS.Timeout }>();
 	const pendingIngestStatus = new Map<string, { resolve: (v: DaemonIngestStatus) => void; timer?: NodeJS.Timeout }>();
 	const pendingRelayHttp = new Map<string, { path?: string; resolve: (v: DaemonAgentHttpResponse) => void; timer?: NodeJS.Timeout }>();
-	const pendingBotNeed = new Map<string, { resolve: (v: BotReportNeedResult) => void; timer: NodeJS.Timeout }>();
-	const pendingBotMemory = new Map<string, { resolve: (v: BotUpdateMemoryResult) => void; timer: NodeJS.Timeout }>();
 	const dreamPreemptListeners = new Set<(cwd: string) => void>();
 	const relayHandles = new Map<
 		string,
@@ -1957,9 +1806,6 @@ async function runWorkerMain(): Promise<void> {
 	let cloudControl: CloudAgentSessionBinding | undefined;
 	let maxTurnsState: MaxTurnsGuardState | undefined;
 	let steadyIdleHibernateMs = IDLE_HIBERNATE_MS;
-	let currentBotTools: BotToolsConfig | undefined;
-	let currentBotPermissionMode: BotManifestPermissionMode = "propose-only";
-	let currentBotIsMemoryUpkeep = false;
 	let idleHibernateMs = IDLE_HIBERNATE_MS;
 	let promotedFromPrewarm = true;
 	let idleTimer: NodeJS.Timeout | undefined;
@@ -2037,17 +1883,6 @@ async function runWorkerMain(): Promise<void> {
 
 	const computeActiveDescendants = (): number =>
 		computeTotalActiveDescendants(host, runtime?.session.sessionId);
-
-	const applyBotToolFilter = (session: AgentSession): void => {
-		if (sessionKind !== "bot" || currentBotIsMemoryUpkeep) return;
-		const effective = resolveBotEffectiveTools(currentBotPermissionMode, currentBotTools);
-		if (effective.mcp && effective.web && effective.memory) return;
-		const current = session.getActiveToolNames();
-		const filtered = current.filter((name) => isBotToolAllowedByConfig(name, effective, false));
-		if (filtered.length !== current.length) {
-			session.setActiveToolsByName(filtered);
-		}
-	};
 
 	const emitEvent = (event: AgentEventPayload, leafId?: string | null) => {
 		sendToParent({
@@ -2177,17 +2012,6 @@ async function runWorkerMain(): Promise<void> {
 			entry.resolve({ enabled: false, state: "disabled", pendingBytes: 0, trackedStreams: 0 });
 			pendingIngestStatus.delete(callId);
 		}
-		for (const [callId, entry] of pendingBotNeed.entries()) {
-			clearTimeout(entry.timer);
-			entry.resolve({ ok: false, error: "worker hibernating" });
-			pendingBotNeed.delete(callId);
-		}
-		for (const [callId, entry] of pendingBotMemory.entries()) {
-			clearTimeout(entry.timer);
-			entry.resolve({ ok: false, error: "worker hibernating" });
-			pendingBotMemory.delete(callId);
-		}
-		host.botBridge = undefined;
 		telemetryBroadcaster?.cancel();
 		flushSessionEntries();
 		coalescer?.flush();
@@ -2358,72 +2182,14 @@ async function runWorkerMain(): Promise<void> {
 		);
 
 		// 1. Direct typed AgentHostContext (zero `Symbol.for` process globals, zero `pkn_` credentials)
+		const isBotControlled = Boolean(cloudControl?.botId || cloudControl?.controllerActor?.startsWith("actor:bot:"));
 		const nextHostConfig: HostConfigPayload = {
 			...init.hostConfig,
 			agentDir: init.hostConfig.agentDir ?? init.agentDir,
 			sessionKind,
-			...(sessionKind === "bot"
-				? {
-						botId: init.botMetadata?.botId ?? init.hostConfig.botId,
-						botPermissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode,
-						optionalModules: undefined,
-					}
-				: {}),
+			...(isBotControlled ? { optionalModules: undefined } : {}),
 		};
 		host = createAgentHostContext({ config: nextHostConfig });
-
-		// 1b. Native Bot Host Bridge over Node IPC
-		currentBotPermissionMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
-		currentBotIsMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
-		currentBotTools = init.botTools ?? init.botMetadata?.tools;
-		if (sessionKind === "bot" && init.botMetadata) {
-			const mergedTools = init.botMetadata.tools ?? init.botTools;
-			const botMeta: BotSessionMetadata = {
-				...init.botMetadata,
-				...(mergedTools ? { tools: { ...mergedTools } } : {}),
-			};
-			host.botBridge = {
-				metadata: botMeta,
-				reportNeed: (input: BotReportNeedInput): Promise<BotReportNeedResult> => {
-					const callId = `bneed-${randomBytes(6).toString("hex")}`;
-					return new Promise<BotReportNeedResult>((resolvePromise) => {
-						const timer = setTimeout(() => {
-							pendingBotNeed.delete(callId);
-							resolvePromise({ ok: false, error: "bot_report_need timed out waiting for daemon" });
-						}, 15_000);
-						timer.unref();
-						pendingBotNeed.set(callId, { resolve: resolvePromise, timer });
-						sendToParent({
-							type: "bot.report_need",
-							callId,
-							botId: botMeta.botId,
-							...(botMeta.runId ? { runId: botMeta.runId } : {}),
-							input,
-						});
-					});
-				},
-				updateMemory: (input: BotUpdateMemoryInput): Promise<BotUpdateMemoryResult> => {
-					const callId = `bmem-${randomBytes(6).toString("hex")}`;
-					return new Promise<BotUpdateMemoryResult>((resolvePromise) => {
-						const timer = setTimeout(() => {
-							pendingBotMemory.delete(callId);
-							resolvePromise({ ok: false, error: "bot_update_memory timed out waiting for daemon" });
-						}, 15_000);
-						timer.unref();
-						pendingBotMemory.set(callId, { resolve: resolvePromise, timer });
-						sendToParent({
-							type: "bot.update_memory",
-							callId,
-							botId: botMeta.botId,
-							...(botMeta.runId ? { runId: botMeta.runId } : {}),
-							input,
-						});
-					});
-				},
-			};
-		} else {
-			host.botBridge = undefined;
-		}
 
 		// 2. Live human leases
 		if (init.browserLeases && typeof init.browserLeases === "object") {
@@ -2659,15 +2425,13 @@ async function runWorkerMain(): Promise<void> {
 			refreshOnCreate: false,
 		});
 		const trustStore = new ProjectTrustStore(init.agentDir);
-		const isBot = sessionKind === "bot";
-		const isAutomatedBotRun = isBot && init.botMetadata?.triggerKind !== "chat";
 		const initialProjectTrusted = trustStore.get(init.cwd) === true || !hasTrustRequiringProjectResources(init.cwd);
 		const settingsManager = SettingsManager.create(init.cwd, init.agentDir, {
 			projectTrusted: initialProjectTrusted,
 		});
 		let projectTrustPromise: Promise<void> | undefined;
 		ensureProjectTrust = async (session: AgentSession): Promise<void> => {
-			if (isAutomatedBotRun || cloudControl) return;
+			if (cloudControl) return;
 			const targetCwd = init.cwd;
 			if (!hasTrustRequiringProjectResources(targetCwd)) return;
 			const existingTrust = trustStore.get(targetCwd);
@@ -2711,23 +2475,13 @@ async function runWorkerMain(): Promise<void> {
 			}
 			await projectTrustPromise;
 		};
-		const enabledOptional = resolveEnabledOptionalModules(init.hostConfig.optionalModules);
+		const enabledOptional = isBotControlled ? [] : resolveEnabledOptionalModules(init.hostConfig.optionalModules);
 		const modulePaths = init.skipAgentModules
 			? { skillPaths: [] as string[], promptPaths: [] as string[] }
-			: isBot
-				? resolveBotModulePaths({
-						permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
-						...(init.botTools ? { tools: init.botTools } : {}),
-					})
-				: resolveAgentModulePaths(enabledOptional);
+			: resolveAgentModulePaths(enabledOptional);
 		const moduleExtensions: InlineExtension[] = init.skipAgentModules
 			? []
-			: isBot
-				? createBotExtensions(host, {
-						permissionMode: init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only",
-						...(init.botTools ? { tools: init.botTools } : {}),
-					}).extensions
-				: createRuntimeExtensions(host, enabledOptional).extensions;
+			: createRuntimeExtensions(host, enabledOptional).extensions;
 
 		const review = reviewGuard((request) => new Promise((resolveCall) => {
 			const callId = randomBytes(12).toString("hex");
@@ -2747,15 +2501,13 @@ async function runWorkerMain(): Promise<void> {
 		const extraFactories: ExtensionFactory[] = init.fileReview ? [review.root] : [];
 		if (!init.skipAgentModules) {
 			extraFactories.push(createFormattingPromptExtension({ includeFileLinks: true }));
-			if (!isAutomatedBotRun) {
-				extraFactories.push(createAskUserExtension(host));
-			}
+			extraFactories.push(createAskUserExtension(host));
 		}
 		const maxTurnsLimit =
 			typeof init.maxTurns === "number" && Number.isSafeInteger(init.maxTurns) && init.maxTurns > 0
 				? init.maxTurns
 				: cloudControl?.maxTurns;
-		if ((isBot || cloudControl) && typeof maxTurnsLimit === "number" && maxTurnsLimit > 0) {
+		if (cloudControl && typeof maxTurnsLimit === "number" && maxTurnsLimit > 0) {
 			maxTurnsState = { limit: maxTurnsLimit, completedTurns: 0, tripped: false };
 			extraFactories.push(
 				createBotMaxTurnsGuardExtension(maxTurnsState!, () => {
@@ -2893,49 +2645,12 @@ async function runWorkerMain(): Promise<void> {
 			sessionManager,
 			sessionStartEvent,
 		}) => {
-			let builtinFactories: ExtensionFactory[];
-			if (isBot) {
-				const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
-				const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
-				const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
-				if (isMemoryUpkeep) {
-					builtinFactories = [...extraFactories];
-				} else {
-					builtinFactories = [];
-					if (effectiveBotTools.mcp || effectiveBotTools.web) {
-						builtinFactories.push(
-							createMcpExtension(
-								effectiveBotTools.mcp
-									? {}
-									: {
-											loadConfig: () => ({
-												servers: [],
-												errors: [],
-												autoEnableCodemode: false,
-											}),
-										},
-							),
-						);
-					}
-					if (effectiveBotTools.mcp && botMode !== "read-only") {
-						builtinFactories.push(createCodemodeExtension());
-					}
-					if (effectiveBotTools.mcp) {
-						builtinFactories.push(createToolSearchExtension());
-					}
-					builtinFactories.push(...extraFactories);
-					if (!effectiveBotTools.mcp || !effectiveBotTools.web || !effectiveBotTools.memory) {
-						builtinFactories.push(createBotToolGuardExtension(effectiveBotTools, false));
-					}
-				}
-			} else {
-				builtinFactories = [
-					createMcpExtension(),
-					createCodemodeExtension(),
-					createToolSearchExtension(),
-					...extraFactories,
-				];
-			}
+			const builtinFactories: ExtensionFactory[] = [
+				createMcpExtension(),
+				createCodemodeExtension(),
+				createToolSearchExtension(),
+				...extraFactories,
+			];
 			// Never block worker startup (`ready`) on a UI confirm dialog: `agent.spawn` awaits `ready`
 			// before any client attaches to render approval cards. Apply already-persisted trust here;
 			// undecided projects prompt via `ensureProjectTrust` on the first interactive prompt.
@@ -2969,24 +2684,7 @@ async function runWorkerMain(): Promise<void> {
 				throw new Error(`model_unavailable: ${init.provider ?? "?"}/${init.model ?? "?"} is not registered exactly`);
 			}
 
-			let excludedTools: string[] | undefined;
-			if (isBot || cloudControl) {
-				const botExcluded: string[] = [];
-				if (cloudControl) botExcluded.push("ask_user");
-				if (isBot) {
-					const botMode = init.botMetadata?.permissionMode ?? init.hostConfig.botPermissionMode ?? "propose-only";
-					const isMemoryUpkeep = init.botMetadata?.triggerKind === "memory_upkeep";
-					if (!isMemoryUpkeep) {
-						const effectiveBotTools = resolveBotEffectiveTools(botMode, init.botTools ?? init.botMetadata?.tools);
-						if (!effectiveBotTools.web) botExcluded.push(`${MAGPIE_WEB_SEARCH_PREFIX}*`);
-						if (!effectiveBotTools.memory) botExcluded.push("bot_update_memory");
-						if (!effectiveBotTools.mcp) {
-							botExcluded.push("tool_search", "codemode", ...MCP_RESOURCE_TOOL_NAMES);
-						}
-					}
-				}
-				if (botExcluded.length > 0) excludedTools = botExcluded;
-			}
+			const excludedTools: string[] | undefined = cloudControl ? ["ask_user"] : undefined;
 
 			const created = await createAgentSessionFromServices({
 				services,
@@ -3038,7 +2736,6 @@ async function runWorkerMain(): Promise<void> {
 				},
 			});
 			ensureOrchestrationSubscription();
-			applyBotToolFilter(session);
 			if (cloudControl) {
 				// P0 (Astra 6.3): an empty allowlist on a Cloud-controlled session is deny-all,
 				// never unrestricted. Filter unconditionally through the concrete allowlist.
@@ -3683,22 +3380,6 @@ async function runWorkerMain(): Promise<void> {
 				const pending = pendingRelayHttp.get(msg.callId);
 				if (!pending) return;
 				pending.resolve(msg.response);
-				return;
-			}
-			case "bot.report_need_reply": {
-				const pending = pendingBotNeed.get(msg.callId);
-				if (!pending) return;
-				pendingBotNeed.delete(msg.callId);
-				clearTimeout(pending.timer);
-				pending.resolve(msg.result);
-				return;
-			}
-			case "bot.update_memory_reply": {
-				const pending = pendingBotMemory.get(msg.callId);
-				if (!pending) return;
-				pendingBotMemory.delete(msg.callId);
-				clearTimeout(pending.timer);
-				pending.resolve(msg.result);
 				return;
 			}
 			case "lease.browser": {

@@ -105,8 +105,6 @@ describe("routing frames", () => {
 			{ type: "close", channel: "c1", code: "client_gone" },
 			{ type: "pending_deletes", sessionIds: ["s1"] },
 			{ type: "settings_sync", scope: "magpie", revision: 3 },
-			{ type: "bot_sync", botId: "bot_1", revision: 2 },
-			{ type: "bot_webhook", delivery: { id: "d1", webhookId: "w1", botId: "bot_1", provider: "generic", status: "buffered", receivedAt: now, expiresAt: now + 60_000 } },
 			{ type: "agent.sync.ok", assignments: [{ agentId: "a1", workspaceId: "ws_1" }], rooms: [] },
 			{ type: "agent.upsert.ok", agentId: "a1", workspaceId: null, rooms: [] },
 			{ type: "agent.remove.ok", removed: true },
@@ -123,6 +121,7 @@ describe("routing frames", () => {
 			{ type: "error", code: "catalog_limit_exceeded", message: "too many" },
 		], [
 			{ type: "settings_sync", scope: "magpie", revision: -1 },
+			{ type: "bot_sync", botId: "bot_1", revision: 2 },
 			{ type: "bot_webhook", delivery: { id: "d1" } },
 		]);
 		expectParsed(parseServerToClient, [
@@ -462,8 +461,8 @@ describe("checkouts", () => {
 		const maxListEnvelopeBytes = Math.ceil((LIMITS.maxListBytes + 256 + 16) * 4 / 3) + 256;
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
-			"terminal", "files", "agent", "bots", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "webhook-run-again", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1",
+			"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
+			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -1009,9 +1008,9 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 	const defaultTools: ConversationTools = { ...DEFAULT_CONVERSATION_TOOLS };
 
 	it("validates AgentKind, ConversationTools, StopTaskTarget, and AgentStopTaskResult", () => {
-		expect(AGENT_KINDS).toEqual(["agent", "conversation", "bot"]);
-		const kinds: AgentKind[] = ["agent", "conversation", "bot"];
-		expectPred(isAgentKind, kinds, ["subagent", "workspace", "", null, undefined, 1]);
+		expect(AGENT_KINDS).toEqual(["agent", "conversation"]);
+		const kinds: AgentKind[] = ["agent", "conversation"];
+		expectPred(isAgentKind, kinds, ["bot", "subagent", "workspace", "", null, undefined, 1]);
 
 		expect(DEFAULT_CONVERSATION_TOOLS).toEqual({ browser: false, mcp: false, memory: true, web: false });
 		expectPred(isConversationTools, [
@@ -1066,23 +1065,17 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			{ kind: "coding", cwd: "/work/repo" },
 			{ kind: "conversation" },
 			{ kind: "conversation", tools: { browser: true, mcp: false, memory: true, web: true } },
-			{ kind: "bot", botId: "bot_01JBOT0001" },
 		];
 		expectPred(isAgentSpawnProfile, validProfiles.map(roundTrip), [
 			null, {}, { kind: "coding" }, { kind: "coding", cwd: "relative/dir" },
 			{ kind: "conversation", tools: { memory: true } }, { kind: "conversation", tools: { ...defaultTools, bash: true } },
-			{ kind: "bot" }, { kind: "bot", botId: "../escape" }, { kind: "subagent", cwd: "/work" },
+			{ kind: "bot" }, { kind: "bot", botId: "bot_01JBOT0001" }, { kind: "bot", botId: "../escape" }, { kind: "subagent", cwd: "/work" },
 		]);
 
 		const minimalConvSpawn: Request<"agent.spawn"> = { type: "agent.spawn", id: "cs1", profile: { kind: "conversation" } };
 		const fullConvSpawn: Request<"agent.spawn"> = {
 			type: "agent.spawn", id: "cs2", profile: { kind: "conversation", tools: { browser: true, mcp: false, memory: true, web: true } },
 			name: "Design brainstorming", provider: "anthropic", model: "claude-sonnet-4-5", thinking: "high",
-		};
-		const botSpawn: Request<"agent.spawn"> = {
-			type: "agent.spawn", id: "bs1", profile: { kind: "bot", botId: "bot_01JBOT0001" },
-			initialPrompt: { message: "Check CI", images: [{ type: "image", data: "YWJj", mimeType: "image/png" }] },
-			provider: "anthropic", model: "claude-sonnet-4-5", thinking: "high", serviceTier: "fast", clientNonce: "nonce-bot-1",
 		};
 		const updateTools: Request<"conversation.updateTools"> = {
 			type: "conversation.updateTools", id: "cu1", agentId: "conv1",
@@ -1094,7 +1087,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 			{ type: "agent.command", id: "st3", agentId: "a1", command: { type: "orchestration", action: "stop", target: { kind: "herder_run", runId: "20261204-075225-ab12" } } },
 			{ type: "agent.command", id: "st4", agentId: "a1", command: { type: "orchestration", action: "stop", target: { kind: "council", councilId: "council-1234abcd" } } },
 		];
-		for (const req of [minimalConvSpawn, fullConvSpawn, botSpawn, updateTools, ...stopRequests]) {
+		for (const req of [minimalConvSpawn, fullConvSpawn, updateTools, ...stopRequests]) {
 			expect(parseClientMessage(roundTrip(req))).toEqual({ ok: true, message: req });
 		}
 		// Legacy split RPCs are removed (unknown).
@@ -1115,7 +1108,7 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 				{ provider: "-evil", model: "m" }, { thinking: "turbo" },
 				{ profile: { kind: "conversation", tools: { memory: true } } },
 				{ profile: { kind: "conversation", tools: { ...defaultTools, bash: true } } },
-				{ profile: { kind: "bot", botId: "../escape" } },
+				{ profile: { kind: "bot", botId: "bot_01JBOT0001" } },
 			].map(o => ({ type: "agent.spawn", id: "cs3", profile: { kind: "conversation" }, ...o })),
 			...[
 				{ conversationTools: defaultTools }, { agentId: "bad id", conversationTools: defaultTools },
@@ -1195,7 +1188,8 @@ describe("RFC-008 conversation, stopTask, and AgentInfo domain model", () => {
 
 	it("advertises core/optional capabilities and rejects unknown future RPCs cleanly", () => {
 		expect(CAPABILITIES).toContain("agent");
-		expect(CAPABILITIES).toContain("bots");
+		expect(CAPABILITIES).not.toContain("bots");
+		expect(CAPABILITIES).not.toContain("webhook-run-again");
 		const welcome = parseNodeMessage(makeWelcome({ version: "0.3.0" }));
 		expect(welcome.ok && welcome.message.type === "welcome" && welcome.message.capabilities.includes("agent")).toBe(true);
 		expect(parseClientMessage({ type: "conversation.futureAction", id: "fut-1", agentId: "conv1" }))
@@ -1808,9 +1802,9 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 
 		// Compile-time check for additive `truncated?: boolean` on result shapes.
 		const termList: Results["term.list"] = { terminals: [], truncated: true };
-		const botRuns: Results["bot.runs.list"] = { runs: [], truncated: true };
+		const agentList: Results["agent.list"] = { agents: [], truncated: true };
 		const readDir: Results["fs.readDir"] = { entries: [], truncated: true };
-		expect([termList.truncated, botRuns.truncated, readDir.truncated]).toEqual([true, true, true]);
+		expect([termList.truncated, agentList.truncated, readDir.truncated]).toEqual([true, true, true]);
 	});
 
 	it("keeps real Session.seal outer routing frames below 1 MiB across 760 KiB, 700 KiB, and 2x/6x JSON escaping", async () => {

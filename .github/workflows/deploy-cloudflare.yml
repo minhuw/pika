@@ -28,15 +28,12 @@ name: Deploy Cloudflare Edge
 #                                required when `PIKA_CUSTOM_DOMAIN` is set)
 #   - PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (RFC-005 §3.2)
 #   - PIKA_CLOUD_CONV_INFRA_ENABLED    Optional boolean ('true') provisioning workers/pika-conv +
-#                                      PIKA_CLOUD_JOBS queue + 15-min Cron Trigger while keeping
-#                                      runtime flags false (Stage 1 / bootstrap)
-#   - PIKA_CLOUD_CONV_ENABLED          Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_enabled
-#                                      (also enables TF_VAR_enable_cloud_conv)
-#   - PIKA_CLOUD_CONV_ACCEPT_NEW       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_accept_new
-#   - PIKA_CLOUD_CONV_PAUSE_EXEC       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_pause_exec
-#                                      (also keeps TF_VAR_enable_cloud_conv=true)
-#   - PIKA_CLOUD_CONV_DRAIN_MODE       Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_drain_mode
-#                                      (also keeps TF_VAR_enable_cloud_conv=true)
+#                                      PIKA_CLOUD_JOBS queue + 15-min Cron Trigger & attaching
+#                                      PIKA_CONV Service Binding (automatically enables Cloud
+#                                      Conversations & Cloud Bots per RFC-016 §7.2)
+#   - PIKA_CLOUD_EMERGENCY_DRAIN       Optional boolean ('true') wired to TF_VAR_pika_cloud_emergency_drain
+#                                      (consolidated emergency drain & pause; also keeps
+#                                      TF_VAR_enable_cloud_conv=true)
 #   - PIKA_CLOUD_CONV_INSECURE         Optional boolean ('true') wired to TF_VAR_pika_cloud_conv_insecure
 #   - PIKA_DOCS_ENABLED                Optional boolean ('true') wired to TF_VAR_enable_documents: provisions
 #                                      workers/pika-docs, its R2 bucket, and the PIKA_DOCS bindings
@@ -212,11 +209,8 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
-          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
-          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_emergency_drain: ${{ vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
           TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           TF_VAR_enable_documents: ${{ vars.PIKA_DOCS_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
@@ -296,11 +290,8 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
-          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
-          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_emergency_drain: ${{ vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
           TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           TF_VAR_enable_documents: ${{ vars.PIKA_DOCS_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
@@ -318,11 +309,8 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           CONFIRM_DISABLE_CLOUD_CONV: ${{ inputs.confirm_disable_cloud_conv }}
-          TARGET_ENABLE_CLOUD_CONV: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TARGET_PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
-          TARGET_PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
-          TARGET_PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TARGET_PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TARGET_ENABLE_CLOUD_CONV: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TARGET_PIKA_CLOUD_EMERGENCY_DRAIN: ${{ vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
           TARGET_PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           TARGET_ENABLE_DOCUMENTS: ${{ vars.PIKA_DOCS_ENABLED == 'true' }}
         run: |
@@ -348,10 +336,9 @@ jobs:
             disabling+=("enable_documents (PIKA_DOCS_ENABLED; this deletes the documents bucket)")
           fi
           for pair in \
-            "PIKA_CLOUD_CONV_ENABLED:TARGET_PIKA_CLOUD_CONV_ENABLED" \
-            "PIKA_CLOUD_CONV_ACCEPT_NEW:TARGET_PIKA_CLOUD_CONV_ACCEPT_NEW" \
-            "PIKA_CLOUD_CONV_PAUSE_EXEC:TARGET_PIKA_CLOUD_CONV_PAUSE_EXEC" \
-            "PIKA_CLOUD_CONV_DRAIN_MODE:TARGET_PIKA_CLOUD_CONV_DRAIN_MODE" \
+            "PIKA_CLOUD_EMERGENCY_DRAIN:TARGET_PIKA_CLOUD_EMERGENCY_DRAIN" \
+            "PIKA_CLOUD_CONV_DRAIN_MODE:TARGET_PIKA_CLOUD_EMERGENCY_DRAIN" \
+            "PIKA_CLOUD_CONV_PAUSE_EXEC:TARGET_PIKA_CLOUD_EMERGENCY_DRAIN" \
             "PIKA_CLOUD_CONV_INSECURE:TARGET_PIKA_CLOUD_CONV_INSECURE"; do
             toml_key="${pair%%:*}"
             target_var="${pair#*:}"
@@ -376,11 +363,8 @@ jobs:
           TF_VAR_custom_domain: ${{ vars.PIKA_CUSTOM_DOMAIN }}
           TF_VAR_zone_id: ${{ vars.CLOUDFLARE_ZONE_ID || secrets.CLOUDFLARE_ZONE_ID }}
           TF_VAR_cloudflare_turn_key_id: ${{ vars.PIKA_TURN_KEY_ID || secrets.PIKA_TURN_KEY_ID }}
-          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_enabled: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
-          TF_VAR_pika_cloud_conv_accept_new: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
-          TF_VAR_pika_cloud_conv_pause_exec: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          TF_VAR_pika_cloud_conv_drain_mode: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          TF_VAR_enable_cloud_conv: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          TF_VAR_pika_cloud_emergency_drain: ${{ vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
           TF_VAR_pika_cloud_conv_insecure: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           TF_VAR_enable_documents: ${{ vars.PIKA_DOCS_ENABLED == 'true' }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
@@ -503,11 +487,8 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           PIKA_TURN_API_TOKEN: ${{ secrets.PIKA_TURN_API_TOKEN }}
           PIKA_TAIL_INGEST_SECRET: ${{ secrets.PIKA_TAIL_INGEST_SECRET }}
-          PIKA_CLOUD_CONV_INFRA_ENABLED: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED }}
-          PIKA_CLOUD_CONV_ENABLED: ${{ vars.PIKA_CLOUD_CONV_ENABLED == 'true' }}
-          PIKA_CLOUD_CONV_ACCEPT_NEW: ${{ vars.PIKA_CLOUD_CONV_ACCEPT_NEW == 'true' }}
-          PIKA_CLOUD_CONV_PAUSE_EXEC: ${{ vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
-          PIKA_CLOUD_CONV_DRAIN_MODE: ${{ vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' }}
+          PIKA_CLOUD_CONV_INFRA_ENABLED: ${{ vars.PIKA_CLOUD_CONV_INFRA_ENABLED == 'true' || vars.PIKA_CLOUD_CONV_ENABLED == 'true' || vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
+          PIKA_CLOUD_EMERGENCY_DRAIN: ${{ vars.PIKA_CLOUD_EMERGENCY_DRAIN == 'true' || vars.PIKA_CLOUD_CONV_DRAIN_MODE == 'true' || vars.PIKA_CLOUD_CONV_PAUSE_EXEC == 'true' }}
           PIKA_CLOUD_CONV_INSECURE: ${{ vars.PIKA_CLOUD_CONV_INSECURE == 'true' }}
           PIKA_CLOUD_CONV_SECRET: ${{ secrets.PIKA_CLOUD_CONV_SECRET }}
           PIKA_EDGE_URL: ${{ vars.PIKA_EDGE_URL }}

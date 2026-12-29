@@ -40,11 +40,8 @@ Wraps Terraform/OpenTofu for `deploy/terraform`:
     PIKA_CUSTOM_DOMAIN      -> TF_VAR_custom_domain (setting it attaches the custom domain; pass TF_VAR_custom_domain="" to skip during bootstrap)
     PIKA_TURN_KEY_ID        -> TF_VAR_cloudflare_turn_key_id
     PIKA_TAIL_INGEST_SECRET -> TF_VAR_enable_tail_worker=true when non-empty (secret value is never passed to Terraform)
-    PIKA_CLOUD_CONV_INFRA_ENABLED -> TF_VAR_enable_cloud_conv=true|false (provision Cloud Conversations infra with runtime flags still false)
-    PIKA_CLOUD_CONV_ENABLED    -> TF_VAR_pika_cloud_conv_enabled + TF_VAR_enable_cloud_conv=true|false (consistent with CI)
-    PIKA_CLOUD_CONV_ACCEPT_NEW -> TF_VAR_pika_cloud_conv_accept_new=true|false
-    PIKA_CLOUD_CONV_PAUSE_EXEC -> TF_VAR_pika_cloud_conv_pause_exec=true|false (also enables TF_VAR_enable_cloud_conv=true when truthy)
-    PIKA_CLOUD_CONV_DRAIN_MODE -> TF_VAR_pika_cloud_conv_drain_mode=true|false (also enables TF_VAR_enable_cloud_conv=true when truthy)
+    PIKA_CLOUD_CONV_INFRA_ENABLED -> TF_VAR_enable_cloud_conv=true|false (provision Cloud Conversations infra & attach PIKA_CONV binding)
+    PIKA_CLOUD_EMERGENCY_DRAIN -> TF_VAR_pika_cloud_emergency_drain=true|false (consolidated emergency drain & pause; legacy PIKA_CLOUD_CONV_DRAIN_MODE / PIKA_CLOUD_CONV_PAUSE_EXEC also fail closed into true; enables TF_VAR_enable_cloud_conv=true when truthy)
     PIKA_CLOUD_CONV_INSECURE   -> TF_VAR_pika_cloud_conv_insecure=true|false
     PIKA_DOCS_ENABLED          -> TF_VAR_enable_documents=true|false
 - For `init`, when `TF_STATE_BUCKET` and `CLOUDFLARE_ACCOUNT_ID` are set (and
@@ -69,11 +66,8 @@ Environment:
   PIKA_CUSTOM_DOMAIN         Optional custom domain hostname (mapped to TF_VAR_custom_domain; setting it enables custom domain attachment)
   PIKA_TURN_KEY_ID           Optional Cloudflare Realtime TURN Key ID (mapped to TF_VAR_cloudflare_turn_key_id)
   PIKA_TAIL_INGEST_SECRET    Optional pika-tail shared secret (sets TF_VAR_enable_tail_worker=true when non-empty; secret never enters Terraform state)
-  PIKA_CLOUD_CONV_INFRA_ENABLED Optional boolean provisioning Cloud Conversations infra without enabling runtime routes
-  PIKA_CLOUD_CONV_ENABLED       Optional boolean enabling Cloud Conversations (mapped to TF_VAR_pika_cloud_conv_enabled & TF_VAR_enable_cloud_conv)
-  PIKA_CLOUD_CONV_ACCEPT_NEW    Optional boolean mapped to TF_VAR_pika_cloud_conv_accept_new
-  PIKA_CLOUD_CONV_PAUSE_EXEC    Optional boolean mapped to TF_VAR_pika_cloud_conv_pause_exec
-  PIKA_CLOUD_CONV_DRAIN_MODE    Optional boolean mapped to TF_VAR_pika_cloud_conv_drain_mode
+  PIKA_CLOUD_CONV_INFRA_ENABLED Optional boolean provisioning Cloud Conversations infra & attaching PIKA_CONV (mapped to TF_VAR_enable_cloud_conv)
+  PIKA_CLOUD_EMERGENCY_DRAIN    Optional boolean mapped to TF_VAR_pika_cloud_emergency_drain (also enables TF_VAR_enable_cloud_conv when truthy)
   PIKA_CLOUD_CONV_INSECURE      Optional boolean mapped to TF_VAR_pika_cloud_conv_insecure
   PIKA_DOCS_ENABLED             Optional boolean mapped to TF_VAR_enable_documents (documents Worker and bucket)
   PIKA_NO_OP, CI             Bypass 1Password when set to 1/true
@@ -235,20 +229,30 @@ map_bool_env_if_unset() {
   fi
 }
 
-map_bool_env_if_unset PIKA_CLOUD_CONV_ENABLED TF_VAR_pika_cloud_conv_enabled
-map_bool_env_if_unset PIKA_CLOUD_CONV_ACCEPT_NEW TF_VAR_pika_cloud_conv_accept_new
-map_bool_env_if_unset PIKA_CLOUD_CONV_PAUSE_EXEC TF_VAR_pika_cloud_conv_pause_exec
-map_bool_env_if_unset PIKA_CLOUD_CONV_DRAIN_MODE TF_VAR_pika_cloud_conv_drain_mode
+# Fail-closed drain/pause mapping: legacy PIKA_CLOUD_CONV_DRAIN_MODE /
+# PIKA_CLOUD_CONV_PAUSE_EXEC map into TF_VAR_pika_cloud_emergency_drain=true
+# (and keep TF_VAR_enable_cloud_conv=true) so local scripts never silently lift
+# an active drain/pause.
+if [[ -z "${TF_VAR_pika_cloud_emergency_drain+x}" ]]; then
+  if is_truthy "${PIKA_CLOUD_EMERGENCY_DRAIN:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
+    || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
+    export TF_VAR_pika_cloud_emergency_drain=true
+  elif [[ -n "${PIKA_CLOUD_EMERGENCY_DRAIN-}" ]]; then
+    export TF_VAR_pika_cloud_emergency_drain=false
+  fi
+fi
 map_bool_env_if_unset PIKA_CLOUD_CONV_INSECURE TF_VAR_pika_cloud_conv_insecure
 map_bool_env_if_unset PIKA_DOCS_ENABLED TF_VAR_enable_documents
 
 if [[ -z "${TF_VAR_enable_cloud_conv+x}" ]]; then
   if is_truthy "${PIKA_CLOUD_CONV_INFRA_ENABLED:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_ENABLED:-}" \
+    || is_truthy "${PIKA_CLOUD_EMERGENCY_DRAIN:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_DRAIN_MODE:-}" \
     || is_truthy "${PIKA_CLOUD_CONV_PAUSE_EXEC:-}"; then
     export TF_VAR_enable_cloud_conv=true
-  elif [[ -n "${PIKA_CLOUD_CONV_INFRA_ENABLED-}" || -n "${PIKA_CLOUD_CONV_ENABLED-}" ]]; then
+  elif [[ -n "${PIKA_CLOUD_CONV_INFRA_ENABLED-}" ]]; then
     export TF_VAR_enable_cloud_conv=false
   fi
 fi

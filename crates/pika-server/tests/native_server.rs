@@ -429,25 +429,38 @@ async fn model_catalog_offline_etag_304_auth_and_local_merge() {
 }
 
 #[tokio::test]
-async fn bots_native_server_vault_webhooks_and_ws_sync() {
+async fn bots_native_server_requires_cloud_and_keeps_legacy_node_sync_stub() {
     let dir = TempDir::new().unwrap();
     let cfg = test_config(&dir);
     assert!(cfg.vault_key.is_some(), "native ServerConfig must auto-create local vault.key");
     let (addr, rt, server_task) = common::spawn_test_server(cfg).await;
     let app = router(rt.app_state());
 
-    // Create two nodes
+    // Standalone `pika-server` (no `PIKA_CONV` binding) omits `cloud_bots` and `cloud_conversations`.
+    let (st, _, health_bytes) = send(&app, Method::GET, "/api/health", &[], vec![]).await;
+    assert_eq!(st, StatusCode::OK);
+    let health = json_body(&health_bytes);
+    let feats: Vec<&str> = health["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!feats.contains(&"cloud_bots"), "standalone server must omit cloud_bots: {feats:?}");
+    assert!(
+        !feats.contains(&"cloud_conversations"),
+        "standalone server must omit cloud_conversations: {feats:?}"
+    );
+    assert!(health.get("cloudMode").is_none());
+    assert!(health.get("cloudCapabilities").is_none());
+
+    // Create a node so we can verify legacy `/api/node/sync/bots*` compatibility stub.
     let (st, _, b1) = send_json(&app, Method::POST, "/api/v1/nodes", &[], &json!({ "name": "studio" })).await;
     assert_eq!(st, StatusCode::CREATED);
     let n1 = json_body(&b1);
-    let (n1_id, n1_tok) = (n1["id"].as_str().unwrap().to_owned(), n1["token"].as_str().unwrap().to_owned());
+    let n1_tok = n1["token"].as_str().unwrap().to_owned();
 
-    let (st, _, b2) = send_json(&app, Method::POST, "/api/v1/nodes", &[], &json!({ "name": "laptop" })).await;
-    assert_eq!(st, StatusCode::CREATED);
-    let n2 = json_body(&b2);
-    let (n2_id, n2_tok) = (n2["id"].as_str().unwrap().to_owned(), n2["token"].as_str().unwrap().to_owned());
-
-    // Connect node 1 via real WebSocket advertising `cloud_agent_v1` capability.
+    // Connect node via real WebSocket advertising `cloud_agent_v1` capability.
     let mut n1_ws = common::connect_bearer_ws(addr, "/api/node/ws", &n1_tok).await;
     common::ws_send_json(
         &mut n1_ws,
@@ -462,111 +475,52 @@ async fn bots_native_server_vault_webhooks_and_ws_sync() {
     let welcome = common::next_json(&mut n1_ws).await;
     assert_eq!(welcome["type"], "welcome");
 
-    // Create v2 Cloud Bot (`Migration 1` retired legacy v1 `hostNodeId`/`bot_sync`).
-    let (st, _, bot_bytes) = send_json(
-        &app,
-        Method::POST,
-        "/api/v1/bots",
-        &[],
-        &json!({ "name": "Native Bot", "slug": "native-bot" }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let bot_id = json_body(&bot_bytes)["bot"]["id"].as_str().unwrap().to_owned();
+    // Standalone `pika-server` rejects `/api/v1/bots*` and `/api/public/webhooks/:id` with
+    // `404 bots_cloud_required` + `Cache-Control: no-store` (`RFC-016` §7.2).
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/bots", None),
+        (Method::POST, "/api/v1/bots", Some(json!({ "name": "Native Bot", "slug": "native-bot" }))),
+        (Method::POST, "/api/v1/bots/bot_1/stop", Some(json!({}))),
+        (Method::POST, "/api/public/webhooks/hook_1", Some(json!({ "ping": true }))),
+    ] {
+        let (st, hdrs, resp_bytes) = match body {
+            Some(v) => send_json(&app, method.clone(), path, &[], &v).await,
+            None => send(&app, method.clone(), path, &[], vec![]).await,
+        };
+        assert_eq!(st, StatusCode::NOT_FOUND, "{method} {path}");
+        assert_eq!(json_body(&resp_bytes)["error"], "bots_cloud_required", "{method} {path}");
+        assert!(
+            hdrs.get("cache-control").unwrap().to_str().unwrap().contains("no-store"),
+            "missing no-store on {method} {path}"
+        );
+    }
 
-    // Create GitHub webhook -> returns secret once with Cache-Control: no-store.
-    let (st, hdrs, wh_bytes) = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/bots/{bot_id}/webhooks"),
-        &[("host", "127.0.0.1:7171")],
-        &json!({ "name": "GH", "provider": "github" }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("no-store"));
-    let wh_j = json_body(&wh_bytes);
-    let hook_id = wh_j["webhook"]["id"].as_str().unwrap().to_owned();
-    let secret = wh_j["secret"].as_str().unwrap().to_owned();
-
-    // Send signed webhook -> durable outbox receipt (`202`, `status: "pending"`), idempotent on replay.
-    let body = br#"{"action":"opened","repository":{"full_name":"minhuw/pika"}}"#;
-    let mac = pika_core::util::hmac_sha256(secret.as_bytes(), body);
-    let mac_hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    let sig = format!("sha256={mac_hex}");
-    let wh_hdrs = [
-        ("content-type", "application/json"),
-        ("x-hub-signature-256", sig.as_str()),
-        ("x-github-event", "pull_request"),
-        ("x-github-delivery", "nat-1"),
-    ];
-    let (st, _, ing_bytes) = send(
-        &app,
-        Method::POST,
-        &format!("/api/public/webhooks/{hook_id}"),
-        &wh_hdrs,
-        body.to_vec(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::ACCEPTED);
-    let ing_j = json_body(&ing_bytes);
-    assert_eq!(ing_j["accepted"], true);
-    assert_eq!(ing_j["status"], "pending");
-    assert_eq!(ing_j["deduplicated"], false);
-
-    let (st_dup, _, dup_bytes) = send(
-        &app,
-        Method::POST,
-        &format!("/api/public/webhooks/{hook_id}"),
-        &wh_hdrs,
-        body.to_vec(),
-    )
-    .await;
-    assert_eq!(st_dup, StatusCode::ACCEPTED);
-    let dup_j = json_body(&dup_bytes);
-    assert_eq!(dup_j["deduplicated"], true);
-    assert_eq!(dup_j["receiptId"], ing_j["receiptId"]);
-
-    // Retired legacy `/api/node/sync/bots` returns an empty bundle for `< 0.11.0` compatibility.
-    let (st, _, n2_sync) = send(
+    // Retired legacy `GET /api/node/sync/bots` MUST return `410 bot_v1_retired` with `no-store`
+    // (NEVER a `200` empty bundle, which would cause `v0.10.0` nodes to prune local Bot rows & Markdown).
+    let (st, hdrs, sync_bytes) = send(
         &app,
         Method::GET,
         "/api/node/sync/bots",
-        &[("authorization", &format!("Bearer {n2_tok}"))],
+        &[("authorization", &format!("Bearer {n1_tok}"))],
         vec![],
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(json_body(&n2_sync)["bots"].as_array().unwrap().is_empty());
+    assert_eq!(st, StatusCode::GONE);
+    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("no-store"));
+    assert_eq!(json_body(&sync_bytes)["error"], "bot_v1_retired");
 
-    // Retired v1 `POST /api/v1/bots/:id/move` returns `410 bot_v1_retired`.
-    let (st, _, move_bytes) = send_json(
+    // Mutating retired `/api/node/sync/bots/*` endpoints return `410 bot_v1_retired`.
+    let (st, hdrs, retired_bytes) = send_json(
         &app,
         Method::POST,
-        &format!("/api/v1/bots/{bot_id}/move"),
-        &[],
-        &json!({ "hostNodeId": n2_id }),
+        "/api/node/sync/bots/bot_1/memory",
+        &[("authorization", &format!("Bearer {n1_tok}"))],
+        &json!({ "memoryMd": "legacy" }),
     )
     .await;
     assert_eq!(st, StatusCode::GONE);
-    assert_eq!(json_body(&move_bytes)["error"], "bot_v1_retired");
-
-    // v2 Bot Pause pushes `bot_epoch_sync` (`minEpoch: 2`) immediately to connected `cloud_agent_v1` nodes.
-    let (st, _, _) = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/bots/{bot_id}/stop"),
-        &[],
-        &json!({}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let sync_frame = common::next_json(&mut n1_ws).await;
-    assert_eq!(sync_frame["type"], "bot_epoch_sync");
-    assert_eq!(sync_frame["botId"], bot_id);
-    assert_eq!(sync_frame["minEpoch"], 2);
-
-    let _ = n1_id;
+    assert_eq!(json_body(&retired_bytes)["error"], "bot_v1_retired");
+    assert!(hdrs.get("cache-control").unwrap().to_str().unwrap().contains("no-store"));
 
     drop(n1_ws);
     server_task.abort();

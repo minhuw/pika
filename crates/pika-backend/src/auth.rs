@@ -180,10 +180,6 @@ pub struct WorkerConfig {
     pub cloud_conv_bound: bool,
     /// Single consolidated operator emergency drain/pause knob (`RFC-016` §7.2).
     pub cloud_emergency_drain: bool,
-    pub cloud_conv_enabled: bool,
-    pub cloud_conv_accept_new: bool,
-    pub cloud_conv_pause_exec: bool,
-    pub cloud_conv_drain_mode: bool,
     pub cloud_conv_insecure: bool,
     pub cloud_conv_secret: Option<String>,
     /// Cloud documents (`workers/pika-docs`). Only the Cloudflare edge can turn this on.
@@ -192,24 +188,27 @@ pub struct WorkerConfig {
 }
 
 impl WorkerConfig {
-    /// Returns `true` when Cloud Bots are available (either because `PIKA_CONV` is bound or
-    /// because Cloud Conversations are explicitly enabled).
+    /// Returns `true` when Cloud Bots are available (`PIKA_CONV` Service Binding is present,
+    /// `RFC-016` §7.2).
     pub const fn cloud_bots_available(&self) -> bool {
-        self.cloud_conv_bound || self.cloud_conv_enabled
+        self.cloud_conv_bound
     }
 
-    /// Returns `true` when Cloud Conversations are active in normal or drain mode.
+    /// Returns `true` when Cloud Conversations are bound (normal or emergency drain mode).
     pub const fn cloud_conv_any_active(&self) -> bool {
-        self.cloud_conv_enabled || self.cloud_conv_drain_mode || self.cloud_emergency_drain
+        self.cloud_conv_bound
+    }
+
+    /// Returns `true` when Cloud Conversations are bound and accepting normal traffic
+    /// (`!cloud_emergency_drain`).
+    pub const fn cloud_conv_normal_active(&self) -> bool {
+        self.cloud_conv_bound && !self.cloud_emergency_drain
     }
 
     /// Returns `true` when `CONTENT_SECURITY_POLICY` must be attached to UI & `/assets/*`
     /// responses (`RFC-010` §4.3.1).
     pub const fn csp_enabled(&self) -> bool {
-        self.nodes_enabled
-            || self.cloud_conv_enabled
-            || self.cloud_conv_drain_mode
-            || self.cloud_emergency_drain
+        self.nodes_enabled || self.cloud_conv_bound
     }
 
     /// Returns live HMAC secret configuration for dynamic `c2e`/`e2c` signing and verification.
@@ -267,10 +266,6 @@ impl Default for WorkerConfig {
             allowed_uids: None,
             cloud_conv_bound: false,
             cloud_emergency_drain: false,
-            cloud_conv_enabled: false,
-            cloud_conv_accept_new: false,
-            cloud_conv_pause_exec: false,
-            cloud_conv_drain_mode: false,
             cloud_conv_insecure: false,
             cloud_conv_secret: None,
             documents_enabled: false,
