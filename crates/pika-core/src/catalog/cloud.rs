@@ -14,8 +14,8 @@ use crate::util::cut_bytes;
 use crate::{CoreResult, EngineConfig, sql_params};
 
 use super::{
-    BoundedSweepResult, chunk_params, dedup_strs, delete_setting, get_blob_setting, placeholders,
-    set_blob_setting, set_u64_setting,
+    AttentionItemRow, BoundedSweepResult, chunk_params, dedup_strs, delete_setting,
+    get_blob_setting, placeholders, set_blob_setting, set_u64_setting,
 };
 
 /// Reserved `node_id` for Cloud-hosted durable conversations (`RFC-010` §4.1.2).
@@ -1233,7 +1233,7 @@ fn transition_row_to_deleting_tx(
     uid: &str,
     row: &CloudConversationRow,
     now_ms: i64,
-) -> CoreResult<()> {
+) -> CoreResult<Vec<AttentionItemRow>> {
     tx.execute(
         "UPDATE cloud_conversations \
          SET lifecycle_state = 'deleting', \
@@ -1258,7 +1258,14 @@ fn transition_row_to_deleting_tx(
     upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
     delete_cloud_model_meta_hints(tx, &row.id)?;
     clear_cloud_conv_sealing_barrier_tx(tx, &row.id)?;
-    Ok(())
+    let closed_attention = super::bots::close_attention_items_for_conv_tx(
+        tx,
+        &row.id,
+        "cancelled",
+        Some("conversation_deleted"),
+        now_ms,
+    )?;
+    Ok(closed_attention)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1311,7 +1318,7 @@ pub fn activate_cloud_conversation_tx(
                         Some(bot) => bot.paused,
                     };
                     if bot_blocked {
-                        transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+                        let _ = transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
                         return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
                             conversation_id: row.id,
                             init_nonce: row.init_nonce,
@@ -1338,7 +1345,7 @@ pub fn activate_cloud_conversation_tx(
                         activated,
                     )));
                 }
-                transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+                let _ = transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
                 return Ok(ActivateCloudConversationOutcome::RejectedAndPurgeQueued {
                     conversation_id: row.id,
                     init_nonce: row.init_nonce,
@@ -2244,6 +2251,13 @@ pub fn expire_released_cloud_archives_tx(
         )?;
         delete_cloud_model_meta_hints(tx, &row.id)?;
         clear_cloud_conv_sealing_barrier_tx(tx, &row.id)?;
+        let _ = super::bots::close_attention_items_for_conv_tx(
+            tx,
+            &row.id,
+            "cancelled",
+            Some("conversation_deleted"),
+            now_ms,
+        )?;
         let purge_still_pending = tx.exists(
             "SELECT 1 FROM pending_cloud_purges WHERE conversation_id = ?1 LIMIT 1",
             sql_params!(&row.id),
@@ -2391,10 +2405,12 @@ pub enum DeleteCloudConversationOutcome {
         conversation_id: String,
         init_nonce: String,
         session_id: String,
+        closed_attention_items: Vec<AttentionItemRow>,
     },
     AlreadyDeleting {
         conversation_id: String,
         init_nonce: String,
+        closed_attention_items: Vec<AttentionItemRow>,
     },
     AlreadyDeleted(DeletedCloudConversationRow),
     SealedConditionMismatch,
@@ -2403,7 +2419,8 @@ pub enum DeleteCloudConversationOutcome {
 
 /// Transitions `{initializing, active, sealed} -> deleting`, clearing ALL `init_deadline_ms`,
 /// `repair_*`, and `sealed_*` columns simultaneously, inserting `deleted_cloud_conversations`,
-/// calling [`withdraw_cloud_archive_stream_tx`], and atomically UPSERTing `pending_cloud_purges`
+/// calling [`withdraw_cloud_archive_stream_tx`], cancelling any non-terminal `attention_items`
+/// belonging to the conversation, and atomically UPSERTing `pending_cloud_purges`
 /// (`claim_token = NULL`).
 ///
 /// When `require_sealed_match` is `true` (drain mode or sealed row conditional decommissioning),
@@ -2420,6 +2437,13 @@ pub fn delete_cloud_conversation_tx(
 ) -> CoreResult<DeleteCloudConversationOutcome> {
     let Some(row) = get_cloud_conversation(tx, id)? else {
         if let Some(del) = get_deleted_cloud_conversation(tx, id)? {
+            let _ = super::bots::close_attention_items_for_conv_tx(
+                tx,
+                &del.conversation_id,
+                "cancelled",
+                Some("conversation_deleted"),
+                now_ms,
+            )?;
             return Ok(DeleteCloudConversationOutcome::AlreadyDeleted(del));
         }
         return Ok(DeleteCloudConversationOutcome::NotFound);
@@ -2432,9 +2456,17 @@ pub fn delete_cloud_conversation_tx(
             sql_params!(&row.id, &row.init_nonce, now_ms),
         )?;
         upsert_pending_cloud_purge(tx, &row.id, &row.init_nonce, now_ms)?;
+        let closed_attention_items = super::bots::close_attention_items_for_conv_tx(
+            tx,
+            &row.id,
+            "cancelled",
+            Some("conversation_deleted"),
+            now_ms,
+        )?;
         return Ok(DeleteCloudConversationOutcome::AlreadyDeleting {
             conversation_id: row.id,
             init_nonce: row.init_nonce,
+            closed_attention_items,
         });
     }
 
@@ -2453,12 +2485,13 @@ pub fn delete_cloud_conversation_tx(
         }
     }
 
-    transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
+    let closed_attention_items = transition_row_to_deleting_tx(tx, cfg, uid, &row, now_ms)?;
 
     Ok(DeleteCloudConversationOutcome::Deleting {
         conversation_id: row.id,
         init_nonce: row.init_nonce,
         session_id: row.session_id,
+        closed_attention_items,
     })
 }
 
@@ -2521,7 +2554,7 @@ pub fn cloud_maintenance_begin_tx(
     )?;
     let expired_init_folded = expired_init.len();
     for row in &expired_init {
-        transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
+        let _ = transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
     }
 
     // 2. Claim up to 4 due repairs.
@@ -2732,13 +2765,22 @@ pub fn cloud_maintenance_commit_tx(
                     sql_params!(conversation_id, claim_token),
                 )?;
                 if removed == 1 {
-                    tx.execute(
+                    let deleted_conv = tx.execute(
                         "DELETE FROM cloud_conversations \
                          WHERE id = ?1 AND lifecycle_state = 'deleting'",
                         sql_params!(conversation_id),
                     )?;
                     delete_cloud_model_meta_hints(tx, conversation_id)?;
                     clear_cloud_conv_sealing_barrier_tx(tx, conversation_id)?;
+                    if deleted_conv > 0 {
+                        let _ = super::bots::close_attention_items_for_conv_tx(
+                            tx,
+                            conversation_id,
+                            "cancelled",
+                            Some("conversation_deleted"),
+                            now_ms,
+                        )?;
+                    }
                     purges_completed += 1;
                 }
             }
@@ -2850,7 +2892,7 @@ pub fn defer_due_cloud_maintenance_disabled_tx(
     )?;
     let folded_initializing = expired_init.len();
     for row in &expired_init {
-        transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
+        let _ = transition_row_to_deleting_tx(tx, cfg, uid, row, now_ms)?;
     }
     let deferred_repairs = tx.execute(
         "UPDATE cloud_conversations \

@@ -1,0 +1,912 @@
+import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import type { JsonObject } from "@earendil-works/pi-durable";
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildApprovalProjectionTitle, getToolReplaySafety } from "../src/approvals.ts";
+import { deriveDoName, signCloudConvHeaders, utf8ByteLength } from "../src/auth.ts";
+import type { ConversationDO } from "../src/conversation-do.ts";
+import { ServiceBindingBudget } from "../src/limits.ts";
+import { setTestProviderStreamFactory } from "../src/provider.ts";
+import {
+	type CloudToolHost,
+	computeDeterministicAttentionItemId,
+	computeEnabledCloudToolNames,
+	createBotProposeMemoryTool,
+	createBotReportNeedTool,
+	MAX_PROPOSED_MEMORY_BODY_BYTES,
+	MAX_PROPOSED_MEMORY_HOOK_CHARS,
+	MAX_PROPOSED_MEMORY_TITLE_CHARS,
+} from "../src/tools.ts";
+import {
+	APPROVAL_DEFAULT_TTL_MS,
+	type CloudDataAccessMode,
+	type CloudModelDescriptor,
+	type CloudOwnerKind,
+	type Env,
+	type PolicyEffect,
+	type TrustClass,
+} from "../src/types.ts";
+
+const typedEnv = env as unknown as Env;
+
+const MODEL_META: CloudModelDescriptor = {
+	id: "gpt-attention",
+	name: "GPT Attention",
+	api: "openai-completions",
+	provider: "magpie",
+	baseUrl: "https://magpie.example.com/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 4096,
+};
+
+function makeAssistant(
+	model: Model<Api>,
+	content: AssistantMessage["content"],
+	stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 12,
+			output: 8,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 20,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+function toolCall(id: string, name: string, args: JsonObject) {
+	return { type: "toolCall" as const, id, name, arguments: args };
+}
+
+async function signedFetch(
+	uid: string,
+	convId: string,
+	method: string,
+	actionPath: string,
+	opts?: { body?: unknown; scopeExtra?: string; query?: string },
+): Promise<Response> {
+	const headers = await signCloudConvHeaders(typedEnv, {
+		dir: "e2c",
+		uid,
+		convId,
+		method,
+		relPath: actionPath,
+		scopeExtra: opts?.scopeExtra,
+	});
+	const qs = opts?.query ? `?${opts.query}` : "";
+	return SELF.fetch(
+		`https://pika-conv.internal/u/${encodeURIComponent(uid)}/conversations/${convId}${actionPath}${qs}`,
+		{
+			method,
+			headers: {
+				...headers,
+				...(opts?.body !== undefined ? { "content-type": "application/json" } : {}),
+			},
+			...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+		},
+	);
+}
+
+async function configureMockEdge(patch: Record<string, unknown>): Promise<void> {
+	await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/configure", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(patch),
+	});
+}
+
+async function resetMockEdge(): Promise<void> {
+	await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/reset", { method: "POST" });
+}
+
+interface MockProjectionPayload {
+	itemId?: string;
+	approvalId?: string;
+	kind?: string;
+	convId?: string;
+	conversationId?: string;
+	botId?: string | null;
+	source?: string;
+	state: string;
+	toolName?: string;
+	title?: string;
+	body?: string;
+	targetSummary?: string;
+	metadata?: Record<string, unknown>;
+	projRev: number;
+}
+
+async function getProjectionRequests(): Promise<MockProjectionPayload[]> {
+	const r = await typedEnv.PIKA_EDGE.fetch("https://pika-edge.internal/__test/requests");
+	const j = (await r.json()) as {
+		requests: Array<{ method: string; url: string; headers: Record<string, string>; body: string }>;
+	};
+	return j.requests
+		.filter((req) => req.url.includes("/__internal/cloud-conv/approval-projection"))
+		.map((req) => JSON.parse(req.body) as MockProjectionPayload);
+}
+
+async function waitForStatus(
+	uid: string,
+	convId: string,
+	expected: string,
+	timeoutMs = 5_000,
+): Promise<Record<string, unknown>> {
+	const start = Date.now();
+	for (;;) {
+		const res = await signedFetch(uid, convId, "GET", "/status");
+		const json = (await res.json()) as Record<string, unknown>;
+		if (json.status === expected) return json;
+		if (Date.now() - start > timeoutMs) {
+			throw new Error(`Timed out waiting for status=${expected}, got ${JSON.stringify(json)}`);
+		}
+		await new Promise((r) => setTimeout(r, 25));
+	}
+}
+
+async function waitUntil(predicate: () => Promise<boolean>, label: string, timeoutMs = 5_000): Promise<void> {
+	const start = Date.now();
+	for (;;) {
+		if (await predicate()) return;
+		if (Date.now() - start > timeoutMs) {
+			throw new Error(`Timed out waiting for ${label}`);
+		}
+		await new Promise((r) => setTimeout(r, 20));
+	}
+}
+
+async function initConv(
+	uid: string,
+	convId: string,
+	opts?: {
+		ownerKind?: CloudOwnerKind;
+		botId?: string | null;
+		trustClass?: TrustClass;
+		botEpoch?: number;
+		toolEffects?: Record<string, PolicyEffect> | null;
+		dataAccessMode?: CloudDataAccessMode;
+	},
+): Promise<DurableObjectStub> {
+	const nonce = `nonce-${convId}`;
+	const ownerKind = opts?.ownerKind ?? "bot_persistent";
+	const botId = opts?.botId !== undefined ? opts.botId : ownerKind === "human" ? null : "bot_att_1";
+	const trustClass = opts?.trustClass ?? "owner_trusted";
+	const botEpoch = opts?.botEpoch ?? 1;
+	const dataAccessMode = opts?.dataAccessMode ?? "unrestricted";
+
+	await configureMockEdge({
+		configResponse: {
+			status: 200,
+			body: {
+				conversationId: convId,
+				lifecycleState: "active",
+				initNonce: nonce,
+				configRevision: 1,
+				archiveEpoch: 1,
+				sessionId: `sess-${convId}`,
+				dataAccessMode,
+				paused: false,
+				ownerKind,
+				botId,
+				botEpoch,
+				trustClass,
+				toolEffects: opts?.toolEffects ?? null,
+				provider: MODEL_META.provider,
+				model: MODEL_META.id,
+				thinking: "off",
+				serviceTier: "standard",
+				tools: { memory: true, web: false, mcp: false, browser: false },
+				modelMeta: MODEL_META,
+				magpieCloud: { baseUrl: "https://magpie.example.com", apiKey: "mp-key" },
+			},
+		},
+	});
+
+	const stub = typedEnv.CONVERSATION_DO.getByName(await deriveDoName(uid, convId));
+	const resp = await signedFetch(uid, convId, "POST", "/__internal/init", {
+		scopeExtra: nonce,
+		body: {
+			uid,
+			conversationId: convId,
+			initNonce: nonce,
+			sessionId: `sess-${convId}`,
+			ownerKind,
+			botId,
+			trustClass,
+			botEpoch,
+			toolEffects: opts?.toolEffects ?? undefined,
+			tools: { memory: true, web: false, mcp: false, browser: false },
+			dataAccessMode,
+			modelMeta: MODEL_META,
+		},
+	});
+	expect(resp.status).toBe(200);
+	return stub;
+}
+
+async function seedOpenApproval(
+	stub: DurableObjectStub,
+	opts: {
+		approvalId: string;
+		toolName: string;
+		targetSummary: string;
+		botEpoch?: number;
+		nowMs: number;
+		expiresAt?: number;
+		projDirty?: 0 | 1;
+	},
+): Promise<void> {
+	await runInDurableObject(stub, (_instance, state) => {
+		state.storage.sql.exec(
+			`INSERT INTO host_approvals (
+				approval_id, intent_key, tool_name, normalized_args_json, frozen_policy_target_json,
+				target_summary, replay_safety, bot_epoch, state, expires_at,
+				external_receipt, exec_recovery, proj_rev, proj_dirty, result_delivery_pending,
+				last_result_json, created_at, updated_at
+			) VALUES (?, ?, ?, '{}', ?, ?, 'safe', ?, 'open', ?, 0, 0, 1, ?, 0, NULL, ?, ?)`,
+			opts.approvalId,
+			`intent_${opts.approvalId}`,
+			opts.toolName,
+			JSON.stringify({ toolName: opts.toolName, nodeId: "node_1" }),
+			opts.targetSummary,
+			opts.botEpoch ?? 1,
+			opts.expiresAt ?? opts.nowMs + APPROVAL_DEFAULT_TTL_MS,
+			opts.projDirty ?? 1,
+			opts.nowMs,
+			opts.nowMs,
+		);
+	});
+}
+
+describe("Commit 2: Unified AttentionItem projections & Bot need/memory proposal tools", () => {
+	beforeEach(async () => {
+		await resetMockEdge();
+		setTestProviderStreamFactory(null);
+	});
+
+	afterEach(() => {
+		setTestProviderStreamFactory(null);
+	});
+
+	it("emits monotone host_approval projections with source='conv' and title across approve, deny, abort, eager pause-cutoff, seal, and 24h expiry", async () => {
+		const uid = "alice";
+		const baseNow = 1_750_000_000_000;
+
+		expect(buildApprovalProjectionTitle("agent_spawn")).toBe("Approve agent_spawn");
+		expect(getToolReplaySafety("bot_report_need")).toBe("safe");
+		expect(getToolReplaySafety("bot_propose_memory")).toBe("safe");
+
+		// 1. Approve & Deny paths
+		{
+			const convId = "cc_att_apr_deny_1";
+			const stub = await initConv(uid, convId, {
+				ownerKind: "bot_persistent",
+				botId: "bot_att_1",
+				botEpoch: 1,
+				toolEffects: { agent_spawn: "ask" },
+			});
+			setTestProviderStreamFactory((model) => {
+				const s = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					const msg = makeAssistant(model, [{ type: "text", text: "acknowledged" }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				});
+				return s;
+			});
+			await runInDurableObject(stub, (instance: ConversationDO) => {
+				instance._configureForTest({
+					now: () => baseNow,
+					onExecuteApprovedToolForTest: async () => ({ externalReceipt: true, result: { spawned: true } }),
+				});
+			});
+
+			await seedOpenApproval(stub, {
+				approvalId: "apr_approve_1",
+				toolName: "agent_spawn",
+				targetSummary: "Spawn worker on node_1",
+				nowMs: baseNow,
+				projDirty: 0,
+			});
+			await seedOpenApproval(stub, {
+				approvalId: "apr_deny_1",
+				toolName: "worktree_create",
+				targetSummary: "Create worktree feat/x",
+				nowMs: baseNow,
+				projDirty: 0,
+			});
+
+			const approveResp = await signedFetch(uid, convId, "POST", "/commands", {
+				body: {
+					type: "approval_approve",
+					approvalId: "apr_approve_1",
+					snapshot: {
+						approvalId: "apr_approve_1",
+						frozenPolicyTarget: { toolName: "agent_spawn", nodeId: "node_1" },
+						snapPaused: false,
+						snapEpoch: 1,
+						snapPolicyEffect: "ask",
+					},
+				},
+			});
+			expect(approveResp.status).toBe(200);
+
+			const denyResp = await signedFetch(uid, convId, "POST", "/commands", {
+				body: { type: "approval_deny", approvalId: "apr_deny_1", reason: "not_now" },
+			});
+			expect(denyResp.status).toBe(200);
+
+			const projs = await getProjectionRequests();
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_approve_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve agent_spawn",
+					state: "completed",
+					projRev: 2,
+				}),
+			);
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_deny_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve worktree_create",
+					state: "denied",
+					projRev: 2,
+				}),
+			);
+			await waitForStatus(uid, convId, "idle");
+		}
+
+		// 2. Owner abort eagerly clears Needs-you with source='conv' & title
+		{
+			await resetMockEdge();
+			const convId = "cc_att_abort_1";
+			const stub = await initConv(uid, convId, {
+				ownerKind: "bot_persistent",
+				botId: "bot_att_1",
+				botEpoch: 1,
+			});
+			await seedOpenApproval(stub, {
+				approvalId: "apr_abort_1",
+				toolName: "agent_send",
+				targetSummary: "Send steer to worker",
+				nowMs: baseNow,
+				projDirty: 0,
+			});
+
+			const abortResp = await signedFetch(uid, convId, "POST", "/commands", {
+				body: { type: "abort" },
+			});
+			expect(abortResp.status).toBe(200);
+
+			const projs = await getProjectionRequests();
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_abort_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve agent_send",
+					state: "cancelled",
+					projRev: 2,
+				}),
+			);
+		}
+
+		// 3. Pause cutoff eagerly clears Needs-you WITHOUT waiting for alarm!
+		{
+			await resetMockEdge();
+			const convId = "cc_att_pause_cutoff_1";
+			const stub = await initConv(uid, convId, {
+				ownerKind: "bot_persistent",
+				botId: "bot_att_1",
+				botEpoch: 1,
+			});
+			await seedOpenApproval(stub, {
+				approvalId: "apr_pause_1",
+				toolName: "document_edit",
+				targetSummary: "Edit doc_1 directly",
+				botEpoch: 1,
+				nowMs: baseNow,
+				projDirty: 0,
+			});
+
+			const cutoffResp = await signedFetch(uid, convId, "POST", "/__internal/pause-cutoff", {
+				body: { botId: "bot_att_1", abortEpoch: 2 },
+			});
+			expect(cutoffResp.status).toBe(200);
+			const cutoffBody = (await cutoffResp.json()) as { acked: boolean };
+			expect(cutoffBody.acked).toBe(true);
+
+			// Must have ALREADY projected cancelled immediately (ZERO alarm calls!)
+			const projs = await getProjectionRequests();
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_pause_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve document_edit",
+					state: "cancelled",
+					projRev: 2,
+				}),
+			);
+
+			// And proj_dirty must already be 0 in local SQLite
+			const dirtyCount = await runInDurableObject(stub, (_i, state) => {
+				const rows = [...state.storage.sql.exec(`SELECT proj_dirty FROM host_approvals WHERE approval_id = 'apr_pause_1'`)];
+				return Number(rows[0]?.proj_dirty ?? -1);
+			});
+			expect(dirtyCount).toBe(0);
+		}
+
+		// 4. Seal eagerly clears Needs-you with source='conv' & title
+		{
+			await resetMockEdge();
+			const convId = "cc_att_seal_1";
+			const stub = await initConv(uid, convId, {
+				ownerKind: "bot_persistent",
+				botId: "bot_att_1",
+				botEpoch: 1,
+			});
+			await seedOpenApproval(stub, {
+				approvalId: "apr_seal_1",
+				toolName: "cloud_mcp_call",
+				targetSummary: "Call remote MCP",
+				nowMs: baseNow,
+				projDirty: 0,
+			});
+
+			const sealResp = await signedFetch(uid, convId, "POST", "/__internal/seal", { body: {} });
+			expect(sealResp.status).toBe(200);
+
+			const projs = await getProjectionRequests();
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_seal_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve cloud_mcp_call",
+					state: "cancelled",
+					projRev: 2,
+				}),
+			);
+		}
+
+		// 5. 24h Expiry via alarm clears Needs-you with source='conv' & title
+		{
+			await resetMockEdge();
+			const convId = "cc_att_expire_1";
+			const stub = await initConv(uid, convId, {
+				ownerKind: "bot_persistent",
+				botId: "bot_att_1",
+				botEpoch: 1,
+			});
+			let clockNow = baseNow;
+			await runInDurableObject(stub, (instance: ConversationDO) => {
+				instance._configureForTest({ now: () => clockNow });
+			});
+			await seedOpenApproval(stub, {
+				approvalId: "apr_expire_1",
+				toolName: "memory_save",
+				targetSummary: "Save user memory",
+				nowMs: baseNow,
+				expiresAt: baseNow + APPROVAL_DEFAULT_TTL_MS,
+				projDirty: 0,
+			});
+
+			// Advance past 24h TTL and run alarm
+			clockNow = baseNow + APPROVAL_DEFAULT_TTL_MS + 1_000;
+			await runInDurableObject(stub, (_i, state) => {
+				void state.storage.setAlarm(Date.now() + 1_000);
+			});
+			await runDurableObjectAlarm(stub);
+
+			const projs = await getProjectionRequests();
+			expect(projs).toContainEqual(
+				expect.objectContaining({
+					approvalId: "apr_expire_1",
+					kind: "host_approval",
+					source: "conv",
+					title: "Approve memory_save",
+					state: "expired",
+					projRev: 2,
+				}),
+			);
+		}
+	});
+
+	it("registers bot_report_need and bot_propose_memory for Bots (including untrusted_external), excludes Human, and deduplicates retries deterministically", async () => {
+		// 1. Human conversations exclude both tools in computeEnabledCloudToolNames and refuse direct execution
+		const humanEnabled = computeEnabledCloudToolNames(
+			{ memory: true, web: true, mcp: true, browser: true, nodes: true, waits: true },
+			"unrestricted",
+			true,
+			{ ownerKind: "human" },
+		);
+		expect(humanEnabled).not.toContain("bot_report_need");
+		expect(humanEnabled).not.toContain("bot_propose_memory");
+
+		const botEnabled = computeEnabledCloudToolNames(
+			{ memory: true, web: false, mcp: false, browser: false },
+			"unrestricted",
+			false,
+			{
+				ownerKind: "bot_automated",
+				toolEffects: { bot_report_need: "allow", bot_propose_memory: "allow" },
+			},
+		);
+		expect(botEnabled).toContain("bot_report_need");
+		expect(botEnabled).toContain("bot_propose_memory");
+
+		// Deterministic replay: "safe" itemId derivation
+		const idA = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_report_need");
+		const idB = await computeDeterministicAttentionItemId("need", "cc_1", "task:7", "bot_report_need");
+		const idC = await computeDeterministicAttentionItemId("need", "cc_1", "task:8", "bot_report_need");
+		expect(idA).toBe(idB);
+		expect(idA).not.toBe(idC);
+		expect(idA).toMatch(/^need_[0-9a-f]{64}$/);
+
+		// Direct unit test of Human refusal + Bot retry determinism (including toolCallId fallback)
+		const makeUnitHost = (ownerKind: CloudOwnerKind, effect: PolicyEffect = "allow"): CloudToolHost => ({
+			env: typedEnv,
+			uid: "alice",
+			conversationId: "cc_unit_att_1",
+			now: () => 1_750_000_000_000,
+			getDataAccessMode: () => "unrestricted",
+			setDataAccessMode: async () => {},
+			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
+			getPinnedLanguage: () => null,
+			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
+			resolveMagpieCloud: async () => null,
+			resolveRemoteMcpServers: async () => [],
+			getOwnerKind: () => ownerKind,
+			getBotId: () => (ownerKind === "human" ? null : "bot_unit_1"),
+			getToolEffect: () => effect,
+		});
+
+		const humanNeed = createBotReportNeedTool(makeUnitHost("human"));
+		const humanNeedRes = await humanNeed.execute(
+			{ kind: "question", title: "Need input", body: "Should I proceed?" },
+			{ taskId: 1 } as never,
+			{} as never,
+		);
+		expect(humanNeedRes).toMatchObject({ isError: true });
+		expect((humanNeedRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
+
+		const humanMem = createBotProposeMemoryTool(makeUnitHost("human"));
+		const humanMemRes = await humanMem.execute(
+			{ title: "Preference", body: "User prefers concise replies" },
+			{ taskId: 2 } as never,
+			{} as never,
+		);
+		expect(humanMemRes).toMatchObject({ isError: true });
+		expect((humanMemRes as { output: Array<{ text: string }> }).output[0]?.text).toContain("policy_denied");
+
+		// Retrying with the exact same taskId/toolCallId emits identical itemId
+		const botNeed = createBotReportNeedTool(makeUnitHost("bot_persistent", "allow"));
+		const r1 = (await botNeed.execute(
+			{
+				kind: "suggestion",
+				title: "Merge PR #42",
+				body: "Tests are green on branch feat/42.",
+				url: "https://github.com/org/repo/pull/42",
+				workerBranch: "feat/42",
+				metadata: { pr: 42 },
+			},
+			{ toolCallId: "tc_retry_1" } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		const r2 = (await botNeed.execute(
+			{
+				kind: "suggestion",
+				title: "Merge PR #42",
+				body: "Tests are green on branch feat/42.",
+				url: "https://github.com/org/repo/pull/42",
+				workerBranch: "feat/42",
+				metadata: { pr: 42 },
+			},
+			{ toolCallId: "tc_retry_1" } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(r1.isError).not.toBe(true);
+		expect(r2.isError).not.toBe(true);
+		const p1 = JSON.parse(r1.output[0]!.text) as { ok: boolean; itemId: string; attentionSeq: number };
+		const p2 = JSON.parse(r2.output[0]!.text) as { ok: boolean; itemId: string; attentionSeq: number };
+		expect(p1.ok).toBe(true);
+		expect(p1.itemId).toBe(p2.itemId);
+		expect(typeof p1.attentionSeq).toBe("number");
+
+		// 2. End-to-end untrusted_external Bot turn calling bot_report_need (question & suggestion) and bot_propose_memory
+		await resetMockEdge();
+		const uid = "alice";
+		const convId = "cc_att_untrusted_bot_1";
+		await initConv(uid, convId, {
+			ownerKind: "bot_automated",
+			botId: "bot_ext_1",
+			trustClass: "untrusted_external",
+			botEpoch: 1,
+			toolEffects: {
+				bot_report_need: "allow",
+				bot_propose_memory: "allow",
+			},
+		});
+
+		let turn = 0;
+		const seenToolResults: Array<{ toolName: string; text: string; isError?: boolean }> = [];
+		setTestProviderStreamFactory((model, ctx) => {
+			turn++;
+			if (turn === 2) {
+				for (const msg of ctx.messages as Array<{ role?: string; toolName?: string; isError?: boolean; content?: Array<{ text?: string }> }>) {
+					if (msg.role === "toolResult" && msg.toolName) {
+						seenToolResults.push({
+							toolName: msg.toolName,
+							isError: msg.isError,
+							text: msg.content?.[0]?.text ?? "",
+						});
+					}
+				}
+			}
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				if (turn === 1) {
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("tc_q1", "bot_report_need", {
+								kind: "question",
+								title: "Which target branch?",
+								body: "Webhook came from release-v2; should I open the PR against main or release-v2?",
+							}),
+							toolCall("tc_s1", "bot_report_need", {
+								kind: "suggestion",
+								title: "Review hotfix branch",
+								body: "Prepared minimal patch on hotfix/webhook-parse.",
+								workerBranch: "hotfix/webhook-parse",
+								url: "https://example.com/diff/1",
+								metadata: { severity: "low" },
+							}),
+							toolCall("tc_m1", "bot_propose_memory", {
+								title: "Release branch convention",
+								body: "Always target release-v2 for backport PRs.",
+								hook: "backport branch target",
+								category: "workflow",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else {
+					const msg = makeAssistant(model, [{ type: "text", text: "Reported all needs to owner." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				}
+			});
+			return s;
+		});
+
+		const admitResp = await signedFetch(uid, convId, "POST", "/__internal/admit", {
+			body: {
+				producer: "webhook",
+				occurrenceId: "wh_att_1",
+				kind: "webhook",
+				triggerKind: "external_webhook",
+				trustClass: "untrusted_external",
+				botEpoch: 1,
+				message: "External webhook payload arrived",
+				toolEffects: {
+					bot_report_need: "allow",
+					bot_propose_memory: "allow",
+				},
+			},
+		});
+		expect(admitResp.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
+
+		await waitUntil(async () => (await getProjectionRequests()).length >= 3, "3 bot attention projections");
+		const projs = await getProjectionRequests();
+
+		expect(projs).toContainEqual(
+			expect.objectContaining({
+				kind: "bot_question",
+				convId,
+				botId: "bot_ext_1",
+				source: "conv",
+				state: "open",
+				toolName: "bot_report_need",
+				title: "Which target branch?",
+				body: "Webhook came from release-v2; should I open the PR against main or release-v2?",
+				projRev: 1,
+				metadata: expect.objectContaining({ needKind: "question" }),
+			}),
+		);
+		expect(projs).toContainEqual(
+			expect.objectContaining({
+				kind: "bot_need",
+				convId,
+				botId: "bot_ext_1",
+				source: "conv",
+				state: "open",
+				toolName: "bot_report_need",
+				title: "Review hotfix branch",
+				projRev: 1,
+				metadata: expect.objectContaining({
+					needKind: "suggestion",
+					workerBranch: "hotfix/webhook-parse",
+					url: "https://example.com/diff/1",
+					severity: "low",
+				}),
+			}),
+		);
+		const memProj = projs.find((p) => p.kind === "bot_memory_proposal");
+		expect(memProj).toEqual(
+			expect.objectContaining({
+				kind: "bot_memory_proposal",
+				convId,
+				botId: "bot_ext_1",
+				source: "conv",
+				state: "open",
+				toolName: "bot_propose_memory",
+				title: "Release branch convention",
+				body: "Always target release-v2 for backport PRs.",
+				projRev: 1,
+				metadata: expect.objectContaining({
+					title: "Release branch convention",
+					hook: "backport branch target",
+					category: "workflow",
+					scopeKey: "bot:bot_ext_1",
+				}),
+			}),
+		);
+		expect(memProj?.metadata).not.toHaveProperty("body");
+
+		// Verify tool outputs returned { ok: true, itemId, attentionSeq }
+		expect(seenToolResults.length).toBe(3);
+		for (const tr of seenToolResults) {
+			expect(tr.isError).not.toBe(true);
+			const parsed = JSON.parse(tr.text) as { ok: boolean; itemId: string; attentionSeq: number };
+			expect(parsed.ok).toBe(true);
+			expect(typeof parsed.itemId).toBe("string");
+			expect(parsed.itemId.length).toBeGreaterThan(10);
+			expect(typeof parsed.attentionSeq).toBe("number");
+		}
+	});
+
+	it("enforces exact memory_notes caps (120-char title, 150-char hook, 8192-byte body) on bot_propose_memory with zero silent truncation", async () => {
+		expect(MAX_PROPOSED_MEMORY_TITLE_CHARS).toBe(120);
+		expect(MAX_PROPOSED_MEMORY_HOOK_CHARS).toBe(150);
+		expect(MAX_PROPOSED_MEMORY_BODY_BYTES).toBe(8_192);
+
+		const makeBotHost = (): CloudToolHost => ({
+			env: typedEnv,
+			uid: "alice",
+			conversationId: "cc_unit_mem_caps_1",
+			now: () => 1_750_000_000_000,
+			getDataAccessMode: () => "unrestricted",
+			setDataAccessMode: async () => {},
+			getToolsConfig: () => ({ memory: true, web: false, mcp: false, browser: false }),
+			getPinnedLanguage: () => null,
+			getServiceBindingBudget: () => new ServiceBindingBudget(),
+			getProjectedContextBytes: async () => 0,
+			resolveMagpieCloud: async () => null,
+			resolveRemoteMcpServers: async () => [],
+			getOwnerKind: () => "bot_persistent",
+			getBotId: () => "bot_caps_1",
+			getToolEffect: () => "allow",
+		});
+
+		const memTool = createBotProposeMemoryTool(makeBotHost());
+
+		// 1. Exact boundary acceptance: 120 Unicode chars title (with astral emoji),
+		//    150 Unicode chars hook (after collapsing whitespace), and exact 8,192 UTF-8 byte body (multi-byte UTF-8)
+		const exactTitle = `${"T".repeat(110)}${"🚀".repeat(10)}`;
+		expect(Array.from(exactTitle).length).toBe(120);
+		expect(exactTitle.length).toBe(130); // UTF-16 code units exceed 120, Unicode chars == 120
+
+		const exactHookRaw = `  ${"H".repeat(70)}\n\t   ${"🚀".repeat(9)}  ${"k".repeat(69)}  `;
+		const exactHookExpected = `${"H".repeat(70)} ${"🚀".repeat(9)} ${"k".repeat(69)}`;
+		expect(Array.from(exactHookExpected).length).toBe(150);
+		expect(exactHookExpected.length).toBe(159); // UTF-16 code units exceed 150, Unicode chars == 150
+
+		// 100 x "é" (200 bytes) + 100 x "🚀" (400 bytes) + 7,592 x "a" = exactly 8,192 UTF-8 bytes
+		const exactBody = `${"é".repeat(100)}${"🚀".repeat(100)}${"a".repeat(8_192 - 200 - 400)}`;
+		expect(utf8ByteLength(exactBody)).toBe(8_192);
+		expect(exactBody.length).toBeLessThan(8_192);
+
+		const okRes = (await memTool.execute(
+			{
+				title: exactTitle,
+				body: exactBody,
+				hook: exactHookRaw,
+				category: "project",
+			},
+			{ taskId: 101 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(okRes.isError).not.toBe(true);
+		const okPayload = JSON.parse(okRes.output[0]!.text) as { ok: boolean; itemId: string };
+		expect(okPayload.ok).toBe(true);
+
+		const projs = await getProjectionRequests();
+		expect(projs.length).toBe(1);
+		const proj = projs[0]!;
+		expect(proj.kind).toBe("bot_memory_proposal");
+		expect(proj.title).toBe(exactTitle);
+		expect(proj.body).toBe(exactBody);
+		expect(utf8ByteLength(proj.body ?? "")).toBe(8_192);
+		expect(proj.metadata).toEqual({
+			title: exactTitle,
+			hook: exactHookExpected,
+			category: "project",
+			scopeKey: "bot:bot_caps_1",
+		});
+		expect(proj.metadata).not.toHaveProperty("body");
+
+		// 2. Reject over-cap inputs with `invalid_argument` (ZERO silent truncation, ZERO Edge projections!)
+		await resetMockEdge();
+
+		const overBodyRes = (await memTool.execute(
+			{
+				title: "Valid title",
+				body: `${exactBody}x`, // 8,193 UTF-8 bytes
+			},
+			{ taskId: 102 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(overBodyRes.isError).toBe(true);
+		expect(overBodyRes.output[0]?.text).toContain("invalid_argument");
+
+		const overTitleRes = (await memTool.execute(
+			{
+				title: `${exactTitle}X`, // 121 Unicode chars
+				body: "Valid body",
+			},
+			{ taskId: 103 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(overTitleRes.isError).toBe(true);
+		expect(overTitleRes.output[0]?.text).toContain("invalid_argument");
+
+		const overHookRes = (await memTool.execute(
+			{
+				title: "Valid title",
+				body: "Valid body",
+				hook: `${exactHookExpected}z`, // 151 Unicode chars
+			},
+			{ taskId: 104 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(overHookRes.isError).toBe(true);
+		expect(overHookRes.output[0]?.text).toContain("invalid_argument");
+
+		const emptyHookRes = (await memTool.execute(
+			{
+				title: "Valid title",
+				body: "Valid body",
+				hook: "  \n\t  ",
+			},
+			{ taskId: 105 } as never,
+			{} as never,
+		)) as { isError?: boolean; output: Array<{ text: string }> };
+		expect(emptyHookRes.isError).toBe(true);
+		expect(emptyHookRes.output[0]?.text).toContain("invalid_argument");
+
+		expect(await getProjectionRequests()).toEqual([]);
+	});
+});

@@ -66,6 +66,7 @@ fn non_derived_manifest_covers_rfc008_tables_and_is_disjoint_from_reindex_clear(
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "attention_closed",
     ] {
         assert!(non_derived.contains(required), "missing {required} from NON_DERIVED_TABLES");
         assert!(!derived.contains(required), "{required} must not be in REINDEX_CLEAR_TABLES");

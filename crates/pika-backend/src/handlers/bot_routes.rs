@@ -18,8 +18,8 @@ use crate::bots::{
     list_bot_automations, list_bot_needs, list_bot_projects, list_bot_runs,
     list_bot_webhook_deliveries_at, list_bot_webhooks, list_bots, move_bot, patch_bot,
     patch_bot_automation, patch_bot_need_from_node, patch_bot_run_from_node, patch_bot_webhook,
-    resolve_bot_need, resume_bot, revoke_bot_project_access, rotate_bot_webhook_secret, stop_bot,
-    undo_bot_memory, update_bot_memory_from_node,
+    resolve_bot_need, resume_bot_with_transport, revoke_bot_project_access,
+    rotate_bot_webhook_secret, stop_bot, undo_bot_memory, update_bot_memory_from_node,
 };
 use crate::query::{QueryParams, parse_bot_runs_limit};
 use crate::route_table::parse_empty_or_empty_json_object_body;
@@ -321,7 +321,10 @@ where
                 return Some(e.with_no_store().into_http_response());
             }
             let id = pct_decode(id_raw);
-            Some(resp_bot(200, resume_bot(env.meta, env.clock, &id)))
+            Some(resp_bot(
+                200,
+                resume_bot_with_transport(env.meta, env.clock, env.ws_transport, &id),
+            ))
         }
         ("GET", [id_raw, "pause-status"]) => {
             let id = pct_decode(id_raw);

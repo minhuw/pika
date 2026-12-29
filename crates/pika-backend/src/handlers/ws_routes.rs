@@ -143,7 +143,7 @@ where
     }
     let initial_frames = match kind {
         WsKind::NodeBrowser => build_node_browser_initial_frames(env.meta, env.ws_transport),
-        WsKind::CloudBrowser => build_cloud_browser_initial_frames(),
+        WsKind::CloudBrowser => build_cloud_browser_initial_frames(env.meta),
         WsKind::Node => Vec::new(),
     };
     HttpResponse::ws_accept(att, initial_frames)

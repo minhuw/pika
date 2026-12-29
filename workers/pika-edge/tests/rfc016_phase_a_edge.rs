@@ -868,7 +868,10 @@ async fn edge_two_await_approval_snapshot_binds_immutable_target_node_ceiling_an
     }))
     .unwrap();
     assert_eq!(
-        do_cloud_conv_approval_projection(&h.meta, &h.clock, &proj_req).into_result().unwrap().outcome,
+        do_cloud_conv_approval_projection(&h.meta, &h.clock, None, &proj_req)
+            .into_result()
+            .unwrap()
+            .outcome,
         "inserted"
     );
 
@@ -909,7 +912,7 @@ async fn edge_two_await_approval_snapshot_binds_immutable_target_node_ceiling_an
         "projRev": 1
     }))
     .unwrap();
-    do_cloud_conv_approval_projection(&h.meta, &h.clock, &no_trigger_proj)
+    do_cloud_conv_approval_projection(&h.meta, &h.clock, None, &no_trigger_proj)
         .into_result()
         .unwrap();
     let fail_closed = do_cloud_conv_approval_snapshot(

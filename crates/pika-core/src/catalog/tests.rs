@@ -82,6 +82,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "attention_closed",
         "cloud_agent_turn_bindings",
         "cloud_agent_session_watermarks",
         "cloud_agent_inbox",
@@ -120,8 +121,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "object_intents",
         "retired_objects",
     ];
-    assert_eq!(expected.len(), 85);
-    assert_eq!(NON_DERIVED_TABLES.len(), 58);
+    assert_eq!(expected.len(), 86);
+    assert_eq!(NON_DERIVED_TABLES.len(), 59);
     for name in expected {
         assert!(tables.contains(name), "missing table {name}");
     }
@@ -147,7 +148,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
     ] {
         assert!(!tables.contains(removed), "legacy table {removed} must be removed");
     }
-    assert_eq!(tables.len(), 85);
+    assert_eq!(tables.len(), 86);
     // Non-derived and reindex-clear manifests must be strictly disjoint.
     let non_derived_set: BTreeSet<&str> = NON_DERIVED_TABLES.iter().copied().collect();
     for derived in REINDEX_CLEAR_TABLES {
@@ -181,6 +182,7 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "waits",
         "revoked_node_tokens",
         "attention_items",
+        "attention_closed",
         "cloud_agent_turn_bindings",
         "cloud_agent_session_watermarks",
         "cloud_agent_inbox",
@@ -259,6 +261,8 @@ fn catalog_schema_initializes_all_tables_and_indexes() {
         "idx_attention_items_state_updated",
         "idx_attention_items_bot_state",
         "idx_attention_items_conv",
+        "idx_attention_items_seq",
+        "idx_attention_closed_seq",
         "idx_session_models_sid",
         "idx_session_day_sid",
         "idx_session_activity_day_sid",
@@ -1912,6 +1916,254 @@ fn webhook_outbox_and_relay_cloud_deliveries_dispatch_lifecycle() {
         ));
         assert!(settle_relay_cloud_delivery_tx(tx, "rcd_1", "delivered", None, 2_200)?);
         assert!(list_due_relay_cloud_deliveries(tx, 2_200, 10)?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn attention_items_pragma_free_upgrade_backfills_seq_and_closed() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    // Simulate a pre-v2 `0.11.0` DB whose `attention_items` table has ONLY the legacy 12 columns
+    // (NO `attention_seq`, NO `source`, NO `priority`, NO `attention_closed`, and no migration key).
+    meta.tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;\n\
+             CREATE TABLE attention_items (\n\
+                 item_id TEXT PRIMARY KEY,\n\
+                 kind TEXT NOT NULL,\n\
+                 conv_id TEXT,\n\
+                 bot_id TEXT,\n\
+                 state TEXT NOT NULL,\n\
+                 tool_name TEXT,\n\
+                 frozen_policy_target_json TEXT,\n\
+                 target_summary TEXT,\n\
+                 expires_at INTEGER,\n\
+                 proj_rev INTEGER NOT NULL DEFAULT 1,\n\
+                 created_at INTEGER NOT NULL,\n\
+                 updated_at INTEGER NOT NULL\n\
+             ) WITHOUT ROWID;",
+        )?;
+        set_u64_setting(tx, SETTING_MIGRATION_BOTS_V2_CUTOVER, 1)?;
+        tx.execute(
+            "INSERT INTO attention_items \
+                (item_id, kind, conv_id, bot_id, state, tool_name, target_summary, proj_rev, created_at, updated_at) \
+             VALUES \
+                ('old_b', 'host_approval', 'cc_1', 'bot_1', 'open', 'bash', 'Run cmd', 1, 1000, 2000), \
+                ('old_a', 'host_approval', 'cc_1', 'bot_1', 'completed', 'bash', 'Done cmd', 2, 1000, 1500), \
+                ('old_c', 'isolated_quota_full', NULL, 'bot_1', 'open', NULL, 'Quota', 1, 1000, 2500)",
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // First upgrade + idempotent re-run of `init_schema` must succeed without PRAGMA.
+    meta.tx(|tx| init_schema(tx)).unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.read(|r| {
+        assert_eq!(get_u64_setting(r, SETTING_ATTENTION_V2_COLS_ADDED)?, Some(1));
+        assert_eq!(get_attention_seq(r)?, 3);
+
+        let a = get_attention_item(r, "old_a")?.unwrap();
+        let b = get_attention_item(r, "old_b")?.unwrap();
+        let c = get_attention_item(r, "old_c")?.unwrap();
+        // Deterministic `(updated_at ASC, item_id ASC)` backfill order: old_a (1500), old_b (2000), old_c (2500)
+        assert_eq!(a.attention_seq, 1);
+        assert_eq!(b.attention_seq, 2);
+        assert_eq!(c.attention_seq, 3);
+        assert_eq!(a.source, "conv");
+        assert_eq!(a.priority, "normal");
+
+        // Terminal legacy row `old_a` was also recorded in `attention_closed`!
+        let closed = list_attention_closed_since(r, 0, 50)?;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].item_id, "old_a");
+        assert_eq!(closed[0].closed_state, "completed");
+        assert_eq!(closed[0].attention_seq, 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn attention_seq_monotonicity_incident_reopen_delete_cascade_and_prune() {
+    let meta = RusqliteMeta::in_memory().unwrap();
+    meta.tx(|tx| init_schema(tx)).unwrap();
+
+    meta.tx(|tx| {
+        let bot = BotV2Row {
+            bot_id: "bot_att_1".into(),
+            slug: "attbot".into(),
+            name: "Att Bot".into(),
+            description: String::new(),
+            avatar: String::new(),
+            soul_md: String::new(),
+            preset: "proposer".into(),
+            enabled: true,
+            paused: false,
+            bot_epoch: 1,
+            default_model: None,
+            default_thinking: None,
+            budget_cap_usd_micros: None,
+            budget_cap_tokens: None,
+            budget_period: "monthly".into(),
+            block_unpriced_models: false,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        insert_bot(tx, &bot)?;
+
+        // 1. Strict `attention_seq` monotonicity on upsert: insert (1) -> update (2) -> stale (stays 2) ->
+        //    terminal (3 + attention_closed) -> regression rejected (stays 3).
+        let mut appr = AttentionItemRow {
+            item_id: "appr_mono_1".into(),
+            kind: "host_approval".into(),
+            conv_id: Some("cc_m1".into()),
+            bot_id: Some("bot_att_1".into()),
+            state: "open".into(),
+            tool_name: Some("agent_spawn".into()),
+            frozen_policy_target_json: Some(r#"{"triggerKind":"owner_chat"}"#.into()),
+            target_summary: Some("Spawn worker".into()),
+            expires_at: Some(99_000),
+            proj_rev: 1,
+            created_at: 1_000,
+            updated_at: 1_000,
+            source: "conv".into(),
+            title: Some("Approve agent_spawn".into()),
+            body: None,
+            metadata_json: None,
+            resolution: None,
+            resolved_at: None,
+            node_id: None,
+            doc_id: None,
+            priority: "normal".into(),
+            attention_seq: 0,
+        };
+        let r1 = upsert_attention_item_monotone_tx(tx, &appr)?;
+        assert_eq!(r1.outcome, AttentionUpsertOutcome::Inserted);
+        assert_eq!(r1.attention_seq, 1);
+
+        // `resolve_local_attention_item_tx` MUST reject `host_approval`!
+        assert_eq!(
+            resolve_local_attention_item_tx(tx, "appr_mono_1", "dismissed", None, 1_050)?,
+            Err(LocalAttentionResolveError::ApprovalOwnedByConversationDo)
+        );
+        assert_eq!(get_attention_seq(tx)?, 1);
+
+        appr.proj_rev = 2;
+        appr.state = "executing".into();
+        appr.updated_at = 1_100;
+        let r2 = upsert_attention_item_monotone_tx(tx, &appr)?;
+        assert_eq!(r2.outcome, AttentionUpsertOutcome::Updated);
+        assert_eq!(r2.attention_seq, 2);
+
+        // Stale rev replay must NOT bump `attention_seq`.
+        let r_stale = upsert_attention_item_monotone_tx(tx, &appr)?;
+        assert_eq!(r_stale.outcome, AttentionUpsertOutcome::IgnoredStaleRev);
+        assert_eq!(r_stale.attention_seq, 2);
+        assert_eq!(get_attention_seq(tx)?, 2);
+
+        // Terminal update advances seq to 3 and writes `attention_closed`.
+        appr.proj_rev = 3;
+        appr.state = "completed".into();
+        appr.updated_at = 1_200;
+        let r3 = upsert_attention_item_monotone_tx(tx, &appr)?;
+        assert_eq!(r3.outcome, AttentionUpsertOutcome::Updated);
+        assert_eq!(r3.attention_seq, 3);
+
+        // Terminal -> open regression rejected with ZERO seq bump.
+        appr.proj_rev = 4;
+        appr.state = "open".into();
+        appr.updated_at = 1_300;
+        let r_reg = upsert_attention_item_monotone_tx(tx, &appr)?;
+        assert_eq!(r_reg.outcome, AttentionUpsertOutcome::IgnoredTerminalRegression);
+        assert_eq!(r_reg.attention_seq, 3);
+        assert_eq!(get_attention_seq(tx)?, 3);
+
+        // 2. `open_or_coalesce_incident_attention_tx`: coalesce open `isolated_quota_full`,
+        //    dismiss it, then re-open -> mints fresh ID without violating terminal monotonicity!
+        let q_params = IncidentAttentionParams {
+            kind: "isolated_quota_full",
+            source: "pika",
+            bot_id: Some("bot_att_1"),
+            node_id: None,
+            conv_id: None,
+            doc_id: None,
+            title: Some("Quota reached"),
+            body: Some("128 active"),
+            target_summary: Some("128 active"),
+            metadata_json: None,
+            priority: "high",
+        };
+        let q1 = open_or_coalesce_incident_attention_tx(tx, &q_params, 2_000)?;
+        assert_eq!(q1.outcome, AttentionUpsertOutcome::Inserted);
+        assert_eq!(q1.attention_seq, 4);
+        assert_eq!(q1.item.item_id, "isolated_quota_full:bot_att_1:4");
+
+        let q2 = open_or_coalesce_incident_attention_tx(tx, &q_params, 2_100)?;
+        assert_eq!(q2.outcome, AttentionUpsertOutcome::Updated);
+        assert_eq!(q2.item.item_id, q1.item.item_id);
+        assert_eq!(q2.item.proj_rev, 2);
+        assert_eq!(q2.attention_seq, 5);
+
+        let dismissed = resolve_local_attention_item_tx(
+            tx,
+            &q1.item.item_id,
+            "dismissed",
+            Some("ack"),
+            2_200,
+        )?
+        .unwrap();
+        assert_eq!(dismissed.state, "dismissed");
+        assert_eq!(dismissed.attention_seq, 6);
+
+        let q3 = open_or_coalesce_incident_attention_tx(tx, &q_params, 2_300)?;
+        assert_eq!(q3.outcome, AttentionUpsertOutcome::Inserted);
+        assert_ne!(q3.item.item_id, q1.item.item_id);
+        assert_eq!(q3.item.item_id, "isolated_quota_full:bot_att_1:7");
+        assert_eq!(q3.attention_seq, 7);
+        assert_eq!(get_attention_item(tx, &q1.item.item_id)?.unwrap().state, "dismissed");
+
+        // 3. Monotone ack watermark.
+        assert_eq!(set_attention_acked_seq(tx, 5)?, 5);
+        assert_eq!(set_attention_acked_seq(tx, 3)?, 5);
+        assert_eq!(get_attention_acked_seq(tx)?, 5);
+
+        // 4. `delete_bot_cascade` writes `cancelled` tombstones into `attention_closed` with monotonic seq.
+        let seq_before_del = get_attention_seq(tx)? as i64;
+        assert!(delete_bot_cascade(tx, "bot_att_1", 3_000)?);
+        let closed_after_del = list_attention_closed_since(tx, seq_before_del, 50)?;
+        assert_eq!(closed_after_del.len(), 3);
+        assert!(closed_after_del.iter().all(|c| c.closed_state == "cancelled"));
+        assert!(closed_after_del.windows(2).all(|w| w[0].attention_seq < w[1].attention_seq));
+        assert!(
+            list_attention_items_filtered(
+                tx,
+                &AttentionListFilter {
+                    bot_id: Some("bot_att_1".into()),
+                    limit: 50,
+                    ..Default::default()
+                }
+            )?
+            .is_empty()
+        );
+
+        // 5. `prune_attention_closed_tx` caps count & prunes expired tombstones.
+        let pruned_cap = prune_attention_closed_tx(tx, 3_000, 2, ATTENTION_CLOSED_RETENTION_MS)?;
+        assert_eq!(pruned_cap, 1);
+        let remaining = list_attention_closed_since(tx, 0, 50)?;
+        assert_eq!(remaining.len(), 2);
+
+        let pruned_age = prune_attention_closed_tx(
+            tx,
+            3_000 + ATTENTION_CLOSED_RETENTION_MS + 1,
+            2_000,
+            ATTENTION_CLOSED_RETENTION_MS,
+        )?;
+        assert_eq!(pruned_age, 2);
+        assert!(list_attention_closed_since(tx, 0, 50)?.is_empty());
         Ok(())
     })
     .unwrap();

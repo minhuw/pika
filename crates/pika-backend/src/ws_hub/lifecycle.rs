@@ -2,10 +2,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pika_core::catalog::{
-    BotUsagePricingStatus, CloudAgentEventUsageInput, IngestCloudAgentEventParams,
-    arbitrate_node_online_waits_tx, delete_node_channels_for_conn, get_blob_setting,
+    BotUsagePricingStatus, CloudAgentEventUsageInput, IncidentAttentionParams,
+    IngestCloudAgentEventParams, arbitrate_node_online_waits_tx, auto_resolve_open_attention_tx,
+    compute_bot_pause_drain_status, delete_node_channels_for_conn, get_blob_setting,
     ingest_cloud_agent_event_tx, list_all_bot_min_epochs, list_pending_node_deletes,
-    mark_relay_conn_offline, record_node_bot_epoch_ack_tx,
+    mark_relay_conn_offline, open_or_coalesce_incident_attention_tx, record_node_bot_epoch_ack_tx,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -16,9 +17,10 @@ use serde_json::{Value, json};
 use super::cloud_agent::commit_late_or_pending_cloud_agent_res_tx;
 use super::helpers::{delete_conn_ephemeral_tx, extract_raw_host, send_json};
 use super::nodes::{
-    broadcast_nodes_to_browsers, broadcast_nodes_to_browsers_excluding,
+    broadcast_attention_item, broadcast_nodes_to_browsers, broadcast_nodes_to_browsers_excluding,
     build_cloud_browser_initial_frames, build_node_browser_initial_frames, handle_node_frame_raw,
-    handle_node_ws_frame, replace_node_sockets, update_node_hello_tx,
+    handle_node_ws_frame, list_connected_control_node_ids, replace_node_sockets,
+    update_node_hello_tx,
 };
 use super::relay::handle_relay_ws_frame;
 use super::{
@@ -89,10 +91,38 @@ pub fn on_ws_close<M: Meta>(
     transport: &dyn WsTransport,
     conn_id: &str,
 ) -> anyhow::Result<()> {
-    let was_node = transport
+    let now_ms = transport
         .get_attachment(conn_id)
+        .map_or(1, |a| a.last_seen_ms.max(a.accepted_at_ms).max(1));
+    on_ws_close_at(meta, transport, conn_id, now_ms)
+}
+
+pub fn on_ws_close_at<M: Meta>(
+    meta: &M,
+    transport: &dyn WsTransport,
+    conn_id: &str,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    let closing_att = transport.get_attachment(conn_id);
+    let was_node = closing_att
+        .as_ref()
         .is_some_and(|a| a.kind == WsKind::Node);
-    let orphaned_channels = meta.tx(|tx| {
+    // Project `node_offline` only when a post-hello node socket disconnects and no replacement
+    // socket for the same node is already online.
+    let offline_node_id: Option<String> = closing_att
+        .as_ref()
+        .filter(|a| a.kind == WsKind::Node && a.hello_done)
+        .and_then(|a| a.node_id.clone())
+        .filter(|nid| {
+            !transport
+                .list_conns_with_tag(&format!("node:{nid}"))
+                .into_iter()
+                .any(|(other_cid, other_att)| {
+                    other_cid != conn_id && other_att.kind == WsKind::Node && other_att.hello_done
+                })
+        });
+
+    let (orphaned_channels, offline_attention) = meta.tx(|tx| {
         mark_relay_conn_offline(tx, conn_id)?;
         let peers = tx.query_map(
             "SELECT channel, node_conn_id, client_conn_id FROM node_channels WHERE node_conn_id = ?1 OR client_conn_id = ?1",
@@ -109,7 +139,65 @@ pub fn on_ws_close<M: Meta>(
             },
         )?;
         delete_node_channels_for_conn(tx, conn_id)?;
-        Ok(peers)
+
+        let mut projected_offline = None;
+        if let Some(ref nid) = offline_node_id {
+            let active_wait: Option<(Option<String>, String)> = tx.query_opt_map(
+                "SELECT bot_id, conversation_id FROM waits \
+                 WHERE kind = 'node_online' AND target_node_id = ?1 \
+                   AND state IN ('active', 'waking_event', 'waking_deadline') \
+                 LIMIT 1",
+                sql_params!(nid),
+                |r| Ok((r.get_opt_str(0)?.map(str::to_owned), r.get_str(1)?.to_owned())),
+            )?;
+            let live_bot_binding: Option<(Option<String>, String)> = if active_wait.is_none() {
+                tx.query_opt_map(
+                    "SELECT bot_id, conversation_id FROM cloud_agent_turn_bindings \
+                     WHERE node_id = ?1 AND bot_id IS NOT NULL \
+                     ORDER BY updated_at DESC LIMIT 1",
+                    sql_params!(nid),
+                    |r| Ok((r.get_opt_str(0)?.map(str::to_owned), r.get_str(1)?.to_owned())),
+                )?
+            } else {
+                None
+            };
+            if let Some((bot_id, conv_id)) = active_wait.or(live_bot_binding) {
+                let node_name: String = tx
+                    .query_scalar::<String>("SELECT name FROM nodes WHERE id = ?1 LIMIT 1", sql_params!(nid))?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| nid.clone());
+                let title = format!("Node {node_name} went offline");
+                let body = format!(
+                    "Node {node_name} disconnected while active waits or Bot turns depend on it."
+                );
+                let metadata_json = json!({
+                    "nodeId": nid,
+                    "nodeName": node_name,
+                    "conversationId": conv_id,
+                    "botId": bot_id,
+                })
+                .to_string();
+                let res = open_or_coalesce_incident_attention_tx(
+                    tx,
+                    &IncidentAttentionParams {
+                        kind: "node_offline",
+                        source: "node",
+                        bot_id: bot_id.as_deref(),
+                        node_id: Some(nid),
+                        conv_id: Some(&conv_id),
+                        doc_id: None,
+                        title: Some(&title),
+                        body: Some(&body),
+                        target_summary: Some(&node_name),
+                        metadata_json: Some(&metadata_json),
+                        priority: "high",
+                    },
+                    now_ms,
+                )?;
+                projected_offline = Some(res.item);
+            }
+        }
+        Ok((peers, projected_offline))
     })?;
     for (ch_id, peer_cid, code) in orphaned_channels {
         send_json(
@@ -117,6 +205,9 @@ pub fn on_ws_close<M: Meta>(
             &peer_cid,
             &json!({ "type": "close", "channel": ch_id, "code": code }),
         );
+    }
+    if let Some(ref item) = offline_attention {
+        broadcast_attention_item(transport, item);
     }
     if was_node {
         broadcast_nodes_to_browsers_excluding(meta, transport, Some(conn_id));
@@ -282,10 +373,29 @@ fn handle_cloud_control_ws_frame<M: Meta>(
         else {
             return Ok(());
         };
-        meta.tx(|tx| {
+        let connected_nodes = list_connected_control_node_ids(transport);
+        let connected_refs: Vec<&str> = connected_nodes.iter().map(String::as_str).collect();
+        let resolved_paused = meta.tx(|tx| {
             let _ = record_node_bot_epoch_ack_tx(tx, nid, bot_id, acked_epoch, now)?;
-            Ok(())
+            let drained_offline = compute_bot_pause_drain_status(tx, bot_id, &connected_refs)?
+                .is_some_and(|st| st.offline_nodes.is_empty());
+            if drained_offline {
+                auto_resolve_open_attention_tx(
+                    tx,
+                    "bot_paused",
+                    Some(bot_id),
+                    None,
+                    None,
+                    Some("all_nodes_acked"),
+                    now,
+                )
+            } else {
+                Ok(Vec::new())
+            }
         })?;
+        for item in &resolved_paused {
+            broadcast_attention_item(transport, item);
+        }
         return Ok(());
     }
     if msg_type == "cloud_agent.event" {
@@ -546,8 +656,17 @@ pub fn on_ws_message<M: Meta>(
                 } else {
                     0
                 };
-                let (bot_min_epochs, tenant_id) = meta.tx(|tx| {
+                let (bot_min_epochs, tenant_id, resolved_offline) = meta.tx(|tx| {
                     let _ = arbitrate_node_online_waits_tx(tx, nid, now)?;
+                    let resolved = auto_resolve_open_attention_tx(
+                        tx,
+                        "node_offline",
+                        None,
+                        Some(nid),
+                        None,
+                        Some("node_reconnected"),
+                        now,
+                    )?;
                     let epochs = if has_v1 {
                         Some(list_all_bot_min_epochs(tx)?)
                     } else {
@@ -560,8 +679,12 @@ pub fn on_ws_message<M: Meta>(
                             .and_then(|b| String::from_utf8(b).ok())
                             .filter(|s| !s.is_empty())
                     };
-                    Ok((epochs, tid))
+                    Ok((epochs, tid, resolved))
                 })?;
+
+                for item in &resolved_offline {
+                    broadcast_attention_item(transport, item);
+                }
 
                 send_json(
                     transport,
@@ -640,8 +763,17 @@ fn handle_ws_hello<M: Meta>(
             // Atomically arbitrate any `node_online` Waits (strict deadline priority!) and
             // snapshot initial sync state + `botMinEpochs` from the same SQLite DB before sending
             // `welcome` (`RFC-015` §4.1, `WaitLifecycle.tla`).
-            let (pending_deletes, bot_min_epochs, tenant_id) = meta.tx(|tx| {
+            let (pending_deletes, bot_min_epochs, tenant_id, resolved_offline) = meta.tx(|tx| {
                 let _ = arbitrate_node_online_waits_tx(tx, nid, now)?;
+                let resolved = auto_resolve_open_attention_tx(
+                    tx,
+                    "node_offline",
+                    None,
+                    Some(nid),
+                    None,
+                    Some("node_reconnected"),
+                    now,
+                )?;
                 let pending = list_pending_node_deletes(tx, nid, 500)?
                     .into_iter()
                     .map(|p| p.root_session_id)
@@ -658,8 +790,12 @@ fn handle_ws_hello<M: Meta>(
                         .and_then(|b| String::from_utf8(b).ok())
                         .filter(|s| !s.is_empty())
                 };
-                Ok((pending, epochs, tid))
+                Ok((pending, epochs, tid, resolved))
             })?;
+
+            for item in &resolved_offline {
+                broadcast_attention_item(transport, item);
+            }
 
             send_json(
                 transport,
@@ -698,7 +834,7 @@ fn handle_ws_hello<M: Meta>(
             att.hello_done = true;
             att.last_seen_ms = now;
             transport.update_attachment(conn_id, &att);
-            for frame in build_cloud_browser_initial_frames() {
+            for frame in build_cloud_browser_initial_frames(meta) {
                 transport.send_text(conn_id, &frame);
             }
         }

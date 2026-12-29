@@ -22,6 +22,7 @@ let state = {
 	policyDecisionResponses: [],
 	approvalProjectionResponse: null,
 	approvalProjectionResponses: [],
+	attentionSeq: 0,
 	pauseCutoffAckResponse: null,
 	pauseCutoffAckResponses: [],
 	waitResponse: null,
@@ -50,6 +51,7 @@ function resetState() {
 		policyDecisionResponses: [],
 		approvalProjectionResponse: null,
 		approvalProjectionResponses: [],
+		attentionSeq: 0,
 		pauseCutoffAckResponse: null,
 		pauseCutoffAckResponses: [],
 		waitResponse: null,
@@ -185,7 +187,18 @@ export default {
 				state.approvalProjectionResponses.length > 0
 					? state.approvalProjectionResponses.shift()
 					: state.approvalProjectionResponse;
-			return makeResponse(next, 200, { ok: true });
+			if (next) return makeResponse(next, 200, { ok: true });
+			let parsed = {};
+			try {
+				parsed = JSON.parse(body || "{}");
+			} catch {}
+			state.attentionSeq = Number(state.attentionSeq || 0) + 1;
+			return makeResponse(null, 200, {
+				ok: true,
+				outcome: "inserted",
+				attentionSeq: state.attentionSeq,
+				itemId: parsed.itemId ?? parsed.approvalId ?? "unknown",
+			});
 		}
 		if (url.pathname.endsWith("/__internal/cloud-conv/pause-cutoff-ack")) {
 			const next =

@@ -11,8 +11,8 @@ use crate::traits::{MetaRead, MetaReadExt, MetaTx};
 use crate::util::sha256_16;
 
 use super::ddl::{
-    BOTS_V1_DROP_SQL, BOTS_V2_SCHEMA_SQL, CATALOG_SCHEMA_SQL, CLOUD_CONVERSATIONS_V2_SCHEMA_SQL,
-    PROJECTS_MN_SCHEMA_SQL,
+    ATTENTION_ITEMS_SEQ_INDEX_SQL, BOTS_V1_DROP_SQL, BOTS_V2_SCHEMA_SQL, CATALOG_SCHEMA_SQL,
+    CLOUD_CONVERSATIONS_V2_SCHEMA_SQL, PROJECTS_MN_SCHEMA_SQL,
 };
 
 pub const SCHEMA_USER_VERSION: i64 = 1;
@@ -23,6 +23,12 @@ pub const SETTING_TOMBSTONE_GEN: &str = "tombstone_gen";
 pub const SETTING_CATALOG_REV: &str = "catalog_rev";
 pub const SETTING_PRICE_GEN: &str = "price_gen";
 pub const SETTING_DERIVED_GENERATION: &str = "derived_generation";
+pub const SETTING_ATTENTION_SEQ: &str = "attention_seq";
+pub const SETTING_ATTENTION_ACKED_SEQ: &str = "attention_acked_seq";
+/// Set once `attention_items` v2 columns (`source`, `title`, `body`, `metadata_json`,
+/// `resolution`, `resolved_at`, `node_id`, `doc_id`, `priority`, `attention_seq`) exist
+/// and pre-existing rows have been backfilled with monotonic `attention_seq`.
+pub const SETTING_ATTENTION_V2_COLS_ADDED: &str = "migration:attention_v2_cols";
 
 /// Set once `streams.seal_due_ms` exists.
 const SETTING_STREAMS_SEAL_DUE_ADDED: &str = "migration:streams_seal_due_ms";
@@ -71,6 +77,25 @@ fn sqlite_table_exists(r: &dyn MetaRead, name: &str) -> Result<bool> {
     )
 }
 
+fn ddl_has_column(ddl: &str, col_name: &str) -> bool {
+    let bytes = ddl.as_bytes();
+    let needle = col_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_idx = i + needle.len();
+            let after_ok = after_idx == bytes.len()
+                || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
     tx.execute_batch(CATALOG_SCHEMA_SQL)?;
     // Cloudflare Durable Objects SQLite (`workerd`) forbids `PRAGMA user_version = ...`
@@ -93,6 +118,7 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         SETTING_CATALOG_REV,
         SETTING_PRICE_GEN,
         SETTING_DERIVED_GENERATION,
+        SETTING_ATTENTION_SEQ,
     ] {
         tx.execute(
             "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
@@ -136,6 +162,113 @@ pub fn init_schema(tx: &mut dyn MetaTx) -> Result<()> {
         }
         set_u64_setting(tx, SETTING_WAITS_CONTEXT_COLS_ADDED, 1)?;
     }
+
+    // Ensure `attention_items` v2 columns & monotonic `attention_seq` exist on both fresh and
+    // pre-existing `0.11.0` DBs without executing `PRAGMA` statements (forbidden in DO SQLite).
+    if get_u64_setting(tx, SETTING_ATTENTION_V2_COLS_ADDED)?.is_none() {
+        let att_ddl = tx
+            .query_scalar::<String>(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'attention_items' LIMIT 1",
+                &[],
+            )?
+            .unwrap_or_default();
+        let cols: &[(&str, &str)] = &[
+            (
+                "source",
+                "ALTER TABLE attention_items ADD COLUMN source TEXT NOT NULL DEFAULT 'conv';",
+            ),
+            ("title", "ALTER TABLE attention_items ADD COLUMN title TEXT;"),
+            ("body", "ALTER TABLE attention_items ADD COLUMN body TEXT;"),
+            (
+                "metadata_json",
+                "ALTER TABLE attention_items ADD COLUMN metadata_json TEXT;",
+            ),
+            (
+                "resolution",
+                "ALTER TABLE attention_items ADD COLUMN resolution TEXT;",
+            ),
+            (
+                "resolved_at",
+                "ALTER TABLE attention_items ADD COLUMN resolved_at INTEGER;",
+            ),
+            (
+                "node_id",
+                "ALTER TABLE attention_items ADD COLUMN node_id TEXT;",
+            ),
+            (
+                "doc_id",
+                "ALTER TABLE attention_items ADD COLUMN doc_id TEXT;",
+            ),
+            (
+                "priority",
+                "ALTER TABLE attention_items ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'high'));",
+            ),
+            (
+                "attention_seq",
+                "ALTER TABLE attention_items ADD COLUMN attention_seq INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ];
+        for (col_name, alter_sql) in cols {
+            if !ddl_has_column(&att_ddl, col_name) {
+                tx.execute_batch(alter_sql)?;
+            }
+        }
+        tx.execute_batch(ATTENTION_ITEMS_SEQ_INDEX_SQL)?;
+
+        struct LegacyAttentionBackfillRow {
+            item_id: String,
+            kind: String,
+            conv_id: Option<String>,
+            bot_id: Option<String>,
+            state: String,
+            updated_at: i64,
+        }
+        let legacy_rows: Vec<LegacyAttentionBackfillRow> = tx
+            .query(
+                "SELECT item_id, kind, conv_id, bot_id, state, updated_at \
+                 FROM attention_items \
+                 WHERE attention_seq <= 0 \
+                 ORDER BY updated_at ASC, item_id ASC",
+                &[],
+            )?
+            .into_iter()
+            .map(|row| {
+                Ok(LegacyAttentionBackfillRow {
+                    item_id: row.get_str(0)?.to_owned(),
+                    kind: row.get_str(1)?.to_owned(),
+                    conv_id: row.get_opt_str(2)?.map(str::to_owned),
+                    bot_id: row.get_opt_str(3)?.map(str::to_owned),
+                    state: row.get_str(4)?.to_owned(),
+                    updated_at: row.get_i64(5)?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        for row in legacy_rows {
+            let seq = bump_attention_seq(tx)? as i64;
+            tx.execute(
+                "UPDATE attention_items SET attention_seq = ?2 WHERE item_id = ?1",
+                sql_params!(&row.item_id, seq),
+            )?;
+            if super::bots::is_attention_state_terminal(&row.state) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO attention_closed \
+                        (item_id, kind, conv_id, bot_id, closed_state, attention_seq, closed_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    sql_params!(
+                        &row.item_id,
+                        &row.kind,
+                        row.conv_id.as_deref(),
+                        row.bot_id.as_deref(),
+                        &row.state,
+                        seq,
+                        row.updated_at,
+                    ),
+                )?;
+            }
+        }
+        set_u64_setting(tx, SETTING_ATTENTION_V2_COLS_ADDED, 1)?;
+    }
+    tx.execute_batch(ATTENTION_ITEMS_SEQ_INDEX_SQL)?;
 
     // Migration 2 (`migration:projects_mn_backfill`): migrate legacy `projects(key, ...)` +
     // physical project memory scopes + sessions into logical `projects(id)` + M:N `project_repos`.
@@ -535,6 +668,25 @@ pub fn bump_catalog_rev(tx: &mut dyn MetaTx) -> Result<u64> {
 
 pub fn bump_derived_generation(tx: &mut dyn MetaTx) -> Result<u64> {
     bump_u64_setting(tx, SETTING_DERIVED_GENERATION)
+}
+
+pub fn get_attention_seq(r: &dyn MetaRead) -> Result<u64> {
+    Ok(get_u64_setting(r, SETTING_ATTENTION_SEQ)?.unwrap_or(0))
+}
+
+pub fn bump_attention_seq(tx: &mut dyn MetaTx) -> Result<u64> {
+    bump_u64_setting(tx, SETTING_ATTENTION_SEQ)
+}
+
+pub fn get_attention_acked_seq(r: &dyn MetaRead) -> Result<u64> {
+    Ok(get_u64_setting(r, SETTING_ATTENTION_ACKED_SEQ)?.unwrap_or(0))
+}
+
+pub fn set_attention_acked_seq(tx: &mut dyn MetaTx, seq: u64) -> Result<u64> {
+    let cur = get_attention_acked_seq(tx)?;
+    let next = cur.max(seq);
+    set_u64_setting(tx, SETTING_ATTENTION_ACKED_SEQ, next)?;
+    Ok(next)
 }
 
 // ============================================================================

@@ -341,6 +341,73 @@ pub fn parse_bot_runs_limit(qp: &QueryParams) -> Result<usize, ApiError> {
     Ok(qp.opt_usize_min("limit", 1)?.unwrap_or(50))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttentionListQuery {
+    pub since_seq: Option<i64>,
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    pub bot_id: Option<String>,
+    pub limit: usize,
+}
+
+pub fn parse_attention_list_query(qp: &QueryParams) -> Result<AttentionListQuery, ApiError> {
+    let since_seq = match qp.opt_int::<i64>("sinceSeq")? {
+        None => None,
+        Some(n) if n >= 0 => Some(n),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "sinceSeq must be a non-negative integer",
+            ));
+        }
+    };
+    let state = match qp.get("state") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !pika_core::catalog::is_valid_attention_state(trimmed) {
+                return Err(ApiError::bad_request("invalid attention state"));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let kind = match qp.get("kind") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !pika_core::catalog::is_valid_attention_kind(trimmed) {
+                return Err(ApiError::bad_request("invalid attention kind"));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let bot_id = match qp.get("botId") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(ApiError::bad_request("invalid botId"));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let limit = match qp.opt_int::<usize>("limit")? {
+        None => 100,
+        Some(n) if (1..=200).contains(&n) => n,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "limit must be an integer from 1 to 200",
+            ));
+        }
+    };
+    Ok(AttentionListQuery {
+        since_seq,
+        state,
+        kind,
+        bot_id,
+        limit,
+    })
+}
+
 pub fn parse_relay_room_detail_query(qp: &QueryParams) -> Result<(usize, u64), ApiError> {
     let limit = qp.opt_usize_min("limit", 1)?.unwrap_or(100);
     let after = qp.opt_int::<u64>("after")?.unwrap_or(0);

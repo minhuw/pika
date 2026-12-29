@@ -918,9 +918,22 @@ pub fn settle_wait_after_admit_tx<M: pika_core::traits::Meta>(
 }
 
 /// Settles a dispatched `bot_schedule_claims` row after a `POST /__internal/admit` attempt
-/// (`RFC-016` §3.1).
+/// (`RFC-016` §3.1). On terminal `"cancelled"`, projects/coalesces a `bot_failure` `AttentionItem`.
 pub fn settle_schedule_after_admit_tx<M: pika_core::traits::Meta>(
     meta: &M,
+    claim: &pika_core::catalog::BotScheduleClaimRow,
+    is_once: bool,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    settle_schedule_after_admit_tx_with_ws(meta, None, claim, is_once, outcome, now_ms)
+}
+
+/// Like [`settle_schedule_after_admit_tx`], also broadcasting `attention_updated` when a terminal
+/// schedule cancellation projects a `bot_failure` `AttentionItem`.
+pub fn settle_schedule_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
+    meta: &M,
+    ws_transport: Option<&dyn pika_backend::ws_hub::WsTransport>,
     claim: &pika_core::catalog::BotScheduleClaimRow,
     is_once: bool,
     outcome: crate::cloud_edge::InternalAdmitSendOutcome,
@@ -943,16 +956,59 @@ pub fn settle_schedule_after_admit_tx<M: pika_core::traits::Meta>(
             }
         }
     };
-    meta.tx(|tx| {
-        pika_core::catalog::settle_schedule_claim_tx(
+    let (settled, projected) = meta.tx(|tx| {
+        let settled = pika_core::catalog::settle_schedule_claim_tx(
             tx,
             &claim.automation_id,
             claim.schedule_rev,
             claim.utc_slot_ms,
             terminal,
             now_ms,
-        )
-    })
+        )?;
+        let projected = if settled && terminal == "cancelled" {
+            let conv_opt = (!claim.conv_id.is_empty()
+                && !claim.conv_id.starts_with("uninitialized:"))
+            .then_some(claim.conv_id.as_str());
+            let title = "Scheduled bot run failed";
+            let body = format!(
+                "Automation {} slot {} could not be admitted and was cancelled.",
+                claim.automation_id, claim.utc_slot_ms
+            );
+            let meta_json = serde_json::json!({
+                "sourceKind": "schedule",
+                "automationId": claim.automation_id,
+                "scheduleRev": claim.schedule_rev,
+                "utcSlotMs": claim.utc_slot_ms,
+                "terminalState": terminal,
+            })
+            .to_string();
+            let res = pika_core::catalog::open_or_coalesce_incident_attention_tx(
+                tx,
+                &pika_core::catalog::IncidentAttentionParams {
+                    kind: "bot_failure",
+                    source: "pika",
+                    bot_id: Some(&claim.bot_id),
+                    node_id: None,
+                    conv_id: conv_opt,
+                    doc_id: None,
+                    title: Some(title),
+                    body: Some(&body),
+                    target_summary: Some(&claim.automation_id),
+                    metadata_json: Some(&meta_json),
+                    priority: "high",
+                },
+                now_ms,
+            )?;
+            Some(res.item)
+        } else {
+            None
+        };
+        Ok((settled, projected))
+    })?;
+    if let (Some(tr), Some(item)) = (ws_transport, projected.as_ref()) {
+        pika_backend::ws_hub::broadcast_attention_item(tr, item);
+    }
+    Ok(settled)
 }
 
 /// Resolves the optional `projectId` for a `bot_webhook_outbox` row from its frozen envelope,
@@ -1027,8 +1083,21 @@ pub fn prepare_webhook_outbox_admit_body(
 /// Settles a `bot_webhook_outbox` row after a `ConversationDO POST /__internal/admit` attempt:
 /// `Delivered` -> `"settled"`, `PermanentReject` -> `"dead_letter"`, `TransientRetry` ->
 /// `"expired"` once `now_ms >= row.expires_at` (otherwise keeps retrying until `expires_at`).
+/// On terminal `"dead_letter"` or `"expired"`, projects/coalesces a `bot_failure` `AttentionItem`.
 pub fn settle_webhook_outbox_after_admit_tx<M: pika_core::traits::Meta>(
     meta: &M,
+    row: &pika_core::catalog::BotWebhookOutboxRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    settle_webhook_outbox_after_admit_tx_with_ws(meta, None, row, outcome, now_ms)
+}
+
+/// Like [`settle_webhook_outbox_after_admit_tx`], also broadcasting `attention_updated` when a
+/// terminal webhook failure projects a `bot_failure` `AttentionItem`.
+pub fn settle_webhook_outbox_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
+    meta: &M,
+    ws_transport: Option<&dyn pika_backend::ws_hub::WsTransport>,
     row: &pika_core::catalog::BotWebhookOutboxRow,
     outcome: crate::cloud_edge::InternalAdmitSendOutcome,
     now_ms: i64,
@@ -1044,7 +1113,50 @@ pub fn settle_webhook_outbox_after_admit_tx<M: pika_core::traits::Meta>(
             }
         }
     };
-    meta.tx(|tx| pika_core::catalog::settle_webhook_outbox_tx(tx, &row.receipt_id, terminal, now_ms))
+    let (settled, projected) = meta.tx(|tx| {
+        let settled =
+            pika_core::catalog::settle_webhook_outbox_tx(tx, &row.receipt_id, terminal, now_ms)?;
+        let projected = if settled && matches!(terminal, "dead_letter" | "expired") {
+            let conv_opt = (!row.conv_id.trim().is_empty()).then_some(row.conv_id.as_str());
+            let title = "Bot webhook delivery failed";
+            let body = format!(
+                "Webhook receipt {} failed with terminal state {terminal}.",
+                row.receipt_id
+            );
+            let meta_json = serde_json::json!({
+                "sourceKind": "webhook",
+                "webhookId": row.webhook_id,
+                "receiptId": row.receipt_id,
+                "terminalState": terminal,
+            })
+            .to_string();
+            let res = pika_core::catalog::open_or_coalesce_incident_attention_tx(
+                tx,
+                &pika_core::catalog::IncidentAttentionParams {
+                    kind: "bot_failure",
+                    source: "pika",
+                    bot_id: Some(&row.bot_id),
+                    node_id: None,
+                    conv_id: conv_opt,
+                    doc_id: None,
+                    title: Some(title),
+                    body: Some(&body),
+                    target_summary: Some(&row.receipt_id),
+                    metadata_json: Some(&meta_json),
+                    priority: "high",
+                },
+                now_ms,
+            )?;
+            Some(res.item)
+        } else {
+            None
+        };
+        Ok((settled, projected))
+    })?;
+    if let (Some(tr), Some(item)) = (ws_transport, projected.as_ref()) {
+        pika_backend::ws_hub::broadcast_attention_item(tr, item);
+    }
+    Ok(settled)
 }
 
 /// Prepares the `ConversationDO POST /__internal/admit` payload for a `#room` Bot mention
@@ -1084,8 +1196,21 @@ pub fn prepare_room_delivery_admit_body(
 
 /// Settles or schedules retry backoff for a `relay_cloud_deliveries` row after a
 /// `ConversationDO POST /__internal/admit` attempt (`RFC-016` §5.1).
+/// On terminal `"dead_letter"`, projects/coalesces a `bot_failure` `AttentionItem`.
 pub fn settle_room_delivery_after_admit_tx<M: pika_core::traits::Meta>(
     meta: &M,
+    delivery: &pika_core::catalog::RelayCloudDeliveryRow,
+    outcome: crate::cloud_edge::InternalAdmitSendOutcome,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    settle_room_delivery_after_admit_tx_with_ws(meta, None, delivery, outcome, now_ms)
+}
+
+/// Like [`settle_room_delivery_after_admit_tx`], also broadcasting `attention_updated` when a
+/// terminal room delivery dead-letter projects a `bot_failure` `AttentionItem`.
+pub fn settle_room_delivery_after_admit_tx_with_ws<M: pika_core::traits::Meta>(
+    meta: &M,
+    ws_transport: Option<&dyn pika_backend::ws_hub::WsTransport>,
     delivery: &pika_core::catalog::RelayCloudDeliveryRow,
     outcome: crate::cloud_edge::InternalAdmitSendOutcome,
     now_ms: i64,
@@ -1100,15 +1225,57 @@ pub fn settle_room_delivery_after_admit_tx<M: pika_core::traits::Meta>(
                 now_ms,
             )
         }),
-        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => meta.tx(|tx| {
-            pika_core::catalog::settle_relay_cloud_delivery_tx(
-                tx,
-                &delivery.delivery_id,
-                "dead_letter",
-                None,
-                now_ms,
-            )
-        }),
+        crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject => {
+            let (settled, projected) = meta.tx(|tx| {
+                let settled = pika_core::catalog::settle_relay_cloud_delivery_tx(
+                    tx,
+                    &delivery.delivery_id,
+                    "dead_letter",
+                    None,
+                    now_ms,
+                )?;
+                let projected = if settled {
+                    let title = format!("Bot #{} delivery failed", delivery.room);
+                    let body = format!(
+                        "Room mention delivery {} in #{} dead-lettered.",
+                        delivery.delivery_id, delivery.room
+                    );
+                    let meta_json = serde_json::json!({
+                        "sourceKind": "room_delivery",
+                        "deliveryId": delivery.delivery_id,
+                        "room": delivery.room,
+                        "msgId": delivery.msg_id,
+                        "terminalState": "dead_letter",
+                    })
+                    .to_string();
+                    let res = pika_core::catalog::open_or_coalesce_incident_attention_tx(
+                        tx,
+                        &pika_core::catalog::IncidentAttentionParams {
+                            kind: "bot_failure",
+                            source: "pika",
+                            bot_id: Some(&delivery.bot_id),
+                            node_id: None,
+                            conv_id: None,
+                            doc_id: None,
+                            title: Some(&title),
+                            body: Some(&body),
+                            target_summary: Some(&delivery.room),
+                            metadata_json: Some(&meta_json),
+                            priority: "high",
+                        },
+                        now_ms,
+                    )?;
+                    Some(res.item)
+                } else {
+                    None
+                };
+                Ok((settled, projected))
+            })?;
+            if let (Some(tr), Some(item)) = (ws_transport, projected.as_ref()) {
+                pika_backend::ws_hub::broadcast_attention_item(tr, item);
+            }
+            Ok(settled)
+        }
         crate::cloud_edge::InternalAdmitSendOutcome::TransientRetry => {
             let shift = u32::try_from(delivery.attempts.clamp(0, 5)).unwrap_or(5);
             let retry_at =
@@ -1280,6 +1447,9 @@ mod wasm_do {
         AuthError, IceServersResponse, TurnHttpClient, cloudflare_turn_url,
         parse_cloudflare_turn_response,
     };
+    use pika_backend::handlers::attention_routes::{
+        AttentionResolveRequest, AttentionResolveRpcReq, resolve_attention_item,
+    };
     use pika_backend::handlers::{
         DispatchEffects, HandlerContext, HttpResponse, PreflightOutcome, PreflightRequest,
         finalize_http_response, handle_http_request_preflighted, ingest_core_err_api,
@@ -1292,8 +1462,8 @@ mod wasm_do {
     };
     use pika_backend::route_table::RouteId;
     use pika_backend::split_rpc::{
-        AuthNodeReq, AuthOwnerReq, CloudConvAccessRpcReq, CloudConvActivateRpcReq,
-        CloudConvActivateRpcResp, CloudConvApprovalProjectionRpcReq,
+        AttentionLookupRpcReq, AuthNodeReq, AuthOwnerReq, CloudConvAccessRpcReq,
+        CloudConvActivateRpcReq, CloudConvActivateRpcResp, CloudConvApprovalProjectionRpcReq,
         CloudConvApprovalSnapshotRpcReq, CloudConvBeginReleaseRpcReq, CloudConvBeginSealRpcReq,
         CloudConvBotBudgetCheckRpcReq, CloudConvBotBudgetRecordRpcReq,
         CloudConvClearSealBarrierRpcReq, CloudConvConfigRpcReq, CloudConvCreateRpcReq,
@@ -1308,11 +1478,12 @@ mod wasm_do {
         PreflightRpcReq, ReadPinPageOutcome, ReadPinPageReq, ReadPinRpcReq, ReadSealedFallbackReq,
         ReadTailChunkReq, RegisterIntentsReq, SearchPlanRpcOutcome, SearchPlanRpcReq,
         SearchResolveRpcReq, SessionReadPlanReq, StreamDeletedReq, do_acquire_read_pin,
-        do_auth_node, do_auth_owner, do_cloud_conv_activate, do_cloud_conv_approval_projection,
-        do_cloud_conv_approval_snapshot, do_cloud_conv_begin_release, do_cloud_conv_begin_seal,
-        do_cloud_conv_bot_budget_check, do_cloud_conv_bot_budget_record,
-        do_cloud_conv_clear_seal_barrier, do_cloud_conv_config, do_cloud_conv_create,
-        do_cloud_conv_delete, do_cloud_conv_get, do_cloud_conv_latch, do_cloud_conv_list,
+        do_attention_lookup, do_auth_node, do_auth_owner, do_cloud_conv_activate,
+        do_cloud_conv_approval_projection, do_cloud_conv_approval_snapshot,
+        do_cloud_conv_begin_release, do_cloud_conv_begin_seal, do_cloud_conv_bot_budget_check,
+        do_cloud_conv_bot_budget_record, do_cloud_conv_clear_seal_barrier, do_cloud_conv_config,
+        do_cloud_conv_create, do_cloud_conv_create_with_ws, do_cloud_conv_delete_with_ws,
+        do_cloud_conv_get, do_cloud_conv_latch, do_cloud_conv_list,
         do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_meta,
         do_cloud_conv_patch, do_cloud_conv_pause_cutoff_ack, do_cloud_conv_policy_decision,
         do_cloud_conv_release, do_cloud_conv_repair_begin, do_cloud_conv_repair_complete,
@@ -1355,9 +1526,9 @@ mod wasm_do {
         prepare_wait_fired_admit_body, prepare_webhook_outbox_admit_body,
         request_search_busy_flush, resolve_room_logical_project_id,
         resolve_webhook_outbox_project_id, retry_lagging_bot_epoch_syncs,
-        settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx,
-        settle_schedule_after_admit_tx, settle_wait_after_admit_tx,
-        settle_webhook_outbox_after_admit_tx, validate_js_date_ms,
+        settle_cloud_agent_wake_after_admit_tx, settle_room_delivery_after_admit_tx_with_ws,
+        settle_schedule_after_admit_tx_with_ws, settle_wait_after_admit_tx,
+        settle_webhook_outbox_after_admit_tx_with_ws, validate_js_date_ms,
     };
     use crate::do_meta::DoMeta;
     use crate::platform::{
@@ -1644,7 +1815,12 @@ mod wasm_do {
                     }));
                 }
                 let ws_transport = WasmWsTransport { state: &self.state };
-                let _ = crate::ws_hub::on_ws_close(&self.meta, &ws_transport, &att.conn_id);
+                let _ = crate::ws_hub::on_ws_close_at(
+                    &self.meta,
+                    &ws_transport,
+                    &att.conn_id,
+                    WasmClock.now_ms(),
+                );
             }
         }
 
@@ -1935,12 +2111,14 @@ mod wasm_do {
                         thinking: bot.default_thinking,
                         ..Default::default()
                     };
-                    match do_cloud_conv_create(
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    match do_cloud_conv_create_with_ws(
                         meta,
                         worker_cfg,
                         &clock,
                         &id_gen,
                         Some(cached_default_model_catalog()),
+                        Some(&ws_transport),
                         &create_req,
                     )
                     .into_result()
@@ -2319,12 +2497,14 @@ mod wasm_do {
                     // RFC-010 §4.1.3 #1: Pre-tx alarm arming BEFORE synchronous `meta.tx`.
                     self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
                         .await?;
-                    let resp = do_cloud_conv_create(
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let resp = do_cloud_conv_create_with_ws(
                         meta,
                         &worker_cfg,
                         &clock,
                         &id_gen,
                         Some(cached_default_model_catalog()),
+                        Some(&ws_transport),
                         &parsed,
                     );
                     if let Some(CloudConvCreateRpcResp::NeedsInit {
@@ -2408,7 +2588,14 @@ mod wasm_do {
                     let now_ms = clock.now_ms();
                     self.schedule_alarm_at(now_ms.saturating_add(PRE_TX_ALARM_LEAD_MS))
                         .await?;
-                    let resp = do_cloud_conv_delete(meta, &engine_cfg, &clock, &parsed);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let resp = do_cloud_conv_delete_with_ws(
+                        meta,
+                        &engine_cfg,
+                        &clock,
+                        Some(&ws_transport),
+                        &parsed,
+                    );
                     if let Some(data) = &resp.data
                         && let Some(ts) = data.followup_alarm_ms
                     {
@@ -2464,7 +2651,60 @@ mod wasm_do {
                 }
                 "/__internal/cloud-conv-approval-projection" => {
                     let parsed: CloudConvApprovalProjectionRpcReq = parse_rpc!(&body);
-                    let resp = do_cloud_conv_approval_projection(meta, &clock, &parsed);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let resp = do_cloud_conv_approval_projection(
+                        meta,
+                        &clock,
+                        Some(&ws_transport),
+                        &parsed,
+                    );
+                    json_response(200, &resp)
+                }
+                "/__internal/attention-projection" => {
+                    let mut parsed: CloudConvApprovalProjectionRpcReq = parse_rpc!(&body);
+                    if parsed
+                        .source
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        parsed.source = Some("docs".to_owned());
+                    }
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let resp = do_cloud_conv_approval_projection(
+                        meta,
+                        &clock,
+                        Some(&ws_transport),
+                        &parsed,
+                    );
+                    json_response(200, &resp)
+                }
+                "/__internal/attention-lookup" => {
+                    let parsed: AttentionLookupRpcReq = parse_rpc!(&body);
+                    let resp = do_attention_lookup(meta, &parsed);
+                    json_response(200, &resp)
+                }
+                "/__internal/attention-resolve" => {
+                    let parsed: AttentionResolveRpcReq = parse_rpc!(&body);
+                    let ws_transport = WasmWsTransport { state: &self.state };
+                    let id_gen = WasmIdGen::default();
+                    let resolve_req = AttentionResolveRequest {
+                        action: parsed.action,
+                        reason: parsed.reason,
+                        answer: parsed.answer,
+                        resolution: parsed.resolution,
+                    };
+                    let resp = match resolve_attention_item(
+                        meta,
+                        &clock,
+                        &id_gen,
+                        &ws_transport,
+                        &parsed.item_id,
+                        &resolve_req,
+                    ) {
+                        Ok(v) => CloudDoRpcResult::ok(v),
+                        Err(api) => CloudDoRpcResult::err(CloudDoRpcError::from_api(api)),
+                    };
                     json_response(200, &resp)
                 }
                 "/__internal/cloud-conv-pause-cutoff-ack" => {
@@ -3400,8 +3640,9 @@ mod wasm_do {
                         .flatten()
                         .is_some_and(|a| a.trigger_kind == "once");
                     if retry_now >= claim.retry_until_ms {
-                        let _ = settle_schedule_after_admit_tx(
+                        let _ = settle_schedule_after_admit_tx_with_ws(
                             &counted_meta,
+                            Some(&ws_transport),
                             &claim,
                             is_once,
                             crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
@@ -3412,8 +3653,9 @@ mod wasm_do {
                     let Ok(admit_body) =
                         serde_json::from_str::<serde_json::Value>(&claim.frozen_envelope_json)
                     else {
-                        let _ = settle_schedule_after_admit_tx(
+                        let _ = settle_schedule_after_admit_tx_with_ws(
                             &counted_meta,
+                            Some(&ws_transport),
                             &claim,
                             is_once,
                             crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
@@ -3430,8 +3672,9 @@ mod wasm_do {
                         "alarm_schedule_retry",
                     )
                     .await;
-                    let _ = settle_schedule_after_admit_tx(
+                    let _ = settle_schedule_after_admit_tx_with_ws(
                         &counted_meta,
+                        Some(&ws_transport),
                         &claim,
                         is_once,
                         outcome,
@@ -3494,12 +3737,13 @@ mod wasm_do {
                                 .then_some(logical_key.clone()),
                             ..Default::default()
                         };
-                        if let Ok(created) = do_cloud_conv_create(
+                        if let Ok(created) = do_cloud_conv_create_with_ws(
                             &counted_meta,
                             &worker_cfg,
                             &clock,
                             &id_gen,
                             Some(cached_default_model_catalog()),
+                            Some(&ws_transport),
                             &create_req,
                         )
                         .into_result()
@@ -3590,8 +3834,9 @@ mod wasm_do {
                         if let Ok(catalog::ClaimScheduleSlotOutcome::Claimed(claim)) = counted_meta
                             .tx(|tx| catalog::claim_due_schedule_slot_tx(tx, &params, clock.now_ms()))
                         {
-                            let _ = settle_schedule_after_admit_tx(
+                            let _ = settle_schedule_after_admit_tx_with_ws(
                                 &counted_meta,
+                                Some(&ws_transport),
                                 &claim,
                                 is_once,
                                 crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
@@ -3652,8 +3897,9 @@ mod wasm_do {
                         "alarm_schedule_admit",
                     )
                     .await;
-                    let _ = settle_schedule_after_admit_tx(
+                    let _ = settle_schedule_after_admit_tx_with_ws(
                         &counted_meta,
+                        Some(&ws_transport),
                         &dispatched,
                         is_once,
                         outcome,
@@ -3790,8 +4036,9 @@ mod wasm_do {
                     {
                         Ok(cid) => cid,
                         Err(outcome) => {
-                            let _ = settle_webhook_outbox_after_admit_tx(
+                            let _ = settle_webhook_outbox_after_admit_tx_with_ws(
                                 &counted_meta,
+                                Some(&ws_transport),
                                 &dispatched_row,
                                 outcome,
                                 clock.now_ms(),
@@ -3833,8 +4080,9 @@ mod wasm_do {
                         }
                         None => crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                     };
-                    let _ = settle_webhook_outbox_after_admit_tx(
+                    let _ = settle_webhook_outbox_after_admit_tx_with_ws(
                         &counted_meta,
+                        Some(&ws_transport),
                         &dispatched_row,
                         outcome,
                         clock.now_ms(),
@@ -3866,8 +4114,9 @@ mod wasm_do {
 
                     let Ok(trust_class) = catalog::CloudTrustClass::parse(&dispatched.trust_class)
                     else {
-                        let _ = settle_room_delivery_after_admit_tx(
+                        let _ = settle_room_delivery_after_admit_tx_with_ws(
                             &counted_meta,
+                            Some(&ws_transport),
                             &dispatched,
                             crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                             clock.now_ms(),
@@ -3880,8 +4129,9 @@ mod wasm_do {
                             pika_core::policy::TriggerKind::RoomMentionNonOwner
                         }
                         _ => {
-                            let _ = settle_room_delivery_after_admit_tx(
+                            let _ = settle_room_delivery_after_admit_tx_with_ws(
                                 &counted_meta,
+                                Some(&ws_transport),
                                 &dispatched,
                                 crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                                 clock.now_ms(),
@@ -3916,8 +4166,9 @@ mod wasm_do {
                     {
                         Ok(cid) => cid,
                         Err(outcome) => {
-                            let _ = settle_room_delivery_after_admit_tx(
+                            let _ = settle_room_delivery_after_admit_tx_with_ws(
                                 &counted_meta,
+                                Some(&ws_transport),
                                 &dispatched,
                                 outcome,
                                 clock.now_ms(),
@@ -3949,8 +4200,9 @@ mod wasm_do {
                         }
                         None => crate::cloud_edge::InternalAdmitSendOutcome::PermanentReject,
                     };
-                    let _ = settle_room_delivery_after_admit_tx(
+                    let _ = settle_room_delivery_after_admit_tx_with_ws(
                         &counted_meta,
+                        Some(&ws_transport),
                         &dispatched,
                         outcome,
                         clock.now_ms(),

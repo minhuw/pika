@@ -66,6 +66,8 @@ const SAFE_REPLAY_TOOLS = new Set([
 	"mcp__magpie_web_search__web_search",
 	"cloud_mcp_list_tools",
 	"node_list",
+	"bot_report_need",
+	"bot_propose_memory",
 	"wait_create",
 	"wait_cancel",
 	"worktree_create",
@@ -880,6 +882,146 @@ export async function reconcileApprovalsOnAlarm(cb: ReconcileApprovalsCallbacks)
 	return settledCount;
 }
 
+export type ConvAttentionProjectionKind =
+	| "host_approval"
+	| "bot_question"
+	| "bot_need"
+	| "bot_memory_proposal";
+
+export interface AttentionProjectionInput {
+	itemId: string;
+	kind: ConvAttentionProjectionKind;
+	state:
+		| "open"
+		| "approved"
+		| "executing"
+		| "completed"
+		| "denied"
+		| "expired"
+		| "cancelled"
+		| "unknown"
+		| "resolved"
+		| "dismissed";
+	source?: "conv" | "pika" | "docs" | "node";
+	priority?: "normal" | "high";
+	toolName?: string;
+	title?: string;
+	body?: string;
+	frozenPolicyTarget?: unknown;
+	targetSummary?: string;
+	metadata?: Record<string, unknown>;
+	expiresAt?: number;
+	projRev: number;
+}
+
+export interface AttentionProjectionResult {
+	ok: boolean;
+	status: number;
+	itemId: string;
+	outcome?: string;
+	attentionSeq?: number;
+	error?: string;
+}
+
+export function buildApprovalProjectionTitle(toolName: string): string {
+	return sanitizeWellFormed(`Approve ${toolName}`).slice(0, 160);
+}
+
+/**
+ * Posts a signed `Conv -> Edge` attention projection to `POST /__internal/cloud-conv/approval-projection`
+ * (`bot_report_need`, `bot_propose_memory`, or explicit host approval projection).
+ */
+export async function postAttentionProjectionToEdge(opts: {
+	env: Env;
+	uid: string;
+	conversationId: string;
+	botId?: string | null;
+	nowMs: number;
+	projection: AttentionProjectionInput;
+	signal?: AbortSignal;
+}): Promise<AttentionProjectionResult> {
+	const relPath = "/__internal/cloud-conv/approval-projection";
+	const url = buildEdgeInternalUrl(opts.env.PIKA_BASE_PATH, opts.uid, relPath);
+	const headers = await signCloudConvHeaders(opts.env, {
+		dir: "c2e",
+		uid: opts.uid,
+		convId: opts.conversationId,
+		method: "POST",
+		relPath,
+		nowMs: opts.nowMs,
+	});
+
+	const payload: Record<string, unknown> = {
+		itemId: opts.projection.itemId,
+		kind: opts.projection.kind,
+		convId: opts.conversationId,
+		...(opts.botId ? { botId: opts.botId } : {}),
+		source: opts.projection.source ?? "conv",
+		...(opts.projection.priority ? { priority: opts.projection.priority } : {}),
+		state: opts.projection.state,
+		...(opts.projection.toolName ? { toolName: opts.projection.toolName } : {}),
+		...(opts.projection.title !== undefined ? { title: sanitizeWellFormed(opts.projection.title) } : {}),
+		...(opts.projection.body !== undefined ? { body: sanitizeWellFormed(opts.projection.body) } : {}),
+		...(opts.projection.frozenPolicyTarget !== undefined
+			? { frozenPolicyTarget: sanitizeWellFormed(opts.projection.frozenPolicyTarget) }
+			: {}),
+		...(opts.projection.targetSummary !== undefined
+			? { targetSummary: sanitizeWellFormed(opts.projection.targetSummary).slice(0, 512) }
+			: {}),
+		...(opts.projection.metadata !== undefined ? { metadata: sanitizeWellFormed(opts.projection.metadata) } : {}),
+		...(opts.projection.expiresAt !== undefined ? { expiresAt: Math.trunc(opts.projection.expiresAt) } : {}),
+		projRev: Math.max(1, Math.trunc(opts.projection.projRev)),
+	};
+
+	const resp = await opts.env.PIKA_EDGE.fetch(url, {
+		method: "POST",
+		headers: {
+			...headers,
+			"content-type": "application/json; charset=utf-8",
+		},
+		body: JSON.stringify(payload),
+		...(opts.signal ? { signal: opts.signal } : {}),
+	});
+
+	const bodyText = await resp.text().catch(() => "");
+	let parsed: Record<string, unknown> | null = null;
+	if (bodyText) {
+		try {
+			const value = JSON.parse(bodyText) as unknown;
+			if (value && typeof value === "object" && !Array.isArray(value)) {
+				parsed = value as Record<string, unknown>;
+			}
+		} catch {
+			parsed = null;
+		}
+	}
+
+	if (!resp.ok) {
+		const errDetail =
+			parsed && typeof parsed.message === "string"
+				? parsed.message
+				: parsed && typeof parsed.error === "string"
+					? parsed.error
+					: bodyText.slice(0, 512);
+		return {
+			ok: false,
+			status: resp.status,
+			itemId: opts.projection.itemId,
+			error: errDetail || `HTTP ${resp.status}`,
+		};
+	}
+
+	return {
+		ok: true,
+		status: resp.status,
+		itemId: typeof parsed?.itemId === "string" ? parsed.itemId : opts.projection.itemId,
+		...(typeof parsed?.outcome === "string" ? { outcome: parsed.outcome } : {}),
+		...(typeof parsed?.attentionSeq === "number" && Number.isSafeInteger(parsed.attentionSeq)
+			? { attentionSeq: parsed.attentionSeq }
+			: {}),
+	};
+}
+
 /**
  * Syncs dirty approval projections (`open` and terminal states, never `executing`) to `PikaDO`
  * `POST /__internal/cloud-conv/approval-projection` using monotone `proj_rev` CAS.
@@ -932,11 +1074,14 @@ export async function syncDirtyApprovalProjections(opts: {
 
 		const payload = {
 			approvalId: row.approval_id,
+			kind: "host_approval",
 			conversationId: opts.meta.conversation_id,
 			botId: opts.meta.bot_id,
 			botEpoch: row.bot_epoch,
+			source: "conv",
 			state: row.state,
 			toolName: row.tool_name,
+			title: buildApprovalProjectionTitle(row.tool_name),
 			frozenPolicyTarget,
 			targetSummary: row.target_summary,
 			replaySafety: row.replay_safety,

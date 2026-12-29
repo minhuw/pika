@@ -1,5 +1,5 @@
 import { CLOUD_NODE_ID } from "../lib/devices";
-import { parseJson, parseServerToClient, timing, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
+import { parseJson, parseServerToClient, timing, type AttentionUpdated, type Body, type ClientToServer, type CloudConvStatus, type NodeInfo, type TransportVersion } from "./contract";
 
 /** The part of a browser `WebSocket` the node socket uses; tests pass an in-memory one. */
 export interface WebSocketLike {
@@ -71,6 +71,8 @@ export class NodeSocket {
 	#nodesReceived = false;
 	#listeners = new Set<() => void>();
 	#cloudStatusListeners = new Set<(event: CloudConvStatus) => void>();
+	#attentionUpdatedListeners = new Set<(event: AttentionUpdated) => void>();
+	#attentionSeq: number | undefined;
 	#opening = new Map<string, { resolve: (route: ChannelRoute) => void; reject: (error: Error) => void }>();
 	#routes = new Map<string, ChannelRoute>();
 	#refs = 0;
@@ -126,6 +128,10 @@ export class NodeSocket {
 		return this.#nodesReceived;
 	}
 
+	get attentionSeq(): number | undefined {
+		return this.#attentionSeq;
+	}
+
 	subscribe(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
@@ -135,6 +141,12 @@ export class NodeSocket {
 	onCloudConvStatus(listener: (event: CloudConvStatus) => void): () => void {
 		this.#cloudStatusListeners.add(listener);
 		return () => this.#cloudStatusListeners.delete(listener);
+	}
+
+	/** Subscribes to unified `attention_updated` WS wakeup notifications (works in both `NodeBrowser` and zero-node `CloudBrowser` mode). */
+	onAttentionUpdated(listener: (event: AttentionUpdated) => void): () => void {
+		this.#attentionUpdatedListeners.add(listener);
+		return () => this.#attentionUpdatedListeners.delete(listener);
 	}
 
 	/** Asks the server for a channel to `node`; rejects with `OpenRefused`. */
@@ -287,6 +299,9 @@ export class NodeSocket {
 				this.#attempt = 0;
 				this.#transportVersion = frame.transportVersion ?? 2;
 				this.#maxFrameBytes = frame.limits.maxFrameBytes;
+				if (frame.attentionSeq !== undefined) {
+					this.#attentionSeq = frame.attentionSeq;
+				}
 				this.#setStatus("open");
 				this.#startV2Ping(frame.limits.heartbeatSeconds);
 				return;
@@ -298,6 +313,12 @@ export class NodeSocket {
 				return;
 			case "cloud_conv_status":
 				for (const listener of this.#cloudStatusListeners) listener(frame);
+				return;
+			case "attention_updated":
+				if (this.#attentionSeq === undefined || frame.attentionSeq > this.#attentionSeq) {
+					this.#attentionSeq = frame.attentionSeq;
+				}
+				for (const listener of this.#attentionUpdatedListeners) listener(frame);
 				return;
 			case "pong":
 				return;

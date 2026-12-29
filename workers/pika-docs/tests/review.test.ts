@@ -1,6 +1,7 @@
 import type { ProposalRef } from "@pika/documents";
 import { expect, it } from "vitest";
-import { ada, agent, bob, body, call, create, evict, newTenant, open, ownerOf, type, until } from "./people.ts";
+import { verifyDocsToEdgeHeaders } from "../src/outbound.ts";
+import { ada, agent, bindings, bob, body, call, create, evict, newTenant, open, ownerOf, type, until } from "./people.ts";
 
 it("only the owner can change the switch or decide, across both signed agent routes, live sync and eviction", async () => {
 	const uid = newTenant(),
@@ -97,4 +98,104 @@ it("keeps an in-flight Proposed answer separate after a switch to Direct, includ
 	expect(body(session).toString()).toBe("Before.");
 	expect(session.changes.get()).toHaveLength(0);
 	expect(session.review!.entries.get()).toHaveLength(1);
+});
+
+it("projects best-effort signed doc_proposal attention items on open, accept (resolved), and reject (dismissed)", async () => {
+	await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/attention-projections", { method: "DELETE" });
+
+	const uid = newTenant();
+	const client = ownerOf(uid);
+	const { id } = await create(client, "Alpha Beta.");
+	const session = await open(client, id);
+	await session.review!.setMode("review");
+
+	const getProjections = async () => {
+		const res = await bindings.PIKA_EDGE!.fetch("https://pika-edge.internal/__test/attention-projections");
+		const data = (await res.json()) as {
+			projections: Array<{
+				method: string;
+				pathname: string;
+				headers: Record<string, string>;
+				rawBody: string;
+				body: {
+					itemId: string;
+					kind: string;
+					source: string;
+					docId: string;
+					state: string;
+					projRev: number;
+					title?: string;
+				};
+			}>;
+		};
+		return data.projections.filter((p) => p.body.docId === id);
+	};
+
+	// Proposal 1 -> open -> accept (resolved)
+	const p1Resp = await agent<{ proposed: true; proposals: ProposalRef[] }>(
+		uid,
+		ada,
+		`/documents/${id}/edit`,
+		{ requestId: "prop-open-1", turnId: "t1", ops: [{ op: "replace", expected: "Alpha", content: "Gamma" }] },
+		"conversation:cc_doc_1",
+	);
+	expect(p1Resp.status).toBe(200);
+	expect(p1Resp.body.proposed).toBe(true);
+	const prop1 = p1Resp.body.proposals[0]!;
+	const expectedItemId1 = `doc_prop:${id}:${prop1.id}`;
+
+	await until(async () => (await getProjections()).some((p) => p.body.itemId === expectedItemId1 && p.body.state === "open"), "open projection 1");
+	const openProj1 = (await getProjections()).find((p) => p.body.itemId === expectedItemId1 && p.body.state === "open")!;
+	expect(openProj1.pathname).toBe(`/pika/u/${encodeURIComponent(uid)}/__internal/attention-projection`);
+	expect(openProj1.body).toMatchObject({
+		itemId: expectedItemId1,
+		kind: "doc_proposal",
+		source: "docs",
+		docId: id,
+		state: "open",
+		projRev: 1,
+	});
+	// Verify pinned Docs -> Edge HMAC signature (`docs_to_edge:<sha256>`)
+	expect(
+		await verifyDocsToEdgeHeaders(bindings, new Headers(openProj1.headers), {
+			uid,
+			method: "POST",
+			relPath: "/__internal/attention-projection",
+			body: openProj1.rawBody,
+		}),
+	).toBe(true);
+
+	await until(() => session.review!.entries.get().some((entry) => entry.edit.id === prop1.id), "proposal 1 visible");
+	const accepted = await session.review!.decide("accept", [{ id: prop1.id, revision: prop1.revision }]);
+	expect(accepted.decided).toContain(prop1.id);
+
+	await until(
+		async () => (await getProjections()).some((p) => p.body.itemId === expectedItemId1 && p.body.state === "resolved"),
+		"resolved projection 1",
+	);
+	const resolvedProj1 = (await getProjections()).find((p) => p.body.itemId === expectedItemId1 && p.body.state === "resolved")!;
+	expect(resolvedProj1.body.projRev).toBeGreaterThan(openProj1.body.projRev);
+
+	// Proposal 2 -> open -> reject (dismissed)
+	const p2Resp = await agent<{ proposed: true; proposals: ProposalRef[] }>(
+		uid,
+		bob,
+		`/documents/${id}/edit`,
+		{ requestId: "prop-open-2", turnId: "t2", ops: [{ op: "replace", expected: "Beta", content: "Delta" }] },
+		"node:node_1",
+	);
+	expect(p2Resp.status).toBe(200);
+	const prop2 = p2Resp.body.proposals[0]!;
+	const expectedItemId2 = `doc_prop:${id}:${prop2.id}`;
+
+	await until(() => session.review!.entries.get().some((entry) => entry.edit.id === prop2.id), "proposal 2 visible");
+	const rejected = await session.review!.decide("reject", [{ id: prop2.id, revision: prop2.revision }]);
+	expect(rejected.decided).toContain(prop2.id);
+
+	await until(
+		async () => (await getProjections()).some((p) => p.body.itemId === expectedItemId2 && p.body.state === "dismissed"),
+		"dismissed projection 2",
+	);
+	const dismissedProj2 = (await getProjections()).find((p) => p.body.itemId === expectedItemId2 && p.body.state === "dismissed")!;
+	expect(dismissedProj2.body.projRev).toBeGreaterThan(prop2.revision);
 });

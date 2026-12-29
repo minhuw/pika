@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pika_core::catalog::{
-    delete_node_channel, delete_pending_node_delete, get_blob_setting, get_node_channel,
-    insert_revoked_node_token_tx, set_node_document_access, upsert_node_channel,
+    AttentionItemRow, delete_node_channel, delete_pending_node_delete, get_attention_seq,
+    get_blob_setting, get_node_channel, insert_revoked_node_token_tx, set_node_document_access,
+    upsert_node_channel,
 };
 use pika_core::sql_params;
 use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
@@ -115,11 +116,13 @@ fn build_nodes_list_json<M: Meta>(
     }))
 }
 
-pub fn build_cloud_browser_initial_frames() -> Vec<String> {
+pub fn build_cloud_browser_initial_frames<M: Meta>(meta: &M) -> Vec<String> {
+    let attention_seq = meta.read(get_attention_seq).unwrap_or(0);
     let welcome = json!({
         "type": "welcome",
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "transportVersion": 2,
+        "attentionSeq": attention_seq,
         "limits": {
             "heartbeatSeconds": 20,
             "maxFrameBytes": NODE_MAX_FRAME_BYTES,
@@ -129,6 +132,57 @@ pub fn build_cloud_browser_initial_frames() -> Vec<String> {
     .to_string();
     let nodes = json!({ "type": "nodes", "items": [] }).to_string();
     vec![welcome, nodes]
+}
+
+/// Broadcasts an `attention_updated` wakeup frame to BOTH `NodeBrowser` (`kind:node_browser`)
+/// and `CloudBrowser` (`kind:cloud_browser`) sockets (`RFC-016` Phase C).
+#[allow(clippy::too_many_arguments)]
+pub fn broadcast_attention_updated(
+    transport: &dyn WsTransport,
+    item_id: &str,
+    kind: &str,
+    state: &str,
+    attention_seq: i64,
+    conv_id: Option<&str>,
+    bot_id: Option<&str>,
+    updated_at: i64,
+) {
+    let mut payload = json!({
+        "type": "attention_updated",
+        "attentionSeq": attention_seq,
+        "itemId": item_id,
+        "kind": kind,
+        "state": state,
+        "updatedAt": updated_at,
+    });
+    if let Some(cid) = conv_id.filter(|s| !s.is_empty()) {
+        payload["convId"] = json!(cid);
+    }
+    if let Some(bid) = bot_id.filter(|s| !s.is_empty()) {
+        payload["botId"] = json!(bid);
+    }
+    let frame = payload.to_string();
+    for tag in [WsKind::NodeBrowser.kind_tag(), WsKind::CloudBrowser.kind_tag()] {
+        for (cid, att) in transport.list_conns_with_tag(tag) {
+            if matches!(att.kind, WsKind::NodeBrowser | WsKind::CloudBrowser) {
+                transport.send_text(&cid, &frame);
+            }
+        }
+    }
+}
+
+/// Convenience helper broadcasting an `attention_updated` frame for an [`AttentionItemRow`].
+pub fn broadcast_attention_item(transport: &dyn WsTransport, item: &AttentionItemRow) {
+    broadcast_attention_updated(
+        transport,
+        &item.item_id,
+        &item.kind,
+        &item.state,
+        item.attention_seq,
+        item.conv_id.as_deref(),
+        item.bot_id.as_deref(),
+        item.updated_at,
+    );
 }
 
 /// Broadcasts a non-fatal `cloud_conv_status` wakeup frame to BOTH `NodeBrowser`
@@ -163,10 +217,12 @@ pub fn build_node_browser_initial_frames<M: Meta>(
     meta: &M,
     transport: &dyn WsTransport,
 ) -> Vec<String> {
+    let attention_seq = meta.read(get_attention_seq).unwrap_or(0);
     let welcome = json!({
         "type": "welcome",
         "serverVersion": env!("CARGO_PKG_VERSION"),
         "transportVersion": 2,
+        "attentionSeq": attention_seq,
         "limits": {
             "heartbeatSeconds": 20,
             "maxFrameBytes": NODE_MAX_FRAME_BYTES,

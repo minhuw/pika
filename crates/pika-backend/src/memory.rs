@@ -26,6 +26,9 @@ pub use pika_core::memory_search::{
 const MAX_TITLE: usize = 120;
 const MAX_HOOK: usize = 150;
 const MAX_BODY: usize = 8192;
+pub const MAX_MEMORY_TITLE_CHARS: usize = MAX_TITLE;
+pub const MAX_MEMORY_HOOK_CHARS: usize = MAX_HOOK;
+pub const MAX_MEMORY_BODY_BYTES: usize = MAX_BODY;
 const MAX_REASON: usize = 500;
 const MAX_SESSION_ID: usize = 256;
 const MAX_USED: usize = 50;

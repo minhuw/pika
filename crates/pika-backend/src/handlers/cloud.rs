@@ -15,7 +15,7 @@ use crate::query::{
 };
 use crate::route_table::RouteId;
 use crate::split_rpc::{
-    CloudConvDeleteRpcReq, CloudConvListRpcReq, do_cloud_conv_delete, do_cloud_conv_list,
+    CloudConvDeleteRpcReq, CloudConvListRpcReq, do_cloud_conv_delete_with_ws, do_cloud_conv_list,
 };
 use crate::vault::{
     PutCloudMcpRequest, PutCloudProvidersRequest, VaultError, delete_cloud_mcp,
@@ -271,7 +271,15 @@ where
         expected_sealed_entry_id: parsed.expected_sealed_entry_id,
         expected_sealed_sha256: parsed.expected_sealed_sha256,
     };
-    match do_cloud_conv_delete(env.meta, env.engine_cfg, env.clock, &rpc_req).into_result() {
+    match do_cloud_conv_delete_with_ws(
+        env.meta,
+        env.engine_cfg,
+        env.clock,
+        Some(env.ws_transport),
+        &rpc_req,
+    )
+    .into_result()
+    {
         Ok(out) => {
             if let Some(at) = out.followup_alarm_ms {
                 effects.push_alarm(at);

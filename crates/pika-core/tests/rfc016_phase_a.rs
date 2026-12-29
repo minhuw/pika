@@ -16,7 +16,8 @@ use pika_core::catalog::{
     CloudDataAccessMode, CloudLifecycleState, CloudNameSource, CloudOwnerKind, CloudPurgeResult,
     CloudSealManifest, CloudTrustClass, CreateCloudConversationOutcome,
     CreateCloudConversationParams, DEFAULT_RELEASED_ARCHIVE_RETENTION_MS,
-    DispatchScheduleClaimOutcome, MAX_BOT_AUTOMATED_CONVERSATIONS, MAX_BOT_SOUL_BYTES,
+    DeleteCloudConversationOutcome, DispatchScheduleClaimOutcome, MAX_BOT_AUTOMATED_CONVERSATIONS,
+    MAX_BOT_SOUL_BYTES,
     MAX_TENANT_WAITS, MAX_WAIT_TTL_MS, NodeRow, PatchProject, ProjectRow, RegisterWaitOutcome,
     RegisterWaitParams, ReleaseCloudConversationOutcome, ResumeBotOutcome,
     SETTING_MIGRATION_BOTS_V2_CUTOVER, SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE,
@@ -2006,7 +2007,7 @@ fn schedule_claims_budget_ledger_revoked_tokens_and_monotone_attention() {
     meta.tx(|tx| {
         let mut item = AttentionItemRow {
             item_id: "appr_1".into(),
-            kind: "bot_approval".into(),
+            kind: "host_approval".into(),
             conv_id: Some("cc_1".into()),
             bot_id: Some("bot_s".into()),
             state: "open".into(),
@@ -2017,36 +2018,49 @@ fn schedule_claims_budget_ledger_revoked_tokens_and_monotone_attention() {
             proj_rev: 1,
             created_at: 7_000,
             updated_at: 7_000,
+            source: "conv".into(),
+            title: Some("Approve document_edit".into()),
+            body: None,
+            metadata_json: None,
+            resolution: None,
+            resolved_at: None,
+            node_id: None,
+            doc_id: None,
+            priority: "normal".into(),
+            attention_seq: 0,
         };
-        assert_eq!(
-            catalog::upsert_attention_item_monotone_tx(tx, &item)?,
-            AttentionUpsertOutcome::Inserted
-        );
-        // Same rev -> ignored
-        assert_eq!(
-            catalog::upsert_attention_item_monotone_tx(tx, &item)?,
-            AttentionUpsertOutcome::IgnoredStaleRev
-        );
+        let r1 = catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+        assert_eq!(r1.outcome, AttentionUpsertOutcome::Inserted);
+        assert_eq!(r1.attention_seq, 1);
+        // Same rev -> ignored, attention_seq MUST NOT advance!
+        let r_stale = catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+        assert_eq!(r_stale.outcome, AttentionUpsertOutcome::IgnoredStaleRev);
+        assert_eq!(r_stale.attention_seq, 1);
+        assert_eq!(catalog::get_attention_seq(tx)?, 1);
         // Advance to terminal `completed`
         item.proj_rev = 2;
         item.state = "completed".into();
         item.updated_at = 7_100;
-        assert_eq!(
-            catalog::upsert_attention_item_monotone_tx(tx, &item)?,
-            AttentionUpsertOutcome::Updated
-        );
-        // Higher rev trying to regress terminal -> `open` MUST be rejected!
+        let r2 = catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+        assert_eq!(r2.outcome, AttentionUpsertOutcome::Updated);
+        assert_eq!(r2.attention_seq, 2);
+        // Higher rev trying to regress terminal -> `open` MUST be rejected without bumping seq!
         item.proj_rev = 3;
         item.state = "open".into();
         item.updated_at = 7_200;
-        assert_eq!(
-            catalog::upsert_attention_item_monotone_tx(tx, &item)?,
-            AttentionUpsertOutcome::IgnoredTerminalRegression
-        );
+        let r3 = catalog::upsert_attention_item_monotone_tx(tx, &item)?;
+        assert_eq!(r3.outcome, AttentionUpsertOutcome::IgnoredTerminalRegression);
+        assert_eq!(r3.attention_seq, 2);
+        assert_eq!(catalog::get_attention_seq(tx)?, 2);
         assert_eq!(
             catalog::get_attention_item(tx, "appr_1")?.unwrap().state,
             "completed"
         );
+        let closed = catalog::list_attention_closed_since(tx, 0, 50)?;
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].item_id, "appr_1");
+        assert_eq!(closed[0].closed_state, "completed");
+        assert_eq!(closed[0].attention_seq, 2);
         Ok(())
     })
     .unwrap();
@@ -2624,6 +2638,287 @@ fn wait_freezes_issuing_trigger_targets_and_epoch_across_pause_resume() {
         assert_eq!(stored.target_doc_id.as_deref(), Some("doc_77"));
         assert_eq!(stored.target_room.as_deref(), Some("eng"));
         assert_eq!(stored.bot_epoch, Some(1));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn conversation_delete_and_release_expiry_close_non_terminal_attention_items() {
+    let meta = RusqliteMeta::in_memory_initialized().unwrap();
+    let cfg = EngineConfig::default();
+
+    let mk_item = |item_id: &str, kind: &str, conv_id: &str, bot_id: &str, state: &str, res: Option<&str>| {
+        AttentionItemRow {
+            item_id: item_id.to_owned(),
+            kind: kind.to_owned(),
+            conv_id: Some(conv_id.to_owned()),
+            bot_id: Some(bot_id.to_owned()),
+            state: state.to_owned(),
+            tool_name: (kind == "host_approval").then(|| "agent_spawn".to_owned()),
+            frozen_policy_target_json: None,
+            target_summary: Some(format!("summary {item_id}")),
+            expires_at: None,
+            proj_rev: 1,
+            created_at: 2_000,
+            updated_at: 2_000,
+            source: "conv".to_owned(),
+            title: Some(format!("title {item_id}")),
+            body: None,
+            metadata_json: None,
+            resolution: res.map(str::to_owned),
+            resolved_at: res.map(|_| 2_000),
+            node_id: None,
+            doc_id: None,
+            priority: "normal".to_owned(),
+            attention_seq: 0,
+        }
+    };
+
+    let (denied_seq_before, seq_before_delete) = meta
+        .tx(|tx| {
+            catalog::insert_bot(tx, &make_bot("bot_del_att", "del-att", 1_000))?;
+            for (cid, sid) in [("cc_del_att", "s_del_att"), ("cc_other_att", "s_other_att")] {
+                catalog::create_cloud_conversation(
+                    tx,
+                    &make_conv_params(cid, sid, CloudOwnerKind::BotPersistent, Some("bot_del_att"), 50_000),
+                    1_000,
+                )?;
+                catalog::activate_cloud_conversation_tx(
+                    tx,
+                    &cfg,
+                    "u1",
+                    cid,
+                    &format!("nonce_{cid}"),
+                    1_100,
+                )?;
+            }
+
+            // Non-terminal items on `cc_del_att` across multiple kinds & states.
+            for (id, kind, st) in [
+                ("att_appr_open", "host_approval", "open"),
+                ("att_appr_approved", "host_approval", "approved"),
+                ("att_appr_exec", "host_approval", "executing"),
+                ("att_q_open", "bot_question", "open"),
+                ("att_mem_open", "bot_memory_proposal", "open"),
+                ("att_fail_open", "bot_failure", "open"),
+            ] {
+                let up = catalog::upsert_attention_item_monotone_tx(
+                    tx,
+                    &mk_item(id, kind, "cc_del_att", "bot_del_att", st, None),
+                )?;
+                assert_eq!(up.outcome, AttentionUpsertOutcome::Inserted);
+            }
+
+            // Already-terminal `denied` item on `cc_del_att` -> MUST remain untouched on delete.
+            let denied_up = catalog::upsert_attention_item_monotone_tx(
+                tx,
+                &mk_item(
+                    "att_appr_denied",
+                    "host_approval",
+                    "cc_del_att",
+                    "bot_del_att",
+                    "denied",
+                    Some("owner_denied"),
+                ),
+            )?;
+            assert_eq!(denied_up.outcome, AttentionUpsertOutcome::Inserted);
+
+            // Open item on a DIFFERENT conversation -> MUST stay open!
+            let other_up = catalog::upsert_attention_item_monotone_tx(
+                tx,
+                &mk_item("att_other_open", "host_approval", "cc_other_att", "bot_del_att", "open", None),
+            )?;
+            assert_eq!(other_up.outcome, AttentionUpsertOutcome::Inserted);
+
+            let seq_before = catalog::get_attention_seq(tx)? as i64;
+            Ok((denied_up.attention_seq, seq_before))
+        })
+        .unwrap();
+
+    // Delete `cc_del_att` -> transitions all 6 non-terminal items to `cancelled`.
+    let del_ts = 5_000i64;
+    let del_out = meta
+        .tx(|tx| {
+            Ok(catalog::delete_cloud_conversation_tx(
+                tx,
+                &cfg,
+                "u1",
+                "cc_del_att",
+                None,
+                false,
+                del_ts,
+            )?)
+        })
+        .unwrap();
+    let DeleteCloudConversationOutcome::Deleting {
+        closed_attention_items,
+        ..
+    } = del_out
+    else {
+        panic!("expected Deleting, got {del_out:?}");
+    };
+    assert_eq!(closed_attention_items.len(), 6);
+
+    let mut prev_seq = seq_before_delete;
+    let closed_ids: BTreeSet<&str> = closed_attention_items
+        .iter()
+        .map(|row| {
+            assert_eq!(row.state, "cancelled");
+            assert_eq!(row.resolution.as_deref(), Some("conversation_deleted"));
+            assert_eq!(row.resolved_at, Some(del_ts));
+            assert_eq!(row.updated_at, del_ts);
+            assert_eq!(row.proj_rev, 2);
+            assert!(
+                row.attention_seq > prev_seq,
+                "attention_seq must advance strictly monotonically: {} > {}",
+                row.attention_seq,
+                prev_seq
+            );
+            prev_seq = row.attention_seq;
+            row.item_id.as_str()
+        })
+        .collect();
+    assert_eq!(
+        closed_ids,
+        BTreeSet::from([
+            "att_appr_open",
+            "att_appr_approved",
+            "att_appr_exec",
+            "att_q_open",
+            "att_mem_open",
+            "att_fail_open",
+        ])
+    );
+
+    meta.read(|r| {
+        // Tombstones written to `attention_closed` for all 6 closed items.
+        let closed_tombstones = catalog::list_attention_closed_since(r, seq_before_delete, 50)?;
+        assert_eq!(closed_tombstones.len(), 6);
+        assert!(closed_tombstones.iter().all(|c| c.closed_state == "cancelled"));
+        let tombstone_ids: BTreeSet<&str> = closed_tombstones
+            .iter()
+            .map(|c| c.item_id.as_str())
+            .collect();
+        assert_eq!(tombstone_ids, closed_ids);
+
+        // Already-terminal `denied` item remained completely untouched.
+        let denied = catalog::get_attention_item(r, "att_appr_denied")?.unwrap();
+        assert_eq!(denied.state, "denied");
+        assert_eq!(denied.resolution.as_deref(), Some("owner_denied"));
+        assert_eq!(denied.proj_rev, 1);
+        assert_eq!(denied.attention_seq, denied_seq_before);
+
+        // Only `cc_other_att`'s item remains `open`.
+        let open_items = catalog::list_attention_items_filtered(
+            r,
+            &catalog::AttentionListFilter {
+                state: Some("open".into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(open_items.len(), 1);
+        assert_eq!(open_items[0].item_id, "att_other_open");
+        Ok(())
+    })
+    .unwrap();
+
+    // Delete `cc_other_att` as well -> `list_attention_items_filtered(state="open")` is now empty!
+    meta.tx(|tx| {
+        let _ = catalog::delete_cloud_conversation_tx(
+            tx,
+            &cfg,
+            "u1",
+            "cc_other_att",
+            None,
+            false,
+            del_ts + 100,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let open_after = meta
+        .read(|r| {
+            catalog::list_attention_items_filtered(
+                r,
+                &catalog::AttentionListFilter {
+                    state: Some("open".into()),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert!(open_after.is_empty());
+
+    // Released archive expiry (`expire_released_cloud_archives_tx`) also closes open attention items!
+    meta.tx(|tx| {
+        catalog::create_cloud_conversation(
+            tx,
+            &make_conv_params(
+                "cc_rel_att",
+                "s_rel_att",
+                CloudOwnerKind::BotAutomated,
+                Some("bot_del_att"),
+                50_000,
+            ),
+            6_000,
+        )?;
+        catalog::activate_cloud_conversation_tx(tx, &cfg, "u1", "cc_rel_att", "nonce_cc_rel_att", 6_100)?;
+        catalog::upsert_attention_item_monotone_tx(
+            tx,
+            &mk_item("att_rel_mem", "bot_memory_proposal", "cc_rel_att", "bot_del_att", "open", None),
+        )?;
+        let rel = catalog::release_cloud_conversation_tx(tx, "cc_rel_att", Some(10_000), 7_000)?;
+        assert!(matches!(rel, ReleaseCloudConversationOutcome::Released(_)));
+        // While released (before TTL), memory proposal remains open for owner review.
+        assert_eq!(catalog::get_attention_item(tx, "att_rel_mem")?.unwrap().state, "open");
+        // Once released archive TTL expires, conversation is deleted & open items are cancelled!
+        let exp = catalog::expire_released_cloud_archives_tx(tx, &cfg, "u1", 17_000, 64)?;
+        assert_eq!(exp.count, 1);
+        let item = catalog::get_attention_item(tx, "att_rel_mem")?.unwrap();
+        assert_eq!(item.state, "cancelled");
+        assert_eq!(item.resolution.as_deref(), Some("conversation_deleted"));
+        Ok(())
+    })
+    .unwrap();
+
+    // Multi-batch pagination (`> 200` items) closes every non-terminal item in bounded batches.
+    meta.tx(|tx| {
+        for i in 0..205 {
+            catalog::upsert_attention_item_monotone_tx(
+                tx,
+                &mk_item(
+                    &format!("att_batch_{i:03}"),
+                    "bot_question",
+                    "cc_batch_att",
+                    "bot_del_att",
+                    "open",
+                    None,
+                ),
+            )?;
+        }
+        let closed = catalog::close_attention_items_for_conv_tx(
+            tx,
+            "cc_batch_att",
+            "cancelled",
+            Some("conversation_deleted"),
+            20_000,
+        )?;
+        assert_eq!(closed.len(), 205);
+        for pair in closed.windows(2) {
+            assert!(pair[1].attention_seq > pair[0].attention_seq);
+        }
+        let remaining_open = catalog::list_attention_items_filtered(
+            tx,
+            &catalog::AttentionListFilter {
+                state: Some("open".into()),
+                limit: 50,
+                ..Default::default()
+            },
+        )?;
+        assert!(remaining_open.is_empty());
         Ok(())
     })
     .unwrap();

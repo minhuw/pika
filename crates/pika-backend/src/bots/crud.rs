@@ -3,26 +3,29 @@
 //! append-only budget ledger, and Needs-you attention views.
 
 use pika_core::catalog::{
-    self, AttentionItemRow, BotAutomationV2Row, BotBudgetCheck, BotUsagePricingStatus, BotV2Row,
-    ClaimScheduleSlotOutcome, ClaimScheduleSlotParams, DispatchScheduleClaimOutcome,
-    ResumeBotOutcome, check_bot_budget_allowed, claim_due_schedule_slot_tx,
+    self, AttentionItemRow, AttentionListFilter, BotAutomationV2Row, BotBudgetCheck,
+    BotUsagePricingStatus, BotV2Row, ClaimScheduleSlotOutcome, ClaimScheduleSlotParams,
+    DispatchScheduleClaimOutcome, IncidentAttentionParams, ResumeBotOutcome,
+    auto_resolve_open_attention_tx, check_bot_budget_allowed, claim_due_schedule_slot_tx,
     compute_bot_pause_drain_status, delete_bot_cascade, get_bot_automation, get_bot_by_id,
     get_bot_by_slug, grant_bot_project, insert_bot, insert_bot_automation,
-    list_bot_automations as cat_list_automations, list_bot_conversations,
-    list_bot_project_rows, list_bot_projects as cat_list_bot_projects, list_bot_slugs,
-    list_bot_webhooks as cat_list_webhooks, list_bots as cat_list_bots, pause_bot_tx,
-    record_bot_usage_tx, resume_bot_tx, revoke_bot_project, settle_schedule_claim_tx,
-    transition_schedule_claim_to_dispatched_tx, update_bot, update_bot_automation,
+    list_attention_closed_since, list_attention_items_filtered,
+    list_bot_automations as cat_list_automations, list_bot_conversations, list_bot_project_rows,
+    list_bot_projects as cat_list_bot_projects, list_bot_slugs,
+    list_bot_webhooks as cat_list_webhooks, list_bots as cat_list_bots,
+    open_or_coalesce_incident_attention_tx, pause_bot_tx, record_bot_usage_tx, resume_bot_tx,
+    revoke_bot_project, settle_schedule_claim_tx, transition_schedule_claim_to_dispatched_tx,
+    update_bot, update_bot_automation,
 };
-use pika_core::sql_params;
-use pika_core::traits::{Clock, IdGen, Meta, MetaReadExt};
+use pika_core::traits::{Clock, IdGen, Meta};
 use pika_core::util::sha256_16;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::split_rpc::CloudConversationSummary;
 use crate::ws_hub::{
-    WsTransport, list_connected_control_node_ids, push_bot_epoch_sync_to_control_nodes,
+    WsTransport, broadcast_attention_item, broadcast_attention_updated,
+    list_connected_control_node_ids, push_bot_epoch_sync_to_control_nodes,
 };
 
 use super::{
@@ -544,15 +547,36 @@ pub fn patch_bot<M: Meta>(
 pub fn delete_bot<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
-    _transport: &dyn WsTransport,
+    transport: &dyn WsTransport,
     bot_id: &str,
 ) -> Result<Value, BotError> {
     let now_ms = clock.now_ms();
-    let deleted = meta
-        .tx(|tx| delete_bot_cascade(tx, bot_id, now_ms))
+    let (deleted, closed_items) = meta
+        .tx(|tx| {
+            let seq_before = catalog::get_attention_seq(tx)? as i64;
+            let deleted = delete_bot_cascade(tx, bot_id, now_ms)?;
+            let closed = if deleted {
+                list_attention_closed_since(tx, seq_before, 200)?
+            } else {
+                Vec::new()
+            };
+            Ok((deleted, closed))
+        })
         .map_err(BotError::internal)?;
     if !deleted {
         return Err(BotError::new(404, "not_found"));
+    }
+    for entry in &closed_items {
+        broadcast_attention_updated(
+            transport,
+            &entry.item_id,
+            &entry.kind,
+            &entry.closed_state,
+            entry.attention_seq,
+            entry.conv_id.as_deref(),
+            entry.bot_id.as_deref(),
+            entry.closed_at,
+        );
     }
     Ok(json!({ "ok": true, "deleted": true }))
 }
@@ -647,20 +671,61 @@ pub fn stop_bot<M: Meta>(
     let connected_nodes = list_connected_control_node_ids(transport);
     let connected_refs: Vec<&str> = connected_nodes.iter().map(String::as_str).collect();
 
-    let (outcome, drain_status) = meta
+    let (outcome, drain_status, paused_attention) = meta
         .tx(|tx| -> anyhow::Result<Result<_, BotError>> {
             let Some(outcome) = pause_bot_tx(tx, bot_id, now_ms)? else {
                 return Ok(Err(BotError::new(404, "not_found")));
             };
             let drain = compute_bot_pause_drain_status(tx, bot_id, &connected_refs)?
                 .ok_or_else(|| anyhow::anyhow!("bot vanished immediately after pause_bot_tx"))?;
-            Ok(Ok((outcome, drain)))
+            let paused_item = if !drain.offline_nodes.is_empty() {
+                let offline_names: Vec<&str> = drain
+                    .offline_nodes
+                    .iter()
+                    .map(|n| n.name.as_str())
+                    .collect();
+                let summary = offline_names.join(", ");
+                let title = format!("Bot paused with offline nodes: {summary}");
+                let body = format!(
+                    "Paused with offline nodes: {summary}. They will apply epoch {} on reconnect.",
+                    outcome.bot_epoch
+                );
+                let metadata_json = json!({
+                    "botEpoch": outcome.bot_epoch,
+                    "offlineNodes": &drain.offline_nodes,
+                })
+                .to_string();
+                let res = open_or_coalesce_incident_attention_tx(
+                    tx,
+                    &IncidentAttentionParams {
+                        kind: "bot_paused",
+                        source: "pika",
+                        bot_id: Some(bot_id),
+                        node_id: None,
+                        conv_id: None,
+                        doc_id: None,
+                        title: Some(&title),
+                        body: Some(&body),
+                        target_summary: Some(&summary),
+                        metadata_json: Some(&metadata_json),
+                        priority: "normal",
+                    },
+                    now_ms,
+                )?;
+                Some(res.item)
+            } else {
+                None
+            };
+            Ok(Ok((outcome, drain, paused_item)))
         })
         .map_err(BotError::internal)??;
 
     // Immediately broadcast `bot_epoch_sync` ONLY to connected `"cloud_agent_v1"` nodes.
     let pushed_count =
         push_bot_epoch_sync_to_control_nodes(transport, &outcome.bot_id, outcome.bot_epoch);
+    if let Some(ref item) = paused_attention {
+        broadcast_attention_item(transport, item);
+    }
     let drain_view = BotPauseDrainStatusView::from(drain_status);
 
     Ok(json!({
@@ -695,17 +760,59 @@ pub fn get_bot_pause_status<M: Meta>(
 
 /// Resumes a paused Bot (`BotPauseFence.tla` `PikaResume`):
 /// refuses with `409 pause_drain_pending` while ANY `cloud_abort_outbox` row for `bot_epoch`
-/// remains unacked, stays non-blocking on offline nodes, clears `paused = 0`, and preserves
-/// `bot_epoch` unchanged.
+/// remains unacked, stays non-blocking on offline nodes, clears `paused = 0`, auto-resolves any
+/// open `bot_paused` `AttentionItem`, and preserves `bot_epoch` unchanged.
 pub fn resume_bot<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
     bot_id: &str,
 ) -> Result<Value, BotError> {
+    resume_bot_inner(meta, clock, None, bot_id)
+}
+
+/// Resumes a paused Bot and broadcasts `attention_updated` for any auto-resolved `bot_paused` items.
+pub fn resume_bot_with_transport<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    transport: &dyn WsTransport,
+    bot_id: &str,
+) -> Result<Value, BotError> {
+    resume_bot_inner(meta, clock, Some(transport), bot_id)
+}
+
+fn resume_bot_inner<M: Meta>(
+    meta: &M,
+    clock: &dyn Clock,
+    transport: Option<&dyn WsTransport>,
+    bot_id: &str,
+) -> Result<Value, BotError> {
     let now_ms = clock.now_ms();
-    let outcome = meta
-        .tx(|tx| resume_bot_tx(tx, bot_id, now_ms))
+    let (outcome, resolved_items) = meta
+        .tx(|tx| {
+            let outcome = resume_bot_tx(tx, bot_id, now_ms)?;
+            let resolved = match &outcome {
+                ResumeBotOutcome::Resumed { .. } | ResumeBotOutcome::AlreadyRunning { .. } => {
+                    auto_resolve_open_attention_tx(
+                        tx,
+                        "bot_paused",
+                        Some(bot_id),
+                        None,
+                        None,
+                        Some("bot_resumed"),
+                        now_ms,
+                    )?
+                }
+                _ => Vec::new(),
+            };
+            Ok((outcome, resolved))
+        })
         .map_err(BotError::internal)?;
+
+    if let Some(tr) = transport {
+        for item in &resolved_items {
+            broadcast_attention_item(tr, item);
+        }
+    }
 
     match outcome {
         ResumeBotOutcome::Resumed { bot_id, bot_epoch } => Ok(json!({
@@ -1178,55 +1285,22 @@ pub fn record_bot_usage<M: Meta>(
 // Bot Conversations (subsuming legacy Runs) & Attention / Needs-you
 // ============================================================================
 
-fn attention_row_from_sql(r: &pika_core::traits::SqlRow) -> anyhow::Result<AttentionItemRow> {
-    let mut c = r.cursor();
-    Ok(AttentionItemRow {
-        item_id: c.take()?,
-        kind: c.take()?,
-        conv_id: c.take()?,
-        bot_id: c.take()?,
-        state: c.take()?,
-        tool_name: c.take()?,
-        frozen_policy_target_json: c.take()?,
-        target_summary: c.take()?,
-        expires_at: c.take()?,
-        proj_rev: c.take()?,
-        created_at: c.take()?,
-        updated_at: c.take()?,
-    })
-}
-
 fn query_bot_attention_items(
     r: &dyn pika_core::traits::MetaRead,
     bot_id: &str,
     state_filter: Option<&str>,
     limit: usize,
 ) -> anyhow::Result<Vec<AttentionItemRow>> {
-    const COLS: &str = "item_id, kind, conv_id, bot_id, state, tool_name, \
-                        frozen_policy_target_json, target_summary, expires_at, \
-                        proj_rev, created_at, updated_at";
-    let lim = limit.clamp(1, 200) as i64;
-    if let Some(st) = state_filter {
-        r.query_map(
-            &format!(
-                "SELECT {COLS} FROM attention_items \
-                 WHERE bot_id = ?1 AND state = ?2 \
-                 ORDER BY updated_at DESC, item_id DESC LIMIT ?3"
-            ),
-            sql_params!(bot_id, st, lim),
-            attention_row_from_sql,
-        )
-    } else {
-        r.query_map(
-            &format!(
-                "SELECT {COLS} FROM attention_items \
-                 WHERE bot_id = ?1 \
-                 ORDER BY updated_at DESC, item_id DESC LIMIT ?2"
-            ),
-            sql_params!(bot_id, lim),
-            attention_row_from_sql,
-        )
-    }
+    list_attention_items_filtered(
+        r,
+        &AttentionListFilter {
+            since_seq: None,
+            state: state_filter.map(str::to_owned),
+            kind: None,
+            bot_id: Some(bot_id.to_owned()),
+            limit: limit.clamp(1, 200),
+        },
+    )
 }
 
 /// Lists Cloud Conversations belonging to `bot_id` (in `0.11.0`, every Bot execution is a
@@ -1257,18 +1331,7 @@ pub fn list_bot_needs<M: Meta>(
 ) -> Result<Value, BotError> {
     let state_filter = match status.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
-            if !matches!(
-                s,
-                "open"
-                    | "executing"
-                    | "completed"
-                    | "denied"
-                    | "expired"
-                    | "cancelled"
-                    | "unknown"
-                    | "resolved"
-                    | "dismissed"
-            ) {
+            if !catalog::is_valid_attention_state(s) {
                 return Err(BotError::new(400, "invalid_need_status"));
             }
             Some(s)

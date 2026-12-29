@@ -1,5 +1,6 @@
 mod admin;
 mod agent_reads;
+pub mod attention_routes;
 mod auth_routes;
 mod bot_routes;
 pub mod cloud;
@@ -938,6 +939,21 @@ where
         RouteId::OwnerSettingsCloudMcp => {
             (cloud::handle_settings_cloud_mcp_route(env, req), effects)
         }
+        RouteId::OwnerAttention => (
+            attention_routes::handle_get_attention_route(env, qp),
+            effects,
+        ),
+        RouteId::OwnerAttentionResolve => {
+            let item_id = passed.route.param_decoded("id");
+            (
+                attention_routes::handle_resolve_attention_route(env, req, &item_id),
+                effects,
+            )
+        }
+        RouteId::OwnerAttentionAck => (
+            attention_routes::handle_ack_attention_route(env, req),
+            effects,
+        ),
         RouteId::OwnerCloudConversations if matches!(req.method.as_str(), "GET" | "HEAD") => (
             cloud::handle_cloud_conversations_list_route(env, req, qp),
             effects,

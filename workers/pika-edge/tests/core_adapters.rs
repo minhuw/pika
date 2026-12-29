@@ -268,7 +268,7 @@ fn sqlite_test_meta_initializes_tables_rolls_back_and_enforces_bind_limit() {
             .len())
         })
         .unwrap();
-    assert_eq!(table_count, 85);
+    assert_eq!(table_count, 86);
 
     // Rollback on Err
     let rollback_res: anyhow::Result<()> = meta.tx(|tx| {

@@ -3095,6 +3095,48 @@ mod entrypoints {
             .await;
         }
 
+        // Pre-dispatched route: unified `POST /api/v1/attention/:id/resolve` orchestrated by EdgeWorker
+        // (two-await approval snapshot/command for `host_approval`, `ConversationDO /__internal/admit`
+        // for `bot_question` answer, and `PikaDO /__internal/attention-resolve` for PikaDO-owned kinds).
+        if matched.id == RouteId::OwnerAttentionResolve {
+            if let Some(resp) = authenticate_edge_owner_and_csrf(
+                &req,
+                &env,
+                Some(&stub),
+                &cfg,
+                &resolved.uid,
+                &method_str,
+                host_hdr.as_deref(),
+                is_https,
+                &req_id,
+                false,
+            )
+            .await?
+            {
+                return Ok(resp);
+            }
+            if let Err(resp) = matched.id.validate_stage3(
+                &method_str,
+                &matched,
+                &query,
+                req.headers().get("content-type")?.as_deref(),
+                &cfg,
+            ) {
+                return http_resp_to_worker(*resp, &req_id);
+            }
+            let item_id = matched.param_decoded("id");
+            return crate::cloud_edge::wasm::handle_edge_owner_attention_resolve(
+                req,
+                &env,
+                &stub,
+                &cfg,
+                &resolved.uid,
+                &item_id,
+                &req_id,
+            )
+            .await;
+        }
+
         // Pre-dispatched routes: Bulk R2 ingest (`stage-line` & `batch`) run in EdgeWorker.
         if matches!(
             matched.id,

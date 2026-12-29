@@ -1102,13 +1102,13 @@ fn two_await_approval_projection_and_snapshot_tracks_live_policy_and_pause() {
         "projRev": 1
     }))
     .unwrap();
-    let proj = do_cloud_conv_approval_projection(&meta, &clock, &proj_req)
+    let proj = do_cloud_conv_approval_projection(&meta, &clock, None, &proj_req)
         .into_result()
         .unwrap();
     assert_eq!(proj.outcome, "inserted");
 
     // Stale rev replay ignored.
-    let stale = do_cloud_conv_approval_projection(&meta, &clock, &proj_req)
+    let stale = do_cloud_conv_approval_projection(&meta, &clock, None, &proj_req)
         .into_result()
         .unwrap();
     assert_eq!(stale.outcome, "ignored_stale_rev");
@@ -1189,6 +1189,7 @@ fn two_await_approval_projection_and_snapshot_tracks_live_policy_and_pause() {
     let term = do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             state: "denied".to_owned(),
             proj_rev: 2,
@@ -1202,6 +1203,7 @@ fn two_await_approval_projection_and_snapshot_tracks_live_policy_and_pause() {
     let regress = do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             state: "open".to_owned(),
             proj_rev: 3,
@@ -2882,6 +2884,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
     do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             item_id: "appr_doc_rt".to_owned(),
             kind: "host_approval".to_owned(),
@@ -2893,6 +2896,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
             target_summary: Some("Edit doc_other".to_owned()),
             expires_at: Some(900_000),
             proj_rev: 1,
+            ..Default::default()
         },
     )
     .into_result()
@@ -2918,6 +2922,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
     do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             item_id: "appr_no_trigger".to_owned(),
             kind: "host_approval".to_owned(),
@@ -2932,6 +2937,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
             target_summary: Some("Save user memory".to_owned()),
             expires_at: Some(900_000),
             proj_rev: 1,
+            ..Default::default()
         },
     )
     .into_result()
@@ -2956,6 +2962,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
     do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             item_id: "appr_bad_trigger".to_owned(),
             kind: "host_approval".to_owned(),
@@ -2970,6 +2977,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
             target_summary: None,
             expires_at: Some(900_000),
             proj_rev: 1,
+            ..Default::default()
         },
     )
     .into_result()
@@ -2995,6 +3003,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
     do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             item_id: "appr_room_mem".to_owned(),
             kind: "host_approval".to_owned(),
@@ -3010,6 +3019,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
             target_summary: None,
             expires_at: Some(900_000),
             proj_rev: 1,
+            ..Default::default()
         },
     )
     .into_result()
@@ -3034,6 +3044,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
     do_cloud_conv_approval_projection(
         &meta,
         &clock,
+        None,
         &CloudConvApprovalProjectionRpcReq {
             item_id: "appr_spawn_full".to_owned(),
             kind: "host_approval".to_owned(),
@@ -3049,6 +3060,7 @@ fn p1_policy_decision_and_approval_snapshot_fail_closed_and_preserve_scope_and_a
             target_summary: None,
             expires_at: Some(900_000),
             proj_rev: 1,
+            ..Default::default()
         },
     )
     .into_result()

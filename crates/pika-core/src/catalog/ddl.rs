@@ -50,6 +50,7 @@ pub const NON_DERIVED_TABLES: &[&str] = &[
     "waits",
     "revoked_node_tokens",
     "attention_items",
+    "attention_closed",
     "cloud_agent_turn_bindings",
     "cloud_agent_session_watermarks",
     "cloud_agent_inbox",
@@ -1101,13 +1102,35 @@ CREATE TABLE IF NOT EXISTS attention_items (
     expires_at INTEGER,
     proj_rev INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'conv',
+    title TEXT,
+    body TEXT,
+    metadata_json TEXT,
+    resolution TEXT,
+    resolved_at INTEGER,
+    node_id TEXT,
+    doc_id TEXT,
+    priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('normal', 'high')),
+    attention_seq INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_attention_items_state_updated ON attention_items(state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_attention_items_bot_state
     ON attention_items(bot_id, state) WHERE bot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_attention_items_conv
     ON attention_items(conv_id) WHERE conv_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS attention_closed (
+    item_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    conv_id TEXT,
+    bot_id TEXT,
+    closed_state TEXT NOT NULL,
+    attention_seq INTEGER NOT NULL,
+    closed_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_attention_closed_seq
+    ON attention_closed(attention_seq ASC, item_id ASC);
 
 CREATE TABLE IF NOT EXISTS cloud_agent_turn_bindings (
     node_id TEXT NOT NULL,
@@ -1190,6 +1213,13 @@ CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_due
     WHERE status IN ('pending', 'dispatched');
 CREATE INDEX IF NOT EXISTS idx_relay_cloud_deliveries_rate
     ON relay_cloud_deliveries(bot_id, room, created_at DESC);
+"#;
+
+/// Index on `attention_items(attention_seq ASC, item_id ASC)` created strictly AFTER the
+/// PRAGMA-free additive column migration `migration:attention_v2_cols` in `init_schema`.
+pub const ATTENTION_ITEMS_SEQ_INDEX_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_attention_items_seq
+    ON attention_items(attention_seq ASC, item_id ASC);
 "#;
 
 /// Migration 2 (`migration:projects_mn_backfill`): logical `projects` + M:N `project_repos`.

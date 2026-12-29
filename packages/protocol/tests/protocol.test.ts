@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
-	AGENT_EXEC_FLOORS, AGENT_KINDS, answerHandshake, CAPABILITIES, CLOUD_AGENT_CAPABILITY, DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
+	AGENT_EXEC_FLOORS, AGENT_KINDS, answerHandshake, ATTENTION_ITEM_KINDS, ATTENTION_ITEM_PRIORITIES,
+	ATTENTION_ITEM_SOURCES, ATTENTION_ITEM_STATES, attentionClosedEntrySchema, attentionItemSchema,
+	attentionListResponseSchema, attentionResolveRequestSchema, CAPABILITIES, CLOUD_AGENT_CAPABILITY,
+	DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
 	finishClientHandshake, finishNodeHandshake, fromBase64Url, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
 	isAgentContextUsage, isAgentControllerInfo, isAgentExecFloor, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
-	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isBrowserInspectBox, isBrowserInspectResult,
+	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isAttentionClosedEntry, isAttentionItem,
+	isAttentionItemKind, isAttentionItemPriority, isAttentionItemSource, isAttentionItemState,
+	isAttentionListResponse, isAttentionResolveRequest, isBrowserInspectBox, isBrowserInspectResult,
 	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
 	isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
@@ -18,7 +23,8 @@ import {
 	type AgentChatroomSummary, type AgentCommand, type AgentInfo, type AgentInitialPrompt, type AgentKind,
 	type AgentOrchestrationCommand, type AgentOrchestrationStateEvent, type AgentPrewarmStatus,
 	type AgentSlashCommand, type AgentSpawnProfile, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot,
-	type AgentToolStatEntry, type AgentTurnTelemetry, type ClientKey, type ConversationTools,
+	type AgentToolStatEntry, type AgentTurnTelemetry, type AttentionClosedEntry, type AttentionItem,
+	type AttentionListResponse, type AttentionResolveRequest, type AttentionUpdated, type ClientKey, type ConversationTools,
 	type NodeEvent, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
 	type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
@@ -2418,5 +2424,215 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 		expect(isAgentInfo(makeAgent({ kind: "agent", controller: proposeBotController }))).toBe(true);
 		expect(isAgentInfo(makeAgent({ kind: "agent" }))).toBe(true);
 		expect(isAgentInfo(makeAgent({ kind: "agent", controller: { ...fullBotController, actorKind: "invalid" as "bot" } }))).toBe(false);
+	});
+});
+
+describe("unified AttentionItem projection & attention_updated frames", () => {
+	const wsLimits = { heartbeatSeconds: 20, maxFrameBytes: LIMITS.maxFrameBytes, maxChannels: 64 };
+
+	it("parses welcome frames with and without optional attentionSeq", () => {
+		const withoutSeq = parseServerToClient(roundTrip({
+			type: "welcome",
+			serverVersion: "0.11.0",
+			limits: wsLimits,
+			transportVersion: 2,
+		}));
+		expect(withoutSeq).toEqual({
+			ok: true,
+			message: {
+				type: "welcome",
+				serverVersion: "0.11.0",
+				limits: wsLimits,
+				transportVersion: 2,
+			},
+		});
+
+		const withSeq = parseServerToClient(roundTrip({
+			type: "welcome",
+			serverVersion: "0.11.0",
+			limits: wsLimits,
+			transportVersion: 2,
+			attentionSeq: 42,
+			futureField: "ignored",
+		}));
+		expect(withSeq).toEqual({
+			ok: true,
+			message: {
+				type: "welcome",
+				serverVersion: "0.11.0",
+				limits: wsLimits,
+				transportVersion: 2,
+				attentionSeq: 42,
+			},
+		});
+
+		expect(parseServerToClient({
+			type: "welcome",
+			serverVersion: "0.11.0",
+			limits: wsLimits,
+			transportVersion: 2,
+			attentionSeq: -1,
+		})).toMatchObject({ ok: false, reason: "invalid", type: "welcome" });
+	});
+
+	it("round-trips attention_updated WS frames with tolerant kind/state parsing", () => {
+		const fullFrame: AttentionUpdated = {
+			type: "attention_updated",
+			attentionSeq: 17,
+			itemId: "apr_0123456789abcdef",
+			kind: "host_approval",
+			state: "open",
+			convId: "cc_bot_1",
+			botId: "bot_1",
+			updatedAt: now,
+		};
+		expect(parseServerToClient(roundTrip({ ...fullFrame, extraFuture: true }))).toEqual({
+			ok: true,
+			message: fullFrame,
+		});
+
+		expectParsed(parseServerToClient, [
+			fullFrame,
+			{ type: "attention_updated", attentionSeq: 0, itemId: "doc_prop:doc_1:prop_1", kind: "doc_proposal", state: "resolved", updatedAt: now },
+			// Forward-compatible unknown kind/state values remain valid on outer WS wakeup frames
+			{ type: "attention_updated", attentionSeq: 99, itemId: "future_1", kind: "future_kind_v2", state: "future_state", updatedAt: now },
+		], [
+			{ type: "attention_updated", attentionSeq: -1, itemId: "apr_1", kind: "host_approval", state: "open", updatedAt: now },
+			{ type: "attention_updated", attentionSeq: 1, itemId: "", kind: "host_approval", state: "open", updatedAt: now },
+			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "", state: "open", updatedAt: now },
+			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "", updatedAt: now },
+			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "open", updatedAt: -5 },
+			{ type: "attention_updated", attentionSeq: 1, itemId: "apr_1", kind: "host_approval", state: "open" },
+		]);
+	});
+
+	it("validates AttentionItem, AttentionClosedEntry, AttentionListResponse, and AttentionResolveRequest", () => {
+		expect(ATTENTION_ITEM_KINDS).toEqual([
+			"host_approval",
+			"bot_question",
+			"bot_need",
+			"bot_memory_proposal",
+			"isolated_quota_full",
+			"bot_paused",
+			"bot_failure",
+			"node_offline",
+			"doc_proposal",
+			"doc_mention",
+		]);
+		expect(ATTENTION_ITEM_STATES).toEqual([
+			"open",
+			"approved",
+			"executing",
+			"completed",
+			"denied",
+			"expired",
+			"cancelled",
+			"unknown",
+			"resolved",
+			"dismissed",
+		]);
+		expect(ATTENTION_ITEM_SOURCES).toEqual(["conv", "pika", "docs", "node"]);
+		expect(ATTENTION_ITEM_PRIORITIES).toEqual(["normal", "high"]);
+
+		for (const k of ATTENTION_ITEM_KINDS) expect(isAttentionItemKind(k)).toBe(true);
+		for (const st of ATTENTION_ITEM_STATES) expect(isAttentionItemState(st)).toBe(true);
+		for (const src of ATTENTION_ITEM_SOURCES) expect(isAttentionItemSource(src)).toBe(true);
+		for (const p of ATTENTION_ITEM_PRIORITIES) expect(isAttentionItemPriority(p)).toBe(true);
+		expect(isAttentionItemKind("bogus")).toBe(false);
+		expect(isAttentionItemState("bogus")).toBe(false);
+		expect(isAttentionItemSource("bogus")).toBe(false);
+		expect(isAttentionItemPriority("urgent")).toBe(false);
+
+		const approvalItem: AttentionItem = {
+			id: "apr_1",
+			itemId: "apr_1",
+			kind: "host_approval",
+			source: "conv",
+			state: "open",
+			priority: "normal",
+			attentionSeq: 5,
+			projRev: 1,
+			convId: "cc_bot_1",
+			botId: "bot_1",
+			nodeId: null,
+			docId: null,
+			toolName: "agent_spawn",
+			title: "Approve agent_spawn",
+			body: null,
+			targetSummary: "Spawn worker on node_1",
+			frozenPolicyTarget: { toolName: "agent_spawn", nodeId: "node_1" },
+			metadata: null,
+			resolution: null,
+			expiresAt: now + 86_400_000,
+			createdAt: now,
+			updatedAt: now,
+			resolvedAt: null,
+		};
+		const minimalDocProposal: AttentionItem = {
+			id: "doc_prop:doc_1:prop_1",
+			itemId: "doc_prop:doc_1:prop_1",
+			kind: "doc_proposal",
+			source: "docs",
+			state: "open",
+			priority: "normal",
+			attentionSeq: 6,
+			projRev: 1,
+			docId: "doc_1",
+			title: "Review proposed edit",
+			createdAt: now,
+			updatedAt: now,
+		};
+		expect(attentionItemSchema.check(roundTrip(approvalItem))).toBe(true);
+		expect(isAttentionItem(roundTrip(minimalDocProposal))).toBe(true);
+		expectPred(isAttentionItem, [approvalItem, minimalDocProposal], [
+			{ ...minimalDocProposal, kind: "unknown_kind" },
+			{ ...minimalDocProposal, source: "unknown_source" },
+			{ ...minimalDocProposal, state: "pending" },
+			{ ...minimalDocProposal, priority: "critical" },
+			{ ...minimalDocProposal, projRev: 0 },
+			{ ...minimalDocProposal, attentionSeq: -1 },
+		]);
+
+		const closedEntry: AttentionClosedEntry = {
+			itemId: "apr_1",
+			kind: "host_approval",
+			convId: "cc_bot_1",
+			botId: "bot_1",
+			closedState: "completed",
+			attentionSeq: 7,
+			closedAt: now + 1_000,
+		};
+		expect(attentionClosedEntrySchema.check(roundTrip(closedEntry))).toBe(true);
+		expectPred(isAttentionClosedEntry, [
+			closedEntry,
+			{ itemId: "doc_prop:doc_1:prop_1", kind: "doc_proposal", closedState: "resolved", attentionSeq: 8, closedAt: now },
+		], [
+			{ ...closedEntry, closedState: "not_a_state" },
+			{ ...closedEntry, attentionSeq: -1 },
+			{ ...closedEntry, itemId: "" },
+		]);
+
+		const listResponse: AttentionListResponse = {
+			attentionSeq: 8,
+			items: [approvalItem, minimalDocProposal],
+			closed: [closedEntry],
+			hasMore: false,
+		};
+		expect(attentionListResponseSchema.check(roundTrip(listResponse))).toBe(true);
+		expect(isAttentionListResponse(roundTrip({ attentionSeq: 0, items: [] }))).toBe(true);
+		expect(isAttentionListResponse({ attentionSeq: -1, items: [] })).toBe(false);
+
+		const resolveReq: AttentionResolveRequest = { action: "answer", answer: "Use branch main" };
+		expect(attentionResolveRequestSchema.check(roundTrip(resolveReq))).toBe(true);
+		expectPred(isAttentionResolveRequest, [
+			{ action: "approve" },
+			{ action: "deny", reason: "Not needed" },
+			{ action: "resolve", resolution: "Done" },
+			{ action: "dismiss" },
+			resolveReq,
+		], [
+			{ action: "invalid" },
+			{},
+		]);
 	});
 });

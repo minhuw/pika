@@ -33,8 +33,8 @@ pub use crud::{
     delete_bot, delete_bot_automation, dispatch_schedule_claim, get_bot_detail,
     get_bot_pause_status, grant_bot_project_access, list_bot_automations, list_bot_needs,
     list_bot_projects, list_bot_runs, list_bots, move_bot, patch_bot, patch_bot_automation,
-    record_bot_usage, resolve_bot_need, resume_bot, revoke_bot_project_access,
-    settle_schedule_claim, stop_bot, undo_bot_memory,
+    record_bot_usage, resolve_bot_need, resume_bot, resume_bot_with_transport,
+    revoke_bot_project_access, settle_schedule_claim, stop_bot, undo_bot_memory,
 };
 pub use node_sync::{
     AckDeliveryRequest, NodeBotMemoryRequest, NodeCreateNeedRequest, NodeCreateRunRequest,
@@ -747,17 +747,40 @@ pub struct BotAttentionView {
     pub id: String,
     pub item_id: String,
     pub kind: String,
-    pub conv_id: Option<String>,
-    pub bot_id: Option<String>,
+    pub source: String,
     pub state: String,
     pub status: String,
-    pub tool_name: Option<String>,
-    pub frozen_policy_target: Option<Box<serde_json::value::RawValue>>,
-    pub target_summary: Option<String>,
-    pub expires_at: Option<i64>,
+    pub priority: String,
+    pub attention_seq: i64,
     pub proj_rev: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen_policy_target: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Box<serde_json::value::RawValue>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
 }
 
 impl From<&AttentionItemRow> for BotAttentionView {
@@ -766,20 +789,30 @@ impl From<&AttentionItemRow> for BotAttentionView {
             id: row.item_id.clone(),
             item_id: row.item_id.clone(),
             kind: row.kind.clone(),
-            conv_id: row.conv_id.clone(),
-            bot_id: row.bot_id.clone(),
+            source: row.source.clone(),
             state: row.state.clone(),
             status: row.state.clone(),
+            priority: row.priority.clone(),
+            attention_seq: row.attention_seq,
+            proj_rev: row.proj_rev,
+            conv_id: row.conv_id.clone(),
+            bot_id: row.bot_id.clone(),
+            node_id: row.node_id.clone(),
+            doc_id: row.doc_id.clone(),
             tool_name: row.tool_name.clone(),
+            title: row.title.clone(),
+            body: row.body.clone(),
             frozen_policy_target: row
                 .frozen_policy_target_json
                 .as_deref()
                 .map(raw_json_or_obj),
             target_summary: row.target_summary.clone(),
+            metadata: row.metadata_json.as_deref().map(raw_json_or_obj),
+            resolution: row.resolution.clone(),
             expires_at: row.expires_at,
-            proj_rev: row.proj_rev,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            resolved_at: row.resolved_at,
         }
     }
 }

@@ -263,6 +263,36 @@ pub fn delete_bot_cascade(tx: &mut dyn MetaTx, bot_id: &str, now_ms: i64) -> Res
          WHERE bot_id = ?1 AND status = 'active'",
         sql_params!(bot_id, now_ms),
     )?;
+    // Record deleted Bot attention items as `cancelled` tombstones in `attention_closed` with
+    // strictly monotonic `attention_seq` BEFORE removing them from `attention_items`.
+    let bot_attention_rows: Vec<(String, String, Option<String>)> = tx
+        .query(
+            "SELECT item_id, kind, conv_id FROM attention_items \
+             WHERE bot_id = ?1 ORDER BY attention_seq ASC, item_id ASC",
+            p,
+        )?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.get_str(0)?.to_owned(),
+                row.get_str(1)?.to_owned(),
+                row.get_opt_str(2)?.map(str::to_owned),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    for (item_id, kind, conv_id) in bot_attention_rows {
+        let seq = super::schema::bump_attention_seq(tx)? as i64;
+        record_attention_closed_tx(
+            tx,
+            &item_id,
+            &kind,
+            conv_id.as_deref(),
+            Some(bot_id),
+            "cancelled",
+            seq,
+            now_ms,
+        )?;
+    }
     for sql in [
         "DELETE FROM bot_projects WHERE bot_id = ?1",
         "DELETE FROM bot_schedule_claims WHERE bot_id = ?1",
@@ -2526,8 +2556,64 @@ pub fn get_revoked_node_token(
 }
 
 // ============================================================================
-// 8. Monotone Needs-You Projection (`attention_items`)
+// 8. Monotone Needs-You Projection (`attention_items` + `attention_closed`)
 // ============================================================================
+
+/// Canonical unified `AttentionItem.kind` values (`RFC-016` Phase C).
+pub const ATTENTION_ITEM_KINDS: &[&str] = &[
+    "host_approval",
+    "bot_question",
+    "bot_need",
+    "bot_memory_proposal",
+    "isolated_quota_full",
+    "bot_paused",
+    "bot_failure",
+    "node_offline",
+    "doc_proposal",
+    "doc_mention",
+];
+
+/// Canonical unified `AttentionItem.state` values (`RFC-016` Phase C).
+pub const ATTENTION_ITEM_STATES: &[&str] = &[
+    "open",
+    "approved",
+    "executing",
+    "completed",
+    "denied",
+    "expired",
+    "cancelled",
+    "unknown",
+    "resolved",
+    "dismissed",
+];
+
+/// Canonical unified `AttentionItem.source` values (`RFC-016` Phase C).
+pub const ATTENTION_ITEM_SOURCES: &[&str] = &["conv", "pika", "docs", "node"];
+
+/// Canonical unified `AttentionItem.priority` values (`RFC-016` Phase C).
+pub const ATTENTION_ITEM_PRIORITIES: &[&str] = &["normal", "high"];
+
+/// Maximum number of tombstones retained in `attention_closed` (`prune_attention_closed_tx`).
+pub const ATTENTION_CLOSED_MAX_ROWS: usize = 2_000;
+
+/// Retention window for `attention_closed` tombstones (`30` days).
+pub const ATTENTION_CLOSED_RETENTION_MS: i64 = 30 * 86_400_000;
+
+pub fn is_valid_attention_kind(kind: &str) -> bool {
+    ATTENTION_ITEM_KINDS.contains(&kind)
+}
+
+pub fn is_valid_attention_state(state: &str) -> bool {
+    ATTENTION_ITEM_STATES.contains(&state)
+}
+
+pub fn is_valid_attention_source(source: &str) -> bool {
+    ATTENTION_ITEM_SOURCES.contains(&source)
+}
+
+pub fn is_valid_attention_priority(priority: &str) -> bool {
+    ATTENTION_ITEM_PRIORITIES.contains(&priority)
+}
 
 sql_table_row! {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2545,6 +2631,30 @@ sql_table_row! {
         pub proj_rev: i64,
         pub created_at: i64,
         pub updated_at: i64,
+        pub source: String,
+        pub title: Option<String>,
+        pub body: Option<String>,
+        pub metadata_json: Option<String>,
+        pub resolution: Option<String>,
+        pub resolved_at: Option<i64>,
+        pub node_id: Option<String>,
+        pub doc_id: Option<String>,
+        pub priority: String,
+        pub attention_seq: i64,
+    }
+}
+
+sql_table_row! {
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct AttentionClosedRow => "attention_closed" {
+        pub item_id: String,
+        pub kind: String,
+        pub conv_id: Option<String>,
+        pub bot_id: Option<String>,
+        pub closed_state: String,
+        pub attention_seq: i64,
+        pub closed_at: i64,
     }
 }
 
@@ -2561,6 +2671,108 @@ pub enum AttentionUpsertOutcome {
     Updated,
     IgnoredStaleRev,
     IgnoredTerminalRegression,
+}
+
+impl AttentionUpsertOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inserted => "inserted",
+            Self::Updated => "updated",
+            Self::IgnoredStaleRev => "ignored_stale_rev",
+            Self::IgnoredTerminalRegression => "ignored_terminal_regression",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttentionUpsertResult {
+    pub outcome: AttentionUpsertOutcome,
+    pub attention_seq: i64,
+    pub item: AttentionItemRow,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttentionListFilter {
+    pub since_seq: Option<i64>,
+    pub state: Option<String>,
+    pub kind: Option<String>,
+    pub bot_id: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IncidentAttentionParams<'a> {
+    pub kind: &'a str,
+    pub source: &'a str,
+    pub bot_id: Option<&'a str>,
+    pub node_id: Option<&'a str>,
+    pub conv_id: Option<&'a str>,
+    pub doc_id: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub target_summary: Option<&'a str>,
+    pub metadata_json: Option<&'a str>,
+    pub priority: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalAttentionResolveError {
+    NotFound,
+    ApprovalOwnedByConversationDo,
+    AlreadyTerminal { item: Box<AttentionItemRow> },
+    InvalidState(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_attention_closed_tx(
+    tx: &mut dyn MetaTx,
+    item_id: &str,
+    kind: &str,
+    conv_id: Option<&str>,
+    bot_id: Option<&str>,
+    closed_state: &str,
+    attention_seq: i64,
+    closed_at: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO attention_closed \
+            (item_id, kind, conv_id, bot_id, closed_state, attention_seq, closed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        sql_params!(
+            item_id,
+            kind,
+            conv_id,
+            bot_id,
+            closed_state,
+            attention_seq,
+            closed_at,
+        ),
+    )?;
+    Ok(())
+}
+
+fn check_attention_row_bound(item: &AttentionItemRow) -> Result<()> {
+    let opt_len = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+    assert_row_bound(
+        "attention_items",
+        item.item_id.len()
+            + item.kind.len()
+            + item.source.len()
+            + item.state.len()
+            + item.priority.len()
+            + opt_len(&item.conv_id)
+            + opt_len(&item.bot_id)
+            + opt_len(&item.node_id)
+            + opt_len(&item.doc_id)
+            + opt_len(&item.tool_name)
+            + opt_len(&item.title)
+            + opt_len(&item.body)
+            + opt_len(&item.frozen_policy_target_json)
+            + opt_len(&item.target_summary)
+            + opt_len(&item.metadata_json)
+            + opt_len(&item.resolution)
+            + 512,
+    )
 }
 
 pub fn get_attention_item(r: &dyn MetaRead, item_id: &str) -> Result<Option<AttentionItemRow>> {
@@ -2580,74 +2792,732 @@ pub fn list_attention_items(
     state_filter: Option<&str>,
     limit: usize,
 ) -> Result<Vec<AttentionItemRow>> {
-    let lim = limit.clamp(1, 200) as i64;
-    if let Some(state) = state_filter {
-        r.query_map(
-            &format!(
-                "SELECT {} FROM {} WHERE state = ?1 ORDER BY updated_at DESC, item_id DESC LIMIT ?2",
-                AttentionItemRow::COLS,
-                AttentionItemRow::TABLE,
-            ),
-            sql_params!(state, lim),
-            AttentionItemRow::from_row,
-        )
+    list_attention_items_filtered(
+        r,
+        &AttentionListFilter {
+            since_seq: None,
+            state: state_filter.map(str::to_owned),
+            kind: None,
+            bot_id: None,
+            limit: limit.clamp(1, 200),
+        },
+    )
+}
+
+/// Indexed list/delta query over `attention_items`:
+/// - When `since_seq` is set, strictly uses `idx_attention_items_seq (attention_seq > ?)` in
+///   `attention_seq ASC, item_id ASC` order with zero full scans or TEMP B-TREE.
+/// - When `since_seq` is absent and unfiltered, uses `idx_attention_items_seq` reverse scan
+///   (`attention_seq > 0 ORDER BY attention_seq DESC, item_id DESC`).
+/// - Accepts `limit` up to `201` so callers can query `limit + 1` for exact `hasMore`.
+pub fn list_attention_items_filtered(
+    r: &dyn MetaRead,
+    filter: &AttentionListFilter,
+) -> Result<Vec<AttentionItemRow>> {
+    let lim = if filter.limit == 0 {
+        100
     } else {
-        r.query_map(
-            &format!(
-                "SELECT {} FROM {} ORDER BY updated_at DESC, item_id DESC LIMIT ?1",
-                AttentionItemRow::COLS,
-                AttentionItemRow::TABLE,
-            ),
-            sql_params!(lim),
-            AttentionItemRow::from_row,
-        )
+        filter.limit.clamp(1, 201)
+    } as i64;
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<SqlVal> = Vec::new();
+
+    if let Some(since_seq) = filter.since_seq {
+        params.push(SqlVal::Int(since_seq.max(0)));
+        clauses.push(format!("attention_seq > ?{}", params.len()));
+        if let Some(ref st) = filter.state {
+            params.push(SqlVal::Text(st.clone()));
+            clauses.push(format!("state = ?{}", params.len()));
+        }
+        if let Some(ref k) = filter.kind {
+            params.push(SqlVal::Text(k.clone()));
+            clauses.push(format!("kind = ?{}", params.len()));
+        }
+        if let Some(ref bid) = filter.bot_id {
+            params.push(SqlVal::Text(bid.clone()));
+            clauses.push(format!("bot_id = ?{}", params.len()));
+        }
+        params.push(SqlVal::Int(lim));
+        let sql = format!(
+            "SELECT {} FROM {} WHERE {} ORDER BY attention_seq ASC, item_id ASC LIMIT ?{}",
+            AttentionItemRow::COLS,
+            AttentionItemRow::TABLE,
+            clauses.join(" AND "),
+            params.len(),
+        );
+        return r.query_map(&sql, &params, AttentionItemRow::from_row);
     }
+
+    let order_by = if let Some(ref bid) = filter.bot_id {
+        params.push(SqlVal::Text(bid.clone()));
+        clauses.push(format!("bot_id = ?{}", params.len()));
+        if let Some(ref st) = filter.state {
+            params.push(SqlVal::Text(st.clone()));
+            clauses.push(format!("state = ?{}", params.len()));
+        }
+        if let Some(ref k) = filter.kind {
+            params.push(SqlVal::Text(k.clone()));
+            clauses.push(format!("kind = ?{}", params.len()));
+        }
+        "updated_at DESC, item_id DESC"
+    } else if let Some(ref st) = filter.state {
+        params.push(SqlVal::Text(st.clone()));
+        clauses.push(format!("state = ?{}", params.len()));
+        if let Some(ref k) = filter.kind {
+            params.push(SqlVal::Text(k.clone()));
+            clauses.push(format!("kind = ?{}", params.len()));
+        }
+        "updated_at DESC, item_id ASC"
+    } else {
+        clauses.push("attention_seq > 0".to_owned());
+        if let Some(ref k) = filter.kind {
+            params.push(SqlVal::Text(k.clone()));
+            clauses.push(format!("kind = ?{}", params.len()));
+        }
+        "attention_seq DESC, item_id DESC"
+    };
+
+    params.push(SqlVal::Int(lim));
+    let sql = format!(
+        "SELECT {} FROM {} WHERE {} ORDER BY {order_by} LIMIT ?{}",
+        AttentionItemRow::COLS,
+        AttentionItemRow::TABLE,
+        clauses.join(" AND "),
+        params.len(),
+    );
+    r.query_map(&sql, &params, AttentionItemRow::from_row)
+}
+
+/// Strictly indexed delta query over `attention_closed` using `idx_attention_closed_seq`
+/// (`attention_seq > ?1 ORDER BY attention_seq ASC, item_id ASC`).
+pub fn list_attention_closed_since(
+    r: &dyn MetaRead,
+    since_seq: i64,
+    limit: usize,
+) -> Result<Vec<AttentionClosedRow>> {
+    let lim = if limit == 0 { 100 } else { limit.clamp(1, 201) } as i64;
+    r.query_map(
+        &format!(
+            "SELECT {} FROM {} \
+             WHERE attention_seq > ?1 \
+             ORDER BY attention_seq ASC, item_id ASC \
+             LIMIT ?2",
+            AttentionClosedRow::COLS,
+            AttentionClosedRow::TABLE,
+        ),
+        sql_params!(since_seq.max(0), lim),
+        AttentionClosedRow::from_row,
+    )
+}
+
+/// Prunes old `attention_closed` tombstones, retaining at most `max_rows` (default
+/// [`ATTENTION_CLOSED_MAX_ROWS`] = 2,000) newest entries and deleting entries older than
+/// `now_ms - retention_ms` (default [`ATTENTION_CLOSED_RETENTION_MS`] = 30 days).
+pub fn prune_attention_closed_tx(
+    tx: &mut dyn MetaTx,
+    now_ms: i64,
+    max_rows: usize,
+    retention_ms: i64,
+) -> Result<usize> {
+    let mut removed = 0usize;
+    let keep = max_rows.max(1);
+    let cutoff_seq: Option<i64> = tx.query_scalar(
+        "SELECT attention_seq FROM attention_closed \
+         ORDER BY attention_seq DESC, item_id DESC \
+         LIMIT 1 OFFSET ?1",
+        sql_params!(keep as i64),
+    )?;
+    if let Some(seq_cut) = cutoff_seq {
+        let excess_ids: Vec<String> = tx.query_col(
+            "SELECT item_id FROM attention_closed \
+             WHERE attention_seq <= ?1 \
+             ORDER BY attention_seq ASC, item_id ASC \
+             LIMIT 200",
+            sql_params!(seq_cut),
+        )?;
+        if !excess_ids.is_empty() {
+            removed += super::delete_in_chunks(
+                tx,
+                "DELETE FROM attention_closed WHERE item_id IN",
+                &excess_ids,
+            )?;
+        }
+    }
+
+    let cutoff_ts = now_ms.saturating_sub(retention_ms.max(0));
+    let old_rows: Vec<(String, i64)> = tx
+        .query(
+            "SELECT item_id, closed_at FROM attention_closed \
+             WHERE attention_seq > 0 \
+             ORDER BY attention_seq ASC, item_id ASC \
+             LIMIT 200",
+            &[],
+        )?
+        .into_iter()
+        .map(|row| Ok((row.get_str(0)?.to_owned(), row.get_i64(1)?)))
+        .collect::<Result<_>>()?;
+    let expired_ids: Vec<String> = old_rows
+        .into_iter()
+        .filter(|(_, closed_at)| *closed_at < cutoff_ts)
+        .map(|(id, _)| id)
+        .collect();
+    if !expired_ids.is_empty() {
+        removed += super::delete_in_chunks(
+            tx,
+            "DELETE FROM attention_closed WHERE item_id IN",
+            &expired_ids,
+        )?;
+    }
+    Ok(removed)
 }
 
 /// Monotone upsert of a Needs-you `attention_items` projection (`ApprovalToolPark.tla`
 /// `ProjectionMonotone`): enforces strictly increasing `proj_rev` AND never regresses a terminal
 /// state back to `open` (or any non-terminal state).
+///
+/// Advances `settings['attention_seq']` strictly on `Inserted | Updated` (NEVER on
+/// `IgnoredStaleRev | IgnoredTerminalRegression`) and records a tombstone in `attention_closed`
+/// whenever the stored state is terminal.
 pub fn upsert_attention_item_monotone_tx(
     tx: &mut dyn MetaTx,
     item: &AttentionItemRow,
-) -> Result<AttentionUpsertOutcome> {
-    assert_row_bound(
-        "attention_items",
-        item.frozen_policy_target_json.as_ref().map_or(0, String::len)
-            + item.target_summary.as_ref().map_or(0, String::len)
-            + 512,
-    )?;
-    let Some(existing) = get_attention_item(tx, &item.item_id)? else {
-        item.insert(tx)?;
-        return Ok(AttentionUpsertOutcome::Inserted);
+) -> Result<AttentionUpsertResult> {
+    check_attention_row_bound(item)?;
+    let source = if item.source.trim().is_empty() {
+        "conv".to_owned()
+    } else {
+        item.source.clone()
     };
+    let priority = if item.priority.trim().is_empty() {
+        "normal".to_owned()
+    } else {
+        item.priority.clone()
+    };
+
+    let Some(existing) = get_attention_item(tx, &item.item_id)? else {
+        let seq = super::schema::bump_attention_seq(tx)? as i64;
+        let resolved_at = if is_attention_state_terminal(&item.state) {
+            item.resolved_at.or(Some(item.updated_at))
+        } else {
+            item.resolved_at
+        };
+        let inserted = AttentionItemRow {
+            source,
+            priority,
+            attention_seq: seq,
+            resolved_at,
+            ..item.clone()
+        };
+        inserted.insert(tx)?;
+        if is_attention_state_terminal(&inserted.state) {
+            record_attention_closed_tx(
+                tx,
+                &inserted.item_id,
+                &inserted.kind,
+                inserted.conv_id.as_deref(),
+                inserted.bot_id.as_deref(),
+                &inserted.state,
+                seq,
+                inserted.resolved_at.unwrap_or(inserted.updated_at),
+            )?;
+        }
+        return Ok(AttentionUpsertResult {
+            outcome: AttentionUpsertOutcome::Inserted,
+            attention_seq: seq,
+            item: inserted,
+        });
+    };
+
     if item.proj_rev <= existing.proj_rev {
-        return Ok(AttentionUpsertOutcome::IgnoredStaleRev);
+        return Ok(AttentionUpsertResult {
+            outcome: AttentionUpsertOutcome::IgnoredStaleRev,
+            attention_seq: existing.attention_seq,
+            item: existing,
+        });
     }
     if is_attention_state_terminal(&existing.state) && !is_attention_state_terminal(&item.state) {
-        return Ok(AttentionUpsertOutcome::IgnoredTerminalRegression);
+        return Ok(AttentionUpsertResult {
+            outcome: AttentionUpsertOutcome::IgnoredTerminalRegression,
+            attention_seq: existing.attention_seq,
+            item: existing,
+        });
     }
+
+    let seq = super::schema::bump_attention_seq(tx)? as i64;
+    let resolved_at = if is_attention_state_terminal(&item.state) {
+        item.resolved_at
+            .or(existing.resolved_at)
+            .or(Some(item.updated_at))
+    } else {
+        item.resolved_at.or(existing.resolved_at)
+    };
+    let updated = AttentionItemRow {
+        item_id: existing.item_id.clone(),
+        kind: item.kind.clone(),
+        conv_id: item.conv_id.clone().or(existing.conv_id),
+        bot_id: item.bot_id.clone().or(existing.bot_id),
+        state: item.state.clone(),
+        tool_name: item.tool_name.clone().or(existing.tool_name),
+        frozen_policy_target_json: item
+            .frozen_policy_target_json
+            .clone()
+            .or(existing.frozen_policy_target_json),
+        target_summary: item.target_summary.clone().or(existing.target_summary),
+        expires_at: item.expires_at.or(existing.expires_at),
+        proj_rev: item.proj_rev,
+        created_at: existing.created_at,
+        updated_at: item.updated_at,
+        source: if item.source.trim().is_empty() {
+            existing.source
+        } else {
+            source
+        },
+        title: item.title.clone().or(existing.title),
+        body: item.body.clone().or(existing.body),
+        metadata_json: item.metadata_json.clone().or(existing.metadata_json),
+        resolution: item.resolution.clone().or(existing.resolution),
+        resolved_at,
+        node_id: item.node_id.clone().or(existing.node_id),
+        doc_id: item.doc_id.clone().or(existing.doc_id),
+        priority: if item.priority.trim().is_empty() {
+            existing.priority
+        } else {
+            priority
+        },
+        attention_seq: seq,
+    };
+
     tx.execute(
         "UPDATE attention_items SET \
             kind = ?2, conv_id = ?3, bot_id = ?4, state = ?5, tool_name = ?6, \
             frozen_policy_target_json = ?7, target_summary = ?8, expires_at = ?9, \
-            proj_rev = ?10, updated_at = ?11 \
+            proj_rev = ?10, updated_at = ?11, source = ?12, title = ?13, body = ?14, \
+            metadata_json = ?15, resolution = ?16, resolved_at = ?17, node_id = ?18, \
+            doc_id = ?19, priority = ?20, attention_seq = ?21 \
          WHERE item_id = ?1 AND proj_rev < ?10",
         sql_params!(
-            &item.item_id,
-            &item.kind,
-            item.conv_id.as_deref(),
-            item.bot_id.as_deref(),
-            &item.state,
-            item.tool_name.as_deref(),
-            item.frozen_policy_target_json.as_deref(),
-            item.target_summary.as_deref(),
-            item.expires_at,
-            item.proj_rev,
-            item.updated_at,
+            &updated.item_id,
+            &updated.kind,
+            updated.conv_id.as_deref(),
+            updated.bot_id.as_deref(),
+            &updated.state,
+            updated.tool_name.as_deref(),
+            updated.frozen_policy_target_json.as_deref(),
+            updated.target_summary.as_deref(),
+            updated.expires_at,
+            updated.proj_rev,
+            updated.updated_at,
+            &updated.source,
+            updated.title.as_deref(),
+            updated.body.as_deref(),
+            updated.metadata_json.as_deref(),
+            updated.resolution.as_deref(),
+            updated.resolved_at,
+            updated.node_id.as_deref(),
+            updated.doc_id.as_deref(),
+            &updated.priority,
+            updated.attention_seq,
         ),
     )?;
-    Ok(AttentionUpsertOutcome::Updated)
+
+    if is_attention_state_terminal(&updated.state) {
+        record_attention_closed_tx(
+            tx,
+            &updated.item_id,
+            &updated.kind,
+            updated.conv_id.as_deref(),
+            updated.bot_id.as_deref(),
+            &updated.state,
+            seq,
+            updated.resolved_at.unwrap_or(updated.updated_at),
+        )?;
+    }
+
+    Ok(AttentionUpsertResult {
+        outcome: AttentionUpsertOutcome::Updated,
+        attention_seq: seq,
+        item: updated,
+    })
+}
+
+fn find_open_incident_attention(
+    r: &dyn MetaRead,
+    kind: &str,
+    bot_id: Option<&str>,
+    node_id: Option<&str>,
+    conv_id: Option<&str>,
+) -> Result<Option<AttentionItemRow>> {
+    if let Some(bid) = bot_id {
+        r.query_opt_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE bot_id = ?1 AND state = 'open' AND kind = ?2 \
+                   AND node_id IS ?3 AND conv_id IS ?4 \
+                 ORDER BY attention_seq DESC, item_id DESC LIMIT 1",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(bid, kind, node_id, conv_id),
+            AttentionItemRow::from_row,
+        )
+    } else if let Some(cid) = conv_id {
+        r.query_opt_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE conv_id = ?1 AND state = 'open' AND kind = ?2 \
+                   AND bot_id IS NULL AND node_id IS ?3 \
+                 ORDER BY attention_seq DESC, item_id DESC LIMIT 1",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(cid, kind, node_id),
+            AttentionItemRow::from_row,
+        )
+    } else {
+        r.query_opt_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE state = 'open' AND kind = ?1 \
+                   AND bot_id IS NULL AND node_id IS ?2 AND conv_id IS NULL \
+                 ORDER BY updated_at DESC, item_id ASC LIMIT 1",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(kind, node_id),
+            AttentionItemRow::from_row,
+        )
+    }
+}
+
+/// Opens or coalesces a `PikaDO`-owned incident `AttentionItem` (`isolated_quota_full`,
+/// `bot_paused`, `bot_failure`, `node_offline`):
+/// - If an `open` item already exists for `(kind, bot_id, node_id, conv_id)`, bumps `proj_rev`
+///   and `attention_seq` in place.
+/// - Otherwise mints a fresh unique `item_id` (`<kind>:<scope>:<seq>`) using the bumped
+///   `attention_seq` so previously dismissed/resolved incidents can re-open cleanly without ever
+///   violating per-`item_id` terminal monotonicity.
+pub fn open_or_coalesce_incident_attention_tx(
+    tx: &mut dyn MetaTx,
+    params: &IncidentAttentionParams<'_>,
+    now_ms: i64,
+) -> Result<AttentionUpsertResult> {
+    let source = if params.source.trim().is_empty() {
+        "pika"
+    } else {
+        params.source
+    };
+    let priority = if params.priority.trim().is_empty() {
+        "normal"
+    } else {
+        params.priority
+    };
+
+    if let Some(existing) =
+        find_open_incident_attention(tx, params.kind, params.bot_id, params.node_id, params.conv_id)?
+    {
+        let next = AttentionItemRow {
+            item_id: existing.item_id.clone(),
+            kind: params.kind.to_owned(),
+            conv_id: params.conv_id.map(str::to_owned).or(existing.conv_id),
+            bot_id: params.bot_id.map(str::to_owned).or(existing.bot_id),
+            state: "open".to_owned(),
+            tool_name: existing.tool_name,
+            frozen_policy_target_json: existing.frozen_policy_target_json,
+            target_summary: params
+                .target_summary
+                .map(str::to_owned)
+                .or(existing.target_summary),
+            expires_at: existing.expires_at,
+            proj_rev: existing.proj_rev.saturating_add(1),
+            created_at: existing.created_at,
+            updated_at: now_ms,
+            source: source.to_owned(),
+            title: params.title.map(str::to_owned).or(existing.title),
+            body: params.body.map(str::to_owned).or(existing.body),
+            metadata_json: params
+                .metadata_json
+                .map(str::to_owned)
+                .or(existing.metadata_json),
+            resolution: existing.resolution,
+            resolved_at: existing.resolved_at,
+            node_id: params.node_id.map(str::to_owned).or(existing.node_id),
+            doc_id: params.doc_id.map(str::to_owned).or(existing.doc_id),
+            priority: priority.to_owned(),
+            attention_seq: existing.attention_seq,
+        };
+        return upsert_attention_item_monotone_tx(tx, &next);
+    }
+
+    let seq = super::schema::bump_attention_seq(tx)? as i64;
+    let raw_scope = params
+        .conv_id
+        .or(params.bot_id)
+        .or(params.node_id)
+        .or(params.doc_id)
+        .unwrap_or("tenant");
+    let scope: String = raw_scope.chars().take(64).collect();
+    let item_id = format!("{}:{scope}:{seq}", params.kind);
+    let inserted = AttentionItemRow {
+        item_id,
+        kind: params.kind.to_owned(),
+        conv_id: params.conv_id.map(str::to_owned),
+        bot_id: params.bot_id.map(str::to_owned),
+        state: "open".to_owned(),
+        tool_name: None,
+        frozen_policy_target_json: None,
+        target_summary: params.target_summary.map(str::to_owned),
+        expires_at: None,
+        proj_rev: 1,
+        created_at: now_ms,
+        updated_at: now_ms,
+        source: source.to_owned(),
+        title: params.title.map(str::to_owned),
+        body: params.body.map(str::to_owned),
+        metadata_json: params.metadata_json.map(str::to_owned),
+        resolution: None,
+        resolved_at: None,
+        node_id: params.node_id.map(str::to_owned),
+        doc_id: params.doc_id.map(str::to_owned),
+        priority: priority.to_owned(),
+        attention_seq: seq,
+    };
+    check_attention_row_bound(&inserted)?;
+    inserted.insert(tx)?;
+    Ok(AttentionUpsertResult {
+        outcome: AttentionUpsertOutcome::Inserted,
+        attention_seq: seq,
+        item: inserted,
+    })
+}
+
+/// Resolves or dismisses a `PikaDO`-owned `AttentionItem` inside a single transaction, bumping
+/// `proj_rev` & `attention_seq` and writing a tombstone to `attention_closed`.
+///
+/// Strictly rejects `kind == "host_approval"` with
+/// [`LocalAttentionResolveError::ApprovalOwnedByConversationDo`] so approvals remain single-owner
+/// in `ConversationDO`.
+pub fn resolve_local_attention_item_tx(
+    tx: &mut dyn MetaTx,
+    item_id: &str,
+    next_state: &str,
+    resolution: Option<&str>,
+    now_ms: i64,
+) -> Result<std::result::Result<AttentionItemRow, LocalAttentionResolveError>> {
+    if !matches!(next_state, "resolved" | "dismissed") {
+        return Ok(Err(LocalAttentionResolveError::InvalidState(
+            next_state.to_owned(),
+        )));
+    }
+    let Some(existing) = get_attention_item(tx, item_id)? else {
+        return Ok(Err(LocalAttentionResolveError::NotFound));
+    };
+    if existing.kind == "host_approval" {
+        return Ok(Err(
+            LocalAttentionResolveError::ApprovalOwnedByConversationDo,
+        ));
+    }
+    if is_attention_state_terminal(&existing.state) {
+        return Ok(Err(LocalAttentionResolveError::AlreadyTerminal {
+            item: Box::new(existing),
+        }));
+    }
+
+    let next_rev = existing.proj_rev.saturating_add(1);
+    let seq = super::schema::bump_attention_seq(tx)? as i64;
+    let next_resolution = resolution
+        .map(str::to_owned)
+        .or_else(|| existing.resolution.clone());
+    let updated = AttentionItemRow {
+        state: next_state.to_owned(),
+        resolution: next_resolution,
+        resolved_at: Some(now_ms),
+        proj_rev: next_rev,
+        updated_at: now_ms,
+        attention_seq: seq,
+        ..existing
+    };
+    check_attention_row_bound(&updated)?;
+    tx.execute(
+        "UPDATE attention_items SET \
+            state = ?2, resolution = ?3, resolved_at = ?4, \
+            proj_rev = ?5, updated_at = ?6, attention_seq = ?7 \
+         WHERE item_id = ?1",
+        sql_params!(
+            &updated.item_id,
+            &updated.state,
+            updated.resolution.as_deref(),
+            updated.resolved_at,
+            updated.proj_rev,
+            updated.updated_at,
+            updated.attention_seq,
+        ),
+    )?;
+    record_attention_closed_tx(
+        tx,
+        &updated.item_id,
+        &updated.kind,
+        updated.conv_id.as_deref(),
+        updated.bot_id.as_deref(),
+        &updated.state,
+        seq,
+        now_ms,
+    )?;
+    Ok(Ok(updated))
+}
+
+/// Auto-resolves all `open` `AttentionItem`s matching `kind` and any provided `(bot_id, node_id,
+/// conv_id)` filters, advancing `attention_seq` and recording `attention_closed` tombstones.
+/// Returns the resolved rows so callers can broadcast `attention_updated` frames after commit.
+pub fn auto_resolve_open_attention_tx(
+    tx: &mut dyn MetaTx,
+    kind: &str,
+    bot_id: Option<&str>,
+    node_id: Option<&str>,
+    conv_id: Option<&str>,
+    resolution: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<AttentionItemRow>> {
+    let matches: Vec<AttentionItemRow> = if let Some(cid) = conv_id {
+        tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE conv_id = ?1 AND kind = ?2 AND state = 'open' \
+                   AND (?3 IS NULL OR bot_id = ?3) \
+                   AND (?4 IS NULL OR node_id = ?4) \
+                 ORDER BY attention_seq ASC, item_id ASC LIMIT 200",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(cid, kind, bot_id, node_id),
+            AttentionItemRow::from_row,
+        )?
+    } else if let Some(bid) = bot_id {
+        tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE bot_id = ?1 AND state = 'open' AND kind = ?2 \
+                   AND (?3 IS NULL OR node_id = ?3) \
+                 ORDER BY attention_seq ASC, item_id ASC LIMIT 200",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(bid, kind, node_id),
+            AttentionItemRow::from_row,
+        )?
+    } else {
+        tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE state = 'open' AND kind = ?1 \
+                   AND (?2 IS NULL OR node_id = ?2) \
+                 ORDER BY updated_at DESC, item_id ASC LIMIT 200",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(kind, node_id),
+            AttentionItemRow::from_row,
+        )?
+    };
+
+    let mut resolved = Vec::with_capacity(matches.len());
+    for row in matches {
+        if let Ok(updated) =
+            resolve_local_attention_item_tx(tx, &row.item_id, "resolved", resolution, now_ms)?
+        {
+            resolved.push(updated);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Transitions ALL non-terminal `attention_items` belonging to `conv_id` (across every kind,
+/// including `host_approval`, `bot_question`, `bot_need`, `bot_memory_proposal`, `bot_failure`,
+/// etc., and every non-terminal state such as `open`, `approved`, `executing`) to `closed_state`
+/// in bounded batches (`LIMIT 200` via `idx_attention_items_conv`).
+///
+/// For each closed row: increments `proj_rev`, advances `settings['attention_seq']` strictly
+/// monotonically, updates `attention_items`, and writes a tombstone into `attention_closed`.
+/// Already-terminal items are left untouched.
+pub fn close_attention_items_for_conv_tx(
+    tx: &mut dyn MetaTx,
+    conv_id: &str,
+    closed_state: &str,
+    resolution: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<AttentionItemRow>> {
+    if !is_attention_state_terminal(closed_state) {
+        bail!(
+            "close_attention_items_for_conv_tx requires a terminal closed_state, got {closed_state:?}"
+        );
+    }
+    const BATCH_LIMIT: i64 = 200;
+    let mut closed = Vec::new();
+    loop {
+        let batch = tx.query_map(
+            &format!(
+                "SELECT {} FROM {} \
+                 WHERE conv_id = ?1 \
+                   AND state NOT IN ('completed', 'denied', 'expired', 'cancelled', 'unknown', 'resolved', 'dismissed') \
+                 ORDER BY item_id ASC \
+                 LIMIT ?2",
+                AttentionItemRow::COLS,
+                AttentionItemRow::TABLE,
+            ),
+            sql_params!(conv_id, BATCH_LIMIT),
+            AttentionItemRow::from_row,
+        )?;
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for existing in batch {
+            let next_rev = existing.proj_rev.saturating_add(1);
+            let seq = super::schema::bump_attention_seq(tx)? as i64;
+            let next_resolution = resolution
+                .map(str::to_owned)
+                .or_else(|| existing.resolution.clone());
+            let updated = AttentionItemRow {
+                state: closed_state.to_owned(),
+                resolution: next_resolution,
+                resolved_at: Some(now_ms),
+                proj_rev: next_rev,
+                updated_at: now_ms,
+                attention_seq: seq,
+                ..existing
+            };
+            check_attention_row_bound(&updated)?;
+            tx.execute(
+                "UPDATE attention_items SET \
+                    state = ?2, resolution = ?3, resolved_at = ?4, \
+                    proj_rev = ?5, updated_at = ?6, attention_seq = ?7 \
+                 WHERE item_id = ?1",
+                sql_params!(
+                    &updated.item_id,
+                    &updated.state,
+                    updated.resolution.as_deref(),
+                    updated.resolved_at,
+                    updated.proj_rev,
+                    updated.updated_at,
+                    updated.attention_seq,
+                ),
+            )?;
+            record_attention_closed_tx(
+                tx,
+                &updated.item_id,
+                &updated.kind,
+                updated.conv_id.as_deref(),
+                updated.bot_id.as_deref(),
+                &updated.state,
+                seq,
+                now_ms,
+            )?;
+            closed.push(updated);
+        }
+        if (batch_len as i64) < BATCH_LIMIT {
+            break;
+        }
+    }
+    Ok(closed)
 }
 
 // ============================================================================

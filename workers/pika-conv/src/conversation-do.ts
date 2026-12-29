@@ -54,6 +54,7 @@ import {
 	markApprovalResultDeliveredTx,
 	markExecutingApprovalsForRecoveryTx,
 	openOrReuseApprovalTx,
+	postAttentionProjectionToEdge,
 	reconcileApprovalsOnAlarm,
 	recordExternalReceiptTx,
 	settleApprovalUnknownTx,
@@ -1247,6 +1248,22 @@ export class ConversationDO extends DurableObject<Env> {
 							argsHint: { documentMode: req.mode },
 							args: req.args,
 						}),
+					projectAttentionItem: async (input, signal) => {
+						const budget = this.#currentServiceBindingBudget();
+						if (!budget.tryConsume("general")) {
+							throw new ServiceBindingBudgetExhaustedError();
+						}
+						const meta = await this.#readHostMeta();
+						return postAttentionProjectionToEdge({
+							env: this.env,
+							uid: meta?.uid ?? initialMeta.uid,
+							conversationId: meta?.conversation_id ?? initialMeta.conversation_id,
+							botId: meta?.bot_id ?? null,
+							nowMs: this.#now(),
+							projection: input,
+							signal,
+						});
+					},
 					getProjectedContextBytes: async () => {
 						const { harness, conversation } = await this.#ensureOpen();
 						const { messages } = await conversation.context(BACKGROUND_CONTEXT);
@@ -2244,6 +2261,66 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 			const res = await client.executeToolCall(remoteTool, remoteArgs);
 			return { externalReceipt: true, result: { isError: res.isError, text: res.text } };
+		}
+
+		if (row.tool_name === "bot_report_need" || row.tool_name === "bot_propose_memory") {
+			const isMemoryProposal = row.tool_name === "bot_propose_memory";
+			const needKind = typeof args.kind === "string" ? args.kind.trim() : "suggestion";
+			const title =
+				typeof args.title === "string"
+					? isMemoryProposal
+						? args.title.trim()
+						: args.title.trim().slice(0, 256)
+					: row.target_summary;
+			const body = typeof args.body === "string" ? args.body.trim() : "";
+			const extraMeta =
+				args.metadata && typeof args.metadata === "object" && !Array.isArray(args.metadata)
+					? (args.metadata as Record<string, unknown>)
+					: {};
+			const metadata: Record<string, unknown> = isMemoryProposal
+				? {
+						title,
+						...(typeof args.hook === "string" ? { hook: args.hook } : {}),
+						...(typeof args.category === "string" ? { category: args.category } : {}),
+						...(meta.bot_id ? { scopeKey: `bot:${meta.bot_id}` } : {}),
+					}
+				: {
+						...extraMeta,
+						needKind,
+						...(typeof args.url === "string" ? { url: args.url } : {}),
+						...(typeof args.workerBranch === "string" ? { workerBranch: args.workerBranch } : {}),
+					};
+			const res = await postAttentionProjectionToEdge({
+				env: this.env,
+				uid: meta.uid,
+				conversationId: meta.conversation_id,
+				botId: meta.bot_id,
+				nowMs: this.#now(),
+				projection: {
+					itemId: `${isMemoryProposal ? "memprop" : "need"}_${row.approval_id}`,
+					kind: isMemoryProposal ? "bot_memory_proposal" : needKind === "question" ? "bot_question" : "bot_need",
+					source: "conv",
+					state: "open",
+					toolName: row.tool_name,
+					title,
+					body,
+					targetSummary: isMemoryProposal ? `Memory proposal: ${title}` : title,
+					metadata,
+					projRev: 1,
+				},
+			});
+			if (res.status >= 500 || res.status === 0) {
+				return { externalReceipt: false, result: { status: res.status, error: res.error ?? "projection_error" } };
+			}
+			return {
+				externalReceipt: true,
+				result: {
+					ok: res.ok,
+					itemId: res.itemId,
+					...(res.attentionSeq !== undefined ? { attentionSeq: res.attentionSeq } : {}),
+					...(res.outcome !== undefined ? { outcome: res.outcome } : {}),
+				},
+			};
 		}
 
 		throw new Error(`unsupported_approved_tool:${row.tool_name}`);
@@ -5374,12 +5451,16 @@ export class ConversationDO extends DurableObject<Env> {
 			});
 			const updatedMeta = (await this.#readHostMeta())!;
 
-			// 2. Cancel all `open` approvals with `bot_epoch < abortEpoch`
+			// 2. Cancel all `open` approvals with `bot_epoch < abortEpoch` and eagerly sync projection
+			//    to Edge so paused approvals clear Needs-you immediately without waiting for alarm.
 			const cancelledOnCutoff = await cancelOpenApprovalsTx(db, {
 				beforeBotEpoch: body.abortEpoch,
 				reason: "bot_pause_cutoff",
 				nowMs,
 			});
+			if (cancelledOnCutoff.length > 0) {
+				await this.#syncApprovalsToEdge(this.#currentServiceBindingBudget()).catch(() => {});
+			}
 
 			// 3. Atomic Pi-tx epoch fence (`adm.convMinEpoch = Math.max(..., abortEpoch)`),
 			//    epoch-fenced turn abort & stale queued inbox purge (NoAbortKillsCurrentEpochTurn!)

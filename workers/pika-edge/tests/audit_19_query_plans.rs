@@ -1475,4 +1475,126 @@ fn audit_19_v011_control_plane_query_plans() {
             &["0.11.0 room admission-hop & retry alarm reads"],
         );
     }
+
+    // 5. Unified `attention_items` & `attention_closed` monotonic cursor queries (`RFC-016` Phase C).
+    h.meta
+        .tx(|tx| {
+            let open_item = catalog::AttentionItemRow {
+                item_id: "att_plan_1".into(),
+                kind: "bot_question".into(),
+                conv_id: Some("cc_plan_1".into()),
+                bot_id: Some("bot_1".into()),
+                state: "open".into(),
+                tool_name: None,
+                frozen_policy_target_json: None,
+                target_summary: Some("Pick env".into()),
+                expires_at: None,
+                proj_rev: 1,
+                created_at: NOW_MS,
+                updated_at: NOW_MS,
+                source: "conv".into(),
+                title: Some("Pick env".into()),
+                body: None,
+                metadata_json: None,
+                resolution: None,
+                resolved_at: None,
+                node_id: None,
+                doc_id: None,
+                priority: "normal".into(),
+                attention_seq: 0,
+            };
+            let _ = catalog::upsert_attention_item_monotone_tx(tx, &open_item)?;
+            let closed_item = catalog::AttentionItemRow {
+                item_id: "att_plan_2".into(),
+                state: "resolved".into(),
+                ..open_item
+            };
+            let _ = catalog::upsert_attention_item_monotone_tx(tx, &closed_item)?;
+            Ok(())
+        })
+        .unwrap();
+
+    rec.read(|r| {
+        let delta_items = catalog::list_attention_items_filtered(
+            r,
+            &catalog::AttentionListFilter {
+                since_seq: Some(0),
+                limit: 50,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(delta_items.len(), 2);
+
+        let all_items = catalog::list_attention_items_filtered(
+            r,
+            &catalog::AttentionListFilter {
+                since_seq: None,
+                limit: 50,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(all_items.len(), 2);
+
+        let closed = catalog::list_attention_closed_since(r, 0, 50)?;
+        assert_eq!(closed.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+
+    let attention_reads = case(
+        "0.11.0 attention_items & attention_closed seq delta reads",
+        rec.take(),
+        &[
+            (
+                "FROM attention_items WHERE attention_seq > ?1 ORDER BY attention_seq ASC, item_id ASC",
+                "SEARCH attention_items USING INDEX idx_attention_items_seq (attention_seq>?)",
+            ),
+            (
+                "FROM attention_items WHERE attention_seq > 0 ORDER BY attention_seq DESC, item_id DESC",
+                "SEARCH attention_items USING INDEX idx_attention_items_seq (attention_seq>?)",
+            ),
+            (
+                "FROM attention_closed WHERE attention_seq > ?1 ORDER BY attention_seq ASC, item_id ASC",
+                "SEARCH attention_closed USING INDEX idx_attention_closed_seq (attention_seq>?)",
+            ),
+        ],
+        &[],
+    );
+    attention_reads.check(&h.meta);
+    for idx in ["idx_attention_items_seq", "idx_attention_closed_seq"] {
+        assert_broken_without(
+            idx,
+            std::slice::from_ref(&attention_reads),
+            &["0.11.0 attention_items & attention_closed seq delta reads"],
+        );
+    }
+
+    // 6. Conversation-delete bounded attention close uses `idx_attention_items_conv` with zero TEMP B-TREE.
+    rec.tx(|tx| {
+        let closed = catalog::close_attention_items_for_conv_tx(
+            tx,
+            "cc_plan_1",
+            "cancelled",
+            Some("conversation_deleted"),
+            NOW_MS + 100,
+        )?;
+        assert_eq!(closed.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+    let attention_close = case(
+        "0.11.0 attention_items close for deleted conversation",
+        rec.take(),
+        &[(
+            "FROM attention_items WHERE conv_id = ?1",
+            "SEARCH attention_items USING INDEX idx_attention_items_conv (conv_id=?)",
+        )],
+        &[],
+    );
+    attention_close.check(&h.meta);
+    assert_broken_without(
+        "idx_attention_items_conv",
+        &[attention_close],
+        &["0.11.0 attention_items close for deleted conversation"],
+    );
 }

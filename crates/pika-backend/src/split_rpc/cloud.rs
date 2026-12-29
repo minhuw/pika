@@ -16,7 +16,8 @@ use pika_core::catalog::{
     CloudMetaCallback, CloudMetaUpdateOutcome, CloudNameSource, CloudOwnerKind, CloudPurgeResult,
     CloudRepairResult, CloudRepairState, CloudSealManifest, CloudTrustClass,
     CreateCloudConversationOutcome, CreateCloudConversationParams, DeleteCloudConversationOutcome,
-    ExpectedSealedCondition, LatchDataAccessOutcome, MAX_CLOUD_ARCHIVAL_NOTES, MAX_TENANT_WAITS,
+    ExpectedSealedCondition, IncidentAttentionParams, LatchDataAccessOutcome,
+    MAX_CLOUD_ARCHIVAL_NOTES, MAX_TENANT_WAITS,
     NormalizeToolsModeError, PatchCloudConversation, PatchCloudConversationOutcome,
     RegisterWaitOutcome, RegisterWaitParams, ReleaseCloudConversationOutcome,
     SealCloudConversationOutcome, StoredCloudModelMetaHints, WaitKind, WaitRow, WaitSettleOutcome,
@@ -57,7 +58,9 @@ use crate::vault::{
     MIN_CLOUD_CONTEXT_WINDOW, MIN_CLOUD_MAX_TOKENS, VaultError, resolve_cloud_direct_providers,
     resolve_cloud_mcp_servers, resolve_magpie_cloud_credentials,
 };
-use crate::ws_hub::{WsTransport, broadcast_cloud_conv_status, is_node_connected_online};
+use crate::ws_hub::{
+    WsTransport, broadcast_attention_item, broadcast_cloud_conv_status, is_node_connected_online,
+};
 
 use super::common::json_serialized_len;
 
@@ -2123,6 +2126,19 @@ pub fn do_cloud_conv_create<M: Meta>(
     catalog: Option<&ModelCatalogResponse>,
     req: &CloudConvCreateRpcReq,
 ) -> CloudDoRpcResult<CloudConvCreateRpcResp> {
+    do_cloud_conv_create_with_ws(meta, worker_cfg, clock, id_gen, catalog, None, req)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn do_cloud_conv_create_with_ws<M: Meta>(
+    meta: &M,
+    worker_cfg: &WorkerConfig,
+    clock: &dyn Clock,
+    id_gen: &dyn IdGen,
+    catalog: Option<&ModelCatalogResponse>,
+    ws_transport: Option<&dyn WsTransport>,
+    req: &CloudConvCreateRpcReq,
+) -> CloudDoRpcResult<CloudConvCreateRpcResp> {
     if !validate_cloud_uid(&req.uid) {
         return CloudDoRpcResult::err(
             CloudDoRpcError::new(400, "unsupported_cloud_uid")
@@ -2358,35 +2374,38 @@ pub fn do_cloud_conv_create<M: Meta>(
             }
         }
         let outcome = catalog::create_cloud_conversation(&mut t, &params, now_ms)?;
+        let mut quota_attention: Option<AttentionItemRow> = None;
         if let CreateCloudConversationOutcome::QuotaExceeded = &outcome
             && owner_kind == CloudOwnerKind::BotAutomated
         {
-            let item_id = format!(
-                "isolated_quota_full:{}",
-                bot_id.as_deref().unwrap_or("tenant")
+            let limit = CloudOwnerKind::BotAutomated.quota_limit();
+            let summary = format!("Isolated Bot conversation quota ({limit}) reached");
+            let body = format!(
+                "Isolated Bot conversation quota ({limit}) reached. Release or archive completed Bot conversations to free slots."
             );
-            let prev_rev = catalog::get_attention_item(&t, &item_id)?
-                .map_or(0, |a| a.proj_rev);
-            let _ = catalog::upsert_attention_item_monotone_tx(
+            let metadata_json = json!({
+                "quotaLimit": limit,
+                "botId": bot_id,
+            })
+            .to_string();
+            let res = catalog::open_or_coalesce_incident_attention_tx(
                 &mut t,
-                &AttentionItemRow {
-                    item_id,
-                    kind: "isolated_quota_full".to_owned(),
+                &IncidentAttentionParams {
+                    kind: "isolated_quota_full",
+                    source: "pika",
+                    bot_id: bot_id.as_deref(),
+                    node_id: None,
                     conv_id: None,
-                    bot_id: bot_id.clone(),
-                    state: "open".to_owned(),
-                    tool_name: None,
-                    frozen_policy_target_json: None,
-                    target_summary: Some(format!(
-                        "Isolated Bot conversation quota ({}) reached",
-                        CloudOwnerKind::BotAutomated.quota_limit()
-                    )),
-                    expires_at: None,
-                    proj_rev: prev_rev.saturating_add(1),
-                    created_at: now_ms,
-                    updated_at: now_ms,
+                    doc_id: None,
+                    title: Some("Isolated Bot conversation quota reached"),
+                    body: Some(&body),
+                    target_summary: Some(&summary),
+                    metadata_json: Some(&metadata_json),
+                    priority: "high",
                 },
+                now_ms,
             )?;
+            quota_attention = Some(res.item);
         }
         if let CreateCloudConversationOutcome::Created(ref row) = outcome
             && !create_hints.is_empty()
@@ -2400,7 +2419,7 @@ pub fn do_cloud_conv_create<M: Meta>(
             }
             _ => None,
         };
-        Ok(Ok((outcome, stored_hints)))
+        Ok(Ok((outcome, stored_hints, quota_attention)))
     }) {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => return CloudDoRpcResult::err(err),
@@ -2410,7 +2429,12 @@ pub fn do_cloud_conv_create<M: Meta>(
             );
         }
     };
-    let (outcome, stored_hints) = tx_outcome;
+    let (outcome, stored_hints, quota_attention) = tx_outcome;
+    if let Some(ref item) = quota_attention
+        && let Some(transport) = ws_transport
+    {
+        broadcast_attention_item(transport, item);
+    }
 
     match outcome {
         CreateCloudConversationOutcome::Created(row)
@@ -3490,6 +3514,16 @@ pub fn do_cloud_conv_delete<M: Meta>(
     clock: &dyn Clock,
     req: &CloudConvDeleteRpcReq,
 ) -> CloudDoRpcResult<CloudConvDeleteRpcResp> {
+    do_cloud_conv_delete_with_ws(meta, engine_cfg, clock, None, req)
+}
+
+pub fn do_cloud_conv_delete_with_ws<M: Meta>(
+    meta: &M,
+    engine_cfg: &EngineConfig,
+    clock: &dyn Clock,
+    ws_transport: Option<&dyn WsTransport>,
+    req: &CloudConvDeleteRpcReq,
+) -> CloudDoRpcResult<CloudConvDeleteRpcResp> {
     if !validate_conversation_id(&req.id) {
         return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_conversation_id"));
     }
@@ -3544,17 +3578,26 @@ pub fn do_cloud_conv_delete<M: Meta>(
         DeleteCloudConversationOutcome::Deleting {
             conversation_id,
             init_nonce,
+            closed_attention_items,
             ..
         }
         | DeleteCloudConversationOutcome::AlreadyDeleting {
             conversation_id,
             init_nonce,
-        } => CloudDoRpcResult::ok(CloudConvDeleteRpcResp {
-            conversation_id,
-            init_nonce,
-            already_deleted: false,
-            followup_alarm_ms,
-        }),
+            closed_attention_items,
+        } => {
+            if let Some(transport) = ws_transport {
+                for item in &closed_attention_items {
+                    broadcast_attention_item(transport, item);
+                }
+            }
+            CloudDoRpcResult::ok(CloudConvDeleteRpcResp {
+                conversation_id,
+                init_nonce,
+                already_deleted: false,
+                followup_alarm_ms,
+            })
+        }
         DeleteCloudConversationOutcome::AlreadyDeleted(del) => {
             CloudDoRpcResult::ok(CloudConvDeleteRpcResp {
                 conversation_id: del.conversation_id,
@@ -3602,12 +3645,24 @@ pub fn do_cloud_conv_sync_purge_done<M: Meta>(
             sql_params!(&req.id, &req.init_nonce),
         )?;
         if removed == 1 {
-            t.execute(
+            let deleted_conv = t.execute(
                 "DELETE FROM cloud_conversations \
                  WHERE id = ?1 AND lifecycle_state = 'deleting'",
                 sql_params!(&req.id),
             )?;
             catalog::delete_cloud_model_meta_hints(&mut t, &req.id)?;
+            catalog::clear_cloud_conv_sealing_barrier_tx(&mut t, &req.id)?;
+            if deleted_conv > 0 {
+                let closed_at = catalog::get_deleted_cloud_conversation(&t, &req.id)?
+                    .map_or(0, |d| d.deleted_at);
+                let _ = catalog::close_attention_items_for_conv_tx(
+                    &mut t,
+                    &req.id,
+                    "cancelled",
+                    Some("conversation_deleted"),
+                    closed_at,
+                )?;
+            }
         }
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&t)?;
         Ok(CloudConvSyncPurgeDoneRpcResp {
@@ -3997,9 +4052,63 @@ pub fn do_cloud_conv_meta<M: Meta>(
         last_turn_at: req.last_turn_at,
     };
 
-    let outcome = match meta.tx(|tx| {
+    let (outcome, attention_updates) = match meta.tx(|tx| {
         let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::update_cloud_conversation_meta(&mut t, &req.id, &cb, now_ms)
+        let outcome = catalog::update_cloud_conversation_meta(&mut t, &req.id, &cb, now_ms)?;
+        let mut attention_updates: Vec<AttentionItemRow> = Vec::new();
+        if let CloudMetaUpdateOutcome::Updated(ref row) = outcome
+            && row.bot_id.is_some()
+        {
+            if row.status == CloudConversationStatus::Error
+                && let Some(err_msg) = row
+                    .last_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let summary: String = err_msg.chars().take(200).collect();
+                let metadata_json = json!({
+                    "conversationId": row.id,
+                    "botId": row.bot_id,
+                    "error": err_msg,
+                })
+                .to_string();
+                let res = catalog::open_or_coalesce_incident_attention_tx(
+                    &mut t,
+                    &IncidentAttentionParams {
+                        kind: "bot_failure",
+                        source: "conv",
+                        bot_id: row.bot_id.as_deref(),
+                        node_id: None,
+                        conv_id: Some(&row.id),
+                        doc_id: None,
+                        title: Some("Bot conversation error"),
+                        body: Some(err_msg),
+                        target_summary: Some(&summary),
+                        metadata_json: Some(&metadata_json),
+                        priority: "high",
+                    },
+                    now_ms,
+                )?;
+                attention_updates.push(res.item);
+            } else if matches!(
+                row.status,
+                CloudConversationStatus::Idle | CloudConversationStatus::Running
+            ) && row.last_error.is_none()
+            {
+                let resolved = catalog::auto_resolve_open_attention_tx(
+                    &mut t,
+                    "bot_failure",
+                    None,
+                    None,
+                    Some(&row.id),
+                    Some("recovered"),
+                    now_ms,
+                )?;
+                attention_updates.extend(resolved);
+            }
+        }
+        Ok((outcome, attention_updates))
     }) {
         Ok(o) => o,
         Err(e) => {
@@ -4018,6 +4127,9 @@ pub fn do_cloud_conv_meta<M: Meta>(
                 Some(row.archive_state.as_str()),
                 row.updated_at,
             );
+            for item in &attention_updates {
+                broadcast_attention_item(ws_transport, item);
+            }
             CloudDoRpcResult::ok(json!({
                 "ok": true,
                 "ignored": false,
@@ -5599,7 +5711,7 @@ fn default_host_approval_kind() -> String {
     "host_approval".to_owned()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvApprovalProjectionRpcReq {
     #[serde(alias = "approvalId")]
@@ -5614,13 +5726,27 @@ pub struct CloudConvApprovalProjectionRpcReq {
     pub conv_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_policy_target: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub proj_rev: i64,
@@ -5629,46 +5755,60 @@ pub struct CloudConvApprovalProjectionRpcReq {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConvApprovalProjectionRpcResp {
+    pub ok: bool,
     pub item_id: String,
     pub outcome: String,
+    pub attention_seq: i64,
     pub proj_rev: i64,
 }
 
-/// Monotone `ConversationDO -> PikaDO.attention_items` projection RPC
-/// (`POST /__internal/cloud-conv/approval-projection`, `ApprovalToolPark.tla`).
+/// Monotone `ConversationDO / DocumentDO -> PikaDO.attention_items` projection RPC
+/// (`POST /__internal/cloud-conv/approval-projection` & `POST /__internal/attention-projection`,
+/// `ApprovalToolPark.tla`, `RFC-016` Phase C).
+///
+/// Advances `attention_seq` and broadcasts `attention_updated` to browser sockets ONLY on
+/// `Inserted | Updated` (never on `IgnoredStaleRev | IgnoredTerminalRegression`).
 pub fn do_cloud_conv_approval_projection<M: Meta>(
     meta: &M,
     clock: &dyn Clock,
+    ws_transport: Option<&dyn WsTransport>,
     req: &CloudConvApprovalProjectionRpcReq,
 ) -> CloudDoRpcResult<CloudConvApprovalProjectionRpcResp> {
     let item_id = req.item_id.trim();
-    if item_id.is_empty() || item_id.len() > 128 || item_id.chars().any(char::is_control) {
+    if item_id.is_empty() || item_id.len() > 256 || item_id.chars().any(char::is_control) {
         return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_item_id"));
     }
-    if !matches!(
-        req.kind.as_str(),
-        "host_approval" | "isolated_quota_full" | "bot_need"
-    ) {
+    if !catalog::is_valid_attention_kind(&req.kind) {
         return CloudDoRpcResult::err(
-            CloudDoRpcError::new(400, "bad_request")
-                .with_message("kind must be host_approval, isolated_quota_full, or bot_need"),
+            CloudDoRpcError::new(400, "bad_request").with_message("invalid attention item kind"),
         );
     }
-    if !matches!(
-        req.state.as_str(),
-        "open"
-            | "approved"
-            | "executing"
-            | "completed"
-            | "denied"
-            | "expired"
-            | "cancelled"
-            | "unknown"
-            | "resolved"
-            | "dismissed"
-    ) {
+    if !catalog::is_valid_attention_state(&req.state) {
         return CloudDoRpcResult::err(
             CloudDoRpcError::new(400, "bad_request").with_message("invalid attention item state"),
+        );
+    }
+    let source = req
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("conv");
+    if !catalog::is_valid_attention_source(source) {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request").with_message("invalid attention item source"),
+        );
+    }
+    let priority = req
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("normal");
+    if !catalog::is_valid_attention_priority(priority) {
+        return CloudDoRpcResult::err(
+            CloudDoRpcError::new(400, "bad_request")
+                .with_message("invalid attention item priority"),
         );
     }
     if req.proj_rev < 1 {
@@ -5688,28 +5828,93 @@ pub fn do_cloud_conv_approval_projection<M: Meta>(
         },
         None => None,
     };
-
-    let now_ms = clock.now_ms();
-    let row = AttentionItemRow {
-        item_id: item_id.to_owned(),
-        kind: req.kind.clone(),
-        conv_id: req.conv_id.clone(),
-        bot_id: req.bot_id.clone(),
-        state: req.state.clone(),
-        tool_name: req.tool_name.clone(),
-        frozen_policy_target_json: frozen_json,
-        target_summary: req.target_summary.clone(),
-        expires_at: req.expires_at,
-        proj_rev: req.proj_rev,
-        created_at: now_ms,
-        updated_at: now_ms,
+    let metadata_json = match &req.metadata {
+        Some(v) => match serde_json::to_string(v) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_metadata"));
+            }
+        },
+        None => None,
     };
 
-    let outcome = match meta.tx(|tx| {
-        let mut t = tx.tagged_tx(QueryTag::IngestCommit);
-        catalog::upsert_attention_item_monotone_tx(&mut t, &row)
-    }) {
-        Ok(o) => o,
+    if req.kind == "bot_memory_proposal" && !catalog::is_attention_state_terminal(&req.state)
+        && let Err(api) = crate::handlers::attention_routes::validate_bot_memory_proposal_fields(
+            req.metadata.as_ref(),
+            req.title.as_deref(),
+            req.body.as_deref(),
+            req.target_summary.as_deref(),
+            true,
+        )
+    {
+        return CloudDoRpcResult::err(CloudDoRpcError::from_api(api));
+    }
+
+    let now_ms = clock.now_ms();
+    let is_terminal = catalog::is_attention_state_terminal(&req.state);
+    let res = match meta.tx(
+        |tx| -> anyhow::Result<Result<catalog::AttentionUpsertResult, CloudDoRpcError>> {
+            let mut t = tx.tagged_tx(QueryTag::IngestCommit);
+            let conv_opt = match req.conv_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(cid) => {
+                    if !is_terminal
+                        && let Some(del) = catalog::get_deleted_cloud_conversation(&t, cid)?
+                    {
+                        return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                            .with_details(json!({
+                                "conversationId": del.conversation_id,
+                                "initNonce": del.init_nonce,
+                            }))));
+                    }
+                    let conv = catalog::get_cloud_conversation(&t, cid)?;
+                    if !is_terminal
+                        && let Some(ref c) = conv
+                        && c.lifecycle_state == CloudLifecycleState::Deleting
+                    {
+                        return Ok(Err(CloudDoRpcError::new(410, "conversation_deleted")
+                            .with_details(json!({
+                                "conversationId": c.id,
+                                "initNonce": c.init_nonce,
+                            }))));
+                    }
+                    conv
+                }
+                None => None,
+            };
+            let resolved_bot_id =
+                match req.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(bid) => Some(bid.to_owned()),
+                    None => conv_opt.and_then(|c| c.bot_id),
+                };
+            let row = AttentionItemRow {
+                item_id: item_id.to_owned(),
+                kind: req.kind.clone(),
+                conv_id: req.conv_id.clone(),
+                bot_id: resolved_bot_id,
+                state: req.state.clone(),
+                tool_name: req.tool_name.clone(),
+                frozen_policy_target_json: frozen_json.clone(),
+                target_summary: req.target_summary.clone(),
+                expires_at: req.expires_at,
+                proj_rev: req.proj_rev,
+                created_at: now_ms,
+                updated_at: now_ms,
+                source: source.to_owned(),
+                title: req.title.clone(),
+                body: req.body.clone(),
+                metadata_json: metadata_json.clone(),
+                resolution: None,
+                resolved_at: None,
+                node_id: req.node_id.clone(),
+                doc_id: req.doc_id.clone(),
+                priority: priority.to_owned(),
+                attention_seq: 0,
+            };
+            Ok(Ok(catalog::upsert_attention_item_monotone_tx(&mut t, &row)?))
+        },
+    ) {
+        Ok(Ok(r)) => r,
+        Ok(Err(rpc_err)) => return CloudDoRpcResult::err(rpc_err),
         Err(e) => {
             return CloudDoRpcResult::err(
                 CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
@@ -5717,18 +5922,132 @@ pub fn do_cloud_conv_approval_projection<M: Meta>(
         }
     };
 
-    let outcome_str = match outcome {
-        AttentionUpsertOutcome::Inserted => "inserted",
-        AttentionUpsertOutcome::Updated => "updated",
-        AttentionUpsertOutcome::IgnoredStaleRev => "ignored_stale_rev",
-        AttentionUpsertOutcome::IgnoredTerminalRegression => "ignored_terminal_regression",
-    };
+    if matches!(
+        res.outcome,
+        AttentionUpsertOutcome::Inserted | AttentionUpsertOutcome::Updated
+    ) && let Some(transport) = ws_transport
+    {
+        broadcast_attention_item(transport, &res.item);
+    }
 
     CloudDoRpcResult::ok(CloudConvApprovalProjectionRpcResp {
-        item_id: item_id.to_owned(),
-        outcome: outcome_str.to_owned(),
-        proj_rev: req.proj_rev,
+        ok: true,
+        item_id: res.item.item_id,
+        outcome: res.outcome.as_str().to_owned(),
+        attention_seq: res.attention_seq,
+        proj_rev: res.item.proj_rev,
     })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionLookupRpcReq {
+    pub item_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionLookupRpcResp {
+    pub item_id: String,
+    pub kind: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_lifecycle_state: Option<CloudLifecycleState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_trust_class: Option<CloudTrustClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<TriggerKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_effects: Option<BTreeMap<String, PolicyEffect>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_memory_scopes: Option<Vec<String>>,
+}
+
+/// Fetches a single `AttentionItem` plus owning Conversation/Bot context (`POST /__internal/attention-lookup`)
+/// so `EdgeWorker` can orchestrate `POST /api/v1/attention/:id/resolve` for `host_approval` and
+/// `bot_question` without extra round-trips.
+pub fn do_attention_lookup<M: Meta>(
+    meta: &M,
+    req: &AttentionLookupRpcReq,
+) -> CloudDoRpcResult<AttentionLookupRpcResp> {
+    let item_id = req.item_id.trim();
+    if item_id.is_empty() || item_id.len() > 256 || item_id.chars().any(char::is_control) {
+        return CloudDoRpcResult::err(CloudDoRpcError::new(400, "invalid_item_id"));
+    }
+
+    let res = meta.read(
+        |r| -> anyhow::Result<Result<AttentionLookupRpcResp, CloudDoRpcError>> {
+            let rt = r.tagged(QueryTag::TraceMeta);
+            let Some(item) = catalog::get_attention_item(&rt, item_id)? else {
+                return Ok(Err(CloudDoRpcError::new(404, "not_found")));
+            };
+            let conv = match item.conv_id.as_deref() {
+                Some(cid) => catalog::get_cloud_conversation(&rt, cid)?,
+                None => None,
+            };
+            let effective_bot_id = item
+                .bot_id
+                .clone()
+                .or_else(|| conv.as_ref().and_then(|c| c.bot_id.clone()));
+            let bot = match effective_bot_id.as_deref() {
+                Some(bid) => catalog::get_bot_by_id(&rt, bid)?,
+                None => None,
+            };
+            let conv_trust_class = conv.as_ref().map(|c| c.trust_class);
+            let trigger_kind = conv.as_ref().map(|c| {
+                let expected_trust = to_policy_trust_class(c.trust_class);
+                // Inherit frozen triggerKind from item metadata when valid for the conversation's
+                // trust class; otherwise fall back safely to `default_trigger_for_trust` (never
+                // escalating `untrusted_external` to `owner_chat`!).
+                item.metadata_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.get("triggerKind").and_then(Value::as_str).map(str::to_owned))
+                    .and_then(|s| TriggerKind::parse(&s))
+                    .filter(|tk| tk.expected_trust_class() == expected_trust)
+                    .unwrap_or_else(|| default_trigger_for_trust(expected_trust))
+            });
+            let (tool_effects, allowed_memory_scopes) = match (conv.as_ref(), trigger_kind) {
+                (Some(c), Some(tk)) => {
+                    match resolve_bot_turn_policy_for_trigger(&rt, c, tk, None, None)? {
+                        Some((effects, scopes)) => (Some(effects), Some(scopes)),
+                        None => (None, None),
+                    }
+                }
+                _ => (None, None),
+            };
+            Ok(Ok(AttentionLookupRpcResp {
+                item_id: item.item_id,
+                kind: item.kind,
+                state: item.state,
+                conv_id: item.conv_id,
+                bot_id: effective_bot_id,
+                conv_lifecycle_state: conv.as_ref().map(|c| c.lifecycle_state),
+                conv_trust_class,
+                conv_project_id: conv.and_then(|c| c.project_id),
+                trigger_kind,
+                bot_epoch: bot.map(|b| b.bot_epoch),
+                tool_effects,
+                allowed_memory_scopes,
+            }))
+        },
+    );
+
+    match res {
+        Ok(Ok(resp)) => CloudDoRpcResult::ok(resp),
+        Ok(Err(err)) => CloudDoRpcResult::err(err),
+        Err(e) => CloudDoRpcResult::err(
+            CloudDoRpcError::new(500, "internal_error").with_message(e.to_string()),
+        ),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

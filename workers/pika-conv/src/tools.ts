@@ -17,7 +17,12 @@ import {
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { estimateActiveContextBytes } from "./admission.ts";
-import { buildEdgeInternalUrl, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
+import {
+	type AttentionProjectionInput,
+	type AttentionProjectionResult,
+	postAttentionProjectionToEdge,
+} from "./approvals.ts";
+import { buildEdgeInternalUrl, sha256Hex, signCloudConvHeaders, utf8ByteLength } from "./auth.ts";
 import {
 	CLOUD_NODE_TOOL_NAMES,
 	CLOUD_WAIT_TOOL_NAMES,
@@ -29,6 +34,7 @@ import {
 	ControlPlaneConfigUnavailableError,
 	type ServiceBindingBudget,
 	ServiceBindingBudgetExhaustedError,
+	sanitizeWellFormed,
 } from "./limits.ts";
 import {
 	clampTextForToolResultJson,
@@ -218,6 +224,7 @@ export interface CloudToolHost {
 	requestToolApproval?: (req: ToolApprovalRequest) => Promise<ToolApprovalOpened>;
 	requestBotPolicyDecision?: (req: BotPolicyDecisionRequest) => Promise<BotPolicyDecision>;
 	requestBotDocumentPolicyDecision?: (req: BotDocumentPolicyDecisionRequest) => Promise<BotDocumentPolicyDecision>;
+	projectAttentionItem?: (input: AttentionProjectionInput, signal?: AbortSignal) => Promise<AttentionProjectionResult>;
 }
 
 async function parkToolForBudgetYield(
@@ -1317,11 +1324,472 @@ export function createRemoteMcpTool(host: CloudToolHost): ToolRegistration<any, 
 	});
 }
 
+export const BOT_NEED_TOOL_KINDS = ["question", "proposal", "suggestion", "approval"] as const;
+export type BotNeedToolKind = (typeof BOT_NEED_TOOL_KINDS)[number];
+const BOT_NEED_TOOL_KIND_SET: ReadonlySet<string> = new Set(BOT_NEED_TOOL_KINDS);
+
+function extractAttentionDedupKey(api: unknown): string {
+	if (api && typeof api === "object") {
+		const obj = api as { taskId?: unknown; toolCallId?: unknown; callId?: unknown };
+		if (obj.taskId !== undefined && obj.taskId !== null && String(obj.taskId).trim().length > 0) {
+			return `task:${String(obj.taskId).trim()}`;
+		}
+		if (typeof obj.toolCallId === "string" && obj.toolCallId.trim().length > 0) {
+			return `call:${obj.toolCallId.trim()}`;
+		}
+		if (typeof obj.callId === "string" && obj.callId.trim().length > 0) {
+			return `call:${obj.callId.trim()}`;
+		}
+	}
+	return "task:0";
+}
+
+export async function computeDeterministicAttentionItemId(
+	prefix: "need" | "memprop",
+	conversationId: string,
+	dedupKey: string,
+	toolName: string,
+): Promise<string> {
+	const digest = await sha256Hex(
+		JSON.stringify([conversationId.toWellFormed(), dedupKey.toWellFormed(), toolName.toWellFormed()]),
+	);
+	return `${prefix}_${digest}`;
+}
+
+async function emitBotAttentionProjection(opts: {
+	host: CloudToolHost;
+	toolName: string;
+	projection: AttentionProjectionInput;
+	api: { checkpoint?: unknown } | undefined;
+	context: { abortSignal?: AbortSignal };
+}): Promise<
+	| { kind: "park"; value: ToolPark<{ budgetYields: number }> }
+	| { kind: "return"; value: { isError?: boolean; output: Array<{ type: "text"; text: string }> } }
+> {
+	let result: AttentionProjectionResult;
+	try {
+		if (opts.host.projectAttentionItem) {
+			result = await opts.host.projectAttentionItem(opts.projection, opts.context.abortSignal);
+		} else {
+			if (!opts.host.getServiceBindingBudget().tryConsume("general")) {
+				return { kind: "park", value: await parkToolForBudgetYield(opts.host, opts.api) };
+			}
+			result = await postAttentionProjectionToEdge({
+				env: opts.host.env,
+				uid: opts.host.uid,
+				conversationId: opts.host.conversationId,
+				botId: opts.host.getBotId?.() ?? null,
+				nowMs: opts.host.now(),
+				projection: opts.projection,
+				signal: opts.context.abortSignal,
+			});
+		}
+	} catch (err) {
+		if (err instanceof ServiceBindingBudgetExhaustedError) {
+			return { kind: "park", value: await parkToolForBudgetYield(opts.host, opts.api) };
+		}
+		const message = err instanceof Error ? err.message : String(err);
+		return {
+			kind: "return",
+			value: {
+				isError: true,
+				output: [{ type: "text", text: `${opts.toolName} error: ${clampToolText(message, 2048)}` }],
+			},
+		};
+	}
+
+	if (!result.ok) {
+		return {
+			kind: "return",
+			value: {
+				isError: true,
+				output: [
+					{
+						type: "text",
+						text: `${opts.toolName} failed (HTTP ${result.status}): ${clampToolText(result.error ?? "projection_failed", 2048)}`,
+					},
+				],
+			},
+		};
+	}
+
+	return {
+		kind: "return",
+		value: {
+			output: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						ok: true,
+						itemId: result.itemId,
+						...(result.attentionSeq !== undefined ? { attentionSeq: result.attentionSeq } : {}),
+						...(result.outcome !== undefined ? { outcome: result.outcome } : {}),
+					}),
+				},
+			],
+		},
+	};
+}
+
+export function createBotReportNeedTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "bot_report_need",
+		description:
+			"Surface an item to the owner's Needs-you queue (question, proposal, suggestion, or approval request). Available only in Bot conversations.",
+		parameters: {
+			type: "object",
+			properties: {
+				kind: {
+					type: "string",
+					enum: [...BOT_NEED_TOOL_KINDS],
+					description: 'Category of need ("question" | "proposal" | "suggestion" | "approval").',
+				},
+				title: { type: "string", description: "Short summary title for the owner (<= 256 chars)." },
+				body: { type: "string", description: "Detailed explanation or question for the owner." },
+				url: { type: "string", description: "Optional related URL." },
+				workerBranch: { type: "string", description: "Optional related git branch name." },
+				metadata: { type: "object", description: "Optional structured metadata object." },
+			},
+			required: ["kind", "title", "body"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			if (ownerKind === "human") {
+				return {
+					isError: true,
+					output: [{ type: "text", text: 'policy_denied: "bot_report_need" is only available in Bot conversations.' }],
+				};
+			}
+
+			const rawKind = typeof args.kind === "string" ? args.kind.trim() : "";
+			if (!BOT_NEED_TOOL_KIND_SET.has(rawKind)) {
+				return {
+					isError: true,
+					output: [
+						{
+							type: "text",
+							text: 'invalid_argument: kind must be one of "question", "proposal", "suggestion", or "approval".',
+						},
+					],
+				};
+			}
+			const needKind = rawKind as BotNeedToolKind;
+
+			const title = typeof args.title === "string" ? sanitizeWellFormed(args.title).trim().slice(0, 256) : "";
+			if (!title) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "invalid_argument: title must be a non-empty string." }],
+				};
+			}
+
+			const body = typeof args.body === "string" ? sanitizeWellFormed(args.body).trim() : "";
+			if (!body) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "invalid_argument: body must be a non-empty string." }],
+				};
+			}
+			if (utf8ByteLength(body) > 32 * 1024) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "invalid_argument: body exceeds 32 KiB limit." }],
+				};
+			}
+
+			let url: string | undefined;
+			if (args.url !== undefined) {
+				if (typeof args.url !== "string" || args.url.trim().length === 0 || args.url.trim().length > 2048) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: "invalid_argument: url must be a non-empty string <= 2048 chars." }],
+					};
+				}
+				url = sanitizeWellFormed(args.url.trim());
+			}
+
+			let workerBranch: string | undefined;
+			if (args.workerBranch !== undefined) {
+				if (
+					typeof args.workerBranch !== "string" ||
+					args.workerBranch.trim().length === 0 ||
+					args.workerBranch.trim().length > 255
+				) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: "invalid_argument: workerBranch must be a non-empty string <= 255 chars." }],
+					};
+				}
+				workerBranch = sanitizeWellFormed(args.workerBranch.trim());
+			}
+
+			let extraMetadata: Record<string, unknown> | undefined;
+			if (args.metadata !== undefined) {
+				if (!args.metadata || typeof args.metadata !== "object" || Array.isArray(args.metadata)) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: "invalid_argument: metadata must be a JSON object." }],
+					};
+				}
+				const serialized = JSON.stringify(args.metadata);
+				if (utf8ByteLength(serialized) > 32 * 1024) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: "invalid_argument: metadata exceeds 32 KiB limit." }],
+					};
+				}
+				extraMetadata = sanitizeWellFormed(args.metadata) as Record<string, unknown>;
+			}
+
+			const normalizedArgs: Record<string, unknown> = {
+				kind: needKind,
+				title,
+				body,
+				...(url !== undefined ? { url } : {}),
+				...(workerBranch !== undefined ? { workerBranch } : {}),
+				...(extraMetadata !== undefined ? { metadata: extraMetadata } : {}),
+			};
+
+			const botGate = await resolveBotToolPolicy({
+				host,
+				toolName: "bot_report_need",
+				replaySafety: "safe",
+				normalizedArgs,
+				frozenPolicyTarget: { toolName: "bot_report_need", needKind },
+				targetSummary: `Report ${needKind}: ${title.slice(0, 80)}`,
+				api,
+				context,
+			});
+			if (botGate.kind === "return") return botGate.value;
+
+			const dedupKey = extractAttentionDedupKey(api);
+			const itemId = await computeDeterministicAttentionItemId(
+				"need",
+				host.conversationId,
+				dedupKey,
+				"bot_report_need",
+			);
+			const attentionKind = needKind === "question" ? "bot_question" : "bot_need";
+			const metadata: Record<string, unknown> = {
+				...(extraMetadata ?? {}),
+				needKind,
+				...(url !== undefined ? { url } : {}),
+				...(workerBranch !== undefined ? { workerBranch } : {}),
+			};
+
+			const emitted = await emitBotAttentionProjection({
+				host,
+				toolName: "bot_report_need",
+				projection: {
+					itemId,
+					kind: attentionKind,
+					source: "conv",
+					state: "open",
+					toolName: "bot_report_need",
+					title,
+					body,
+					targetSummary: title,
+					metadata,
+					projRev: 1,
+				},
+				api,
+				context,
+			});
+			if (emitted.kind === "park") return emitted.value;
+			return emitted.value;
+		},
+	});
+}
+
+/** Authoritative memory note field bounds matching `crates/pika-backend/src/memory.rs`. */
+export const MAX_PROPOSED_MEMORY_TITLE_CHARS = 120;
+export const MAX_PROPOSED_MEMORY_HOOK_CHARS = 150;
+export const MAX_PROPOSED_MEMORY_BODY_BYTES = 8 * 1024;
+
+export function createBotProposeMemoryTool(host: CloudToolHost): ToolRegistration<any, any, any> {
+	return defineTool({
+		name: "bot_propose_memory",
+		description:
+			"Propose a new Bot memory note for owner approval in Needs-you. Available only in Bot conversations.",
+		parameters: {
+			type: "object",
+			properties: {
+				title: {
+					type: "string",
+					description: `Short title for the proposed memory note (<= ${MAX_PROPOSED_MEMORY_TITLE_CHARS} chars).`,
+				},
+				body: { type: "string", description: "Proposed memory note body (<= 8 KiB)." },
+				hook: {
+					type: "string",
+					description: `Optional short recall hook (<= ${MAX_PROPOSED_MEMORY_HOOK_CHARS} chars).`,
+				},
+				category: { type: "string", description: "Optional memory category (<= 128 chars)." },
+			},
+			required: ["title", "body"],
+			additionalProperties: false,
+		},
+		replay: "safe",
+		executionMode: "sequential",
+		outputLimits: { maxBytes: MAX_TOOL_OUTPUT_BYTES, retain: "head" },
+		async execute(args: JsonObject, api, context) {
+			const ownerKind = host.getOwnerKind?.() ?? "human";
+			if (ownerKind === "human") {
+				return {
+					isError: true,
+					output: [
+						{ type: "text", text: 'policy_denied: "bot_propose_memory" is only available in Bot conversations.' },
+					],
+				};
+			}
+
+			const title = typeof args.title === "string" ? sanitizeWellFormed(args.title).trim() : "";
+			if (!title) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "invalid_argument: title must be a non-empty string." }],
+				};
+			}
+			if (Array.from(title).length > MAX_PROPOSED_MEMORY_TITLE_CHARS) {
+				return {
+					isError: true,
+					output: [
+						{
+							type: "text",
+							text: `invalid_argument: title exceeds ${MAX_PROPOSED_MEMORY_TITLE_CHARS} chars limit.`,
+						},
+					],
+				};
+			}
+
+			const body = typeof args.body === "string" ? sanitizeWellFormed(args.body).trim() : "";
+			if (!body) {
+				return {
+					isError: true,
+					output: [{ type: "text", text: "invalid_argument: body must be a non-empty string." }],
+				};
+			}
+			if (utf8ByteLength(body) > MAX_PROPOSED_MEMORY_BODY_BYTES) {
+				return {
+					isError: true,
+					output: [
+						{
+							type: "text",
+							text: `invalid_argument: body exceeds 8 KiB (${MAX_PROPOSED_MEMORY_BODY_BYTES} bytes) limit.`,
+						},
+					],
+				};
+			}
+
+			let hookText: string | undefined;
+			if (args.hook !== undefined) {
+				if (typeof args.hook !== "string") {
+					return {
+						isError: true,
+						output: [
+							{
+								type: "text",
+								text: `invalid_argument: hook must be a non-empty string <= ${MAX_PROPOSED_MEMORY_HOOK_CHARS} chars.`,
+							},
+						],
+					};
+				}
+				const normalizedHook = sanitizeWellFormed(args.hook).trim().split(/\s+/).join(" ");
+				if (!normalizedHook || Array.from(normalizedHook).length > MAX_PROPOSED_MEMORY_HOOK_CHARS) {
+					return {
+						isError: true,
+						output: [
+							{
+								type: "text",
+								text: `invalid_argument: hook must be a non-empty string <= ${MAX_PROPOSED_MEMORY_HOOK_CHARS} chars.`,
+							},
+						],
+					};
+				}
+				hookText = normalizedHook;
+			}
+
+			let category: string | undefined;
+			if (args.category !== undefined) {
+				if (
+					typeof args.category !== "string" ||
+					args.category.trim().length === 0 ||
+					args.category.trim().length > 128
+				) {
+					return {
+						isError: true,
+						output: [{ type: "text", text: "invalid_argument: category must be a non-empty string <= 128 chars." }],
+					};
+				}
+				category = sanitizeWellFormed(args.category.trim());
+			}
+
+			const normalizedArgs: Record<string, unknown> = {
+				title,
+				body,
+				...(hookText !== undefined ? { hook: hookText } : {}),
+				...(category !== undefined ? { category } : {}),
+			};
+
+			const botGate = await resolveBotToolPolicy({
+				host,
+				toolName: "bot_propose_memory",
+				replaySafety: "safe",
+				normalizedArgs,
+				frozenPolicyTarget: { toolName: "bot_propose_memory" },
+				targetSummary: `Propose memory: ${Array.from(title).slice(0, 80).join("")}`,
+				api,
+				context,
+			});
+			if (botGate.kind === "return") return botGate.value;
+
+			const dedupKey = extractAttentionDedupKey(api);
+			const itemId = await computeDeterministicAttentionItemId(
+				"memprop",
+				host.conversationId,
+				dedupKey,
+				"bot_propose_memory",
+			);
+			const botId = host.getBotId?.() ?? null;
+			const metadata: Record<string, unknown> = {
+				title,
+				...(hookText !== undefined ? { hook: hookText } : {}),
+				...(category !== undefined ? { category } : {}),
+				...(botId ? { scopeKey: `bot:${botId}` } : {}),
+			};
+
+			const emitted = await emitBotAttentionProjection({
+				host,
+				toolName: "bot_propose_memory",
+				projection: {
+					itemId,
+					kind: "bot_memory_proposal",
+					source: "conv",
+					state: "open",
+					toolName: "bot_propose_memory",
+					title,
+					body,
+					targetSummary: `Memory proposal: ${title}`,
+					metadata,
+					projRev: 1,
+				},
+				api,
+				context,
+			});
+			if (emitted.kind === "park") return emitted.value;
+			return emitted.value;
+		},
+	});
+}
+
 /**
  * Builds the Pika Cloud Conversation Pi Durable extension:
  * - Static `pika_cloud` system prompt section + fixed pinned `language` section (preserving prompt prefix caches!)
  * - `GenerationTask.beforeRequest` hook enforcing the `4 MiB` active context byte ceiling before EVERY LLM request
- * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`)
+ * - Strictly gated tools (`memory_read`, `memory_save`, `mcp__magpie_web_search__web_search`, `cloud_mcp_list_tools`, `cloud_mcp_call`, `bot_report_need`, `bot_propose_memory`, document & cloud agent tools)
  */
 export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 	return defineExtension({
@@ -1332,6 +1800,8 @@ export function createPikaCloudExtension(host: CloudAgentToolHost): Extension {
 			createMagpieWebSearchTool(host),
 			createRemoteMcpListToolsTool(host),
 			createRemoteMcpTool(host),
+			createBotReportNeedTool(host),
+			createBotProposeMemoryTool(host),
 			...createDocumentTools(host, parkToolForBudgetYield),
 			...createCloudAgentTools(host, parkToolForBudgetYield),
 		],

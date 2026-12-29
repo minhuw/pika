@@ -31,7 +31,7 @@ import type { CsvExport, ImportResult } from "@pika/documents/table";
 import type { Env } from "./env.ts";
 import type { CsvHost, DocumentHost, HostContext } from "./host.ts";
 import { assetPrefix, libraryName } from "./names.ts";
-import { buildDocsToEdgeHeaders, buildEdgeInternalUrl, hasAttribution, type Attribution, type ExpectedAgentWrites, type MaxEffect } from "./outbound.ts";
+import { buildDocsToEdgeHeaders, buildEdgeInternalUrl, hasAttribution, type Attribution, type DocsActor, type ExpectedAgentWrites, type MaxEffect } from "./outbound.ts";
 import {
 	assertBotMutationPolicy,
 	type BatchSendInput,
@@ -138,6 +138,150 @@ export abstract class DocumentObject extends DurableObject<Env> {
 	/** The return binding exists (secret may still be pending sync after a routine upgrade). */
 	#edgeBound(): boolean {
 		return Boolean(this.env.PIKA_EDGE);
+	}
+	#openProposalSnapshot(): Map<
+		string,
+		{ id: string; revision: number; summary?: string; convId?: string; nodeId?: string }
+	> {
+		const map = new Map<string, { id: string; revision: number; summary?: string; convId?: string; nodeId?: string }>();
+		if (!hasTables(this.ctx.storage.sql)) return map;
+		const records = this.#storage().listRecords("proposal-open") as unknown as Array<{
+			id?: string;
+			revision?: number;
+			summary?: string;
+			author?: { agent?: { conversationId?: string; nodeId?: string } };
+		}>;
+		for (const record of records) {
+			if (!record || typeof record.id !== "string" || typeof record.revision !== "number") continue;
+			map.set(record.id, {
+				id: record.id,
+				revision: record.revision,
+				...(typeof record.summary === "string" && record.summary.trim() ? { summary: record.summary.trim() } : {}),
+				...(typeof record.author?.agent?.conversationId === "string" && record.author.agent.conversationId.trim()
+					? { convId: record.author.agent.conversationId.trim() }
+					: {}),
+				...(typeof record.author?.agent?.nodeId === "string" && record.author.agent.nodeId.trim()
+					? { nodeId: record.author.agent.nodeId.trim() }
+					: {}),
+			});
+		}
+		return map;
+	}
+	#projectSettledProposals(
+		commandType: "proposal.accept" | "proposal.reject",
+		beforeOpen: Map<string, { id: string; revision: number; summary?: string; convId?: string; nodeId?: string }>,
+	): void {
+		if (beforeOpen.size === 0 || !hasTables(this.ctx.storage.sql)) return;
+		const storage = this.#storage();
+		const afterOpenIds = new Set(
+			(storage.listRecords("proposal-open") as unknown as Array<{ id?: string }>)
+				.map((r) => r?.id)
+				.filter((id): id is string => typeof id === "string"),
+		);
+		const summary = this.#open().authority.summary();
+		const docLabel = summary.title?.trim() || this.#identity().id;
+		const state = commandType === "proposal.accept" ? ("resolved" as const) : ("dismissed" as const);
+		const settled: Array<{
+			proposalId: string;
+			projRev: number;
+			state: "resolved" | "dismissed";
+			title: string;
+			body?: string;
+			convId?: string;
+			nodeId?: string;
+		}> = [];
+		for (const [proposalId, prev] of beforeOpen) {
+			if (afterOpenIds.has(proposalId)) continue;
+			let projRev = prev.revision + 1;
+			if (commandType === "proposal.reject") {
+				const rejected = storage.getRecord("proposal-rejected", proposalId) as unknown as { revision?: number } | undefined;
+				if (typeof rejected?.revision === "number" && Number.isSafeInteger(rejected.revision) && rejected.revision >= projRev) {
+					projRev = rejected.revision;
+				}
+			}
+			settled.push({
+				proposalId,
+				projRev,
+				state,
+				title: `Proposed edit to ${docLabel}`,
+				...(prev.summary ? { body: prev.summary } : {}),
+				...(prev.convId ? { convId: prev.convId } : {}),
+				...(prev.nodeId ? { nodeId: prev.nodeId } : {}),
+			});
+		}
+		if (settled.length > 0) this.#projectDocProposals(settled);
+	}
+	#projectDocProposals(
+		items: ReadonlyArray<{
+			proposalId: string;
+			projRev: number;
+			state: "open" | "resolved" | "dismissed";
+			title: string;
+			body?: string;
+			convId?: string;
+			botId?: string;
+			nodeId?: string;
+			actor?: DocsActor;
+			attribution?: Attribution;
+		}>,
+	): void {
+		const edge = this.env.PIKA_EDGE;
+		const secret = this.env.PIKA_CLOUD_CONV_SECRET?.trim();
+		if (!edge || !secret || items.length === 0 || !hasTables(this.ctx.storage.sql)) return;
+		let uid: string;
+		let docId: string;
+		let docTitle = "";
+		try {
+			const ident = this.#identity();
+			uid = ident.uid;
+			docId = ident.id;
+			docTitle = this.#open().authority.summary().title?.trim() ?? "";
+		} catch {
+			return;
+		}
+		const relPath = "/__internal/attention-projection";
+		const url = buildEdgeInternalUrl(this.env.PIKA_BASE_PATH, uid, relPath);
+		const baseItems = items.map((item) => ({ ...item }));
+		this.ctx.waitUntil(
+			(async () => {
+				for (const item of baseItems) {
+					try {
+						const payload: Record<string, unknown> = {
+							itemId: `doc_prop:${docId}:${item.proposalId}`,
+							kind: "doc_proposal",
+							docId,
+							...(item.convId ? { convId: item.convId } : {}),
+							...(item.botId ? { botId: item.botId } : {}),
+							...(item.nodeId ? { nodeId: item.nodeId } : {}),
+							source: "docs",
+							state: item.state,
+							title: item.title.slice(0, 256),
+							...(item.body ? { body: item.body.slice(0, 4_096) } : {}),
+							metadata: {
+								docId,
+								proposalId: item.proposalId,
+								...(docTitle ? { docTitle } : {}),
+							},
+							projRev: Math.max(1, Math.trunc(item.projRev)),
+						};
+						const body = JSON.stringify(payload);
+						const headers = await buildDocsToEdgeHeaders({
+							secret,
+							uid,
+							method: "POST",
+							relPath,
+							body,
+							...(item.actor && { actor: item.actor }),
+							...(item.attribution && { attribution: item.attribution }),
+						});
+						const response = await edge.fetch(url, { method: "POST", headers, body });
+						await response.body?.cancel().catch(() => {});
+					} catch {
+						// Best-effort projection: never block or fail document edits on Edge unavailability.
+					}
+				}
+			})(),
+		);
 	}
 	async #preArmDeliveryAlarm(at: number): Promise<void> {
 		// Pre-arm BEFORE the commit: if the object dies after commit, recovery is already scheduled.
@@ -471,8 +615,15 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		}
 		if (parsed?.t === "hello") this.#ensureMessageMetadata();
 		const before = parsed?.t === "command" ? this.#messageSnapshot() : undefined;
+		const beforeProposals =
+			commandType === "proposal.accept" || commandType === "proposal.reject"
+				? this.#openProposalSnapshot()
+				: undefined;
 		this.#open().hub.receive(this.#connection(ws), data);
 		if (before) this.#normalizeAfter(before);
+		if (beforeProposals && (commandType === "proposal.accept" || commandType === "proposal.reject")) {
+			this.#projectSettledProposals(commandType, beforeProposals);
+		}
 	}
 	/** The runtime answers the close by itself (compatibility date 2026-04-07 and later). */
 	override webSocketClose(ws: WebSocket): void {
@@ -497,8 +648,15 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			if (type === "batch.quickSend") return (await this.#quickSend(command as QuickSendCommand)) as unknown as JsonValue;
 			if (type === "batch.create" || type === "batch.send") return (await this.#sendBatch(command as BatchSendInput)) as unknown as JsonValue;
 			const before = this.#messageSnapshot();
+			const beforeProposals =
+				type === "proposal.accept" || type === "proposal.reject"
+					? this.#openProposalSnapshot()
+					: undefined;
 			const result = this.#open().authority.execute(command as DocumentCommand);
 			if (before) this.#normalizeAfter(before);
+			if (beforeProposals && (type === "proposal.accept" || type === "proposal.reject")) {
+				this.#projectSettledProposals(type, beforeProposals);
+			}
 			return result as JsonValue;
 		});
 	}
@@ -727,9 +885,9 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			if (changed) storage.putRecord("thread", threadId, { ...thread, messages } as unknown as JsonValue);
 		});
 	}
-	agentScript(input: ScriptCall & { attribution?: Attribution; policy?: BotMutationPolicy }): Promise<Result<ScriptAnswer>> {
+	agentScript(input: ScriptCall & { actor?: DocsActor; attribution?: Attribution; policy?: BotMutationPolicy }): Promise<Result<ScriptAnswer>> {
 		return toResult(async () => {
-			const { attribution, policy, ...scriptInput } = input;
+			const { actor, attribution, policy, ...scriptInput } = input;
 			const host = this.#open();
 			const assertAllowed = () => {
 				if (policy) assertBotMutationPolicy(host.authority.summary().agentWrites ?? "direct", policy);
@@ -743,6 +901,28 @@ export abstract class DocumentObject extends DurableObject<Env> {
 			this.#attachChangeAttribution(answer.changeId ?? scriptInput.changeId, attribution);
 			if (before) this.#normalizeAfter(before);
 			if (answer.status === "applied" || answer.status === "proposed") this.#open().hub.showAgent(input.agent);
+			if (answer.status === "proposed" && answer.proposals?.length) {
+				const summary = this.#open().authority.summary();
+				const docLabel = summary.title?.trim() || this.#identity().id;
+				const botId = actor?.kind === "bot" ? actor.botId : undefined;
+				const convId = input.agent.conversationId?.trim() || undefined;
+				const nodeId = input.agent.nodeId?.trim() || undefined;
+				const note = typeof scriptInput.summary === "string" && scriptInput.summary.trim() ? scriptInput.summary.trim() : undefined;
+				this.#projectDocProposals(
+					answer.proposals.map((p) => ({
+						proposalId: p.id,
+						projRev: p.revision,
+						state: "open",
+						title: `Proposed edit to ${docLabel}`,
+						...(note ? { body: note } : {}),
+						...(convId ? { convId } : {}),
+						...(botId ? { botId } : {}),
+						...(nodeId ? { nodeId } : {}),
+						...(actor ? { actor } : {}),
+						...(attribution ? { attribution } : {}),
+					})),
+				);
+			}
 			return answer;
 		});
 	}
@@ -752,16 +932,44 @@ export abstract class DocumentObject extends DurableObject<Env> {
 		changeId: string;
 		ops: AgentOp[];
 		proposal?: string;
+		actor?: DocsActor;
 		attribution?: Attribution;
 		policy?: BotMutationPolicy;
 	}): Promise<Result<{ change: AgentChange; output: string; proposed?: true; proposals?: { id: string; revision: number }[] }>> {
 		return toResult(() => {
-			const { attribution, policy, ...editInput } = input;
+			const { actor, attribution, policy, ...editInput } = input;
 			const host = this.#open();
 			if (policy) assertBotMutationPolicy(host.authority.summary().agentWrites ?? "direct", policy);
-			const result = host.agentEdit(editInput);
+			const result = host.agentEdit(editInput) as {
+				change: AgentChange;
+				output: string;
+				proposed?: true;
+				proposals?: { id: string; revision: number }[];
+			};
 			this.#attachChangeAttribution(result.change.id, attribution);
 			host.hub.showAgent(input.agent, result.change.anchors[0]);
+			if (result.proposed && result.proposals?.length) {
+				const summary = host.authority.summary();
+				const docLabel = summary.title?.trim() || this.#identity().id;
+				const botId = actor?.kind === "bot" ? actor.botId : undefined;
+				const convId = input.agent.conversationId?.trim() || undefined;
+				const nodeId = input.agent.nodeId?.trim() || undefined;
+				const body = result.change.summary?.trim() || undefined;
+				this.#projectDocProposals(
+					result.proposals.map((p) => ({
+						proposalId: p.id,
+						projRev: p.revision,
+						state: "open",
+						title: `Proposed edit to ${docLabel}`,
+						...(body ? { body } : {}),
+						...(convId ? { convId } : {}),
+						...(botId ? { botId } : {}),
+						...(nodeId ? { nodeId } : {}),
+						...(actor ? { actor } : {}),
+						...(attribution ? { attribution } : {}),
+					})),
+				);
+			}
 			const change = hasAttribution(attribution) ? ({ ...result.change, attribution } as unknown as AgentChange) : result.change;
 			return { ...result, change };
 		});

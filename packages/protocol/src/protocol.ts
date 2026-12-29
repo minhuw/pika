@@ -203,6 +203,33 @@ export const BOT_RUN_STATUSES = ["queued", "running", "succeeded", "failed", "st
 export const BOT_NEED_KINDS = ["approval", "proposal", "suggestion", "question"] as const;
 export const BOT_NEED_STATUSES = ["open", "resolved", "dismissed"] as const;
 export const BOT_NEED_RESOLUTION_STATUSES = ["resolved", "dismissed"] as const;
+export const ATTENTION_ITEM_KINDS = [
+	"host_approval",
+	"bot_question",
+	"bot_need",
+	"bot_memory_proposal",
+	"isolated_quota_full",
+	"bot_paused",
+	"bot_failure",
+	"node_offline",
+	"doc_proposal",
+	"doc_mention",
+] as const;
+export const ATTENTION_ITEM_STATES = [
+	"open",
+	"approved",
+	"executing",
+	"completed",
+	"denied",
+	"expired",
+	"cancelled",
+	"unknown",
+	"resolved",
+	"dismissed",
+] as const;
+export const ATTENTION_ITEM_SOURCES = ["conv", "pika", "docs", "node"] as const;
+export const ATTENTION_ITEM_PRIORITIES = ["normal", "high"] as const;
+export const ATTENTION_RESOLVE_ACTIONS = ["approve", "deny", "resolve", "dismiss", "answer"] as const;
 export const BOT_WEBHOOK_PROVIDERS = ["generic", "github"] as const;
 export const BOT_WEBHOOK_DELIVERY_STATUSES = ["buffered", "dispatched", "acked", "expired", "rejected"] as const;
 export const STOP_TASK_KINDS = ["herder_launch", "herder_run", "council", "worker"] as const;
@@ -548,7 +575,12 @@ const nodeInfoSchema = s.obj({
 	/** Whether the agents of this node may use documents. Absent on an older server. */
 	documentAccess: s.opt(s.bool),
 });
-const clientWelcomeSchema = s.obj({ serverVersion: label(64), limits: limitsSchema, transportVersion });
+const clientWelcomeSchema = s.obj({
+	serverVersion: label(64),
+	limits: limitsSchema,
+	transportVersion,
+	attentionSeq: s.opt(int(0)),
+});
 const nodesFrameSchema = s.obj({ items: s.arr(nodeInfoSchema, 1_000) });
 const clientOpenSchema = s.obj({ ref: requestId, node: id });
 const openedSchema = s.obj({ ref: requestId, channel: id, node: id });
@@ -558,6 +590,15 @@ const cloudConvStatusSchema = s.obj({
 	status: label(64),
 	archiveState: s.opt(label(64)),
 	updatedAt: s.opt(time),
+});
+const attentionUpdatedSchema = s.obj({
+	attentionSeq: int(0),
+	itemId: label(256),
+	kind: label(64),
+	state: label(64),
+	convId: s.opt(label(128)),
+	botId: s.opt(label(128)),
+	updatedAt: time,
 });
 
 export type RouteFrame = Tagged<"type", "frame", typeof routeFrameSchema>;
@@ -575,6 +616,8 @@ export type ClientOpen = Tagged<"type", "open", typeof clientOpenSchema>;
 export type Opened = Tagged<"type", "opened", typeof openedSchema>;
 export type Refused = Tagged<"type", "refused", typeof refusedSchema>;
 export type CloudConvStatus = Tagged<"type", "cloud_conv_status", typeof cloudConvStatusSchema>;
+export type AttentionUpdated = Tagged<"type", "attention_updated", typeof attentionUpdatedSchema>;
+export type AttentionUpdatedFrame = AttentionUpdated;
 
 const clientToServerSchemas = { open: clientOpenSchema, frame: routeFrameSchema, close: routeCloseSchema, ping: s.empty, pong: s.empty };
 const serverToClientSchemas = {
@@ -586,6 +629,7 @@ const serverToClientSchemas = {
 	close: routeCloseSchema,
 	pong: s.empty,
 	cloud_conv_status: cloudConvStatusSchema,
+	attention_updated: attentionUpdatedSchema,
 };
 
 export type ClientToServer = TaggedUnion<typeof clientToServerSchemas>;
@@ -955,6 +999,86 @@ export function botNeedFailure(need: Pick<BotNeedRecord, "metadata">): BotNeedFa
 	const failure = need.metadata?.failure;
 	return isBotNeedFailure(failure) ? failure : undefined;
 }
+
+// Unified Attention / Needs-you domain schemas (`docs/specs/DOMAIN.md`, RFC-016 Phase C)
+const attentionItemKindSchema = s.lit(...ATTENTION_ITEM_KINDS);
+export type AttentionItemKind = Infer<typeof attentionItemKindSchema>;
+export const isAttentionItemKind = s.guard(attentionItemKindSchema);
+
+const attentionItemStateSchema = s.lit(...ATTENTION_ITEM_STATES);
+export type AttentionItemState = Infer<typeof attentionItemStateSchema>;
+export const isAttentionItemState = s.guard(attentionItemStateSchema);
+
+const attentionItemSourceSchema = s.lit(...ATTENTION_ITEM_SOURCES);
+export type AttentionItemSource = Infer<typeof attentionItemSourceSchema>;
+export const isAttentionItemSource = s.guard(attentionItemSourceSchema);
+
+const attentionItemPrioritySchema = s.lit(...ATTENTION_ITEM_PRIORITIES);
+export type AttentionItemPriority = Infer<typeof attentionItemPrioritySchema>;
+export const isAttentionItemPriority = s.guard(attentionItemPrioritySchema);
+
+const attentionResolveActionSchema = s.lit(...ATTENTION_RESOLVE_ACTIONS);
+export type AttentionResolveAction = Infer<typeof attentionResolveActionSchema>;
+export const isAttentionResolveAction = s.guard(attentionResolveActionSchema);
+
+export const attentionItemSchema = s.obj({
+	id: label(256),
+	itemId: label(256),
+	kind: attentionItemKindSchema,
+	source: attentionItemSourceSchema,
+	state: attentionItemStateSchema,
+	status: s.opt(attentionItemStateSchema),
+	priority: attentionItemPrioritySchema,
+	attentionSeq: int(0),
+	projRev: int(1),
+	convId: s.opt(s.nullable(label(128))),
+	botId: s.opt(s.nullable(label(128))),
+	nodeId: s.opt(s.nullable(label(128))),
+	docId: s.opt(s.nullable(label(128))),
+	toolName: s.opt(s.nullable(label(128))),
+	title: s.opt(s.nullable(str(1_024))),
+	body: s.opt(s.nullable(str(64 * KiB))),
+	targetSummary: s.opt(s.nullable(str(2 * KiB))),
+	frozenPolicyTarget: s.opt(s.nullable(anyObj)),
+	metadata: s.opt(s.nullable(anyObj)),
+	resolution: s.opt(s.nullable(str(16 * KiB))),
+	expiresAt: s.opt(s.nullable(time)),
+	createdAt: time,
+	updatedAt: time,
+	resolvedAt: s.opt(s.nullable(time)),
+});
+export type AttentionItem = Infer<typeof attentionItemSchema>;
+export const isAttentionItem = s.guard(attentionItemSchema);
+
+export const attentionClosedEntrySchema = s.obj({
+	itemId: label(256),
+	kind: attentionItemKindSchema,
+	convId: s.opt(s.nullable(label(128))),
+	botId: s.opt(s.nullable(label(128))),
+	closedState: attentionItemStateSchema,
+	attentionSeq: int(0),
+	closedAt: time,
+});
+export type AttentionClosedEntry = Infer<typeof attentionClosedEntrySchema>;
+export const isAttentionClosedEntry = s.guard(attentionClosedEntrySchema);
+
+export const attentionListResponseSchema = s.obj({
+	attentionSeq: int(0),
+	items: s.arr(attentionItemSchema, 1_000),
+	closed: s.opt(s.arr(attentionClosedEntrySchema, 1_000)),
+	hasMore: s.opt(s.bool),
+});
+export type AttentionListResponse = Infer<typeof attentionListResponseSchema>;
+export const isAttentionListResponse = s.guard(attentionListResponseSchema);
+
+export const attentionResolveRequestSchema = s.obj({
+	action: attentionResolveActionSchema,
+	reason: s.opt(str(4 * KiB)),
+	answer: s.opt(str(64 * KiB)),
+	resolution: s.opt(str(16 * KiB)),
+});
+export type AttentionResolveRequest = Infer<typeof attentionResolveRequestSchema>;
+export const isAttentionResolveRequest = s.guard(attentionResolveRequestSchema);
 
 const FORBIDDEN_BOT_WEBHOOK_KEYS = ["secretEnc", "secret_enc"] as const;
 const botWebhookRecordSchema = s.obj(

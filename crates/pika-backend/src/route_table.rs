@@ -11,7 +11,8 @@ use crate::cloud_auth::validate_conversation_id;
 use crate::handlers::{HttpResponse, pct_decode};
 use crate::query::{
     QueryParams, parse_agent_memory_search_limit, parse_agent_memory_view,
-    parse_arena_matches_query, parse_bot_runs_limit, parse_cloud_conversations_list_query,
+    parse_arena_matches_query, parse_attention_list_query, parse_bot_runs_limit,
+    parse_cloud_conversations_list_query,
     parse_cloud_delete_query, parse_cloud_events_query, parse_cloud_internal_conv_id_query,
     parse_cloud_internal_memory_query, parse_cloud_messages_query, parse_entries_query,
     parse_extension_usage_days, parse_herder_detail_query, parse_herder_list_query,
@@ -222,6 +223,9 @@ pub enum RouteId {
     OwnerBotRuns,
     OwnerBotNeeds,
     OwnerBotNeedResolve,
+    OwnerAttention,
+    OwnerAttentionResolve,
+    OwnerAttentionAck,
     OwnerRelaySessions,
     OwnerRelayRemembered,
     OwnerRelayEvents,
@@ -593,6 +597,12 @@ fn build_router() -> matchit::Router<RouteId> {
             "/api/v1/bots/:id/needs/:needId/resolve",
             RouteId::OwnerBotNeedResolve,
         ),
+        ("/api/v1/attention", RouteId::OwnerAttention),
+        ("/api/v1/attention/ack", RouteId::OwnerAttentionAck),
+        (
+            "/api/v1/attention/:id/resolve",
+            RouteId::OwnerAttentionResolve,
+        ),
         ("/api/v1/relay/sessions", RouteId::OwnerRelaySessions),
         ("/api/v1/relay/remembered", RouteId::OwnerRelayRemembered),
         ("/api/v1/relay/events", RouteId::OwnerRelayEvents),
@@ -732,6 +742,8 @@ impl RouteId {
             | Self::OwnerBotMemoryUndo
             | Self::OwnerBotWebhookRotate
             | Self::OwnerBotNeedResolve
+            | Self::OwnerAttentionResolve
+            | Self::OwnerAttentionAck
             | Self::OwnerRelayMessages
             | Self::OwnerDeckProjectKeys
             | Self::OwnerCloudConversationSeal
@@ -818,6 +830,7 @@ impl RouteId {
             | Self::OwnerBotWebhookDeliveries
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
+            | Self::OwnerAttention
             | Self::OwnerRelaySessions
             | Self::OwnerRelayRemembered
             | Self::OwnerRelayEvents
@@ -1032,6 +1045,9 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
+            | Self::OwnerAttention
+            | Self::OwnerAttentionResolve
+            | Self::OwnerAttentionAck
             | Self::OwnerRelaySessions
             | Self::OwnerRelayRemembered
             | Self::OwnerRelayEvents
@@ -1218,6 +1234,9 @@ impl RouteId {
             | Self::OwnerBotRuns
             | Self::OwnerBotNeeds
             | Self::OwnerBotNeedResolve
+            | Self::OwnerAttention
+            | Self::OwnerAttentionResolve
+            | Self::OwnerAttentionAck
             | Self::OwnerAgentReads
             | Self::OwnerArenaMatches
             | Self::OwnerNodeCloudControl
@@ -1555,6 +1574,7 @@ impl RouteId {
             (Self::AgentMemory, "GET") => parse_agent_memory_view(&qp).map(|_| ()),
             (Self::AgentMemorySearch, "GET") => parse_agent_memory_search_limit(&qp).map(|_| ()),
             (Self::OwnerBotRuns, "GET") => parse_bot_runs_limit(&qp).map(|_| ()),
+            (Self::OwnerAttention, "GET") => parse_attention_list_query(&qp).map(|_| ()),
             (Self::OwnerRelayRooms, "GET") => parse_relay_rooms_include_archived(&qp).map(|_| ()),
             (Self::OwnerRelayRoom, "GET") => parse_relay_room_detail_query(&qp).map(|_| ()),
             (Self::OwnerRelayEvents, "GET") => parse_relay_events_limit(&qp).map(|_| ()),
