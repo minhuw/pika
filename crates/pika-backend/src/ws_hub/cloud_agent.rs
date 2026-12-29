@@ -657,6 +657,8 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
         target_room: Option<String>,
         admission_server_hops: i64,
         bounds: ConcreteNodeBounds,
+        conv_provider: Option<String>,
+        conv_model: Option<String>,
     }
 
     let resolved: ResolvedDispatchContext = meta
@@ -826,6 +828,8 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         target_room: None,
                         admission_server_hops: 0,
                         bounds,
+                        conv_provider: None,
+                        conv_model: None,
                     }))
                 }
                 CloudAgentDispatchOp::AgentTakeOver => {
@@ -854,6 +858,8 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         target_room: None,
                         admission_server_hops: 0,
                         bounds,
+                        conv_provider: None,
+                        conv_model: None,
                     }))
                 }
                 CloudAgentDispatchOp::NodeCapabilities if req.owner_http => {
@@ -881,6 +887,8 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         target_room: None,
                         admission_server_hops: 0,
                         bounds,
+                        conv_provider: None,
+                        conv_model: None,
                     }))
                 }
                 _ => {
@@ -1126,6 +1134,8 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
                         target_room,
                         admission_server_hops,
                         bounds,
+                        conv_provider: conv.provider,
+                        conv_model: conv.model,
                     }))
                 }
             }
@@ -1219,6 +1229,58 @@ pub fn prepare_cloud_agent_dispatch<M: Meta>(
         && let Some(ref bid) = resolved.bot_id
     {
         params_map.insert("botId".to_owned(), Value::String(bid.clone()));
+    }
+
+    // RFC-016 §6.1: default model-launched `agent.spawn` to the current Conversation's
+    // `(provider, model)` + tenant `snapshotRev` BEFORE computing `payloadDigest`!
+    if op == CloudAgentDispatchOp::AgentSpawn {
+        let explicit_provider = clean_opt_str(params_map.get("provider").and_then(Value::as_str));
+        let explicit_model = clean_opt_str(params_map.get("model").and_then(Value::as_str));
+        match (explicit_provider, explicit_model) {
+            (None, None) => {
+                if let Some(ref conv_model) = resolved.conv_model {
+                    let eff_provider = crate::split_rpc::normalize_cloud_provider_id(
+                        resolved.conv_provider.as_deref(),
+                    );
+                    params_map.insert("provider".to_owned(), Value::String(eff_provider));
+                    params_map.insert("model".to_owned(), Value::String(conv_model.clone()));
+                }
+            }
+            (None, Some(model)) => {
+                let eff_provider = crate::split_rpc::normalize_cloud_provider_id(
+                    resolved.conv_provider.as_deref(),
+                );
+                params_map.insert("provider".to_owned(), Value::String(eff_provider));
+                params_map.insert("model".to_owned(), Value::String(model));
+            }
+            (Some(_), None) => {
+                return Err(ApiError::bad_request(
+                    "provider cannot be set on agent.spawn without model",
+                ));
+            }
+            (Some(provider), Some(model)) => {
+                params_map.insert("provider".to_owned(), Value::String(provider));
+                params_map.insert("model".to_owned(), Value::String(model));
+            }
+        }
+        if let Some(p) = params_map.get("provider").and_then(Value::as_str)
+            && !crate::vault::is_valid_portable_provider_id(p)
+        {
+            return Err(ApiError::bad_request("provider is invalid"));
+        }
+        if let Some(m) = params_map.get("model").and_then(Value::as_str)
+            && !crate::vault::is_valid_portable_model_id(m)
+        {
+            return Err(ApiError::bad_request("model is invalid"));
+        }
+        let has_snapshot_rev = params_map
+            .get("snapshotRev")
+            .is_some_and(|v| v.as_u64().is_some());
+        if !has_snapshot_rev {
+            let snap_rev = crate::vault::current_providers_snapshot_rev(meta)
+                .map_err(|e| ApiError::new(e.status, e.code).with_message(e.message))?;
+            params_map.insert("snapshotRev".to_owned(), Value::from(snap_rev));
+        }
     }
 
     let effective_parent_hops = req

@@ -105,7 +105,8 @@ impl ServerRuntime {
             config.prices.clone(),
             config.catalog_ttl,
         )?);
-        let users = UserRegistry::new(&config.data_dir);
+        let users = UserRegistry::new(&config.data_dir)
+            .with_vault_key(config.vault_key.clone());
         let fingerprint = prepare_logins(&users, config.auth, configured_password)?;
         let users = Arc::new(users.with_password_fingerprint(fingerprint));
         let jobs = JobScheduler::start(

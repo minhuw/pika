@@ -43,6 +43,7 @@ pub struct UserRegistry {
     max_open_users: usize,
     idle_ttl: Duration,
     password_fingerprint: Option<String>,
+    vault_key: Option<String>,
     users: Mutex<HashMap<String, UserEntry>>,
     init_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
@@ -62,6 +63,7 @@ impl UserRegistry {
             max_open_users: max_open_users.max(1),
             idle_ttl,
             password_fingerprint: None,
+            vault_key: None,
             users: Mutex::new(HashMap::new()),
             init_locks: Mutex::new(HashMap::new()),
         }
@@ -71,6 +73,13 @@ impl UserRegistry {
     /// they are opened: those created after the startup comparison.
     pub fn with_password_fingerprint(mut self, fingerprint: Option<String>) -> Self {
         self.password_fingerprint = fingerprint;
+        self
+    }
+
+    /// Sets the vault master key so opening a user database eagerly executes Migration 5
+    /// (`migration:vault_providers_v1`) before any WebSocket `hello` reads `snapshotRev`.
+    pub fn with_vault_key(mut self, vault_key: Option<String>) -> Self {
+        self.vault_key = vault_key;
         self
     }
 
@@ -161,6 +170,29 @@ impl UserRegistry {
             && password_fingerprint(&meta)?.is_none()
         {
             revoke_sessions_for_new_secret(&meta, Some(fingerprint))?;
+        }
+        if let Some(vault_key) = self
+            .vault_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
+            let worker_cfg = pika_backend::auth::WorkerConfig {
+                vault_key: Some(vault_key.to_owned()),
+                ..pika_backend::auth::WorkerConfig::default()
+            };
+            if let Err(err) = pika_backend::vault::ensure_vault_providers_migrated(
+                &meta,
+                &crate::runtime::SystemClock,
+                &worker_cfg,
+                uid,
+            ) {
+                tracing::warn!(
+                    uid = %uid,
+                    code = %err.code,
+                    "vault_providers_v1 migration deferred: {}",
+                    err.message
+                );
+            }
         }
         Ok(meta)
     }

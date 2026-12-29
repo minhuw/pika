@@ -1,10 +1,10 @@
 //! Shared Cloud Conversations HTTP handlers & feature gates (`RFC-010` §4.1.4, §4.4.2).
 //!
-//! Handles `vault:magpie_cloud`, `vault:cloud_providers`, `vault:cloud_mcp` settings routes and
-//! `PikaDO`-local conversation list/delete handlers. Runtime-only routes (`models`, `POST /conversations`,
-//! `PATCH`, `seal`, `export`, `archive-repair`, `messages`, `commands`, `events`) are orchestrated by
-//! Cloudflare `EdgeWorker` (`workers/pika-edge`) and return `404 cloud_conv_disabled` if invoked on
-//! Native `pika-server`.
+//! Handles `vault:providers` (`cloud-providers` compat facade), `vault:cloud_mcp` settings routes,
+//! and `PikaDO`-local conversation list/delete handlers. Runtime-only routes (`models`,
+//! `POST /conversations`, `PATCH`, `seal`, `export`, `archive-repair`, `messages`, `commands`,
+//! `events`) are orchestrated by Cloudflare `EdgeWorker` (`workers/pika-edge`) and return
+//! `404 cloud_conv_disabled` if invoked on Native `pika-server`.
 
 use pika_core::traits::{Meta, Objects, ZstdCodec};
 
@@ -18,21 +18,19 @@ use crate::split_rpc::{
     CloudConvDeleteRpcReq, CloudConvListRpcReq, do_cloud_conv_delete, do_cloud_conv_list,
 };
 use crate::vault::{
-    PutCloudMcpRequest, PutCloudProvidersRequest, PutMagpieCloudSettingsRequest, VaultError,
-    delete_cloud_mcp, delete_cloud_providers, delete_magpie_cloud_settings, get_cloud_mcp_view,
-    get_cloud_providers_view, get_magpie_cloud_settings_view, put_cloud_mcp, put_cloud_providers,
-    put_magpie_cloud_settings,
+    PutCloudMcpRequest, PutCloudProvidersRequest, VaultError, delete_cloud_mcp,
+    delete_cloud_providers, get_cloud_mcp_view, get_cloud_providers_view, put_cloud_mcp,
+    put_cloud_providers,
 };
+use crate::ws_hub::broadcast_providers_sync_to_nodes;
 
 use super::DispatchEnv;
 use super::http::{DispatchEffects, HttpRequest, HttpResponse, ok_json, or_ret, parse_json_body};
 
-/// Maximum JSON request body bytes for `PUT /api/v1/settings/magpie-cloud` (`16 KiB`).
-pub const MAX_MAGPIE_CLOUD_SETTINGS_BYTES: usize = 16 * 1024;
 /// Maximum JSON request body bytes for `PUT /api/v1/settings/cloud-{providers,mcp}` (`64 KiB`).
 pub const MAX_CLOUD_VAULT_LIST_SETTINGS_BYTES: usize = 64 * 1024;
 
-/// Shared Stage-2 feature-gate matrix for all public `/api/v1/settings/{magpie-cloud,cloud-*}` and
+/// Shared Stage-2 feature-gate matrix for all public `/api/v1/settings/cloud-*` and
 /// `/api/v1/cloud/*` routes (`RFC-010` §4.1.4 #3).
 ///
 /// Crucially, `DELETE /api/v1/cloud/conversations/:id` is ALWAYS permitted through the feature
@@ -44,8 +42,7 @@ pub fn check_cloud_owner_feature_gate(
     worker_cfg: &WorkerConfig,
 ) -> Result<(), ApiError> {
     match route_id {
-        RouteId::OwnerSettingsMagpieCloud
-        | RouteId::OwnerSettingsCloudProviders
+        RouteId::OwnerSettingsCloudProviders
         | RouteId::OwnerSettingsCloudMcp
         | RouteId::OwnerCloudModels
         | RouteId::OwnerCloudQuota
@@ -125,49 +122,6 @@ fn map_vault_err(err: VaultError) -> HttpResponse {
         .into_http_response()
 }
 
-pub(super) fn handle_settings_magpie_cloud_route<M, O, Z, T>(
-    env: &DispatchEnv<'_, '_, M, O, Z, T>,
-    req: &HttpRequest,
-) -> HttpResponse
-where
-    M: Meta,
-    O: Objects,
-    Z: ZstdCodec,
-    T: TurnHttpClient,
-{
-    match req.method.as_str() {
-        "GET" => match get_magpie_cloud_settings_view(env.meta, env.worker_cfg) {
-            Ok(view) => ok_json(&view).with_no_store(),
-            Err(e) => map_vault_err(e),
-        },
-        "PUT" => {
-            if let Err(e) = check_json_content_type(req.header("content-type")) {
-                return ApiError::from(e).with_no_store().into_http_response();
-            }
-            if req.body.len() > MAX_MAGPIE_CLOUD_SETTINGS_BYTES {
-                return ApiError::payload_too_large()
-                    .with_message(format!(
-                        "request body exceeds {MAX_MAGPIE_CLOUD_SETTINGS_BYTES} bytes"
-                    ))
-                    .with_no_store()
-                    .into_http_response();
-            }
-            let body: PutMagpieCloudSettingsRequest = or_ret!(parse_json_body(req));
-            match put_magpie_cloud_settings(env.meta, env.clock, env.worker_cfg, env.uid, body) {
-                Ok((_, view)) => ok_json(&view).with_no_store(),
-                Err(e) => map_vault_err(e),
-            }
-        }
-        "DELETE" => match delete_magpie_cloud_settings(env.meta, env.clock, env.worker_cfg) {
-            Ok((_, view)) => ok_json(&view).with_no_store(),
-            Err(e) => map_vault_err(e),
-        },
-        _ => ApiError::method_not_allowed("GET, PUT, DELETE")
-            .with_no_store()
-            .into_http_response(),
-    }
-}
-
 pub(super) fn handle_settings_cloud_providers_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     req: &HttpRequest,
@@ -179,7 +133,7 @@ where
     T: TurnHttpClient,
 {
     match req.method.as_str() {
-        "GET" => match get_cloud_providers_view(env.meta, env.worker_cfg) {
+        "GET" => match get_cloud_providers_view(env.meta, env.clock, env.worker_cfg, env.uid) {
             Ok(view) => ok_json(&view).with_no_store(),
             Err(e) => map_vault_err(e),
         },
@@ -197,12 +151,18 @@ where
             }
             let body: PutCloudProvidersRequest = or_ret!(parse_json_body(req));
             match put_cloud_providers(env.meta, env.clock, env.worker_cfg, env.uid, body) {
-                Ok(view) => ok_json(&view).with_no_store(),
+                Ok((rec, view)) => {
+                    broadcast_providers_sync_to_nodes(env.ws_transport, rec.revision);
+                    ok_json(&view).with_no_store()
+                }
                 Err(e) => map_vault_err(e),
             }
         }
-        "DELETE" => match delete_cloud_providers(env.meta, env.clock, env.worker_cfg) {
-            Ok(view) => ok_json(&view).with_no_store(),
+        "DELETE" => match delete_cloud_providers(env.meta, env.clock, env.worker_cfg, env.uid) {
+            Ok((rec, view)) => {
+                broadcast_providers_sync_to_nodes(env.ws_transport, rec.revision);
+                ok_json(&view).with_no_store()
+            }
             Err(e) => map_vault_err(e),
         },
         _ => ApiError::method_not_allowed("GET, PUT, DELETE")

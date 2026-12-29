@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::api_error::ApiError;
-use crate::auth::{NodePrincipal, TurnHttpClient};
+use crate::auth::{NodePrincipal, TurnHttpClient, check_json_content_type};
 use crate::jobs::JobMessage;
 use crate::query::{QueryParams, parse_extension_usage_days, parse_telemetry_days};
 use crate::read::{
@@ -26,14 +26,18 @@ use crate::read::{
 use crate::telemetry_api::{TailWorkerBatch, TelemetryState, handle_get_telemetry, handle_tail_ingest};
 use crate::ui::user_mount_base;
 use crate::vault::{
-    MagpieNodeSyncAckRequest, MagpieVaultRecord, PutMagpieSettingsRequest, VaultError,
-    ack_node_magpie_sync, delete_magpie_settings, get_magpie_settings_view, get_node_magpie_payload,
-    put_magpie_settings,
+    ProviderNodeSyncAckRequest, ProvidersVaultRecord, PutMagpieSettingsRequest,
+    PutProvidersSettingsRequest, VaultError, ack_node_providers_sync, delete_magpie_settings,
+    delete_providers_settings, get_magpie_settings_view, get_node_providers_snapshot,
+    get_providers_settings, put_magpie_settings, put_providers_settings,
 };
 use crate::ws_hub::{
-    WsTransport, broadcast_magpie_sync_to_nodes, push_pending_node_deletes,
+    WsTransport, broadcast_providers_sync_to_nodes, push_pending_node_deletes,
     valid_logical_project_id,
 };
+
+/// Maximum JSON request body bytes for `PUT /api/v1/settings/providers` (`64 KiB`).
+pub const MAX_PROVIDERS_SETTINGS_BYTES: usize = 64 * 1024;
 
 use super::DispatchEnv;
 use super::http::{
@@ -140,7 +144,7 @@ where
     ok_json(&body).with_no_store()
 }
 
-pub(super) fn handle_node_magpie_sync_route<M, O, Z, T>(
+pub(super) fn handle_node_providers_sync_route<M, O, Z, T>(
     env: &DispatchEnv<'_, '_, M, O, Z, T>,
     node: &NodePrincipal,
     req: &HttpRequest,
@@ -152,18 +156,86 @@ where
     T: TurnHttpClient,
 {
     if req.method == "GET" {
-        resp_vault(get_node_magpie_payload(
+        resp_vault(get_node_providers_snapshot(
             env.meta,
+            env.clock,
+            env.ws_transport,
             env.worker_cfg,
             env.uid,
             &node.node_id,
         ))
     } else {
-        let body: MagpieNodeSyncAckRequest = or_ret!(parse_json_body_no_store(req));
+        let body: ProviderNodeSyncAckRequest = or_ret!(parse_json_body_no_store(req));
         resp_vault(
-            ack_node_magpie_sync(env.meta, env.clock, &node.node_id, body)
-                .map(|()| json!({ "ok": true })),
+            ack_node_providers_sync(
+                env.meta,
+                env.clock,
+                env.ws_transport,
+                env.uid,
+                &node.node_id,
+                body,
+            )
+            .map(|()| json!({ "ok": true })),
         )
+    }
+}
+
+pub(super) fn handle_settings_providers_route<M, O, Z, T>(
+    env: &DispatchEnv<'_, '_, M, O, Z, T>,
+    req: &HttpRequest,
+) -> HttpResponse
+where
+    M: Meta,
+    O: Objects,
+    Z: ZstdCodec,
+    T: TurnHttpClient,
+{
+    match req.method.as_str() {
+        "GET" => resp_vault(get_providers_settings(
+            env.meta,
+            env.clock,
+            env.ws_transport,
+            env.worker_cfg,
+            env.uid,
+        )),
+        "PUT" => {
+            if let Err(e) = check_json_content_type(req.header("content-type")) {
+                return ApiError::from(e).with_no_store().into_http_response();
+            }
+            if req.body.len() > MAX_PROVIDERS_SETTINGS_BYTES {
+                return ApiError::payload_too_large()
+                    .with_message(format!(
+                        "request body exceeds {MAX_PROVIDERS_SETTINGS_BYTES} bytes"
+                    ))
+                    .with_no_store()
+                    .into_http_response();
+            }
+            let body: PutProvidersSettingsRequest = or_ret!(parse_json_body_no_store(req));
+            handle_providers_write_resp(
+                env.ws_transport,
+                put_providers_settings(
+                    env.meta,
+                    env.clock,
+                    env.ws_transport,
+                    env.worker_cfg,
+                    env.uid,
+                    body,
+                ),
+            )
+        }
+        "DELETE" => handle_providers_write_resp(
+            env.ws_transport,
+            delete_providers_settings(
+                env.meta,
+                env.clock,
+                env.ws_transport,
+                env.worker_cfg,
+                env.uid,
+            ),
+        ),
+        _ => ApiError::method_not_allowed("GET, PUT, DELETE")
+            .with_no_store()
+            .into_http_response(),
     }
 }
 
@@ -197,12 +269,12 @@ where
     )
 }
 
-fn handle_magpie_write_resp<V: Serialize>(
+fn handle_providers_write_resp<V: Serialize>(
     ws_transport: &dyn WsTransport,
-    res: Result<(MagpieVaultRecord, V), VaultError>,
+    res: Result<(ProvidersVaultRecord, V), VaultError>,
 ) -> HttpResponse {
     resp_vault(res.map(|(rec, view)| {
-        broadcast_magpie_sync_to_nodes(ws_transport, rec.revision);
+        broadcast_providers_sync_to_nodes(ws_transport, rec.revision);
         view
     }))
 }
@@ -556,13 +628,15 @@ where
         ("GET", "/settings/magpie") => {
             return Some(resp_vault(get_magpie_settings_view(
                 env.meta,
+                env.clock,
                 env.ws_transport,
                 env.worker_cfg,
+                env.uid,
             )));
         }
         ("PUT", "/settings/magpie") => {
             let body: PutMagpieSettingsRequest = or_ret_some!(parse_json_body_no_store(req));
-            return Some(handle_magpie_write_resp(
+            return Some(handle_providers_write_resp(
                 env.ws_transport,
                 put_magpie_settings(
                     env.meta,
@@ -575,9 +649,15 @@ where
             ));
         }
         ("DELETE", "/settings/magpie") => {
-            return Some(handle_magpie_write_resp(
+            return Some(handle_providers_write_resp(
                 env.ws_transport,
-                delete_magpie_settings(env.meta, env.clock, env.ws_transport, env.worker_cfg),
+                delete_magpie_settings(
+                    env.meta,
+                    env.clock,
+                    env.ws_transport,
+                    env.worker_cfg,
+                    env.uid,
+                ),
             ));
         }
         ("GET", "/settings/publishing") => return Some(resp_read(handle_get_publishing(env.meta))),

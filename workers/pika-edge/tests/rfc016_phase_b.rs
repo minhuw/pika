@@ -25,7 +25,7 @@ use pika_backend::split_rpc::{
     CloudConvActivateRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp, do_cloud_conv_activate,
     do_cloud_conv_create,
 };
-use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
+use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
     CAP_CLOUD_AGENT_V1, CloudAgentDispatchReq, CloudBotRoomPostInput, post_cloud_bot_room_message,
 };
@@ -72,14 +72,16 @@ fn configure_cloud(h: &mut WorkerHarness) {
         false,
         false,
     );
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         "default",
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("mp_test_secret_key_123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();

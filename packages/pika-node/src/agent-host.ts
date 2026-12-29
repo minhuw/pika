@@ -222,6 +222,7 @@ export type ParentToWorkerMessage =
 	| { type: "bot.update_memory_reply"; callId: string; result: BotUpdateMemoryResult }
 	| { type: "lease.browser"; sessionId: string; lease: unknown }
 	| { type: "lease.desktop"; lease: unknown }
+	| { type: "models.refresh" }
 	| { type: "stats.query"; reqId: string }
 	| { type: "context_details.query"; reqId: string; category?: AgentContextCategory; maxBytes?: number }
 	| { type: "hibernate"; reqId?: string; force?: boolean }
@@ -1966,6 +1967,60 @@ async function runWorkerMain(): Promise<void> {
 	let isReady = false;
 	let hibernating = false;
 	let lastRunState = "idle";
+	let pendingModelsRefresh = false;
+	let modelsRefreshInFlight: Promise<void> | undefined;
+
+	const runModelsRefresh = async (): Promise<void> => {
+		if (!runtime) {
+			pendingModelsRefresh = true;
+			return;
+		}
+		pendingModelsRefresh = false;
+		const activeRuntime = runtime;
+		const modelRuntime = activeRuntime.services.modelRuntime;
+		try {
+			await modelRuntime.refresh({ allowNetwork: false });
+			(activeRuntime.session as unknown as { _refreshCurrentModelFromRegistry?: () => void })
+				._refreshCurrentModelFromRegistry?.();
+			const offline = ["1", "true", "yes"].includes(process.env.PI_OFFLINE?.toLowerCase() ?? "");
+			if (!offline && modelRuntime.getProvider("magpie") && modelRuntime.hasConfiguredAuth("magpie")) {
+				void modelRuntime
+					.refresh({ providers: ["magpie"], allowNetwork: true, force: true })
+					.then(() => {
+						if (!isBusy && runtime && !runtime.session.isStreaming) {
+							(runtime.session as unknown as { _refreshCurrentModelFromRegistry?: () => void })
+								._refreshCurrentModelFromRegistry?.();
+						}
+					})
+					.catch(() => {});
+			}
+		} catch (error) {
+			process.stderr.write(
+				`agent-host models.refresh error: ${error instanceof Error ? error.message : String(error)}\n`,
+			);
+		}
+	};
+
+	const flushPendingModelsRefresh = async (): Promise<void> => {
+		if (modelsRefreshInFlight) {
+			await modelsRefreshInFlight.catch(() => {});
+		}
+		if (!pendingModelsRefresh || !runtime) return;
+		const run = runModelsRefresh().finally(() => {
+			if (modelsRefreshInFlight === run) modelsRefreshInFlight = undefined;
+		});
+		modelsRefreshInFlight = run;
+		await run;
+		if (pendingModelsRefresh && !isBusy && runtime && !runtime.session.isStreaming) {
+			await flushPendingModelsRefresh();
+		}
+	};
+
+	const scheduleModelsRefresh = (): void => {
+		pendingModelsRefresh = true;
+		if (!runtime || !isReady || isBusy || runtime.session.isStreaming) return;
+		void flushPendingModelsRefresh();
+	};
 	let unsubSessionModes: (() => void) | undefined;
 	let unsubActiveDescendants: (() => void) | undefined;
 	let subscribedOrchestrationBridge: OrchestrationHostBridge | undefined;
@@ -3118,7 +3173,10 @@ async function runWorkerMain(): Promise<void> {
 					if (settled) isBusy = false;
 					emitStatus(pendingUi.size > 0 ? lastRunState : settled ? "idle" : "running", session);
 					statusEmitted = true;
-					if (settled) resetIdleTimer();
+					if (settled) {
+						resetIdleTimer();
+						if (pendingModelsRefresh) void flushPendingModelsRefresh();
+					}
 				} else if (event.type === "agent_settled") {
 					// An abort between two tries leaves the error of the first as the last message.
 					if (event.aborted) turnEnd = { stopReason: "aborted" };
@@ -3126,6 +3184,7 @@ async function runWorkerMain(): Promise<void> {
 					emitStatus(pendingUi.size > 0 ? lastRunState : "idle", session);
 					statusEmitted = true;
 					resetIdleTimer();
+					if (pendingModelsRefresh) void flushPendingModelsRefresh();
 				}
 				if (projected) coalescer?.push(projected);
 				if (!statusEmitted) scheduleTelemetry(telemetryOutcome);
@@ -3164,6 +3223,9 @@ async function runWorkerMain(): Promise<void> {
 		});
 		pushCurrentOrchestrationSnapshot(runtime.session.sessionId);
 		resetIdleTimer();
+		if (pendingModelsRefresh && !isBusy && !runtime.session.isStreaming) {
+			void flushPendingModelsRefresh();
+		}
 
 		if (init.initialPrompt) {
 			let resolveBootstrap!: () => void;
@@ -3205,6 +3267,7 @@ async function runWorkerMain(): Promise<void> {
 			isBusy = false;
 			emitStatus("idle", session);
 			resetIdleTimer();
+			if (pendingModelsRefresh) void flushPendingModelsRefresh();
 		}
 	};
 
@@ -3281,6 +3344,9 @@ async function runWorkerMain(): Promise<void> {
 			promptUiListeners.add(onUi);
 
 			const turnPromise = (async () => {
+				if (!isBusy && !session.isStreaming && (pendingModelsRefresh || modelsRefreshInFlight)) {
+					await flushPendingModelsRefresh();
+				}
 				await ensureProjectTrust(session);
 				await session.prompt(promptText, {
 					...(command.images ? { images: command.images } : {}),
@@ -3392,6 +3458,9 @@ async function runWorkerMain(): Promise<void> {
 					replyOk();
 					return;
 				case "set_model": {
+					if (!isBusy && !session.isStreaming && (pendingModelsRefresh || modelsRefreshInFlight)) {
+						await flushPendingModelsRefresh();
+					}
 					let found = runtime.services.modelRuntime.getModel(command.provider, command.modelId);
 					if (!found) {
 						try {
@@ -3639,6 +3708,10 @@ async function runWorkerMain(): Promise<void> {
 			}
 			case "lease.desktop": {
 				host.desktopHumanLease = msg.lease === undefined || msg.lease === null ? undefined : msg.lease;
+				return;
+			}
+			case "models.refresh": {
+				scheduleModelsRefresh();
 				return;
 			}
 			case "stats.query": {

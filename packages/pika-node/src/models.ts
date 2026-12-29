@@ -44,9 +44,94 @@ import { ensureDirs, writeAtomic, type Paths } from "./paths.ts";
 const MAGPIE_REFRESH_COOLDOWN_MS = 10_000;
 export const DEFAULT_MAGPIE_QUOTA_TIMEOUT_MS = 10_000;
 
+function normalizeMagpieBaseUrl(raw: string | null | undefined): string | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed) return undefined;
+	const cleaned = trimmed.replace(/\/+$/, "").replace(/\/v1$/i, "").replace(/\/+$/, "");
+	return cleaned || undefined;
+}
+
+function isLoopbackBaseUrl(baseUrl: string | undefined): boolean {
+	return !baseUrl || /^https?:\/\/(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$/i.test(baseUrl);
+}
+
+function isMagpieLocalId(providerId: string): boolean {
+	return /^magpie-local(?:-\d+|-migrated)?$/i.test(providerId);
+}
+
+function isMagpieSnapshotEntry(providerId: string, entry: ProviderSnapshotEntry): boolean {
+	if (providerId.toLowerCase() === "magpie") return true;
+	if (entry.kind === "magpie") return true;
+	if (entry.kind === "direct") return false;
+	return isMagpieLocalId(providerId);
+}
+
+function sanitizeSnapshotModel(
+	raw: unknown,
+	defaults: { contextWindow?: number; maxTokens?: number },
+): Record<string, unknown> | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const rec = raw as Record<string, unknown>;
+	const id = typeof rec.id === "string" ? rec.id.trim() : "";
+	if (!id) return undefined;
+	const out: Record<string, unknown> = { id };
+	if (typeof rec.name === "string" && rec.name.trim()) out.name = rec.name.trim();
+	if (typeof rec.api === "string" && rec.api.trim()) out.api = rec.api.trim();
+	if (typeof rec.baseUrl === "string" && rec.baseUrl.trim()) out.baseUrl = rec.baseUrl.trim();
+	if (typeof rec.reasoning === "boolean") out.reasoning = rec.reasoning;
+	const cw =
+		typeof rec.contextWindow === "number" && Number.isFinite(rec.contextWindow) && rec.contextWindow > 0
+			? rec.contextWindow
+			: defaults.contextWindow;
+	if (cw !== undefined) out.contextWindow = cw;
+	const mt =
+		typeof rec.maxTokens === "number" && Number.isFinite(rec.maxTokens) && rec.maxTokens > 0
+			? rec.maxTokens
+			: defaults.maxTokens;
+	if (mt !== undefined) out.maxTokens = mt;
+	if (Array.isArray(rec.input)) {
+		const modalities = rec.input.filter((v): v is "text" | "image" => v === "text" || v === "image");
+		if (modalities.length > 0) out.input = modalities;
+	}
+	if (rec.cost && typeof rec.cost === "object" && !Array.isArray(rec.cost)) {
+		const c = rec.cost as Record<string, unknown>;
+		if (
+			typeof c.input === "number" &&
+			Number.isFinite(c.input) &&
+			c.input >= 0 &&
+			typeof c.output === "number" &&
+			Number.isFinite(c.output) &&
+			c.output >= 0 &&
+			typeof c.cacheRead === "number" &&
+			Number.isFinite(c.cacheRead) &&
+			c.cacheRead >= 0 &&
+			typeof c.cacheWrite === "number" &&
+			Number.isFinite(c.cacheWrite) &&
+			c.cacheWrite >= 0
+		) {
+			out.cost = { input: c.input, output: c.output, cacheRead: c.cacheRead, cacheWrite: c.cacheWrite };
+		}
+	}
+	if (rec.headers && typeof rec.headers === "object" && !Array.isArray(rec.headers)) {
+		const headers: Record<string, string> = {};
+		for (const [k, v] of Object.entries(rec.headers as Record<string, unknown>)) {
+			if (typeof v === "string") headers[k] = v;
+		}
+		if (Object.keys(headers).length > 0) out.headers = headers;
+	}
+	if (rec.compat && typeof rec.compat === "object" && !Array.isArray(rec.compat)) {
+		out.compat = rec.compat;
+	}
+	if (rec.thinkingLevelMap && typeof rec.thinkingLevelMap === "object" && !Array.isArray(rec.thinkingLevelMap)) {
+		out.thinkingLevelMap = rec.thinkingLevelMap;
+	}
+	return out;
+}
+
 /** RFC-016 §6.1 unified provider snapshot entry (full descriptors + decrypted credentials over TLS). */
 export interface ProviderSnapshotEntry {
 	providerId: string;
+	kind?: "magpie" | "direct";
 	api?: string;
 	baseUrl?: string;
 	headers?: Record<string, string>;
@@ -77,6 +162,8 @@ export interface ProviderSnapshotState {
 	providerCount?: number;
 	modelCount?: number;
 	syncedAt?: number;
+	managedAuthIds?: string[];
+	managedModelIds?: string[];
 }
 
 export interface SyncedMagpiePayload {
@@ -415,12 +502,29 @@ export class ModelsManager {
 						process.env.PI_CODING_AGENT_DIR = this.#options.paths.agentDir;
 						const runtime = await ModelRuntime.create({
 							authPath: this.#options.paths.agentAuth,
-							modelsPath: null,
+							modelsPath: join(this.#options.paths.agentDir, "models.json"),
 							refreshOnCreate: false,
 						});
 						try {
 							const magpie = createMagpieProvider(this.#env);
-							runtime.registerNativeProvider(magpie as unknown as Provider);
+							// `registerNativeProvider` fires an un-awaited `void this.refresh({ allowNetwork: false })`.
+							// Settle that initial local refresh before returning so an immediate `#refreshMagpie(true)`
+							// never races with `adoptCatalog()` (`epoch++`) and silently aborts `/v1/models` discovery.
+							const pendingRefreshes: Promise<unknown>[] = [];
+							const origRefresh = runtime.refresh.bind(runtime);
+							runtime.refresh = ((...args) => {
+								const p = origRefresh(...args);
+								pendingRefreshes.push(p);
+								return p;
+							}) as typeof runtime.refresh;
+							try {
+								runtime.registerNativeProvider(magpie as unknown as Provider);
+							} finally {
+								runtime.refresh = origRefresh;
+							}
+							if (pendingRefreshes.length > 0) {
+								await Promise.allSettled(pendingRefreshes);
+							}
 						} catch (error) {
 							this.#options.log?.(`models: failed to register magpie provider: ${error instanceof Error ? error.message : String(error)}`);
 						}
@@ -597,6 +701,30 @@ export class ModelsManager {
 			return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
 		} catch {
 			return {};
+		}
+	}
+
+	#readModelsFileObject(): {
+		existed: boolean;
+		doc: Record<string, unknown>;
+		providers: Record<string, unknown>;
+	} {
+		const modelsPath = join(this.#options.paths.agentDir, "models.json");
+		if (!existsSync(modelsPath)) return { existed: false, doc: {}, providers: {} };
+		try {
+			const parsed = JSON.parse(readFileSync(modelsPath, "utf8")) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				return { existed: true, doc: {}, providers: {} };
+			}
+			const doc = parsed as Record<string, unknown>;
+			const rawProviders = doc.providers;
+			const providers =
+				rawProviders && typeof rawProviders === "object" && !Array.isArray(rawProviders)
+					? { ...(rawProviders as Record<string, unknown>) }
+					: {};
+			return { existed: true, doc, providers };
+		} catch {
+			return { existed: true, doc: {}, providers: {} };
 		}
 	}
 
@@ -887,6 +1015,12 @@ export class ModelsManager {
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
 			const rec = parsed as Record<string, unknown>;
 			if (typeof rec.revision !== "number") return undefined;
+			const readIdList = (rawVal: unknown): string[] | undefined => {
+				if (!Array.isArray(rawVal)) return undefined;
+				return rawVal.filter((v): v is string => typeof v === "string" && v.length > 0);
+			};
+			const managedAuthIds = readIdList(rec.managedAuthIds);
+			const managedModelIds = readIdList(rec.managedModelIds);
 			return {
 				revision: rec.revision,
 				loaded: rec.loaded === true,
@@ -895,6 +1029,8 @@ export class ModelsManager {
 				...(typeof rec.providerCount === "number" ? { providerCount: rec.providerCount } : {}),
 				...(typeof rec.modelCount === "number" ? { modelCount: rec.modelCount } : {}),
 				...(typeof rec.syncedAt === "number" ? { syncedAt: rec.syncedAt } : {}),
+				...(managedAuthIds ? { managedAuthIds } : {}),
+				...(managedModelIds ? { managedModelIds } : {}),
 			};
 		} catch {
 			return undefined;
@@ -912,8 +1048,10 @@ export class ModelsManager {
 
 	/**
 	 * Applies an authoritative `(tenantId, pairingGen, snapshotRev)` provider snapshot from
-	 * `/api/node/sync/providers` into `0600` `agent/auth.json` + `agent/models.json`, resets the
-	 * daemon `ModelRuntime`, and persists the committed snapshot revision.
+	 * `/api/node/sync/providers` using ownership-scoped merging into `0600` `agent/auth.json` +
+	 * `agent/models.json` (updating/removing ONLY cloud-managed provider IDs while preserving
+	 * unrelated local OAuth logins and custom local models across both rev-0 and non-empty syncs),
+	 * resets the daemon `ModelRuntime` when disk state changed, and persists the committed snapshot.
 	 */
 	async applyProviderSnapshot(payload: ProviderSnapshotPayload): Promise<{
 		revision: number;
@@ -921,11 +1059,100 @@ export class ModelsManager {
 		modelCount: number;
 	}> {
 		ensureDirs(this.#options.paths);
-		const auth: Record<string, unknown> = {};
-		const modelProviders: Record<string, unknown> = {};
+		const prevState = this.readProviderSnapshotState();
+		const prevManagedAuthIds = new Set(prevState?.managedAuthIds ?? []);
+		if (!prevState && payload.snapshotRev > 0 && this.readStoredMagpieSyncState()) {
+			prevManagedAuthIds.add("magpie");
+		}
+		const prevManagedModelIds = new Set(prevState?.managedModelIds ?? []);
+		const rawProviders = Array.isArray(payload.providers) ? payload.providers : [];
+
+		const cloudAuth: Record<string, unknown> = {};
+		const cloudModelProviders: Record<string, unknown> = {};
 		let providerCount = 0;
 		let modelCount = 0;
-		for (const entry of Array.isArray(payload.providers) ? payload.providers : []) {
+
+		interface MagpieCandidate {
+			providerId: string;
+			baseUrl?: string;
+			key?: string;
+			env: Record<string, string>;
+			entry: ProviderSnapshotEntry;
+			credential: Record<string, unknown>;
+		}
+		let canonicalMagpie: MagpieCandidate | undefined;
+		let preferredLocalMagpie: MagpieCandidate | undefined;
+		let fallbackLocalMagpie: MagpieCandidate | undefined;
+		const nonCanonicalMagpieEntries: MagpieCandidate[] = [];
+
+		const writeDirectEntry = (
+			providerId: string,
+			entry: ProviderSnapshotEntry,
+			credential: Record<string, unknown>,
+			cleanKey: string | undefined,
+			requireExplicitModels: boolean,
+		): boolean => {
+			const trimmedBaseUrl = typeof entry.baseUrl === "string" ? entry.baseUrl.trim() : "";
+			const cleanHeaders: Record<string, string> = {};
+			if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
+				for (const [hk, hv] of Object.entries(entry.headers)) {
+					if (typeof hv === "string") cleanHeaders[hk] = hv;
+				}
+			}
+			const providerDefaults = {
+				...(typeof entry.contextWindow === "number" && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0
+					? { contextWindow: entry.contextWindow }
+					: {}),
+				...(typeof entry.maxTokens === "number" && Number.isFinite(entry.maxTokens) && entry.maxTokens > 0
+					? { maxTokens: entry.maxTokens }
+					: {}),
+			};
+			const cleanModels = Array.isArray(entry.models)
+				? entry.models
+						.map((m) => sanitizeSnapshotModel(m, providerDefaults))
+						.filter((m): m is Record<string, unknown> => m !== undefined)
+				: [];
+			if (requireExplicitModels && cleanModels.length === 0) {
+				return false;
+			}
+
+			const directCred: Record<string, unknown> = { ...credential };
+			if (cleanKey) directCred.key = cleanKey;
+			if (!directCred.type && (cleanKey || typeof entry.baseUrl === "string")) {
+				directCred.type = "api_key";
+			}
+			if (trimmedBaseUrl || Object.keys(cleanHeaders).length > 0) {
+				const env =
+					directCred.env && typeof directCred.env === "object" && !Array.isArray(directCred.env)
+						? { ...(directCred.env as Record<string, string>) }
+						: {};
+				if (trimmedBaseUrl && !env.BASE_URL) env.BASE_URL = trimmedBaseUrl;
+				for (const [hk, hv] of Object.entries(cleanHeaders)) {
+					if (/^[A-Za-z0-9_-]+$/.test(hk)) env[`HEADER_${hk.toUpperCase().replace(/-/g, "_")}`] = hv;
+				}
+				if (Object.keys(env).length > 0) directCred.env = env;
+			}
+			if (directCred.type === "oauth" || directCred.type === "api_key") {
+				cloudAuth[providerId] = directCred;
+			}
+
+			const descriptor: Record<string, unknown> = {};
+			if (typeof entry.name === "string" && entry.name.trim()) descriptor.name = entry.name.trim();
+			if (typeof entry.api === "string" && entry.api.trim()) descriptor.api = entry.api.trim();
+			if (trimmedBaseUrl) descriptor.baseUrl = trimmedBaseUrl;
+			if (Object.keys(cleanHeaders).length > 0) descriptor.headers = cleanHeaders;
+			if (cleanModels.length > 0) {
+				descriptor.models = cleanModels;
+				modelCount += cleanModels.length;
+			}
+			if (descriptor.baseUrl || descriptor.headers || descriptor.models) {
+				cloudModelProviders[providerId] = descriptor;
+			}
+			providerCount++;
+			return true;
+		};
+
+		for (const entry of rawProviders) {
 			if (!entry || typeof entry !== "object") continue;
 			const providerId = typeof entry.providerId === "string" ? entry.providerId.trim() : "";
 			if (!providerId) continue;
@@ -939,55 +1166,155 @@ export class ModelsManager {
 			} else {
 				credential = {};
 			}
-			const key = typeof entry.apiKey === "string" ? entry.apiKey : typeof entry.key === "string" ? entry.key : undefined;
-			if (!credential.type && (typeof credential.key === "string" || key)) credential.type = "api_key";
-			if (typeof credential.key !== "string" && key) credential.key = key;
-			if (typeof credential.apiKey === "string" && typeof credential.key !== "string") {
-				credential.key = credential.apiKey;
-				delete credential.apiKey;
-			}
-			if (typeof entry.baseUrl === "string" && entry.baseUrl.trim()) {
-				const env = credential.env && typeof credential.env === "object" && !Array.isArray(credential.env)
-					? { ...(credential.env as Record<string, string>) }
-					: {};
-				if (providerId === "magpie") env.MAGPIE_BASE_URL = entry.baseUrl.trim();
-				else if (!env.BASE_URL) env.BASE_URL = entry.baseUrl.trim();
-				credential.env = env;
-			}
-			if (entry.headers && typeof entry.headers === "object" && !Array.isArray(entry.headers)) {
-				const env = credential.env && typeof credential.env === "object" && !Array.isArray(credential.env)
-					? { ...(credential.env as Record<string, string>) }
-					: {};
-				for (const [hk, hv] of Object.entries(entry.headers)) {
-					if (typeof hv === "string" && /^[A-Za-z0-9_]+$/.test(hk)) env[`HEADER_${hk.toUpperCase().replace(/-/g, "_")}`] = hv;
+			const rawKey =
+				typeof credential.key === "string"
+					? credential.key
+					: typeof credential.apiKey === "string"
+						? credential.apiKey
+						: typeof entry.apiKey === "string"
+							? entry.apiKey
+							: typeof entry.key === "string"
+								? entry.key
+								: undefined;
+			delete credential.apiKey;
+			const cleanKey = rawKey?.trim() || undefined;
+
+			// Astra 6.3 P1-1: Magpie gateway entries MUST NEVER be written as model-less stubs
+			// into `models.json`, and canonical `"magpie"` MUST NEVER be written into `models.json`
+			// at all (`assertNativeCatalog()` throws if `providers.magpie` exists). Collect enabled
+			// Magpie entries first so a migrated local/node Magpie entry (`providerId !== "magpie"`,
+			// e.g. `"magpie-local"`) is preferred for `auth.magpie` over Cloud's public `"magpie"`.
+			if (isMagpieSnapshotEntry(providerId, entry)) {
+				const existingEnv =
+					credential.env && typeof credential.env === "object" && !Array.isArray(credential.env)
+						? { ...(credential.env as Record<string, string>) }
+						: {};
+				const cleanBaseUrl =
+					normalizeMagpieBaseUrl(typeof entry.baseUrl === "string" ? entry.baseUrl : undefined) ??
+					normalizeMagpieBaseUrl(existingEnv.MAGPIE_BASE_URL);
+				if (!cleanBaseUrl && !cleanKey) continue;
+				const candidate: MagpieCandidate = {
+					providerId,
+					...(cleanBaseUrl ? { baseUrl: cleanBaseUrl } : {}),
+					...(cleanKey ? { key: cleanKey } : {}),
+					env: existingEnv,
+					entry,
+					credential,
+				};
+				if (providerId.toLowerCase() === "magpie") {
+					canonicalMagpie = candidate;
+				} else {
+					if (isMagpieLocalId(providerId) && !preferredLocalMagpie) {
+						preferredLocalMagpie = candidate;
+					} else if (!fallbackLocalMagpie) {
+						fallbackLocalMagpie = candidate;
+					}
+					nonCanonicalMagpieEntries.push(candidate);
 				}
-				credential.env = env;
+				continue;
 			}
-			auth[providerId] = credential;
-			const descriptor: Record<string, unknown> = {};
-			if (typeof entry.api === "string") descriptor.api = entry.api;
-			if (typeof entry.baseUrl === "string") descriptor.baseUrl = entry.baseUrl;
-			if (entry.headers && typeof entry.headers === "object") descriptor.headers = entry.headers;
-			if (Array.isArray(entry.models)) {
-				descriptor.models = entry.models;
-				modelCount += entry.models.length;
+
+			writeDirectEntry(providerId, entry, credential, cleanKey, false);
+		}
+
+		const selectedMagpie = preferredLocalMagpie ?? fallbackLocalMagpie ?? canonicalMagpie;
+		if (selectedMagpie) {
+			// Astra 6.3 P1-1: NEVER pair a key-only local/node Magpie entry (`selectedMagpie.baseUrl === undefined`)
+			// with `canonicalMagpie.baseUrl` — omitting `MAGPIE_BASE_URL` keeps `magpie-provider` targeting the
+			// node's own default local origin (`http://127.0.0.1:3425` / ambient env) instead of leaking the node
+			// key to a separately configured public Cloud origin.
+			const effectiveBaseUrl = selectedMagpie.baseUrl;
+			const effectiveKey = selectedMagpie.key ?? (isLoopbackBaseUrl(effectiveBaseUrl) ? "magpie-pi" : undefined);
+			const env: Record<string, string> = { ...selectedMagpie.env };
+			if (effectiveBaseUrl) {
+				env.MAGPIE_BASE_URL = effectiveBaseUrl;
+			} else {
+				delete env.MAGPIE_BASE_URL;
 			}
-			if (Object.keys(descriptor).length > 0) modelProviders[providerId] = descriptor;
+			cloudAuth.magpie = {
+				type: "api_key",
+				...(effectiveKey ? { key: effectiveKey } : {}),
+				...(Object.keys(env).length > 0 ? { env } : {}),
+			};
 			providerCount++;
 		}
-		writeAtomic(this.#options.paths.agentAuth, `${JSON.stringify(auth, null, 2)}\n`, 0o600);
-		const modelsPath = join(this.#options.paths.agentDir, "models.json");
-		if (Object.keys(modelProviders).length > 0) {
-			writeAtomic(modelsPath, `${JSON.stringify({ providers: modelProviders }, null, 2)}\n`, 0o600);
-		} else {
-			try {
-				rmSync(modelsPath, { force: true });
-			} catch {
-				// Best effort.
+
+		// Non-primary Magpie entries are NEVER written as model-less stubs into `models.json`;
+		// only emit an additional non-selected entry if it explicitly carries non-empty `models[]`.
+		for (const candidate of nonCanonicalMagpieEntries) {
+			if (candidate === selectedMagpie) continue;
+			writeDirectEntry(candidate.providerId, candidate.entry, candidate.credential, candidate.key, true);
+		}
+
+		// Astra 6.3 P1-2: Ownership-scoped merge — mutate ONLY cloud-managed provider IDs so
+		// unrelated local OAuth logins (`agent/auth.json`) and custom local models (`agent/models.json`)
+		// survive both empty rev-0 syncs and non-empty cloud snapshots + subsequent cloud removals.
+		const nextManagedAuthIds = Object.keys(cloudAuth).sort();
+		const nextManagedModelIds = Object.keys(cloudModelProviders).sort();
+
+		const existingAuth = this.#readAuthFileObject();
+		const mergedAuth: Record<string, unknown> = { ...existingAuth };
+		let removedAuth = false;
+		for (const prevId of prevManagedAuthIds) {
+			if (!Object.hasOwn(cloudAuth, prevId) && Object.hasOwn(mergedAuth, prevId)) {
+				delete mergedAuth[prevId];
+				removedAuth = true;
 			}
 		}
-		await this.#resetRuntime();
-		if (auth.magpie) await this.#refreshMagpie(true);
+		for (const [id, cred] of Object.entries(cloudAuth)) {
+			mergedAuth[id] = cred;
+		}
+		const authTouched = nextManagedAuthIds.length > 0 || removedAuth;
+		if (authTouched) {
+			writeAtomic(this.#options.paths.agentAuth, `${JSON.stringify(mergedAuth, null, 2)}\n`, 0o600);
+		}
+
+		const modelsPath = join(this.#options.paths.agentDir, "models.json");
+		const existingModels = this.#readModelsFileObject();
+		const mergedModelProviders: Record<string, unknown> = { ...existingModels.providers };
+		let removedModel = false;
+		for (const prevId of prevManagedModelIds) {
+			if (!Object.hasOwn(cloudModelProviders, prevId) && Object.hasOwn(mergedModelProviders, prevId)) {
+				delete mergedModelProviders[prevId];
+				removedModel = true;
+			}
+		}
+		for (const [id, descriptor] of Object.entries(cloudModelProviders)) {
+			mergedModelProviders[id] = descriptor;
+		}
+		const modelsTouched = nextManagedModelIds.length > 0 || removedModel;
+		if (modelsTouched) {
+			if (Object.keys(mergedModelProviders).length > 0) {
+				writeAtomic(
+					modelsPath,
+					`${JSON.stringify({ ...existingModels.doc, providers: mergedModelProviders }, null, 2)}\n`,
+					0o600,
+				);
+			} else if (existingModels.existed) {
+				const extraKeys = Object.keys(existingModels.doc).filter((k) => k !== "providers");
+				if (extraKeys.length > 0) {
+					writeAtomic(
+						modelsPath,
+						`${JSON.stringify({ ...existingModels.doc, providers: {} }, null, 2)}\n`,
+						0o600,
+					);
+				} else {
+					try {
+						rmSync(modelsPath, { force: true });
+					} catch {
+						// Best effort.
+					}
+				}
+			}
+		}
+
+		if (authTouched || modelsTouched) {
+			await this.#resetRuntime();
+		}
+		if (Object.hasOwn(cloudAuth, "magpie")) {
+			const refreshed = await this.#refreshMagpie(true);
+			modelCount += refreshed.modelCount;
+		}
 		this.#writeProviderSnapshotState({
 			revision: payload.snapshotRev,
 			tenantId: payload.tenantId,
@@ -996,6 +1323,8 @@ export class ModelsManager {
 			providerCount,
 			modelCount,
 			syncedAt: Date.now(),
+			managedAuthIds: nextManagedAuthIds,
+			managedModelIds: nextManagedModelIds,
 		});
 		return { revision: payload.snapshotRev, providerCount, modelCount };
 	}
@@ -1009,6 +1338,11 @@ export class ModelsManager {
 		}
 		try {
 			rmSync(join(this.#options.paths.agentDir, "models.json"), { force: true });
+		} catch {
+			// Best effort.
+		}
+		try {
+			rmSync(join(this.#options.paths.agentDir, "models-store.json"), { force: true });
 		} catch {
 			// Best effort.
 		}

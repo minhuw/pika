@@ -3031,7 +3031,7 @@ mod entrypoints {
         }
 
         // Pre-dispatched routes: Cloud Conversations (`/api/v1/cloud/*`) orchestrated by EdgeWorker.
-        // (`vault:magpie_cloud`, `cloud-providers`, `cloud-mcp` forward directly to PikaDO control HTTP.)
+        // (`vault:providers`, `cloud-providers`, `cloud-mcp` forward directly to PikaDO control HTTP.)
         if matches!(
             matched.id,
             RouteId::OwnerCloudModels

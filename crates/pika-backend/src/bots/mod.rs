@@ -362,15 +362,7 @@ pub(crate) fn validate_default_model_opt(raw: Option<String>) -> Result<Option<S
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let bytes = trimmed.as_bytes();
-    let first_ok = bytes
-        .first()
-        .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'~' || b == b'@');
-    let all_ok = bytes.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'~' | b'+' | b'-')
-    });
-    if !first_ok || !all_ok || bytes.len() > 256 || trimmed.contains("..") {
+    if !crate::vault::is_valid_portable_model_id(trimmed) {
         return Err(BotError::with_msg(
             400,
             "invalid_default_model",

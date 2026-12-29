@@ -38,9 +38,9 @@ use pika_backend::split_rpc::{
 };
 use pika_backend::vault::{
     PutCloudMcpRequest, PutCloudMcpServerInput, PutCloudProviderInput, PutCloudProvidersRequest,
-    PutMagpieCloudSettingsRequest, PutMagpieSettingsRequest, delete_magpie_settings,
-    get_magpie_cloud_settings_view, put_cloud_mcp, put_cloud_providers, put_magpie_cloud_settings,
-    put_magpie_settings, resolve_magpie_cloud_credentials,
+    PutMagpieSettingsRequest, PutProviderInput, PutProvidersSettingsRequest, delete_magpie_settings,
+    get_providers_settings, put_cloud_mcp, put_cloud_providers, put_magpie_settings,
+    put_providers_settings, resolve_magpie_cloud_credentials,
 };
 use pika_backend::ws_hub::{WsKind, on_ws_message};
 use pika_core::catalog::{
@@ -198,10 +198,10 @@ fn hmac_utf8_lengths_skew_and_origin_validation() {
 }
 
 #[test]
-fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
+fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_origin_change_enforcement() {
     let h = WorkerHarness::new(cloud_cfg());
 
-    // 1. Local/loopback `vault:magpie` MUST remain blocked from Cloud egress (SSRF protection).
+    // 1. Local/loopback `vault:providers` Magpie MUST remain blocked from Cloud egress (SSRF protection).
     let (_, local_view) = put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -212,7 +212,6 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
             base_url: Some("http://127.0.0.1:3425".to_owned()),
             api_key: Some("local-key-123456".to_owned()),
             clear_api_key: false,
-            node_overrides: None,
         },
     )
     .unwrap();
@@ -223,7 +222,7 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "magpie_cloud_unconfigured");
 
-    // 2. Public HTTPS `vault:magpie` WITHOUT an API key MUST NOT satisfy Cloud egress.
+    // 2. Public HTTPS Magpie WITHOUT an API key MUST NOT satisfy Cloud egress.
     let (_, keyless_view) = put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -234,7 +233,6 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
             base_url: Some("https://unified.example.com".to_owned()),
             api_key: None,
             clear_api_key: true,
-            node_overrides: None,
         },
     )
     .unwrap();
@@ -243,7 +241,7 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "magpie_cloud_unconfigured");
 
-    // 3. Public HTTPS `vault:magpie` WITH an API key automatically satisfies Cloud Conversations!
+    // 3. Public HTTPS Magpie WITH an API key automatically satisfies Cloud Conversations!
     let (_, unified_view) = put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -254,7 +252,6 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
             base_url: Some("https://unified.example.com/v1".to_owned()),
             api_key: Some("unified-key-123456".to_owned()),
             clear_api_key: false,
-            node_overrides: None,
         },
     )
     .unwrap();
@@ -266,73 +263,70 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
     assert_eq!(unified_creds.base_url, "https://unified.example.com");
     assert_eq!(unified_creds.api_key, "unified-key-123456");
 
-    // N-1 GET /api/v1/settings/magpie-cloud reflects the unified config when legacy key is empty.
-    let compat_view = get_magpie_cloud_settings_view(&h.meta, &h.worker_cfg).unwrap();
-    assert_eq!(compat_view["configured"], true);
-    assert_eq!(compat_view["baseUrl"], "https://unified.example.com");
+    // Unified GET `/api/v1/settings/providers` reflects the saved Magpie config.
+    let providers_view =
+        get_providers_settings(&h.meta, &h.clock, &h.ws, &h.worker_cfg, DEFAULT_UID).unwrap();
+    assert_eq!(providers_view["providers"][0]["id"], "magpie");
+    assert_eq!(providers_view["providers"][0]["baseUrl"], "https://unified.example.com");
 
-    // 4. Legacy `put_magpie_cloud_settings` keeps origin-change key enforcement for N-1 clients.
-    let err = put_magpie_cloud_settings(
+    // 4. Unified `put_providers_settings` enforces origin-change key protection!
+    let err = put_providers_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://cloud-a.example.com".to_owned()),
-            api_key: Some("   ".to_owned()),
+        PutProvidersSettingsRequest {
+            providers: vec![PutProviderInput {
+                id: "magpie".to_owned(),
+                name: Some("Magpie".to_owned()),
+                kind: None,
+                api: None,
+                base_url: Some("https://cloud-b.example.com".to_owned()),
+                api_key: None,
+                clear_api_key: false,
+                enabled: true,
+                headers: BTreeMap::new(),
+                models: Vec::new(),
+                context_window: None,
+                max_tokens: None,
+            }],
         },
     )
     .unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "api_key_required_on_origin_change");
 
-    // Valid legacy creation succeeds and takes precedence until unified Magpie is saved/cleared.
-    let (_, view) = put_magpie_cloud_settings(
+    // Same origin with omitted key preserves existing key!
+    put_providers_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://cloud-a.example.com".to_owned()),
-            api_key: Some("sk-cloud-secret-1111".to_owned()),
-        },
-    )
-    .unwrap();
-    assert_eq!(view["configured"], true);
-    assert_eq!(view["baseUrl"], "https://cloud-a.example.com");
-
-    // Same origin with omitted key preserves existing key
-    put_magpie_cloud_settings(
-        &h.meta,
-        &h.clock,
-        &h.worker_cfg,
-        DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://cloud-a.example.com".to_owned()),
-            api_key: None,
+        PutProvidersSettingsRequest {
+            providers: vec![PutProviderInput {
+                id: "magpie".to_owned(),
+                name: Some("Magpie".to_owned()),
+                kind: None,
+                api: None,
+                base_url: Some("https://unified.example.com".to_owned()),
+                api_key: None,
+                clear_api_key: false,
+                enabled: true,
+                headers: BTreeMap::new(),
+                models: Vec::new(),
+                context_window: None,
+                max_tokens: None,
+            }],
         },
     )
     .unwrap();
     let creds = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap();
-    assert_eq!(creds.base_url, "https://cloud-a.example.com");
-    assert_eq!(creds.api_key, "sk-cloud-secret-1111");
+    assert_eq!(creds.base_url, "https://unified.example.com");
+    assert_eq!(creds.api_key, "unified-key-123456");
 
-    // Changing origin without a new non-empty apiKey -> 400 api_key_required_on_origin_change!
-    let err = put_magpie_cloud_settings(
-        &h.meta,
-        &h.clock,
-        &h.worker_cfg,
-        DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
-            base_url: Some("https://cloud-b.example.com".to_owned()),
-            api_key: None,
-        },
-    )
-    .unwrap_err();
-    assert_eq!(err.status, 400);
-    assert_eq!(err.code, "api_key_required_on_origin_change");
-
-    // 5. Updating or clearing unified `vault:magpie` clears stale legacy `vault:magpie_cloud`.
+    // 5. Updating or clearing Magpie via compat facade updates unified `vault:providers`.
     put_magpie_settings(
         &h.meta,
         &h.clock,
@@ -343,7 +337,6 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
             base_url: Some("https://final-unified.example.com".to_owned()),
             api_key: Some("sk-final-unified-2222".to_owned()),
             clear_api_key: false,
-            node_overrides: None,
         },
     )
     .unwrap();
@@ -352,7 +345,7 @@ fn vault_magpie_unified_cloud_resolution_ssrf_guard_and_legacy_compat() {
     assert_eq!(after_save.base_url, "https://final-unified.example.com");
     assert_eq!(after_save.api_key, "sk-final-unified-2222");
 
-    delete_magpie_settings(&h.meta, &h.clock, &h.ws, &h.worker_cfg).unwrap();
+    delete_magpie_settings(&h.meta, &h.clock, &h.ws, &h.worker_cfg, DEFAULT_UID).unwrap();
     let err = resolve_magpie_cloud_credentials(&h.meta, &h.worker_cfg, DEFAULT_UID).unwrap_err();
     assert_eq!(err.status, 400);
     assert_eq!(err.code, "magpie_cloud_unconfigured");
@@ -407,13 +400,18 @@ async fn auth_mode_none_gate_cloud_browser_ws_csp_and_health() {
     let mut h = WorkerHarness::new(cfg);
 
     let r = h
-        .call("/api/v1/settings/magpie-cloud", "GET", vec![], vec![])
+        .call("/api/v1/settings/cloud-providers", "GET", vec![], vec![])
         .await;
     assert_eq!(r.status, 403);
     assert_eq!(
         serde_json::from_slice::<Value>(&r.body).unwrap()["error"],
         "cloud_conv_auth_required"
     );
+    // Retired `/api/v1/settings/magpie-cloud` returns 404.
+    let retired = h
+        .call("/api/v1/settings/magpie-cloud", "GET", vec![], vec![])
+        .await;
+    assert_eq!(retired.status, 404);
 
     let ws_denied = h
         .call(
@@ -531,7 +529,7 @@ async fn auth_mode_none_gate_cloud_browser_ws_csp_and_health() {
     pct_cfg.single_user = "bad%uid".to_owned();
     let mut hp = WorkerHarness::new(pct_cfg);
     let pr = hp
-        .call("/api/v1/settings/magpie-cloud", "GET", vec![], vec![])
+        .call("/api/v1/settings/cloud-providers", "GET", vec![], vec![])
         .await;
     assert_eq!(pr.status, 400);
     assert_eq!(
@@ -612,14 +610,16 @@ fn route_table_stage3_empty_action_body_and_query_validation() {
 #[tokio::test]
 async fn cloud_lifecycle_ingest_ownership_session_protection_memory_and_maintenance() {
     let mut h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-live-123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -1344,14 +1344,16 @@ fn cloud_models_provider_routing_include_archived_and_seal_error_preservation() 
 
     // 3. Magpie Cloud + Direct Provider: Magpie `/v1/models` items MUST keep canonical `provider="magpie"`
     //    (preserving upstream `owned_by`/`provider` as optional `ownedBy`, NEVER overwriting `provider`!)
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie-cloud.example.com".to_owned()),
             api_key: Some("sk-magpie-cloud-xyz".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -1496,14 +1498,16 @@ fn cloud_models_provider_routing_include_archived_and_seal_error_preservation() 
 #[test]
 fn astra_p0_03_p1_01_p1_02_patch_roundtrip_tools_mode_and_context_window() {
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie-cloud.example.com".to_owned()),
             api_key: Some("sk-magpie-live-123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -2160,14 +2164,16 @@ fn astra_p1_02_bug1a_fail_closed_status_and_compensating_rollback() {
     //    restores prior config fields & `data_access_mode`, bumps `config_revision` monotonically,
     //    rejects stale CAS revisions, and preserves concurrent out-of-band `private_memory` latches.
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-rollback-123".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -2418,14 +2424,17 @@ fn opus_p0_1_do_meta_execute_uses_select_changes_despite_inflated_workerd_rows_w
     let id_gen = common::SeqIdGen::new();
     let cat = default_model_catalog();
 
-    put_magpie_cloud_settings(
+    let ws = common::TestWsTransport::default();
+    put_magpie_settings(
         &meta,
         &clock,
+        &ws,
         &worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-p0-test-123".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -2572,14 +2581,16 @@ fn opus_p1_3_p2_8_p2_10_and_astra_p1_05_p1_10_provider_routing_least_privilege_a
     };
 
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie-cloud.example.com".to_owned()),
             api_key: Some("sk-magpie-only-123".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -2940,14 +2951,16 @@ fn astra_p1_04_opus_p2_1_unified_language_and_metadata_patch() {
     }
 
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-lang-123".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -3256,14 +3269,16 @@ fn verifier3_p1_2_and_p2_4_persisted_model_meta_hints_and_hint_patch_revision_ch
 
     // Configure Magpie Cloud + an OpenAI-compatible Direct Provider without provider-level limits
     // so per-conversation discovered hints are the sole source of a 32K cap on an unknown model.
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-hint-test".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -3619,14 +3634,16 @@ fn opus_p1_2_active_context_tokens_preferred_over_bytes_div_ceil_3() {
 
     // 5. End-to-end PATCH window check accepts image-heavy conversation using `activeContextTokens`!
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-p1-2".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -3688,14 +3705,16 @@ fn opus_p1_2_active_context_tokens_preferred_over_bytes_div_ceil_3() {
 #[tokio::test]
 async fn astra_p2_04_reconcile_alarm_gc_discoverability_after_last_conversation_deleted() {
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-p2-04".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -3852,14 +3871,16 @@ async fn astra_p2_04_reconcile_alarm_gc_discoverability_after_last_conversation_
 #[test]
 fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
     let h = WorkerHarness::new(cloud_cfg());
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("sk-magpie-real-key".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -4004,8 +4025,10 @@ fn opus_p2_17_config_does_not_swallow_vault_decrypt_or_missing_key_errors() {
 
     // Contrast: genuinely unconfigured tenant (vault records deleted, valid key) still returns Ok
     // with `magpieCloud: null` / `directProviders: []` / `remoteMcpServers: []`.
-    pika_backend::vault::delete_magpie_cloud_settings(&h.meta, &h.clock, &h.worker_cfg).unwrap();
-    pika_backend::vault::delete_cloud_providers(&h.meta, &h.clock, &h.worker_cfg).unwrap();
+    pika_backend::vault::delete_magpie_settings(&h.meta, &h.clock, &h.ws, &h.worker_cfg, DEFAULT_UID)
+        .unwrap();
+    pika_backend::vault::delete_cloud_providers(&h.meta, &h.clock, &h.worker_cfg, DEFAULT_UID)
+        .unwrap();
     pika_backend::vault::delete_cloud_mcp(&h.meta, &h.clock, &h.worker_cfg).unwrap();
 
     let unconf_magpie = do_cloud_conv_config(

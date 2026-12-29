@@ -1211,11 +1211,16 @@ export class ConversationDO extends DurableObject<Env> {
 						const map = parseToolEffectsJson(this.#metaCache?.tool_effects_json);
 						return map?.[toolName] ?? "deny";
 					},
-					getModelConfig: () => ({
-						provider: this.#metaCache?.provider ?? null,
-						model: this.#metaCache?.model ?? null,
-						snapshotRev: this.#configCache?.config.snapshotRev,
-					}),
+					getModelConfig: () => {
+						const meta = this.#metaCache;
+						const modelMeta = parseModelMeta(meta?.model_meta_json);
+						const model = modelMeta?.id ?? meta?.model ?? null;
+						const provider = modelMeta?.provider ?? meta?.provider ?? (model ? "magpie" : null);
+						const rawRev = this.#configCache?.config.snapshotRev;
+						const snapshotRev =
+							typeof rawRev === "number" && Number.isSafeInteger(rawRev) && rawRev >= 0 ? rawRev : undefined;
+						return { provider, model, snapshotRev };
+					},
 					resolveActiveTurnContext: async () => {
 						const m = await this.#readHostMeta();
 						if (!m) {

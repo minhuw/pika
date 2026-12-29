@@ -306,6 +306,7 @@ export class Daemon {
 	#cloudPairingGen = 1;
 	#cloudSnapshotRev = 0;
 	#cloudSnapshotLoaded = false;
+	#cloudCommittedSnapshotRev: number | undefined;
 	#cloudLastMode: "off" | "propose-only" | "full";
 	#cloudModeTimer: NodeJS.Timeout | undefined;
 	#cloudTransitionTimer: NodeJS.Timeout | undefined;
@@ -2035,6 +2036,27 @@ export class Daemon {
 		}
 	}
 
+	/** Records a committed provider snapshot for the active pairing and hot-refreshes live workers on same-gen bumps. */
+	recordCommittedProviderSnapshot(tenantId: string, pairingGen: number, revision: number): boolean {
+		if (this.#cloudLegacyServer) return false;
+		if (!tenantId || !Number.isSafeInteger(pairingGen) || pairingGen < 1) return false;
+		if (!Number.isSafeInteger(revision) || revision < 0) return false;
+		if (this.#cloudTenantId && this.#cloudTenantId !== tenantId) return false;
+		if (this.#cloudPairingGen !== pairingGen) return false;
+		if (this.#cloudCommittedSnapshotRev !== undefined && revision < this.#cloudCommittedSnapshotRev) {
+			return false;
+		}
+		const prevCommitted = this.#cloudCommittedSnapshotRev;
+		this.#cloudTenantId = tenantId;
+		this.#cloudSnapshotRev = revision;
+		this.#cloudSnapshotLoaded = true;
+		this.#cloudCommittedSnapshotRev = revision;
+		if (prevCommitted === undefined || revision > prevCommitted) {
+			this.agents.refreshProviderSnapshots();
+		}
+		return true;
+	}
+
 	/** Flushes up to 64 unacknowledged `source_transitions` (`cloud_agent.event`) for the active `pairingGen`. */
 	flushPendingCloudTransitions(): number {
 		return this.#flushPendingCloudTransitions();
@@ -2124,19 +2146,28 @@ export class Daemon {
 			this.#cloudLegacyServer = true;
 			this.#cloudControlReady = false;
 			this.#cloudSnapshotLoaded = false;
+			this.#cloudCommittedSnapshotRev = undefined;
 			return { legacyServer: true };
 		}
 		if (pairing.mismatch) {
 			await this.hardReset("tenant_mismatch");
 			return { legacyServer: false, mismatch: true };
 		}
+		const nextPairingGen = pairing.pairingGen ?? currentPairingGen(this.config());
+		const pairingChanged = this.#cloudTenantId !== pairing.tenantId || this.#cloudPairingGen !== nextPairingGen;
 		this.#cloudLegacyServer = false;
 		this.#cloudTenantId = pairing.tenantId;
-		this.#cloudPairingGen = pairing.pairingGen ?? currentPairingGen(this.config());
-		this.#cloudSnapshotRev =
+		this.#cloudPairingGen = nextPairingGen;
+		if (pairingChanged) {
+			this.#cloudSnapshotLoaded = false;
+			this.#cloudCommittedSnapshotRev = undefined;
+		}
+		const welcomeRev =
 			typeof raw.snapshotRev === "number" && Number.isSafeInteger(raw.snapshotRev) && raw.snapshotRev >= 0
 				? raw.snapshotRev
 				: 0;
+		this.#cloudSnapshotRev =
+			this.#cloudCommittedSnapshotRev !== undefined ? Math.max(this.#cloudCommittedSnapshotRev, welcomeRev) : welcomeRev;
 		const epochs = this.#parseBotMinEpochs(raw.botMinEpochs);
 		const db = openNodeDb(this.paths.db);
 		try {
@@ -2355,7 +2386,9 @@ export class Daemon {
 		this.#cloudLegacyServer = false;
 		this.#cloudTenantId = undefined;
 		this.#cloudPairingGen = nextGen;
+		this.#cloudSnapshotRev = 0;
 		this.#cloudSnapshotLoaded = false;
+		this.#cloudCommittedSnapshotRev = undefined;
 		await this.agents.quiesceAllWorkers().catch(() => {});
 		await this.models.clearTenantProviders().catch(() => {});
 		try {

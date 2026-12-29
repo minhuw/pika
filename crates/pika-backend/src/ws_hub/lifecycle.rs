@@ -542,10 +542,7 @@ pub fn on_ws_message<M: Meta>(
 
                 let has_v1 = att.has_cloud_agent_v1();
                 let snapshot_rev = if has_v1 {
-                    crate::vault::load_cloud_providers_record(meta)
-                        .ok()
-                        .flatten()
-                        .map_or(0, |r| r.revision)
+                    crate::vault::current_providers_snapshot_rev(meta).unwrap_or(0)
                 } else {
                     0
                 };
@@ -635,10 +632,7 @@ fn handle_ws_hello<M: Meta>(
 
             let has_v1 = att.has_cloud_agent_v1();
             let snapshot_rev = if has_v1 {
-                crate::vault::load_cloud_providers_record(meta)
-                    .ok()
-                    .flatten()
-                    .map_or(0, |r| r.revision)
+                crate::vault::current_providers_snapshot_rev(meta).unwrap_or(0)
             } else {
                 0
             };
@@ -667,10 +661,6 @@ fn handle_ws_hello<M: Meta>(
                 Ok((pending, epochs, tid))
             })?;
 
-            let magpie_rev = crate::vault::current_magpie_revision(meta)
-                .ok()
-                .filter(|&r| r > 0);
-
             send_json(
                 transport,
                 conn_id,
@@ -691,15 +681,6 @@ fn handle_ws_hello<M: Meta>(
                     transport,
                     conn_id,
                     &json!({ "type": "pending_deletes", "sessionIds": pending_deletes }),
-                );
-            }
-
-            // Notify node of current encrypted Magpie settings revision so offline/new nodes auto-sync.
-            if let Some(rev) = magpie_rev {
-                send_json(
-                    transport,
-                    conn_id,
-                    &json!({ "type": "settings_sync", "scope": "magpie", "revision": rev }),
                 );
             }
 

@@ -16,7 +16,7 @@ use pika_backend::split_rpc::{
     do_cloud_conv_memory_create, do_cloud_conv_memory_read, do_cloud_conv_patch,
     do_cloud_conv_seal,
 };
-use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
+use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_core::DEFAULT_UID;
 use pika_core::catalog::{
     self, CLOUD_MEMORY_MAX_SAVES_PER_HOUR, CLOUD_MEMORY_RATE_WINDOW_MS, CloudDataAccessMode,
@@ -59,14 +59,16 @@ fn harness() -> WorkerHarness {
         cloud_conv_secret: Some(["cloud", "conv", "test", "value"].join("-")),
         ..Default::default()
     });
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         DEFAULT_UID,
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie-cloud.example.com".to_owned()),
             api_key: Some(["magpie", "test", "value"].join("-")),
+            clear_api_key: false,
         },
     )
     .unwrap();

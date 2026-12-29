@@ -1265,7 +1265,7 @@ pub fn compute_alarm_next_ms(
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_do {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::future::Future;
     use std::pin::{Pin, pin};
@@ -1527,6 +1527,7 @@ mod wasm_do {
         caps: IsolateCaps,
         telemetry: TelemetryState,
         resolved_uid: RefCell<Option<String>>,
+        vault_providers_migrated: Cell<bool>,
         pending_cloud_ops: Rc<RefCell<HashMap<String, PendingCloudOpWaiter>>>,
     }
 
@@ -1574,6 +1575,35 @@ mod wasm_do {
                 .map_err(|e| worker::Error::RustError(format!("invalid stored uid: {e}")))?;
             *self.resolved_uid.borrow_mut() = Some(validated.clone());
             Ok(validated)
+        }
+
+        fn ensure_vault_providers_migrated_once(
+            &self,
+            meta: &impl Meta,
+            clock: &WasmClock,
+            uid: &str,
+        ) {
+            if self.vault_providers_migrated.get() {
+                return;
+            }
+            let worker_cfg = crate::worker_config_from_env(&self.env);
+            match pika_backend::vault::ensure_vault_providers_migrated(
+                meta,
+                clock,
+                &worker_cfg,
+                uid,
+            ) {
+                Ok(_) => {
+                    self.vault_providers_migrated.set(true);
+                }
+                Err(err) => {
+                    console_warn!(
+                        "pika vault_providers_v1 migration deferred for uid={uid}: {} ({})",
+                        err.code,
+                        err.message
+                    );
+                }
+            }
         }
 
         async fn schedule_alarm_at(&self, ts_ms: i64) -> Result<()> {
@@ -2687,6 +2717,7 @@ mod wasm_do {
                 caps: IsolateCaps::for_role(IsolateRole::PikaDo),
                 telemetry: TelemetryState::new(),
                 resolved_uid: RefCell::new(None),
+                vault_providers_migrated: Cell::new(false),
                 pending_cloud_ops: Rc::new(RefCell::new(HashMap::new())),
             }
         }
@@ -2698,6 +2729,7 @@ mod wasm_do {
 
             let header_uid = req.headers().get(HEADER_PIKA_UID)?;
             let uid = self.resolve_uid(header_uid)?;
+            self.ensure_vault_providers_migrated_once(&counted_meta, &WasmClock, &uid);
             let url = req.url()?;
             let path = url.path().to_owned();
             let query = url.query().unwrap_or("").to_owned();
@@ -4072,6 +4104,12 @@ mod wasm_do {
             let is_node_hello = att.kind == WsKind::Node && text.contains("\"hello\"");
             let is_relay_send =
                 att.kind == WsKind::Node && att.hello_done && text.contains("\"send\"");
+
+            if !self.vault_providers_migrated.get()
+                && let Ok(uid) = self.stored_uid()
+            {
+                self.ensure_vault_providers_migrated_once(&counted_meta, &clock, &uid);
+            }
 
             let _ = crate::ws_hub::on_ws_message(
                 &counted_meta,

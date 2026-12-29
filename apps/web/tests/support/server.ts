@@ -1107,13 +1107,11 @@ export function createFakeServer({
 				baseUrl: null,
 				hasApiKey: false,
 				keyHint: null,
-				nodeOverrides: {},
 				updatedAt: null,
 				nodes: state.nodes.map((n) => ({
 					nodeId: n.id,
 					name: n.name,
 					online: n.online,
-					overrideBaseUrl: null,
 					syncedRevision: null,
 					syncedAt: null,
 					modelCount: null,

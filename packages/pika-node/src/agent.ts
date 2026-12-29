@@ -1745,6 +1745,17 @@ export class AgentManager {
 		}
 	}
 
+	/** Notifies all active live `agent-host` workers to reload `auth.json` + `models.json` in `ModelRuntime`. */
+	refreshProviderSnapshots(): number {
+		let notified = 0;
+		for (const s of this.#sessions.values()) {
+			if (!isWorkerActive(s.worker)) continue;
+			this.#sendToWorker(s.worker, { type: "models.refresh" });
+			notified++;
+		}
+		return notified;
+	}
+
 	// -----------------------------------------------------------------------------------------------------------
 	// Info & Listing
 

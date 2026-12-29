@@ -47,7 +47,7 @@ use pika_backend::split_rpc::{
     do_cloud_conv_seal, do_cloud_conv_wait_settle, do_cloud_conv_waits,
     parse_cloud_memory_create_body, resolve_bot_turn_policy_for_trigger,
 };
-use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
+use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
     CAP_CLOUD_AGENT_V1, CLOUD_AGENT_MAX_FRAME_BYTES, ProjectCreateInput, ProjectRepoLinkInput,
     WS_CLOSE_ATTACHMENT_LOST, WS_CLOSE_POLICY, WsAttachment, WsKind, WsTransport,
@@ -193,14 +193,17 @@ fn test_worker_cfg() -> WorkerConfig {
 }
 
 fn setup_magpie_cloud(meta: &RusqliteMeta, cfg: &WorkerConfig, clock: &dyn Clock) {
-    put_magpie_cloud_settings(
+    let ws = RecordingTransport::default();
+    put_magpie_settings(
         meta,
         clock,
+        &ws,
         cfg,
         "u_test",
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("mp_test_secret_key_123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();

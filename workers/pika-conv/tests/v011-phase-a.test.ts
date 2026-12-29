@@ -4313,4 +4313,133 @@ describe("RFC-016 Phase A & RFC-015 §5: ApprovalToolPark, InternalAdmissionInbo
 		expect(parsedPrompt.payloadTruncated).toBe(true);
 		expect(parsedPrompt.payloadPreview).toBe(`${'\\"'.repeat(lo)}${"a".repeat(padToExact)}`);
 	});
+
+	it("ConversationDO getModelConfig: agent_spawn inherits (provider, model, snapshotRev) via parseModelMeta fallback when omitted and honors explicit overrides", async () => {
+		const uid = "alice";
+		const convId = "cc_spawn_model_inherit_1";
+		const directMeta: CloudModelDescriptor = {
+			...MODEL_META,
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			api: "anthropic-messages",
+			provider: "anthropic-direct",
+			baseUrl: "https://api.anthropic.com",
+		};
+		await configureMockEdge({
+			configResponse: {
+				status: 200,
+				body: {
+					conversationId: convId,
+					lifecycleState: "active",
+					initNonce: `nonce-${convId}`,
+					configRevision: 1,
+					archiveEpoch: 1,
+					sessionId: `sess-${convId}`,
+					dataAccessMode: "unrestricted",
+					paused: false,
+					ownerKind: "human",
+					botId: null,
+					botEpoch: 1,
+					trustClass: "owner_trusted",
+					projectId: null,
+					soulMd: null,
+					toolEffects: null,
+					provider: directMeta.provider,
+					model: directMeta.id,
+					snapshotRev: 42,
+					thinking: "off",
+					serviceTier: "standard",
+					tools: { memory: true, web: false, mcp: false, browser: false, nodes: true },
+					modelMeta: directMeta,
+					directProviders: [
+						{
+							id: directMeta.provider,
+							api: directMeta.api,
+							baseUrl: directMeta.baseUrl,
+							apiKey: "sk-ant-test",
+						},
+					],
+				},
+			},
+			cloudAgentResponse: {
+				status: 200,
+				body: { ok: true, agentId: "ag_inh_1", sessionId: "sess_ag_1", controllerGeneration: 1 },
+			},
+		});
+
+		// Init passes ONLY `modelMeta` (leaving `host_meta.provider` and `host_meta.model` NULL) to exercise `parseModelMeta(...)` fallback.
+		const initRes = await signedFetch(uid, convId, "POST", "/__internal/init", {
+			scopeExtra: `nonce-${convId}`,
+			body: {
+				uid,
+				conversationId: convId,
+				initNonce: `nonce-${convId}`,
+				sessionId: `sess-${convId}`,
+				ownerKind: "human",
+				trustClass: "owner_trusted",
+				tools: { memory: true, web: false, mcp: false, browser: false, nodes: true },
+				dataAccessMode: "unrestricted",
+				modelMeta: directMeta,
+			},
+		});
+		expect(initRes.status).toBe(200);
+
+		let turn = 0;
+		setTestProviderStreamFactory((model) => {
+			const s = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				turn++;
+				if (turn === 1) {
+					const msg = makeAssistant(
+						model,
+						[
+							toolCall("sp_inherit", "agent_spawn", { nodeId: "node_1", prompt: "use default model" }),
+							toolCall("sp_explicit", "agent_spawn", {
+								nodeId: "node_1",
+								prompt: "use explicit model",
+								provider: "magpie",
+								model: "gpt-v011",
+							}),
+						],
+						"toolUse",
+					);
+					s.push({ type: "done", reason: "toolUse", message: msg });
+					s.end(msg);
+				} else {
+					const msg = makeAssistant(model, [{ type: "text", text: "Spawned both agents." }]);
+					s.push({ type: "done", reason: "stop", message: msg });
+					s.end(msg);
+				}
+			});
+			return s;
+		});
+
+		const msgRes = await signedFetch(uid, convId, "POST", "/messages", {
+			body: { requestId: "msg-inherit-1", text: "Spawn two agents" },
+		});
+		expect(msgRes.status).toBe(202);
+		await waitForStatus(uid, convId, "idle");
+
+		const edgeReqs = await getMockEdgeRequests();
+		const spawnBodies = edgeReqs
+			.filter((r) => r.url.endsWith("/__internal/cloud-agent"))
+			.map((r) => JSON.parse(r.body) as { op?: string; params?: Record<string, unknown> })
+			.filter((b) => b.op === "agent.spawn");
+
+		expect(spawnBodies).toHaveLength(2);
+		expect(spawnBodies[0]?.params).toMatchObject({
+			nodeId: "node_1",
+			prompt: "use default model",
+			provider: "anthropic-direct",
+			model: "claude-sonnet-4-5",
+			snapshotRev: 42,
+		});
+		expect(spawnBodies[1]?.params).toMatchObject({
+			nodeId: "node_1",
+			prompt: "use explicit model",
+			provider: "magpie",
+			model: "gpt-v011",
+			snapshotRev: 42,
+		});
+	});
 });

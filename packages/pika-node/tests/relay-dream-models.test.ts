@@ -269,12 +269,13 @@ describe("RelayV2Client daemon-owned Swarm Board publishing", () => {
 
 		// Must reject every non-/api/node/relay/ daemon endpoint & traversal/encoding bypass without calling fetch
 		for (const badPath of [
-			"/api/node/sync/magpie",
+			"/api/node/sync/providers",
+			"/api/node/sync/providers/ack",
 			"/api/node/sync/bots",
 			"/api/node/ingest/batch",
 			"/api/v1/nodes",
-			"/api/node/relay/../sync/magpie",
-			"/api/node/relay/%2e%2e/sync/magpie",
+			"/api/node/relay/../sync/providers",
+			"/api/node/relay/%2e%2e/sync/providers",
 			"/api/node/relay/rooms\\..\\sync",
 			"/api/node/relay//evil",
 			"/api/node/relay/rooms\r\nX-Injected: 1",

@@ -10,6 +10,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
+import { createMagpieProvider } from "@pika/agent-modules/magpie-provider";
 import { finishClientHandshake, generateIdentity, startHandshake, type Identity, type Session } from "@pika/protocol/crypto";
 import {
     fromBase64Url, parseNodeMessage, parseNodeToServer, timing, toBase64Url,
@@ -22,6 +23,7 @@ import { Inbox, innerClient, outputAfter, ROOT, settle, tempHome, tempWorkspace,
 
 const CREDENTIAL = `pkn_${randomBytes(32).toString("base64url")}`;
 const NODE_ID = "11111111-2222-3333-4444-555555555555";
+const TENANT_ID = "tenant-e2e";
 
 /** The routing half of the pika server, for one node. */
 class FakeServer {
@@ -32,8 +34,14 @@ class FakeServer {
     hello: Record<string, unknown> | undefined;
     clientPings = 0;
     rejected = 0;
-    magpiePayload: Record<string, unknown> = { revision: 0, configured: false, cleared: false, baseUrl: null, apiKey: null };
-    magpieAcks: Record<string, unknown>[] = [];
+    providersPayload: Record<string, unknown> = {
+        tenantId: TENANT_ID,
+        pairingGen: 1,
+        snapshotRev: 0,
+        snapshotLoaded: true,
+        providers: [],
+    };
+    providerAcks: Record<string, unknown>[] = [];
     #channels = new Map<string, (frame: Record<string, unknown>) => void>();
     #helloWaiters: (() => void)[] = [];
     #ready: Promise<void>;
@@ -45,17 +53,17 @@ class FakeServer {
                 res.end(JSON.stringify({ error: "unauthorized" }));
                 return;
             }
-            if (req.method === "GET" && req.url === "/api/node/sync/magpie") {
+            if (req.method === "GET" && req.url === "/api/node/sync/providers") {
                 res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-                res.end(JSON.stringify(this.magpiePayload));
+                res.end(JSON.stringify(this.providersPayload));
                 return;
             }
-            if (req.method === "POST" && req.url === "/api/node/sync/magpie/ack") {
+            if (req.method === "POST" && req.url === "/api/node/sync/providers/ack") {
                 const chunks: Buffer[] = [];
                 req.on("data", (chunk: Buffer) => chunks.push(chunk));
                 req.on("end", () => {
                     try {
-                        this.magpieAcks.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+                        this.providerAcks.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
                     } catch {}
                     res.writeHead(200, { "Content-Type": "application/json" });
                     res.end(JSON.stringify({ ok: true }));
@@ -90,7 +98,19 @@ class FakeServer {
                 const frame = parsed.message;
                 if (frame.type === "hello") {
                     this.hello = frame as unknown as Record<string, unknown>;
-                    ws.send(JSON.stringify({ type: "welcome", node: NODE_ID, nodeName: "test-node", serverVersion: "test", transportVersion: 2, limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 64 } }));
+                    ws.send(JSON.stringify({
+                        type: "welcome",
+                        node: NODE_ID,
+                        nodeName: "test-node",
+                        serverVersion: "test",
+                        transportVersion: 2,
+                        limits: { heartbeatSeconds: 20, maxFrameBytes: 2 << 20, maxChannels: 64 },
+                        connGen: 1,
+                        tenantId: TENANT_ID,
+                        pairingGen: 1,
+                        snapshotRev: 0,
+                        botMinEpochs: {},
+                    }));
                     for (const waiter of this.#helloWaiters.splice(0)) waiter();
                 } else if (frame.type === "frame" || frame.type === "close") {
                     this.#channels.get(frame.channel)?.(frame as unknown as Record<string, unknown>);
@@ -320,25 +340,99 @@ describe("node link through a forwarding server", () => {
         removeClient(home, browser.fingerprint);
     }, 30_000);
 
-    it("auto-pulls, writes 0600 auth.json, and acks Magpie settings on settings_sync WS push", async () => {
-        server.magpiePayload = {
-            revision: 7,
-            configured: true,
-            cleared: false,
-            baseUrl: "http://127.0.0.1:19999/v1/",
-            apiKey: "mgp_e2e_secret_1234",
-            updatedAt: Date.now(),
+    it("auto-pulls provider snapshot, writes 0600 auth.json + models.json (without providers.magpie), exposes direct providers in catalog, and acks on settings_sync scope providers", async () => {
+        await until(() => running.daemon.cloudControlState().controlReady, 10_000, "control-ready before provider settings_sync");
+
+        server.providersPayload = {
+            tenantId: TENANT_ID,
+            pairingGen: 1,
+            snapshotRev: 7,
+            snapshotLoaded: true,
+            providers: [
+                {
+                    providerId: "magpie",
+                    name: "Magpie",
+                    api: "openai-completions",
+                    baseUrl: "http://127.0.0.1:19999/v1/",
+                    apiKey: "mgp_e2e_secret_1234",
+                    enabled: true,
+                    models: [],
+                },
+                {
+                    providerId: "acme-direct",
+                    name: "Acme Direct",
+                    api: "openai-completions",
+                    baseUrl: "https://llm.acme.example/v1",
+                    apiKey: "sk-acme-direct-secret",
+                    enabled: true,
+                    models: [{ id: "acme-1", name: "Acme One" }],
+                },
+                {
+                    providerId: "disabled-direct",
+                    api: "openai-completions",
+                    baseUrl: "https://disabled.example/v1",
+                    apiKey: "sk-disabled-secret",
+                    enabled: false,
+                    disabled: true,
+                    models: [{ id: "nope" }],
+                },
+            ],
         };
-        server.node!.send(JSON.stringify({ type: "settings_sync", scope: "magpie", revision: 7 }));
-        await until(() => server.magpieAcks.some(a => a.revision === 7), 10_000, "magpie sync ack");
+        server.node!.send(JSON.stringify({ type: "settings_sync", scope: "providers", revision: 7 }));
+        await until(() => server.providerAcks.some(a => a.snapshotRev === 7), 10_000, "provider sync ack");
 
         expect(statSync(home.agentAuth).mode & 0o777).toBe(0o600);
-        const authJson = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { key?: string; env?: Record<string, string> }>;
-        expect(authJson.magpie?.key).toBe("mgp_e2e_secret_1234");
-        expect(authJson.magpie?.env?.MAGPIE_BASE_URL).toBe("http://127.0.0.1:19999");
+        const authJson = JSON.parse(readFileSync(home.agentAuth, "utf8")) as Record<string, { type?: string; key?: string; env?: Record<string, string> }>;
+        expect(authJson.magpie).toEqual({
+            type: "api_key",
+            key: "mgp_e2e_secret_1234",
+            env: { MAGPIE_BASE_URL: "http://127.0.0.1:19999" },
+        });
+        expect(authJson["acme-direct"]?.key).toBe("sk-acme-direct-secret");
+        expect(authJson["disabled-direct"]).toBeUndefined();
 
-        const ack = server.magpieAcks.find(a => a.revision === 7)!;
-        expect(ack.effectiveBaseUrl).toBe("http://127.0.0.1:19999");
+        const modelsJsonPath = join(home.agentDir, "models.json");
+        expect(statSync(modelsJsonPath).mode & 0o777).toBe(0o600);
+        const modelsJson = JSON.parse(readFileSync(modelsJsonPath, "utf8")) as { providers: Record<string, unknown> };
+        expect(modelsJson.providers.magpie).toBeUndefined();
+        expect(modelsJson.providers["disabled-direct"]).toBeUndefined();
+        expect(modelsJson.providers["acme-direct"]).toMatchObject({
+            name: "Acme Direct",
+            api: "openai-completions",
+            baseUrl: "https://llm.acme.example/v1",
+            models: [{ id: "acme-1", name: "Acme One" }],
+        });
+
+        // `magpie-provider`'s `assertNativeCatalog()` guard succeeds when `models.json` lacks `providers.magpie`.
+        process.env.PI_CODING_AGENT_DIR = home.agentDir;
+        const magpieProvider = createMagpieProvider({ MAGPIE_BASE_URL: "http://127.0.0.1:19999" });
+        const resolved = await magpieProvider.auth.apiKey!.resolve({
+            credential: { type: "api_key", key: "mgp_e2e_secret_1234", env: { MAGPIE_BASE_URL: "http://127.0.0.1:19999" } },
+            ctx: { env: async () => undefined, fileExists: async () => false },
+            signal: new AbortController().signal,
+        });
+        expect(resolved?.auth.baseUrl).toBe("http://127.0.0.1:19999/v1");
+
+        // `models.catalog()` reads `models.json` and surfaces direct providers + models.
+        const catalog = await running.daemon.models.catalog();
+        const acme = catalog.providers.find(p => p.providerId === "acme-direct");
+        expect(acme).toMatchObject({
+            providerId: "acme-direct",
+            name: "Acme Direct",
+            configured: true,
+        });
+        expect(acme?.models.some(m => m.id === "acme-1")).toBe(true);
+        expect(running.daemon.cloudControlState().snapshotRev).toBe(7);
+
+        const ack = server.providerAcks.find(a => a.snapshotRev === 7)!;
+        expect(ack).toMatchObject({
+            tenantId: TENANT_ID,
+            pairingGen: 1,
+            snapshotRev: 7,
+            providerCount: 2,
+            modelCount: 1,
+        });
         expect(JSON.stringify(ack)).not.toContain("mgp_e2e_secret_1234");
+        expect(JSON.stringify(ack)).not.toContain("sk-acme-direct-secret");
     }, 20_000);
 });

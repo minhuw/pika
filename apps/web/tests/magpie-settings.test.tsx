@@ -11,16 +11,16 @@ import { renderWithApi } from "./support/render";
 import { jsonResponse } from "./support/workspace";
 
 const magpieNode = (nodeId: string, name: string, online: boolean): MagpieSettingsResponse["nodes"][number] =>
-	({ nodeId, name, online, overrideBaseUrl: null, syncedRevision: null, syncedAt: null, modelCount: null, effectiveBaseUrl: null, error: null });
+	({ nodeId, name, online, syncedRevision: null, syncedAt: null, modelCount: null, effectiveBaseUrl: null, error: null });
 const emptySettings = (revision: number, nodes: MagpieSettingsResponse["nodes"]): MagpieSettingsResponse => ({
-	vaultConfigured: true, configured: false, revision, baseUrl: null, hasApiKey: false, keyHint: null, nodeOverrides: {}, updatedAt: null,
-	nodes: nodes.map((n) => ({ ...n, overrideBaseUrl: null, syncedRevision: null, modelCount: null })),
+	vaultConfigured: true, configured: false, revision, baseUrl: null, hasApiKey: false, keyHint: null, updatedAt: null,
+	nodes: nodes.map((n) => ({ ...n, syncedRevision: null, modelCount: null })),
 });
 
 afterEach(() => { localStorage.removeItem(THEME_STORAGE_KEY); delete document.documentElement.dataset.theme; });
 
 describe("SettingsPage & MagpieSettingsSection", () => {
-	it("loads, saves with per-node URL override, clears API key input, and disconnects Magpie", async () => {
+	it("loads, saves fleet gateway settings, clears API key input, and disconnects Magpie", async () => {
 		let state = emptySettings(0, [magpieNode("node-mac", "MacBook Pro", true), magpieNode("node-linux", "Build Box", false)]);
 		const sentPuts: unknown[] = [];
 		let deletedCount = 0;
@@ -31,14 +31,13 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 			if (url === "/api/v1/nodes") return jsonResponse({ items: [] });
 			if (url !== "/api/v1/settings/magpie") return jsonResponse({ projects: [], conflicts: [], candidates: [] });
 			if (init?.method === "PUT") {
-				const body = JSON.parse(String(init.body)) as { baseUrl?: string; apiKey?: string; nodeOverrides?: Record<string, { baseUrl: string | null }> };
+				const body = JSON.parse(String(init.body)) as { baseUrl?: string; apiKey?: string };
 				sentPuts.push(body);
-				const macUrl = body.nodeOverrides?.["node-mac"]?.baseUrl;
 				state = {
 					...state, configured: true, revision: state.revision + 1, baseUrl: body.baseUrl ?? state.baseUrl,
 					hasApiKey: Boolean(body.apiKey) || state.hasApiKey, keyHint: body.apiKey ? `••••${body.apiKey.slice(-4)}` : state.keyHint,
-					nodeOverrides: macUrl ? { "node-mac": { baseUrl: macUrl } } : {}, updatedAt: Date.now(),
-					nodes: state.nodes.map((n) => ({ ...n, overrideBaseUrl: body.nodeOverrides?.[n.nodeId]?.baseUrl ?? null, ...(n.nodeId === "node-mac" ? { syncedRevision: state.revision + 1, modelCount: 9 } : {}) })),
+					updatedAt: Date.now(),
+					nodes: state.nodes.map((n) => ({ ...n, ...(n.nodeId === "node-mac" ? { syncedRevision: state.revision + 1, modelCount: 9 } : {}) })),
 				};
 			} else if (init?.method === "DELETE") { deletedCount += 1; state = emptySettings(state.revision + 1, state.nodes); }
 			return jsonResponse(state);
@@ -47,16 +46,15 @@ describe("SettingsPage & MagpieSettingsSection", () => {
 		renderWithApi(<SettingsPage initialTab="models" workspace={{ onRefreshAllModels }} />, fetchImpl);
 		const urlInput = (await screen.findByLabelText("Default Gateway URL")) as HTMLInputElement;
 		const keyInput = screen.getByLabelText("API Key") as HTMLInputElement;
-		fireEvent.click(document.querySelector("[data-magpie-overrides-toggle]")!);
+		expect(document.querySelector("[data-magpie-overrides-toggle]")).toBeNull();
 		for (const [el, value] of [
 			[urlInput, "https://magpie.example.dev"], [keyInput, "mgp_test_key_4321"],
-			[screen.getByLabelText("Gateway URL override for MacBook Pro"), "http://127.0.0.1:3425"],
 		] as const) fireEvent.change(el, { target: { value } });
 		expect(document.querySelector("[data-magpie-sticky-bar]")).not.toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: "Save & Sync All Nodes" }));
 
 		await waitFor(() => expect(sentPuts).toHaveLength(1));
-		expect(sentPuts[0]).toEqual({ baseUrl: "https://magpie.example.dev", apiKey: "mgp_test_key_4321", nodeOverrides: { "node-mac": { baseUrl: "http://127.0.0.1:3425" }, "node-linux": { baseUrl: null } } });
+		expect(sentPuts[0]).toEqual({ baseUrl: "https://magpie.example.dev", apiKey: "mgp_test_key_4321" });
 		await waitFor(() => expect(keyInput.value).toBe(""));
 		expect([
 			document.body.textContent?.includes("mgp_test_key_4321"), document.body.textContent?.includes("••••4321"),

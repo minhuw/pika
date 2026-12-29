@@ -172,8 +172,8 @@ pub use handles::backfill_relay_handles;
 pub use helpers::is_reserved_room_prefix;
 pub use lifecycle::{close_conns_by_tag, on_ws_close, on_ws_message};
 pub use nodes::{
-    authenticate_node, broadcast_cloud_conv_status, broadcast_magpie_sync_to_nodes,
-    broadcast_nodes_to_browsers, build_cloud_browser_initial_frames,
+    authenticate_node, broadcast_cloud_conv_status, broadcast_nodes_to_browsers,
+    broadcast_providers_sync_to_nodes, build_cloud_browser_initial_frames,
     build_node_browser_initial_frames, http_node_create, http_node_delete_at,
     http_node_delete_for_tenant_at, http_nodes_list, is_node_connected_online,
     list_connected_control_node_ids, push_bot_epoch_sync_to_control_nodes,

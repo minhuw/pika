@@ -683,125 +683,352 @@ async fn rfc008_independent_200_quotas_and_lazy_project_room_lifecycle_lru_and_a
 }
 
 // ============================================================================
-// Test 6: Encrypted Magpie Vault + Multi-Node Sync (Auth isolation, overrides, WS push & reconnect)
+// Test 6: Unified Providers Vault + Multi-Node Snapshot Sync (RFC-016 §6.1 & §7.2)
 // ============================================================================
 
 #[tokio::test]
-async fn magpie_vault_encrypted_sync_isolation_overrides_and_ws_push() {
+async fn providers_vault_encrypted_sync_isolation_and_ws_push() {
     let mut h = WorkerHarness::rfc008();
-    h.worker_cfg.vault_key = Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
+    h.worker_cfg.vault_key =
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into());
 
     let (node_mac_id, node_mac_tok) = h.create_node("macbook", false, None).await;
     let (node_linux_id, node_linux_tok) = h.create_node("linux-box", false, None).await;
-    let (mac_auth, linux_auth) = (format!("Bearer {node_mac_tok}"), format!("Bearer {node_linux_tok}"));
+    let (_node_legacy_id, node_legacy_tok) = h.create_node("legacy-box", false, None).await;
+    let (mac_auth, linux_auth, legacy_auth) = (
+        format!("Bearer {node_mac_tok}"),
+        format!("Bearer {node_linux_tok}"),
+        format!("Bearer {node_legacy_tok}"),
+    );
 
-    // 1. Connect `macbook` as an online NodeAgent WS (`linux-box` stays offline)
-    let (mac_cid, mac_hello) = connect_node_hello(&mut h, &mac_auth, "mbp.local", "pk_mac_01").await;
-    assert!(mac_hello.iter().any(|f| f["type"] == "welcome"));
+    // 1. Connect `macbook` as an online `"cloud_agent_v1"` NodeAgent WS (pairingGen = 3),
+    //    and `legacy-box` as `< 0.11.0` without `"cloud_agent_v1"` (`linux-box` stays offline).
+    let mac_cid = h.ws_connect("/api/node/ws", &mac_auth).await;
+    let mac_hello = h.send_ws(
+        &mac_cid,
+        json!({
+            "type": "hello",
+            "host": "mbp.local",
+            "version": "0.11.0",
+            "capabilities": ["cloud_agent_v1"],
+            "pairingGen": 3,
+            "publicKey": "pk_mac_01",
+        }),
+    );
+    let mac_welcome = mac_hello.iter().find(|f| f["type"] == "welcome").unwrap();
+    assert_eq!(mac_welcome["tenantId"], "default");
+    assert_eq!(mac_welcome["pairingGen"], 3);
+    assert_eq!(mac_welcome["snapshotRev"], 0);
     assert!(!mac_hello.iter().any(|f| f["type"] == "settings_sync"));
 
-    // 2. Owner GET before configuration
-    let initial = h.get("/api/v1/settings/magpie").await;
+    let (legacy_cid, legacy_hello) =
+        connect_node_hello(&mut h, &legacy_auth, "legacy.local", "pk_legacy_01").await;
+    let legacy_welcome = legacy_hello.iter().find(|f| f["type"] == "welcome").unwrap();
+    assert!(legacy_welcome.get("snapshotRev").is_none());
+    assert!(!legacy_hello.iter().any(|f| f["type"] == "settings_sync"));
+
+    // 2. Owner GET `/api/v1/settings/providers` and `/api/v1/settings/magpie` before configuration.
+    let initial = h.get("/api/v1/settings/providers").await;
     assert_eq!(initial.status, 200);
     let init_json = json_body(&initial);
-    assert_eq!((&init_json["vaultConfigured"], &init_json["configured"], &init_json["revision"], &init_json["hasApiKey"]), (&json!(true), &json!(false), &json!(0), &json!(false)));
+    assert_eq!(
+        (&init_json["vaultConfigured"], &init_json["revision"], &init_json["snapshotRev"]),
+        (&json!(true), &json!(0), &json!(0))
+    );
+    assert!(init_json["providers"].as_array().unwrap().is_empty());
 
-    // 3. Owner PUT with global URL, API key, and per-node override for `macbook`
-    let secret_key = "mgp_super_secret_token_9876";
+    // 3. Owner PUT `/api/v1/settings/providers` with Magpie + direct OpenAI + disabled Anthropic.
+    let secret_magpie = "mgp_super_secret_token_9876";
+    let secret_openai = "sk_openai_secret_token_4321";
+    let secret_disabled = "sk_anthropic_disabled_5555";
     let put_resp = h
         .put_json(
-            "/api/v1/settings/magpie",
+            "/api/v1/settings/providers",
             vec![],
             json!({
-                "baseUrl": "https://magpie.example.dev/v1/",
-                "apiKey": secret_key,
-                "nodeOverrides": { &node_mac_id: { "baseUrl": "http://127.0.0.1:3425/v1" } }
+                "providers": [
+                    {
+                        "id": "magpie",
+                        "name": "Magpie",
+                        "kind": "magpie",
+                        "baseUrl": "https://magpie.example.dev/v1/",
+                        "apiKey": secret_magpie,
+                        "enabled": true
+                    },
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "kind": "direct",
+                        "api": "openai-completions",
+                        "baseUrl": "https://api.openai.com/v1/",
+                        "apiKey": secret_openai,
+                        "enabled": true,
+                        "models": [{ "id": "gpt-5.2", "name": "GPT 5.2" }]
+                    },
+                    {
+                        "id": "anthropic",
+                        "name": "Anthropic",
+                        "kind": "direct",
+                        "api": "anthropic-messages",
+                        "baseUrl": "https://api.anthropic.com",
+                        "apiKey": secret_disabled,
+                        "enabled": false
+                    }
+                ]
             }),
         )
         .await;
-    assert_eq!(put_resp.status, 200, "PUT magpie failed: {}", body_str(&put_resp));
+    assert_eq!(put_resp.status, 200, "PUT providers failed: {}", body_str(&put_resp));
     assert!(
-        put_resp.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store")),
-        "owner magpie settings response must be no-store"
+        put_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store")),
+        "owner providers settings response must be no-store"
     );
-    assert!(!body_str(&put_resp).contains(secret_key));
+    assert!(!body_str(&put_resp).contains(secret_magpie));
+    assert!(!body_str(&put_resp).contains(secret_openai));
+    assert!(!body_str(&put_resp).contains(secret_disabled));
     let pj = json_body(&put_resp);
-    assert_eq!(pj["configured"], true);
     assert_eq!(pj["revision"], 1);
-    assert_eq!(pj["baseUrl"], "https://magpie.example.dev");
-    assert_eq!(pj["hasApiKey"], true);
-    assert_eq!(pj["keyHint"], "••••9876");
+    assert_eq!(pj["snapshotRev"], 1);
+    assert_eq!(pj["providers"][0]["baseUrl"], "https://magpie.example.dev");
+    assert_eq!(pj["providers"][0]["keyHint"], "••••9876");
+    assert_eq!(pj["providers"][0]["cloudReady"], true);
 
-    // SQLite stores ciphertext, NEVER plaintext secret
-    let raw_vault = h.query_opt_str("SELECT value FROM settings WHERE key = 'vault:magpie'", &[]).unwrap();
-    assert!(!raw_vault.contains(secret_key), "plaintext API key must never exist in SQLite");
+    // SQLite stores ciphertext ONLY in `vault:providers`, NEVER plaintext or legacy keys!
+    let raw_vault = h
+        .query_opt_str("SELECT value FROM settings WHERE key = 'vault:providers'", &[])
+        .unwrap();
+    assert!(!raw_vault.contains(secret_magpie), "plaintext API key must never exist in SQLite");
+    assert!(!raw_vault.contains(secret_openai), "plaintext API key must never exist in SQLite");
     assert!(raw_vault.contains("aes-256-gcm"));
+    assert!(
+        h.query_opt_str("SELECT value FROM settings WHERE key = 'vault:magpie'", &[])
+            .is_none()
+    );
 
-    // Online `macbook` immediately received WS `settings_sync` for revision 1
+    // Online `"cloud_agent_v1"` `macbook` immediately received WS `settings_sync` scope `providers` rev 1.
     let mac_pushed = h.ws.take_inbox_json(&mac_cid);
     assert!(
-        mac_pushed.iter().any(|f| f["type"] == "settings_sync" && f["scope"] == "magpie" && f["revision"] == 1),
-        "online node must receive WS settings_sync on PUT: {mac_pushed:?}"
+        mac_pushed.iter().any(|f| {
+            f["type"] == "settings_sync" && f["scope"] == "providers" && f["revision"] == 1
+        }),
+        "online cloud_agent_v1 node must receive WS settings_sync on PUT: {mac_pushed:?}"
     );
-
-    // 4. Strict auth boundary separation
-    assert_eq!(h.get_auth("/api/v1/settings/magpie", &mac_auth).await.status, 403);
-    assert_eq!(h.get("/api/node/sync/magpie").await.status, 401);
-
-    // 5. Node pull returns decrypted key + per-node override for `macbook`, global URL for `linux-box`
-    for (auth, exp_url) in [(&mac_auth, "http://127.0.0.1:3425"), (&linux_auth, "https://magpie.example.dev")] {
-        let pull = h.get_auth("/api/node/sync/magpie", auth).await;
-        assert_eq!(pull.status, 200);
-        let p = json_body(&pull);
-        assert_eq!(p["revision"], 1);
-        assert_eq!(p["configured"], true);
-        assert_eq!(p["cleared"], false);
-        assert_eq!(p["baseUrl"], exp_url);
-        assert_eq!(p["apiKey"], secret_key);
-    }
-
-    // 6. Offline `linux-box` connects later -> hello automatically pushes `settings_sync` rev 1
-    let (linux_cid, linux_hello) = connect_node_hello(&mut h, &linux_auth, "linux.local", "pk_linux_01").await;
+    // Legacy `< 0.11.0` node MUST receive NO `settings_sync` (`RFC-016` §7.2)!
+    let legacy_pushed = h.ws.take_inbox_json(&legacy_cid);
     assert!(
-        linux_hello.iter().any(|f| f["type"] == "settings_sync" && f["scope"] == "magpie" && f["revision"] == 1),
-        "reconnecting node must automatically receive settings_sync on hello: {linux_hello:?}"
+        !legacy_pushed.iter().any(|f| f["type"] == "settings_sync"),
+        "legacy < 0.11.0 node must receive NO settings_sync: {legacy_pushed:?}"
     );
 
-    // 7. `macbook` posts sync ACK -> owner GET reflects syncedRevision & modelCount
-    assert_eq!(
-        h.post_json(
-            "/api/node/sync/magpie/ack",
-            vec![("authorization", &mac_auth)],
-            json!({ "revision": 1, "modelCount": 14, "effectiveBaseUrl": "http://127.0.0.1:3425" }),
-        )
-        .await
-        .status,
-        200
+    // 4. Strict auth boundary separation & retired routes return 404.
+    assert_eq!(h.get_auth("/api/v1/settings/providers", &mac_auth).await.status, 403);
+    assert_eq!(h.get_auth("/api/v1/settings/magpie", &mac_auth).await.status, 403);
+    assert_eq!(h.get("/api/node/sync/providers").await.status, 401);
+    assert_eq!(h.get_auth("/api/node/sync/magpie", &mac_auth).await.status, 404);
+    assert_eq!(h.get("/api/v1/settings/magpie-cloud").await.status, 404);
+
+    // 5. Node pull returns authoritative `(tenantId, pairingGen, snapshotRev, snapshotLoaded: true)`
+    //    with decrypted credentials for enabled providers, NO credentials for disabled providers,
+    //    and NO per-node overrides!
+    let mac_pull = h.get_auth("/api/node/sync/providers", &mac_auth).await;
+    assert_eq!(mac_pull.status, 200);
+    assert!(
+        mac_pull
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store"))
     );
-    let view = json_body(&h.get("/api/v1/settings/magpie").await);
+    let mp = json_body(&mac_pull);
+    assert_eq!(mp["tenantId"], "default");
+    assert_eq!(mp["pairingGen"], 3);
+    assert_eq!(mp["snapshotRev"], 1);
+    assert_eq!(mp["snapshotLoaded"], true);
+    let provs = mp["providers"].as_array().unwrap();
+    assert_eq!(provs.len(), 3);
+    assert_eq!(provs[0]["providerId"], "magpie");
+    assert_eq!(provs[0]["kind"], "magpie");
+    assert_eq!(provs[0]["baseUrl"], "https://magpie.example.dev");
+    assert_eq!(provs[0]["apiKey"], secret_magpie);
+    assert_eq!(provs[0]["credentials"], json!({ "type": "api_key", "key": secret_magpie }));
+    assert_eq!(provs[0]["enabled"], true);
+    assert_eq!(provs[0]["disabled"], false);
+    assert_eq!(provs[0]["deleted"], false);
+    assert_eq!(provs[1]["providerId"], "openai");
+    assert_eq!(provs[1]["kind"], "direct");
+    assert_eq!(provs[1]["baseUrl"], "https://api.openai.com/v1");
+    assert_eq!(provs[1]["apiKey"], secret_openai);
+    assert_eq!(provs[1]["models"][0]["id"], "gpt-5.2");
+    assert_eq!(provs[2]["providerId"], "anthropic");
+    assert_eq!(provs[2]["kind"], "direct");
+    assert_eq!(provs[2]["enabled"], false);
+    assert_eq!(provs[2]["disabled"], true);
+    assert!(provs[2].get("apiKey").is_none());
+    assert!(provs[2].get("credentials").is_none());
+
+    // 6. Offline `linux-box` connects later with `"cloud_agent_v1"` -> `welcome` advertises
+    //    `snapshotRev: 1` directly (and NO legacy `settings_sync` on hello!).
+    let linux_cid = h.ws_connect("/api/node/ws", &linux_auth).await;
+    let linux_hello = h.send_ws(
+        &linux_cid,
+        json!({
+            "type": "hello",
+            "host": "linux.local",
+            "version": "0.11.0",
+            "capabilities": ["cloud_agent_v1"],
+            "pairingGen": 2,
+            "publicKey": "pk_linux_01",
+        }),
+    );
+    let linux_welcome = linux_hello.iter().find(|f| f["type"] == "welcome").unwrap();
+    assert_eq!(linux_welcome["snapshotRev"], 1);
+    assert_eq!(linux_welcome["pairingGen"], 2);
+    assert!(!linux_hello.iter().any(|f| f["type"] == "settings_sync"));
+
+    // 7. `macbook` posts sync ACK -> owner GET reflects syncedRevision, providerCount, modelCount
+    //    with ZERO per-node override fields!
+    let ack_resp = h
+        .post_json(
+            "/api/node/sync/providers/ack",
+            vec![("authorization", &mac_auth)],
+            json!({
+                "tenantId": "default",
+                "pairingGen": 3,
+                "snapshotRev": 1,
+                "providerCount": 2,
+                "modelCount": 14
+            }),
+        )
+        .await;
+    assert_eq!(ack_resp.status, 200);
+    assert!(
+        ack_resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v.contains("no-store"))
+    );
+
+    let view = json_body(&h.get("/api/v1/settings/providers").await);
     let nodes = view["nodes"].as_array().unwrap();
     let mac_row = nodes.iter().find(|n| n["nodeId"] == node_mac_id).unwrap();
     assert_eq!(mac_row["online"], true);
+    assert_eq!(mac_row["cloudAgentV1"], true);
     assert_eq!(mac_row["syncedRevision"], 1);
+    assert_eq!(mac_row["pairingGen"], 3);
+    assert_eq!(mac_row["providerCount"], 2);
     assert_eq!(mac_row["modelCount"], 14);
-    assert_eq!(mac_row["overrideBaseUrl"], "http://127.0.0.1:3425");
-    assert_eq!(mac_row["effectiveBaseUrl"], "http://127.0.0.1:3425");
-    let linux_row = nodes.iter().find(|n| n["nodeId"] == node_linux_id).unwrap();
+    assert!(mac_row.get("overrideBaseUrl").is_none());
+
+    let magpie_view = json_body(&h.get("/api/v1/settings/magpie").await);
+    assert!(magpie_view.get("nodeOverrides").is_none());
+    let linux_row = magpie_view["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["nodeId"] == node_linux_id)
+        .unwrap();
     assert_eq!(linux_row["online"], true);
     assert!(linux_row["syncedRevision"].is_null());
+    assert!(linux_row.get("overrideBaseUrl").is_none());
 
-    // 8. Owner DELETE clears settings, bumps revision to 2, and pushes settings_sync rev 2 to both nodes
-    let del_resp = h.delete("/api/v1/settings/magpie").await;
+    // 8. Owner DELETE `/api/v1/settings/providers` clears providers, bumps revision to 2, pushes
+    //    `settings_sync { scope: "providers", revision: 2 }` ONLY to `"cloud_agent_v1"` nodes!
+    let del_resp = h.delete("/api/v1/settings/providers").await;
     assert_eq!(del_resp.status, 200);
     let dj = json_body(&del_resp);
-    assert_eq!((&dj["configured"], &dj["revision"], &dj["hasApiKey"]), (&json!(false), &json!(2), &json!(false)));
+    assert_eq!(dj["revision"], 2);
+    assert_eq!(dj["snapshotRev"], 2);
+    assert!(dj["providers"].as_array().unwrap().is_empty());
 
     for cid in [&mac_cid, &linux_cid] {
-        assert!(h.ws.take_inbox_json(cid).iter().any(|f| f["type"] == "settings_sync" && f["revision"] == 2));
+        assert!(
+            h.ws.take_inbox_json(cid).iter().any(|f| {
+                f["type"] == "settings_sync" && f["scope"] == "providers" && f["revision"] == 2
+            })
+        );
     }
+    assert!(
+        !h.ws
+            .take_inbox_json(&legacy_cid)
+            .iter()
+            .any(|f| f["type"] == "settings_sync")
+    );
 
-    let cleared = json_body(&h.get_auth("/api/node/sync/magpie", &mac_auth).await);
-    assert_eq!(cleared["revision"], 2);
-    assert_eq!(cleared["cleared"], true);
-    assert!(cleared["apiKey"].is_null() && cleared["baseUrl"].is_null());
+    let cleared = json_body(&h.get_auth("/api/node/sync/providers", &mac_auth).await);
+    assert_eq!(cleared["snapshotRev"], 2);
+    assert_eq!(cleared["snapshotLoaded"], true);
+    assert!(cleared["providers"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn migration_5_node_sync_http_preserves_same_url_distinct_magpie_keys_with_kind() {
+    let vault_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mut h = WorkerHarness::rfc008();
+    h.worker_cfg.vault_key = Some(vault_key.into());
+
+    let (_node_id, node_tok) = h.create_node("mac-migrated", false, None).await;
+    let node_auth = format!("Bearer {node_tok}");
+
+    let cloud_ct =
+        pika_backend::vault::encrypt_secret(vault_key, "default", "magpie_cloud", b"sk-cloud-key")
+            .unwrap();
+    let node_ct =
+        pika_backend::vault::encrypt_secret(vault_key, "default", "magpie", b"sk-node-key").unwrap();
+    h.meta
+        .tx(|tx| {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                &[
+                    SqlVal::Text("vault:magpie_cloud".to_owned()),
+                    SqlVal::Text(
+                        json!({
+                            "version": 1,
+                            "revision": 2,
+                            "baseUrl": "https://magpie.example.com",
+                            "encryptedApiKey": cloud_ct,
+                            "keyHint": "••••-key",
+                            "updatedAt": 100
+                        })
+                        .to_string(),
+                    ),
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                &[
+                    SqlVal::Text("vault:magpie".to_owned()),
+                    SqlVal::Text(
+                        json!({
+                            "version": 1,
+                            "revision": 5,
+                            "cleared": false,
+                            "baseUrl": "https://magpie.example.com",
+                            "encryptedApiKey": node_ct,
+                            "keyHint": "••••-key",
+                            "updatedAt": 200
+                        })
+                        .to_string(),
+                    ),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let resp = h.get_auth("/api/node/sync/providers", &node_auth).await;
+    assert_eq!(resp.status, 200, "sync failed: {}", body_str(&resp));
+    let snap = json_body(&resp);
+    assert_eq!(snap["snapshotRev"], 5);
+    let provs = snap["providers"].as_array().unwrap();
+    assert_eq!(provs.len(), 2);
+    assert_eq!(provs[0]["providerId"], "magpie");
+    assert_eq!(provs[0]["kind"], "magpie");
+    assert_eq!(provs[0]["baseUrl"], "https://magpie.example.com");
+    assert_eq!(provs[0]["apiKey"], "sk-cloud-key");
+    assert_eq!(provs[1]["providerId"], "magpie-local");
+    assert_eq!(provs[1]["kind"], "magpie");
+    assert_eq!(provs[1]["baseUrl"], "https://magpie.example.com");
+    assert_eq!(provs[1]["apiKey"], "sk-node-key");
 }

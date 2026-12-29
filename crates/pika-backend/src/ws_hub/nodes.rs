@@ -201,20 +201,22 @@ pub fn broadcast_nodes_to_browsers<M: Meta>(meta: &M, transport: &dyn WsTranspor
     broadcast_nodes_to_browsers_excluding(meta, transport, None);
 }
 
-/// Broadcasts a lightweight Magpie vault revision invalidation signal to every connected node daemon.
-pub fn broadcast_magpie_sync_to_nodes(transport: &dyn WsTransport, revision: u64) {
+/// Broadcasts a provider vault revision invalidation signal ONLY to connected `"cloud_agent_v1"`
+/// node daemons (`RFC-016` §6.1). Legacy `< 0.11.0` nodes lacking `"cloud_agent_v1"` receive NO
+/// provider sync (`RFC-016` §7.2).
+pub fn broadcast_providers_sync_to_nodes(transport: &dyn WsTransport, snapshot_rev: u64) {
     let conns = transport.list_conns_with_tag(WsKind::Node.kind_tag());
     if conns.is_empty() {
         return;
     }
     let frame = json!({
         "type": "settings_sync",
-        "scope": "magpie",
-        "revision": revision,
+        "scope": "providers",
+        "revision": snapshot_rev,
     })
     .to_string();
     for (cid, att) in conns {
-        if att.kind == WsKind::Node && att.hello_done {
+        if att.kind == WsKind::Node && att.hello_done && att.has_cloud_agent_v1() {
             transport.send_text(&cid, &frame);
         }
     }

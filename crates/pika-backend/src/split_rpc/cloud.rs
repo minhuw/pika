@@ -550,7 +550,7 @@ pub fn validate_conversation_name(raw: Option<&str>) -> Result<Option<String>, C
     Ok(Some(s.to_owned()))
 }
 
-pub fn validate_provider_or_model_id(
+pub fn validate_opaque_id(
     field: &str,
     raw: Option<&str>,
 ) -> Result<Option<String>, CloudDoRpcError> {
@@ -558,6 +558,25 @@ pub fn validate_provider_or_model_id(
         return Ok(None);
     };
     if s.len() > 160 || s.chars().any(char::is_control) {
+        return Err(CloudDoRpcError::new(400, "bad_request")
+            .with_message(format!("{field} is invalid")));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+pub fn validate_provider_or_model_id(
+    field: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, CloudDoRpcError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let valid = match field {
+        "provider" => crate::vault::is_valid_portable_provider_id(s),
+        "model" => crate::vault::is_valid_portable_model_id(s),
+        _ => s.len() <= 160 && !s.chars().any(char::is_control),
+    };
+    if !valid {
         return Err(CloudDoRpcError::new(400, "bad_request")
             .with_message(format!("{field} is invalid")));
     }
@@ -888,7 +907,7 @@ fn normalize_single_magpie_model(item: &Value) -> Option<Value> {
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty() && crate::vault::is_valid_portable_model_id(s))?;
     let name = item
         .get("name")
         .and_then(Value::as_str)
@@ -1030,7 +1049,7 @@ pub fn normalize_direct_provider_models_list(
             })
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let Some(id) = raw_id else {
+        let Some(id) = raw_id.filter(|s| crate::vault::is_valid_portable_model_id(s)) else {
             continue;
         };
         let name = item
@@ -2209,15 +2228,15 @@ pub fn do_cloud_conv_create<M: Meta>(
         };
     let provider = Some(canonical_provider);
 
-    let project_id = match validate_provider_or_model_id("projectId", req.project_id.as_deref()) {
+    let project_id = match validate_opaque_id("projectId", req.project_id.as_deref()) {
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
-    let bot_id = match validate_provider_or_model_id("botId", req.bot_id.as_deref()) {
+    let bot_id = match validate_opaque_id("botId", req.bot_id.as_deref()) {
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
-    let logical_key = match validate_provider_or_model_id("logicalKey", req.logical_key.as_deref()) {
+    let logical_key = match validate_opaque_id("logicalKey", req.logical_key.as_deref()) {
         Ok(v) => v,
         Err(e) => return CloudDoRpcResult::err(e),
     };
@@ -3819,6 +3838,11 @@ pub fn do_cloud_conv_config<M: Meta>(
             }),
     );
 
+    let snapshot_rev = match crate::vault::current_providers_snapshot_rev(meta) {
+        Ok(rev) => rev,
+        Err(err) => return CloudDoRpcResult::err(CloudDoRpcError::from_vault(err)),
+    };
+
     let mut payload = json!({
         "conversationId": row.id,
         "lifecycleState": row.lifecycle_state.as_str(),
@@ -3831,6 +3855,7 @@ pub fn do_cloud_conv_config<M: Meta>(
         "nameSource": row.name_source.as_str(),
         "provider": effective_provider,
         "model": row.model,
+        "snapshotRev": snapshot_rev,
         "thinking": row.thinking,
         "serviceTier": row.service_tier,
         "language": row.language,

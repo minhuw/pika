@@ -158,8 +158,6 @@ export class Link {
 	#unsubClientsChanged: (() => void) | undefined;
 	#stopped = false;
 	#lastPingSentAt = 0;
-	#magpieSyncInFlight: Promise<void> | undefined;
-	#pendingMagpieRevision = 0;
 	#providerSyncInFlight: Promise<boolean> | undefined;
 	#pendingProviderSync: { revision: number; tenantId: string; pairingGen: number } | undefined;
 	#fetchFn: typeof fetch;
@@ -460,12 +458,17 @@ export class Link {
 		// A failed rev-0 sync must not silently pass; only an explicitly committed rev-0
 		// snapshot (loaded=true at the welcome rev) counts.
 		const committed = this.#daemon.models.readProviderSnapshotState();
-		const snapshotCommitted =
-			Boolean(committed && committed.loaded && committed.tenantId === tenantId && committed.pairingGen === pairingGen && committed.revision === snapshotRev);
+		const snapshotCommitted = Boolean(
+			committed &&
+				committed.loaded &&
+				committed.tenantId === tenantId &&
+				committed.pairingGen === pairingGen &&
+				committed.revision >= snapshotRev,
+		);
 		if (synced && snapshotCommitted) {
 			this.#cloudControlReady = true;
 			this.#daemon.setCloudControlReady(true, true);
-			this.#log(`server link: cloud_agent_v1 control-ready (pairingGen ${pairingGen}, snapshotRev ${snapshotRev})`);
+			this.#log(`server link: cloud_agent_v1 control-ready (pairingGen ${pairingGen}, snapshotRev ${committed!.revision})`);
 		} else {
 			this.#daemon.setCloudControlReady(false, false);
 			this.#log("server link: provider snapshot sync failed; staying pre-control-ready");
@@ -525,10 +528,26 @@ export class Link {
 		) {
 			return true;
 		}
-		if (barrier && stored && stored.loaded && stored.tenantId === tenantId && stored.pairingGen === pairingGen && stored.revision === targetRevision) {
+		if (
+			barrier &&
+			stored &&
+			stored.loaded &&
+			stored.tenantId === tenantId &&
+			stored.pairingGen === pairingGen &&
+			stored.revision >= targetRevision
+		) {
+			this.#daemon.recordCommittedProviderSnapshot(tenantId, pairingGen, stored.revision);
 			return true;
 		}
-		this.#pendingProviderSync = { revision: targetRevision, tenantId, pairingGen };
+		if (
+			this.#pendingProviderSync &&
+			this.#pendingProviderSync.tenantId === tenantId &&
+			this.#pendingProviderSync.pairingGen === pairingGen
+		) {
+			this.#pendingProviderSync.revision = Math.max(this.#pendingProviderSync.revision, targetRevision);
+		} else {
+			this.#pendingProviderSync = { revision: targetRevision, tenantId, pairingGen };
+		}
 		if (this.#providerSyncInFlight) return await this.#providerSyncInFlight;
 		const run = (async (): Promise<boolean> => {
 			while (this.#pendingProviderSync) {
@@ -570,6 +589,7 @@ export class Link {
 						continue;
 					}
 					const applied = await this.#daemon.models.applyProviderSnapshot(payload as ProviderSnapshotPayload);
+					this.#daemon.recordCommittedProviderSnapshot(payload.tenantId, payload.pairingGen, applied.revision);
 					await this.#fetchFn(`${origin}/api/node/sync/providers/ack`, {
 						method: "POST",
 						headers: {
@@ -580,6 +600,8 @@ export class Link {
 							tenantId: payload.tenantId,
 							pairingGen: payload.pairingGen,
 							snapshotRev: payload.snapshotRev,
+							providerCount: applied.providerCount,
+							modelCount: applied.modelCount,
 						}),
 						signal: AbortSignal.timeout(10_000),
 					}).catch(() => {});
@@ -595,75 +617,6 @@ export class Link {
 		});
 		this.#providerSyncInFlight = run;
 		return await run;
-	}
-
-	async #syncMagpieRevision(targetRevision: number): Promise<void> {
-		this.#pendingMagpieRevision = Math.max(this.#pendingMagpieRevision, targetRevision);
-		if (this.#magpieSyncInFlight) return;
-		const run = (async () => {
-			while (this.#pendingMagpieRevision > 0 && !this.#stopped) {
-				const wanted = this.#pendingMagpieRevision;
-				this.#pendingMagpieRevision = 0;
-				try {
-					const server = loadConfig(this.#paths).server;
-					if (!server?.url || !server.credential) return;
-					const stored = this.#daemon.models.readStoredMagpieSyncState();
-					if (stored && stored.revision >= wanted && !stored.error) {
-						continue;
-					}
-					const origin = server.url.replace(/\/+$/, "");
-					const res = await fetch(`${origin}/api/node/sync/magpie`, {
-						method: "GET",
-						headers: { Authorization: `Bearer ${server.credential}` },
-						signal: AbortSignal.timeout(10_000),
-					});
-					if (!res.ok) {
-						this.#log(`magpie sync: pull failed HTTP ${res.status}`);
-						continue;
-					}
-					const body = (await res.json()) as {
-						revision?: number;
-						configured?: boolean;
-						cleared?: boolean;
-						baseUrl?: string | null;
-						apiKey?: string | null;
-						updatedAt?: number | null;
-					};
-					const rev = typeof body.revision === "number" ? body.revision : wanted;
-					const applied = await this.#daemon.models.applySyncedMagpie({
-						revision: rev,
-						configured: body.configured === true,
-						cleared: body.cleared === true,
-						baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : null,
-						apiKey: typeof body.apiKey === "string" ? body.apiKey : null,
-						updatedAt: typeof body.updatedAt === "number" ? body.updatedAt : null,
-					});
-					this.#log(
-						`magpie sync: rev ${rev} applied (${applied.modelCount} models${applied.error ? `, note: ${applied.error}` : ""})`,
-					);
-					await fetch(`${origin}/api/node/sync/magpie/ack`, {
-						method: "POST",
-						headers: {
-							Authorization: `Bearer ${server.credential}`,
-							"Content-Type": "application/json",
-						},
-						body: JSON.stringify({
-							revision: rev,
-							modelCount: applied.modelCount,
-							...(applied.effectiveBaseUrl ? { effectiveBaseUrl: applied.effectiveBaseUrl } : {}),
-							...(applied.error ? { error: applied.error } : {}),
-						}),
-						signal: AbortSignal.timeout(10_000),
-					}).catch(() => {});
-				} catch (error) {
-					this.#log(`magpie sync: error ${error instanceof Error ? error.message : String(error)}`);
-				}
-			}
-		})().finally(() => {
-			this.#magpieSyncInFlight = undefined;
-		});
-		this.#magpieSyncInFlight = run;
-		await run;
 	}
 
 	#onFrame(text: string): void {
@@ -752,7 +705,6 @@ export class Link {
 					}
 					return;
 				}
-				if (frame.scope === "magpie") void this.#syncMagpieRevision(frame.revision);
 				return;
 			case "bot_sync":
 				void this.#daemon.bots?.syncFromServer(frame.botId ? { botId: frame.botId } : {});

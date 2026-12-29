@@ -36,6 +36,11 @@ pub const SETTING_MIGRATION_CLOUD_CONV_RELEASED_STATE: &str = "migration:cloud_c
 /// may bind to one logical `Project`.
 pub const SETTING_MIGRATION_ROOMS_DROP_PROJECT_KEY_UNIQUE: &str =
     "migration:rooms_drop_project_key_unique";
+/// Migration 5 (`RFC-016` §6.1 & §7.1): one-shot transactional decrypt + re-encrypt collapse of
+/// `vault:magpie`, `vault:magpie_cloud`, and `vault:cloud_providers` into unified `vault:providers`.
+/// Executed by `pika_backend::vault::ensure_vault_providers_migrated` (outside `init_schema` since
+/// `PIKA_VAULT_KEY` is not available in `pika-core`).
+pub const SETTING_MIGRATION_VAULT_PROVIDERS_V1: &str = "migration:vault_providers_v1";
 /// Set once `waits` frozen context columns (`trigger_kind`, `target_doc_id`, `target_room`,
 /// `bot_epoch`) are present.
 const SETTING_WAITS_CONTEXT_COLS_ADDED: &str = "migration:waits_context_cols";

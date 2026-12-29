@@ -434,7 +434,7 @@ async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
     assert_eq!(bad_ct_login.status, 415);
 
     // Feature flags: `nodes_enabled == false` gates `/api/node/join`, `/api/v1/workspace/*`,
-    // `/api/node/sync/{magpie,bots}/*`, `/api/v1/node/connect`; does NOT gate `/api/v1/rtc/ice-servers`
+    // `/api/node/sync/{providers,bots}/*`, `/api/v1/node/connect`; does NOT gate `/api/v1/rtc/ice-servers`
     // or `/api/v1/workspaces`!
     assert_eq!(h.post_json("/api/node/join", vec![], json!({})).await.status, 404);
     assert_eq!(
@@ -442,7 +442,7 @@ async fn step4b_four_stage_order_preflight_csrf_and_feature_flags() {
         404
     );
     assert_eq!(
-        h.get_auth("/api/node/sync/magpie", &format!("Bearer {pkn}"))
+        h.get_auth("/api/node/sync/providers", &format!("Bearer {pkn}"))
             .await
             .status,
         404

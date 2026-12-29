@@ -166,7 +166,6 @@ export interface MagpieNodeSyncView {
 	nodeId: string;
 	name: string;
 	online: boolean;
-	overrideBaseUrl: string | null;
 	syncedRevision: number | null;
 	syncedAt: number | null;
 	modelCount: number | null;
@@ -187,7 +186,6 @@ export interface MagpieSettingsResponse {
 	baseUrl: string | null;
 	hasApiKey: boolean;
 	keyHint: string | null;
-	nodeOverrides: Record<string, { baseUrl: string }>;
 	updatedAt: number | null;
 	nodes: MagpieNodeSyncView[];
 }
@@ -196,7 +194,6 @@ export interface PutMagpieSettingsRequest {
 	baseUrl?: string;
 	apiKey?: string;
 	clearApiKey?: boolean;
-	nodeOverrides?: Record<string, { baseUrl: string | null }>;
 }
 
 /** What a deletion removed, or would remove. */

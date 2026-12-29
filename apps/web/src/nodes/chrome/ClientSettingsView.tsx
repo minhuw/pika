@@ -91,7 +91,6 @@ interface SearchEntry {
 	sessionsOnly?: boolean;
 	cloudOnly?: boolean;
 	expandDirectProviders?: boolean;
-	expandMagpieOverrides?: boolean;
 }
 
 const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
@@ -102,7 +101,7 @@ const SETTINGS_SEARCH_INDEX: readonly SearchEntry[] = [
 	{ id: "default-model", section: "models", title: "Default model & favorites", description: "Preselected model and starred quick-picks for new threads", keywords: "model default favorites star claude gemini gpt" },
 	{ id: "thinking", section: "models", title: "Thinking effort", description: "Default reasoning effort (Off through Max)", keywords: "reasoning thinking effort xhigh max" },
 	{ id: "tier", section: "models", title: "Service tier", description: "Speed vs. cost tier for providers", keywords: "service tier fast standard flex priority" },
-	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Unified gateway URL, API key for nodes and Cloud Conversations, and per-node overrides", keywords: "magpie cloud gateway api key vault sync override url conversations", expandMagpieOverrides: true },
+	{ id: "magpie", section: "models", title: "Magpie Gateway", description: "Unified gateway URL and API key for nodes and Cloud Conversations", keywords: "magpie cloud gateway api key vault sync url conversations" },
 	{ id: "magpie-quota", section: "models", title: "Magpie Subscription Quota", description: "Live remaining provider and subscription quota windows and reset times", keywords: "magpie quota subscription limit remaining reset usage allowance" },
 	{ id: "cloud-providers", section: "models", cloudOnly: true, title: "Direct Cloud Providers", description: "Origin-bound direct HTTPS providers stored in vault:cloud_providers", keywords: "cloud providers direct anthropic openai google https" },
 	{ id: "cloud-mcp", section: "models", cloudOnly: true, title: "Remote Cloud MCP Servers", description: "Allowlisted remote HTTPS Streamable HTTP MCP servers for Cloud Conversations", keywords: "cloud mcp remote servers streamable http tools" },
@@ -1113,7 +1112,6 @@ export function ClientSettingsView({
 	const [searchQuery, setSearchQuery] = useState("");
 	const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 	const [internalNodeId, setInternalNodeId] = useState<string | null>(null);
-	const [magpieOverridesOpen, setMagpieOverridesOpen] = useState(false);
 	const [magpieQuotaRefreshTick, setMagpieQuotaRefreshTick] = useState(0);
 	const [directProvidersOpen, setDirectProvidersOpen] = useState(Boolean(initialDirectProvidersNodeId));
 	const [toast, setToast] = useState<string | null>(null);
@@ -1201,7 +1199,6 @@ export function ClientSettingsView({
 
 	const jumpToSearchResult = (entry: SearchEntry) => {
 		if (entry.expandDirectProviders) setDirectProvidersOpen(true);
-		if (entry.expandMagpieOverrides) setMagpieOverridesOpen(true);
 		setActiveNodeId(null);
 		onSelectSection(entry.section);
 		setSearchQuery("");
@@ -1423,7 +1420,6 @@ export function ClientSettingsView({
 												setMagpieQuotaRefreshTick((n) => n + 1);
 											}}
 											onFeedback={showFeedback}
-											defaultOverridesOpen={magpieOverridesOpen}
 											cloudEnabled={cloudEnabled}
 										/>
 										<MagpieQuotaSection workspace={workspace} refreshSignal={magpieQuotaRefreshTick} />
@@ -1441,10 +1437,6 @@ export function ClientSettingsView({
 											workspace={workspace}
 											selectedNodeId={activeNodeId}
 											onSelectNodeId={setActiveNodeId}
-											onEditMagpieOverrides={() => {
-												setMagpieOverridesOpen(true);
-												selectSection("models");
-											}}
 											onFeedback={showFeedback}
 										/>
 									</div>

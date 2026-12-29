@@ -26,10 +26,10 @@ mod common;
 use common::{WorkerHarness, body_str, json_body};
 use pika_backend::auth::AuthMode;
 use pika_backend::split_rpc::{
-    CloudConvActivateRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
-    do_cloud_conv_activate, do_cloud_conv_create,
+    CloudConvActivateRpcReq, CloudConvConfigRpcReq, CloudConvCreateRpcReq, CloudConvCreateRpcResp,
+    do_cloud_conv_activate, do_cloud_conv_config, do_cloud_conv_create,
 };
-use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
+use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_backend::ws_hub::{
     CAP_CLOUD_AGENT_V1, CloudAgentControllerRef, CloudAgentDispatchReq, CloudAuthorityContext,
     canonical_json_string, commit_late_or_pending_cloud_agent_res_tx,
@@ -55,14 +55,16 @@ fn setup_harness() -> WorkerHarness {
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
     h.worker_cfg.cloud_conv_enabled = true;
     h.worker_cfg.cloud_conv_accept_new = true;
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         "default",
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("mp_test_secret_key_123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();
@@ -223,7 +225,7 @@ async fn prepare_cloud_agent_dispatch_covers_all_seven_ops_bounds_and_turn_bindi
     assert_eq!(welcome["capabilities"], json!([CAP_CLOUD_AGENT_V1]));
     assert_eq!(welcome["pairingGen"], json!(4));
     assert_eq!(welcome["tenantId"], json!("default"));
-    assert_eq!(welcome["snapshotRev"], json!(0));
+    assert_eq!(welcome["snapshotRev"], json!(1));
     assert!(welcome["botMinEpochs"].is_object());
 
     let bot_id = create_bot(&mut h, "Proposer Bot", "proposer", vec!["proj_alpha"]).await;
@@ -1767,4 +1769,212 @@ async fn cloud_agent_event_fallback_via_admission_id_and_op_id_promotes_binding_
             .unwrap(),
         CloudAgentWakePrep::Ready { conv_id: ref cid, .. } if cid == &conv_id
     ));
+}
+
+#[tokio::test]
+async fn agent_spawn_inherits_conversation_model_and_snapshot_rev_before_payload_digest() {
+    // 1. Fresh harness with empty `vault:providers` advertises explicit `welcome.snapshotRev == 0`.
+    let mut empty_h = WorkerHarness::rfc008();
+    let (_n0, tok0) = empty_h.create_node("node-empty", true, None).await;
+    let (_cid0, welcome0) = connect_v1_node(&mut empty_h, &tok0, 1).await;
+    assert_eq!(welcome0["snapshotRev"], json!(0));
+
+    // 2. Configured harness (`vault:providers.revision == 1`) propagates `snapshotRev == 1` to
+    //    `welcome`, `do_cloud_conv_config`, and `prepare_cloud_agent_dispatch(agent.spawn)`.
+    let mut h = setup_harness();
+    let (v1_node_id, v1_tok) = h.create_node("node-v1", true, None).await;
+    let (_v1_cid, welcome) = connect_v1_node(&mut h, &v1_tok, 2).await;
+    assert_eq!(welcome["snapshotRev"], json!(1));
+
+    let bot_id = create_bot(&mut h, "Model Bot", "proposer", vec!["proj_m"]).await;
+    let conv_id = create_and_activate_conv(
+        &h,
+        CloudConvCreateRpcReq {
+            uid: "default".to_owned(),
+            provider: Some("magpie".to_owned()),
+            model: Some("anthropic/claude-sonnet-4-5".to_owned()),
+            project_id: Some("proj_m".to_owned()),
+            owner_kind: Some(CloudOwnerKind::BotPersistent),
+            bot_id: Some(bot_id.clone()),
+            trust_class: Some(CloudTrustClass::OwnerTrusted),
+            logical_key: Some(format!("direct:{bot_id}:proj_m")),
+            ..Default::default()
+        },
+    );
+
+    // `do_cloud_conv_config` emits `snapshotRev: 1`.
+    let cfg_val = do_cloud_conv_config(
+        &h.meta,
+        &h.worker_cfg,
+        None,
+        &CloudConvConfigRpcReq {
+            uid: "default".to_owned(),
+            conversation_id: conv_id.clone(),
+            trigger_kind: None,
+            target_doc_id: None,
+            target_room: None,
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(cfg_val["snapshotRev"], json!(1));
+    assert_eq!(cfg_val["provider"], json!("magpie"));
+    assert_eq!(cfg_val["model"], json!("anthropic/claude-sonnet-4-5"));
+
+    // 3. `agent.spawn` omitting `(provider, model, snapshotRev)` inherits all three BEFORE digest!
+    let inherited_req = parse_cloud_agent_dispatch_request_from_conv_body(
+        &conv_id,
+        &json!({
+            "op": "agent.spawn",
+            "runEpoch": 1,
+            "taskId": "task_inherit",
+            "expiresAt": h.clock.now_ms() + 60_000,
+            "conversationId": conv_id,
+            "botId": bot_id,
+            "botEpoch": 1,
+            "admissionId": "adm_inherit_1",
+            "triggerKind": "owner_chat",
+            "params": {
+                "nodeId": v1_node_id,
+                "prompt": "Fix lint warning",
+                "allocationId": "alloc_m1",
+                "worktreePath": "/work/wt-m1",
+            }
+        }),
+    )
+    .unwrap();
+    let prep =
+        prepare_cloud_agent_dispatch(&h.meta, &h.ws, &h.clock, &h.id_gen, &inherited_req).unwrap();
+    let frame: Value = serde_json::from_str(&prep.frame_json).unwrap();
+    assert_eq!(frame["params"]["provider"], "magpie");
+    assert_eq!(frame["params"]["model"], "anthropic/claude-sonnet-4-5");
+    assert_eq!(frame["params"]["snapshotRev"], 1);
+    // Digest covers the inherited `(provider, model, snapshotRev)`!
+    assert_eq!(
+        prep.payload_digest,
+        compute_cloud_payload_digest(
+            "default",
+            2,
+            &frame["authority"],
+            &frame["params"],
+            1,
+            "task_inherit",
+            frame["authority"]["expiresAt"].as_i64().unwrap(),
+        )
+    );
+
+    // 4. `agent.spawn` with explicit `model` only defaults `provider` from conversation + snapshotRev.
+    let model_only_req = parse_cloud_agent_dispatch_request_from_conv_body(
+        &conv_id,
+        &json!({
+            "op": "agent.spawn",
+            "runEpoch": 2,
+            "taskId": "task_model_only",
+            "expiresAt": h.clock.now_ms() + 60_000,
+            "conversationId": conv_id,
+            "botId": bot_id,
+            "botEpoch": 1,
+            "admissionId": "adm_inherit_2",
+            "triggerKind": "owner_chat",
+            "params": {
+                "nodeId": v1_node_id,
+                "prompt": "Run tests",
+                "model": "openai/gpt-5.2",
+                "allocationId": "alloc_m2",
+                "worktreePath": "/work/wt-m2",
+            }
+        }),
+    )
+    .unwrap();
+    let prep2 =
+        prepare_cloud_agent_dispatch(&h.meta, &h.ws, &h.clock, &h.id_gen, &model_only_req).unwrap();
+    let frame2: Value = serde_json::from_str(&prep2.frame_json).unwrap();
+    assert_eq!(frame2["params"]["provider"], "magpie");
+    assert_eq!(frame2["params"]["model"], "openai/gpt-5.2");
+    assert_eq!(frame2["params"]["snapshotRev"], 1);
+
+    // 5. `agent.spawn` with `provider` without `model` or non-portable `model` fails closed with 400!
+    let provider_only_req = parse_cloud_agent_dispatch_request_from_conv_body(
+        &conv_id,
+        &json!({
+            "op": "agent.spawn",
+            "runEpoch": 3,
+            "taskId": "task_bad_1",
+            "expiresAt": h.clock.now_ms() + 60_000,
+            "conversationId": conv_id,
+            "botId": bot_id,
+            "botEpoch": 1,
+            "triggerKind": "owner_chat",
+            "params": {
+                "nodeId": v1_node_id,
+                "prompt": "Invalid",
+                "provider": "openai",
+                "allocationId": "alloc_m3",
+                "worktreePath": "/work/wt-m3",
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        prepare_cloud_agent_dispatch(&h.meta, &h.ws, &h.clock, &h.id_gen, &provider_only_req)
+            .unwrap_err()
+            .status,
+        400
+    );
+
+    let bad_model_req = parse_cloud_agent_dispatch_request_from_conv_body(
+        &conv_id,
+        &json!({
+            "op": "agent.spawn",
+            "runEpoch": 4,
+            "taskId": "task_bad_2",
+            "expiresAt": h.clock.now_ms() + 60_000,
+            "conversationId": conv_id,
+            "botId": bot_id,
+            "botEpoch": 1,
+            "triggerKind": "owner_chat",
+            "params": {
+                "nodeId": v1_node_id,
+                "prompt": "Invalid",
+                "provider": "magpie",
+                "model": "bad/../model",
+                "allocationId": "alloc_m4",
+                "worktreePath": "/work/wt-m4",
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        prepare_cloud_agent_dispatch(&h.meta, &h.ws, &h.clock, &h.id_gen, &bad_model_req)
+            .unwrap_err()
+            .status,
+        400
+    );
+
+    // 6. Upstream model normalizers filter out non-portable model IDs.
+    let magpie_norm = pika_backend::split_rpc::normalize_magpie_models_list(&json!({
+        "data": [
+            { "id": "anthropic/claude-sonnet-4-5" },
+            { "id": "bad model with space" },
+            { "id": "foo/../bar" },
+            { "id": "@cf/meta/llama-3.1+instruct" }
+        ]
+    }));
+    assert_eq!(magpie_norm.len(), 2);
+    assert_eq!(magpie_norm[0]["id"], "anthropic/claude-sonnet-4-5");
+    assert_eq!(magpie_norm[1]["id"], "@cf/meta/llama-3.1+instruct");
+
+    let direct_norm = pika_backend::split_rpc::normalize_direct_provider_models_list(
+        &json!({
+            "data": [
+                { "id": "gpt-5.2" },
+                { "id": "../escape" },
+                { "id": "bad\nline" }
+            ]
+        }),
+        "openai",
+        "openai-completions",
+    );
+    assert_eq!(direct_norm.len(), 1);
+    assert_eq!(direct_norm[0]["id"], "gpt-5.2");
 }

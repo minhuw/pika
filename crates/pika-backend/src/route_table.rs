@@ -71,8 +71,8 @@ pub enum RouteId {
     NodeJoin,
     NodeIngestStageLine,
     NodeIngestBatch,
-    NodeSyncMagpie,
-    NodeSyncMagpieAck,
+    NodeSyncProviders,
+    NodeSyncProvidersAck,
     NodeSyncBots,
     NodeSyncBotDeliveryAck,
     NodeSyncBotMemory,
@@ -172,7 +172,7 @@ pub enum RouteId {
     OwnerExtensionUsage,
     OwnerVisitorOrigins,
     OwnerSettingsMagpie,
-    OwnerSettingsMagpieCloud,
+    OwnerSettingsProviders,
     OwnerSettingsCloudProviders,
     OwnerSettingsCloudMcp,
     OwnerSettingsPublishing,
@@ -298,8 +298,8 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/node/join", RouteId::NodeJoin),
         ("/api/node/ingest/stage-line", RouteId::NodeIngestStageLine),
         ("/api/node/ingest/batch", RouteId::NodeIngestBatch),
-        ("/api/node/sync/magpie", RouteId::NodeSyncMagpie),
-        ("/api/node/sync/magpie/ack", RouteId::NodeSyncMagpieAck),
+        ("/api/node/sync/providers", RouteId::NodeSyncProviders),
+        ("/api/node/sync/providers/ack", RouteId::NodeSyncProvidersAck),
         ("/api/node/sync/bots", RouteId::NodeSyncBots),
         (
             "/api/node/sync/bots/deliveries/:deliveryId/ack",
@@ -484,10 +484,7 @@ fn build_router() -> matchit::Router<RouteId> {
         ("/api/v1/extension-usage", RouteId::OwnerExtensionUsage),
         ("/api/v1/visitor-origins", RouteId::OwnerVisitorOrigins),
         ("/api/v1/settings/magpie", RouteId::OwnerSettingsMagpie),
-        (
-            "/api/v1/settings/magpie-cloud",
-            RouteId::OwnerSettingsMagpieCloud,
-        ),
+        ("/api/v1/settings/providers", RouteId::OwnerSettingsProviders),
         (
             "/api/v1/settings/cloud-providers",
             RouteId::OwnerSettingsCloudProviders,
@@ -703,7 +700,7 @@ impl RouteId {
             | Self::InternalCloudConvIngestBatch
             | Self::NodeJoin
             | Self::NodeIngestBatch
-            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncProvidersAck
             | Self::NodeSyncBotDeliveryAck
             | Self::NodeSyncBotMemory
             | Self::NodeSyncBotRuns
@@ -757,7 +754,7 @@ impl RouteId {
             Self::Health
             | Self::InternalCloudConvConfig
             | Self::NodeWs
-            | Self::NodeSyncMagpie
+            | Self::NodeSyncProviders
             | Self::NodeSyncBots
             | Self::AgentSessions
             | Self::AgentSession
@@ -867,7 +864,7 @@ impl RouteId {
             }
             Self::OwnerCloudConversation => "GET, HEAD, PATCH, DELETE",
             Self::OwnerSettingsMagpie
-            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsProviders
             | Self::OwnerSettingsCloudProviders
             | Self::OwnerSettingsCloudMcp => "GET, PUT, DELETE",
         }
@@ -889,8 +886,7 @@ impl RouteId {
     pub const fn is_cloud_owner_route(self) -> bool {
         matches!(
             self,
-            Self::OwnerSettingsMagpieCloud
-                | Self::OwnerSettingsCloudProviders
+            Self::OwnerSettingsCloudProviders
                 | Self::OwnerSettingsCloudMcp
                 | Self::OwnerCloudModels
                 | Self::OwnerCloudQuota
@@ -986,7 +982,7 @@ impl RouteId {
             | Self::OwnerExtensionUsage
             | Self::OwnerVisitorOrigins
             | Self::OwnerSettingsMagpie
-            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsProviders
             | Self::OwnerSettingsCloudProviders
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerSettingsPublishing
@@ -1064,8 +1060,8 @@ impl RouteId {
             | Self::NodeJoin
             | Self::NodeIngestStageLine
             | Self::NodeIngestBatch
-            | Self::NodeSyncMagpie
-            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncProviders
+            | Self::NodeSyncProvidersAck
             | Self::NodeSyncBots
             | Self::NodeSyncBotDeliveryAck
             | Self::NodeSyncBotMemory
@@ -1133,8 +1129,8 @@ impl RouteId {
             | Self::InternalCloudConvIngestStageLine
             | Self::InternalCloudConvIngestBatch
             | Self::InternalCloudConvMemory
-            | Self::NodeSyncMagpie
-            | Self::NodeSyncMagpieAck
+            | Self::NodeSyncProviders
+            | Self::NodeSyncProvidersAck
             | Self::NodeSyncBots
             | Self::NodeSyncBotDeliveryAck
             | Self::NodeSyncBotMemory
@@ -1184,7 +1180,7 @@ impl RouteId {
             | Self::PublicSearch
             | Self::AuthClientAuthorize
             | Self::AuthClientsToken
-            | Self::OwnerSettingsMagpieCloud
+            | Self::OwnerSettingsProviders
             | Self::OwnerSettingsCloudProviders
             | Self::OwnerSettingsCloudMcp
             | Self::OwnerCloudModels
@@ -1338,8 +1334,8 @@ impl RouteId {
         matches!(
             self,
             Self::NodeJoin
-                | Self::NodeSyncMagpie
-                | Self::NodeSyncMagpieAck
+                | Self::NodeSyncProviders
+                | Self::NodeSyncProvidersAck
                 | Self::NodeSyncBots
                 | Self::NodeSyncBotDeliveryAck
                 | Self::NodeSyncBotMemory
@@ -1449,7 +1445,7 @@ impl RouteId {
         } else if (self.is_api_v1() && matches!(method, "POST" | "PATCH"))
             || (matches!(
                 self,
-                Self::OwnerSettingsMagpieCloud
+                Self::OwnerSettingsProviders
                     | Self::OwnerSettingsCloudProviders
                     | Self::OwnerSettingsCloudMcp
             ) && method == "PUT")
@@ -1728,6 +1724,36 @@ mod tests {
         ));
         assert_eq!(match_route("/api/v1/nodes//cloud-control"), RouteMatch::NotFound);
         assert_eq!(match_route("/api/v1/nodes/n1/agents//assign"), RouteMatch::NotFound);
+
+        // RFC-016 §6.1 unified providers settings & node snapshot sync routes
+        assert!(matches!(
+            match_route("/api/v1/settings/providers"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::OwnerSettingsProviders
+                    && m.id.allow_header() == "GET, PUT, DELETE"
+                    && !m.id.is_cloud_owner_route()
+                    && m.id.is_no_store_error()
+        ));
+        assert!(matches!(
+            match_route("/api/node/sync/providers"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::NodeSyncProviders
+                    && m.id.allow_header() == "GET"
+                    && m.id.is_nodes_gated()
+                    && m.id.is_no_store_error()
+        ));
+        assert!(matches!(
+            match_route("/api/node/sync/providers/ack"),
+            RouteMatch::Matched(m)
+                if m.id == RouteId::NodeSyncProvidersAck
+                    && m.id.allow_header() == "POST"
+                    && m.id.is_nodes_gated()
+                    && m.id.is_no_store_error()
+        ));
+        // Retired legacy routes MUST return 404 NotFound
+        assert_eq!(match_route("/api/v1/settings/magpie-cloud"), RouteMatch::NotFound);
+        assert_eq!(match_route("/api/node/sync/magpie"), RouteMatch::NotFound);
+        assert_eq!(match_route("/api/node/sync/magpie/ack"), RouteMatch::NotFound);
 
         // SPA paths fall back to UI
         assert_eq!(match_route("/"), RouteMatch::UiFallback);

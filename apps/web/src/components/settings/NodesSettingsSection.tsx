@@ -30,7 +30,6 @@ import { NodeSandboxSettingsPanel } from "./NodeSandboxSettingsPanel";
 import { NodeUpgradeControl } from "./NodeUpgradeControl";
 import type { SettingsWorkspaceContext } from "./SettingsSections";
 import { Icon } from "../icons";
-import { MAGPIE_SETTINGS_KEY } from "../MagpieSettingsSection";
 import { Callout, cx, EmptyState, ErrorState, Pill, SkeletonLines, Switch } from "../ui";
 import { Button } from "../ui-shadcn/button";
 import { Input } from "../ui-shadcn/input";
@@ -75,7 +74,6 @@ export interface NodesSettingsSectionProps {
 	workspace?: SettingsWorkspaceContext;
 	selectedNodeId?: string | null;
 	onSelectNodeId?: (nodeId: string | null) => void;
-	onEditMagpieOverrides?: () => void;
 	onFeedback?: (message: string) => void;
 	lingerStatus?: string;
 	adminIdentity?: { spki: string; spkiBytes: Uint8Array; fingerprint: string };
@@ -85,7 +83,6 @@ export function NodesSettingsSection({
 	workspace,
 	selectedNodeId: controlledNodeId,
 	onSelectNodeId,
-	onEditMagpieOverrides,
 	onFeedback,
 	lingerStatus: lingerProp,
 	adminIdentity: identityProp,
@@ -142,10 +139,6 @@ export function NodesSettingsSection({
 		},
 		retry: false,
 	});
-
-	const magpieCache = queryClient.getQueryData<{ baseUrl?: string | null; nodeOverrides?: Record<string, { baseUrl?: string | null }> }>(
-		MAGPIE_SETTINGS_KEY,
-	);
 
 	useEffect(() => {
 		const localNode = desktopBridge?.localNode;
@@ -331,8 +324,6 @@ export function NodesSettingsSection({
 		const channelLabel = formatChannelLabel(activeLive?.link.kind, activeNode.online, "Connected");
 		const documentsChecked = savingDocuments[activeNode.id] ?? activeNode.documentAccess === true;
 		const readChecked = savingAccess[activeNode.id] ?? activeNode.readAccess === true;
-		const magpieOverride = magpieCache?.nodeOverrides?.[activeNode.id]?.baseUrl;
-		const magpieDisplay = magpieOverride ? magpieOverride : magpieCache?.baseUrl ? `Inherits ${magpieCache.baseUrl}` : "Inherits fleet gateway";
 		const nodeFingerprint = activeLive?.link.kind === "ready" ? activeLive.link.nodeFingerprint : undefined;
 		const lastSeen = formatLastSeen(activeNode.lastSeenAt);
 
@@ -485,18 +476,6 @@ export function NodesSettingsSection({
 									}
 								/>
 							)}
-							<SettingRow
-								title="Magpie Gateway URL"
-								description={<span className="block truncate font-mono text-meta text-muted">{magpieDisplay}</span>}
-								right={
-									onEditMagpieOverrides && (
-										<Button type="button" variant="outline" onClick={onEditMagpieOverrides} data-node-jump-magpie="">
-											<span>Models</span>
-											<Icon name="arrowRight" size={14} />
-										</Button>
-									)
-								}
-							/>
 						</div>
 					</div>
 

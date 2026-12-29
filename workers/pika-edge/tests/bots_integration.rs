@@ -17,7 +17,7 @@ use pika_backend::split_rpc::{
     CloudConvPauseCutoffAckRpcReq, do_cloud_conv_activate, do_cloud_conv_create,
     do_cloud_conv_pause_cutoff_ack,
 };
-use pika_backend::vault::{PutMagpieCloudSettingsRequest, put_magpie_cloud_settings};
+use pika_backend::vault::{PutMagpieSettingsRequest, put_magpie_settings};
 use pika_core::catalog::{CloudOwnerKind, CloudTrustClass};
 use pika_core::util::hmac_sha256;
 use serde_json::{Value, json};
@@ -60,14 +60,16 @@ fn configure_cloud_for_bot_conv(h: &mut WorkerHarness) {
     h.worker_cfg.vault_key = Some(TEST_VAULT_KEY.to_owned());
     h.worker_cfg.cloud_conv_enabled = true;
     h.worker_cfg.cloud_conv_accept_new = true;
-    put_magpie_cloud_settings(
+    put_magpie_settings(
         &h.meta,
         &h.clock,
+        &h.ws,
         &h.worker_cfg,
         "default",
-        PutMagpieCloudSettingsRequest {
+        PutMagpieSettingsRequest {
             base_url: Some("https://magpie.example.com".to_owned()),
             api_key: Some("mp_test_secret_key_123456".to_owned()),
+            clear_api_key: false,
         },
     )
     .unwrap();

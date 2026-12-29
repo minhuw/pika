@@ -198,8 +198,8 @@ pub fn preflight_http_request<M: Meta>(
                 Err(e) => return PreflightOutcome::ShortCircuit(map_auth_err(e)),
             }
         }
-        RouteId::NodeSyncMagpie
-        | RouteId::NodeSyncMagpieAck
+        RouteId::NodeSyncProviders
+        | RouteId::NodeSyncProvidersAck
         | RouteId::NodeSyncBots
         | RouteId::NodeSyncBotDeliveryAck
         | RouteId::NodeSyncBotMemory
@@ -825,11 +825,14 @@ where
             let resp = ingest::handle_ingest_route(env, node, req, &mut effects).await;
             (resp, effects)
         }
-        RouteId::NodeSyncMagpie | RouteId::NodeSyncMagpieAck => {
+        RouteId::NodeSyncProviders | RouteId::NodeSyncProvidersAck => {
             let PreflightAuth::Node(ref node) = passed.auth else {
                 return (HttpResponse::err(401, "unauthorized").with_no_store(), effects);
             };
-            (admin::handle_node_magpie_sync_route(env, node, req), effects)
+            (
+                admin::handle_node_providers_sync_route(env, node, req),
+                effects,
+            )
         }
         RouteId::NodeSyncBots
         | RouteId::NodeSyncBotDeliveryAck
@@ -925,8 +928,8 @@ where
         }
         RouteId::OwnerLogin => (auth_routes::handle_login_route(env, req), effects),
         RouteId::OwnerLogout => (auth_routes::handle_logout_route(env, req), effects),
-        RouteId::OwnerSettingsMagpieCloud => {
-            (cloud::handle_settings_magpie_cloud_route(env, req), effects)
+        RouteId::OwnerSettingsProviders => {
+            (admin::handle_settings_providers_route(env, req), effects)
         }
         RouteId::OwnerSettingsCloudProviders => (
             cloud::handle_settings_cloud_providers_route(env, req),
