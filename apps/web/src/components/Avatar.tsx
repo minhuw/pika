@@ -1,7 +1,7 @@
 /** The mark of a person or an agent, and the time beside it: the same in documents and in a docked conversation. */
 import { UserRound } from "lucide-react";
 import { formatDateTime } from "../lib/format";
-import { uiIcon } from "./icons";
+import { UI_ICON_STROKE, uiIcon } from "./icons";
 import { cn } from "./ui";
 
 // The agent spark, drawn at half ink weight: the same four-point path as Lucide's `Sparkle` in its 24-unit canvas, set
@@ -13,7 +13,14 @@ const AGENT_SPARK_PATH =
 
 function AgentSpark() {
 	return (
-		<svg {...uiIcon(14)} viewBox={AGENT_SPARK_VIEWBOX} data-agent-spark="">
+		<svg
+			width={14}
+			height={14}
+			strokeWidth={UI_ICON_STROKE}
+			aria-hidden="true"
+			viewBox={AGENT_SPARK_VIEWBOX}
+			data-agent-spark=""
+		>
 			<path d={AGENT_SPARK_PATH} />
 		</svg>
 	);
