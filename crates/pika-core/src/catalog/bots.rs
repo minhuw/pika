@@ -2599,6 +2599,9 @@ pub const ATTENTION_CLOSED_MAX_ROWS: usize = 2_000;
 /// Retention window for `attention_closed` tombstones (`30` days).
 pub const ATTENTION_CLOSED_RETENTION_MS: i64 = 30 * 86_400_000;
 
+/// Per-tick batch cap for `prune_attention_closed_tx` (both count-cap and age-expiry passes).
+pub const ATTENTION_CLOSED_PRUNE_BATCH_LIMIT: usize = 200;
+
 pub fn is_valid_attention_kind(kind: &str) -> bool {
     ATTENTION_ITEM_KINDS.contains(&kind)
 }
@@ -2921,8 +2924,10 @@ pub fn prune_attention_closed_tx(
 ) -> Result<usize> {
     let mut removed = 0usize;
     let keep = max_rows.max(1);
+    let batch_limit = ATTENTION_CLOSED_PRUNE_BATCH_LIMIT as i64;
     let cutoff_seq: Option<i64> = tx.query_scalar(
         "SELECT attention_seq FROM attention_closed \
+         WHERE attention_seq > 0 \
          ORDER BY attention_seq DESC, item_id DESC \
          LIMIT 1 OFFSET ?1",
         sql_params!(keep as i64),
@@ -2932,8 +2937,8 @@ pub fn prune_attention_closed_tx(
             "SELECT item_id FROM attention_closed \
              WHERE attention_seq <= ?1 \
              ORDER BY attention_seq ASC, item_id ASC \
-             LIMIT 200",
-            sql_params!(seq_cut),
+             LIMIT ?2",
+            sql_params!(seq_cut, batch_limit),
         )?;
         if !excess_ids.is_empty() {
             removed += super::delete_in_chunks(
@@ -2950,8 +2955,8 @@ pub fn prune_attention_closed_tx(
             "SELECT item_id, closed_at FROM attention_closed \
              WHERE attention_seq > 0 \
              ORDER BY attention_seq ASC, item_id ASC \
-             LIMIT 200",
-            &[],
+             LIMIT ?1",
+            sql_params!(batch_limit),
         )?
         .into_iter()
         .map(|row| Ok((row.get_str(0)?.to_owned(), row.get_i64(1)?)))
@@ -2969,6 +2974,37 @@ pub fn prune_attention_closed_tx(
         )?;
     }
     Ok(removed)
+}
+
+/// Returns the timestamp (`oldest_closed_at + retention_ms + 1`) at which the oldest
+/// `attention_closed` tombstone becomes eligible for age-based pruning by
+/// [`prune_attention_closed_tx`], or `None` when `attention_closed` is empty.
+///
+/// The `+ 1` matches `prune_attention_closed_tx`'s strict `*closed_at < cutoff_ts` boundary.
+pub fn next_attention_closed_prune_ms(r: &dyn MetaRead, retention_ms: i64) -> Result<Option<i64>> {
+    let oldest_closed_at: Option<i64> = r.query_scalar(
+        "SELECT closed_at FROM attention_closed \
+         WHERE attention_seq > 0 \
+         ORDER BY attention_seq ASC, item_id ASC \
+         LIMIT 1",
+        &[],
+    )?;
+    Ok(oldest_closed_at.map(|ts| ts.saturating_add(retention_ms.max(0)).saturating_add(1)))
+}
+
+/// Whether `attention_closed` holds more than `max_rows` tombstones that
+/// [`prune_attention_closed_tx`] would reap by count cap. Cron reconcile
+/// arms an alarm on this even when no age-expiry deadline is near.
+pub fn is_attention_closed_over_cap(r: &dyn MetaRead, max_rows: usize) -> Result<bool> {
+    let keep = max_rows.max(1) as i64;
+    Ok(r.query_scalar::<i64>(
+        "SELECT attention_seq FROM attention_closed \
+         WHERE attention_seq > 0 \
+         ORDER BY attention_seq DESC, item_id DESC \
+         LIMIT 1 OFFSET ?1",
+        sql_params!(keep),
+    )?
+    .is_some())
 }
 
 /// Monotone upsert of a Needs-you `attention_items` projection (`ApprovalToolPark.tla`

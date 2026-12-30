@@ -5019,14 +5019,27 @@ pub fn do_reconcile_alarm_inspect<M: Meta>(
         let gc_deadlines = catalog::inspect_cloud_gc_deadlines(&rt, now_ms)?;
         let pending_agent_wakes = !catalog::list_pending_cloud_agent_wakes(&rt, 1)?.is_empty();
         let tenant_cloud_empty = catalog::is_tenant_cloud_empty(&rt)?;
+        // `attention_closed` tombstone pruning work (P1-3): age-expiry due,
+        // over-cap due, or a future age-expiry deadline. Cron must see all
+        // three or an idle DO holding only tombstones never arms an alarm.
+        let attention_next = catalog::next_attention_closed_prune_ms(
+            &rt,
+            catalog::ATTENTION_CLOSED_RETENTION_MS,
+        )?;
+        let attention_due = attention_next.is_some_and(|t| t <= now_ms)
+            || catalog::is_attention_closed_over_cap(&rt, catalog::ATTENTION_CLOSED_MAX_ROWS)?;
         let next_alarm_ms =
-            if maint_deadlines.has_due || gc_deadlines.has_due || pending_agent_wakes {
+            if maint_deadlines.has_due || gc_deadlines.has_due || pending_agent_wakes || attention_due {
                 Some(now_ms.saturating_add(1_000))
             } else {
-                [maint_deadlines.next_future_ms, gc_deadlines.next_future_ms]
-                    .into_iter()
-                    .flatten()
-                    .min()
+                [
+                    maint_deadlines.next_future_ms,
+                    gc_deadlines.next_future_ms,
+                    attention_next.filter(|&t| t > now_ms),
+                ]
+                .into_iter()
+                .flatten()
+                .min()
             };
         Ok(ReconcileAlarmResp {
             alarm_armed: next_alarm_ms.is_some(),
@@ -5860,6 +5873,12 @@ pub struct CloudConvApprovalProjectionRpcResp {
     pub outcome: String,
     pub attention_seq: i64,
     pub proj_rev: i64,
+    /// Earliest `attention_closed` prune deadline after a terminal write
+    /// (`oldest_closed_at + retention + 1`), or `None` when the tombstone
+    /// table is empty / the write was non-terminal. The DO layer arms its
+    /// maintenance alarm at this instant so an idle `PikaDO` still prunes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_attention_prune_ms: Option<i64>,
 }
 
 /// Monotone `ConversationDO / DocumentDO -> PikaDO.attention_items` projection RPC
@@ -6030,12 +6049,35 @@ pub fn do_cloud_conv_approval_projection<M: Meta>(
         broadcast_attention_item(transport, &res.item);
     }
 
+    // Terminal projections record an `attention_closed` tombstone: surface
+    // the next prune deadline so the DO layer can arm the maintenance alarm
+    // even when the DO is otherwise idle (P1-3). Best-effort read — a failed
+    // lookup must not fail the projection itself.
+    let next_attention_prune_ms = if is_terminal
+        && matches!(
+            res.outcome,
+            AttentionUpsertOutcome::Inserted | AttentionUpsertOutcome::Updated
+        ) {
+        meta.read(|r| {
+            let rt = r.tagged(QueryTag::GcSweep);
+            catalog::next_attention_closed_prune_ms(
+                &rt,
+                catalog::ATTENTION_CLOSED_RETENTION_MS,
+            )
+        })
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
     CloudDoRpcResult::ok(CloudConvApprovalProjectionRpcResp {
         ok: true,
         item_id: res.item.item_id,
         outcome: res.outcome.as_str().to_owned(),
         attention_seq: res.attention_seq,
         proj_rev: res.item.proj_rev,
+        next_attention_prune_ms,
     })
 }
 

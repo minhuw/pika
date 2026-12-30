@@ -1597,4 +1597,56 @@ fn audit_19_v011_control_plane_query_plans() {
         &[attention_close],
         &["0.11.0 attention_items close for deleted conversation"],
     );
+
+    // 7. `attention_closed` maintenance pruning & next-expiry lookup strictly use
+    //    `idx_attention_closed_seq` (zero full scans or TEMP B-TREE, `RFC-017` Phase 2).
+    rec.read(|r| {
+        let next =
+            catalog::next_attention_closed_prune_ms(r, catalog::ATTENTION_CLOSED_RETENTION_MS)?;
+        assert!(next.is_some());
+        Ok(())
+    })
+    .unwrap();
+    rec.tx(|tx| {
+        // `max_rows = 1` with 2 tombstones exercises both the count-cap (`cutoff_seq` + `excess_ids`)
+        // and age-expiry (`old_rows`) queries in `prune_attention_closed_tx`.
+        let pruned = catalog::prune_attention_closed_tx(
+            tx,
+            NOW_MS + catalog::ATTENTION_CLOSED_RETENTION_MS + 1_000,
+            1,
+            catalog::ATTENTION_CLOSED_RETENTION_MS,
+        )?;
+        assert_eq!(pruned, 2);
+        Ok(())
+    })
+    .unwrap();
+    let attention_prune = case(
+        "0.11.0 attention_closed prune & next-deadline queries",
+        rec.take(),
+        &[
+            (
+                "SELECT closed_at FROM attention_closed WHERE attention_seq > 0 ORDER BY attention_seq ASC, item_id ASC LIMIT 1",
+                "SEARCH attention_closed USING INDEX idx_attention_closed_seq (attention_seq>?)",
+            ),
+            (
+                "SELECT attention_seq FROM attention_closed WHERE attention_seq > 0 ORDER BY attention_seq DESC, item_id DESC LIMIT 1 OFFSET ?1",
+                "SEARCH attention_closed USING COVERING INDEX idx_attention_closed_seq (attention_seq>?)",
+            ),
+            (
+                "SELECT item_id FROM attention_closed WHERE attention_seq <= ?1 ORDER BY attention_seq ASC, item_id ASC LIMIT ?2",
+                "SEARCH attention_closed USING COVERING INDEX idx_attention_closed_seq (attention_seq<?)",
+            ),
+            (
+                "SELECT item_id, closed_at FROM attention_closed WHERE attention_seq > 0 ORDER BY attention_seq ASC, item_id ASC LIMIT ?1",
+                "SEARCH attention_closed USING INDEX idx_attention_closed_seq (attention_seq>?)",
+            ),
+        ],
+        &[],
+    );
+    attention_prune.check(&h.meta);
+    assert_broken_without(
+        "idx_attention_closed_seq",
+        &[attention_prune],
+        &["0.11.0 attention_closed prune & next-deadline queries"],
+    );
 }

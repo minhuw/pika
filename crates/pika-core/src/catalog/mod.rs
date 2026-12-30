@@ -34,7 +34,8 @@ pub struct BoundedSweepResult {
 
 pub use agent_reads::{AgentRead, advance_agent_read, agent_reads_since};
 pub use bots::{
-    ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_RETENTION_MS, ATTENTION_ITEM_KINDS,
+    ATTENTION_CLOSED_MAX_ROWS, ATTENTION_CLOSED_PRUNE_BATCH_LIMIT, ATTENTION_CLOSED_RETENTION_MS,
+    ATTENTION_ITEM_KINDS,
     ATTENTION_ITEM_PRIORITIES, ATTENTION_ITEM_SOURCES, ATTENTION_ITEM_STATES, AttentionClosedRow,
     AttentionItemRow, AttentionListFilter, AttentionUpsertOutcome, AttentionUpsertResult,
     BOT_ROOM_RATE_WINDOW_MS, BotAutomationV2Row, BotBudgetCheck, BotBudgetLedgerRow,
@@ -75,7 +76,8 @@ pub use bots::{
     list_due_cloud_aborts, list_due_relay_cloud_deliveries, list_pending_bot_webhook_outbox,
     list_pending_cloud_agent_wakes, list_pending_dispatched_schedule_claims, list_project_bots,
     list_relay_cloud_deliveries_for_room, list_waits_for_conv, list_waking_waits,
-    mark_cloud_agent_wake_in_flight_tx, next_bot_automation_run_after,
+    is_attention_closed_over_cap, mark_cloud_agent_wake_in_flight_tx, next_attention_closed_prune_ms,
+    next_bot_automation_run_after,
     next_cloud_abort_retry_after, next_relay_cloud_delivery_retry_after,
     next_relay_cloud_delivery_retry_at, next_wait_deadline_ms,
     open_or_coalesce_incident_attention_tx, pause_bot_tx, prune_attention_closed_tx,

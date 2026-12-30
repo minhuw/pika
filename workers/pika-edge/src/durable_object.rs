@@ -2741,6 +2741,14 @@ mod wasm_do {
                         Some(&ws_transport),
                         &parsed,
                     );
+                    // Terminal projections write `attention_closed` tombstones:
+                    // arm the maintenance alarm at the next prune deadline so
+                    // an idle DO still reaps them (P1-3).
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.next_attention_prune_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/attention-projection" => {
@@ -2760,6 +2768,11 @@ mod wasm_do {
                         Some(&ws_transport),
                         &parsed,
                     );
+                    if let Some(data) = &resp.data
+                        && let Some(ts) = data.next_attention_prune_ms
+                    {
+                        self.schedule_alarm_at(ts).await?;
+                    }
                     json_response(200, &resp)
                 }
                 "/__internal/attention-lookup" => {

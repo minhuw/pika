@@ -16,6 +16,9 @@ use pika_backend::handlers::attention_routes::{
     AttentionResolveRequest, ack_attention, list_attention, resolve_attention_item,
 };
 use pika_backend::handlers::{HandlerContext, HttpRequest, handle_http_request_with_ctx};
+use pika_backend::maintenance::{
+    DAILY_RECONCILE_MS, LEFTOVER_RETRY_MS, plan_alarm_jobs, run_alarm_tick,
+};
 use pika_backend::memory::{
     MAX_MEMORY_BODY_BYTES, MAX_MEMORY_HOOK_CHARS, MAX_MEMORY_TITLE_CHARS,
     read_cloud_scoped_memory_bounded_tx,
@@ -44,7 +47,8 @@ use pika_core::mem_cap::IsolateRole;
 use pika_core::pricing::PriceTable;
 use pika_core::rusqlite_meta::RusqliteMeta;
 use pika_core::traits::{
-    Clock, IdGen, Meta, MetaReadExt, ZstdCodec, ZstdStreamDecoder, ZstdStreamEncoder,
+    Clock, IdGen, MaybeSend, Meta, MetaReadExt, MultipartUploadedPart, ObjResult, ObjectListPage,
+    Objects, ObjectsError, ZstdCodec, ZstdStreamDecoder, ZstdStreamEncoder,
 };
 use serde_json::{Value, json};
 
@@ -52,6 +56,9 @@ struct TestClock(AtomicU64);
 impl TestClock {
     fn new(ms: i64) -> Self {
         Self(AtomicU64::new(ms as u64))
+    }
+    fn set(&self, ms: i64) {
+        self.0.store(ms as u64, Ordering::SeqCst);
     }
     fn advance(&self, delta: i64) -> i64 {
         (self.0.fetch_add(delta as u64, Ordering::SeqCst) + delta as u64) as i64
@@ -1647,4 +1654,443 @@ async fn bot_memory_proposal_exact_cap_no_truncation_and_over_cap_rejected_400()
         .unwrap()
         .unwrap_or(0);
     assert_eq!(total_notes, 2, "only the two exact-cap approved proposals may exist in memory_notes");
+}
+
+struct EmptyObjects;
+
+impl Objects for EmptyObjects {
+    async fn head_size(&self, key: &str) -> ObjResult<u64> {
+        Err(ObjectsError::NotFound(key.to_owned()))
+    }
+    async fn put(&self, _key: &str, _data: Vec<u8>) -> ObjResult<()> {
+        Ok(())
+    }
+    async fn create_multipart(&self, _key: &str) -> ObjResult<String> {
+        Ok("upload_noop".to_owned())
+    }
+    async fn upload_multipart_part(
+        &self,
+        _key: &str,
+        _upload_id: &str,
+        part_number: u16,
+        data: &[u8],
+    ) -> ObjResult<MultipartUploadedPart> {
+        Ok(MultipartUploadedPart {
+            part_number,
+            etag: format!("etag-{part_number}"),
+            size: data.len(),
+        })
+    }
+    async fn complete_multipart(
+        &self,
+        _key: &str,
+        _upload_id: &str,
+        _parts: &[MultipartUploadedPart],
+    ) -> ObjResult<()> {
+        Ok(())
+    }
+    async fn abort_multipart(&self, _key: &str, _upload_id: &str) -> ObjResult<()> {
+        Ok(())
+    }
+    async fn get_range(&self, key: &str, _start: u64, _end_exclusive: u64) -> ObjResult<Vec<u8>> {
+        Err(ObjectsError::NotFound(key.to_owned()))
+    }
+    async fn get_stream<F>(&self, key: &str, _on_chunk: &mut F) -> ObjResult<()>
+    where
+        F: FnMut(&[u8]) -> anyhow::Result<()> + MaybeSend,
+    {
+        Err(ObjectsError::NotFound(key.to_owned()))
+    }
+    async fn delete_batch(&self, _keys: &[String]) -> ObjResult<()> {
+        Ok(())
+    }
+    async fn list_page(
+        &self,
+        _prefix: &str,
+        _cursor: Option<&str>,
+        _limit: usize,
+    ) -> ObjResult<ObjectListPage> {
+        Ok(ObjectListPage {
+            keys: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+fn seed_closed_tombstone(meta: &RusqliteMeta, item_id: &str, closed_at: i64) {
+    meta.tx(|tx| {
+        let _ = catalog::upsert_attention_item_monotone_tx(
+            tx,
+            &catalog::AttentionItemRow {
+                item_id: item_id.to_owned(),
+                kind: "bot_question".to_owned(),
+                conv_id: None,
+                bot_id: None,
+                state: "resolved".to_owned(),
+                tool_name: None,
+                frozen_policy_target_json: None,
+                target_summary: None,
+                expires_at: None,
+                proj_rev: 1,
+                created_at: closed_at,
+                updated_at: closed_at,
+                source: "pika".to_owned(),
+                title: Some(format!("Closed {item_id}")),
+                body: None,
+                metadata_json: None,
+                resolution: Some("done".to_owned()),
+                resolved_at: Some(closed_at),
+                node_id: None,
+                doc_id: None,
+                priority: "normal".to_owned(),
+                attention_seq: 0,
+            },
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn closed_tombstone_ids(meta: &RusqliteMeta) -> Vec<String> {
+    meta.read(|r| {
+        r.query_col(
+            "SELECT item_id FROM attention_closed \
+             WHERE attention_seq > 0 \
+             ORDER BY attention_seq ASC, item_id ASC",
+            &[],
+        )
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn attention_closed_maintenance_prunes_aged_tombstones_and_schedules_exact_deadline() {
+    let retention = catalog::ATTENTION_CLOSED_RETENTION_MS;
+    let engine_cfg = EngineConfig::edge_default();
+
+    // --- 1. `plan_alarm_jobs` (Cloudflare `PikaDO::alarm()`) ---
+    let meta = new_meta();
+    let base: i64 = 1_750_000_000_000;
+    let aged_old_ts = base - retention - 10_000;
+    let aged_boundary_ts = base - retention - 1; // age == retention + 1 -> pruned
+    let keep_boundary_ts = base - retention; // age == retention -> survives
+    let recent_ts = base - 5_000;
+
+    seed_closed_tombstone(&meta, "att_aged_old", aged_old_ts);
+    seed_closed_tombstone(&meta, "att_aged_boundary", aged_boundary_ts);
+    seed_closed_tombstone(&meta, "att_keep_boundary", keep_boundary_ts);
+    seed_closed_tombstone(&meta, "att_recent", recent_ts);
+
+    let plan1 = plan_alarm_jobs(&engine_cfg, &meta, base, "default").unwrap();
+    assert_eq!(plan1.ws_pruned.pruned_attention_closed, 2);
+    assert_eq!(
+        closed_tombstone_ids(&meta),
+        vec!["att_keep_boundary", "att_recent"]
+    );
+    // Oldest surviving tombstone is `att_keep_boundary` (closed_at = base - retention):
+    // exact expiry timestamp is `closed_at + retention + 1 == base + 1`.
+    assert_eq!(plan1.next_alarm_ms, Some(keep_boundary_ts + retention + 1));
+    assert_eq!(plan1.next_alarm_ms, Some(base + 1));
+
+    // At `base + 1`, `att_keep_boundary` hits `age == retention + 1` and is pruned,
+    // while `att_recent` survives and `next_alarm_ms` advances to `recent_ts + retention + 1`.
+    let plan2 = plan_alarm_jobs(&engine_cfg, &meta, base + 1, "default").unwrap();
+    assert_eq!(plan2.ws_pruned.pruned_attention_closed, 1);
+    assert_eq!(closed_tombstone_ids(&meta), vec!["att_recent"]);
+    assert_eq!(plan2.next_alarm_ms, Some(recent_ts + retention + 1));
+
+    // Exact boundary check on `att_recent`: at `age == retention`, it still survives.
+    let plan_at_exact = plan_alarm_jobs(&engine_cfg, &meta, recent_ts + retention, "default").unwrap();
+    assert_eq!(plan_at_exact.ws_pruned.pruned_attention_closed, 0);
+    assert_eq!(closed_tombstone_ids(&meta), vec!["att_recent"]);
+    assert_eq!(plan_at_exact.next_alarm_ms, Some(recent_ts + retention + 1));
+
+    // At `age == retention + 1`, `att_recent` is pruned and `next_alarm_ms` becomes `None`.
+    let plan_done = plan_alarm_jobs(&engine_cfg, &meta, recent_ts + retention + 1, "default").unwrap();
+    assert_eq!(plan_done.ws_pruned.pruned_attention_closed, 1);
+    assert!(closed_tombstone_ids(&meta).is_empty());
+    assert_eq!(plan_done.next_alarm_ms, None);
+
+    // --- 2. `run_alarm_tick` (native `pika-server`) ---
+    let native_meta = new_meta();
+    let clock = TestClock::new(base);
+    let ids = SeqIds::new();
+    let caps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+    let prices = PriceTable::default();
+    let near_expiry_ts = base - retention + 3_600_000; // expires in 1h + 1ms (< DAILY_RECONCILE_MS)
+
+    seed_closed_tombstone(&native_meta, "nat_aged_old", aged_old_ts);
+    seed_closed_tombstone(&native_meta, "nat_aged_boundary", aged_boundary_ts);
+    seed_closed_tombstone(&native_meta, "nat_keep_boundary", keep_boundary_ts);
+    seed_closed_tombstone(&native_meta, "nat_near_expiry", near_expiry_ts);
+
+    let tick1 = run_alarm_tick(
+        &engine_cfg,
+        &native_meta,
+        &EmptyObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(tick1.failures.is_empty(), "{:?}", tick1.failures);
+    assert!(tick1.deferred.is_empty(), "{:?}", tick1.deferred);
+    assert_eq!(tick1.ws_pruned.pruned_attention_closed, 2);
+    assert_eq!(
+        closed_tombstone_ids(&native_meta),
+        vec!["nat_keep_boundary", "nat_near_expiry"]
+    );
+    assert_eq!(tick1.next_alarm_ms, Some(keep_boundary_ts + retention + 1));
+
+    clock.set(base + 1);
+    let tick2 = run_alarm_tick(
+        &engine_cfg,
+        &native_meta,
+        &EmptyObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(tick2.failures.is_empty(), "{:?}", tick2.failures);
+    assert_eq!(tick2.ws_pruned.pruned_attention_closed, 1);
+    assert_eq!(closed_tombstone_ids(&native_meta), vec!["nat_near_expiry"]);
+    assert_eq!(tick2.next_alarm_ms, Some(near_expiry_ts + retention + 1));
+
+    clock.set(near_expiry_ts + retention + 1);
+    let tick3 = run_alarm_tick(
+        &engine_cfg,
+        &native_meta,
+        &EmptyObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(tick3.failures.is_empty(), "{:?}", tick3.failures);
+    assert_eq!(tick3.ws_pruned.pruned_attention_closed, 1);
+    assert!(closed_tombstone_ids(&native_meta).is_empty());
+    assert_eq!(
+        native_meta
+            .read(|r| catalog::next_attention_closed_prune_ms(r, retention))
+            .unwrap(),
+        None
+    );
+    // Native tick only has the daily reconcile deadline remaining once `attention_closed` is empty.
+    assert_eq!(tick3.next_alarm_ms, Some(base + DAILY_RECONCILE_MS));
+}
+
+#[tokio::test]
+async fn attention_closed_maintenance_leftover_drains_large_backlog_for_plan_and_tick() {
+    let retention = catalog::ATTENTION_CLOSED_RETENTION_MS;
+    let batch = catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
+    let aged_count = batch + 50;
+    let engine_cfg = EngineConfig::edge_default();
+    let now: i64 = 1_760_000_000_000;
+    let aged_ts = now - retention - 60_000;
+    let recent_ts = now - 10_000;
+
+    let seed_backlog = |meta: &RusqliteMeta| {
+        meta.tx(|tx| {
+            for i in 0..aged_count {
+                let _ = catalog::upsert_attention_item_monotone_tx(
+                    tx,
+                    &catalog::AttentionItemRow {
+                        item_id: format!("aged_{i:04}"),
+                        kind: "bot_question".to_owned(),
+                        conv_id: None,
+                        bot_id: None,
+                        state: "resolved".to_owned(),
+                        tool_name: None,
+                        frozen_policy_target_json: None,
+                        target_summary: None,
+                        expires_at: None,
+                        proj_rev: 1,
+                        created_at: aged_ts + i as i64,
+                        updated_at: aged_ts + i as i64,
+                        source: "pika".to_owned(),
+                        title: Some(format!("Aged {i}")),
+                        body: None,
+                        metadata_json: None,
+                        resolution: Some("done".to_owned()),
+                        resolved_at: Some(aged_ts + i as i64),
+                        node_id: None,
+                        doc_id: None,
+                        priority: "normal".to_owned(),
+                        attention_seq: 0,
+                    },
+                )?;
+            }
+            for i in 0..2 {
+                let _ = catalog::upsert_attention_item_monotone_tx(
+                    tx,
+                    &catalog::AttentionItemRow {
+                        item_id: format!("recent_{i:04}"),
+                        kind: "bot_question".to_owned(),
+                        conv_id: None,
+                        bot_id: None,
+                        state: "resolved".to_owned(),
+                        tool_name: None,
+                        frozen_policy_target_json: None,
+                        target_summary: None,
+                        expires_at: None,
+                        proj_rev: 1,
+                        created_at: recent_ts + i as i64,
+                        updated_at: recent_ts + i as i64,
+                        source: "pika".to_owned(),
+                        title: Some(format!("Recent {i}")),
+                        body: None,
+                        metadata_json: None,
+                        resolution: Some("done".to_owned()),
+                        resolved_at: Some(recent_ts + i as i64),
+                        node_id: None,
+                        doc_id: None,
+                        priority: "normal".to_owned(),
+                        attention_seq: 0,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // --- 1. `plan_alarm_jobs` ---
+    let plan_meta = new_meta();
+    seed_backlog(&plan_meta);
+
+    let plan1 = plan_alarm_jobs(&engine_cfg, &plan_meta, now, "default").unwrap();
+    assert_eq!(plan1.ws_pruned.pruned_attention_closed, batch);
+    assert_eq!(plan1.next_alarm_ms, Some(now + LEFTOVER_RETRY_MS));
+    assert_eq!(closed_tombstone_ids(&plan_meta).len(), 52);
+
+    let plan2 = plan_alarm_jobs(&engine_cfg, &plan_meta, now + LEFTOVER_RETRY_MS, "default").unwrap();
+    assert_eq!(plan2.ws_pruned.pruned_attention_closed, 50);
+    assert_eq!(
+        closed_tombstone_ids(&plan_meta),
+        vec!["recent_0000", "recent_0001"]
+    );
+    assert_eq!(plan2.next_alarm_ms, Some(recent_ts + retention + 1));
+
+    // --- 2. `run_alarm_tick` ---
+    let tick_meta = new_meta();
+    seed_backlog(&tick_meta);
+    let clock = TestClock::new(now);
+    let ids = SeqIds::new();
+    let caps = IsolateCaps::for_role(IsolateRole::QueueWorker);
+    let prices = PriceTable::default();
+
+    let tick1 = run_alarm_tick(
+        &engine_cfg,
+        &tick_meta,
+        &EmptyObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(tick1.failures.is_empty(), "{:?}", tick1.failures);
+    assert_eq!(tick1.ws_pruned.pruned_attention_closed, batch);
+    assert_eq!(tick1.next_alarm_ms, Some(now + LEFTOVER_RETRY_MS));
+    assert_eq!(closed_tombstone_ids(&tick_meta).len(), 52);
+
+    clock.set(now + LEFTOVER_RETRY_MS);
+    let tick2 = run_alarm_tick(
+        &engine_cfg,
+        &tick_meta,
+        &EmptyObjects,
+        &NoopZstd,
+        &clock,
+        &ids,
+        &caps,
+        &prices,
+        "default",
+    )
+    .await
+    .unwrap();
+    assert!(tick2.failures.is_empty(), "{:?}", tick2.failures);
+    assert_eq!(tick2.ws_pruned.pruned_attention_closed, 50);
+    assert_eq!(
+        closed_tombstone_ids(&tick_meta),
+        vec!["recent_0000", "recent_0001"]
+    );
+    assert_eq!(tick2.next_alarm_ms, Some(now + DAILY_RECONCILE_MS));
+}
+
+/// P1-3: a terminal projection on an otherwise idle DO must surface the
+/// `attention_closed` prune deadline (so the DO layer arms its maintenance
+/// alarm), and the cron reconcile inspect must report due/future/over-cap
+/// tombstone work. Before the fix both were invisible: terminal projections
+/// never armed an alarm and cron ignored `attention_closed`, so a stream of
+/// terminal projections on an idle DO bypassed retention indefinitely.
+#[tokio::test]
+async fn terminal_projection_arms_attention_prune_and_cron_reconcile_sees_tombstones() {
+    use pika_backend::split_rpc::do_reconcile_alarm_inspect;
+
+    let meta = new_meta();
+    let now: i64 = 1_750_000_000_000;
+    let clock = TestClock::new(now);
+    let retention = catalog::ATTENTION_CLOSED_RETENTION_MS;
+
+    // Idle DO: no tombstones yet — reconcile reports no alarm.
+    let idle = do_reconcile_alarm_inspect(&meta, &clock).into_result().unwrap();
+    assert!(!idle.alarm_armed, "idle DO must not arm: {idle:?}");
+    assert_eq!(idle.next_alarm_ms, None);
+
+    // Terminal projection lands a tombstone and returns the prune deadline.
+    let resp = do_cloud_conv_approval_projection(
+        &meta,
+        &clock,
+        None,
+        &CloudConvApprovalProjectionRpcReq {
+            item_id: "doc_prop_idle_1".into(),
+            kind: "doc_proposal".into(),
+            source: Some("docs".into()),
+            state: "resolved".into(),
+            title: Some("Proposed edit".into()),
+            proj_rev: 2,
+            ..Default::default()
+        },
+    )
+    .into_result()
+    .unwrap();
+    assert_eq!(resp.outcome, "inserted");
+    assert_eq!(resp.next_attention_prune_ms, Some(now + retention + 1));
+
+    // Cron reconcile now sees the future prune deadline and arms for it.
+    let armed = do_reconcile_alarm_inspect(&meta, &clock).into_result().unwrap();
+    assert!(armed.alarm_armed, "cron must see tombstone deadline: {armed:?}");
+    assert_eq!(armed.next_alarm_ms, Some(now + retention + 1));
+
+    // Aging the tombstone past retention makes the work due immediately.
+    let aged_now = now + retention + 1;
+    clock.set(aged_now);
+    let due = do_reconcile_alarm_inspect(&meta, &clock).into_result().unwrap();
+    assert_eq!(due.next_alarm_ms, Some(aged_now + 1_000));
+
+    // Over-cap alone (fresh tombstones) also counts as due work for cron.
+    let meta2 = new_meta();
+    let clock2 = TestClock::new(now);
+    for i in 0..(catalog::ATTENTION_CLOSED_MAX_ROWS + 1) {
+        seed_closed_tombstone(&meta2, &format!("att_cap_{i:04}"), now);
+    }
+    let over = do_reconcile_alarm_inspect(&meta2, &clock2).into_result().unwrap();
+    assert_eq!(over.next_alarm_ms, Some(now + 1_000));
+    assert!(over.alarm_armed);
 }

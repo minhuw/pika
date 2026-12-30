@@ -116,6 +116,8 @@ pub struct WsMaintenanceStats {
     pub expired_mailbox: usize,
     pub expired_remembered: usize,
     pub expired_rate_limits: usize,
+    #[serde(default)]
+    pub pruned_attention_closed: usize,
     pub dead_relay_conns: Vec<String>,
     pub dead_node_conns: Vec<String>,
     pub active_ws_count: usize,
@@ -318,6 +320,8 @@ fn next_deadline(
              WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at > ?1",
             BOT_DELIVERY_RETENTION_MS,
         )?,
+        // `attention_closed` tombstone age-expiry deadline (`RFC-017` Phase 2).
+        catalog::next_attention_closed_prune_ms(r, catalog::ATTENTION_CLOSED_RETENTION_MS)?,
         // Scoped `waits`, `cloud_abort_outbox`, `bot_automations`, and `#room` retries (`RFC-016`).
         catalog::next_wait_deadline_ms(r)?.filter(|&t| t > now_ms),
         catalog::next_cloud_abort_retry_after(r, now_ms)?,
@@ -661,6 +665,12 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
          WHERE status IN ('settled', 'filtered', 'expired', 'dead_letter') AND created_at <= ?1",
         sql_params!(now_ms.saturating_sub(BOT_DELIVERY_RETENTION_MS)),
     )?;
+    let pruned_attention_closed = catalog::prune_attention_closed_tx(
+        tx,
+        now_ms,
+        catalog::ATTENTION_CLOSED_MAX_ROWS,
+        catalog::ATTENTION_CLOSED_RETENTION_MS,
+    )?;
     let _ = catalog::arbitrate_due_wait_deadlines_tx(tx, now_ms, 64)?;
 
     let dead_cutoff = now_ms.saturating_sub(ws_state::DEAD_AFTER_MS);
@@ -692,6 +702,7 @@ pub fn ws_maintenance_tick(tx: &mut dyn MetaTx, now_ms: i64) -> CoreResult<WsMai
         expired_mailbox,
         expired_remembered,
         expired_rate_limits,
+        pruned_attention_closed,
         dead_relay_conns,
         dead_node_conns: dead_node_set.into_iter().collect(),
         active_ws_count,
@@ -1061,7 +1072,11 @@ pub fn plan_alarm_jobs<M: Meta>(
                 let room_deliveries_due =
                     !catalog::list_due_relay_cloud_deliveries(r, now_ms, 1)?.is_empty();
 
-                let leftover = more_seals || links.has_more || expired_released.has_more;
+                let leftover = more_seals
+                    || links.has_more
+                    || expired_released.has_more
+                    || ws_pruned.pruned_attention_closed
+                        >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
                 let next_leftover = leftover.then(|| now_ms.saturating_add(LEFTOVER_RETRY_MS));
                 let deadline = next_deadline(cfg, r, &hot, now_ms, true)?;
                 let next = [deadline, cloud_deadlines.next_future_ms, next_leftover]
@@ -1164,6 +1179,8 @@ impl<M: Meta, O: Objects> AlarmTick<'_, M, O> {
     fn ws(&mut self) -> CoreResult<()> {
         let now_ms = self.now_ms;
         self.report.ws_pruned = self.tx(|tx| Ok(ws_maintenance_tick(tx, now_ms)?))?;
+        self.leftover |= self.report.ws_pruned.pruned_attention_closed
+            >= catalog::ATTENTION_CLOSED_PRUNE_BATCH_LIMIT;
         Ok(())
     }
 
