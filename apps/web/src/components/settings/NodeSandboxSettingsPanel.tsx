@@ -1,8 +1,7 @@
 /**
- * Per-node command-sandbox settings panel (`RFC-013` §9, `§6.1` precedence ladder).
- * Renders the five-level ladder (exec floor → per-session switch → `sandbox.json`
- * override → node `config.json` default → platform default) with the winning
- * level highlighted, plus the backend probe state. Mutations are admin-only.
+ * Per-node command-sandbox settings panel. The node's own default leads, in plain
+ * language; how that default is decided, and the backend probe behind it, sit in
+ * collapsed disclosures below. Mutations are admin-only.
  */
 import { useCallback, useEffect, useState } from "react";
 import type { NodesClient } from "../../nodes/client";
@@ -10,8 +9,8 @@ import type { ClientRole, NodeSandboxDiagnostic, NodeSandboxStatusResult } from 
 import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { Row, RowList } from "../ui/section";
-import { SegmentedControl } from "../ui/segmented-control";
+import { Disclosure, Row, RowList } from "../ui/section";
+import { Switch } from "../ui/switch";
 
 export interface NodeSandboxSettingsPanelProps {
 	nodeId: string;
@@ -26,20 +25,20 @@ type LadderLevel = "exec_floor" | "session" | "sandbox_json" | "config" | "platf
 
 const LADDER_META: Readonly<Record<LadderLevel, { label: string; description: string }>> = {
 	exec_floor: {
-		label: "Exec floor",
-		description: "Read-only and propose-only sessions always run sandboxed. This structural floor cannot be turned off.",
+		label: "Read-only sessions",
+		description: "Read-only and propose-only sessions always run sandboxed. This cannot be turned off.",
 	},
 	session: {
 		label: "This session",
 		description: "The per-session switch in the composer. It wins over every node-level default.",
 	},
 	sandbox_json: {
-		label: "sandbox.json override",
-		description: "The operator override file (sandbox.json) pins the default for new sessions.",
+		label: "Operator override",
+		description: "An operator override file pins the default for new sessions.",
 	},
 	config: {
-		label: "Node config",
-		description: "The node default in config.json.",
+		label: "This node's default",
+		description: "The default set above for this node.",
 	},
 	platform: {
 		label: "Platform default",
@@ -69,11 +68,11 @@ function defaultSourceLabel(diagnostic: NodeSandboxDiagnostic): string {
 		case "platform":
 			return "Platform default";
 		case "config.json":
-			return "Node config (config.json)";
+			return "This node's default";
 		case "sandbox.json":
-			return "sandbox.json override";
+			return "Operator override";
 		case "invalid":
-			return "Invalid config — platform default";
+			return "Invalid setting — platform default";
 	}
 }
 
@@ -216,7 +215,11 @@ export function NodeSandboxSettingsPanel({
 	const winning: LadderLevel = diagnosticWinningLevel(diagnostic);
 	const probeFailed = diagnostic.probeStatus === "failed" || Boolean(diagnostic.error);
 	const probeUnsupported = diagnostic.probeStatus === "unsupported" || !diagnostic.platformSupported;
-	const configValue = diagnostic.defaultSource === "config.json" ? (diagnostic.defaultEnabled ? "on" : "off") : "platform";
+	const invalidSetting = diagnostic.defaultSource === "invalid";
+	const followsPlatform = diagnostic.defaultSource === "platform" || invalidSetting;
+	// While following the platform, the toggle only *shows* the effective value;
+	// changing it writes this node's own default with that same value (never a silent flip).
+	const canChangeDefault = isAdmin && busyKey === null && !overrideFilePresent && !invalidSetting;
 
 	const ladderLevels: readonly LadderLevel[] = ["exec_floor", "session", "sandbox_json", "config", "platform"];
 
@@ -228,136 +231,196 @@ export function NodeSandboxSettingsPanel({
 				</p>
 			)}
 
-			<div className="space-y-1" data-sandbox-ladder="">
-				<div className="text-meta font-medium text-ink">Precedence (highest wins)</div>
-				{ladderLevels.map((level) => {
-					const isWinning = level === winning;
-					const meta = LADDER_META[level];
-					return (
-						<div
-							key={level}
-							data-sandbox-level={level}
-							data-sandbox-winning={isWinning ? "true" : undefined}
-							className={
-								isWinning
-									? "flex flex-wrap items-center gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-meta ring-1 ring-line"
-									: "flex flex-wrap items-center gap-2 rounded-sm px-2.5 py-1.5 text-meta text-subtle"
-							}
-						>
-							<span className={isWinning ? "font-medium text-ink" : "font-medium"}>{meta.label}</span>
-							{isWinning && <Badge variant="green">Winning</Badge>}
-							<span className="min-w-0 flex-1">{levelDescription(level, diagnostic, overrideFilePresent)}</span>
-						</div>
-					);
-				})}
-				<p className="px-2.5 text-meta text-subtle">
-					Effective for new sessions: <span className="font-medium text-ink">{diagnostic.defaultEnabled ? "On" : "Off"}</span> via{" "}
-					<span data-sandbox-winning-label="">{LADDER_META[winning].label}</span>.
-					{diagnostic.defaultSource === "invalid" && " The node config value was invalid, so the platform default applies."}
-				</p>
-			</div>
-
+			{/* The preference itself first: one plain-language row, no engineering internals. */}
 			<RowList>
 				<Row
-					title="sandbox.json override file"
+					title="Run commands in the OS sandbox by default"
 					description={
-						overrideFilePath ? (
-							<span className="font-mono break-all">{overrideFilePath}</span>
-						) : (
-							"Operator override that pins the default for new sessions."
-						)
+						invalidSetting
+							? "This node's setting is invalid, so changes are blocked and new sessions follow the platform default. Fix the setting on the node to change it here."
+							: followsPlatform
+								? "New sessions on this node follow the platform default, which is on for macOS and Linux. Set this node's own default to change it."
+								: overrideFilePresent
+									? "An operator override file is pinning this node's default. Clear it below to change the default here."
+									: "New sessions on this node start with the command sandbox on or off, as set here. Each session can still change it."
 					}
 					right={
-						<span className="flex shrink-0 items-center gap-1.5">
-							{overrideFilePresent ? <Badge variant="yellow">Present</Badge> : <Badge variant="neutral">Absent</Badge>}
+						<span className="flex shrink-0 items-center gap-2">
+							{overrideFilePresent && (
+								<Badge variant="yellow" title={overrideFilePath ?? undefined}>
+									Operator override
+								</Badge>
+							)}
+							{invalidSetting && <Badge variant="red">Blocked — invalid setting</Badge>}
+							<Switch
+								checked={diagnostic.defaultEnabled}
+								disabled={!canChangeDefault}
+								aria-label="Run commands in the OS sandbox by default on this node"
+								data-sandbox-default-switch=""
+								onCheckedChange={(next) => {
+									if (!canChangeDefault) return;
+									void run(
+										"config",
+										() => client.nodeSandboxConfig(nodeId, { enabled: next }),
+										`Updated the command sandbox default on ${nodeName}.`,
+									);
+								}}
+							/>
+							{followsPlatform ? (
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={!canChangeDefault}
+									onClick={() =>
+										void run(
+											"config",
+											() => client.nodeSandboxConfig(nodeId, { enabled: diagnostic.defaultEnabled }),
+											`Set this node's own command sandbox default on ${nodeName}.`,
+										)
+									}
+									data-sandbox-action="set-node-default"
+								>
+									Set this node's own default
+								</Button>
+							) : (
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									disabled={!canChangeDefault}
+									onClick={() =>
+										void run(
+										"config",
+										() => client.nodeSandboxConfig(nodeId, { enabled: null }),
+										`Set the command sandbox default on ${nodeName} back to the platform default.`,
+									)
+								}
+								data-sandbox-action="use-platform-default"
+								>
+									Use platform default
+								</Button>
+							)}
+						</span>
+					}
+				/>
+			</RowList>
+
+			{/* How the default is decided, and what the node runs underneath — details, collapsed. */}
+			<Disclosure
+				variant="row"
+				title="How the default is decided"
+				subtitle={`New sessions start ${diagnostic.defaultEnabled ? "on" : "off"} — decided by ${LADDER_META[winning].label.toLowerCase()}.`}
+				panelAttrs={{ "data-sandbox-ladder": "" }}
+			>
+				<div className="space-y-1" data-sandbox-precedence="">
+					<p className="text-meta text-subtle">The first that applies wins.</p>
+					{ladderLevels.map((level) => {
+						const isWinning = level === winning;
+						const meta = LADDER_META[level];
+						return (
+							<div
+								key={level}
+								data-sandbox-level={level}
+								data-sandbox-winning={isWinning ? "true" : undefined}
+								className={
+									isWinning
+										? "flex flex-wrap items-center gap-2 rounded-sm bg-soft px-2.5 py-1.5 text-meta ring-1 ring-line"
+										: "flex flex-wrap items-center gap-2 rounded-sm px-2.5 py-1.5 text-meta text-subtle"
+								}
+							>
+								<span className={isWinning ? "font-medium text-ink" : "font-medium"}>{meta.label}</span>
+								{isWinning && <Badge variant="green">Applies</Badge>}
+								<span className="min-w-0 flex-1">{levelDescription(level, diagnostic, overrideFilePresent)}</span>
+							</div>
+						);
+					})}
+					<p className="px-2.5 text-meta text-subtle">
+						Effective for new sessions: <span className="font-medium text-ink">{diagnostic.defaultEnabled ? "On" : "Off"}</span> via{" "}
+						<span data-sandbox-winning-label="">{LADDER_META[winning].label}</span>.
+						{diagnostic.defaultSource === "invalid" && " This node's setting was invalid, so the platform default applies."}
+					</p>
+					{overrideFilePresent && (
+						<div className="flex flex-wrap items-center justify-between gap-2 px-2.5 pt-2">
+							<span className="min-w-0">
+								<span className="block text-ui font-medium text-ink">Operator override file</span>
+								<span className="block text-meta text-muted">Pins the default for new sessions until cleared.</span>
+								{overrideFilePath && <span className="mt-0.5 block font-mono text-meta break-all text-subtle">{overrideFilePath}</span>}
+							</span>
 							<Button
 								type="button"
 								variant="outline"
-								disabled={!isAdmin || busyKey !== null || !overrideFilePresent}
+								size="sm"
+								disabled={!isAdmin || busyKey !== null}
 								onClick={() =>
 									void run(
 										"clearOverride",
 										() => client.nodeSandboxConfig(nodeId, { clearOverrideFile: true }),
-										`Cleared the sandbox.json override file on ${nodeName}.`,
+										`Cleared the operator override file on ${nodeName}.`,
 									)
 								}
 								data-sandbox-action="clear-override"
 							>
 								{busyKey === "clearOverride" ? "Clearing…" : "Clear override file"}
 							</Button>
-						</span>
-					}
-				/>
+						</div>
+					)}
+				</div>
+			</Disclosure>
 
-				<Row
-					title="Node default"
-					description="Stored in config.json. Platform default removes the key."
-					right={
-						<SegmentedControl
-							label="Node sandbox default"
-							value={configValue}
-							options={[
-								["on", "On"],
-								["off", "Off"],
-								["platform", "Platform default"],
-							]}
-							onChange={(value) => {
-								if (!isAdmin || busyKey !== null) return;
-								const enabled = value === "platform" ? null : value === "on";
-								void run(
-									"config",
-									() => client.nodeSandboxConfig(nodeId, { enabled }),
-									`Updated the command sandbox default on ${nodeName}.`,
-								);
-							}}
-						/>
-					}
-				/>
-			</RowList>
-
-			<div className="space-y-1 rounded-sm bg-soft px-2.5 py-2 text-meta" data-sandbox-probe="">
-				<div className="flex flex-wrap items-center gap-2">
-					<span className="font-medium text-ink">Backend probe</span>
+			<Disclosure
+				variant="row"
+				title="Backend check"
+				subtitle={
+					probeFailed
+						? "The last check failed."
+						: probeUnsupported
+							? "No supported sandbox on this platform."
+							: `${backendLabel(diagnostic.backend)} is working.`
+				}
+				badge={
 					<Badge variant={probeFailed || probeUnsupported ? "red" : "green"}>
-						{probeFailed ? "Probe failed" : probeUnsupported ? "Unsupported" : diagnostic.probeStatus}
+						{probeFailed ? "Failed" : probeUnsupported ? "Unsupported" : "Working"}
 					</Badge>
-					<span className="text-muted">{backendLabel(diagnostic.backend)}</span>
-				</div>
-				<div className="flex flex-wrap items-center gap-x-2 text-muted">
-					<span>Platform supported: {diagnostic.platformSupported ? "yes" : "no"}</span>
-					<span>·</span>
-					<span>Default source: {defaultSourceLabel(diagnostic)}</span>
-					{diagnostic.binaryPath && (
-						<>
-							<span>·</span>
-							<span className="font-mono text-subtle">{diagnostic.binaryPath}</span>
-						</>
+				}
+				panelAttrs={{ "data-sandbox-probe": "" }}
+			>
+				<div className="space-y-1 text-meta">
+					<div className="flex flex-wrap items-center gap-x-2 text-muted">
+						<span>Decided by: {defaultSourceLabel(diagnostic)}</span>
+						{diagnostic.binaryPath && (
+							<>
+								<span>·</span>
+								<span className="font-mono text-subtle">{diagnostic.binaryPath}</span>
+							</>
+						)}
+						{diagnostic.binaryVersion && (
+							<>
+								<span>·</span>
+								<span className="font-mono text-subtle">{diagnostic.binaryVersion}</span>
+							</>
+						)}
+					</div>
+					{diagnostic.error && (
+						<p className="text-red" role="alert" data-sandbox-probe-error="">
+							{diagnostic.error}
+						</p>
 					)}
-					{diagnostic.binaryVersion && (
-						<>
-							<span>·</span>
-							<span className="font-mono text-subtle">{diagnostic.binaryVersion}</span>
-						</>
-					)}
+					{diagnostic.installHint && <p className="font-mono text-subtle">{diagnostic.installHint}</p>}
+					<div className="pt-1">
+						<Button
+							type="button"
+							variant="outline"
+							size="sm"
+							disabled={busyKey !== null || loading}
+							onClick={() => void run("probe", () => client.nodeSandboxStatus(nodeId, true))}
+							data-sandbox-action="refresh-probe"
+						>
+							{busyKey === "probe" ? "Re-checking…" : "Re-check probe"}
+						</Button>
+					</div>
 				</div>
-				{diagnostic.error && (
-					<p className="text-red" role="alert" data-sandbox-probe-error="">
-						{diagnostic.error}
-					</p>
-				)}
-				{diagnostic.installHint && <p className="font-mono text-subtle">{diagnostic.installHint}</p>}
-				<div className="pt-1">
-					<Button
-						type="button"
-						variant="outline"
-						disabled={busyKey !== null || loading}
-						onClick={() => void run("probe", () => client.nodeSandboxStatus(nodeId, true))}
-						data-sandbox-action="refresh-probe"
-					>
-						{busyKey === "probe" ? "Re-checking…" : "Re-check probe"}
-					</Button>
-				</div>
-			</div>
+			</Disclosure>
 
 			{!isAdmin && (
 				<p className="text-meta text-subtle">Admin access is required to change the sandbox default or clear the override file.</p>
@@ -375,11 +438,11 @@ function levelDescription(level: LadderLevel, diagnostic: NodeSandboxDiagnostic,
 		case "sandbox_json":
 			return overrideFilePresent
 				? "Present — new sessions start from this override until it is cleared."
-				: "Absent — no operator override file is pinning the default.";
+				: "Absent — no operator override is pinning the default.";
 		case "config":
 			return diagnostic.defaultSource === "config.json"
-				? `Set to ${diagnostic.defaultEnabled ? "on" : "off"} in config.json.`
-				: "Not set in config.json.";
+				? `Set to ${diagnostic.defaultEnabled ? "on" : "off"} for this node.`
+				: "Not set for this node.";
 		case "platform":
 			return diagnostic.platformSupported
 				? "Defaults to on on this platform."

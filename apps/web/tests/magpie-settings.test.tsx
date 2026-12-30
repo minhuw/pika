@@ -99,8 +99,8 @@ describe("SettingsPage & Unified Model Providers (MagpieSettingsSection redirect
 		fireEvent.change(urlInput, { target: { value: "https://magpie.example.dev" } });
 		fireEvent.change(keyInput, { target: { value: "mgp_test_key_4321" } });
 
-		expect(document.querySelector("[data-providers-sticky-bar]")).not.toBeNull();
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		expect(document.querySelector("[data-providers-save-bar]")).not.toBeNull();
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 
 		await waitFor(() => expect(sentPuts).toHaveLength(1));
 		expect(sentPuts[0]).toEqual([
@@ -124,9 +124,9 @@ describe("SettingsPage & Unified Model Providers (MagpieSettingsSection redirect
 		]).toEqual([
 			false,
 			true,
-			"1 provider · 1/2 synced",
-			"Synced to snapshot rev #1 (1 provider, 9 models)",
-			"Pending snapshot rev #1 — syncs on connect",
+			"1 provider · 1/2 up to date",
+			"Has the latest providers (1 provider, 9 models)",
+			"Will get the latest providers when it next connects",
 		]);
 		expect(onRefreshAllModels).toHaveBeenCalled();
 
@@ -207,7 +207,7 @@ describe("SettingsPage & Unified Model Providers (MagpieSettingsSection redirect
 		fireEvent.click(document.querySelector("[data-provider-add-magpie]")!);
 		fireEvent.change(document.querySelector("[data-provider-url='0']")!, { target: { value: "http://127.0.0.1:3425" } });
 		fireEvent.change(document.querySelector("[data-provider-key='0']")!, { target: { value: "mgp_local_1234" } });
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 
 		await waitFor(() => expect(document.querySelector("[data-provider-cloud-status='nodes-only']")).not.toBeNull());
 		expect(document.querySelector("[data-provider-cloud-issue='magpie']")?.textContent).toContain("Cloud URL must use https://.");
@@ -216,7 +216,7 @@ describe("SettingsPage & Unified Model Providers (MagpieSettingsSection redirect
 		// Switch to public HTTPS URL + new key for changed origin -> Cloud ready
 		fireEvent.change(document.querySelector("[data-provider-url='0']")!, { target: { value: "https://magpie.example.dev" } });
 		fireEvent.change(document.querySelector("[data-provider-key='0']")!, { target: { value: "mgp_cloud_5678" } });
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		await waitFor(() => expect(document.querySelector("[data-provider-cloud-status='ready']")).not.toBeNull());
 		expect(document.querySelector("[data-provider-cloud-issue='magpie']")).toBeNull();
 		expect(document.querySelector("[data-cloud-magpie-settings]")).toBeNull();

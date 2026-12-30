@@ -847,7 +847,7 @@ describe("Cloud Settings UI (Unified Model Providers + Remote Cloud MCP)", () =>
 
 		// Changing origin without a new API key shows inline validation error and skips PUT
 		fireEvent.change(document.querySelector("[data-provider-url='0']")!, { target: { value: "https://magpie-b.example.com" } });
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		expect((await screen.findByRole("alert")).textContent).toMatch(/origin changed.*API key/i);
 		expect(calls.filter((c) => c.method === "PUT" && c.url.includes("settings/providers"))).toHaveLength(0);
 
@@ -864,7 +864,7 @@ describe("Cloud Settings UI (Unified Model Providers + Remote Cloud MCP)", () =>
 		fireEvent.click(anthropicOpt);
 		await waitFor(() => expect(apiTrigger.textContent).toContain("Anthropic Messages"));
 
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url.includes("settings/providers"))).toBe(true));
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
 		const providerPut = calls.find((c) => c.method === "PUT" && c.url.includes("settings/providers"));
@@ -2879,10 +2879,11 @@ describe("RFC-010 R2 dual-review regressions", () => {
 		});
 		fireEvent.change(document.querySelector("[data-provider-key='0']")!, { target: { value: "sk-vllm-1" } });
 
-		// Invalid maxTokens >= contextWindow is rejected inline before PUT
+		// Invalid maxTokens >= contextWindow is rejected inline before PUT (limits live in a collapsed disclosure)
+		fireEvent.click(document.querySelector("[data-provider-limits-toggle='0']")!);
 		fireEvent.change(document.querySelector("[data-provider-context-window='0']")!, { target: { value: "8192" } });
 		fireEvent.change(document.querySelector("[data-provider-max-tokens='0']")!, { target: { value: "8192" } });
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		expect(await screen.findByText(/smaller than context window/i)).toBeTruthy();
 		expect(providerPuts).toHaveLength(0);
 
@@ -2891,7 +2892,7 @@ describe("RFC-010 R2 dual-review regressions", () => {
 			target: { value: "32768" },
 		});
 		fireEvent.change(document.querySelector("[data-provider-max-tokens='0']")!, { target: { value: "4096" } });
-		fireEvent.click(document.querySelector("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(document.querySelector("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		await waitFor(() => expect(providerPuts).toHaveLength(1));
 		expect((providerPuts[0]?.providers as Array<Record<string, unknown>>)?.[0]).toMatchObject({
 			id: "local-vllm",

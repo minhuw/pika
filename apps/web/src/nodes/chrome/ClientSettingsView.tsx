@@ -8,7 +8,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import { useMe } from "../../components/AuthGate";
 import { Icon, type IconName, uiIcon } from "../../components/icons";
 import { Keycap } from "../../components/Keycap";
-import { ScrollRootContext } from "../../components/Layout";
+import { ScrollRootContext, SettingsFooterContext } from "../../components/Layout";
 import { AccountSessionsSection } from "../../components/settings/AccountSessionsSection";
 import { CloudMcpSettingsSection } from "../../components/settings/CloudSettingsSections";
 import { LicensesSection } from "../../components/settings/LicensesSection";
@@ -18,7 +18,7 @@ import { SessionDefaultsSection } from "../../components/settings/SessionDefault
 import { AppearanceSection, PublishingDataSection, type SettingsWorkspaceContext } from "../../components/settings/SettingsSections";
 import { PROVIDERS_SETTINGS_KEY, UnifiedProvidersSection } from "../../components/settings/UnifiedProvidersSection";
 import { Badge, Callout, cn, Disclosure, Row, RowList, SkeletonLines, Switch } from "../../components/ui";
-import { Button } from "../../components/ui/button";
+import { Button, IconButton } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/select";
 import { useToast } from "../../components/ui/toast";
@@ -40,6 +40,7 @@ import type { NodesSnapshot } from "../client";
 import { formatQuotaPercent, formatQuotaReset, quotaSeverityTone } from "../client/magpie-quota";
 import type { MagpieQuotaReport } from "../contract";
 import { KeysHelpContent } from "../KeysHelp";
+import { setDesktopNotificationsEnabled, useDesktopNotificationsEnabled } from "../desktopNotificationPreferences";
 import { useCoversThreads } from "../onScreen";
 import type { Renderer } from "../renderer";
 import { useOptionalWorkspaceRuntime } from "../runtime";
@@ -282,10 +283,10 @@ function MagpieQuotaSection({
 	const updatedAtLabel = report ? formatQuotaTimestamp(report.fetchedAt) : "";
 
 	return (
-		<section className="border-t border-line pt-6" aria-labelledby="magpie-quota-title" data-magpie-quota-section="">
+		<section className="border-t border-line pt-3" aria-labelledby="magpie-quota-title" data-magpie-quota-section="">
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-wrap items-center gap-2">
-					<h2 id="magpie-quota-title" className="text-ui font-semibold text-ink">
+					<h2 id="magpie-quota-title" className="text-meta font-semibold text-subtle">
 						Magpie Subscription Quota
 					</h2>
 					{updatedAtLabel && (
@@ -321,29 +322,27 @@ function MagpieQuotaSection({
 							</SelectContent>
 						</Select>
 					)}
-					<button
+					<IconButton
 						type="button"
-						disabled={loading || waitingForProviders || knownUnconfigured}
-						onClick={() => void loadQuota(true)}
-						title={
+						size="icon-xs"
+						label="Refresh Magpie quota"
+						tooltip={
 							knownUnconfigured
 								? "Configure a Magpie Gateway provider to refresh quota"
 								: loading
 									? "Refreshing quota…"
 									: "Refresh Magpie quota"
 						}
-						aria-label="Refresh Magpie quota"
+						disabled={loading || waitingForProviders || knownUnconfigured}
+						onClick={() => void loadQuota(true)}
 						data-magpie-quota-refresh=""
-						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
 						<Icon name="refresh" {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				</div>
 			</div>
 
-			<p className="mt-1 text-talk text-muted">
-				Live provider and subscription quota windows reported by {activeNode.info.name}. Account identifiers and API keys are never shown.
-			</p>
+			<p className="mt-0.5 text-meta text-subtle">Subscription usage reported by {activeNode.info.name}.</p>
 
 			{(loading && !report) || waitingForProviders ? (
 				<div className="mt-3" data-magpie-quota-loading="">
@@ -530,6 +529,32 @@ function ClientGeneralSection({
 	);
 }
 
+/** Desktop-only toggle: OS notifications for work waiting on the owner, plus the Dock badge count. */
+function DesktopNotificationsRow() {
+	const enabled = useDesktopNotificationsEnabled();
+	return (
+		<section aria-labelledby="desktop-notifications-title" data-desktop-notifications-section="">
+			<h2 id="desktop-notifications-title" className="text-ui font-semibold text-ink">
+				Notifications &amp; Dock badge
+			</h2>
+			<RowList topBorder className="mt-3">
+				<Row
+					title="Desktop notifications & Dock badge"
+					description="Notify when an agent waits for you or finishes, and show the waiting count on the Dock icon."
+					right={
+						<Switch
+							checked={enabled}
+							aria-label="Desktop notifications & Dock badge"
+							data-desktop-notifications-toggle=""
+							onCheckedChange={(next) => setDesktopNotificationsEnabled(next)}
+						/>
+					}
+				/>
+			</RowList>
+		</section>
+	);
+}
+
 function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBridge; onFeedback?: (message: string) => void }) {
 	const desktop = useDesktop();
 	const health = useHealth();
@@ -653,6 +678,7 @@ function DesktopLocalNodeSection({ bridge, onFeedback }: { bridge: PikaDesktopBr
 
 	return (
 		<div className="space-y-8" data-client-settings-panel="desktop">
+			<DesktopNotificationsRow />
 			<section aria-labelledby="desktop-local-node-title" data-desktop-local-node-section="">
 				<div className="flex items-center justify-between gap-2">
 					<div>
@@ -1141,6 +1167,7 @@ export function ClientSettingsView({
 	const rootRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const [scrollRoot, setScrollRoot] = useState<HTMLDivElement | null>(null);
+	const [footerSlot, setFooterSlot] = useState<HTMLDivElement | null>(null);
 	const [searchQuery, setSearchQuery] = useState("");
 	const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
 	const [internalNodeId, setInternalNodeId] = useState<string | null>(null);
@@ -1413,8 +1440,10 @@ export function ClientSettingsView({
 
 				{darwinDesktop && <div className="hidden h-11 shrink-0 md:block" data-electron-drag="" aria-hidden="true" />}
 
-				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="min-h-0 flex-1 overflow-y-auto scroll-stable">
+				<div ref={setScrollRoot} data-scroll-root="" data-client-settings-canvas={activeSection} className="flex min-h-0 flex-1 flex-col overflow-hidden">
 					<ScrollRootContext.Provider value={scrollRoot}>
+						<SettingsFooterContext.Provider value={footerSlot}>
+						<div className="min-h-0 flex-1 overflow-y-auto scroll-stable">
 						<div className="mx-auto w-full max-w-[680px] px-5 pt-6 pb-24 sm:px-8">
 							{!hideSectionHeader && (
 								<header className="border-b border-line pb-4">
@@ -1485,7 +1514,10 @@ export function ClientSettingsView({
 								)}
 							</div>
 						</div>
+						</div>
+						</SettingsFooterContext.Provider>
 					</ScrollRootContext.Provider>
+					<div ref={setFooterSlot} data-settings-footer-slot="" className="shrink-0 empty:hidden" />
 				</div>
 			</div>
 		</div>

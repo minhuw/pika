@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CLOUD_MODELS_KEY, CLOUD_QUOTA_KEY } from "../src/cloud/useCloudConversations";
 import { NodesSettingsSection } from "../src/components/settings/NodesSettingsSection";
@@ -113,7 +113,7 @@ describe("UnifiedProvidersSection — GET /api/v1/settings/providers render", ()
 		renderSection(fetchImpl);
 		await waitFor(() => expect(q("[data-providers-empty]")).not.toBeNull());
 		expect(q("[data-providers-vault-warning]")?.textContent).toContain("PIKA_VAULT_KEY is not configured");
-		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("rev #0");
+		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("0");
 		expect(q("[data-providers-nodes-empty]")).not.toBeNull();
 		expect(q("[data-providers-clear]")).toBeNull();
 	});
@@ -194,7 +194,7 @@ describe("UnifiedProvidersSection — GET /api/v1/settings/providers render", ()
 		renderSection(async () => jsonResponse(payload));
 
 		await waitFor(() => expect(q("[data-provider-row='magpie']")).not.toBeNull());
-		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("rev #3");
+		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("3");
 		expect(q("[data-provider-row='magpie'] [data-provider-cloud-status='ready']")?.textContent).toBe("Cloud ready");
 		expect(q("[data-provider-row='ollama'] [data-provider-cloud-status='nodes-only']")?.textContent).toBe("Nodes only");
 		expect(q("[data-provider-cloud-issue='ollama']")?.textContent).toContain("Cloud URLs must use https://.");
@@ -206,11 +206,11 @@ describe("UnifiedProvidersSection — GET /api/v1/settings/providers render", ()
 		// Read-only fleet node snapshot sync table
 		const nodesSync = q("[data-providers-nodes-sync]")!;
 		expect(nodesSync.querySelectorAll("input, select, textarea")).toHaveLength(0);
-		expect(q("[data-provider-node-status='n-synced']")?.textContent).toContain("rev #3");
+		expect(q("[data-provider-node-status='n-synced']")?.textContent).toContain("Up to date");
 		expect(q("[data-provider-node-status='n-synced']")?.textContent).toContain("2 providers, 18 models");
 		expect(q("[data-provider-node-needs-upgrade='n-legacy']")?.textContent).toBe("Needs upgrade");
-		expect(q("[data-provider-node-status='n-legacy']")?.textContent).toContain("pika-node < 0.11.0");
-		expect(q("[data-provider-node-status='n-offline']")?.textContent).toContain("Pending");
+		expect(q("[data-provider-node-status='n-legacy']")?.textContent).toContain("Needs upgrade");
+		expect(q("[data-provider-node-status='n-offline']")?.textContent).toContain("Waiting");
 		expect(q("[data-provider-node-status='n-err']")?.textContent).toContain("snapshot disk full");
 	});
 });
@@ -301,6 +301,7 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		fireEvent.change(q("[data-provider-name='1']")!, { target: { value: "Anthropic Direct" } });
 		fireEvent.change(q("[data-provider-url='1']")!, { target: { value: "https://api.anthropic.com" } });
 		fireEvent.change(q("[data-provider-key='1']")!, { target: { value: "sk-ant-7766" } });
+		fireEvent.click(q("[data-provider-limits-toggle='1']")!);
 		fireEvent.change(q("[data-provider-context-window='1']")!, { target: { value: "200000" } });
 		fireEvent.change(q("[data-provider-max-tokens='1']")!, { target: { value: "8192" } });
 
@@ -319,8 +320,8 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		expect(q("[data-provider-model-chip='claude-sonnet-4-5']")).not.toBeNull();
 
 		// Sticky bar shows and submits PUT
-		expect(q("[data-providers-sticky-bar]")).not.toBeNull();
-		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]")!);
+		expect(q("[data-providers-save-bar]")).not.toBeNull();
+		fireEvent.click(q("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 
 		await waitFor(() => expect(puts).toHaveLength(1));
 		expect(puts[0]).toEqual([
@@ -353,7 +354,7 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		expect(document.body.textContent).toContain("••••8899");
 		expect(document.body.textContent).toContain("••••7766");
 		expect(onSynced).toHaveBeenCalled();
-		expect(onFeedback).toHaveBeenCalledWith(expect.stringContaining("Saved snapshot rev #1"));
+		expect(onFeedback).toHaveBeenCalledWith(expect.stringContaining("Saved"));
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: PROVIDERS_SETTINGS_KEY });
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: HEALTH_KEY });
 		expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: CLOUD_MODELS_KEY });
@@ -362,7 +363,7 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		// 2) Toggle enabled=false on anthropic & toggle clearApiKey on magpie
 		fireEvent.click(q("[data-provider-clear-key='0']")!);
 		fireEvent.click(q("[data-provider-enabled='1']")!);
-		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(q("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 
 		await waitFor(() => expect(puts).toHaveLength(2));
 		expect(puts[1]![0]).toMatchObject({ id: "magpie", clearApiKey: true });
@@ -376,7 +377,7 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 
 		await waitFor(() => expect(deletes).toBe(1));
 		await waitFor(() => expect(q("[data-providers-empty]")).not.toBeNull());
-		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("rev #3");
+		expect(q("[data-providers-snapshot-rev]")?.textContent).toBe("3");
 	});
 
 	it("validates slug grammar, reserved magpie id, model limits, origin-change API key & header guards, and surfaces server errors loudly", async () => {
@@ -477,18 +478,18 @@ describe("UnifiedProvidersSection — PUT & DELETE CRUD, validation, origin-chan
 		// Change origin + enter new key, without handling headers -> blocked locally
 		fireEvent.change(q("[data-provider-url='0']")!, { target: { value: "https://proxy.other.example.com/v1" } });
 		fireEvent.change(q("[data-provider-key='0']")!, { target: { value: "sk-new-origin" } });
-		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(q("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		const localAlert = await screen.findByRole("alert");
 		expect(localAlert.textContent).toMatch(/origin changed.*custom headers/i);
 		expect(putCalls).toHaveLength(0);
 
 		// Confirm keeping headers for new origin -> hits PUT and surfaces server 503 loudly via role="alert"
 		fireEvent.click(q("[data-provider-confirm-headers='0']")!);
-		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]")!);
+		fireEvent.click(q("[data-providers-save-bar][data-providers-save] button[type='submit']")!);
 		await waitFor(() => expect(putCalls).toHaveLength(1));
 		expect((await screen.findByRole("alert")).textContent).toContain("PIKA_VAULT_KEY is missing on server.");
 		// Local unsaved state stays intact on server error
-		expect(q("[data-providers-sticky-bar]")).not.toBeNull();
+		expect(q("[data-providers-save-bar]")).not.toBeNull();
 	});
 });
 
@@ -634,7 +635,7 @@ describe("QA regression (#11) — non-clipping provider hints & clean Magpie quo
 		expect(savedUrlInput.closest(".sm\\:col-span-2")).not.toBeNull();
 		expect(savedKeyInput.closest(".sm\\:col-span-2")).not.toBeNull();
 		expect(savedUrlInput.placeholder).toBe("https://api.openai.com/v1");
-		expect(q("[data-provider-url-hint='0']")?.textContent).toContain("http://127.0.0.1:11434/v1");
+		expect(q("[data-provider-url-hint='0']")?.textContent).toContain("127.0.0.1:11434");
 		expect(savedKeyInput.placeholder).toBe("Leave blank to keep saved key");
 		expect(q("[data-provider-key-hint='0']")?.textContent).toContain("••••only");
 
@@ -651,7 +652,7 @@ describe("QA regression (#11) — non-clipping provider hints & clean Magpie quo
 		expect(newUrlInput.placeholder).toBe("https://api.openai.com/v1");
 		expect(newKeyInput.placeholder).toBe("sk-...");
 		expect(q("[data-provider-url-hint='1']")?.textContent).toContain("https://api.openai.com/v1");
-		expect(q("[data-provider-key-hint='1']")?.textContent).toMatch(/local loopback/i);
+		expect(q("[data-provider-key-hint='1']")?.textContent).toMatch(/local/i);
 	});
 
 	it("does NOT show a failed Magpie quota error banner on a clean tenant or direct-only tenant, and fetches once Magpie is configured", async () => {
@@ -747,5 +748,71 @@ describe("QA regression (#11) — non-clipping provider hints & clean Magpie quo
 
 		await waitFor(() => expect(q("[data-magpie-quota-error]")).not.toBeNull());
 		expect(fetchMagpieQuota).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("Astra 6.3 regressions — docked SaveBar & model chip overflow", () => {
+	it("docks Save/Discard in the settings pane footer slot outside the scroll root (P1-2)", async () => {
+		const initial = makeResponse({
+			revision: 1,
+			snapshotRev: 1,
+			providers: [makeProvider({ id: "qa-local", name: "QA Local", kind: "direct", baseUrl: "https://api.openai.com/v1", hasApiKey: true })],
+		});
+		renderWithApi(
+			<ClientSettingsView section="models" onSelectSection={() => {}} onClose={() => {}} />,
+			async () => jsonResponse(initial),
+			"/settings/models",
+		);
+		await waitFor(() => expect(q("[data-provider-row='qa-local']")).not.toBeNull());
+
+		// Pane layout: a flex column whose scroll child (flex-1, the only overflow-y-auto)
+		// sits above the shrink-0 footer slot; the bar never lives inside the scroll child.
+		const pane = q("[data-client-settings-canvas]");
+		const scrollChild = q(".overflow-y-auto", pane!);
+		const footerSlot = q("[data-settings-footer-slot]");
+		expect(pane).not.toBeNull();
+		expect(scrollChild).not.toBeNull();
+		expect(footerSlot).not.toBeNull();
+		expect(scrollChild?.contains(footerSlot)).toBe(false);
+		expect(footerSlot?.parentElement).toBe(pane);
+		expect(footerSlot?.className).toContain("shrink-0");
+
+		// Dirty the form: the SaveBar appears inside the footer slot, never inside the scroll root.
+		fireEvent.change(q<HTMLInputElement>("[data-provider-name='0']")!, { target: { value: "QA Renamed" } });
+		await waitFor(() => expect(q("[data-providers-save-bar]", footerSlot!)).not.toBeNull());
+		expect(q("[data-providers-save-bar]", scrollChild!)).toBeNull();
+		expect(q("[data-providers-save]", footerSlot!)?.textContent).toContain("Save & Sync");
+		expect(within(footerSlot!).getByRole("button", { name: "Discard" })).not.toBeNull();
+	});
+
+	it("keeps a 48-character model ID chip truncated with Remove visible (P1-3)", async () => {
+		const longId = "m".repeat(48);
+		const initial = makeResponse({
+			revision: 1,
+			snapshotRev: 1,
+			providers: [
+				makeProvider({
+					id: "qa-models",
+					name: "QA Models",
+					kind: "direct",
+					baseUrl: "http://127.0.0.1:46185/v1",
+					models: [{ id: longId }],
+				}),
+			],
+		});
+		renderSection(async () => jsonResponse(initial));
+		await waitFor(() => expect(q(`[data-provider-model-chip='${longId}']`)).not.toBeNull());
+
+		const chip = q(`[data-provider-model-chip='${longId}']`)!;
+		// Models block is full width, outside the two-column field grid.
+		const modelsBlock = chip.closest("[data-provider-models]")!;
+		expect(modelsBlock.className).toContain("w-full");
+		expect(chip.closest(".sm\:grid-cols-2")).toBeNull();
+		// Chip text truncates inside a capped chip; Remove stays shrink-0 and visible.
+		expect(chip.className).toContain("max-w-full");
+		expect(chip.className).toContain("min-w-0");
+		const remove = q(`[data-provider-model-remove='${longId}']`, chip)!;
+		expect(remove).not.toBeNull();
+		expect(remove.className).toContain("shrink-0");
 	});
 });

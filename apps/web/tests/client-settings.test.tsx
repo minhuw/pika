@@ -14,6 +14,7 @@ import {
 } from "../src/lib/desktop";
 import { useToast } from "../src/components/ui";
 import { ClientSettingsView, type ClientSettingsSection } from "../src/nodes/chrome/ClientSettingsView";
+import { getDesktopNotificationsEnabled } from "../src/nodes/desktopNotificationPreferences";
 import { NodeLinkState } from "../src/pages/workspace/WorkspaceSidebars";
 import { loadDefaultLanguage, loadModelPreferences, saveLastSelection } from "../src/nodes/workspace/modelPreferences";
 import { firstRender, preloadWorkspace, renderApp, renderWithApi } from "./support/render";
@@ -202,6 +203,21 @@ describe("ClientSettingsView", () => {
 		renderWithApi(<ClientSettingsView section="general" onSelectSection={noop} onClose={noop} />, createFakeServer({ features: ["nodes"] }).fetch, "/workspace");
 		for (const nav of ["general", "appearance", "models", "nodes", "shortcuts", "about"]) expect(q(`[data-client-settings-nav='${nav}']`)).not.toBeNull();
 		expect(q("[data-client-settings-nav='desktop']")).toBeNull();
+	});
+
+	it("toggles Desktop notifications & Dock badge from the Desktop settings section", async () => {
+		const { desktop } = createMockDesktopState();
+		renderWithDesktop(
+			<ClientSettingsView section="desktop" onSelectSection={noop} onClose={noop} darwinDesktop version="0.9.0" />,
+			createFakeServer({ features: ["nodes"] }).fetch,
+			desktop,
+		);
+		const toggle = await waitEl<HTMLInputElement>("[data-desktop-notifications-toggle]");
+		expect(getDesktopNotificationsEnabled()).toBe(true);
+		fireEvent.click(toggle);
+		await waitFor(() => expect(getDesktopNotificationsEnabled()).toBe(false));
+		fireEvent.click(toggle);
+		await waitFor(() => expect(getDesktopNotificationsEnabled()).toBe(true));
 	});
 
 	it("falls back to live workspace nodes in Nodes & Fleet when GET /api/v1/nodes returns 403 for Desktop pko_ tokens", async () => {

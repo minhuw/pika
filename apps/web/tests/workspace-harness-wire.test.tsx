@@ -399,7 +399,7 @@ describe("WorkspacePage integration: zero-modal Draft Thread & inline Providers 
 		fireEvent.change(q("[data-provider-id='0']", modelsSettings)!, { target: { value: "openai" } });
 		fireEvent.change(q("[data-provider-url='0']", modelsSettings)!, { target: { value: "https://api.openai.com/v1" } });
 		fireEvent.change(q("[data-provider-key='0']", modelsSettings)!, { target: { value: "sk-test-1234" } });
-		fireEvent.click(q("[data-providers-sticky-bar] [data-providers-save]", modelsSettings)!);
+		fireEvent.click(q("[data-providers-save-bar][data-providers-save] button[type='submit']", modelsSettings)!);
 		await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeSave));
 
 		fireEvent.keyDown(window, { key: "Escape" });

@@ -18,6 +18,14 @@ import { cn } from "./ui";
 
 export const ScrollRootContext = createContext<HTMLElement | null>(null);
 
+/** The Client Settings pane footer's shrink-0 slot (outside the scroll root); sections portal their `<SaveBar>` here. */
+export const SettingsFooterContext = createContext<HTMLElement | null>(null);
+
+/** The settings pane footer slot element, or `null` outside Client Settings. */
+export function useSettingsFooterSlot(): HTMLElement | null {
+	return useContext(SettingsFooterContext);
+}
+
 /** The main pane's scroll element; page virtualizers scroll with it. */
 export function useScrollRoot(): HTMLElement | null {
 	return useContext(ScrollRootContext);

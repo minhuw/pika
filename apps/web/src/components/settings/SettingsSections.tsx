@@ -11,11 +11,9 @@ import type { HarnessModelProvider } from "../../nodes/workspace/modelPreference
 import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon } from "../icons";
 import { Callout, cn, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
-import { Row, RowList } from "../ui/section";
-import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 
 /**
  * Settings sections shared by the routed Settings page (`pages/Settings.tsx`), the in-app settings view
@@ -26,10 +24,40 @@ import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 const PUBLISHING_KEY = ["settings", "publishing"] as const;
 const ADOPT_CANDIDATES_KEY = ["projects", "adopt-candidates"] as const;
 const THEME_OPTIONS: readonly { id: ThemePreference; label: string; icon: "sun" | "moon" | "device" }[] = [
-	{ id: "light", label: "Light", icon: "sun" },
+	{ id: "light", label: "Light (Warm Paper)", icon: "sun" },
 	{ id: "dark", label: "Dark", icon: "moon" },
 	{ id: "system", label: "System", icon: "device" },
 ];
+
+/** Fixed miniature surface previews per theme (token values from `styles.css`, so a card reads the same in either app theme). */
+const THEME_PREVIEWS: Readonly<
+	Record<ThemePreference, { sidebar: string; canvas: string; card: string; line: string; ink: string }>
+> = {
+	light: { sidebar: "#f5f3ee", canvas: "#fcfbf8", card: "#ffffff", line: "#d4d0c6", ink: "#181816" },
+	dark: { sidebar: "#121211", canvas: "#181816", card: "#252523", line: "#41413d", ink: "#eeeeea" },
+	// System previews the light ladder; the OS picks the real one.
+	system: { sidebar: "#f5f3ee", canvas: "#fcfbf8", card: "#ffffff", line: "#d4d0c6", ink: "#181816" },
+};
+
+function ThemePreview({ pref }: { pref: ThemePreference }) {
+	const t = THEME_PREVIEWS[pref];
+	return (
+		<span aria-hidden="true" className="flex h-16 overflow-hidden rounded-xs border border-line-strong">
+			<span className="flex w-1/3 flex-col gap-1 p-1.5" style={{ backgroundColor: t.sidebar }}>
+				<span className="h-1.5 w-3/4 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.55 }} />
+				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
+				<span className="h-1.5 w-2/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
+			</span>
+			<span className="flex flex-1 flex-col gap-1.5 p-1.5" style={{ backgroundColor: t.canvas }}>
+				<span className="h-1.5 w-1/2 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.45 }} />
+				<span className="flex-1 rounded-xs border p-1" style={{ backgroundColor: t.card, borderColor: t.line }}>
+					<span className="block h-1.5 w-2/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.3 }} />
+					<span className="mt-1 block h-1.5 w-1/3 rounded-full" style={{ backgroundColor: t.ink, opacity: 0.2 }} />
+				</span>
+			</span>
+		</span>
+	);
+}
 
 export interface SettingsWorkspaceContext {
 	client?: NodesClient | null;
@@ -235,15 +263,15 @@ function AdoptLocalProjectsSection({ candidates, onAdopted }: { candidates: read
 	);
 }
 
-export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedback?: (message: string) => void; hideHeading?: boolean } = {}) {
+export function AppearanceSection({ hideHeading = false }: { onFeedback?: (message: string) => void; hideHeading?: boolean } = {}) {
 	const [pref, setPref] = useState<ThemePreference>(() => readThemePreference());
 
 	useEffect(() => subscribeThemePreference(() => setPref(readThemePreference())), []);
 
+	// The theme change is its own feedback — no toast.
 	const choose = (next: ThemePreference) => {
 		setPref(next);
 		applyThemePreference(next);
-		onFeedback?.(`Theme set to ${THEME_OPTIONS.find((opt) => opt.id === next)?.label ?? "System"}`);
 	};
 
 	return (
@@ -253,23 +281,36 @@ export function AppearanceSection({ onFeedback, hideHeading = false }: { onFeedb
 					Appearance
 				</h2>
 			)}
-			<RowList topBorder={!hideHeading} className={hideHeading ? undefined : "mt-3"}>
-				<Row
-					stackOnMobile
-					title="Color theme"
-					description="Follows your OS setting when set to System."
-					right={
-						<ToggleGroup size="sm" aria-label="Color theme" value={[pref]} onValueChange={(values) => values[0] && choose(values[0] as ThemePreference)}>
-							{THEME_OPTIONS.map((opt) => (
-								<ToggleGroupItem key={opt.id} size="sm" value={opt.id} role="radio" aria-checked={pref === opt.id} data-settings-theme-option={opt.id} className="gap-1.5">
-									<Icon name={opt.icon} size={14} />
-									<span>{opt.label}</span>
-								</ToggleGroupItem>
-							))}
-						</ToggleGroup>
-					}
-				/>
-			</RowList>
+			<p className={hideHeading ? "text-meta text-muted" : "mt-0.5 text-meta text-muted"}>
+				Applies immediately. System follows your operating system setting.
+			</p>
+			<div className="mt-3 grid grid-cols-3 gap-2.5 max-sm:grid-cols-1" role="radiogroup" aria-label="Color theme">
+				{THEME_OPTIONS.map((opt) => {
+					const selected = pref === opt.id;
+					return (
+						<Button
+							key={opt.id}
+							type="button"
+							variant="ghost"
+							role="radio"
+							aria-checked={selected}
+							data-settings-theme-option={opt.id}
+							data-theme-selected={selected ? "true" : undefined}
+							onClick={() => choose(opt.id)}
+							className={cn(
+								"flex h-auto flex-col items-stretch gap-2 rounded-md border bg-page p-2 text-left font-normal whitespace-normal",
+								selected ? "border-line-strong ring-1 ring-ink" : "border-line hover:border-line-strong",
+							)}
+						>
+							<ThemePreview pref={opt.id} />
+							<span className="flex items-center gap-1.5 px-0.5">
+								<Icon name={opt.icon} size={14} className="shrink-0 text-muted" />
+								<span className="truncate text-ui font-medium text-ink">{opt.label}</span>
+							</span>
+						</Button>
+					);
+				})}
+			</div>
 		</section>
 	);
 }
@@ -428,18 +469,19 @@ export function PublishingDataSection({
 											aria-label={`Publish ${qualifiedLabel}`}
 											onCheckedChange={(next) => update.mutate({ project, projectKey, published: next })}
 										/>
-										<button
+										<IconButton
 											type="button"
+											size="icon-xs"
+											label={`Delete project ${qualifiedLabel}`}
+											tooltip={`Delete project ${project}…`}
 											onClick={() => {
 												setNotice(null);
 												setDeleting({ project, projectKey });
 											}}
-											title={`Delete project ${project}…`}
-											aria-label={`Delete project ${qualifiedLabel}`}
-											className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-red-soft hover:text-red"
+											className="text-muted hover:bg-red-soft hover:text-red"
 										>
 											<Icon name="trash" size={14} />
-										</button>
+										</IconButton>
 									</div>
 								</li>
 							);
@@ -468,9 +510,9 @@ export function PublishingDataSection({
 			<div className="mt-8 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4 text-meta text-muted">
 				<span>Public traffic &amp; visitor origins live in Statistics.</span>
 				{onOpenStatisticsVisitors ? (
-					<button type="button" onClick={onOpenStatisticsVisitors} data-open-statistics-visitors="" className={statsLinkCls}>
+					<Button type="button" variant="ghost" size="sm" onClick={onOpenStatisticsVisitors} data-open-statistics-visitors="" className={statsLinkCls}>
 						{statsLinkBody}
-					</button>
+					</Button>
 				) : (
 					<Link to="/statistics?view=visitors" data-open-statistics-visitors="" className={statsLinkCls}>
 						{statsLinkBody}

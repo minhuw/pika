@@ -8,6 +8,7 @@
  */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CLOUD_MODELS_KEY, CLOUD_QUOTA_KEY } from "../../cloud/useCloudConversations";
 import { useApi } from "../../lib/api";
 import {
@@ -29,10 +30,15 @@ import type {
 } from "../../lib/types";
 import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon, uiIcon } from "../icons";
+import { useSettingsFooterSlot } from "../Layout";
 import { Callout, cn, ErrorState, SkeletonLines, Switch } from "../ui";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { Field } from "../ui/form-field";
 import { Input } from "../ui/input";
+import { SaveBar } from "../ui/save-bar";
+import { Disclosure } from "../ui/section";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 
 export const PROVIDERS_SETTINGS_KEY = ["settings", "providers"] as const;
@@ -172,6 +178,7 @@ export interface EditableProviderRow {
 	newModelId: string;
 	newModelName: string;
 	modelsOpen: boolean;
+	limitsOpen: boolean;
 	cloudReady?: boolean;
 	cloudIssue?: string | null;
 }
@@ -202,6 +209,7 @@ export function mapProviderEntryToEditable(entry: ProviderSettingsEntry): Editab
 		newModelId: "",
 		newModelName: "",
 		modelsOpen: models.length > 0,
+		limitsOpen: false,
 		cloudReady: entry.cloudReady,
 		cloudIssue: entry.cloudIssue ?? null,
 	};
@@ -363,14 +371,14 @@ function describeNodeSync(
 		return {
 			tone: "red",
 			label: node.error,
-			title: `rev #${nodeRev ?? "?"}: ${node.error}`,
+			title: nodeRev != null ? `Last synced configuration ${nodeRev}: ${node.error}` : node.error,
 		};
 	}
 	if (needsUpgrade) {
 		return {
 			tone: "yellow",
-			label: "pika-node < 0.11.0",
-			title: "Online node lacks cloud_agent_v1; upgrade to pika-node 0.11.0+ for automatic provider snapshot sync.",
+			label: "Needs upgrade",
+			title: "This node is too old to receive providers automatically. Upgrade pika-node to 0.11.0 or newer.",
 		};
 	}
 	const counts: string[] = [];
@@ -384,21 +392,20 @@ function describeNodeSync(
 	if (nodeRev != null && nodeRev === tenantRev && (tenantRev > 0 || !hasProviders)) {
 		return {
 			tone: "green",
-			label: `rev #${nodeRev}${countSuffix}`,
-			title: `Synced to snapshot rev #${nodeRev}${countSuffix}`,
+			label: `Up to date${countSuffix}`,
+			title: `Has the latest providers${countSuffix}`,
 		};
 	}
 	if (tenantRev > 0 || hasProviders) {
-		const revDetail = nodeRev != null ? ` · rev #${nodeRev}/${tenantRev}` : "";
 		return {
 			tone: "muted",
-			label: `${node.online ? "Syncing" : "Pending"}${revDetail}`,
+			label: node.online ? "Updating" : "Waiting to connect",
 			title: node.online
-				? `Syncing snapshot rev #${tenantRev}${nodeRev != null ? ` (current #${nodeRev})` : ""}`
-				: `Pending snapshot rev #${tenantRev} — syncs on connect`,
+				? "Catching up with the latest providers"
+				: "Will get the latest providers when it next connects",
 		};
 	}
-	return { tone: "muted", label: "—", title: "No provider snapshot synced yet" };
+	return { tone: "muted", label: "—", title: "No providers saved yet" };
 }
 
 export interface UnifiedProvidersSectionProps {
@@ -418,6 +425,7 @@ export function UnifiedProvidersSection({
 	const api = useApi();
 	const queryClient = useQueryClient();
 	const formId = useId();
+	const footerSlot = useSettingsFooterSlot();
 
 	const onSyncedRef = useRef(onSynced);
 	onSyncedRef.current = onSynced;
@@ -480,15 +488,14 @@ export function UnifiedProvidersSection({
 			setDirty(false);
 			setConfirmClearAll(false);
 			setFormError(null);
-			const rev = updated.snapshotRev ?? updated.revision;
 			const capableOnline = (updated.nodes ?? []).filter((n) => n.online && n.cloudAgentV1).length;
 			const cloudReadyCount = (updated.providers ?? []).filter((p) => p.cloudReady).length;
 			const msg =
 				capableOnline > 0
-					? `Saved snapshot rev #${rev} — syncing to ${capableOnline} online ${capableOnline === 1 ? "node" : "nodes"}${cloudEnabled && cloudReadyCount > 0 ? " and Cloud" : ""}.`
+					? `Saved — syncing to ${capableOnline} online ${capableOnline === 1 ? "node" : "nodes"}${cloudEnabled && cloudReadyCount > 0 ? " and Cloud" : ""}.`
 					: cloudEnabled && cloudReadyCount > 0
-						? `Saved snapshot rev #${rev} — active for Cloud and queued for nodes on connect.`
-						: `Saved snapshot rev #${rev} — will sync automatically when nodes connect.`;
+						? "Saved — active for Cloud and queued for nodes on connect."
+						: "Saved — will sync automatically when nodes connect.";
 			if (onFeedbackRef.current) {
 				setNotice(null);
 				onFeedbackRef.current(msg);
@@ -510,8 +517,7 @@ export function UnifiedProvidersSection({
 			setDirty(false);
 			setConfirmClearAll(false);
 			setFormError(null);
-			const rev = updated.snapshotRev ?? updated.revision;
-			const msg = `Cleared all model providers (snapshot rev #${rev}).`;
+			const msg = "Cleared all model providers.";
 			if (onFeedbackRef.current) {
 				setNotice(null);
 				onFeedbackRef.current(msg);
@@ -561,6 +567,7 @@ export function UnifiedProvidersSection({
 				newModelId: "",
 				newModelName: "",
 				modelsOpen: false,
+				limitsOpen: false,
 			},
 		]);
 	};
@@ -598,6 +605,7 @@ export function UnifiedProvidersSection({
 				newModelId: "",
 				newModelName: "",
 				modelsOpen: false,
+				limitsOpen: false,
 			},
 		]);
 	};
@@ -700,8 +708,23 @@ export function UnifiedProvidersSection({
 
 	const savedProviders = data.providers ?? [];
 
+	const saveBar = (
+		<SaveBar
+			dirty={dirty}
+			saving={saveMutation.isPending}
+			disabled={busy}
+			onDiscard={handleDiscard}
+			discardLabel="Discard"
+			saveLabel="Save & Sync"
+			savingLabel="Saving & Syncing…"
+			form={formId}
+			className="px-5"
+			data-providers-save-bar=""
+			data-providers-save=""
+		/>
+	);
 	return (
-		<section aria-labelledby="unified-providers-title" data-unified-providers-section="">
+		<section aria-labelledby="unified-providers-title" data-unified-providers-section="" className="flex min-h-0 flex-col">
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<div className="flex flex-wrap items-center gap-2">
 					<h2 id="unified-providers-title" className="text-ui font-semibold text-ink">
@@ -710,47 +733,44 @@ export function UnifiedProvidersSection({
 					{!data.vaultConfigured ? (
 						<Badge variant="yellow">Vault key not set</Badge>
 					) : savedProviders.length > 0 ? (
-						<Badge variant="green" title={`AES-256-GCM encrypted · snapshot rev #${tenantRev}`}>
+						<Badge variant="green" title="API keys are encrypted and stored on the server">
 							<span data-providers-summary="">
 								{savedProviders.length} {savedProviders.length === 1 ? "provider" : "providers"}
-								{nodes.length > 0 && tenantRev > 0 ? ` · ${syncedNodesCount}/${nodes.length} synced` : ""}
+								{nodes.length > 0 && tenantRev > 0 ? ` · ${syncedNodesCount}/${nodes.length} up to date` : ""}
 							</span>
 						</Badge>
 					) : (
 						<Badge variant="neutral">Not configured</Badge>
 					)}
-					<Badge variant="neutral" title={`Tenant snapshot revision #${tenantRev}`}>
-						<span data-providers-snapshot-rev="" className="font-mono tnum">
-							rev #{tenantRev}
-						</span>
-					</Badge>
+					<span data-providers-snapshot-rev="" className="sr-only">
+						{tenantRev}
+					</span>
 				</div>
 				<div className="flex items-center gap-2">
 					<span className="inline-flex items-center gap-1 text-meta text-subtle" title="AES-256-GCM encrypted tenant vault">
 						<Icon name="lock" {...uiIcon(14)} />
 						<span>Tenant vault</span>
 					</span>
-					<button
+					<IconButton
 						type="button"
+						size="icon-xs"
+						label="Refresh providers status"
+						tooltip={query.isFetching ? "Refreshing…" : "Refresh providers and node sync status"}
 						disabled={query.isFetching || busy}
 						aria-busy={query.isFetching || undefined}
 						onClick={() => {
 							void query.refetch();
 							onSyncedRef.current?.();
 						}}
-						title={query.isFetching ? "Refreshing…" : "Refresh providers and node sync status"}
-						aria-label="Refresh providers status"
 						data-providers-refresh=""
-						className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
 					>
 						<Icon name="refresh" {...uiIcon(14)} />
-					</button>
+					</IconButton>
 				</div>
 			</div>
 
 			<p className="mt-1 text-meta text-muted">
-				Single tenant-level provider configuration shared by Cloud Conversations, Cloud Bots, and all paired{" "}
-				<code className="code-chip">pika-node</code> machines. API keys are encrypted at rest with AES-256-GCM and synced automatically.
+				Shared by Cloud and every paired node. Keys are encrypted on the server and sync to nodes automatically.
 			</p>
 
 			{!data.vaultConfigured && (
@@ -776,8 +796,8 @@ export function UnifiedProvidersSection({
 				</div>
 			)}
 
-			<form id={formId} noValidate onSubmit={handleSave} className="mt-3 border-t border-line" data-providers-form="">
-				<div className="py-3" data-providers-list="">
+			<form id={formId} noValidate onSubmit={handleSave} className="mt-3 flex min-h-0 flex-1 flex-col border-t border-line" data-providers-form="">
+				<div className="min-h-0 flex-1 overflow-y-auto scroll-stable py-3" data-providers-list="">
 					{rows.length === 0 ? (
 						<p className="py-2 text-meta text-muted" data-providers-empty="">
 							No model providers configured yet. Add Magpie Gateway or a direct provider to enable models across Cloud and paired nodes.
@@ -828,20 +848,22 @@ export function UnifiedProvidersSection({
 														</Badge>
 													))}
 											</div>
-											<button
+											<IconButton
 												type="button"
+												size="icon-xs"
+												label={`Remove provider ${label}`}
+												tooltip={`Remove ${label}`}
 												disabled={busy}
 												onClick={() => {
 													setDirty(true);
 													setFormError(null);
 													setRows((prev) => prev.filter((_, i) => i !== idx));
 												}}
-												aria-label={`Remove provider ${label}`}
 												data-provider-remove={idx}
-												className="inline-flex size-6 items-center justify-center rounded-xs text-subtle transition-colors duration-[120ms] hover:bg-red-soft hover:text-red disabled:opacity-50"
+												className="text-subtle hover:bg-red-soft hover:text-red"
 											>
 												<Icon name="trash" {...uiIcon(14)} />
-											</button>
+											</IconButton>
 										</div>
 
 										{cloudEnabled && row.fromServer && !row.cloudReady && row.cloudIssue && (
@@ -851,10 +873,16 @@ export function UnifiedProvidersSection({
 										)}
 
 										<div className="grid gap-2 sm:grid-cols-2">
-											<div className="min-w-0">
-												<label htmlFor={`${formId}-${idx}-id`} className="mb-1 block text-meta font-medium text-muted">
-													Provider ID
-												</label>
+											<Field
+												label="Provider ID"
+												htmlFor={`${formId}-${idx}-id`}
+												className="min-w-0"
+												hint={
+													isReservedMagpieId && row.kind !== "magpie"
+														? "This ID is reserved for Magpie Gateway."
+														: undefined
+												}
+											>
 												<Input
 													id={`${formId}-${idx}-id`}
 													mono
@@ -871,17 +899,9 @@ export function UnifiedProvidersSection({
 													autoComplete="off"
 													data-provider-id={idx}
 												/>
-												{isReservedMagpieId && row.kind !== "magpie" && (
-													<p className="mt-0.5 text-meta text-yellow">
-														ID <code className="code-chip">magpie</code> is reserved for Magpie Gateway.
-													</p>
-												)}
-											</div>
+											</Field>
 
-											<div className="min-w-0">
-												<label htmlFor={`${formId}-${idx}-name`} className="mb-1 block text-meta font-medium text-muted">
-													Display name
-												</label>
+											<Field label="Display name" htmlFor={`${formId}-${idx}-name`} className="min-w-0">
 												<Input
 													id={`${formId}-${idx}-name`}
 													value={row.name}
@@ -896,10 +916,9 @@ export function UnifiedProvidersSection({
 													autoComplete="off"
 													data-provider-name={idx}
 												/>
-											</div>
+											</Field>
 
-											<div className="min-w-0">
-												<span className="mb-1 block text-meta font-medium text-muted">Kind</span>
+											<Field label="Kind" className="min-w-0">
 												<Select
 													items={PROVIDER_KIND_ITEMS}
 													value={row.kind}
@@ -926,10 +945,9 @@ export function UnifiedProvidersSection({
 														))}
 													</SelectContent>
 												</Select>
-											</div>
+											</Field>
 
-											<div className="min-w-0">
-												<span className="mb-1 block text-meta font-medium text-muted">API Protocol</span>
+											<Field label="API Protocol" className="min-w-0">
 												<Select
 													items={rowApiItems}
 													value={rowApi}
@@ -956,12 +974,20 @@ export function UnifiedProvidersSection({
 														))}
 													</SelectContent>
 												</Select>
-											</div>
+											</Field>
 
-											<div className="min-w-0 sm:col-span-2">
-												<label htmlFor={`${formId}-${idx}-url`} className="mb-1 block text-meta font-medium text-muted">
-													Base URL
-												</label>
+											<Field
+												label="Base URL"
+												htmlFor={`${formId}-${idx}-url`}
+												className="min-w-0 sm:col-span-2"
+												hint={
+													<span data-provider-url-hint={idx}>
+														{row.kind === "magpie"
+															? "Gateway address, e.g. https://magpie.example.com or http://127.0.0.1:3425"
+															: "Endpoint address, e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1"}
+													</span>
+												}
+											>
 												<Input
 													id={`${formId}-${idx}-url`}
 													mono
@@ -983,17 +1009,22 @@ export function UnifiedProvidersSection({
 													autoComplete="off"
 													data-provider-url={idx}
 												/>
-												<p className="mt-0.5 text-meta text-subtle" data-provider-url-hint={idx}>
-													{row.kind === "magpie"
-														? "Gateway origin, e.g. https://magpie.example.com or http://127.0.0.1:3425"
-														: "Endpoint URL, e.g. https://api.openai.com/v1 or http://127.0.0.1:11434/v1"}
-												</p>
-											</div>
+											</Field>
 
-											<div className="min-w-0 sm:col-span-2">
-												<label htmlFor={`${formId}-${idx}-key`} className="mb-1 block text-meta font-medium text-muted">
-													API Key
-												</label>
+											<Field
+												label="API Key"
+												htmlFor={`${formId}-${idx}-key`}
+												className="min-w-0 sm:col-span-2"
+												hint={
+													<span data-provider-key-hint={idx}>
+														{row.clearApiKey
+															? "Saved API key will be removed when saved."
+															: row.hasApiKey
+																? `Saved (${row.keyHint ?? "••••"})`
+																: "Optional for local endpoints."}
+													</span>
+												}
+											>
 												<div className="relative flex items-center">
 													<Input
 														id={`${formId}-${idx}-key`}
@@ -1022,8 +1053,11 @@ export function UnifiedProvidersSection({
 														className={row.hasApiKey ? "pr-7" : undefined}
 													/>
 													{row.hasApiKey && (
-														<button
+														<IconButton
 															type="button"
+															size="icon-xs"
+															label={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
+															tooltip={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
 															disabled={busy}
 															onClick={() => {
 																setDirty(true);
@@ -1034,28 +1068,27 @@ export function UnifiedProvidersSection({
 																	),
 																);
 															}}
-															title={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
-															aria-label={row.clearApiKey ? "Keep saved API key" : `Clear saved key (${row.keyHint ?? "••••"})`}
 															data-provider-clear-key={idx}
-															className="absolute right-0.5 inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink disabled:opacity-50"
+															className="absolute right-0.5"
 														>
 															<Icon name={row.clearApiKey ? "rotateCcw" : "close"} {...uiIcon(14)} />
-														</button>
+														</IconButton>
 													)}
 												</div>
-												<p className="mt-0.5 text-meta text-subtle" data-provider-key-hint={idx}>
-													{row.clearApiKey
-														? "Saved API key will be removed when saved."
-														: row.hasApiKey
-															? `Saved (${row.keyHint ?? "••••"}) · write-only.`
-															: "Write-only; optional for local loopback endpoints."}
-												</p>
-											</div>
+											</Field>
 
-											<div className="min-w-0">
-												<label htmlFor={`${formId}-${idx}-context-window`} className="mb-1 block text-meta font-medium text-muted">
-													Context window (optional)
-												</label>
+											<Disclosure
+												variant="row"
+												title="Limits for Cloud"
+												subtitle="Context window and output caps for Cloud conversations"
+												open={row.limitsOpen}
+												onOpenChange={(open) =>
+													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, limitsOpen: open } : r)))
+												}
+												triggerAttrs={{ "data-provider-limits-toggle": String(idx) }}
+											>
+												<div className="grid gap-2 sm:grid-cols-2">
+													<Field label="Context window" htmlFor={`${formId}-${idx}-context-window`} className="min-w-0">
 												<Input
 													id={`${formId}-${idx}-context-window`}
 													type="number"
@@ -1077,12 +1110,8 @@ export function UnifiedProvidersSection({
 													data-provider-context-window={idx}
 													className="tnum"
 												/>
-											</div>
-
-											<div className="min-w-0">
-												<label htmlFor={`${formId}-${idx}-max-tokens`} className="mb-1 block text-meta font-medium text-muted">
-													Max output tokens (optional)
-												</label>
+													</Field>
+													<Field label="Max output tokens" htmlFor={`${formId}-${idx}-max-tokens`} className="min-w-0">
 												<Input
 													id={`${formId}-${idx}-max-tokens`}
 													type="number"
@@ -1104,8 +1133,9 @@ export function UnifiedProvidersSection({
 													data-provider-max-tokens={idx}
 													className="tnum"
 												/>
-											</div>
-										</div>
+													</Field>
+												</div>
+											</Disclosure>
 
 										{headerKeys.length > 0 && (
 											<div
@@ -1140,26 +1170,26 @@ export function UnifiedProvidersSection({
 												) : originChanged ? (
 													<>
 														<span className="min-w-0 flex-1">
-															Base URL origin changed — custom headers ({headerKeys.join(", ")}) require clearing or confirmation.
+															The address changed — its custom headers ({headerKeys.join(", ")}) need clearing, or keep them for the new address.
 														</span>
 														<div className="flex flex-wrap items-center gap-2">
-															<label className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink">
-																<input
-																	type="checkbox"
+															<label htmlFor={`${formId}-${idx}-confirm-headers`} className="inline-flex cursor-pointer items-center gap-1.5 text-meta font-medium text-ink">
+																<Checkbox
+																	id={`${formId}-${idx}-confirm-headers`}
 																	checked={row.confirmHeadersForNewOrigin}
 																	disabled={busy}
 																	data-provider-confirm-headers={idx}
-																	onChange={(e) => {
+																	onCheckedChange={(checked) => {
 																		setDirty(true);
 																		setFormError(null);
 																		setRows((prev) =>
 																			prev.map((r, i) =>
-																				i === idx ? { ...r, confirmHeadersForNewOrigin: e.target.checked } : r,
+																				i === idx ? { ...r, confirmHeadersForNewOrigin: checked } : r,
 																			),
 																		);
 																	}}
 																/>
-																<span>Keep for new origin</span>
+																<span>Keep for new address</span>
 															</label>
 															<Button
 																type="button"
@@ -1186,7 +1216,7 @@ export function UnifiedProvidersSection({
 												) : (
 													<>
 														<span data-provider-headers-preserved={idx}>
-															Preserving {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}) on same origin.
+															Keeping {headerKeys.length} custom {headerKeys.length === 1 ? "header" : "headers"} ({headerKeys.join(", ")}).
 														</span>
 														<Button
 															type="button"
@@ -1209,24 +1239,19 @@ export function UnifiedProvidersSection({
 											</div>
 										)}
 
-										{/* Optional portable models[] list display & editor */}
-										<div className="pt-0.5" data-provider-models={idx}>
-											<button
-												type="button"
-												onClick={() =>
-													setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, modelsOpen: !r.modelsOpen } : r)))
-												}
-												aria-expanded={row.modelsOpen}
-												data-provider-models-toggle={idx}
-												className="inline-flex h-6 items-center gap-1 rounded-xs px-1.5 text-meta font-medium text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
-											>
-												<Icon name={row.modelsOpen ? "chevronDown" : "chevronRight"} {...uiIcon(14)} />
-												<span>
-													Portable models ({row.models.length})
-												</span>
-											</button>
+										{/* Optional portable models[] list display & editor — full width, outside the two-column grid above. */}
+										<div className="w-full pt-0.5" data-provider-models={idx}>
+										<Disclosure
+											variant="row"
+											title={`Models (${row.models.length})`}
+											subtitle="Pinned model list, or auto-discovered when empty"
+											open={row.modelsOpen}
+											onOpenChange={(open) =>
+												setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, modelsOpen: open } : r)))
+											}
+											triggerAttrs={{ "data-provider-models-toggle": String(idx) }}
+										>
 
-											{row.modelsOpen && (
 												<div className="mt-2 space-y-2 pl-2">
 													{row.models.length > 0 ? (
 														<div className="flex flex-wrap gap-1.5">
@@ -1234,17 +1259,18 @@ export function UnifiedProvidersSection({
 																<span
 																	key={`${model.id}-${modelIdx}`}
 																	data-provider-model-chip={model.id}
-																	className="inline-flex h-6 items-center gap-1.5 rounded-xs bg-page px-2 text-meta text-ink"
+																	title={model.id}
+																	className="inline-flex h-6 max-w-full min-w-0 items-center gap-1.5 rounded-xs bg-page px-2 text-meta text-ink"
 																>
-																	<span className="font-mono">{model.id}</span>
+																	<span className="min-w-0 truncate font-mono">{model.id}</span>
 																	{model.name && model.name !== model.id && (
-																		<span className="text-muted">{model.name}</span>
+																		<span className="min-w-0 truncate text-muted">{model.name}</span>
 																	)}
-																	<button
+																	<IconButton
 																		type="button"
+																		size="icon-xs"
+																		label={`Remove model ${model.id}`}
 																		disabled={busy}
-																		aria-label={`Remove model ${model.id}`}
-																		data-provider-model-remove={model.id}
 																		onClick={() => {
 																			setDirty(true);
 																			setFormError(null);
@@ -1256,16 +1282,17 @@ export function UnifiedProvidersSection({
 																				),
 																			);
 																		}}
-																		className="inline-flex size-4 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+																		data-provider-model-remove={model.id}
+																		className="size-4 shrink-0 text-subtle"
 																	>
 																		<Icon name="close" {...uiIcon(14)} />
-																	</button>
+																	</IconButton>
 																</span>
 															))}
 														</div>
 													) : (
 														<p className="text-meta text-subtle">
-															Leave empty to auto-discover models from the gateway, or pin explicit portable model IDs below.
+															Leave empty to discover models automatically, or pin the models you use.
 														</p>
 													)}
 
@@ -1307,7 +1334,7 @@ export function UnifiedProvidersSection({
 															placeholder="Display name (optional)"
 															aria-label={`Add model name for provider ${idx + 1}`}
 															data-provider-model-name-input={idx}
-															className="font-sans"
+
 														/>
 														<Button
 															type="button"
@@ -1323,8 +1350,9 @@ export function UnifiedProvidersSection({
 														</Button>
 													</div>
 												</div>
-											)}
-										</div>
+										</Disclosure>
+									</div>
+									</div>
 									</div>
 								);
 							})}
@@ -1417,12 +1445,14 @@ export function UnifiedProvidersSection({
 						</Callout>
 					</div>
 				)}
-			</form>
 
-			{/* Read-only fleet node snapshot sync status */}
+			</form>
+			{footerSlot ? createPortal(saveBar, footerSlot) : saveBar}
+
+			{/* Paired-node provider sync status (read-only) */}
 			<div className="mt-4" data-providers-nodes-sync="">
 				<div className="flex flex-wrap items-center justify-between gap-2">
-					<h3 className="text-meta font-semibold text-ink">Fleet node snapshot sync</h3>
+					<h3 className="text-meta font-semibold text-ink">Devices</h3>
 					<span className="inline-flex items-center gap-1.5 text-meta text-muted tnum">
 						<Icon name="wifi" {...uiIcon(14)} className="text-subtle" />
 						<span>
@@ -1431,15 +1461,15 @@ export function UnifiedProvidersSection({
 					</span>
 				</div>
 				<p className="mt-0.5 text-meta text-subtle">
-					Read-only sync status. Paired nodes pull this tenant snapshot automatically without per-node overrides.
+					Read-only. Paired nodes get these providers automatically when they connect.
 				</p>
 
 				{nodes.length === 0 ? (
 					<p className="mt-2 border-y border-line py-2.5 text-meta text-muted" data-providers-nodes-empty="">
-						No nodes paired yet. Newly paired machines automatically pull the latest provider snapshot on connect.
+						No nodes paired yet. Newly paired machines get these providers automatically when they connect.
 					</p>
 				) : (
-					<ul className="mt-2 border-t border-line" data-providers-nodes-table="">
+					<ul className="mt-2 divide-y divide-line border-t border-line" data-providers-nodes-table="">
 						{nodes.map((node) => {
 							const needsUpgrade = node.online && !node.cloudAgentV1;
 							const status = describeNodeSync(node, tenantRev, savedProviders.length > 0);
@@ -1447,7 +1477,7 @@ export function UnifiedProvidersSection({
 								<li
 									key={node.nodeId}
 									data-provider-node-row={node.nodeId}
-									className="flex flex-wrap items-center justify-between gap-2 border-b border-line py-2"
+									className="flex flex-wrap items-center justify-between gap-2 py-2"
 								>
 									<div className="flex min-w-0 items-center gap-2">
 										<span
@@ -1456,7 +1486,7 @@ export function UnifiedProvidersSection({
 										/>
 										<span className="min-w-0 truncate text-meta font-medium text-ink">{node.name}</span>
 										{needsUpgrade && (
-											<Badge variant="yellow" title="Upgrade to pika-node 0.11.0+ for automatic provider snapshot sync">
+											<Badge variant="yellow" title="This node is too old to receive providers automatically. Upgrade pika-node to 0.11.0 or newer.">
 												<span data-provider-node-needs-upgrade={node.nodeId}>Needs upgrade</span>
 											</Badge>
 										)}
@@ -1497,26 +1527,6 @@ export function UnifiedProvidersSection({
 				)}
 			</div>
 
-			{/* Floating sticky unsaved changes bar */}
-			{dirty && (
-				<div
-					data-providers-sticky-bar=""
-					className="sticky bottom-4 z-30 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-sm border border-line-strong bg-float px-3.5 py-2 shadow-float"
-				>
-					<div className="flex items-center gap-2 text-meta">
-						<span className="size-1.5 shrink-0 rounded-full bg-yellow-glyph" />
-						<span className="font-medium text-ink">Unsaved provider changes</span>
-					</div>
-					<div className="flex items-center gap-1.5">
-						<Button type="button" variant="outline" size="sm" disabled={busy} onClick={handleDiscard} data-providers-discard="">
-							Discard
-						</Button>
-						<Button type="submit" form={formId} size="sm" disabled={busy} data-providers-save="">
-							{saveMutation.isPending ? "Saving & Syncing…" : "Save & Sync"}
-						</Button>
-					</div>
-				</div>
-			)}
 		</section>
 	);
 }

@@ -29,7 +29,7 @@ import { errorMessage } from "../../nodes/workspace/threadCanvasHooks";
 import { Icon } from "../icons";
 import { Callout, cn, EmptyState, ErrorState, SkeletonLines, Switch } from "../ui";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
+import { Button, IconButton } from "../ui/button";
 import { DismissibleNotice } from "../ui/callout";
 import { Input } from "../ui/input";
 import { Disclosure, Row, RowList } from "../ui/section";
@@ -340,9 +340,16 @@ export function NodesSettingsSection({
 			<section data-nodes-fleet-section="" data-node-detail={activeNode.id}>
 				<div className="border-b border-line pb-4">
 					<nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-meta text-muted">
-						<button type="button" onClick={() => setSelectedNodeId(null)} data-node-detail-back="" className="hover:text-ink hover:underline underline-offset-2 max-sm:inline-flex max-sm:h-11 max-sm:items-center">
+						<Button
+							type="button"
+							variant="ghost"
+							size="sm"
+							onClick={() => setSelectedNodeId(null)}
+							data-node-detail-back=""
+							className="h-auto px-0 py-0 text-meta font-normal text-muted underline-offset-2 hover:text-ink hover:underline max-sm:h-11"
+						>
 							Nodes
-						</button>
+						</Button>
 						<Icon name="chevronRight" size={14} className="text-subtle" />
 						<span className="font-medium text-ink">{activeNode.name}</span>
 					</nav>
@@ -374,37 +381,37 @@ export function NodesSettingsSection({
 									<Button type="submit" disabled={!isValidDeviceName(renameDraft) || renameBusy} data-rename-node-save="">
 										{renameBusy ? "Saving…" : "Save"}
 									</Button>
-									<button
+									<IconButton
 										type="button"
+										label="Cancel rename"
+										size="icon-xs"
+										tooltip="Cancel rename"
 										onClick={() => {
 											setRenaming(false);
 											setRenameError(null);
 										}}
-										title="Cancel rename"
-										aria-label="Cancel rename"
-										className="inline-flex size-6 items-center justify-center rounded-xs text-muted hover:bg-hover hover:text-ink"
 									>
 										<Icon name="close" size={14} />
-									</button>
+									</IconButton>
 								</form>
 							) : (
 								<>
 									<h2 className="truncate text-heading font-semibold text-ink">{activeNode.name}</h2>
 									{!restricted && (
-										<button
+										<IconButton
 											type="button"
+											label={`Rename ${activeNode.name}`}
+											size="icon-xs"
+											tooltip={`Rename ${activeNode.name}`}
 											onClick={() => {
 												setRenameDraft(activeNode.name);
 												setRenameError(null);
 												setRenaming(true);
 											}}
-											title={`Rename ${activeNode.name}`}
-											aria-label={`Rename ${activeNode.name}`}
 											data-rename-node-btn={activeNode.id}
-											className="inline-flex size-6 items-center justify-center rounded-xs text-muted transition-colors duration-[120ms] hover:bg-hover hover:text-ink"
 										>
 											<Icon name="pencil" size={14} />
-										</button>
+										</IconButton>
 									)}
 								</>
 							)}
@@ -424,16 +431,17 @@ export function NodesSettingsSection({
 						{activeLive?.info.version && <span className="font-mono">{activeLive.info.version}</span>}
 						<span className="inline-flex items-center gap-1 font-mono" data-node-id={activeNode.id}>
 							<span>{activeNode.id}</span>
-							<button
+							<IconButton
 								type="button"
+								label={`Copy ID of ${activeNode.name}`}
+								size="icon-xs"
+								tooltip={copiedId ? "Copied" : "Copy node ID"}
 								onClick={() => void copyId(activeNode.id)}
-								title={copiedId ? "Copied" : "Copy node ID"}
-								aria-label={`Copy ID of ${activeNode.name}`}
 								data-copy-node-id=""
-								className="inline-flex size-5 items-center justify-center rounded-xs text-subtle hover:bg-hover hover:text-ink"
+								className="size-5 text-subtle"
 							>
 								<Icon name={copiedId ? "check" : "copy"} size={14} />
-							</button>
+							</IconButton>
 						</span>
 						<span className="inline-flex items-center gap-1 tnum" title={lastSeen.full}>
 							<Icon name="clock" size={14} />
@@ -514,7 +522,7 @@ export function NodesSettingsSection({
 							Model providers sync automatically from Settings › Models &amp; Providers.
 						</p>
 						<RowList topBorder className="mt-3">
-							<div className="py-2.5">
+							<div>
 								<Disclosure
 									variant="row"
 									open={lspOpen}
@@ -553,7 +561,7 @@ export function NodesSettingsSection({
 								</Disclosure>
 							</div>
 
-							<div className="py-2.5">
+							<div>
 								<Disclosure
 									variant="row"
 									open={sandboxOpen}
@@ -591,7 +599,7 @@ export function NodesSettingsSection({
 							</div>
 
 							{activeNeedsCloudUpgrade && (
-								<div className="py-3">
+								<div className="py-2">
 									<NeedsUpgradeBanner
 										nodeName={activeNode.name}
 										{...(activeNodeVersion ? { version: activeNodeVersion } : {})}
@@ -600,7 +608,7 @@ export function NodesSettingsSection({
 								</div>
 							)}
 
-							<div className="py-2.5">
+							<div>
 								<Disclosure
 									variant="row"
 									open={cloudOpen}
@@ -767,13 +775,15 @@ export function NodesSettingsSection({
 								<>
 									{" "}
 									on the{" "}
-									<button
+									<Button
 										type="button"
+										variant="ghost"
+										size="sm"
+										className="h-auto px-0.5 py-0 font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
 										onClick={() => void desktopBridge.openExternal(manageInBrowserUrl)}
-										className="font-medium text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
 									>
-										web hub ↗
-									</button>
+										web hub
+									</Button>
 									.
 								</>
 							) : (
@@ -798,17 +808,19 @@ export function NodesSettingsSection({
 					<code className="code-chip">pika-node join</code>.
 				</EmptyState>
 			) : (
-				<ul className="mt-3 border-t border-line" data-node-list="">
+				<ul className="mt-3 divide-y divide-line border-t border-line" data-node-list="">
 					{items.map((node) => {
 						const live = liveById.get(node.id);
 						const lastSeen = formatLastSeen(node.lastSeenAt);
 						return (
-							<li key={node.id} data-settings-node-row={node.id} data-node={node.id} className="border-b border-line">
-								<button
+							<li key={node.id} data-settings-node-row={node.id} data-node={node.id}>
+								<Button
 									type="button"
+									variant="ghost"
+									size="sm"
 									onClick={() => setSelectedNodeId(node.id)}
 									data-open-node={node.id}
-									className="flex w-full items-center justify-between gap-3 px-1.5 py-2.5 text-left transition-colors duration-[120ms] hover:bg-hover"
+									className="flex h-auto w-full items-center justify-between gap-3 rounded-none px-1.5 py-2.5 text-left font-normal whitespace-normal hover:bg-hover"
 								>
 									<div className="flex min-w-0 flex-1 items-center gap-2.5">
 										<span className={cn("size-1.5 shrink-0 rounded-full", node.online ? "bg-green" : "bg-subtle/45")} title={node.online ? "Online" : "Offline"} />
@@ -835,7 +847,7 @@ export function NodesSettingsSection({
 										<Badge variant={node.online ? "green" : "neutral"}>{formatChannelLabel(live?.link.kind, node.online, "Online")}</Badge>
 										<Icon name="chevronRight" size={14} className="text-subtle" />
 									</div>
-								</button>
+								</Button>
 							</li>
 						);
 					})}

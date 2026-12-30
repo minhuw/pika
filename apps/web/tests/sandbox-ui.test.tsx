@@ -4,7 +4,7 @@
  * capability gating, and degraded diagnostics. Pure props + stub clients;
  * no timers or network.
  */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { NodeSandboxSettingsPanel } from "../src/components/settings/NodeSandboxSettingsPanel";
 import { PikaApi } from "../src/lib/api";
@@ -216,7 +216,7 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 		{
 			name: "config.json wins",
 			result: statusResult({ diagnostic: diagnostic({ defaultSource: "config.json", defaultEnabled: false }) }),
-			winning: /Node config/,
+			winning: /This node's default/,
 		},
 		{
 			name: "sandbox.json wins",
@@ -224,7 +224,7 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 				diagnostic: diagnostic({ defaultSource: "sandbox.json", defaultEnabled: false }),
 				overrideFilePresent: true,
 			}),
-			winning: /sandbox\.json override/,
+			winning: /Operator override/,
 		},
 		{
 			name: "invalid config falls back to platform",
@@ -236,9 +236,9 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 	for (const { name, result, winning } of cases) {
 		it(`highlights the winning level: ${name}`, async () => {
 			await renderPanel({ status: result, clientRole: "admin" });
-			expect(await screen.findByText(/Precedence \(highest wins\)/)).not.toBeNull();
-			expect(screen.getByText("Winning")).not.toBeNull();
-			expect(screen.getByText(/Effective for new sessions/)).not.toBeNull();
+			fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
+			expect(await screen.findByText(/Effective for new sessions/)).not.toBeNull();
+			expect(screen.getByText("Applies")).not.toBeNull();
 			const ladder = document.querySelector("[data-sandbox-ladder]");
 			expect(ladder?.querySelector("[data-sandbox-winning-label]")?.textContent).toMatch(winning);
 			const winningRow = ladder?.querySelector("[data-sandbox-winning='true']");
@@ -248,7 +248,7 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 
 	it("renders all five ladder levels including exec floor and session", async () => {
 		await renderPanel({ status: statusResult(), clientRole: "admin" });
-		await screen.findByText(/Precedence \(highest wins\)/);
+		fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
 		for (const level of ["exec_floor", "session", "sandbox_json", "config", "platform"]) {
 			expect(document.querySelector(`[data-sandbox-level="${level}"]`)).not.toBeNull();
 		}
@@ -256,7 +256,7 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 		expect(screen.getByText(/per-session switch in the composer/)).not.toBeNull();
 	});
 
-	it("keeps the Platform default fallback row invariant when toggling Node default Off <-> On", async () => {
+	it("keeps the Platform default fallback row invariant when toggling the node's own default Off <-> On", async () => {
 		const config = vi.fn(async (_nodeId: string, body: { enabled?: boolean | null }) =>
 			statusResult({
 				diagnostic: diagnostic({
@@ -280,41 +280,74 @@ describe("NodeSandboxSettingsPanel ladder", () => {
 		} as unknown as NodesClient;
 
 		render(<NodeSandboxSettingsPanel nodeId={NODE_ID} nodeName="QA Mac" client={client} clientRole="admin" />);
-		await screen.findByText(/Precedence \(highest wins\)/);
+		const sandboxSwitch = await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
 
 		const platformRow = () => document.querySelector("[data-sandbox-level='platform']")!;
 		const configRow = () => document.querySelector("[data-sandbox-level='config']")!;
 
-		// Node default Off: Node config wins and reports off, Platform default remains "Defaults to on"
-		expect(configRow().textContent).toContain("Set to off in config.json.");
+		// Node default Off: this node's default applies and reports off, Platform default remains "Defaults to on"
+		expect(configRow().textContent).toContain("Set to off for this node.");
 		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
 		expect(platformRow().textContent).not.toContain("Defaults to off");
 
-		// Flip Node default to On: Platform default row stays invariant
-		fireEvent.click(screen.getByRole("button", { name: "On" }));
-		await waitFor(() => expect(configRow().textContent).toContain("Set to on in config.json."));
+		// Flip to On via the switch: Platform default row stays invariant
+		fireEvent.click(sandboxSwitch);
+		await waitFor(() => expect(configRow().textContent).toContain("Set to on for this node."));
 		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
 
-		// Flip Node default back to Off: Platform default row STILL stays invariant
-		fireEvent.click(screen.getByRole("button", { name: "Off" }));
-		await waitFor(() => expect(configRow().textContent).toContain("Set to off in config.json."));
-		expect(platformRow().textContent).toContain("Defaults to on on this platform.");
-		expect(platformRow().textContent).not.toContain("Defaults to off");
+		// Flip back to Off: Platform default row STILL stays invariant
+		fireEvent.click(sandboxSwitch);
+		await waitFor(() => expect(configRow().textContent).toContain("Set to off for this node."));
+
+		// Back to the platform default removes this node's own setting entirely
+		fireEvent.click(screen.getByRole("button", { name: /Use platform default/i }));
+		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { enabled: null }));
 	});
 });
 
 describe("NodeSandboxSettingsPanel mutations", () => {
-	it("calls node.sandbox_config {enabled:null} for Platform default and {enabled:false} for Off", async () => {
+	it("pins this node's own default to the displayed effective value instead of flipping it (Astra 6.3 P1-1)", async () => {
+		const { config } = await renderPanel({ status: statusResult(), clientRole: "admin" });
+		const sandboxSwitch = await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		// While following the platform the switch shows the effective value (on);
+		// toggling it writes that node's own default, and the button below pins the same value.
+		expect(sandboxSwitch.getAttribute("aria-checked")).toBe("true");
+		expect(sandboxSwitch.getAttribute("data-disabled")).toBeNull();
+		expect(screen.getByText(/follow the platform default/)).not.toBeNull();
+		// "Set this node's own default" writes the displayed value (true), never a silent OFF.
+		fireEvent.click(screen.getByRole("button", { name: /Set this node's own default/i }));
+		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { enabled: true }));
+		expect(config).not.toHaveBeenCalledWith(NODE_ID, { enabled: false });
+	});
+
+	it("blocks every default change while the node setting is invalid (Astra 6.3 P1-1)", async () => {
+		const { config } = await renderPanel({
+			status: statusResult({ diagnostic: diagnostic({ defaultSource: "invalid", defaultEnabled: true }) }),
+			clientRole: "admin",
+		});
+		expect(await screen.findByText(/Blocked — invalid setting/)).not.toBeNull();
+		expect(screen.getByText(/changes are blocked/)).not.toBeNull();
+		const sandboxSwitch = screen.getByRole("switch", { name: /OS sandbox by default/i });
+		expect(sandboxSwitch.getAttribute("data-disabled")).not.toBeNull();
+		const setOwn = screen.getByRole("button", { name: /Set this node's own default/i });
+		expect((setOwn as HTMLButtonElement).disabled).toBe(true);
+		fireEvent.click(setOwn);
+		fireEvent.click(sandboxSwitch);
+		expect(config).not.toHaveBeenCalled();
+	});
+
+	it("calls node.sandbox_config {enabled:null} for Use platform default and {enabled:false} for Off", async () => {
 		const { config } = await renderPanel({
 			status: statusResult({ diagnostic: diagnostic({ defaultSource: "config.json", defaultEnabled: true }) }),
 			configResult: statusResult(),
 			clientRole: "admin",
 		});
-		await screen.findByText(/Precedence \(highest wins\)/);
-		fireEvent.click(screen.getByRole("button", { name: "Platform default" }));
+		const sandboxSwitch = await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		fireEvent.click(screen.getByRole("button", { name: /Use platform default/i }));
 		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { enabled: null }));
 
-		fireEvent.click(screen.getByRole("button", { name: "Off" }));
+		fireEvent.click(sandboxSwitch);
 		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { enabled: false }));
 	});
 
@@ -324,20 +357,24 @@ describe("NodeSandboxSettingsPanel mutations", () => {
 			configResult: statusResult({ overrideFilePresent: false }),
 			clientRole: "admin",
 		});
-		await screen.findByText(/Precedence \(highest wins\)/);
-		expect(screen.getByText("Present")).not.toBeNull();
+		const sandboxSwitch = await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		expect(sandboxSwitch.getAttribute("data-disabled")).not.toBeNull();
+		fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
 		fireEvent.click(screen.getByRole("button", { name: /Clear override file/i }));
 		await waitFor(() => expect(config).toHaveBeenCalledWith(NODE_ID, { clearOverrideFile: true }));
+		cleanup();
 
 		const absent = stubClient({ status: statusResult({ overrideFilePresent: false }) });
 		render(<NodeSandboxSettingsPanel nodeId={NODE_ID} nodeName="dev-box" client={absent.client} clientRole="admin" />);
-		const button = await screen.findByRole("button", { name: /Clear override file/i });
-		expect((button as HTMLButtonElement).disabled).toBe(true);
+		await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
+		expect(screen.queryByRole("button", { name: /Clear override file/i })).toBeNull();
 	});
 
 	it("re-checks the probe via node.sandbox_status {refreshProbe:true}", async () => {
 		const { status } = await renderPanel({ status: statusResult(), clientRole: "admin" });
-		await screen.findByText(/Precedence \(highest wins\)/);
+		await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		fireEvent.click(await screen.findByRole("button", { name: /Backend check/i }));
 		fireEvent.click(screen.getByRole("button", { name: /Re-check probe/i }));
 		await waitFor(() => expect(status).toHaveBeenCalledWith(NODE_ID, true));
 	});
@@ -348,9 +385,12 @@ describe("NodeSandboxSettingsPanel mutations", () => {
 			clientRole: "member",
 		});
 		await screen.findByText(/Admin access is required/);
+		const sandboxSwitch = screen.getByRole("switch", { name: /OS sandbox by default/i });
+		expect(sandboxSwitch.getAttribute("data-disabled")).not.toBeNull();
+		fireEvent.click(await screen.findByRole("button", { name: /How the default is decided/i }));
 		const clear = screen.getByRole("button", { name: /Clear override file/i });
 		expect((clear as HTMLButtonElement).disabled).toBe(true);
-		fireEvent.click(screen.getByRole("button", { name: "Off" }));
+		fireEvent.click(sandboxSwitch);
 		expect(config).not.toHaveBeenCalled();
 	});
 });
@@ -379,8 +419,9 @@ describe("NodeSandboxSettingsPanel degradation", () => {
 			}),
 			clientRole: "admin",
 		});
-		await screen.findByText(/Precedence \(highest wins\)/);
-		expect(screen.getAllByText("Probe failed").length).toBeGreaterThan(0);
+		await screen.findByRole("switch", { name: /OS sandbox by default/i });
+		expect(screen.getAllByText("Failed").length).toBeGreaterThan(0);
+		fireEvent.click(await screen.findByRole("button", { name: /Backend check/i }));
 		expect(screen.getByText("bubblewrap probe failed")).not.toBeNull();
 		expect(screen.getByText(INSTALL_HINT)).not.toBeNull();
 	});
