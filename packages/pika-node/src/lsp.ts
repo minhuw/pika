@@ -516,6 +516,7 @@ export class LspManager {
 	#inFlightOpens = new Map<SubscriberKey, { cancelled: boolean; hasRealpath: boolean }>();
 
 	#servers = new Map<string, ServerInstance>();
+	#tearingDownServers = new Set<ServerInstance>();
 	#stuckServers = new Set<ServerInstance>();
 	#serverHistory = new Map<string, ServerHistory>();
 	#docLanes = new Map<string, Promise<unknown>>();
@@ -527,6 +528,7 @@ export class LspManager {
 	#nextSubIncarnation = 0;
 	#nextDiagEventId = 0;
 	#pendingSpawns = 0;
+	#pendingSpawnServerIds = new Map<string, number>();
 	#queuedAgentCooldownUntil = 0;
 
 	// Combined committed + pending admission counters (RFC-011 §4.1.3)
@@ -2859,6 +2861,21 @@ export class LspManager {
 		return await this.#installer.uninstall(peer, params.serverId, params.forceClearQuarantine === true);
 	}
 
+	/** Returns true if any active, tearing-down, stuck, or pending-spawn server matches `serverId` (used by GC). */
+	hasActiveServer(serverId: string): boolean {
+		if ((this.#pendingSpawnServerIds.get(serverId) ?? 0) > 0) return true;
+		for (const server of this.#servers.values()) {
+			if (server.serverId === serverId) return true;
+		}
+		for (const server of this.#tearingDownServers) {
+			if (server.serverId === serverId) return true;
+		}
+		for (const stuck of this.#stuckServers) {
+			if (stuck.serverId === serverId) return true;
+		}
+		return false;
+	}
+
 	/** Stops all live servers for `serverId` (used by Step 2 `LspInstaller.uninstall` / promotion). */
 	async stopServersForId(serverId: string, reason: ServerTeardownKind = "idle_stop"): Promise<void> {
 		const matching = [...this.#servers.values()].filter((s) => s.serverId === serverId);
@@ -2982,20 +2999,30 @@ export class LspManager {
 
 		// Reserve cold spawn slot & MemoryBudget BEFORE spawning
 		this.#pendingSpawns++;
+		this.#pendingSpawnServerIds.set(spec.serverId, (this.#pendingSpawnServerIds.get(spec.serverId) ?? 0) + 1);
 		let pendingReleased = false;
 		const releasePendingSpawn = () => {
 			if (!pendingReleased) {
 				pendingReleased = true;
 				this.#pendingSpawns = Math.max(0, this.#pendingSpawns - 1);
+				const prev = this.#pendingSpawnServerIds.get(spec.serverId) ?? 0;
+				if (prev <= 1) this.#pendingSpawnServerIds.delete(spec.serverId);
+				else this.#pendingSpawnServerIds.set(spec.serverId, prev - 1);
 			}
 		};
 
 		const requestedReserve = Math.max(MIN_SPAWN_RESERVE_BYTES, history.lastObservedGroupRssBytes);
-		const memAdmit = await this.#options.memoryBudget.admitOptionalReservation(requestedReserve, {
-			headroomBytes: SPAWN_HEADROOM_BYTES,
-			maxAgeMs: 2_000,
-			timeoutMs: 1_000,
-		});
+		let memAdmit: Awaited<ReturnType<MemoryBudget["admitOptionalReservation"]>>;
+		try {
+			memAdmit = await this.#options.memoryBudget.admitOptionalReservation(requestedReserve, {
+				headroomBytes: SPAWN_HEADROOM_BYTES,
+				maxAgeMs: 2_000,
+				timeoutMs: 1_000,
+			});
+		} catch (error) {
+			releasePendingSpawn();
+			throw error;
+		}
 		if (!memAdmit.ok) {
 			releasePendingSpawn();
 			const cooldown = this.#recordMemoryCooldown(history);
@@ -4689,6 +4716,7 @@ export class LspManager {
 			}
 
 			// Remove from live map immediately so new opens see clean state / cooldown
+			this.#tearingDownServers.add(server);
 			if (this.#servers.get(server.serverKey) === server) {
 				this.#servers.delete(server.serverKey);
 			}
@@ -4805,7 +4833,11 @@ export class LspManager {
 			}
 
 			// 4. Physical process group cleanup (`<= 800 ms` via watchdog `fd 3` EOF, or direct fallback!)
-			await this.#terminateServerProcessGroup(server, kind);
+			try {
+				await this.#terminateServerProcessGroup(server, kind);
+			} finally {
+				this.#tearingDownServers.delete(server);
+			}
 		})();
 
 		server.cleanupPromise = cleanup;
@@ -4888,6 +4920,7 @@ export class LspManager {
 	}
 
 	#releaseServerPhysicalResources(server: ServerInstance): void {
+		this.#tearingDownServers.delete(server);
 		this.#stuckServers.delete(server);
 		if (server.postReadyReserveTimer) {
 			clearTimeout(server.postReadyReserveTimer);

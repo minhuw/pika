@@ -853,6 +853,14 @@ export function hasUnackedSourceTransitions(db: DatabaseSync, pairingGen: number
 	return row?.ok === 1;
 }
 
+/** Deletes acknowledged `source_transitions` rows created at or before `olderThanMs` (used by GC). */
+export function pruneAckedSourceTransitions(db: DatabaseSync, olderThanMs: number): number {
+	const res = db
+		.prepare("DELETE FROM source_transitions WHERE acked = 1 AND created_at <= ?")
+		.run(olderThanMs);
+	return Number(res.changes ?? 0);
+}
+
 /**
  * Pure serializer from a persisted `source_transitions` row to its exact `cloud_agent.event` wire
  * frame so initial emission and reconnect/retry resends produce identical payloads.

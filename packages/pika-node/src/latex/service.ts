@@ -1,8 +1,8 @@
 /** Compiles LaTeX documents for connected clients: one working directory per document, one compilation of it at a time. */
 import { createHash } from "node:crypto";
-import { constants, existsSync } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { constants, existsSync, realpathSync } from "node:fs";
+import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { join, sep } from "node:path";
 import { fromBase64Url, LATEX_LIMITS, type LatexCompileResult, type LatexFile, type LatexOutput, type LatexOverlay, type LatexStatusResult, type Request, toBase64Url } from "@pika/protocol/protocol";
 import type { Peer } from "../daemon.ts";
 import { NodeError } from "../errors.ts";
@@ -178,6 +178,9 @@ export class LatexService {
 	readonly #placed = new Map<string, { main: string; shim: boolean; files: Map<string, PlacedEntry> }>();
 	#engines = 0;
 	#installing: Promise<void> | undefined;
+	#probingCount = 0;
+	#preparingCount = 0;
+	#gcClearing = false;
 	readonly #closing = new AbortController();
 	#confined = false;
 	#disposed = false;
@@ -202,8 +205,115 @@ export class LatexService {
 		return false;
 	}
 
+	/** Returns true while any compile, queue, upload, install, confinement probe, or GC clear is active. */
+	isBusyForGc(): boolean {
+		if (
+			this.#gcClearing ||
+			this.#engines > 0 ||
+			this.#installing !== undefined ||
+			this.#toolchain.isInstalling ||
+			this.#probingCount > 0 ||
+			this.#preparingCount > 0
+		) {
+			return true;
+		}
+		for (const uploads of this.#uploads.values()) {
+			if (uploads.size > 0) return true;
+		}
+		for (const doc of this.#docs.values()) {
+			if (doc.running !== undefined || doc.pumping !== undefined || doc.queue.length > 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Safely clears the Tectonic toolchain cache (or a specific subdirectory inside it) for GC when idle.
+	 * Rejects concurrent LaTeX entry points while clearing and resets in-memory confinement/index caches.
+	 */
+	async clearCacheForGc(targetDir?: string): Promise<{ removed: boolean; reason?: "process" }> {
+		if (this.isBusyForGc()) return { removed: false, reason: "process" };
+		this.#gcClearing = true;
+		const resetInMemoryState = () => {
+			this.#confined = false;
+			this.#toolchain.resetCacheState();
+			this.#placed.clear();
+			this.#folderHashCache.clear();
+		};
+		try {
+			let tectonicRoot: string;
+			try {
+				tectonicRoot = realpathSync(this.#options.toolsDirectory);
+			} catch (error) {
+				if (isMissing(error)) {
+					resetInMemoryState();
+					return { removed: false };
+				}
+				throw error;
+			}
+			const rootPrefix = tectonicRoot.endsWith(sep) ? tectonicRoot : `${tectonicRoot}${sep}`;
+			const isStrictlyInside = (candidate: string): boolean => candidate !== tectonicRoot && candidate.startsWith(rootPrefix);
+
+			if (targetDir !== undefined) {
+				let targetStat;
+				try {
+					targetStat = await lstat(targetDir);
+				} catch (error) {
+					if (isMissing(error)) {
+						if (!isStrictlyInside(canonicalPath(targetDir))) {
+							throw new NodeError("invalid", `LaTeX cache target is outside tectonic root: ${targetDir}`);
+						}
+						resetInMemoryState();
+						return { removed: false };
+					}
+					throw error;
+				}
+				if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+					throw new NodeError("invalid", `LaTeX cache target must be a real directory: ${targetDir}`);
+				}
+				const realTarget = await realpath(targetDir);
+				if (!isStrictlyInside(realTarget)) {
+					throw new NodeError("invalid", `LaTeX cache target must be strictly inside tectonic root: ${targetDir}`);
+				}
+				try {
+					await rm(realTarget, { recursive: true, force: false });
+				} finally {
+					resetInMemoryState();
+				}
+				return { removed: true };
+			}
+
+			const entries = await readdir(tectonicRoot);
+			let removedAny = false;
+			try {
+				for (const name of entries) {
+					const entryPath = join(tectonicRoot, name);
+					let entryStat;
+					try {
+						entryStat = await lstat(entryPath);
+					} catch (error) {
+						if (isMissing(error)) continue;
+						throw error;
+					}
+					if (entryStat.isSymbolicLink()) continue;
+					const realEntry = await realpath(entryPath);
+					if (!isStrictlyInside(realEntry)) continue;
+					await rm(realEntry, { recursive: true, force: false });
+					removedAny = true;
+				}
+			} finally {
+				resetInMemoryState();
+			}
+			return { removed: removedAny };
+		} finally {
+			this.#gcClearing = false;
+		}
+	}
+
 	async request(peer: Peer, request: Request<"latex.status" | "latex.put" | "latex.compile" | "latex.compileFolder" | "latex.read">): Promise<object> {
 		if (this.#disposed) throw new NodeError("unsupported", "this node is shutting down");
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		switch (request.type) {
 			case "latex.status":
 				return this.status();
@@ -219,6 +329,7 @@ export class LatexService {
 	}
 
 	async status(): Promise<LatexStatusResult> {
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		const engine = `Tectonic ${(this.#options.pins ?? PINS).version}`;
 		const reason = await this.#problem();
 		if (reason) return { state: "unavailable", reason, engine };
@@ -227,20 +338,26 @@ export class LatexService {
 
 	/** Why nothing can be compiled here. Without confinement a document could read every file of the owner. */
 	async #problem(): Promise<string | undefined> {
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		if (!this.#toolchain.supported) return `LaTeX is not available for ${process.platform} ${process.arch}.`;
 		if (this.#confined) return undefined;
 		const probe = this.#options.probe ?? confinementProblem;
 		let problem: string | undefined;
-		if (this.#toolchain.installed) {
-			await this.#toolchain.ensureFontsConf();
-			problem = await probe(this.#toolchain.program, this.#toolchain.cacheDir);
-			this.#confined = !problem;
-		} else if (!this.#options.probe && process.platform === "linux") {
-			problem = existsSync("/usr/bin/bwrap") ? undefined : "Bubblewrap (/usr/bin/bwrap) is not installed";
-		} else {
-			// Before anything is downloaded, with a program that every Mac has.
-			await mkdir(this.#options.directory, { recursive: true, mode: 0o700 });
-			problem = await probe("/usr/bin/true", "/private/var/empty");
+		this.#probingCount++;
+		try {
+			if (this.#toolchain.installed) {
+				await this.#toolchain.ensureFontsConf();
+				problem = await probe(this.#toolchain.program, this.#toolchain.cacheDir);
+				this.#confined = !problem;
+			} else if (!this.#options.probe && process.platform === "linux") {
+				problem = existsSync("/usr/bin/bwrap") ? undefined : "Bubblewrap (/usr/bin/bwrap) is not installed";
+			} else {
+				// Before anything is downloaded, with a program that every Mac has.
+				await mkdir(this.#options.directory, { recursive: true, mode: 0o700 });
+				problem = await probe("/usr/bin/true", "/private/var/empty");
+			}
+		} finally {
+			this.#probingCount--;
 		}
 		return problem && `Documents cannot be compiled safely on this machine: ${problem}`;
 	}
@@ -354,6 +471,7 @@ export class LatexService {
 			run: (job: ActiveJob) => Promise<LatexCompileResult>;
 		},
 	): Promise<LatexCompileResult> {
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		const doc = this.#doc(document);
 		const canShare = (job: QueuedJob) => job.kind === spec.kind && (job.key === spec.key || job.key === spec.fullKey);
 
@@ -371,6 +489,7 @@ export class LatexService {
 			if (spec.kind === "folder" && running.diskFresh) {
 				fresh = await running.diskFresh();
 				if (this.#disposed || peer.closed || doc.latestSeq.get(askerKey) !== seq) return { state: "superseded" };
+				if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 			}
 			if (fresh && doc.running === running && !running.done && !running.abort.signal.aborted) {
 				this.#supersedeAsker(doc, askerKey, true);
@@ -380,6 +499,7 @@ export class LatexService {
 			}
 		}
 
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		// A newer request replaces only an older one of the same asker, never another window's.
 		this.#supersedeAsker(doc, askerKey);
 
@@ -421,6 +541,7 @@ export class LatexService {
 	// ------------------------------------------------------------------ files
 
 	async #put(peer: Peer, { document, hash, size, offset, data }: Request<"latex.put">): Promise<{ received: number }> {
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
 		const blobs = join(this.#home(document), "blobs");
 		if (existsSync(join(blobs, hash))) return { received: size };
 		const bytes = fromBase64Url(data);
@@ -431,13 +552,18 @@ export class LatexService {
 		const drop = () => {
 			clearTimeout(uploads.get(key)?.idle);
 			uploads.delete(key);
+			if (uploads.size === 0 && this.#uploads.get(peer) === uploads) this.#uploads.delete(peer);
 		};
 		if (offset === 0) {
 			drop();
+			if (!this.#uploads.has(peer)) this.#uploads.set(peer, uploads);
 			uploads.set(key, { chunks: [], received: 0, idle: setTimeout(drop, UPLOAD_IDLE_MS).unref() });
 		}
 		const upload = uploads.get(key);
-		if (!upload || upload.received !== offset) throw new NodeError("invalid", `offset ${offset} does not continue the upload`);
+		if (!upload || upload.received !== offset) {
+			if (uploads.size === 0 && this.#uploads.get(peer) === uploads) this.#uploads.delete(peer);
+			throw new NodeError("invalid", `offset ${offset} does not continue the upload`);
+		}
 		upload.idle.refresh();
 		upload.received += bytes.length;
 		if (upload.received > size) {
@@ -531,40 +657,46 @@ export class LatexService {
 	// ------------------------------------------------------------------ compiling
 
 	async #compile(peer: Peer, document: string, main: string, files: LatexFile[], quick: boolean, client?: string): Promise<LatexCompileResult> {
-		const names = new Set(files.map((file) => file.path.toLowerCase()));
-		// macOS does not tell `A.tex` from `a.tex`.
-		if (names.size !== files.length) throw new NodeError("invalid", "two files have the same name");
-		if (!files.some((file) => file.path === main) || main.startsWith("-") || !main.endsWith(".tex")) throw new NodeError("invalid", "the main file must be a .tex file of the document");
-		if (files.reduce((sum, file) => sum + file.size, 0) > LATEX_LIMITS.documentBytes) throw new NodeError("too_large", `the files are larger than ${LATEX_LIMITS.documentBytes} bytes together`);
-		const askerKey = this.#askerKey(peer, client);
-		const doc = this.#doc(document);
-		const seq = ++this.#nextRequest;
-		doc.latestSeq.set(askerKey, seq);
-		const problem = await this.#problem();
-		if (problem) {
-			if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
-			this.#pruneDoc(document, doc);
-			throw new NodeError("unsupported", problem);
-		}
-		if (this.#disposed || peer.closed || doc.latestSeq.get(askerKey) !== seq) return { state: "superseded" };
-		const blobs = join(this.#home(document), "blobs");
-		const hashes = [...new Set(files.map((file) => file.hash))].filter((hash) => !existsSync(join(blobs, hash)));
-		if (hashes.length > 0) {
-			if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
-			this.#pruneDoc(document, doc);
-			return { state: "missing", hashes };
-		}
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
+		this.#preparingCount++;
+		try {
+			const names = new Set(files.map((file) => file.path.toLowerCase()));
+			// macOS does not tell `A.tex` from `a.tex`.
+			if (names.size !== files.length) throw new NodeError("invalid", "two files have the same name");
+			if (!files.some((file) => file.path === main) || main.startsWith("-") || !main.endsWith(".tex")) throw new NodeError("invalid", "the main file must be a .tex file of the document");
+			if (files.reduce((sum, file) => sum + file.size, 0) > LATEX_LIMITS.documentBytes) throw new NodeError("too_large", `the files are larger than ${LATEX_LIMITS.documentBytes} bytes together`);
+			const askerKey = this.#askerKey(peer, client);
+			const doc = this.#doc(document);
+			const seq = ++this.#nextRequest;
+			doc.latestSeq.set(askerKey, seq);
+			const problem = await this.#problem();
+			if (problem) {
+				if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
+				this.#pruneDoc(document, doc);
+				throw new NodeError("unsupported", problem);
+			}
+			if (this.#disposed || peer.closed || doc.latestSeq.get(askerKey) !== seq) return { state: "superseded" };
+			const blobs = join(this.#home(document), "blobs");
+			const hashes = [...new Set(files.map((file) => file.hash))].filter((hash) => !existsSync(join(blobs, hash)));
+			if (hashes.length > 0) {
+				if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
+				this.#pruneDoc(document, doc);
+				return { state: "missing", hashes };
+			}
 
-		const sortedFiles = files.map(({ path, hash }) => [path, hash]).sort();
-		const keyOf = (q: boolean) => sha256(JSON.stringify(["files", main, sortedFiles, q]));
-		return await this.#submit(peer, document, askerKey, seq, {
-			kind: "files",
-			key: keyOf(quick),
-			fullKey: keyOf(false),
-			quick,
-			blobHashes: new Set(files.map((file) => file.hash)),
-			run: (job) => this.#run(job, document, main, files, quick),
-		});
+			const sortedFiles = files.map(({ path, hash }) => [path, hash]).sort();
+			const keyOf = (q: boolean) => sha256(JSON.stringify(["files", main, sortedFiles, q]));
+			return await this.#submit(peer, document, askerKey, seq, {
+				kind: "files",
+				key: keyOf(quick),
+				fullKey: keyOf(false),
+				quick,
+				blobHashes: new Set(files.map((file) => file.hash)),
+				run: (job) => this.#run(job, document, main, files, quick),
+			});
+		} finally {
+			this.#preparingCount--;
+		}
 	}
 
 	async #run(job: ActiveJob, document: string, main: string, files: LatexFile[], quick: boolean): Promise<LatexCompileResult> {
@@ -648,37 +780,43 @@ export class LatexService {
 		quick: boolean,
 		client?: string,
 	): Promise<LatexCompileResult> {
-		if (!isSafeRelPath(main) || main.startsWith("-") || !main.endsWith(".tex") || isForbiddenConfigPath(main)) {
-			throw new NodeError("invalid", "the main file must be a .tex file of the document");
-		}
-		const askerKey = this.#askerKey(peer, client);
-		const doc = this.#doc(document);
-		const seq = ++this.#nextRequest;
-		doc.latestSeq.set(askerKey, seq);
-		let realRoot: string;
+		if (this.#gcClearing) throw new NodeError("busy", "LaTeX cache is currently being cleared");
+		this.#preparingCount++;
 		try {
-			realRoot = await validateFolderRoot(root, this.#options.pathPolicy);
-			await validateFolderOverlays(realRoot, overlays, this.#options.pathPolicy);
-			const problem = await this.#problem();
-			if (problem) throw new NodeError("unsupported", problem);
-		} catch (error) {
-			if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
-			this.#pruneDoc(document, doc);
-			throw error;
-		}
-		if (this.#disposed || peer.closed || doc.latestSeq.get(askerKey) !== seq) return { state: "superseded" };
+			if (!isSafeRelPath(main) || main.startsWith("-") || !main.endsWith(".tex") || isForbiddenConfigPath(main)) {
+				throw new NodeError("invalid", "the main file must be a .tex file of the document");
+			}
+			const askerKey = this.#askerKey(peer, client);
+			const doc = this.#doc(document);
+			const seq = ++this.#nextRequest;
+			doc.latestSeq.set(askerKey, seq);
+			let realRoot: string;
+			try {
+				realRoot = await validateFolderRoot(root, this.#options.pathPolicy);
+				await validateFolderOverlays(realRoot, overlays, this.#options.pathPolicy);
+				const problem = await this.#problem();
+				if (problem) throw new NodeError("unsupported", problem);
+			} catch (error) {
+				if (doc.latestSeq.get(askerKey) === seq) doc.latestSeq.delete(askerKey);
+				this.#pruneDoc(document, doc);
+				throw error;
+			}
+			if (this.#disposed || peer.closed || doc.latestSeq.get(askerKey) !== seq) return { state: "superseded" };
 
-		const sortedOverlays = overlays
-			.map(({ path, text }) => [path, sha256(text)] as const)
-			.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-		const keyOf = (q: boolean) => sha256(JSON.stringify(["folder", realRoot, main, sortedOverlays, q]));
-		return await this.#submit(peer, document, askerKey, seq, {
-			kind: "folder",
-			key: keyOf(quick),
-			fullKey: keyOf(false),
-			quick,
-			run: (job) => this.#runFolder(job, document, realRoot, main, overlays, quick),
-		});
+			const sortedOverlays = overlays
+				.map(({ path, text }) => [path, sha256(text)] as const)
+				.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+			const keyOf = (q: boolean) => sha256(JSON.stringify(["folder", realRoot, main, sortedOverlays, q]));
+			return await this.#submit(peer, document, askerKey, seq, {
+				kind: "folder",
+				key: keyOf(quick),
+				fullKey: keyOf(false),
+				quick,
+				run: (job) => this.#runFolder(job, document, realRoot, main, overlays, quick),
+			});
+		} finally {
+			this.#preparingCount--;
+		}
 	}
 
 	async #runFolder(

@@ -191,6 +191,28 @@ export interface NodeSandboxConfig {
 	[key: string]: unknown;
 }
 
+export interface NodeGcConfig {
+	/** Automatic hourly idle sweep of Class A ephemeral items (default `true`). */
+	autoSweepEphemeral?: boolean;
+	/** Opt-in automatic hourly cleanup of `clean_stale` worktrees (default `false`; `dirty_stale` is never auto-deleted). */
+	autoCleanStaleWorktrees?: boolean;
+	[key: string]: unknown;
+}
+
+export interface EffectiveGcConfig {
+	autoSweepEphemeral: boolean;
+	autoCleanStaleWorktrees: boolean;
+}
+
+/** Derives effective node GC policy from raw `config.gc` without throwing on malformed/future fields. */
+export function effectiveGcConfig(config: Config): EffectiveGcConfig {
+	const raw = config.gc && typeof config.gc === "object" && !Array.isArray(config.gc) ? config.gc : undefined;
+	return {
+		autoSweepEphemeral: raw?.autoSweepEphemeral !== false,
+		autoCleanStaleWorktrees: raw?.autoCleanStaleWorktrees === true,
+	};
+}
+
 export interface EffectiveCloudControlConfig {
 	/** Default when omitted: `"propose-only"` (Cloud control is ON by default, RFC-014 §6). */
 	mode: NodeCloudControlMode;
@@ -284,6 +306,8 @@ export interface Config {
 	cloudControl?: NodeCloudControlConfig;
 	/** Node sandbox default (RFC-013 §8.1); preserved raw, validated for `enabled`. */
 	sandbox?: NodeSandboxConfig;
+	/** Optional RFC-017 node GC settings; preserved raw across sequential load/save cycles. */
+	gc?: NodeGcConfig;
 	/** Durable local pairing generation (incremented on account switch / hard reset). */
 	pairingGen?: number;
 	/** Last authenticated tenant id stored from `welcome` (drives tenant-mismatch hard reset). */
@@ -351,6 +375,7 @@ const KNOWN_CONFIG_KEYS = new Set([
 	"lsp",
 	"cloudControl",
 	"sandbox",
+	"gc",
 	"pairingGen",
 	"tenantId",
 ]);
@@ -596,6 +621,9 @@ function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 	}
 	if (raw.sandbox !== undefined) {
 		config.sandbox = structuredClone(raw.sandbox) as NodeSandboxConfig;
+	}
+	if (raw.gc !== undefined) {
+		config.gc = structuredClone(raw.gc) as NodeGcConfig;
 	}
 	if (raw.pairingGen !== undefined) {
 		if (typeof raw.pairingGen !== "number" || !Number.isSafeInteger(raw.pairingGen) || raw.pairingGen < 1) {

@@ -86,8 +86,14 @@ describe("Phase 4 agent.fast_spawn, atomic_config, non-blocking maintenance, and
 		// Explicit `enableLsp: false` cleanly omits `"lsp"` while keeping all other capabilities intact.
 		const noLspDaemon = new Daemon({ paths: env.home, enableLsp: false });
 		try {
-			expect(noLspDaemon.welcome().capabilities).toEqual([...projectCapabilities(CAPABILITIES, false), ...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : [])]);
+			// P1-1: a peer-less/internal welcome is not an authenticated owner E2E peer, so `node-gc`
+			// is filtered out even though it remains in the base CAPABILITIES list.
+			expect(noLspDaemon.welcome().capabilities).toEqual([
+				...projectCapabilities(CAPABILITIES, false).filter((cap) => cap !== "node-gc"),
+				...(LATEX_SUPPORTED ? ["latex", "latex-folder"] : []),
+			]);
 			expect(noLspDaemon.welcome().capabilities).not.toContain("lsp");
+			expect(noLspDaemon.welcome().capabilities).not.toContain("node-gc");
 		} finally {
 			await noLspDaemon.shutdown();
 		}

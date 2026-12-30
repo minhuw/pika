@@ -111,6 +111,16 @@ export class AutoUpgradeManager {
 			: isManagedRuntime(this.#options.paths, this.#currentEntryPath);
 	}
 
+	/** Canonical directory of any currently pre-staged release awaiting idle activation (used by GC). */
+	get stagedReleaseDir(): string | undefined {
+		return this.#staged?.releaseDir;
+	}
+
+	/** Whether a release manifest check / background staging operation is currently in flight (used by GC). */
+	get isCheckInFlight(): boolean {
+		return this.#checkInFlight !== undefined;
+	}
+
 	/** Starts periodic background manifest checks when auto-upgrade is enabled on a managed runtime. */
 	start(): void {
 		if (this.#started || this.#stopped) return;

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
 	CAPABILITIES,
 	LATEX_CAPABILITY,
+	NODE_GC_CAPABILITY,
 	LATEX_FOLDER_CAPABILITY,
 	LIMITS,
 	maxInnerJsonForFrame,
@@ -55,6 +56,7 @@ import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgra
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
 import { DirectoryRemovalLease } from "./directory-lease.ts";
+import { NodeGc, type NodeGcOptions } from "./gc.ts";
 import {
 	ackSourceTransition,
 	allocateInactivePairing,
@@ -210,6 +212,7 @@ export interface DaemonOptions {
 	latexOptions?: Partial<LatexServiceOptions>;
 	lspInstallerOptions?: Partial<LspInstallerOptions>;
 	autoUpgradeOptions?: Partial<AutoUpgradeManagerOptions>;
+	gcOptions?: Partial<NodeGcOptions>;
 	/** Override independent upgrade supervisor dispatch (defaults to detached `runtime/supervisor.mjs`). */
 	onUpgradeStaged?: (ctx: {
 		releaseDir: string;
@@ -259,6 +262,16 @@ function dirIdentityOf(path: string): string {
 	return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 }
 
+/**
+ * Authenticated non-local E2E owner peer: a real E2E channel peer (`!peer.isLocal`) whose
+ * allowlisted role is `admin`. Local unix-socket peers (`socket.ts` `SocketPeer.isLocal === true`)
+ * and `member` E2E peers are excluded — they can neither call `node.gc_scan` / `node.gc_run`
+ * nor see the `node-gc` capability in `welcome` (P1-1).
+ */
+function isAuthenticatedOwnerE2ePeer(peer?: Peer): boolean {
+	return peer !== undefined && peer.isLocal !== true && peer.role === "admin";
+}
+
 function mapNotFound<T>(fn: () => T): T {
 	try {
 		return fn();
@@ -284,9 +297,11 @@ export class Daemon {
 	readonly lspInstaller: LspInstaller | undefined;
 	readonly latex: LatexService | undefined;
 	readonly autoUpgrade: AutoUpgradeManager;
+	readonly gc: NodeGc;
 	readonly pairTokens = new PairTokens();
 	#lspEnabled: boolean;
 	#terminals = new Map<string, Pty>();
+	#restartingTerminalIds = new Set<string>();
 	#peers = new Set<Peer>();
 	#rtcTermPeers = new Map<string, Peer>();
 	#options: DaemonOptions;
@@ -524,6 +539,31 @@ export class Daemon {
 			...options.autoUpgradeOptions,
 		});
 
+		this.gc = new NodeGc({
+			paths: this.paths,
+			config: () => this.config(),
+			checkouts: this.checkouts,
+			directoryLease: this.directoryLease,
+			files: this.files,
+			...(this.lsp ? { lsp: this.lsp } : {}),
+			...(this.lspInstaller ? { lspInstaller: this.lspInstaller } : {}),
+			...(this.latex ? { latex: this.latex } : {}),
+			autoUpgrade: this.autoUpgrade,
+			isUpgradeInFlight: () => this.#upgradeInFlight,
+			getActiveTerminalIds: () => {
+				const ids = new Set<string>(this.#terminals.keys());
+				for (const id of this.#restartingTerminalIds) ids.add(id);
+				return ids;
+			},
+			getLiveTerminalCwds: () =>
+				[...this.#terminals.values()].filter((pty) => !pty.terminal.exited).map((pty) => pty.liveCwd ?? pty.realCwd),
+			worktreeUsage: (tree) => this.agents.worktreeUsage(tree),
+			...(options.cloudEntryPath ? { cloudEntryPath: options.cloudEntryPath } : {}),
+			log: this.#log,
+			...options.gcOptions,
+		});
+		this.gc.start();
+
 		this.#cloudTransitionRetryMs = Math.max(10, Math.floor(options.cloudTransitionRetryMs ?? 5_000));
 		try {
 			this.#cloudPairingGen = currentPairingGen(this.config());
@@ -582,7 +622,7 @@ export class Daemon {
 	// -----------------------------------------------------------------------------------------------------------
 	// Peers & Revocation Fencing
 
-	welcome(_peer?: Peer): Welcome {
+	welcome(peer?: Peer): Welcome {
 		return {
 			type: "welcome",
 			node: this.#options.nodeId?.() ?? "local",
@@ -594,7 +634,12 @@ export class Daemon {
 			activeRuns: this.agents.activeRunCount(),
 			protocolVersion: PROTOCOL_VERSION,
 			role: "admin",
-			capabilities: [...projectCapabilities(CAPABILITIES, { enableLsp: this.#lspEnabled }), ...(this.latex ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : [])],
+			// `node-gc` is advertised ONLY to authenticated non-local E2E owner peers: the base
+			// capability list contains it, so filter it out for local-socket and `member` peers
+			// (and for the peer-less internal welcome) instead of trusting the handler gate alone.
+			capabilities: projectCapabilities(CAPABILITIES, { enableLsp: this.#lspEnabled }).filter(
+				(cap) => cap !== NODE_GC_CAPABILITY || isAuthenticatedOwnerE2ePeer(peer),
+			).concat(this.latex ? [LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY] : []),
 			limits: {
 				maxRecordBytes: LIMITS.maxRecordBytes,
 				maxSnapshotBytes: LIMITS.maxSnapshotBytes,
@@ -628,6 +673,7 @@ export class Daemon {
 		this.lsp?.detachPeer(peer);
 		this.latex?.detachPeer(peer);
 		this.files.closePeer(peer);
+		this.gc.onPeerDisconnected(peer);
 	}
 
 	/** 0 s revocation fence on `clients.remove` or allowlist removal (RFC-005 §3.1.1). */
@@ -635,6 +681,7 @@ export class Daemon {
 		this.rtc.onClientRemoved(fingerprint);
 		this.browser.revokeFingerprint(fingerprint, reason);
 		this.lsp?.onClientRevoked(fingerprint);
+		this.gc.onClientRevoked(fingerprint);
 		this.#detachMatchingRtcTermPeers((tp) => tp.clientFingerprint === fingerprint);
 	}
 
@@ -1172,6 +1219,18 @@ export class Daemon {
 				}
 				return { mode: request.mode, source: "config" as const };
 			}
+			case "node.gc_scan": {
+				if (!this.#peers.has(peer) || !isAuthenticatedOwnerE2ePeer(peer)) {
+					throw new NodeError("forbidden", "node.gc_scan is restricted to authorized owner E2E channels");
+				}
+				return await this.gc.scan(peer, request, this.effectiveProducerBudget(peer));
+			}
+			case "node.gc_run": {
+				if (!this.#peers.has(peer) || !isAuthenticatedOwnerE2ePeer(peer)) {
+					throw new NodeError("forbidden", "node.gc_run is restricted to authorized owner E2E channels");
+				}
+				return await this.gc.run(peer, request);
+			}
 			case "node.upgrade_status":
 				return await this.autoUpgrade.status({ checkNow: request.checkNow === true });
 			case "node.upgrade_config":
@@ -1394,6 +1453,7 @@ export class Daemon {
 
 	#restart(peer: Peer, old: Pty): TerminalInfo {
 		if (!old.terminal.exited) throw new NodeError("busy", "the terminal is still running");
+		this.#restartingTerminalIds.add(old.id);
 		this.#terminals.delete(old.id);
 		let pty: Pty;
 		try {
@@ -1410,11 +1470,15 @@ export class Daemon {
 			);
 		} catch (error) {
 			this.#terminals.set(old.id, old);
+			this.#restartingTerminalIds.delete(old.id);
 			throw error;
 		}
 		pty.label = old.label;
 		const terminal = this.#announce(peer, pty);
-		setImmediate(() => this.#remove(old, pty.id));
+		setImmediate(() => {
+			this.#remove(old, pty.id);
+			this.#restartingTerminalIds.delete(old.id);
+		});
 		return terminal;
 	}
 
@@ -2467,6 +2531,10 @@ export class Daemon {
 		const payloadDigest = typeof raw.payloadDigest === "string" ? raw.payloadDigest : "";
 		if (!opId || !authority || typeof authority !== "object") {
 			return this.#cloudError(opId, connGen, "invalid", "malformed cloud_agent.req frame");
+		}
+		// RFC-017 §4.4: node GC is strictly owner E2E only — unconditionally deny cloud_agent.req / Bots.
+		if ((raw.op as string) === "node.gc_scan" || (raw.op as string) === "node.gc_run") {
+			return this.#cloudError(opId, connGen, "forbidden", "node GC is restricted to owner E2E channels");
 		}
 		if (this.#cloudLegacyServer || !this.#cloudControlReady) {
 			return this.#cloudError(opId, connGen, "control_not_ready", "cloud control handshake is not ready", true);
@@ -3772,6 +3840,7 @@ export class Daemon {
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
 		this.#cloudDisposed = true;
+		const gcDrain = this.gc.beginShutdown();
 		const drainRemovalLeases = this.directoryLease.beginShutdownAndDrain();
 		this.#clearCloudTransitionRetryTimer();
 		if (this.#cloudModeTimer) clearInterval(this.#cloudModeTimer);
@@ -3797,7 +3866,7 @@ export class Daemon {
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose(), drainRemovalLeases]);
+		await Promise.allSettled([agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose(), gcDrain, drainRemovalLeases]);
 		await this.review.close();
 		this.files.shutdown();
 	}

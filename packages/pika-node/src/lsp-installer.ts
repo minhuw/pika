@@ -17,7 +17,7 @@ import {
 	symlinkSync,
 	unlinkSync,
 } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -239,6 +239,7 @@ export class LspInstaller implements LspInstallerBridge {
 	/** In-memory generation refcounts (non-locking synchronous release!). */
 	#inMemoryGenLeases = new Map<string, number>();
 	#genLeaseWaiters = new Map<string, Set<() => void>>();
+	#gcClearingServers = new Set<string>();
 	#activeStageDirs = new Set<string>();
 	#activeInstall: ActiveInstallJob | undefined;
 	#recoveryStarted = false;
@@ -392,6 +393,7 @@ export class LspInstaller implements LspInstallerBridge {
 	// Managed Server Resolution & In-Memory Leases (`LspInstallerBridge`)
 
 	resolveManagedServer(serverId: string): ManagedServerResolution | undefined {
+		if (this.#gcClearingServers.has(serverId)) return undefined;
 		const sDir = this.#serverDir(serverId);
 		const cur = readSymlinkTargetName(join(sDir, "current"));
 		if (!cur) return undefined;
@@ -441,6 +443,7 @@ export class LspInstaller implements LspInstallerBridge {
 		for (const spec of LSP_CATALOG) {
 			const sDir = resolveRealPathForPolicy(this.#serverDir(spec.serverId));
 			if (!inside(canonicalPath, sDir)) continue;
+			if (this.#gcClearingServers.has(spec.serverId)) return undefined;
 			const rel = canonicalPath.slice(sDir.length + 1);
 			const genDirName = rel.split("/")[0];
 			if (!genDirName || !isSafeSingleSegment(genDirName) || genDirName.startsWith(".")) continue;
@@ -469,6 +472,13 @@ export class LspInstaller implements LspInstallerBridge {
 
 		if (targetKind === "generation") {
 			await this.#withServerLock(serverId, async () => {
+				if (this.#gcClearingServers.has(serverId)) {
+					throw new NodeError("busy", `LSP cache for ${serverId} is currently being cleared`);
+				}
+				const genDir = join(this.#serverDir(serverId), targetDirName);
+				if (!existsSync(genDir)) {
+					throw new NodeError("not_found", `LSP generation ${targetDirName} for ${serverId} no longer exists`);
+				}
 				const leaseKey = `${serverId}\0${targetDirName}`;
 				this.#inMemoryGenLeases.set(leaseKey, (this.#inMemoryGenLeases.get(leaseKey) ?? 0) + 1);
 			});
@@ -519,6 +529,9 @@ export class LspInstaller implements LspInstallerBridge {
 		if (this.#disposed) throw new NodeError("exited", "daemon shutting down");
 		if (!this.#options.isPeerRegistered(peer) || peer.closed) {
 			throw new NodeError("forbidden", "lsp.install requires a live authenticated peer");
+		}
+		if (this.#gcClearingServers.has(serverId)) {
+			throw new NodeError("busy", `LSP cache for ${serverId} is currently being cleared`);
 		}
 
 		const spec = findLspSpecById(serverId);
@@ -618,6 +631,103 @@ export class LspInstaller implements LspInstallerBridge {
 	/** Returns true while an LSP install job is actively running or promoting. */
 	hasActiveInstall(): boolean {
 		return this.#activeInstall !== undefined;
+	}
+
+	#hasActiveInstallOrLease(serverId: string): boolean {
+		if (this.#activeInstall?.serverId === serverId) return true;
+		const prefix = `${serverId}\0`;
+		for (const [key, count] of this.#inMemoryGenLeases.entries()) {
+			if (key.startsWith(prefix) && count > 0) return true;
+		}
+		return false;
+	}
+
+	/** Returns true if `serverId` has an active install, GC clear, or any live generation/read lease (used by GC). */
+	isServerBusyForGc(serverId: string): boolean {
+		return this.#gcClearingServers.has(serverId) || this.#hasActiveInstallOrLease(serverId);
+	}
+
+	/** Sweeps unreferenced generation directories and stale stage/trash leftovers across installed LSP servers. */
+	async sweepUnreferencedGenerations(): Promise<void> {
+		if (this.#disposed) return;
+		const toolsDir = this.#toolsDir();
+		if (!existsSync(toolsDir)) return;
+		const serverIds = new Set<string>();
+		let entries: string[];
+		try {
+			entries = readdirSync(toolsDir);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+			throw error;
+		}
+		for (const name of entries) {
+			if (name.startsWith(".") || !isSafeSingleSegment(name)) continue;
+			try {
+				const st = lstatSync(join(toolsDir, name));
+				if (!st.isSymbolicLink() && st.isDirectory()) serverIds.add(name);
+			} catch {
+				// Ignore vanished entries
+			}
+		}
+		if (existsSync(this.#stageRootDir())) {
+			for (const spec of LSP_CATALOG) serverIds.add(spec.serverId);
+		}
+		for (const serverId of serverIds) {
+			if (this.#disposed) break;
+			await this.#withServerLock(serverId, () => this.#sweepUnreferencedAndTrashInLock(serverId));
+		}
+	}
+
+	/**
+	 * Safely removes the managed cache directory for `serverId` under the per-server lock if and only if
+	 * no install, generation/read lease, or running server process is active for `serverId`.
+	 * Never touches `.watchdog-*` or `.empty-cwd/`.
+	 */
+	async clearServerCacheForGc(
+		serverId: string,
+		isRunning?: (serverId: string) => boolean,
+	): Promise<{ removed: boolean; reason?: "process" }> {
+		if (!isSafeSingleSegment(serverId) || serverId.startsWith(".")) {
+			throw new NodeError("invalid", `invalid LSP server id for GC: ${serverId}`);
+		}
+		return await this.#withServerLock(serverId, async () => {
+			if (this.#hasActiveInstallOrLease(serverId) || isRunning?.(serverId)) {
+				return { removed: false, reason: "process" };
+			}
+			this.#gcClearingServers.add(serverId);
+			try {
+				let realToolsDir: string;
+				try {
+					realToolsDir = await realpath(this.#toolsDir());
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code === "ENOENT") return { removed: false };
+					throw err;
+				}
+				const serverDir = this.#serverDir(serverId);
+				let st;
+				try {
+					st = await lstat(serverDir);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code === "ENOENT") return { removed: false };
+					throw err;
+				}
+				if (st.isSymbolicLink() || !st.isDirectory()) {
+					throw new NodeError("invalid", `LSP server cache path must be a real directory: ${serverDir}`);
+				}
+				const realServerDir = await realpath(serverDir);
+				if (realServerDir === realToolsDir || !inside(realServerDir, realToolsDir)) {
+					throw new NodeError("invalid", `LSP server cache path escapes tools/lsp root: ${serverDir}`);
+				}
+				// Re-verify no install, lease, or running process attached across async boundaries before rm.
+				if (this.#hasActiveInstallOrLease(serverId) || isRunning?.(serverId)) {
+					return { removed: false, reason: "process" };
+				}
+				await rm(realServerDir, { recursive: true, force: false });
+				return { removed: true };
+			} finally {
+				this.#gcClearingServers.delete(serverId);
+			}
+		});
 	}
 
 	/** Waits for the currently active install job to settle (helpful for tests). */

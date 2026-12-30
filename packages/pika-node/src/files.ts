@@ -12,7 +12,7 @@ import type { Peer } from "./daemon.ts";
 import { asNodeError, NodeError } from "./errors.ts";
 import type { FffHost } from "./fff-host.ts";
 import { replaceInFiles, searchFiles } from "./search.ts";
-import { assertAllowedNodePath, type PathPolicyOptions } from "./store.ts";
+import { assertAllowedNodePath, resolveRealPathForPolicy, type PathPolicyOptions } from "./store.ts";
 import {
     fromBase64Url, LATEX_LIMITS, LIMITS, producerJsonBudgetForFrame, timing, toBase64Url, utf8Length,
     type DirEntry, type Encoding, type Expected, type GitStatus, type GitStatusEntry, type Request, type Stat,
@@ -389,6 +389,18 @@ export class Files {
 
     /** Active registered watches across all peers (useful for tests & diagnostics). */
     get activeWatchCount(): number { return this.#watches.size; }
+
+    /** Active in-flight upload destination and partial paths (raw and canonical) protected from GC. */
+    activeUploadPaths(): ReadonlySet<string> {
+        const paths = new Set<string>();
+        for (const upload of this.#uploads.values()) {
+            paths.add(upload.path);
+            paths.add(resolveRealPathForPolicy(upload.path));
+            paths.add(upload.partial);
+            paths.add(resolveRealPathForPolicy(upload.partial));
+        }
+        return paths;
+    }
 
     #assertAllowed(path: string): void {
         if (!this.#options.nodeHome) return;

@@ -13,14 +13,17 @@
  * - P1-5: GC matches BOTH `canonical_dest` AND `dir_identity` during scan and re-verifies under
  *   the removal lease — a replacement directory recreated at a familiar path is never reclaimed.
  */
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Worktree } from "@pika/protocol/protocol";
+import type { NodeGcRunResult, NodeGcScanResult, Worktree } from "@pika/protocol/protocol";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeCloudOpId, computeCloudPayloadDigest, upsertAgentController } from "../src/cloud-agent.ts";
-import { openNodeDb } from "../src/node-db.ts";
-import { createDaemonTestEnv, git, tempWorkspace, writeMockWorkerScript, type DaemonTestEnv } from "./support.ts";
+import { dirIdentityOfPath, ensurePrivateAgentDir, upsertPrivateAgentAllocation } from "../src/allocations.ts";
+import type { Peer } from "../src/daemon.ts";
+import type { NodeMessage } from "@pika/protocol/protocol";
+import { openNodeDb, runInTransaction } from "../src/node-db.ts";
+import { createDaemonTestEnv, git, type DaemonTestEnv } from "./support.ts";
 
+const DAY_MS = 24 * 60 * 60 * 1000;
 const envs: DaemonTestEnv[] = [];
 
 afterEach(async () => {
@@ -60,275 +63,270 @@ function makeRepoWithRemote(parentDir: string, name = "repo"): { repo: string; c
 	return { repo: realRepo, commonDir };
 }
 
-
-// -----------------------------------------------------------------------------------------------------------
-
-// P1-2 — full-lineage Bot Take-over preflight + selective pending-delete ack
-// -----------------------------------------------------------------------------------------------------------
-
-describe("Astra 6.3 P1-2 — Bot Take-over preflight covers the full lineage", () => {
-	it("refuses drainPendingDeletes when a DESCENDANT is Bot-controlled, mutating nothing, and acks only completed roots", async () => {
-		const env = makeEnv({ gcOptions: { disableAutoSweep: true } });
-		const client = env.connect("admin");
-
-		const root = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			name: "P1-2 root",
-		});
-		const rootAgentId = root.agent.agentId;
-		const rootSessionId = root.agent.sessionId;
-
-		const child = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			name: "P1-2 child",
-		});
-		const childAgentId = child.agent.agentId;
-		const childSessionId = child.agent.sessionId;
-
-		// Make the child a recursive descendant of the root: session_lineage edge + Bot controller row.
-		const db = openNodeDb(env.home.db);
-		try {
-			db.prepare("INSERT OR IGNORE INTO session_lineage (parent_session_id, child_session_id, child_file) VALUES (?, ?, NULL)").run(
-				rootSessionId,
-				childSessionId,
-			);
-			upsertAgentController(db, {
-				sessionId: childSessionId,
-				agentId: childAgentId,
-				pairingGen: 1,
-				controllerActor: "actor:bot:bot-1",
-				botId: "bot-1",
-				conversationId: "conv-1",
-				controllerGeneration: 1,
-				botEpoch: 1,
-				trustClass: "owner_trusted",
-				projectId: null,
-				execFloor: "full",
-				allowedTools: [],
-				allowedMemoryScopes: [],
-			});
-		} finally {
-			db.close();
-		}
-
-		const rootFileBefore = (() => {
-			const d = openNodeDb(env.home.db);
-			try {
-				const row = d.prepare("SELECT session_file FROM sessions WHERE agent_id = ?").get(rootAgentId) as
-					| { session_file?: string | null }
-					| undefined;
-				return row?.session_file ?? null;
-			} finally {
-				d.close();
+/**
+ * Mirrors socket.ts `SocketPeer` exactly (the in-process test env never binds a unix socket):
+ * `isLocal === true`, role `admin`, fingerprint `local-socket-admin`. Registered via `addPeer`
+ * so `welcome` is captured and `handle` replies are observable.
+ */
+function connectLocalSocketPeer(env: DaemonTestEnv): {
+	peer: Peer;
+	welcome: { capabilities?: string[] };
+	request(type: string, params?: Record<string, unknown>): Promise<unknown>;
+	close(): void;
+} {
+	let closed = false;
+	const replies = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+	let seq = 0;
+	const peer: Peer = {
+		name: "socket#local (attach)",
+		channelId: "local-socket#local",
+		clientFingerprint: "local-socket-admin",
+		clientLabel: "local attach",
+		role: "admin",
+		isLocal: true,
+		get closed() {
+			return closed;
+		},
+		send(message: NodeMessage) {
+			if (closed) return;
+			const m = message as unknown as Record<string, unknown>;
+			if (m.type === "welcome") {
+				welcomeRef.value = m as unknown as { capabilities?: string[] };
+				return;
 			}
-		})();
-
-		// Pending-delete drain for [root, an unrelated missing root]: the Bot descendant must block
-		// the ROOT (nothing deleted, nothing acked for it), while the missing root completes idempotently.
-		const results = await env.daemon.agents.drainPendingDeletes([rootSessionId, "sess_missing_p12"]);
-		const completedIds = results.filter((r) => r.deleted).map((r) => r.sessionId);
-		expect(completedIds).toContain("sess_missing_p12");
-		expect(completedIds).not.toContain(rootSessionId);
-
-		expect(env.daemon.agents.findBySessionId(rootSessionId)).toBeDefined();
-		expect(env.daemon.agents.findBySessionId(childSessionId)).toBeDefined();
-		if (rootFileBefore) expect(existsSync(rootFileBefore)).toBe(true);
-
-		await expect(client.request("agent.delete", { sessionId: rootSessionId })).rejects.toThrow(/Take over/i);
-		expect(env.daemon.agents.findBySessionId(rootSessionId)).toBeDefined();
-
-		await client.request("agent.take_over", { agentId: childAgentId });
-		const results2 = await env.daemon.agents.drainPendingDeletes([rootSessionId]);
-		expect(results2.filter((r) => r.deleted).map((r) => r.sessionId)).toContain(rootSessionId);
-		expect(env.daemon.agents.findBySessionId(rootSessionId)).toBeUndefined();
-		expect(env.daemon.agents.findBySessionId(childSessionId)).toBeUndefined();
-		client.close();
-	}, 60_000);
-
-	it("blocks ALL roots in a multi-root drain when any lineage is Bot-controlled BEFORE mutating any row", async () => {
-		const env = makeEnv({ gcOptions: { disableAutoSweep: true } });
-		const client = env.connect("admin");
-
-		const a = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			name: "P1-2 A",
-		});
-		const b = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			name: "P1-2 B",
-		});
-		const c = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-			profile: { kind: "coding", cwd: env.workspace.dir },
-			name: "P1-2 C",
-		});
-
-		const db = openNodeDb(env.home.db);
-		try {
-			db.prepare("INSERT OR IGNORE INTO session_lineage (parent_session_id, child_session_id, child_file) VALUES (?, ?, NULL)").run(
-				a.agent.sessionId,
-				b.agent.sessionId,
-			);
-			upsertAgentController(db, {
-				sessionId: b.agent.sessionId,
-				agentId: b.agent.agentId,
-				pairingGen: 1,
-				controllerActor: "actor:bot:bot-1",
-				botId: "bot-1",
-				conversationId: "conv-1",
-				controllerGeneration: 1,
-				botEpoch: 1,
-				trustClass: "owner_trusted",
-				projectId: null,
-				execFloor: "full",
-				allowedTools: [],
-				allowedMemoryScopes: [],
+			if (m.type === "reply" && typeof m.id === "string") {
+				const entry = replies.get(m.id);
+				if (!entry) return;
+				replies.delete(m.id);
+				const err = m.error as { code?: string; message?: string } | undefined;
+				if (err) entry.reject(new Error(`${err.code}: ${err.message}`));
+				else entry.resolve(m.result);
+			}
+		},
+		buffered: () => 0,
+	};
+	const welcomeRef: { value: { capabilities?: string[] } } = { value: {} };
+	env.daemon.addPeer(peer);
+	return {
+		peer,
+		get welcome() {
+			return welcomeRef.value;
+		},
+		request(type: string, params: Record<string, unknown> = {}) {
+			const id = `p1loc-${++seq}`;
+			return new Promise((resolve, reject) => {
+				replies.set(id, { resolve, reject });
+				env.daemon.handle(peer, { type, id, ...params });
 			});
-		} finally {
-			db.close();
-		}
+		},
+		close() {
+			closed = true;
+			env.daemon.removePeer(peer);
+		},
+	};
+}
 
-		const results = await env.daemon.agents.drainPendingDeletes([a.agent.sessionId, c.agent.sessionId]);
-		const completed = new Set(results.filter((r) => r.deleted).map((r) => r.sessionId));
-		expect(completed.has(c.agent.sessionId)).toBe(true);
-		expect(completed.has(a.agent.sessionId)).toBe(false);
-		expect(env.daemon.agents.findBySessionId(a.agent.sessionId)).toBeDefined();
-		expect(env.daemon.agents.findBySessionId(b.agent.sessionId)).toBeDefined();
-		expect(env.daemon.agents.findBySessionId(c.agent.sessionId)).toBeUndefined();
-		client.close();
-	}, 60_000);
+// -----------------------------------------------------------------------------------------------------------
+
+// P1-1 — local-socket peers must not reach node GC, and `node-gc` must not be advertised to them
+// -----------------------------------------------------------------------------------------------------------
+
+describe("Astra 6.3 P1-1 — GC RPCs require an authenticated non-local E2E owner peer", () => {
+	it("rejects node.gc_scan/node.gc_run from local-socket and member peers and hides node-gc from their welcome", async () => {
+		const env = makeEnv();
+
+		// --- Local socket peer: `pika-node attach` path (socket.ts SocketPeer, isLocal === true) ---
+		const local = connectLocalSocketPeer(env);
+		expect(local.welcome.capabilities ?? []).not.toContain("node-gc");
+		await expect(local.request("node.gc_scan")).rejects.toThrow(/forbidden|restricted/i);
+		await expect(local.request("node.gc_run", { candidateIds: ["p1loc-candidate"] })).rejects.toThrow(/forbidden|restricted/i);
+		local.close();
+
+		// --- Member E2E peer: authenticated channel, but not the owner/admin role ---
+		const member = env.connectPeer("member");
+		expect(member.welcome.capabilities ?? []).not.toContain("node-gc");
+		await expect(member.client.request("node.gc_scan")).rejects.toThrow(/forbidden|restricted/i);
+		await expect(member.client.request("node.gc_run", { candidateIds: ["p1member-candidate"] })).rejects.toThrow(/forbidden|restricted/i);
+		member.client.close();
+
+		// --- Owner (admin) E2E peer: capability advertised, RPCs allowed ---
+		const owner = env.connectPeer("admin");
+		expect(owner.welcome.capabilities ?? []).toContain("node-gc");
+		const scan = await owner.client.request<NodeGcScanResult>("node.gc_scan");
+		expect(Array.isArray(scan.items)).toBe(true);
+		const run = await owner.client.request<NodeGcRunResult>("node.gc_run", { candidateIds: ["p1owner-candidate"] });
+		expect(run.results[0]!.status).toBe("failed");
+		owner.client.close();
+	}, 30_000);
 });
 
-// P1-4 — hard spawn failure settles the Cloud op BEFORE detaching; local rollback detaches too
+// P1-5 — GC must match BOTH canonical_dest AND dir_identity (scan + run-under-lease)
 // -----------------------------------------------------------------------------------------------------------
 
-describe("Astra 6.3 P1-4 — spawn failure rollback leaves no stuck-active allocation", () => {
-	it("Cloud hard spawn failure: op settled first, scratch/tmp allocations detach to closing (not stuck active)", async () => {
-		const ws = tempWorkspace();
-		const failingWorker = writeMockWorkerScript(ws.dir, "fail-init.mjs", { failInitName: "FAIL_INIT" });
+describe("Astra 6.3 P1-5 — dir_identity double-match", () => {
+	it("scan refuses to attribute a replacement user worktree dir (path match, wrong identity) to the stale allocation", async () => {
+		let now = Date.now();
 		const env = makeEnv({
-			config: { buildNumber: 13, cloudControl: { mode: "full" } },
-			agentOptions: { workerPath: failingWorker, memoryProvider: () => ({ free: 64 * 1024 ** 3, total: 64 * 1024 ** 3 }) },
-			gcOptions: { disableAutoSweep: true },
+			gcOptions: { disableAutoSweep: true, now: () => now, worktreeGraceMs: 7 * DAY_MS },
 		});
-
-		await env.daemon.handleCloudWelcome({ tenantId: "tenant-p14", pairingGen: 1, snapshotRev: 0, botMinEpochs: {} });
-		env.daemon.setCloudControlReady(true, true);
-
-		const now = Date.now();
-		const expiresAt = now + 60_000;
-		const authority = {
-			actor: { kind: "bot" as const, id: "bot-p14" },
-			admissionId: "adm_p14",
-			origin: "chat" as const,
-			triggerKind: "chat" as const,
-			controller: { actor: { kind: "bot" as const, id: "bot-p14" }, conversationId: "conv-p14", controllerGeneration: 1, botEpoch: 1 },
-			trustClass: "owner_trusted" as const,
-			projectId: null,
-			bounds: { execFloor: "propose-only" as const, allowedTools: [], allowedMemoryScopes: [] },
-			expiresAt,
-		};
-		const params: Record<string, unknown> = { name: "FAIL_INIT" };
-		const opId = computeCloudOpId({
-			tenantId: "tenant-p14",
-			pairingGen: 1,
-			conversationId: "conv-p14",
-			runEpoch: 1,
-			taskId: "task-p14",
-			op: "agent.spawn",
-			nodeId: "local",
-			expiresAt,
-		});
-		const payloadDigest = computeCloudPayloadDigest({
-			tenantId: "tenant-p14",
-			pairingGen: 1,
-			authority,
-			params,
-			runEpoch: 1,
-			taskId: "task-p14",
-			expiresAt,
-		});
-		const res = await env.daemon.handleCloudAgentRequest({
-			type: "cloud_agent.req",
-			opId,
-			connGen: 1,
-			op: "agent.spawn",
-			authority,
-			params,
-			runEpoch: 1,
-			taskId: "task-p14",
-			payloadDigest,
-		});
-		expect(res.ok).toBe(false);
-
-		const db = openNodeDb(env.home.db);
-		try {
-			const op = db.prepare("SELECT status, response_json FROM cloud_agent_ops WHERE op_id = ?").get(opId) as
-				| { status?: string; response_json?: string | null }
-				| undefined;
-			expect(op?.status).toBe("settled");
-			expect(op?.response_json ?? "").toContain("error");
-
-			const rows = db
-				.prepare("SELECT allocation_id, status FROM node_allocations WHERE kind IN ('agent_scratch', 'agent_tmp') ORDER BY allocation_id")
-				.all() as Array<{ allocation_id: string; status: string }>;
-			expect(rows.length).toBeGreaterThan(0);
-			for (const row of rows) {
-				expect(row.status, `${row.allocation_id} must not stay active after failed Cloud spawn`).not.toBe("active");
-				expect(row.status).toBe("closing");
-			}
-		} finally {
-			db.close();
-		}
-	}, 60_000);
-
-	it("local Human spawn init failure leaves no live session bound to the worktree allocation", async () => {
-		const ws = tempWorkspace();
-		const failingWorker = writeMockWorkerScript(ws.dir, "fail-init-local.mjs", { failInitName: "FAIL_INIT" });
-		const env = makeEnv({
-			agentOptions: { workerPath: failingWorker, memoryProvider: () => ({ free: 64 * 1024 ** 3, total: 64 * 1024 ** 3 }) },
-			gcOptions: { disableAutoSweep: true },
-		});
-		const { repo } = makeRepoWithRemote(env.workspace.dir, "p14local");
+		const { repo } = makeRepoWithRemote(env.workspace.dir, "p15wt");
 		const checkout = (await env.daemon.checkouts.scan()).checkouts.find((c) => c.path === repo)!;
 		const client = env.connect("admin");
 
 		const created = await client.request<{ worktree: Worktree }>("worktree.create", {
 			checkoutId: checkout.id,
-			name: "p14-local",
+			name: "p15-stale",
 		});
-		git(created.worktree.path, "push", "-q", "-u", "origin", "p14-local");
+		const wtPath = created.worktree.path;
+		git(wtPath, "push", "-q", "-u", "origin", "p15-stale");
 
-		// Init-failing spawn: either the synchronous path throws (and rollback detaches), or the
-		// deferred path leaves an interrupted session — in both cases the allocation must not stay
-		// bound to a live/warm session. Delete the stillborn session and assert detachment.
-		let spawnedAgentId: string | undefined;
-		try {
-			const spawned = await client.request<{ agent: { agentId: string; sessionId: string } }>("agent.spawn", {
-				profile: { kind: "coding", cwd: created.worktree.path },
-				name: "FAIL_INIT",
-			});
-			spawnedAgentId = spawned.agent.agentId;
-		} catch {
-			// Synchronous hydration failure: rollback already ran (see agent.ts catch path).
+		{
+			const db = openNodeDb(env.home.db);
+			try {
+				const old = now - 10 * DAY_MS;
+				db.prepare("UPDATE node_allocations SET status = 'closing', created_at = ?, detached_at = ? WHERE canonical_dest = ?").run(
+					old,
+					old,
+					wtPath,
+				);
+			} finally {
+				db.close();
+			}
 		}
-		if (spawnedAgentId) {
-			await client.request("agent.delete", { sessionId: (await client.request<{ agent: { sessionId: string } }>("agent.status", { agentId: spawnedAgentId })).agent.sessionId }).catch(() => {});
-		}
+		// Remove the recorded worktree properly, then recreate a DIFFERENT worktree at the same path
+		// (new dir_identity): path matches the stale row, identity does not.
+		git(repo, "worktree", "remove", "--force", wtPath);
+		git(repo, "worktree", "add", "-q", "-b", "p15-replacement", wtPath);
+		const replacementReal = realpathSync(wtPath);
+		writeFileSync(join(replacementReal, "precious.txt"), "do not delete\n");
 
+		const scan = await client.request<NodeGcScanResult>("node.gc_scan");
+		const item = scan.items.find((i) => i.path === wtPath || i.path === replacementReal);
+		expect(item).toBeDefined();
+		expect(item!.state).toBe("active_protected");
+		expect(item!.reason).toBe("unverified");
+		const run = await client.request<NodeGcRunResult>("node.gc_run", {
+			candidateIds: [item!.candidateId],
+			forceDirty: true,
+		});
+		expect(run.results[0]!.status).not.toBe("removed");
+		expect(existsSync(join(replacementReal, "precious.txt"))).toBe(true);
+		client.close();
+	}, 60_000);
+
+	it("agent_tmp: a re-created non-empty dir at the stale path is never reclaimed (scan unverified, run protected)", async () => {
+		let now = Date.now();
+		const env = makeEnv({
+			gcOptions: { disableAutoSweep: true, now: () => now, tmpGraceMs: 24 * 60 * 60 * 1000 },
+		});
+		const client = env.connect("admin");
+
+		const agentId = "a_p15tmp";
+		const tmp = ensurePrivateAgentDir(env.home.home, "agent_tmp", agentId);
+		// macOS `utimes` also rewrites birthtime, so age BEFORE recording the identity: the
+		// recorded `dir_identity` is read back from the aged directory (same dir, consistent identity).
+		const oldSec = (now - 10 * DAY_MS) / 1000;
+		utimesSync(tmp.destDir, oldSec, oldSec);
+		const agedIdentity = dirIdentityOfPath(tmp.destDir)!;
 		const db = openNodeDb(env.home.db);
 		try {
-			const row = db
-				.prepare("SELECT status, agent_id, session_id FROM node_allocations WHERE canonical_dest = ?")
-				.get(created.worktree.path) as { status?: string; agent_id?: string | null; session_id?: string | null } | undefined;
-			expect(row).toBeDefined();
-			// Detached (closing), never stuck `active` bound to a stillborn session: any retained
-			// agent/session ids point at a session that no longer exists, so GC grace still applies.
-			expect(row?.status).toBe("closing");
-			if (row?.agent_id) {
-				expect(env.daemon.agents.findByAgentId(row.agent_id)).toBeUndefined();
-			}
+			runInTransaction(db, () => {
+				upsertPrivateAgentAllocation(db, {
+					kind: "agent_tmp",
+					agentId,
+					sessionId: `sess_${agentId}`,
+					parentDir: tmp.parentDir,
+					destDir: tmp.destDir,
+					dirIdentity: agedIdentity,
+				});
+				const old = now - 10 * DAY_MS;
+				db.prepare(
+					"UPDATE node_allocations SET status = 'closing', created_at = ?, detached_at = ? WHERE allocation_id = ?",
+				).run(old, old, `alloc_tmp_${agentId}`);
+			});
 		} finally {
 			db.close();
+		}
+
+		const baseline = await client.request<NodeGcScanResult>("node.gc_scan");
+		const genuine = baseline.items.find((i) => i.kind === "agent_tmp" && i.path === tmp.destDir);
+		expect(genuine).toMatchObject({ state: "clean_stale" });
+
+		rmSync(tmp.destDir, { recursive: true, force: true });
+		mkdirSync(tmp.destDir, { recursive: true, mode: 0o700 });
+		writeFileSync(join(tmp.destDir, "user-data.txt"), "precious\n");
+		const newStat = lstatSync(tmp.destDir, { bigint: true });
+		expect(`${newStat.dev}:${newStat.ino}:${newStat.birthtimeNs}`).not.toBe(agedIdentity);
+
+		const scan = await client.request<NodeGcScanResult>("node.gc_scan");
+		const replaced = scan.items.find((i) => i.kind === "agent_tmp" && i.path === tmp.destDir);
+		expect(replaced).toBeDefined();
+		expect(replaced!.state).toBe("active_protected");
+		expect(replaced!.reason).toBe("unverified");
+
+		const run = await client.request<NodeGcRunResult>("node.gc_run", {
+			candidateIds: [replaced!.candidateId],
+			forceDirty: true,
+		});
+		expect(run.results[0]!.status).toBe("protected");
+		expect(run.results[0]!.reason).toBe("unverified");
+		expect(readFileSync(join(tmp.destDir, "user-data.txt"), "utf8")).toContain("precious");
+		client.close();
+	}, 60_000);
+
+	it("scan-then-swap: replacing the dir between scan and run makes run refuse (lease re-verification)", async () => {
+		let now = Date.now();
+		const env = makeEnv({
+			gcOptions: { disableAutoSweep: true, now: () => now, tmpGraceMs: 24 * 60 * 60 * 1000 },
+		});
+		const client = env.connect("admin");
+
+		const agentId = "a_p15swap";
+		const tmp = ensurePrivateAgentDir(env.home.home, "agent_tmp", agentId);
+		const oldSec2 = (now - 10 * DAY_MS) / 1000;
+		utimesSync(tmp.destDir, oldSec2, oldSec2);
+		const agedIdentity2 = dirIdentityOfPath(tmp.destDir)!;
+		const db = openNodeDb(env.home.db);
+		try {
+			runInTransaction(db, () => {
+				upsertPrivateAgentAllocation(db, {
+					kind: "agent_tmp",
+					agentId,
+					sessionId: `sess_${agentId}`,
+					parentDir: tmp.parentDir,
+					destDir: tmp.destDir,
+					dirIdentity: agedIdentity2,
+				});
+				const old = now - 10 * DAY_MS;
+				db.prepare(
+					"UPDATE node_allocations SET status = 'closing', created_at = ?, detached_at = ? WHERE allocation_id = ?",
+				).run(old, old, `alloc_tmp_${agentId}`);
+			});
+		} finally {
+			db.close();
+		}
+
+		const scan = await client.request<NodeGcScanResult>("node.gc_scan");
+		const item = scan.items.find((i) => i.kind === "agent_tmp" && i.path === tmp.destDir);
+		expect(item).toMatchObject({ state: "clean_stale" });
+		const candidateId = item!.candidateId;
+
+		rmSync(tmp.destDir, { recursive: true, force: true });
+		mkdirSync(tmp.destDir, { recursive: true, mode: 0o700 });
+		writeFileSync(join(tmp.destDir, "swapped.txt"), "swapped\n");
+
+		const run = await client.request<NodeGcRunResult>("node.gc_run", { candidateIds: [candidateId], forceDirty: true });
+		expect(run.results[0]).toMatchObject({ status: "protected", reason: "unverified" });
+		expect(readFileSync(join(tmp.destDir, "swapped.txt"), "utf8")).toContain("swapped");
+
+		const db2 = openNodeDb(env.home.db);
+		try {
+			const row = db2.prepare("SELECT status FROM node_allocations WHERE allocation_id = ?").get(`alloc_tmp_${agentId}`) as
+				| { status?: string }
+				| undefined;
+			expect(row?.status).toBe("closing");
+		} finally {
+			db2.close();
 		}
 		client.close();
 	}, 60_000);

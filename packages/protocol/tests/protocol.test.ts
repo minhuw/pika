@@ -4,16 +4,16 @@ import {
 	ATTENTION_ITEM_SOURCES, ATTENTION_ITEM_STATES, attentionClosedEntrySchema, attentionItemSchema,
 	attentionListResponseSchema, attentionResolveRequestSchema, CAPABILITIES, CLOUD_AGENT_CAPABILITY,
 	DEFAULT_CONVERSATION_TOOLS, displayFingerprint, encodeLine, ERROR_CODES,
-	finishClientHandshake, finishNodeHandshake, fromBase64Url, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
+	finishClientHandshake, finishNodeHandshake, fromBase64Url, GC_KINDS, GC_LIMITS, GC_REASONS, GC_RUN_STATUSES, GC_STATES, generateIdentity, isAgentAttachResult, isAgentChatroomSummary,
 	isAgentContextUsage, isAgentControllerInfo, isAgentExecFloor, isAgentInfo, isAgentKind,
 	isAgentModelOption, isAgentModelProviderCatalog, isAgentModelsResult, isAgentOrchestrationCommand,
 	isAgentPrewarmResult, isAgentSlashCommand, isAgentSpawnProfile, isAgentStopTaskResult, isAgentTelemetrySnapshot,
 	isAgentToolHotspot, isAgentToolStatEntry, isAgentTurnTelemetry, isAttentionClosedEntry, isAttentionItem,
 	isAttentionItemKind, isAttentionItemPriority, isAttentionItemSource, isAttentionItemState,
 	isAttentionListResponse, isAttentionResolveRequest, isBrowserInspectBox, isBrowserInspectResult,
-	isCheckout, isCloneUrl, isConversationTools, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
+	isCheckout, isCloneUrl, isConversationTools, isGcKind, isGcReason, isGcRunStatus, isGcState, isMagpieQuotaCard, isMagpieQuotaGroup, isMagpieQuotaReport,
 	isMagpieQuotaResult, isMagpieQuotaWindow, isNodeCloudControlMode, isOrchestrationStateSnapshot, isOversizedSessionEntryStub,
-	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
+	isProjectId, isServiceTier, isStopTaskTarget, isUnixMs, isWorktree, DOCUMENTS_CAPABILITY, FS_READ_BYTES_CAPABILITY, isMessageId, LATEX_CAPABILITY, LATEX_FOLDER_CAPABILITY, LATEX_LIMITS, LIMITS, LineDecoder, LineTooLong, LSP_LIMITS, matchFingerprint, MESSAGE_ID_CAPABILITY, NODE_CLOUD_CONTROL_MODES, NODE_GC_CAPABILITY, REVIEW_ABSENT_HASH, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY,
 	maxInnerJsonForFrame, ORCHESTRATION_CARD_STATUSES, ORCHESTRATION_COMMAND_ACTIONS, ORCHESTRATION_HERDER_STOP_SCOPES,
 	ORCHESTRATION_WORKER_KINDS, ORCHESTRATION_WORKER_STATUSES, ORCHESTRATION_WORKTREE_STATUSES,
 	producerJsonBudgetForFrame, PROTOCOL_VERSION, PROTOCOL_VERSIONS, parseChannelBody, parseClientMessage,
@@ -25,7 +25,8 @@ import {
 	type AgentSlashCommand, type AgentSpawnProfile, type AgentStopTaskResult, type AgentTelemetrySnapshot, type AgentToolHotspot,
 	type AgentToolStatEntry, type AgentTurnTelemetry, type AttentionClosedEntry, type AttentionItem,
 	type AttentionListResponse, type AttentionResolveRequest, type AttentionUpdated, type ClientKey, type ConversationTools,
-	type NodeEvent, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
+	type GcCandidate, type GcCandidateGit, type GcCandidateOwner, type GcKind, type GcReason, type GcRunStatus, type GcState, type GcSummary,
+	type NodeEvent, type NodeGcRunItemResult, type NodeGcRunResult, type NodeGcScanResult, type OrchestrationControlCommand, type OrchestrationStateSnapshot, type Parsed,
 	type Request, type Results, type ServiceTier, type StopTaskTarget,
 } from "../src/index.ts";
 
@@ -464,7 +465,7 @@ describe("checkouts", () => {
 		expect(maxListEnvelopeBytes).toBeLessThan(1_048_576);
 		expect(CAPABILITIES).toEqual([
 			"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write",
-			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1",
+			"dismiss-interruption", "file-review", "fs-read-bytes", "review-folder", "web-page-read", "pair-v2", "documents", "message-id", "sandbox", "cloud_agent_v1", "node-gc",
 		]);
 		expect(isUnixMs(now)).toBe(true);
 		expect(isUnixMs(-1)).toBe(false);
@@ -2472,6 +2473,130 @@ describe("outer frame ceiling and inner JSON budgets", () => {
 		expect(isAgentInfo(makeAgent({ kind: "agent", projectId: 123 as unknown as string }))).toBe(false);
 		expect(isAgentInfo(makeAgent({ kind: "conversation", projectId: "proj_b" }))).toBe(false);
 		expect(isAgentInfo(makeAgent({ kind: "conversation", projectId: null }))).toBe(false);
+	});
+
+	it("validates RFC-017 node-gc capability, enums, guards, node.gc_scan, and node.gc_run", () => {
+		expect(PROTOCOL_VERSION).toBe(1);
+		expect(PROTOCOL_VERSIONS).toEqual([1]);
+		expect(NODE_GC_CAPABILITY).toBe("node-gc");
+		expect(CAPABILITIES).toContain(NODE_GC_CAPABILITY);
+		expect(GC_LIMITS).toEqual({ defaultScanLimit: 25, maxScanLimit: 50, maxRunCandidates: 16 });
+
+		expect(GC_KINDS).toEqual([
+			"worktree",
+			"agent_scratch",
+			"agent_tmp",
+			"upload",
+			"tectonic_cache",
+			"lsp_cache",
+			"runtime_release",
+			"orphan_log",
+		]);
+		expect(GC_STATES).toEqual(["clean_stale", "dirty_stale", "active_protected"]);
+		expect(GC_REASONS).toEqual(["session", "controller", "process", "recent", "unverified", "git_unknown", "locked", "recovery"]);
+		expect(GC_RUN_STATUSES).toEqual(["removed", "already_gone", "protected", "needs_force", "failed"]);
+
+		expectPred(isGcKind, GC_KINDS, ["", "cache", "worktrees", "session", null, 42]);
+		expectPred(isGcState, GC_STATES, ["", "stale", "dirty", "protected", null, 1]);
+		expectPred(isGcReason, GC_REASONS, ["", "active", "dirty", "unknown", null, 0]);
+		expectPred(isGcRunStatus, GC_RUN_STATUSES, ["", "deleted", "skipped", "error", null, false]);
+
+		// node.gc_scan: empty, cursor+limit bounds, tolerant extra-field stripping, and rejections.
+		expect(parseClientMessage({ type: "node.gc_scan", id: "gc1", futureFlag: true })).toEqual({
+			ok: true,
+			message: { type: "node.gc_scan", id: "gc1" },
+		});
+		expect(parseClientMessage({ type: "node.gc_scan", id: "gc2", cursor: "tok_1:2.3-a", limit: 25 })).toEqual({
+			ok: true,
+			message: { type: "node.gc_scan", id: "gc2", cursor: "tok_1:2.3-a", limit: 25 },
+		});
+		expectParsed(parseClientMessage, [
+			{ type: "node.gc_scan", id: "gcs1" },
+			{ type: "node.gc_scan", id: "gcs2", limit: 1 },
+			{ type: "node.gc_scan", id: "gcs3", limit: 50 },
+			{ type: "node.gc_scan", id: "gcs4", cursor: "c".repeat(128), limit: 25 },
+			{ type: "node.gc_scan", id: "gcs5", cursor: "A-Z_0.9:x" },
+		], [
+			{ type: "node.gc_scan", id: "gce1", limit: 0 },
+			{ type: "node.gc_scan", id: "gce2", limit: -1 },
+			{ type: "node.gc_scan", id: "gce3", limit: 51 },
+			{ type: "node.gc_scan", id: "gce4", limit: 1.5 },
+			{ type: "node.gc_scan", id: "gce5", limit: "25" },
+			{ type: "node.gc_scan", id: "gce6", cursor: "" },
+			{ type: "node.gc_scan", id: "gce7", cursor: "c".repeat(129) },
+			{ type: "node.gc_scan", id: "gce8", cursor: "bad/cursor" },
+			{ type: "node.gc_scan", id: "gce9", cursor: "bad cursor" },
+			{ type: "node.gc_scan", id: "gce10", cursor: "bad\ncursor" },
+			{ type: "node.gc_scan", id: "gce11", cursor: 42 },
+		]);
+
+		// node.gc_run: 1..16 distinct opaque candidateIds, single-item forceDirty rule, no path chars.
+		const sixteenIds = Array.from({ length: 16 }, (_, i) => `cand_${i}-token`);
+		const seventeenIds = [...sixteenIds, "cand_16-token"];
+		expect(parseClientMessage({ type: "node.gc_run", id: "gcr0", candidateIds: ["cand_1"], forceDirty: true, extra: 1 })).toEqual({
+			ok: true,
+			message: { type: "node.gc_run", id: "gcr0", candidateIds: ["cand_1"], forceDirty: true },
+		});
+		expectParsed(parseClientMessage, [
+			{ type: "node.gc_run", id: "gcr1", candidateIds: ["cand_1"] },
+			{ type: "node.gc_run", id: "gcr2", candidateIds: ["cand_1", "cand-2"] },
+			{ type: "node.gc_run", id: "gcr3", candidateIds: sixteenIds },
+			{ type: "node.gc_run", id: "gcr4", candidateIds: ["cand_1"], forceDirty: true },
+			{ type: "node.gc_run", id: "gcr5", candidateIds: ["cand_1", "cand_2"], forceDirty: false },
+			{ type: "node.gc_run", id: "gcr6", candidateIds: ["A".repeat(128)] },
+		], [
+			{ type: "node.gc_run", id: "gcre1" },
+			{ type: "node.gc_run", id: "gcre2", candidateIds: [] },
+			{ type: "node.gc_run", id: "gcre3", candidateIds: seventeenIds },
+			{ type: "node.gc_run", id: "gcre4", candidateIds: ["cand_1", "cand_1"] },
+			{ type: "node.gc_run", id: "gcre5", candidateIds: ["cand_1", "cand_2", "cand_1"] },
+			{ type: "node.gc_run", id: "gcre6", candidateIds: ["cand_1", "cand_2"], forceDirty: true },
+			{ type: "node.gc_run", id: "gcre7", candidateIds: ["/tmp/worktree"] },
+			{ type: "node.gc_run", id: "gcre8", candidateIds: ["foo/bar"] },
+			{ type: "node.gc_run", id: "gcre9", candidateIds: ["../escape"] },
+			{ type: "node.gc_run", id: "gcre10", candidateIds: ["cand.dot"] },
+			{ type: "node.gc_run", id: "gcre11", candidateIds: ["cand:colon"] },
+			{ type: "node.gc_run", id: "gcre12", candidateIds: [""] },
+			{ type: "node.gc_run", id: "gcre13", candidateIds: ["A".repeat(129)] },
+			{ type: "node.gc_run", id: "gcre14", candidateIds: ["cand_1"], forceDirty: "yes" },
+		]);
+
+		// Compile-time + structural sanity checks for Result types.
+		const owner: GcCandidateOwner = { agentId: "a1", sessionId: "s1", botId: "b1", conversationId: "c1" };
+		const git: GcCandidateGit = { head: "a".repeat(40), branch: "feat/x", dirty: false, untracked: false, ignored: false, unpushed: false };
+		const kind: GcKind = "worktree";
+		const state: GcState = "clean_stale";
+		const reason: GcReason = "recent";
+		const status: GcRunStatus = "removed";
+		const candidate: GcCandidate = {
+			candidateId: "cand_1",
+			kind,
+			purpose: "user",
+			path: "/repo/.git/pika/worktrees/user/feat-x",
+			state,
+			reason,
+			bytes: 4096,
+			lastActivityMs: now,
+			ageMs: 60_000,
+			owner,
+			git,
+		};
+		const summary: GcSummary = { totalBytes: 4096, cleanBytes: 4096, dirtyBytes: 0, protectedBytes: 0 };
+		const scanResult: Results["node.gc_scan"] = {
+			asOfMs: now,
+			summary,
+			items: [candidate],
+			nextCursor: "cur_2",
+			expiresAtMs: now + 300_000,
+		} satisfies NodeGcScanResult;
+		const runItem: NodeGcRunItemResult = { candidateId: "cand_1", status, reclaimedBytes: 4096 };
+		const runResult: Results["node.gc_run"] = { results: [runItem] } satisfies NodeGcRunResult;
+		const scanReq: Request<"node.gc_scan"> = { type: "node.gc_scan", id: "r1", limit: 25 };
+		const runReq: Request<"node.gc_run"> = { type: "node.gc_run", id: "r2", candidateIds: ["cand_1"], forceDirty: false };
+		expect(scanResult.items).toHaveLength(1);
+		expect(runResult.results).toHaveLength(1);
+		expect(parseClientMessage(scanReq).ok).toBe(true);
+		expect(parseClientMessage(runReq).ok).toBe(true);
 	});
 });
 

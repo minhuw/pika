@@ -140,6 +140,16 @@ export class Toolchain {
 	get installed(): boolean {
 		return existsSync(this.#root);
 	}
+	get isInstalling(): boolean {
+		return this.#installing !== undefined;
+	}
+	get rootDir(): string {
+		return this.#root;
+	}
+	/** Clears cached package bundle index state after GC removes the Tectonic cache directory. */
+	resetCacheState(): void {
+		this.#index = undefined;
+	}
 	/** Canonical, as the confinement needs them. Only after the installation. */
 	get program(): string {
 		return realpathSync.native(join(this.#root, "tectonic"));

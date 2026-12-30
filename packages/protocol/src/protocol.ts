@@ -161,6 +161,8 @@ export type ErrorCode = typeof ERROR_CODES[number];
  * `message-id`: `agent.command` (`prompt`, `steer`, `follow_up`) and `agent.spawn` (`initialPrompt`) accept an optional ASCII `messageId` (1..64 printable ASCII chars) for at-most-once execution, reserving in-flight IDs and persisting the last 64 answers per agent.
  *
  * `cloud_agent_v1`: the node supports RFC-015 Cloud-to-Node core `Agent` control (`node.cloud_control_status`, `node.cloud_control_set`, `agent.take_over`, and `AgentInfo.controller`).
+ *
+ * `node-gc`: the node supports owner-only E2E Node GC (`node.gc_scan` and `node.gc_run`). Advertised ONLY in owner E2E `welcome.capabilities`.
  */
 export const DOCUMENTS_CAPABILITY = "documents";
 export const MESSAGE_ID_CAPABILITY = "message-id";
@@ -168,8 +170,10 @@ export const FS_READ_BYTES_CAPABILITY = "fs-read-bytes";
 export const REVIEW_FOLDER_CAPABILITY = "review-folder";
 export const WEB_PAGE_READ_CAPABILITY = "web-page-read";
 export const CLOUD_AGENT_CAPABILITY = "cloud_agent_v1";
+/** Advertised ONLY in owner E2E `welcome.capabilities` (never over `/api/node/ws` or Cloud control). */
+export const NODE_GC_CAPABILITY = "node-gc";
 export const CAPABILITIES = [
-	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY,
+	"terminal", "files", "agent", "browser", "desktop", "rtc", "lsp", "search", "magpie-quota", "safe-write", "dismiss-interruption", "file-review", FS_READ_BYTES_CAPABILITY, REVIEW_FOLDER_CAPABILITY, WEB_PAGE_READ_CAPABILITY, "pair-v2", DOCUMENTS_CAPABILITY, MESSAGE_ID_CAPABILITY, "sandbox", CLOUD_AGENT_CAPABILITY, NODE_GC_CAPABILITY,
 ] as const;
 export type Capability = typeof CAPABILITIES[number];
 
@@ -1702,6 +1706,103 @@ export interface NodeCloudControlSetResult {
 	source: "config";
 }
 
+export const GC_LIMITS = { defaultScanLimit: 25, maxScanLimit: 50, maxRunCandidates: 16 } as const;
+
+export const GC_KINDS = [
+	"worktree",
+	"agent_scratch",
+	"agent_tmp",
+	"upload",
+	"tectonic_cache",
+	"lsp_cache",
+	"runtime_release",
+	"orphan_log",
+] as const;
+const gcKindSchema = s.lit(...GC_KINDS);
+export type GcKind = (typeof GC_KINDS)[number];
+export const isGcKind = s.guard(gcKindSchema);
+
+export const GC_STATES = ["clean_stale", "dirty_stale", "active_protected"] as const;
+const gcStateSchema = s.lit(...GC_STATES);
+export type GcState = (typeof GC_STATES)[number];
+export const isGcState = s.guard(gcStateSchema);
+
+export const GC_REASONS = [
+	"session",
+	"controller",
+	"process",
+	"recent",
+	"unverified",
+	"git_unknown",
+	"locked",
+	"recovery",
+] as const;
+const gcReasonSchema = s.lit(...GC_REASONS);
+export type GcReason = (typeof GC_REASONS)[number];
+export const isGcReason = s.guard(gcReasonSchema);
+
+export const GC_RUN_STATUSES = ["removed", "already_gone", "protected", "needs_force", "failed"] as const;
+const gcRunStatusSchema = s.lit(...GC_RUN_STATUSES);
+export type GcRunStatus = (typeof GC_RUN_STATUSES)[number];
+export const isGcRunStatus = s.guard(gcRunStatusSchema);
+
+export interface GcCandidateOwner {
+	agentId?: string;
+	sessionId?: string;
+	botId?: string;
+	conversationId?: string;
+}
+
+export interface GcCandidateGit {
+	head: string;
+	branch?: string;
+	dirty: boolean;
+	untracked: boolean;
+	ignored: boolean;
+	unpushed: boolean;
+}
+
+export interface GcCandidate {
+	candidateId: string;
+	kind: GcKind;
+	purpose?: "cloud" | "user";
+	path: string;
+	state: GcState;
+	reason?: GcReason;
+	bytes: number | null;
+	lastActivityMs: number | null;
+	ageMs: number | null;
+	owner?: GcCandidateOwner;
+	git?: GcCandidateGit;
+}
+
+export interface GcSummary {
+	totalBytes: number;
+	cleanBytes: number;
+	dirtyBytes: number;
+	protectedBytes: number;
+}
+
+export interface NodeGcScanResult {
+	asOfMs: number;
+	summary: GcSummary;
+	items: GcCandidate[];
+	nextCursor?: string;
+	expiresAtMs: number;
+}
+
+export interface NodeGcRunItemResult {
+	candidateId: string;
+	status: GcRunStatus;
+	reason?: GcReason;
+	reclaimedBytes?: number;
+	message?: string;
+}
+
+export interface NodeGcRunResult {
+	results: NodeGcRunItemResult[];
+}
+
 export const AGENT_EXEC_FLOORS = ["read-only", "propose-only", "full"] as const;
 const agentExecFloorSchema = s.lit(...AGENT_EXEC_FLOORS);
 export type AgentExecFloor = Infer<typeof agentExecFloorSchema>;
@@ -2608,6 +2709,11 @@ const requestSchemas = {
 	"node.sandbox_config": s.obj({ enabled: s.opt(s.nullable(s.bool)), clearOverrideFile: s.opt(s.bool) }),
 	"node.cloud_control_status": s.empty,
 	"node.cloud_control_set": s.obj({ mode: nodeCloudControlModeSchema }),
+	"node.gc_scan": s.obj({ cursor: s.opt(regexStr(/^[A-Za-z0-9._:-]{1,128}$/)), limit: s.opt(int(1, GC_LIMITS.maxScanLimit)) }),
+	"node.gc_run": s.obj(
+		{ candidateIds: s.arr(regexStr(/^[A-Za-z0-9_-]{1,128}$/), GC_LIMITS.maxRunCandidates, 1), forceDirty: s.opt(s.bool) },
+		{ refine: m => new Set(m.candidateIds).size === m.candidateIds.length && (m.forceDirty !== true || m.candidateIds.length === 1) },
+	),
 	"browser.attach": s.obj({ agentId: id, maxWidth: s.opt(int(64, 4_096)), maxHeight: s.opt(int(64, 4_096)), quality: s.opt(int(1, 100)) }),
 	"browser.detach": byAgentId,
 	"browser.control": s.obj({ agentId: id, mode: controlMode, pauseRun: s.opt(s.bool) }),
@@ -2934,6 +3040,8 @@ export interface Results {
 	"node.sandbox_config": NodeSandboxStatusResult;
 	"node.cloud_control_status": NodeCloudControlStatusResult;
 	"node.cloud_control_set": NodeCloudControlSetResult;
+	"node.gc_scan": NodeGcScanResult;
+	"node.gc_run": NodeGcRunResult;
 	"browser.attach": {
 		agentId: string; attached: boolean; mode: ControlMode; width?: number; height?: number;
 		url?: string; title?: string; leaseActive?: boolean; leaseHeldBySelf?: boolean;
