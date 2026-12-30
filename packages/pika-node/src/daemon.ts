@@ -46,6 +46,7 @@ import { AgentManager, type AgentManagerOptions } from "./agent.ts";
 import { AutoUpgradeManager, type AutoUpgradeManagerOptions } from "./auto-upgrade.ts";
 import { BrowserManager, type BrowserManagerOptions } from "./browser.ts";
 import { Checkouts, cloudWorktreeTarget, inside, place, type CheckoutList, type Placement } from "./checkouts.ts";
+import { DirectoryRemovalLease } from "./directory-lease.ts";
 import {
 	ackSourceTransition,
 	allocateInactivePairing,
@@ -174,6 +175,7 @@ interface Pty {
 	owner: Peer | undefined;
 	attachments: Map<Peer, Attachment>;
 	label: string | undefined;
+	releaseDirectoryLease?: () => void;
 }
 
 export interface DaemonOptions {
@@ -263,6 +265,7 @@ export class Daemon {
 	readonly memoryBudget: MemoryBudget;
 	readonly files: Files;
 	readonly review: LocalReview;
+	readonly directoryLease = new DirectoryRemovalLease();
 	readonly checkouts: Checkouts;
 	readonly fffHost: FffHost;
 	readonly agents: AgentManager;
@@ -352,6 +355,7 @@ export class Daemon {
 			uploadsDir: this.paths.uploads,
 			userHome: this.account.home,
 			maxJsonBytes: () => this.effectiveProducerBudget(),
+			directoryLease: this.directoryLease,
 			log: this.#log,
 		});
 
@@ -388,6 +392,7 @@ export class Daemon {
 			resolveModelInfo: (providerId, modelId) => this.models.resolveModelInfo(providerId, modelId),
 			...options.agentOptions,
 			memoryBudget: this.memoryBudget,
+			directoryLease: this.directoryLease,
 			...(onMemoryPressure ? { onMemoryPressure } : {}),
 		});
 
@@ -1023,6 +1028,7 @@ export class Daemon {
 				return this.checkouts.removeWorktree(request.checkoutId, request.path, {
 					deleteBranch: request.deleteBranch === true,
 					ready: (checkout, worktree) => this.#releaseWorktree(checkout, worktree, request.force === true),
+					verifyUnderRemoveLease: (checkout, worktree) => this.#verifyWorktreeRemovalUnderLease(checkout, worktree),
 				});
 
 			// Headless agent-host pool (RFC-004 §3.2–3.3, Wave 2 polymorphic `agent.spawn`)
@@ -1535,78 +1541,92 @@ export class Daemon {
 	): Pty {
 		if (this.#terminals.size >= MAX_TERMINALS) throw new NodeError("limit", `at most ${MAX_TERMINALS} terminals`);
 		const cwd = params.cwd ?? this.account.home;
-		let stat;
-		try {
-			stat = statSync(cwd);
-		} catch {
-			throw new NodeError("not_found", `no directory ${cwd}`);
+		const releaseDirectoryLease = this.directoryLease.tryAcquireUse(cwd);
+		if (!releaseDirectoryLease) {
+			throw new NodeError("busy", `${cwd} is currently being removed`);
 		}
-		if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
-		const id = newId();
-		let env;
 		try {
-			env = spawnEnv({ account: this.account, env: params.env, lang: process.env.LANG });
+			let stat;
+			try {
+				stat = statSync(cwd);
+			} catch {
+				throw new NodeError("not_found", `no directory ${cwd}`);
+			}
+			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
+			const id = newId();
+			let env;
+			try {
+				env = spawnEnv({ account: this.account, env: params.env, lang: process.env.LANG });
+			} catch (error) {
+				if (error instanceof SpawnError) throw new NodeError("invalid", error.message);
+				throw error;
+			}
+			const { file, args } = spawnCommand(this.account.shell, params.argv);
+			const deduper = new TerminalInputDeduper();
+			let pty: Pty | undefined;
+			const terminal = new Terminal({
+				file,
+				args,
+				cwd,
+				env,
+				cols: params.cols,
+				rows: params.rows,
+				logPath: join(this.paths.logs, `${id}.log`),
+				hooks: {
+					output: (seq, data) => {
+						if (pty) this.#output(pty, seq, data);
+					},
+					title: (title) => {
+						if (pty) this.#broadcast({ type: "term.title", terminalId: id, title }, pty);
+					},
+					exit: (code, signal) => {
+						if (!pty) return;
+						pty.releaseDirectoryLease?.();
+						pty.releaseDirectoryLease = undefined;
+						this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
+						this.onTerminalsChanged();
+						this.checkouts.poke();
+					},
+				},
+			});
+			let realCwd = cwd;
+			try {
+				realCwd = realpathSync(cwd);
+			} catch {
+				/* gone since the check; placed by its live cwd later */
+			}
+			pty = {
+				id,
+				terminal,
+				deduper,
+				cwd,
+				realCwd,
+				liveCwd: undefined,
+				placed: place(realCwd, this.checkouts.list.checkouts),
+				argv: params.argv ?? [this.account.shell, "-l"],
+				spawn: { ...(params.argv ? { argv: params.argv } : {}), ...(params.env ? { env: params.env } : {}) },
+				role: params.role,
+				createdAt: Date.now(),
+				owner,
+				attachments: new Map(),
+				label: undefined,
+				releaseDirectoryLease,
+			};
+			this.#terminals.set(id, pty);
+			this.#log(`terminal ${id} pid ${terminal.pid}: ${[file, ...args].join(" ")}`);
+			this.onTerminalsChanged();
+			this.checkouts.poke();
+			this.#nudgeCwdPoll();
+			return pty;
 		} catch (error) {
-			if (error instanceof SpawnError) throw new NodeError("invalid", error.message);
+			releaseDirectoryLease();
 			throw error;
 		}
-		const { file, args } = spawnCommand(this.account.shell, params.argv);
-		const deduper = new TerminalInputDeduper();
-		let pty: Pty | undefined;
-		const terminal = new Terminal({
-			file,
-			args,
-			cwd,
-			env,
-			cols: params.cols,
-			rows: params.rows,
-			logPath: join(this.paths.logs, `${id}.log`),
-			hooks: {
-				output: (seq, data) => {
-					if (pty) this.#output(pty, seq, data);
-				},
-				title: (title) => {
-					if (pty) this.#broadcast({ type: "term.title", terminalId: id, title }, pty);
-				},
-				exit: (code, signal) => {
-					if (!pty) return;
-					this.#broadcast({ type: "term.exit", terminalId: id, code, signal }, pty);
-					this.onTerminalsChanged();
-					this.checkouts.poke();
-				},
-			},
-		});
-		let realCwd = cwd;
-		try {
-			realCwd = realpathSync(cwd);
-		} catch {
-			/* gone since the check; placed by its live cwd later */
-		}
-		pty = {
-			id,
-			terminal,
-			deduper,
-			cwd,
-			realCwd,
-			liveCwd: undefined,
-			placed: place(realCwd, this.checkouts.list.checkouts),
-			argv: params.argv ?? [this.account.shell, "-l"],
-			spawn: { ...(params.argv ? { argv: params.argv } : {}), ...(params.env ? { env: params.env } : {}) },
-			role: params.role,
-			createdAt: Date.now(),
-			owner,
-			attachments: new Map(),
-			label: undefined,
-		};
-		this.#terminals.set(id, pty);
-		this.#log(`terminal ${id} pid ${terminal.pid}: ${[file, ...args].join(" ")}`);
-		this.onTerminalsChanged();
-		this.checkouts.poke();
-		this.#nudgeCwdPoll();
-		return pty;
 	}
 
 	#remove(pty: Pty, replacedBy?: string): void {
+		pty.releaseDirectoryLease?.();
+		pty.releaseDirectoryLease = undefined;
 		this.#terminals.delete(pty.id);
 		pty.terminal.dispose();
 		this.#broadcast({ type: "term.removed", terminalId: pty.id, ...(replacedBy ? { replacedBy } : {}) });
@@ -1808,6 +1828,10 @@ export class Daemon {
 			return false;
 		}
 		pty.liveCwd = cwd;
+		// Swap lease to the shell's current directory so `cd`ing out of a worktree releases its lease immediately.
+		const nextLease = this.directoryLease.tryAcquireUse(cwd) ?? undefined;
+		pty.releaseDirectoryLease?.();
+		pty.releaseDirectoryLease = nextLease;
 		this.#place(pty);
 		this.checkouts.poke();
 		return true;
@@ -1861,27 +1885,35 @@ export class Daemon {
 	}
 
 	async #worktreeCreate(peer: Peer, request: Requests["worktree.create"]): Promise<object> {
-		const { checkout, worktree, main } = await this.checkouts.createWorktree(request.checkoutId, request.name, request.base);
-		const script = checkout.settings.setupScript;
-		if (!script) return { checkout, worktree };
-		let pty: Pty;
-		try {
-			pty = this.create(
-				{
-					cols: request.cols ?? 80,
-					rows: request.rows ?? 24,
-					cwd: worktree.path,
-					argv: ["sh", "-c", script],
-					env: { [SETUP_ENV.worktree]: worktree.path, [SETUP_ENV.checkout]: main, [SETUP_ENV.branch]: request.name },
-					role: SETUP_ROLE,
-				},
-				peer,
-			);
-		} catch (error) {
-			if (error instanceof NodeError && error.code === "limit") return { checkout, worktree };
-			throw error;
-		}
-		return { checkout, worktree, setupTerminal: this.#announce(peer, pty) };
+		let setupTerminal: TerminalInfo | undefined;
+		const { checkout, worktree } = await this.checkouts.createWorktree(request.checkoutId, request.name, request.base, {
+			onCreated: ({ checkout: freshCheckout, worktree: createdWorktree, main }) => {
+				const script = freshCheckout.settings.setupScript;
+				if (!script) return;
+				try {
+					const pty = this.create(
+						{
+							cols: request.cols ?? 80,
+							rows: request.rows ?? 24,
+							cwd: createdWorktree.path,
+							argv: ["sh", "-c", script],
+							env: {
+								[SETUP_ENV.worktree]: createdWorktree.path,
+								[SETUP_ENV.checkout]: main,
+								[SETUP_ENV.branch]: request.name,
+							},
+							role: SETUP_ROLE,
+						},
+						peer,
+					);
+					setupTerminal = this.#announce(peer, pty);
+				} catch (error) {
+					if (error instanceof NodeError && error.code === "limit") return;
+					throw error;
+				}
+			},
+		});
+		return setupTerminal ? { checkout, worktree, setupTerminal } : { checkout, worktree };
 	}
 
 	async #releaseWorktree(checkout: Checkout, worktree: Worktree, force: boolean): Promise<void> {
@@ -1902,7 +1934,6 @@ export class Daemon {
 		const agentUsage = this.agents.worktreeUsage(worktree.path);
 		const hasAgents = agentUsage.live > 0 || agentUsage.hydrating > 0;
 		if (busy.length === 0 && !hasAgents) {
-			await this.lsp?.onWorktreeRemoved(worktree.path);
 			return;
 		}
 		const verb = (n: number) => (n === 1 ? "uses" : "use");
@@ -1919,6 +1950,16 @@ export class Daemon {
 				"busy",
 				`${describe(leftTerminals, remainingAgents)} did not exit gracefully and still ${verb(leftTerminals + remainingAgents.live + remainingAgents.hydrating)} ${worktree.path}`,
 			);
+		}
+	}
+
+	async #verifyWorktreeRemovalUnderLease(checkout: Checkout, worktree: Worktree): Promise<void> {
+		const liveTerm = [...this.#terminals.values()].some(
+			(pty) => !pty.terminal.exited && pty.placed?.checkoutId === checkout.id && pty.placed.worktreePath === worktree.path,
+		);
+		const agentUsage = this.agents.worktreeUsage(worktree.path);
+		if (liveTerm || agentUsage.live > 0 || agentUsage.hydrating > 0) {
+			throw new NodeError("busy", `${worktree.path} became busy before removal`);
 		}
 		await this.lsp?.onWorktreeRemoved(worktree.path);
 	}
@@ -2696,139 +2737,147 @@ export class Daemon {
 			cwd = join(this.paths.home, "agent-scratch", scratchId);
 			allowManagedRoot = true;
 		}
-		const binding: CloudAgentSessionBinding = {
-			pairingId: `${this.#cloudTenantId ?? ""}:${this.#cloudPairingGen}`,
-			...(this.#cloudTenantId ? { tenantId: this.#cloudTenantId } : {}),
-			pairingGen: this.#cloudPairingGen,
-			sessionId: "",
-			agentId: requestedAgentId ?? "",
-			controllerActor: this.#cloudControllerActor(authority),
-			...(authority.actor.kind === "bot" ? { botId: authority.actor.id } : {}),
-			...(authority.controller?.conversationId ? { conversationId: authority.controller.conversationId } : {}),
-			controllerGeneration: authority.controller?.controllerGeneration ?? 1,
-			...(authority.controller?.botEpoch !== undefined ? { botEpoch: authority.controller.botEpoch } : {}),
-			issuingAdmissionId: authority.admissionId,
-			trustClass: authority.trustClass,
-			projectId: authority.projectId,
-			execFloor,
-			...(bounds.allocationId ? { allocationId: bounds.allocationId } : {}),
-			allowedTools: [...(bounds.allowedTools ?? [])],
-			allowedMemoryScopes: [...(bounds.allowedMemoryScopes ?? [])],
-			...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
-		};
-		const initialPrompt =
-			params.initialPrompt && typeof params.initialPrompt === "object"
-				? (params.initialPrompt as Record<string, unknown>)
-				: params.message && typeof params.message === "string"
-					? { message: params.message }
-					: undefined;
-		// P1-3: pre-allocate ids and commit controller+receipt BEFORE hydration. If the pool
-		// returns busy_queued the session is queued FIFO with its durable binding already
-		// committed — never persisted-without-controller (orphaned).
-		const agentId = requestedAgentId ?? `a${randomBytes(8).toString("hex")}`;
-		const sessionId = `sess_${randomBytes(12).toString("hex")}`;
-		let committed: AgentControllerRow;
-		try {
-			committed = commitCloudControllerActivation(
-				this.paths,
-				(tx) => {
-					const row = upsertAgentController(tx, {
-						sessionId,
-						agentId,
-						pairingGen: this.#cloudPairingGen,
-						controllerActor: binding.controllerActor,
-						botId: binding.botId ?? null,
-						conversationId: binding.conversationId ?? null,
-						controllerGeneration: binding.controllerGeneration,
-						botEpoch: this.#cloudBotEpoch(authority),
-						trustClass: authority.trustClass,
-						projectId: authority.projectId,
-						execFloor,
-						allocationId: bounds.allocationId ?? null,
-						allowedTools: binding.allowedTools,
-						allowedMemoryScopes: binding.allowedMemoryScopes,
-						maxTurns: bounds.maxTurns ?? null,
-					});
-					tx.prepare(
-						`INSERT INTO cloud_agent_ops (
-							op_id, pairing_gen, op, run_epoch, task_id, payload_digest, expires_at, bot_epoch,
-							unique_claim_id, status, agent_id, session_id, controller_generation, allocation_id,
-							immutable_command_json, response_json, created_at
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'queued', ?, ?, ?, ?, ?, NULL, ?)`,
-					).run(
-						opId,
-						this.#cloudPairingGen,
-						"agent.spawn",
-						runEpoch,
-						taskId,
-						payloadDigest,
-						authority.expiresAt,
-						row.bot_epoch,
-						agentId,
-						sessionId,
-						row.controller_generation,
-						row.allocation_id,
-						initialPrompt
-							? JSON.stringify({
-									...initialPrompt,
-									...(authority.admissionId ? { admissionId: authority.admissionId } : {}),
-								})
-							: null,
-						Date.now(),
-					);
-					return row;
-				},
-				{ entryPath: this.#options.cloudEntryPath, db },
-			);
-		} catch (error) {
-			// Commit failed before any spawn: nothing to roll back.
-			throw error;
+		const releaseCwdLease = this.directoryLease.tryAcquireUse(cwd);
+		if (!releaseCwdLease) {
+			return this.#cloudError(opId, connGen, "busy", `${cwd} is currently being removed`);
 		}
-		let spawned: Awaited<ReturnType<AgentManager["spawnCloudControlled"]>> | undefined;
 		try {
-			spawned = await this.agents.spawnCloudControlled({
+			const binding: CloudAgentSessionBinding = {
+				pairingId: `${this.#cloudTenantId ?? ""}:${this.#cloudPairingGen}`,
+				...(this.#cloudTenantId ? { tenantId: this.#cloudTenantId } : {}),
+				pairingGen: this.#cloudPairingGen,
+				sessionId: "",
+				agentId: requestedAgentId ?? "",
+				controllerActor: this.#cloudControllerActor(authority),
+				...(authority.actor.kind === "bot" ? { botId: authority.actor.id } : {}),
+				...(authority.controller?.conversationId ? { conversationId: authority.controller.conversationId } : {}),
+				controllerGeneration: authority.controller?.controllerGeneration ?? 1,
+				...(authority.controller?.botEpoch !== undefined ? { botEpoch: authority.controller.botEpoch } : {}),
+				issuingAdmissionId: authority.admissionId,
+				trustClass: authority.trustClass,
+				projectId: authority.projectId,
+				execFloor,
+				...(bounds.allocationId ? { allocationId: bounds.allocationId } : {}),
+				allowedTools: [...(bounds.allowedTools ?? [])],
+				allowedMemoryScopes: [...(bounds.allowedMemoryScopes ?? [])],
+				...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
+			};
+			const initialPrompt =
+				params.initialPrompt && typeof params.initialPrompt === "object"
+					? (params.initialPrompt as Record<string, unknown>)
+					: params.message && typeof params.message === "string"
+						? { message: params.message }
+						: undefined;
+			// P1-3: pre-allocate ids and commit controller+receipt BEFORE hydration. If the pool
+			// returns busy_queued the session is queued FIFO with its durable binding already
+			// committed — never persisted-without-controller (orphaned).
+			const agentId = requestedAgentId ?? `a${randomBytes(8).toString("hex")}`;
+			const sessionId = `sess_${randomBytes(12).toString("hex")}`;
+			let committed: AgentControllerRow;
+			try {
+				committed = commitCloudControllerActivation(
+					this.paths,
+					(tx) => {
+						const row = upsertAgentController(tx, {
+							sessionId,
+							agentId,
+							pairingGen: this.#cloudPairingGen,
+							controllerActor: binding.controllerActor,
+							botId: binding.botId ?? null,
+							conversationId: binding.conversationId ?? null,
+							controllerGeneration: binding.controllerGeneration,
+							botEpoch: this.#cloudBotEpoch(authority),
+							trustClass: authority.trustClass,
+							projectId: authority.projectId,
+							execFloor,
+							allocationId: bounds.allocationId ?? null,
+							allowedTools: binding.allowedTools,
+							allowedMemoryScopes: binding.allowedMemoryScopes,
+							maxTurns: bounds.maxTurns ?? null,
+						});
+						tx.prepare(
+							`INSERT INTO cloud_agent_ops (
+								op_id, pairing_gen, op, run_epoch, task_id, payload_digest, expires_at, bot_epoch,
+								unique_claim_id, status, agent_id, session_id, controller_generation, allocation_id,
+								immutable_command_json, response_json, created_at
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'queued', ?, ?, ?, ?, ?, NULL, ?)`,
+						).run(
+							opId,
+							this.#cloudPairingGen,
+							"agent.spawn",
+							runEpoch,
+							taskId,
+							payloadDigest,
+							authority.expiresAt,
+							row.bot_epoch,
+							agentId,
+							sessionId,
+							row.controller_generation,
+							row.allocation_id,
+							initialPrompt
+								? JSON.stringify({
+										...initialPrompt,
+										...(authority.admissionId ? { admissionId: authority.admissionId } : {}),
+									})
+								: null,
+							Date.now(),
+						);
+						return row;
+					},
+					{ entryPath: this.#options.cloudEntryPath, db },
+				);
+			} catch (error) {
+				// Commit failed before any spawn: nothing to roll back.
+				throw error;
+			}
+			let spawned: Awaited<ReturnType<AgentManager["spawnCloudControlled"]>> | undefined;
+			try {
+				spawned = await this.agents.spawnCloudControlled({
+					agentId,
+					sessionId,
+					...(name ? { name } : {}),
+					cwd,
+					allowManagedRoot,
+					...(provider ? { provider } : {}),
+					...(model ? { model } : {}),
+					...(thinking ? { thinking } : {}),
+					...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
+					...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
+					cloud: binding,
+				});
+			} catch (error) {
+				// busy_queued (pool full) is NOT an orphan: controller+receipt are already durable
+				// and the session waits FIFO. Only a hard failure rolls the catalog row back.
+				if (error instanceof NodeError && error.code === "busy_queued") {
+					const fullBinding: CloudAgentSessionBinding = { ...binding, sessionId, agentId, controllerGeneration: committed.controller_generation };
+					this.agents.setCloudBinding(agentId, fullBinding);
+					return this.#cloudOk(opId, connGen, { agentId, sessionId, controllerGeneration: committed.controller_generation, runState: "queued" });
+				}
+				await this.agents.delete(sessionId).catch(() => {});
+				throw error;
+			}
+			const session = this.agents.findBySessionId(sessionId);
+			const fullBinding: CloudAgentSessionBinding = {
+				...binding,
+				sessionId,
+				agentId,
+				controllerGeneration: committed.controller_generation,
+			};
+			this.agents.setCloudBinding(agentId, fullBinding);
+			this.agents.broadcastAgentStatus(agentId);
+			// P1-3: pump the durable initial-prompt op (queued at spawn commit) through idle dispatch.
+			void this.#cloudDispatchIdle(agentId).catch(() => {});
+			return this.#cloudOk(opId, connGen, {
 				agentId,
 				sessionId,
-				...(name ? { name } : {}),
-				cwd,
-				allowManagedRoot,
-				...(provider ? { provider } : {}),
-				...(model ? { model } : {}),
-				...(thinking ? { thinking } : {}),
-				...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
-				...(bounds.maxTurns !== undefined ? { maxTurns: bounds.maxTurns } : {}),
-				cloud: binding,
+				controllerGeneration: committed.controller_generation,
+				execFloor,
+				scratchRestricted: execFloor === "propose-only",
+				runState: session?.runState ?? spawned.agent.runState ?? "hibernated",
 			});
-		} catch (error) {
-			// busy_queued (pool full) is NOT an orphan: controller+receipt are already durable
-			// and the session waits FIFO. Only a hard failure rolls the catalog row back.
-			if (error instanceof NodeError && error.code === "busy_queued") {
-				const fullBinding: CloudAgentSessionBinding = { ...binding, sessionId, agentId, controllerGeneration: committed.controller_generation };
-				this.agents.setCloudBinding(agentId, fullBinding);
-				return this.#cloudOk(opId, connGen, { agentId, sessionId, controllerGeneration: committed.controller_generation, runState: "queued" });
-			}
-			await this.agents.delete(sessionId).catch(() => {});
-			throw error;
+		} finally {
+			releaseCwdLease();
 		}
-		const session = this.agents.findBySessionId(sessionId);
-		const fullBinding: CloudAgentSessionBinding = {
-			...binding,
-			sessionId,
-			agentId,
-			controllerGeneration: committed.controller_generation,
-		};
-		this.agents.setCloudBinding(agentId, fullBinding);
-		this.agents.broadcastAgentStatus(agentId);
-		// P1-3: pump the durable initial-prompt op (queued at spawn commit) through idle dispatch.
-		void this.#cloudDispatchIdle(agentId).catch(() => {});
-		return this.#cloudOk(opId, connGen, {
-			agentId,
-			sessionId,
-			controllerGeneration: committed.controller_generation,
-			execFloor,
-			scratchRestricted: execFloor === "propose-only",
-			runState: session?.runState ?? spawned.agent.runState ?? "hibernated",
-		});
 	}
 
 	async #cloudAgentAssign(
@@ -3068,144 +3117,152 @@ export class Daemon {
 				: opId.replace(/^op_/, "").slice(0, 48);
 		const commonDir = checkout.commonDir ?? checkout.path;
 		const targetPath = cloudWorktreeTarget(commonDir, uniqueClaimId);
-		const markerPath = join(commonDir, "pika", "worktrees", "cloud", `${uniqueClaimId}.claim.json`);
-		let pinnedBaseSha: string | undefined;
-		let reuse = false;
-		let markerDirIdentity: string | undefined;
-		if (existsSync(markerPath) && existsSync(targetPath)) {
-			try {
-				const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
-				if (
-					marker.opId === opId &&
-					marker.payloadDigest === payloadDigest &&
-					marker.uniqueClaimId === uniqueClaimId &&
-					typeof marker.pinnedBaseSha === "string"
-				) {
-					pinnedBaseSha = marker.pinnedBaseSha;
-					if (typeof marker.dirIdentity === "string") markerDirIdentity = marker.dirIdentity;
-					reuse = true;
-				} else {
-					return this.#cloudError(opId, connGen, "conflict", "worktree claim marker belongs to another operation");
-				}
-			} catch {
-				return this.#cloudError(opId, connGen, "io", "unreadable worktree claim marker");
-			}
+		const releaseUse = this.directoryLease.tryAcquireUse(targetPath);
+		if (!releaseUse) {
+			return this.#cloudError(opId, connGen, "busy", `${targetPath} is currently being removed`);
 		}
-		const branch = reuse
-			? undefined
-			: typeof params.branch === "string"
-				? params.branch
-				: typeof params.name === "string"
-					? params.name
-					: undefined;
-		const base = reuse ? pinnedBaseSha : typeof params.base === "string" ? params.base : undefined;
-		const created = await this.checkouts.createCloudWorktree(checkout.id, {
-			uniqueClaimId,
-			...(base ? { base } : {}),
-			...(branch ? { branch } : {}),
-			reuseExisting: reuse,
-			...(markerDirIdentity ? { expectedDirIdentity: markerDirIdentity } : {}),
-		});
-		if (reuse && pinnedBaseSha && created.pinnedBaseSha !== pinnedBaseSha) {
-			return this.#cloudError(opId, connGen, "conflict", "existing worktree HEAD does not match claim marker");
-		}
-		const createdStat = lstatSync(created.targetPath, { bigint: true });
-		const markerPayload = {
-			opId,
-			payloadDigest,
-			pinnedBaseSha: created.pinnedBaseSha,
-			uniqueClaimId,
-			dirIdentity: `${createdStat.dev}:${createdStat.ino}:${createdStat.birthtimeNs}`,
-		};
-		if (!reuse) writeAtomic(markerPath, `${JSON.stringify(markerPayload, null, 2)}\n`, 0o600);
-		// Re-verify immutable marker before committing.
-		let verifiedMarker: Record<string, unknown> | undefined;
 		try {
-			verifiedMarker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
-		} catch {
-			verifiedMarker = undefined;
-		}
-		if (
-			!verifiedMarker ||
-			verifiedMarker.opId !== opId ||
-			verifiedMarker.payloadDigest !== payloadDigest ||
-			verifiedMarker.pinnedBaseSha !== created.pinnedBaseSha ||
-			verifiedMarker.uniqueClaimId !== uniqueClaimId ||
-			(reuse && typeof verifiedMarker.dirIdentity === "string" && verifiedMarker.dirIdentity !== dirIdentityOf(created.targetPath))
-		) {
-			return this.#cloudError(opId, connGen, "io", "worktree claim marker verification failed");
-		}
-		// Re-verify `!localOptOut && botEpoch >= minEpoch` (NO post-arrival expiry recheck — NodeControlTakeover.tla).
-		const currentMode = effectiveCloudControlConfig(this.config()).mode;
-		if (currentMode === "off") return this.#cloudError(opId, connGen, "fenced", "local cloudControl.mode opted out after reservation");
-		if (authority.actor?.kind === "bot") {
-			const botId = authority.actor.id;
-			const requestedEpoch = authority.controller?.botEpoch ?? 0;
-			const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-			const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
-			const row = sessionId
-				? readAgentController(db, sessionId, agentId)
-				: agentId
-					? readAgentControllerByAgentId(db, agentId)
-					: undefined;
-			const minEpoch = Math.max(readNodeBotMinEpoch(db, botId), row?.bot_epoch ?? 0);
-			if (requestedEpoch < minEpoch) {
-				return this.#cloudError(opId, connGen, "stale_bot_epoch", "botEpoch is behind minEpoch after worktree reservation");
+			const markerPath = join(commonDir, "pika", "worktrees", "cloud", `${uniqueClaimId}.claim.json`);
+			let pinnedBaseSha: string | undefined;
+			let reuse = false;
+			let markerDirIdentity: string | undefined;
+			if (existsSync(markerPath) && existsSync(targetPath)) {
+				try {
+					const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+					if (
+						marker.opId === opId &&
+						marker.payloadDigest === payloadDigest &&
+						marker.uniqueClaimId === uniqueClaimId &&
+						typeof marker.pinnedBaseSha === "string"
+					) {
+						pinnedBaseSha = marker.pinnedBaseSha;
+						if (typeof marker.dirIdentity === "string") markerDirIdentity = marker.dirIdentity;
+						reuse = true;
+					} else {
+						return this.#cloudError(opId, connGen, "conflict", "worktree claim marker belongs to another operation");
+					}
+				} catch {
+					return this.#cloudError(opId, connGen, "io", "unreadable worktree claim marker");
+				}
 			}
-		}
-		const allocationId = `alloc_${uniqueClaimId}`;
-		const stat = lstatSync(created.targetPath, { bigint: true });
-		const dirIdentity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-		const result: Record<string, unknown> = {
-			allocationId,
-			uniqueClaimId,
-			path: created.targetPath,
-			checkoutId: created.checkout.id,
-			pinnedBaseSha: created.pinnedBaseSha,
-			...(created.worktree.branch ? { branch: created.worktree.branch } : {}),
-			checkout: created.checkout,
-			worktree: created.worktree,
-		};
-		runInTransaction(db, () => {
-			db.prepare(
-				`INSERT OR REPLACE INTO node_allocations (
-					allocation_id, unique_claim_id, kind, canonical_source, canonical_dest, parent_identity, dir_identity,
-					checkout_id, branch, created_by_json, controller_json, controller_generation,
-					protected_root_exception, status, created_at
-				) VALUES (?, ?, 'worktree', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
-			).run(
-				allocationId,
+			const branch = reuse
+				? undefined
+				: typeof params.branch === "string"
+					? params.branch
+					: typeof params.name === "string"
+						? params.name
+						: undefined;
+			const base = reuse ? pinnedBaseSha : typeof params.base === "string" ? params.base : undefined;
+			const created = await this.checkouts.createCloudWorktree(checkout.id, {
 				uniqueClaimId,
-				created.main,
-				created.targetPath,
-				commonDir,
-				dirIdentity,
-				created.checkout.id,
-				created.worktree.branch ?? null,
-				JSON.stringify(authority.actor),
-				JSON.stringify(authority.controller),
-				authority.controller?.controllerGeneration ?? 1,
-				Date.now(),
-			);
-			insertCloudAgentOp(db, {
-				opId,
-				pairingGen: this.#cloudPairingGen,
-				op: "worktree.create",
-				runEpoch,
-				taskId,
-				payloadDigest,
-				expiresAt: authority.expiresAt,
-				botEpoch: authority.actor?.kind === "bot" ? (authority.controller?.botEpoch ?? 0) : null,
-				uniqueClaimId,
-				status: "settled",
-				agentId: typeof params.agentId === "string" ? params.agentId : null,
-				sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
-				controllerGeneration: authority.controller?.controllerGeneration ?? 1,
-				allocationId,
-				responseJson: JSON.stringify(result),
+				...(base ? { base } : {}),
+				...(branch ? { branch } : {}),
+				reuseExisting: reuse,
+				...(markerDirIdentity ? { expectedDirIdentity: markerDirIdentity } : {}),
 			});
-		});
-		return this.#cloudOk(opId, connGen, result);
+			if (reuse && pinnedBaseSha && created.pinnedBaseSha !== pinnedBaseSha) {
+				return this.#cloudError(opId, connGen, "conflict", "existing worktree HEAD does not match claim marker");
+			}
+			const createdStat = lstatSync(created.targetPath, { bigint: true });
+			const markerPayload = {
+				opId,
+				payloadDigest,
+				pinnedBaseSha: created.pinnedBaseSha,
+				uniqueClaimId,
+				dirIdentity: `${createdStat.dev}:${createdStat.ino}:${createdStat.birthtimeNs}`,
+			};
+			if (!reuse) writeAtomic(markerPath, `${JSON.stringify(markerPayload, null, 2)}\n`, 0o600);
+			// Re-verify immutable marker before committing.
+			let verifiedMarker: Record<string, unknown> | undefined;
+			try {
+				verifiedMarker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+			} catch {
+				verifiedMarker = undefined;
+			}
+			if (
+				!verifiedMarker ||
+				verifiedMarker.opId !== opId ||
+				verifiedMarker.payloadDigest !== payloadDigest ||
+				verifiedMarker.pinnedBaseSha !== created.pinnedBaseSha ||
+				verifiedMarker.uniqueClaimId !== uniqueClaimId ||
+				(reuse && typeof verifiedMarker.dirIdentity === "string" && verifiedMarker.dirIdentity !== dirIdentityOf(created.targetPath))
+			) {
+				return this.#cloudError(opId, connGen, "io", "worktree claim marker verification failed");
+			}
+			// Re-verify `!localOptOut && botEpoch >= minEpoch` (NO post-arrival expiry recheck — NodeControlTakeover.tla).
+			const currentMode = effectiveCloudControlConfig(this.config()).mode;
+			if (currentMode === "off") return this.#cloudError(opId, connGen, "fenced", "local cloudControl.mode opted out after reservation");
+			if (authority.actor?.kind === "bot") {
+				const botId = authority.actor.id;
+				const requestedEpoch = authority.controller?.botEpoch ?? 0;
+				const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+				const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
+				const row = sessionId
+					? readAgentController(db, sessionId, agentId)
+					: agentId
+						? readAgentControllerByAgentId(db, agentId)
+						: undefined;
+				const minEpoch = Math.max(readNodeBotMinEpoch(db, botId), row?.bot_epoch ?? 0);
+				if (requestedEpoch < minEpoch) {
+					return this.#cloudError(opId, connGen, "stale_bot_epoch", "botEpoch is behind minEpoch after worktree reservation");
+				}
+			}
+			const allocationId = `alloc_${uniqueClaimId}`;
+			const stat = lstatSync(created.targetPath, { bigint: true });
+			const dirIdentity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+			const result: Record<string, unknown> = {
+				allocationId,
+				uniqueClaimId,
+				path: created.targetPath,
+				checkoutId: created.checkout.id,
+				pinnedBaseSha: created.pinnedBaseSha,
+				...(created.worktree.branch ? { branch: created.worktree.branch } : {}),
+				checkout: created.checkout,
+				worktree: created.worktree,
+			};
+			runInTransaction(db, () => {
+				db.prepare(
+					`INSERT OR REPLACE INTO node_allocations (
+						allocation_id, unique_claim_id, kind, canonical_source, canonical_dest, parent_identity, dir_identity,
+						checkout_id, branch, created_by_json, controller_json, controller_generation,
+						protected_root_exception, status, created_at
+					) VALUES (?, ?, 'worktree', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', ?)`,
+				).run(
+					allocationId,
+					uniqueClaimId,
+					created.main,
+					created.targetPath,
+					commonDir,
+					dirIdentity,
+					created.checkout.id,
+					created.worktree.branch ?? null,
+					JSON.stringify(authority.actor),
+					JSON.stringify(authority.controller),
+					authority.controller?.controllerGeneration ?? 1,
+					Date.now(),
+				);
+				insertCloudAgentOp(db, {
+					opId,
+					pairingGen: this.#cloudPairingGen,
+					op: "worktree.create",
+					runEpoch,
+					taskId,
+					payloadDigest,
+					expiresAt: authority.expiresAt,
+					botEpoch: authority.actor?.kind === "bot" ? (authority.controller?.botEpoch ?? 0) : null,
+					uniqueClaimId,
+					status: "settled",
+					agentId: typeof params.agentId === "string" ? params.agentId : null,
+					sessionId: typeof params.sessionId === "string" ? params.sessionId : null,
+					controllerGeneration: authority.controller?.controllerGeneration ?? 1,
+					allocationId,
+					responseJson: JSON.stringify(result),
+				});
+			});
+			return this.#cloudOk(opId, connGen, result);
+		} finally {
+			releaseUse();
+		}
 	}
 
 	async #cloudAgentSend(
@@ -3574,6 +3631,7 @@ export class Daemon {
 	async shutdown(): Promise<void> {
 		this.#cwdDisposed = true;
 		this.#cloudDisposed = true;
+		const drainRemovalLeases = this.directoryLease.beginShutdownAndDrain();
 		this.#clearCloudTransitionRetryTimer();
 		if (this.#cloudModeTimer) clearInterval(this.#cloudModeTimer);
 		this.pairTokens.clear();
@@ -3593,10 +3651,12 @@ export class Daemon {
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		for (const pty of ptys) {
 			if (!pty.terminal.exited) pty.terminal.kill("SIGKILL");
+			pty.releaseDirectoryLease?.();
+			pty.releaseDirectoryLease = undefined;
 			this.#terminals.delete(pty.id);
 			pty.terminal.dispose();
 		}
-		await Promise.allSettled([agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose()]);
+		await Promise.allSettled([agentsDone, modelsDone, lspDone, this.latex?.dispose(), this.fffHost.dispose(), drainRemovalLeases]);
 		await this.review.close();
 		this.files.shutdown();
 	}

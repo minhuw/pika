@@ -72,7 +72,7 @@ describe("checkouts over the unix socket", () => {
         expect((await a.request<{ checkout: Checkout }>("checkout.unhide", { checkoutId: id })).checkout).toMatchObject({ id, name: "App" });
         expect(await a.requestError("checkout.unhide", { checkoutId: id })).toMatchObject({ code: "not_found" });
         expect(await a.requestError("checkout.hide", { checkoutId: "f".repeat(32) })).toMatchObject({ code: "not_found" });
-        expect(await a.requestError("checkout.update", { checkoutId: id, settings: { worktreeLocation: join(base, "nope") } })).toMatchObject({ code: "not_found" });
+        expect(await a.requestError("checkout.update", { checkoutId: id, settings: { worktreeLocation: join(base, "nope") } })).toMatchObject({ code: "invalid" });
         expect(await a.requestError("checkout.add", { path: join(base, "missing") })).toMatchObject({ code: "not_found" });
         expect(await a.requestError("checkout.update", { checkoutId: id, settings: { bogus: true } })).toMatchObject({ code: "invalid" });
 
@@ -97,7 +97,8 @@ describe("checkouts over the unix socket", () => {
         expect(await a.requestError("worktree.create", { checkoutId: id, name: "x", base: "no-such-ref" })).toMatchObject({ code: "not_found" });
 
         const created = await a.request<{ checkout: Checkout; worktree: Worktree; setupTerminal?: TerminalInfo }>("worktree.create", { checkoutId: id, name: "feat/one", cols: 100, rows: 30 });
-        const wt = join(base, "root", "app-feat-one");
+        const wt = join(repo, ".git", "pika", "worktrees", "user", "feat-one");
+        expect(existsSync(join(base, "root", "app-feat-one"))).toBe(false);
         expect(created.worktree).toMatchObject({ path: realpathSync(wt), branch: "feat/one", isMain: false, detached: false });
         expect(created.checkout.worktrees.map(w => w.path)).toEqual([repo, realpathSync(wt)]);
         const first = created.setupTerminal!;

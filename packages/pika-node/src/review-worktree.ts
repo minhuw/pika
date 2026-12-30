@@ -80,6 +80,36 @@ async function* records(cwd: string, ...args: string[]) {
 	}
 }
 
+export function reviewWorktreeParent(common: string): string {
+	return join(common, "pika", "worktrees", "review");
+}
+
+export function legacyReviewWorktreeParent(common: string): string {
+	return join(common, "pika", "review");
+}
+
+export function isReviewWorktreeFolder(common: string, id: string, folder: string): boolean {
+	return folder === join(reviewWorktreeParent(common), id) || folder === join(legacyReviewWorktreeParent(common), id);
+}
+
+export function isReviewWorktreeTree(common: string, id: string, tree: string): boolean {
+	return tree === join(reviewWorktreeParent(common), id, "tree") || tree === join(legacyReviewWorktreeParent(common), id, "tree");
+}
+
+export function userWorktreeParent(common: string): string {
+	return join(common, "pika", "worktrees", "user");
+}
+
+/**
+ * True iff `root` is a direct `<common>/pika/worktrees/user/<slug>` child — the canonical
+ * interactive user-worktree location created by `worktree.create`. Such a root legitimately sits
+ * inside `<commonDir>` (its `.git` admin lives there too), so Review must not reject it for being
+ * "inside `.git`"; every other path under `<commonDir>` (objects, refs, config, admin dirs) stays denied.
+ */
+export function isUserWorktreeRoot(common: string, root: string): boolean {
+	return dirname(root) === userWorktreeParent(common);
+}
+
 export async function checkout(path: string, policy: PathPolicyOptions): Promise<Checkout> {
 	assertAllowedNodePath(path, policy);
 	const pathInfo = await lstat(path).catch(() => undefined);
@@ -94,7 +124,18 @@ export async function checkout(path: string, policy: PathPolicyOptions): Promise
 	assertAllowedNodePath(common, policy);
 	const rel = relative(root, path);
 	const hasGitSegment = rel !== "" && rel.split("/").some((segment) => segment === ".git");
-	if (!inside(path, root) || inside(path, common) || inside(root, join(common, "pika", "review")) || hasGitSegment) {
+	// A verified `<common>/pika/worktrees/user/<slug>` worktree root is itself inside `<common>`
+	// by construction: exempt exactly that root (and paths inside it, which the `hasGitSegment`
+	// check below still guards) instead of rejecting every new in-repo user worktree. An exempt
+	// `<common>/pika/worktrees/review/<id>` tree is rejected explicitly below either way.
+	const isPikaUserWorktree = isUserWorktreeRoot(common, root);
+	if (
+		!inside(path, root) ||
+		(inside(path, common) && !isPikaUserWorktree) ||
+		inside(root, reviewWorktreeParent(common)) ||
+		inside(root, legacyReviewWorktreeParent(common)) ||
+		hasGitSegment
+	) {
 		throw new NodeError("unsupported", "Choose a document in the original checkout.");
 	}
 	return { root, common, branch: ref === "HEAD" ? await git(dir, "rev-parse", "HEAD") : ref };
@@ -149,7 +190,7 @@ export async function verifyCopy(copy: Copy): Promise<string> {
 	const { tree, common, id } = copy;
 	const expectedBase = join(dirname(tree), copy.kind === "folder" ? "bases" : "base");
 	if (
-		tree !== join(common, "pika", "review", id, "tree") ||
+		!isReviewWorktreeTree(common, id, tree) ||
 		!/^[a-f0-9-]{36}$/.test(id) ||
 		copy.basePath !== expectedBase ||
 		!inside(copy.path, copy.root) ||
@@ -370,7 +411,7 @@ async function finishRemoval(copy: Copy) {
 	const expectedBase = join(folder, copy.kind === "folder" ? "bases" : "base");
 	if (
 		resolveRealPathForPolicy(folder) !== folder ||
-		folder !== join(copy.common, "pika", "review", copy.id) ||
+		!isReviewWorktreeFolder(copy.common, copy.id, folder) ||
 		!/^[a-f0-9-]{36}$/.test(copy.id) ||
 		copy.basePath !== expectedBase
 	) {
@@ -401,7 +442,7 @@ export async function interruptedRemoval(copy: Copy) {
 		// Crash after mkdir but before add. Only rmdir an empty, known Review directory.
 		if (copy.phase !== "creating" || (await exists(join(copy.tree, ".git")))) return false;
 		if (
-			copy.tree !== join(copy.common, "pika", "review", copy.id, "tree") ||
+			!isReviewWorktreeTree(copy.common, copy.id, copy.tree) ||
 			!/^[a-f0-9-]{36}$/.test(copy.id) ||
 			(await realpath(copy.tree)) !== copy.tree ||
 			(copy.identity && copy.identity !== (await identity(copy.tree)))
@@ -414,7 +455,8 @@ export async function interruptedRemoval(copy: Copy) {
 		if (
 			copy.phase !== "removing" ||
 			dirname(copy.admin) !== join(copy.common, "worktrees") ||
-			copy.tree !== join(copy.common, "pika", "review", copy.id, "tree") ||
+			!isReviewWorktreeTree(copy.common, copy.id, copy.tree) ||
+			!/^[a-f0-9-]{36}$/.test(copy.id) ||
 			(await realpath(copy.admin)) !== copy.admin ||
 			resolve(copy.admin, (await readFile(join(copy.admin, "gitdir"), "utf8")).trimEnd()) !== join(copy.tree, ".git")
 		)
@@ -613,7 +655,7 @@ export async function makeCopy(
 ): Promise<Copy> {
 	const data = await readText(path);
 	const id = randomUUID();
-	const parent = join(repo.common, "pika", "review");
+	const parent = reviewWorktreeParent(repo.common);
 	const folder = join(parent, id);
 	const tree = join(folder, "tree");
 	const basePath = join(folder, "base");

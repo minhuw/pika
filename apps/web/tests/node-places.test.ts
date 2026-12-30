@@ -24,10 +24,16 @@ describe("new worktrees' folders (Orca's sanitizeWorktreeName)", () => {
 	it("turn each run of other characters into one -, dropping leading and trailing . and -", () => {
 		for (const [raw, slug] of [["feature/login", "feature-login"], ["Fix #12: the  login", "Fix-12-the-login"], ["-.hidden.-", "hidden"], ["v1.2_rc", "v1.2_rc"], ["///", ""]] as const) expect(worktreeSlug(raw), raw).toBe(slug);
 	});
-	it("go beside the main worktree, or in the checkout's worktreeLocation", () => {
+	it("go inside <commonDir>/pika/worktrees/user/<slug>", () => {
 		const repo = gitCheckout("a", `${H}/code/atlas`);
-		for (const [loc, name, want] of [[undefined, "feature/a", `${H}/code/atlas-feature-a`], ["/srv/trees", " feature/a ", "/srv/trees/atlas-feature-a"], ["/", "x", "/atlas-x"], [undefined, "...", undefined]] as [string | undefined, string, string | undefined][]) {
-			expect(worktreePathFor(loc ? { ...repo, settings: { worktreeLocation: loc } } : repo, name)).toBe(want);
+		for (const [checkout, name, want] of [
+			[repo, "feature/a", `${H}/code/atlas/.git/pika/worktrees/user/feature-a`],
+			[repo, " feature/a ", `${H}/code/atlas/.git/pika/worktrees/user/feature-a`],
+			[{ ...repo, commonDir: "/srv/atlas.git/" }, "x", "/srv/atlas.git/pika/worktrees/user/x"],
+			[{ path: `${H}/code/atlas` }, "feature/a", `${H}/code/atlas/.git/pika/worktrees/user/feature-a`],
+			[repo, "...", undefined],
+		] as const) {
+			expect(worktreePathFor(checkout, name)).toBe(want);
 		}
 	});
 });
@@ -65,23 +71,29 @@ describe("a node's projects", () => {
 		expect([makesWorktrees(repo), makesWorktrees(notes), makesWorktrees({ ...repo, worktrees: [worktree(`${H}/w`, "w")] })]).toEqual([true, false, false]);
 	});
 
-	it("filters internal pika/worker/* and .git/herder/worktrees/* slots out of rail cards and draft target pickers", () => {
+	it("filters internal pika/worker/*, .git/herder/worktrees/*, and review slots out of rail cards and draft target pickers while keeping user worktrees visible", () => {
 		const repoWithWorkers = gitCheckout("w", `${H}/tokenzhang.com`, {
 			linked: [
 				worktree(`${H}/tokenzhang.com/.git/herder/worktrees/workers/w-7-3795b7`, "pika/worker/w-7-3795b7"),
 				worktree(`${H}/tokenzhang.com/.git/herder/worktrees/run-1/ro-abcdef123456`, undefined),
+				worktree(`${H}/tokenzhang.com/.git/pika/worktrees/review/rev-1/tree`, undefined),
+				worktree(`${H}/tokenzhang.com/.git/pika/review/550e8400-e29b-41d4-a716-446655440000/tree`, undefined),
+				worktree(`${H}/tokenzhang.com/.git/pika/worktrees/user/feat-in-repo`, "feat/in-repo"),
 				worktree(`${H}/tokenzhang.com-feat`, "feat/audit"),
 			],
 		});
 		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[1]!, repoWithWorkers.commonDir)).toBe(true);
 		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[2]!, repoWithWorkers.commonDir)).toBe(true);
-		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[3]!, repoWithWorkers.commonDir)).toBe(false);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[3]!, repoWithWorkers.commonDir)).toBe(true);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[4]!, repoWithWorkers.commonDir)).toBe(true);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[5]!, repoWithWorkers.commonDir)).toBe(false);
+		expect(isInternalOrchestrationWorktree(repoWithWorkers.worktrees[6]!, repoWithWorkers.commonDir)).toBe(false);
 
 		const node = rail("mac", [repoWithWorkers]);
 		const cards = node.projects[0]!.checkouts[0]!.worktrees;
-		expect(cards.map((c) => c.label)).toEqual(["main", "feat/audit"]);
+		expect(cards.map((c) => c.label)).toEqual(["main", "feat/in-repo", "feat/audit"]);
 
 		const targets = buildTargetOptions([repoWithWorkers]);
-		expect(targets.map((t) => t.branch)).toEqual(["main", "feat/audit"]);
+		expect(targets.map((t) => t.branch)).toEqual(["main", "feat/in-repo", "feat/audit"]);
 	});
 });

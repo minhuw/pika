@@ -27,28 +27,28 @@ export function worktreeSlug(name: string): string {
 	return name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "");
 }
 
-/** The parent directory of `path`. */
-const parentOf = (path: string): string => path.slice(0, path.lastIndexOf("/")) || "/";
-
 /**
- * Where `worktree.create` puts a worktree named `name`: `<worktreeLocation ?? parent of the main worktree>/<repo>-<slug>`;
+ * Where `worktree.create` puts a user worktree named `name`: `<commonDir>/pika/worktrees/user/<slug>`;
  * undefined when the slug is empty (the node refuses it).
  */
-export function worktreePathFor(checkout: Pick<Checkout, "path" | "settings">, name: string): string | undefined {
+export function worktreePathFor(checkout: Pick<Checkout, "path" | "commonDir">, name: string): string | undefined {
 	const slug = worktreeSlug(name.trim());
 	if (!slug) return undefined;
-	const location = checkout.settings.worktreeLocation ?? parentOf(checkout.path);
-	return `${location === "/" ? "" : location}/${baseName(checkout.path)}-${slug}`;
+	const commonDir = (checkout.commonDir ?? `${checkout.path.replace(/\/+$/, "")}/.git`).replace(/\/+$/, "");
+	return `${commonDir}/pika/worktrees/user/${slug}`;
 }
 
 /** A git checkout that can make worktrees: one with a main worktree (not a folder, not a bare repository). */
 export const makesWorktrees = (checkout: Pick<Checkout, "kind" | "worktrees">): boolean => checkout.kind === "git" && checkout.worktrees.some((worktree) => worktree.isMain);
 
 const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
+const INTERNAL_REVIEW_WORKTREE_RE = /(?:^|\/)\.git\/pika\/(?:worktrees\/)?review(?:\/|$)/;
 
 /**
- * Filters out ephemeral internal orchestration worktrees (`<commonDir>/herder/worktrees/*` and `pika/worker/*` branches)
- * even when connected to an older node daemon that still emits them in `checkout.worktrees`.
+ * Filters out ephemeral internal orchestration and review worktrees (`<commonDir>/herder/worktrees/*`,
+ * `<commonDir>/pika/worktrees/review/*`, `<commonDir>/pika/review/*`, and `pika/worker/*` branches)
+ * while keeping `<commonDir>/pika/worktrees/user/*` visible, even when connected to an older node daemon
+ * that still emits internal worktrees in `checkout.worktrees`.
  */
 export function isInternalOrchestrationWorktree(
 	worktree: Pick<Worktree, "path" | "branch" | "isMain">,
@@ -59,10 +59,15 @@ export function isInternalOrchestrationWorktree(
 	const normPath = worktree.path.replace(/\\/g, "/");
 	if (commonDir) {
 		const normCommon = commonDir.replace(/\\/g, "/").replace(/\/+$/, "");
-		const herderRoot = `${normCommon}/herder/worktrees`;
-		if (normPath === herderRoot || normPath.startsWith(`${herderRoot}/`)) return true;
+		for (const root of [
+			`${normCommon}/herder/worktrees`,
+			`${normCommon}/pika/worktrees/review`,
+			`${normCommon}/pika/review`,
+		]) {
+			if (normPath === root || normPath.startsWith(`${root}/`)) return true;
+		}
 	}
-	return INTERNAL_HERDER_WORKTREE_RE.test(normPath);
+	return INTERNAL_HERDER_WORKTREE_RE.test(normPath) || INTERNAL_REVIEW_WORKTREE_RE.test(normPath);
 }
 
 /** User-visible worktrees of a checkout (excludes internal Herder / worker pool slots). */

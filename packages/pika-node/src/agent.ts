@@ -77,6 +77,7 @@ import {
 import { extractBranchContextDetails } from "./agent-telemetry.ts";
 import { turnFailureReason } from "./agent-summary.ts";
 import { inside, place, resolveDirectoryProjectIdentity, type Placement } from "./checkouts.ts";
+import type { DirectoryRemovalLease } from "./directory-lease.ts";
 import { openToolCalls, parseStoredActivity, toolsLine, waitingLine, type StoredActivity } from "./cut-off.ts";
 import { sampleProcessRssBytes } from "./diagnostics.ts";
 import type { LocalReview } from "./local-review.ts";
@@ -273,6 +274,8 @@ export interface AgentManagerOptions {
 	memoryBudget?: MemoryBudget;
 	/** Optional agent-priority memory preemption hook invoked before evicting warm idle agent workers. */
 	onMemoryPressure?: () => Promise<boolean>;
+	/** Optional daemon-owned in-process directory removal lease coordinator (RFC-017 §4.3). */
+	directoryLease?: DirectoryRemovalLease;
 }
 
 export interface SessionIndexEntry {
@@ -362,6 +365,7 @@ interface LiveWorker {
 	readyPromise: Promise<void>;
 	resolveReady: () => void;
 	rejectReady: (err: Error) => void;
+	releaseDirectoryLease?: () => void;
 }
 
 interface HydrateOptions {
@@ -376,6 +380,7 @@ interface QueuedHydration {
 	agentId: string;
 	resolve: () => void;
 	reject: (err: NodeError) => void;
+	releaseLease?: () => void;
 }
 
 interface PersistedTelemetrySummary {
@@ -1716,6 +1721,8 @@ export class AgentManager {
 			if (!inside(session.record.cwd, tree) && !inside(session.record.realCwd, tree) && !this.#hasChildCwdInTree(session, tree)) continue;
 			const idx = this.#hydrationQueue.indexOf(queued);
 			if (idx >= 0) this.#hydrationQueue.splice(idx, 1);
+			queued.releaseLease?.();
+			queued.releaseLease = undefined;
 			queued.reject(new NodeError("exited", `agent ${queued.agentId} stopped while queued for worktree removal`));
 		}
 		for (const session of matching) {
@@ -2236,6 +2243,36 @@ export class AgentManager {
 		return this.liveCount < this.maxHostWorkers && this.#hasEnoughMemory();
 	}
 
+	#sessionLeasePaths(session: ManagedSession): string[] {
+		const paths = this.#options.paths;
+		return [
+			session.record.realCwd || session.record.cwd,
+			join(paths.home, "agent-scratch", session.record.agentId),
+			join(paths.home, "agent-tmp", session.record.agentId),
+		];
+	}
+
+	#acquireUseLeases(targetPaths: readonly string[]): () => void {
+		const lease = this.#options.directoryLease;
+		if (!lease) return () => {};
+		const unique = [...new Set(targetPaths.filter((p) => typeof p === "string" && p.length > 0))];
+		const acquired: Array<() => void> = [];
+		for (const p of unique) {
+			const rel = lease.tryAcquireUse(p);
+			if (!rel) {
+				for (const done of acquired) done();
+				throw new NodeError("busy", `${p} is currently being removed`);
+			}
+			acquired.push(rel);
+		}
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			for (const done of acquired) done();
+		};
+	}
+
 	async #ensureHydrated(session: ManagedSession, options: HydrateOptions = {}): Promise<void> {
 		if (session.evictPromise) {
 			await session.evictPromise;
@@ -2247,6 +2284,8 @@ export class AgentManager {
 		if (session.hydrating) {
 			return session.hydrating;
 		}
+		const releaseHydrateLease = this.#acquireUseLeases(this.#sessionLeasePaths(session));
+		let handedOffToQueue = false;
 		session.cancelled = false;
 		const run = (async () => {
 			if (session.evictPromise) {
@@ -2286,19 +2325,29 @@ export class AgentManager {
 					});
 				} else {
 					// Register FIFO intent so when a slot opens we know order, and inform caller with `busy_queued`.
+					handedOffToQueue = true;
 					this.#hydrationQueue.push({
 						agentId: session.record.agentId,
+						releaseLease: releaseHydrateLease,
 						resolve: () => {
 							const target = this.#sessions.get(session.record.agentId);
 							if (target && !target.worker && !target.cancelled && target.record.runState === "queued") {
-								void this.#spawnWorkerFor(target, options).catch((err) => {
-									this.#options.log(
-										`queued hydration failed for ${target.record.agentId}: ${err instanceof Error ? err.message : String(err)}`,
-									);
-								});
+								void this.#spawnWorkerFor(target, options)
+									.catch((err) => {
+										this.#options.log(
+											`queued hydration failed for ${target.record.agentId}: ${err instanceof Error ? err.message : String(err)}`,
+										);
+									})
+									.finally(() => {
+										releaseHydrateLease();
+									});
+							} else {
+								releaseHydrateLease();
 							}
 						},
-						reject: () => {},
+						reject: () => {
+							releaseHydrateLease();
+						},
 					});
 					throw new NodeError(
 						"busy_queued",
@@ -2314,6 +2363,7 @@ export class AgentManager {
 			await this.#spawnWorkerFor(session, options);
 		})().finally(() => {
 			if (session.hydrating === run) session.hydrating = undefined;
+			if (!handedOffToQueue) releaseHydrateLease();
 		});
 		session.hydrating = run;
 		return run;
@@ -2373,12 +2423,19 @@ export class AgentManager {
 			session.prewarmPromoted = false;
 		}
 
-		const child = fork(workerScript, [], {
-			cwd: session.record.cwd,
-			stdio: ["ignore", "ignore", "pipe", "ipc"],
-			execArgv: [`--max-old-space-size=${maxOldSpaceMb}`],
-			env: cleanEnv,
-		});
+		const releaseWorkerLease = this.#acquireUseLeases(this.#sessionLeasePaths(session));
+		let child: ChildProcess;
+		try {
+			child = fork(workerScript, [], {
+				cwd: session.record.cwd,
+				stdio: ["ignore", "ignore", "pipe", "ipc"],
+				execArgv: [`--max-old-space-size=${maxOldSpaceMb}`],
+				env: cleanEnv,
+			});
+		} catch (error) {
+			releaseWorkerLease();
+			throw error;
+		}
 
 		let resolveReady!: () => void;
 		let rejectReady!: (err: Error) => void;
@@ -2417,6 +2474,7 @@ export class AgentManager {
 			readyPromise,
 			resolveReady,
 			rejectReady,
+			releaseDirectoryLease: releaseWorkerLease,
 		};
 
 		session.worker = worker;
@@ -2459,6 +2517,9 @@ export class AgentManager {
 
 		child.once("error", (error) => {
 			clearTimeout(readyTimer);
+			worker.releaseDirectoryLease?.();
+			worker.releaseDirectoryLease = undefined;
+			if (session.worker === worker) session.worker = undefined;
 			worker.rejectReady(new NodeError("io", `agent-host spawn error: ${error.message}`));
 		});
 
@@ -3508,6 +3569,8 @@ export class AgentManager {
 		worker.pendingRequests.clear();
 		worker.onHibernateDeclined = undefined;
 		worker.rejectReady(new NodeError("exited", `agent host exited before ready (code=${code}, signal=${signal})`));
+		worker.releaseDirectoryLease?.();
+		worker.releaseDirectoryLease = undefined;
 
 		if (session.worker !== worker) return;
 		session.worker = undefined;
@@ -4156,11 +4219,16 @@ export class AgentManager {
 	async restartWorkerForCloud(agentId: string): Promise<void> {
 		const session = this.#sessions.get(agentId);
 		if (!session) throw new NodeError("not_found", `no agent ${agentId}`);
-		if (session.worker) {
-			await this.#evictWorker(session, { force: true });
+		const releaseUse = this.#acquireUseLeases(this.#sessionLeasePaths(session));
+		try {
+			if (session.worker) {
+				await this.#evictWorker(session, { force: true });
+			}
+			session.cancelled = false;
+			await this.#ensureHydrated(session, { queueIfFull: true });
+		} finally {
+			releaseUse();
 		}
-		session.cancelled = false;
-		await this.#ensureHydrated(session, { queueIfFull: true });
 	}
 
 	/** Evicts every worker gracefully (used by safe hard reset to quiesce all worker `ModelRuntime`s). */
@@ -4200,53 +4268,62 @@ export class AgentManager {
 			throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
 		}
 		return await this.#runReservedSpawn(resolvedAgentId, spawnScope, params.initialPrompt?.messageId, async () => {
-			if (!params.allowManagedRoot) {
-				assertAllowedNodePath(params.cwd, {
-					nodeHome: this.#options.paths.home,
-					uploadsDir: this.#options.paths.uploads,
-					...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
-				});
-			} else if (!existsSync(params.cwd)) {
-				mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
-				chmodSync(params.cwd, 0o700);
-			}
-			let stat;
+			const releaseUse = this.#acquireUseLeases([
+				params.cwd,
+				join(this.#options.paths.home, "agent-scratch", resolvedAgentId),
+				join(this.#options.paths.home, "agent-tmp", resolvedAgentId),
+			]);
 			try {
-				stat = statSync(params.cwd);
-			} catch {
-				throw new NodeError("not_found", `no directory ${params.cwd}`);
-			}
-			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
-			const realCwd = safeRealpath(params.cwd);
-			const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
-			const result = await this.#spawnSession(
-				undefined,
-				{
-					kind: "agent",
-					agentId: resolvedAgentId,
-					sessionId: params.sessionId ?? `sess_${randomBytes(12).toString("hex")}`,
-					cwd: params.cwd,
-					realCwd,
-					placed: this.#options.place(realCwd),
-					extraRecord: {
-						...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: realCwd } : {}),
-						...(params.cloud.projectId !== undefined ? { projectId: params.cloud.projectId } : {}),
+				if (!params.allowManagedRoot) {
+					assertAllowedNodePath(params.cwd, {
+						nodeHome: this.#options.paths.home,
+						uploadsDir: this.#options.paths.uploads,
+						...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
+					});
+				} else if (!existsSync(params.cwd)) {
+					mkdirSync(params.cwd, { recursive: true, mode: 0o700 });
+					chmodSync(params.cwd, 0o700);
+				}
+				let stat;
+				try {
+					stat = statSync(params.cwd);
+				} catch {
+					throw new NodeError("not_found", `no directory ${params.cwd}`);
+				}
+				if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${params.cwd} is not a directory`);
+				const realCwd = safeRealpath(params.cwd);
+				const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
+				const result = await this.#spawnSession(
+					undefined,
+					{
+						kind: "agent",
+						agentId: resolvedAgentId,
+						sessionId: params.sessionId ?? `sess_${randomBytes(12).toString("hex")}`,
+						cwd: params.cwd,
+						realCwd,
+						placed: this.#options.place(realCwd),
+						extraRecord: {
+							...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: realCwd } : {}),
+							...(params.cloud.projectId !== undefined ? { projectId: params.cloud.projectId } : {}),
+						},
+						...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
+						cloud: params.cloud,
 					},
-					...(params.maxTurns ? { maxTurns: params.maxTurns } : {}),
-					cloud: params.cloud,
-				},
-				{
-					...(params.name ? { name: params.name } : {}),
-					...(params.provider ? { provider: params.provider } : {}),
-					...(params.model ? { model: params.model } : {}),
-					...(params.thinking ? { thinking: params.thinking } : {}),
-					...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
-					...(params.initialPrompt ? { initialPrompt: params.initialPrompt } : {}),
-					...(params.deferHydration ? { deferHydration: true } : {}),
-					...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
-				},
-			);
-			return result;
+					{
+						...(params.name ? { name: params.name } : {}),
+						...(params.provider ? { provider: params.provider } : {}),
+						...(params.model ? { model: params.model } : {}),
+						...(params.thinking ? { thinking: params.thinking } : {}),
+						...(params.serviceTier ? { serviceTier: params.serviceTier } : {}),
+						...(params.initialPrompt ? { initialPrompt: params.initialPrompt } : {}),
+						...(params.deferHydration ? { deferHydration: true } : {}),
+						...(typeof params.sandbox === "boolean" ? { sandbox: params.sandbox } : {}),
+					},
+				);
+				return result;
+			} finally {
+				releaseUse();
+			}
 		});
 	}
 
@@ -4287,35 +4364,44 @@ export class AgentManager {
 				uploadsDir: this.#options.paths.uploads,
 				...(this.#options.userHome ? { userHome: this.#options.userHome } : {}),
 			});
-			let stat;
+			const releaseUse = this.#acquireUseLeases([
+				cwd,
+				join(this.#options.paths.home, "agent-scratch", resolvedAgentId),
+				join(this.#options.paths.home, "agent-tmp", resolvedAgentId),
+			]);
 			try {
-				stat = statSync(cwd);
-			} catch {
-				throw new NodeError("not_found", `no directory ${cwd}`);
-			}
-			if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
+				let stat;
+				try {
+					stat = statSync(cwd);
+				} catch {
+					throw new NodeError("not_found", `no directory ${cwd}`);
+				}
+				if (!stat.isDirectory()) throw new NodeError("not_a_directory", `${cwd} is not a directory`);
 
-			const realCwd = safeRealpath(cwd);
+				const realCwd = safeRealpath(cwd);
 
-			const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
-			return this.#spawnSession(
-				peer,
-				{
-					kind: "agent",
-					agentId: resolvedAgentId,
-					sessionId: `sess_${randomBytes(12).toString("hex")}`,
-					cwd,
-					realCwd,
-					placed: this.#options.place(realCwd),
-					extraRecord: {
-						projectKey: project.projectKey,
-						projectName: project.projectName,
-						projectRoot: project.projectRoot,
-						...(base.projectId !== undefined ? { projectId: base.projectId } : {}),
+				const project = await resolveDirectoryProjectIdentity(realCwd, this.#nodeId());
+				return await this.#spawnSession(
+					peer,
+					{
+						kind: "agent",
+						agentId: resolvedAgentId,
+						sessionId: `sess_${randomBytes(12).toString("hex")}`,
+						cwd,
+						realCwd,
+						placed: this.#options.place(realCwd),
+						extraRecord: {
+							projectKey: project.projectKey,
+							projectName: project.projectName,
+							projectRoot: project.projectRoot,
+							...(base.projectId !== undefined ? { projectId: base.projectId } : {}),
+						},
 					},
-				},
-				base,
-			);
+					base,
+				);
+			} finally {
+				releaseUse();
+			}
 		});
 	}
 
@@ -4337,6 +4423,7 @@ export class AgentManager {
 			return { status: "skipped_state", agentId };
 		}
 		if (!this.#hasPrewarmHeadroom()) return { status: "skipped_headroom", agentId };
+		const releasePrewarmLease = this.#acquireUseLeases(this.#sessionLeasePaths(session));
 
 		session.prewarmPromoted = false;
 		session.cancelled = false;
@@ -4352,6 +4439,7 @@ export class AgentManager {
 			await this.#spawnWorkerFor(session, { prewarm: !session.prewarmPromoted });
 		})().finally(() => {
 			if (session.hydrating === run) session.hydrating = undefined;
+			releasePrewarmLease();
 		});
 		session.hydrating = run;
 		void run.catch((error) => {
@@ -5066,77 +5154,96 @@ export class AgentManager {
 		this.#indexLineageFromIndex(fileIndex);
 		const resumedName = typeof fileIndex.sessionName === "string" ? fileIndex.sessionName : undefined;
 
-		if (!session) {
-			const inConvDir = inside(sessionFile, this.#options.paths.conversationsDir);
-			const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : fileIndex.kind ?? "agent");
-			if (kind === "conversation") {
-				throw new NodeError("unsupported", "Legacy local conversations are read-only in Pika Archive; use Cloud Conversations for new chats");
-			}
-			if (this.#sessions.size >= this.maxCatalogAgents) {
-				throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
-			}
-			const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : this.#options.paths.home;
-			const realCwd = safeRealpath(cwd);
-			const agentId = indexed?.agentId ?? newId();
-			const now = Date.now();
-			const project = kind === "agent" ? await resolveDirectoryProjectIdentity(realCwd, this.#nodeId()) : undefined;
-			const record: CatalogAgentRecord = {
-				agentId,
-				sessionId,
-				rootSessionId: sessionId,
-				sessionIds: [sessionId],
-				kind,
-				cwd,
-				realCwd,
-				...(resumedName ? { name: resumedName } : {}),
-				archived: false,
-				pinned: false,
-				generation: 0,
-				leafId: null,
-				// The server remembers how far the owner has read, so the count must go on where it was.
-				...this.#storedTurns(agentId),
-				sessionFile,
-				...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: project.projectRoot } : {}),
-				createdAt: now,
-				updatedAt: now,
-				runState: "hibernated",
-			};
-			session = this.#makeSession(record, kind === "agent" ? this.#options.place(realCwd) : undefined);
-			this.#sessions.set(agentId, session);
-			this.#recordSessionLink(session, sessionId, sessionFile);
-		} else {
-			session.cancelled = false;
-			if (session.evictPromise) {
-				await session.evictPromise;
-			}
-			const switchingSession = session.record.sessionId !== sessionId;
-			if (switchingSession && session.worker) {
-				const evicted = await this.#evictWorker(session);
-				if (!evicted && session.worker) {
-					throw new NodeError("busy", `agent ${session.record.agentId} has active descendants and cannot switch sessions`);
+		const targetCwd = session
+			? session.record.realCwd || session.record.cwd
+			: header.cwd && existsSync(header.cwd)
+				? header.cwd
+				: this.#options.paths.home;
+		const resumeAgentId = session?.record.agentId ?? indexed?.agentId;
+		const releaseResumeLease = this.#acquireUseLeases([
+			targetCwd,
+			...(resumeAgentId
+				? [
+						join(this.#options.paths.home, "agent-scratch", resumeAgentId),
+						join(this.#options.paths.home, "agent-tmp", resumeAgentId),
+					]
+				: []),
+		]);
+		try {
+			if (!session) {
+				const inConvDir = inside(sessionFile, this.#options.paths.conversationsDir);
+				const kind: AgentKind = indexed?.kind ?? (inConvDir ? "conversation" : fileIndex.kind ?? "agent");
+				if (kind === "conversation") {
+					throw new NodeError("unsupported", "Legacy local conversations are read-only in Pika Archive; use Cloud Conversations for new chats");
+				}
+				if (this.#sessions.size >= this.maxCatalogAgents) {
+					throw new NodeError("limit", `at most ${this.maxCatalogAgents} catalog agents`);
+				}
+				const cwd = header.cwd && existsSync(header.cwd) ? header.cwd : this.#options.paths.home;
+				const realCwd = safeRealpath(cwd);
+				const agentId = indexed?.agentId ?? newId();
+				const now = Date.now();
+				const project = kind === "agent" ? await resolveDirectoryProjectIdentity(realCwd, this.#nodeId()) : undefined;
+				const record: CatalogAgentRecord = {
+					agentId,
+					sessionId,
+					rootSessionId: sessionId,
+					sessionIds: [sessionId],
+					kind,
+					cwd,
+					realCwd,
+					...(resumedName ? { name: resumedName } : {}),
+					archived: false,
+					pinned: false,
+					generation: 0,
+					leafId: null,
+					// The server remembers how far the owner has read, so the count must go on where it was.
+					...this.#storedTurns(agentId),
+					sessionFile,
+					...(project ? { projectKey: project.projectKey, projectName: project.projectName, projectRoot: project.projectRoot } : {}),
+					createdAt: now,
+					updatedAt: now,
+					runState: "hibernated",
+				};
+				session = this.#makeSession(record, kind === "agent" ? this.#options.place(realCwd) : undefined);
+				this.#sessions.set(agentId, session);
+				this.#recordSessionLink(session, sessionId, sessionFile);
+			} else {
+				session.cancelled = false;
+				if (session.evictPromise) {
+					await session.evictPromise;
+				}
+				const switchingSession = session.record.sessionId !== sessionId;
+				if (switchingSession && session.worker) {
+					const evicted = await this.#evictWorker(session);
+					if (!evicted && session.worker) {
+						throw new NodeError("busy", `agent ${session.record.agentId} has active descendants and cannot switch sessions`);
+					}
+				}
+				this.#recordSessionLink(session, sessionId, sessionFile);
+				if (switchingSession || !session.record.name) {
+					this.#applySessionName(session, resumedName ?? null);
+				}
+				session.record.archived = false;
+				session.record.updatedAt = Date.now();
+				if (normalizeAgentKind(session.record.kind) === "agent" && existsSync(session.record.realCwd)) {
+					const nodeId = this.#nodeId();
+					const project = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
+					session.record.projectKey = this.#effectiveProjectKey(session.record, project, nodeId);
+					session.record.projectName = project.projectName;
+					session.record.projectRoot = project.projectRoot;
 				}
 			}
-			this.#recordSessionLink(session, sessionId, sessionFile);
-			if (switchingSession || !session.record.name) {
-				this.#applySessionName(session, resumedName ?? null);
-			}
-			session.record.archived = false;
-			session.record.updatedAt = Date.now();
-			if (normalizeAgentKind(session.record.kind) === "agent" && existsSync(session.record.realCwd)) {
-				const nodeId = this.#nodeId();
-				const project = await resolveDirectoryProjectIdentity(session.record.realCwd, nodeId);
-				session.record.projectKey = this.#effectiveProjectKey(session.record, project, nodeId);
-				session.record.projectName = project.projectName;
-				session.record.projectRoot = project.projectRoot;
-			}
-		}
 
-		this.#persistSessionNow(session);
-		await this.#ensureHydrated(session);
-		const info = this.#info(session);
-		this.#options.broadcast({ type: "agent.status", agent: info });
-		this.#notifyRelayUpsert(session, true);
-		return info;
+			this.#persistSessionNow(session);
+			await this.#ensureHydrated(session);
+			const info = this.#info(session);
+			this.#options.broadcast({ type: "agent.status", agent: info });
+			this.#notifyRelayUpsert(session, true);
+			return info;
+		} finally {
+			releaseResumeLease();
+		}
 	}
 
 	/**
@@ -5289,6 +5396,8 @@ export class AgentManager {
 		const queueIdx = this.#hydrationQueue.findIndex((q) => q.agentId === agentId);
 		if (queueIdx >= 0) {
 			const [queued] = this.#hydrationQueue.splice(queueIdx, 1);
+			queued?.releaseLease?.();
+			if (queued) queued.releaseLease = undefined;
 			queued?.reject(new NodeError("exited", `agent ${agentId} stopped while queued`));
 		}
 		if (!session.worker) {
@@ -5309,10 +5418,15 @@ export class AgentManager {
 	async wakeSession(sessionId: string): Promise<ManagedSession | undefined> {
 		const session = this.#bySessionId.get(sessionId);
 		if (!session) return undefined;
-		this.#preemptDreamPeers(session.record.cwd, session.record.agentId);
-		this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
-		await this.#ensureHydrated(session, { queueIfFull: true });
-		return session;
+		const releaseUse = this.#acquireUseLeases(this.#sessionLeasePaths(session));
+		try {
+			this.#preemptDreamPeers(session.record.cwd, session.record.agentId);
+			this.#options.onSessionWake?.(session.record.cwd, session.record.sessionId);
+			await this.#ensureHydrated(session, { queueIfFull: true });
+			return session;
+		} finally {
+			releaseUse();
+		}
 	}
 
 	// -----------------------------------------------------------------------------------------------------------
@@ -5472,6 +5586,8 @@ export class AgentManager {
 		this.#flushDirtyCatalog();
 		for (const session of cutOff) this.#broadcastStatus(session);
 		for (const q of this.#hydrationQueue.splice(0)) {
+			q.releaseLease?.();
+			q.releaseLease = undefined;
 			q.reject(new NodeError("exited", "daemon shutting down"));
 		}
 		const workers: Promise<boolean>[] = [];

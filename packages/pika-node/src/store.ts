@@ -467,8 +467,25 @@ function parseConfigV1(p: Paths, raw: Record<string, unknown>): Config {
 	};
 	const names = byId<string>("checkoutNames", isCheckoutName, "names");
 	if (names) config.checkoutNames = names;
-	const settings = byId<CheckoutSettings>("checkoutSettings", isCheckoutSettings, "settings");
-	if (settings) config.checkoutSettings = settings;
+	if (raw.checkoutSettings !== undefined) {
+		const map = raw.checkoutSettings;
+		if (!map || typeof map !== "object" || Array.isArray(map)) {
+			throw new Error(`${p.config}: checkoutSettings must map checkout ids to settings`);
+		}
+		const cleaned: Record<string, CheckoutSettings> = {};
+		for (const [id, value] of Object.entries(map)) {
+			if (!isCheckoutId(id) || !value || typeof value !== "object" || Array.isArray(value)) {
+				throw new Error(`${p.config}: checkoutSettings must map checkout ids to settings`);
+			}
+			// Legacy `worktreeLocation` was removed: ignore cleanly on read and strip on write.
+			const { worktreeLocation: _legacyWorktreeLocation, ...rest } = value as Record<string, unknown>;
+			if (!isCheckoutSettings(rest)) {
+				throw new Error(`${p.config}: checkoutSettings must map checkout ids to settings`);
+			}
+			if (Object.keys(rest).length > 0) cleaned[id] = rest as CheckoutSettings;
+		}
+		if (Object.keys(cleaned).length > 0) config.checkoutSettings = cleaned;
+	}
 	const expectIntRange = (key: "hostWorkerMaxOldSpaceMb" | "dreamIdleMinutes", min: number, max: number) => {
 		const val = raw[key];
 		if (val === undefined) return;

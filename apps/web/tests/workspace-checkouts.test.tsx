@@ -102,13 +102,13 @@ describe("Deck on checkouts", () => {
 
 	it("creates a worktree from the heading's menu, opens it, and shows its setup terminal under its card", async () => {
 		const repo: Checkout = { ...baseRepo(), settings: { setupScript: "npm ci" } };
-		const fix = worktree(`${DEFAULT_HOME}/repo-fix`, "fix");
+		const fix = worktree(`${DEFAULT_HOME}/repo/.git/pika/worktrees/user/fix`, "fix");
 		const setup = shell("t9", { argv: ["sh", "-c", "npm ci"], ...placed(repo, fix.path) });
 		await open({ repo, onMessage: (msg, fake) => { if (msg.type === "worktree.create") return reply(fake, msg.id, { checkout: { ...repo, worktrees: [...repo.worktrees, fix] }, worktree: fix, setupTerminal: setup }), true; } });
 		openMenu(q("[data-project-heading]")!, "data-project-menu", "new-worktree");
 		const dialog = await screen.findByRole("dialog", { name: "New worktree of repo" });
 		fireEvent.change(dialog.querySelector("[data-worktree-name]")!, { target: { value: "fix" } });
-		expect([dialog.querySelector("[data-worktree-path-preview]")!.textContent, Boolean(dialog.querySelector("[data-worktree-setup]"))]).toEqual(["~/repo-fix", true]);
+		expect([dialog.querySelector("[data-worktree-path-preview]")!.textContent, Boolean(dialog.querySelector("[data-worktree-setup]"))]).toEqual(["~/repo/.git/pika/worktrees/user/fix", true]);
 		fireEvent.click(within(dialog).getByRole("checkbox", { name: "Start pi in it" }));
 		fireEvent.click(dialog.querySelector("[data-worktree-submit]")!);
 		await waitRec("worktree.create", 1);

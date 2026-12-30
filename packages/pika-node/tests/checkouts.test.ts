@@ -44,7 +44,7 @@ describe("pure helpers", () => {
         expect(parseWorktrees("")).toEqual([]);
     });
 
-    it("slugs a branch name as Orca does and places the worktree beside the main one", () => {
+    it("slugs a branch name as Orca does and places user worktrees strictly inside <commonDir>/pika/worktrees/user/<slug>", () => {
         expect(worktreeSlug("feat/login")).toBe("feat-login");
         expect(worktreeSlug("fix: a  b!")).toBe("fix-a-b");
         expect(worktreeSlug("Ünïcode_ok.v2")).toBe("Ünïcode_ok.v2");
@@ -52,8 +52,8 @@ describe("pure helpers", () => {
         expect(worktreeSlug("--x..")).toBe("x");
         expect(() => worktreeSlug("+")).toThrow(/no folder name/);
         expect(errorCode((() => { try { worktreeSlug("//"); } catch (error) { return error; } })())).toBe("invalid");
-        expect(worktreeTarget("/w/repo", "feat/login")).toBe("/w/repo-feat-login");
-        expect(worktreeTarget("/w/repo", "feat/login", "/trees")).toBe("/trees/repo-feat-login");
+        expect(worktreeTarget("/w/repo/.git", "feat/login")).toBe("/w/repo/.git/pika/worktrees/user/feat-login");
+        expect(worktreeTarget("/w/bare.git", "feat/login")).toBe("/w/bare.git/pika/worktrees/user/feat-login");
     });
 
     it("ids a checkout by the first 32 hex characters of its real path's SHA-256", () => {
@@ -96,9 +96,12 @@ describe("pure helpers", () => {
         expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/herder/worktrees/run-1/ro-abcdef123456", isMain: false }, "/w/repo/.git")).toBe(true);
         expect(isInternalOrchestrationWorktree({ path: "/w/bare.git/herder/worktrees/run-1/rw-0", isMain: false }, "/w/bare.git")).toBe(true);
         expect(isInternalOrchestrationWorktree({ path: "/w/other-path", branch: "pika/worker/w-9-008f0b", isMain: false }, "/w/repo/.git")).toBe(true);
-        // Never hides main worktree or user-created worktrees (even inside `.worktrees/`).
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/pika/worktrees/review/00000000-0000-0000-0000-000000000001/tree", isMain: false }, "/w/repo/.git")).toBe(true);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/pika/review/00000000-0000-0000-0000-000000000001/tree", isMain: false }, "/w/repo/.git")).toBe(true);
+        // Never hides main worktree or user-created worktrees (including `<commonDir>/pika/worktrees/user/*`).
         expect(isInternalOrchestrationWorktree({ path: "/w/repo", branch: "main", isMain: true }, "/w/repo/.git")).toBe(false);
         expect(isInternalOrchestrationWorktree({ path: "/w/repo", branch: "pika/worker/weird-main", isMain: true }, "/w/repo/.git")).toBe(false);
+        expect(isInternalOrchestrationWorktree({ path: "/w/repo/.git/pika/worktrees/user/feat-login", branch: "feat/login", isMain: false }, "/w/repo/.git")).toBe(false);
         expect(isInternalOrchestrationWorktree({ path: "/w/repo-feat", branch: "feat/login", isMain: false }, "/w/repo/.git")).toBe(false);
         expect(isInternalOrchestrationWorktree({ path: "/w/repo/.worktrees/swarm-audit", branch: "swarm/audit", isMain: false }, "/w/repo/.git")).toBe(false);
     });
@@ -111,7 +114,7 @@ describe("config.json", () => {
     const id = "0123456789abcdef0123456789abcdef";
     const write = (config: object) => writeFileSync(home.config, JSON.stringify({ version: 1, ...config }));
 
-    it("reads the checkout keys and preserves unknown future fields round-trip on save", () => {
+    it("reads the checkout keys, strips legacy worktreeLocation cleanly, and preserves unknown future fields round-trip on save", () => {
         write({
             roots: ["/w"], checkouts: ["/w/a"], hiddenCheckouts: [id], checkoutNames: { [id]: "Mine" },
             checkoutSettings: { [id]: { worktreeLocation: "/trees", worktreeBase: "origin/main", setupScript: "npm ci" } },
@@ -120,18 +123,24 @@ describe("config.json", () => {
         const config = loadConfig(home);
         expect(config).toMatchObject({
             version: 1, roots: ["/w"], checkouts: ["/w/a"], hiddenCheckouts: [id], checkoutNames: { [id]: "Mine" },
-            checkoutSettings: { [id]: { worktreeLocation: "/trees", worktreeBase: "origin/main", setupScript: "npm ci" } },
+            checkoutSettings: { [id]: { worktreeBase: "origin/main", setupScript: "npm ci" } },
             futureFlag: { canary: true },
         });
+        expect((config.checkoutSettings?.[id] as Record<string, unknown> | undefined)?.worktreeLocation).toBeUndefined();
         saveConfig(home, config);
-        expect(JSON.parse(readFileSync(home.config, "utf8"))).toHaveProperty("futureFlag", { canary: true });
+        const saved = JSON.parse(readFileSync(home.config, "utf8"));
+        expect(saved).toHaveProperty("futureFlag", { canary: true });
+        expect(saved.checkoutSettings[id]).toEqual({ worktreeBase: "origin/main", setupScript: "npm ci" });
+        // A legacy entry that only contained worktreeLocation loads cleanly without crashing.
+        write({ checkoutSettings: { [id]: { worktreeLocation: "/legacy/dir" } } });
+        expect(loadConfig(home).checkoutSettings).toBeUndefined();
     });
 
     it("fails loudly on malformed checkout keys", () => {
         for (const bad of [
             { checkouts: ["relative"] }, { hiddenCheckouts: ["/w/a"] }, { hiddenCheckouts: [id.toUpperCase()] },
             { checkoutNames: { "/w/a": "x" } }, { checkoutNames: { [id]: " " } }, { checkoutNames: { [id]: "a\nb" } },
-            { checkoutSettings: { [id]: { other: 1 } } }, { checkoutSettings: { [id]: { worktreeLocation: "rel" } } }, { checkoutSettings: [] },
+            { checkoutSettings: { [id]: { other: 1 } } }, { checkoutSettings: { [id]: { worktreeBase: "a\nb" } } }, { checkoutSettings: [] },
         ]) {
             write(bad);
             expect(() => loadConfig(home), JSON.stringify(bad)).toThrow(home.config);
@@ -235,12 +244,8 @@ describe("Checkouts", () => {
         expect(config.checkoutNames).toEqual({ [id]: "Alpha" });
         expect(await checkouts.update(id, { name: "a" })).toMatchObject({ name: "a" });
         expect(config.checkoutNames).toBeUndefined();
-        const trees = join(base, "trees");
-        mkdirSync(trees);
-        expect((await checkouts.update(id, { settings: { worktreeLocation: join(trees, "..", "trees"), setupScript: "true" } })).settings).toEqual({ worktreeLocation: realpathSync(trees), setupScript: "true" });
+        expect((await checkouts.update(id, { settings: { setupScript: "true" } })).settings).toEqual({ setupScript: "true" });
         expect((await checkouts.update(id, { settings: { worktreeBase: "main" } })).settings).toEqual({ worktreeBase: "main" });
-        expect(await code(checkouts.update(id, { settings: { worktreeLocation: join(base, "nope") } }))).toBe("not_found");
-        expect(await code(checkouts.update(id, { settings: { worktreeLocation: join(base, "file.txt") } }))).toBe("not_a_directory");
         expect((await checkouts.update(id, { settings: {} })).settings).toEqual({});
         expect(config.checkoutSettings).toBeUndefined();
         const folder = await checkouts.add(plain);
@@ -276,12 +281,15 @@ describe("Checkouts", () => {
         expect(await code(checkouts.createWorktree(id, "+"))).toBe("invalid");
         expect(await code(checkouts.createWorktree(id, "ok", "nope"))).toBe("not_found");
         expect(await code(checkouts.createWorktree(id, "ok", "-HEAD"))).toBe("invalid");
-        mkdirSync(join(base, "wt-taken"));
+        mkdirSync(join(r, ".git", "pika", "worktrees", "user", "taken"), { recursive: true });
         expect(await code(checkouts.createWorktree(id, "taken"))).toBe("exists");
         expect(await code(checkouts.createWorktree("f".repeat(32), "ok"))).toBe("not_found");
         const created = await checkouts.createWorktree(id, "feat/new");
-        expect(created.worktree).toMatchObject({ path: realpathSync(join(base, "wt-feat-new")), branch: "feat/new", isMain: false });
+        const expectedPath = realpathSync(join(r, ".git", "pika", "worktrees", "user", "feat-new"));
+        expect(created.worktree).toMatchObject({ path: expectedPath, branch: "feat/new", isMain: false });
         expect(created.main).toBe(r);
+        // Never create sibling worktree directory in dirname(main)!
+        expect(await code(checkouts.add(join(base, "wt-feat-new")))).toBe("not_found");
         expect(git(r, "branch", "--list", "feat/new")).toContain("feat/new");
 
         writeFileSync(join(created.worktree.path, "untracked.txt"), "x");
@@ -301,7 +309,7 @@ describe("Checkouts", () => {
         await checkouts.scan();
         expect(checkouts.list.checkouts.find(c => c.id === id)!.worktrees.find(w => w.branch === "gone")?.prunable).toBe(true);
         expect((await checkouts.removeWorktree(id, gone.worktree.path, { deleteBranch: false, ready })).branch).toBeUndefined();
-        expect(git(r, "worktree", "list")).not.toContain("wt-gone");
+        expect(git(r, "worktree", "list")).not.toContain("pika/worktrees/user/gone");
         expect(git(r, "branch", "--list", "gone")).toContain("gone");
     });
 

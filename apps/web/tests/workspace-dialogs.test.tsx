@@ -67,7 +67,7 @@ describe("New Worktree", () => {
 		expect(onCreate).not.toHaveBeenCalled();
 
 		typeIn("[data-worktree-name]", "feature/a");
-		expect([txt("[data-worktree-branch-preview]"), txt("[data-worktree-path-preview]")]).toEqual(["feature/a", "~/code/atlas-feature-a"]);
+		expect([txt("[data-worktree-branch-preview]"), txt("[data-worktree-path-preview]")]).toEqual(["feature/a", "~/code/atlas/.git/pika/worktrees/user/feature-a"]);
 		const start = role("checkbox", "Start pi in it");
 		expect(start.getAttribute("aria-checked")).toBe("true");
 		fireEvent.click(start);
@@ -84,9 +84,9 @@ describe("New Worktree", () => {
 		expect(onCancel).not.toHaveBeenCalled();
 	});
 
-	it("starts from the checkout's settings: its base, its folder, and says the setup script runs", async () => {
+	it("starts from the checkout's settings: its base, canonical in-repo folder, and says the setup script runs", async () => {
 		const requests: unknown[] = [];
-		renderNewWt({ checkout: { ...ATLAS, settings: { worktreeLocation: "/srv/trees", worktreeBase: "origin/main", setupScript: "npm ci" } }, onCreate: async (r) => void requests.push(r) });
+		renderNewWt({ checkout: { ...ATLAS, settings: { worktreeBase: "origin/main", setupScript: "npm ci" } }, onCreate: async (r) => void requests.push(r) });
 		expect([q<HTMLInputElement>("[data-worktree-base]")!.value, Boolean(q("[data-worktree-setup]"))]).toEqual(["origin/main", true]);
 		const name = q<HTMLInputElement>("[data-worktree-name]")!;
 		typeIn("[data-worktree-name]", "...");
@@ -94,7 +94,7 @@ describe("New Worktree", () => {
 		press(name, "Enter");
 		expect(txt("[data-dialog-error]")).toContain("letter or a digit");
 		typeIn("[data-worktree-name]", "Fix #12: login");
-		expect(txt("[data-worktree-path-preview]")).toBe("/srv/trees/atlas-Fix-12-login");
+		expect(txt("[data-worktree-path-preview]")).toBe("~/code/atlas/.git/pika/worktrees/user/Fix-12-login");
 		typeIn("[data-worktree-base]", "");
 		press(name, "Enter");
 		await waitFor(() => expect(requests).toEqual([{ name: "Fix #12: login", base: "HEAD", startAgent: true }]));
@@ -138,25 +138,26 @@ describe("Remove Worktree", () => {
 });
 
 describe("Worktree settings", () => {
-	it("reads the fields: empty is the default, ~ is the home, and each is checked", () => {
-		expect(settingsFrom({ location: "", base: "", script: "  " }, DEFAULT_HOME)).toEqual({});
-		expect(settingsFrom({ location: "~/trees/", base: " origin/main ", script: "npm ci\nnpm run build" }, DEFAULT_HOME)).toEqual({ worktreeLocation: `${DEFAULT_HOME}/trees`, worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" });
-		for (const [input, re] of [[{ location: "trees", base: "", script: "" }, /absolute path/], [{ location: "", base: "a\tb", script: "" }, /one line/], [{ location: "", base: "", script: "echo \u0007" }, /control character/]] as const) expect(settingsFrom(input, DEFAULT_HOME)).toMatch(re);
+	it("reads the fields: empty is the default, and each is checked", () => {
+		expect(settingsFrom({ base: "", script: "  " })).toEqual({});
+		expect(settingsFrom({ base: " origin/main ", script: "npm ci\nnpm run build" })).toEqual({ worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" });
+		for (const [input, re] of [[{ base: "a\tb", script: "" }, /one line/], [{ base: "", script: "echo \u0007" }, /control character/]] as const) expect(settingsFrom(input)).toMatch(re);
 	});
 
 	it("saves the settings whole and shows the node's refusal", async () => {
 		const saved: unknown[] = [];
-		const onSave = vi.fn(async (s: unknown) => { saved.push(s); if (saved.length === 1) throw refuse("not_found", `no directory ${DEFAULT_HOME}/missing`); });
+		const onSave = vi.fn(async (s: unknown) => { saved.push(s); if (saved.length === 1) throw refuse("invalid", "bad ref origin/missing"); });
 		render(<CheckoutSettingsDialog checkoutName="atlas" checkout={{ ...ATLAS, settings: { worktreeBase: "origin/main" } }} home={DEFAULT_HOME} onSave={onSave} onCancel={() => {}} />);
 		expect(role("dialog", "Worktree settings of atlas")).toBeTruthy();
-		expect([q<HTMLInputElement>("[data-settings-location]")!.placeholder, q<HTMLInputElement>("[data-settings-base]")!.value]).toEqual(["~/code", "origin/main"]);
-		typeIn("[data-settings-location]", "~/missing");
+		expect(q("[data-settings-location]")).toBeNull();
+		expect(q<HTMLInputElement>("[data-settings-base]")!.value).toBe("origin/main");
+		typeIn("[data-settings-base]", "origin/missing");
 		typeIn("[data-settings-script]", "npm ci");
 		click("[data-settings-save]");
-		await waitErr(`not_found: no directory ${DEFAULT_HOME}/missing`, true);
-		typeIn("[data-settings-location]", "");
+		await waitErr("invalid: bad ref origin/missing", true);
+		typeIn("[data-settings-base]", "origin/main");
 		click("[data-settings-save]");
-		await waitFor(() => expect(saved).toEqual([{ worktreeLocation: `${DEFAULT_HOME}/missing`, worktreeBase: "origin/main", setupScript: "npm ci" }, { worktreeBase: "origin/main", setupScript: "npm ci" }]));
+		await waitFor(() => expect(saved).toEqual([{ worktreeBase: "origin/missing", setupScript: "npm ci" }, { worktreeBase: "origin/main", setupScript: "npm ci" }]));
 	});
 });
 

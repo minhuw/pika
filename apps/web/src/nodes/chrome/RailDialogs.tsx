@@ -163,7 +163,7 @@ const LABEL = "mt-3 block text-meta font-medium text-muted";
 
 /**
  * New Worktree, as Orca makes one: a new branch named as typed, from a base (the checkout's setting, else `HEAD`),
- * checked out in `<location>/<repo>-<slug>`, both shown as they are typed; pi starts in it unless unchecked, after
+ * checked out in `<commonDir>/pika/worktrees/user/<slug>`, both shown as they are typed; pi starts in it unless unchecked, after
  * the checkout's setup script when it has one. The node checks the branch name with git.
  */
 export function NewWorktreeDialog({
@@ -375,14 +375,8 @@ export function RemoveWorktreeDialog({
 }
 
 /** A checkout's worktree settings from the dialog's fields, or why they cannot be saved. */
-export function settingsFrom(fields: { location: string; base: string; script: string }, home: string): CheckoutSettings | string {
+export function settingsFrom(fields: { base: string; script: string }): CheckoutSettings | string {
 	const settings: CheckoutSettings = {};
-	const location = fields.location.trim();
-	if (location) {
-		const expanded = expandHome(location, home);
-		if (!expanded) return "Give the folder as an absolute path, or one that starts with ~";
-		settings.worktreeLocation = expanded.length > 1 ? expanded.replace(/\/+$/, "") : expanded;
-	}
 	const base = fields.base.trim();
 	if (base) {
 		if (base.length > 255 || /[\u0000-\u001f\u007f]/.test(base)) return "The base is one line of at most 255 characters";
@@ -397,31 +391,28 @@ export function settingsFrom(fields: { location: string; base: string; script: s
 }
 
 /**
- * A checkout's worktree settings, kept by its node for every browser: where new worktrees go, the ref they start from,
+ * A checkout's worktree settings, kept by its node for every browser: the ref new worktrees start from,
  * and a setup script run in each new one. An empty field is the default.
  */
 export function CheckoutSettingsDialog({
 	checkoutName,
 	checkout,
-	home,
 	onSave,
 	onCancel,
 }: {
 	checkoutName: string;
 	checkout: Checkout;
-	home: string;
+	home?: string;
 	onSave: (settings: CheckoutSettings) => Promise<void>;
 	onCancel: () => void;
 }) {
-	const [location, setLocation] = useState(checkout.settings.worktreeLocation ? homePath(checkout.settings.worktreeLocation, home) : "");
 	const [base, setBase] = useState(checkout.settings.worktreeBase ?? "");
 	const [script, setScript] = useState(checkout.settings.setupScript ?? "");
 	const [error, setError] = useState<string>();
 	const [busy, setBusy] = useState(false);
 	const id = useId();
-	const parent = checkout.path.slice(0, checkout.path.lastIndexOf("/")) || "/";
 	const save = async () => {
-		const settings = settingsFrom({ location, base, script }, home);
+		const settings = settingsFrom({ base, script });
 		if (typeof settings === "string") {
 			setError(settings);
 			return;
@@ -440,25 +431,8 @@ export function CheckoutSettingsDialog({
 			<DialogContent data-dialog="checkout-settings">
 				<DialogTitle>Worktree settings of {checkoutName}</DialogTitle>
 				<DialogDescription>Kept on the node for every browser. An empty field uses the default.</DialogDescription>
-				<label className={LABEL} htmlFor={`${id}-location`}>
-					New worktrees go in
-				</label>
-				<Input
-					id={`${id}-location`}
-					mono
-					className="mt-1"
-					value={location}
-					placeholder={homePath(parent, home)}
-					spellCheck={false}
-					autoComplete="off"
-					onValueChange={(next) => {
-						setLocation(next);
-						setError(undefined);
-					}}
-					data-settings-location=""
-				/>
 				<label className={LABEL} htmlFor={`${id}-base`}>
-					They start from
+					New worktrees start from
 				</label>
 				<Input
 					id={`${id}-base`}

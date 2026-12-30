@@ -37,6 +37,7 @@ import {
 	putInTree,
 	readText,
 	reviewGit,
+	reviewWorktreeParent,
 	sameCheckout,
 	sparseState,
 	treeIdentity,
@@ -301,7 +302,7 @@ export async function makeFolderCopy(
 	}
 	await assertFolderFileLimit(folderRoot);
 	const id = randomUUID();
-	const parent = join(repo.common, "pika", "review");
+	const parent = reviewWorktreeParent(repo.common);
 	const folder = join(parent, id);
 	const tree = join(folder, "tree");
 	const basePath = join(folder, "bases");

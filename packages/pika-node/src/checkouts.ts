@@ -10,6 +10,7 @@ import { watch as watchPath, type FSWatcher } from "node:fs";
 import { access, lstat, mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import { NodeError } from "./errors.ts";
+import type { DirectoryRemovalLease } from "./directory-lease.ts";
 import { isCloneUrl, LIMITS, producerJsonBudgetForFrame, utf8Length, type BranchRemoval, type Checkout, type CheckoutSettings, type Worktree } from "@pika/protocol/protocol";
 import {
     decideRepository,
@@ -162,11 +163,10 @@ export function worktreeSlug(name: string): string {
 }
 
 /**
- * Where a new worktree of the main worktree `main` goes: `<location ?? parent of main>/<repo>-<slug>`, Orca's layout for
- * a repository on an SSH host (`computeRemoteWorktreePath`, orca `src/main/ipc/worktree-logic.ts`), which a node is to
- * Workspace.
+ * Canonical path for an interactive user worktree: strictly inside `<git-common-dir>/pika/worktrees/user/<slug>`.
+ * Never creates worktrees in a repository's parent directory.
  */
-export const worktreeTarget = (main: string, name: string, location?: string): string => join(location ?? dirname(main), `${basename(main)}-${worktreeSlug(name)}`);
+export const worktreeTarget = (commonDir: string, name: string): string => join(commonDir, "pika", "worktrees", "user", worktreeSlug(name));
 
 const UNIQUE_CLAIM_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -186,7 +186,7 @@ const INTERNAL_HERDER_WORKTREE_RE = /(?:^|\/)\.git\/herder\/worktrees(?:\/|$)/;
 /**
  * Whether a git worktree is a Review copy or an ephemeral internal orchestration slot (Herder pooled `ro-*`/`rw-*` or
  * isolated subagent worker worktree under `<git-common-dir>/herder/worktrees/` or branch `pika/worker/*`).
- * Never matches the main worktree or user-created worktrees.
+ * Never matches the main worktree or user-created worktrees (including `<commonDir>/pika/worktrees/user/*`).
  */
 export function isInternalOrchestrationWorktree(
     worktree: Pick<Worktree, "path" | "branch" | "isMain">,
@@ -196,8 +196,13 @@ export function isInternalOrchestrationWorktree(
     if (worktree.branch?.startsWith("pika/worker/")) return true;
     if (commonDir && inside(worktree.path, join(commonDir, "herder", "worktrees"))) return true;
     const normalizedPath = worktree.path.replace(/\\/g, "/");
-    if (/\/pika\/review\/[a-f0-9-]{36}\/tree$/.test(normalizedPath)
-        && (commonDir ? inside(worktree.path, join(commonDir, "pika", "review")) : normalizedPath.includes("/.git/pika/review/"))) return true;
+    if (/\/pika\/(?:worktrees\/)?review\/[a-f0-9-]{36}\/tree$/.test(normalizedPath)
+        && (commonDir
+            ? inside(worktree.path, join(commonDir, "pika", "worktrees", "review"))
+                || inside(worktree.path, join(commonDir, "pika", "review"))
+            : normalizedPath.includes("/.git/pika/worktrees/review/") || normalizedPath.includes("/.git/pika/review/"))) {
+        return true;
+    }
     return INTERNAL_HERDER_WORKTREE_RE.test(normalizedPath);
 }
 
@@ -512,9 +517,11 @@ export interface CheckoutsOptions {
     execClone?: (args: string[], env: NodeJS.ProcessEnv) => Promise<GitBytesResult>;
     /** Optional test hook overriding read-only scan git commands (`rev-parse`, `worktree list`, `config`). */
     execGit?: (args: string[], options?: { timeout?: number }) => Promise<GitBytesResult>;
+    /** Optional daemon-owned in-process directory removal lease coordinator. */
+    directoryLease?: DirectoryRemovalLease;
 }
 
-export interface WorktreeCreated { checkout: Checkout; worktree: Worktree; main: string }
+export interface WorktreeCreated { checkout: Checkout; worktree: Worktree; main: string; commonDir: string; slug: string }
 
 export class Checkouts {
     #options: CheckoutsOptions;
@@ -544,6 +551,17 @@ export class Checkouts {
 
     /** The list as of the last scan. */
     get list(): CheckoutList { return this.#list; }
+
+    /** All scanned checkouts (including hidden checkouts). */
+    allCheckouts(): Checkout[] { return [...this.#all.values()]; }
+
+    /** Acquires the global edit queue followed by the per-repo lock (`Checkouts.#edit -> withRepoLock(realCommonDir)`). */
+    withEditAndRepoLock<T>(commonDir: string, fn: () => Promise<T>): Promise<T> {
+        return this.#edit(async () => {
+            const realCommonDir = await realpath(commonDir).catch(() => commonDir);
+            return this.withRepoLock(realCommonDir, fn);
+        });
+    }
 
     /**
      * Canonical pre-truncation workspace root inventory covering all Git worktrees (including hidden
@@ -888,11 +906,6 @@ export class Checkouts {
             if (change.settings !== undefined) {
                 if (checkout.kind === "folder") throw new NodeError("invalid", "a folder checkout takes no settings");
                 settings = { ...change.settings };
-                if (settings.worktreeLocation !== undefined) {
-                    this.#assertAllowed(settings.worktreeLocation);
-                    settings.worktreeLocation = await realDirectory(settings.worktreeLocation);
-                    this.#assertAllowed(settings.worktreeLocation);
-                }
             }
             this.#change(config => {
                 if (change.name !== undefined) {
@@ -915,40 +928,59 @@ export class Checkouts {
     }
 
     /**
-     * `worktree.create`'s git part: checks the branch, the path, and the base, then `git worktree add -b <name> <path>
-     * <base>` in the main worktree. The daemon starts the setup terminal.
+     * `worktree.create`'s git part: checks the branch, the path (`<commonDir>/pika/worktrees/user/<slug>`), and the
+     * base, then `git worktree add -b <name> <path> <base>` in the main worktree under `withRepoLock`.
      */
-    createWorktree(id: string, name: string, base?: string): Promise<WorktreeCreated> {
+    createWorktree(
+        id: string,
+        name: string,
+        base?: string,
+        options?: { onCreated?: (created: WorktreeCreated) => Promise<void> | void },
+    ): Promise<WorktreeCreated> {
         return this.#edit(async () => {
             const checkout = await this.#listed(id);
             if (checkout.kind === "folder") throw new NodeError("invalid", "a folder checkout has no worktrees");
             const main = checkout.worktrees.find(worktree => worktree.isMain);
             if (!main) throw new NodeError("invalid", "a bare repository has no main worktree to branch from");
+            const commonDir = await realpath(checkout.commonDir ?? checkout.path).catch(() => checkout.commonDir ?? checkout.path);
             // `--branch` also expands `@{-1}`, so the name must come back as given.
             const format = name.startsWith("-") ? undefined : await git(main.path, ["check-ref-format", "--branch", name]);
             if (!format || format.code !== 0 || format.stdout.replace(/\r?\n$/, "") !== name) throw new NodeError("invalid", `${JSON.stringify(name)} is not a valid branch name`);
             const branch = await git(main.path, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`]);
             if (branch.code === 0) throw new NodeError("exists", `a branch named ${name} already exists`);
-            const target = worktreeTarget(main.path, name, checkout.settings.worktreeLocation);
+            const slug = worktreeSlug(name);
+            const target = worktreeTarget(commonDir, name);
             this.#assertAllowed(target);
-            if (await lstat(target).then(() => true, () => false)) throw new NodeError("exists", `${target} already exists`);
-            const from = base ?? checkout.settings.worktreeBase ?? "HEAD";
-            if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);
-            const commit = await git(main.path, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`]);
-            if (commit.code !== 0) throw new NodeError("not_found", `no commit ${from} in ${main.path}`);
-            const pinnedSha = commit.stdout.trim();
-            if (!/^[0-9a-f]{40,64}$/.test(pinnedSha)) throw new NodeError("io", `git rev-parse returned an invalid commit id for ${from}`);
-            const filterArgs = await configuredFilterArgs(main.path);
-            const added = await this.withRepoLock(checkout.commonDir ?? checkout.path, () =>
-                git(main.path, [...filterArgs, "worktree", "add", "-b", name, target, pinnedSha], 120_000),
-            );
-            if (added.code !== 0) throw new NodeError("io", `git worktree add failed: ${gitMessage(added)}`);
-            const real = await realpath(target);
-            await this.scan();
-            const fresh = this.#listedNow(id);
-            const worktree = fresh.worktrees.find(item => item.path === real);
-            if (!worktree) throw new NodeError("io", `git worktree list does not show ${real}`);
-            return { checkout: fresh, worktree, main: main.path };
+            const releaseUse = this.#options.directoryLease ? this.#options.directoryLease.tryAcquireUse(target) : undefined;
+            if (this.#options.directoryLease && !releaseUse) {
+                throw new NodeError("busy", `${target} is currently being removed`);
+            }
+            try {
+                if (await lstat(target).then(() => true, () => false)) throw new NodeError("exists", `${target} already exists`);
+                const from = base ?? checkout.settings.worktreeBase ?? "HEAD";
+                if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);
+                const commit = await git(main.path, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`]);
+                if (commit.code !== 0) throw new NodeError("not_found", `no commit ${from} in ${main.path}`);
+                const pinnedSha = commit.stdout.trim();
+                if (!/^[0-9a-f]{40,64}$/.test(pinnedSha)) throw new NodeError("io", `git rev-parse returned an invalid commit id for ${from}`);
+                const filterArgs = await configuredFilterArgs(main.path);
+                const added = await this.withRepoLock(commonDir, async () => {
+                    if (await lstat(target).then(() => true, () => false)) throw new NodeError("exists", `${target} already exists`);
+                    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+                    return git(main.path, [...filterArgs, "worktree", "add", "-b", name, target, pinnedSha], 120_000);
+                });
+                if (added.code !== 0) throw new NodeError("io", `git worktree add failed: ${gitMessage(added)}`);
+                const real = await realpath(target);
+                await this.scan();
+                const fresh = this.#listedNow(id);
+                const worktree = fresh.worktrees.find(item => item.path === real);
+                if (!worktree) throw new NodeError("io", `git worktree list does not show ${real}`);
+                const created: WorktreeCreated = { checkout: fresh, worktree, main: main.path, commonDir, slug };
+                await options?.onCreated?.(created);
+                return created;
+            } finally {
+                releaseUse?.();
+            }
         });
     }
 
@@ -966,97 +998,129 @@ export class Checkouts {
             if (checkout.kind === "folder") throw new NodeError("invalid", "a folder checkout has no worktrees");
             const main = checkout.worktrees.find((worktree) => worktree.isMain);
             if (!main) throw new NodeError("invalid", "a bare repository has no main worktree to branch from");
-            const commonDir = checkout.commonDir ?? checkout.path;
+            const commonDir = await realpath(checkout.commonDir ?? checkout.path).catch(() => checkout.commonDir ?? checkout.path);
             const target = cloudWorktreeTarget(commonDir, options.uniqueClaimId);
             this.#assertAllowed(target);
-            const from = options.base ?? checkout.settings.worktreeBase ?? "HEAD";
-            if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);
-            const commit = await git(main.path, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`]);
-            if (commit.code !== 0) throw new NodeError("not_found", `no commit ${from} in ${main.path}`);
-            const pinnedBaseSha = commit.stdout.trim();
-            if (!/^[0-9a-f]{40,64}$/.test(pinnedBaseSha)) throw new NodeError("io", `git rev-parse returned an invalid commit id for ${from}`);
-            const branch = options.branch;
-            if (branch !== undefined) {
-                if (branch.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(branch)} is not a valid branch name`);
-                const format = await git(main.path, ["check-ref-format", "--branch", branch]);
-                if (format.code !== 0 || format.stdout.replace(/\r?\n$/, "") !== branch) {
-                    throw new NodeError("invalid", `${JSON.stringify(branch)} is not a valid branch name`);
-                }
+            const releaseUse = this.#options.directoryLease ? this.#options.directoryLease.tryAcquireUse(target) : undefined;
+            if (this.#options.directoryLease && !releaseUse) {
+                throw new NodeError("busy", `${target} is currently being removed`);
             }
-            await this.withRepoLock(commonDir, async () => {
-                // P1-8 (Astra 6.3): re-stat under the lock — a replacement human checkout at the
-                // same path/HEAD appearing between the outer check and the lock must never be
-                // claimed as the Cloud allocation.
-                const exists = await lstat(target).then(() => true, () => false);
-                if (exists) {
-                    if (!options.reuseExisting) throw new NodeError("exists", `${target} already exists`);
-                    const st = await lstat(target, { bigint: true });
-                    const identity = `${st.dev}:${st.ino}:${st.birthtimeNs}`;
-                    if (options.expectedDirIdentity && identity !== options.expectedDirIdentity) {
-                        throw new NodeError("conflict", `${target} directory identity changed; refusing to claim a replacement checkout`);
+            try {
+                const from = options.base ?? checkout.settings.worktreeBase ?? "HEAD";
+                if (from.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(from)} is not a commit`);
+                const commit = await git(main.path, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`]);
+                if (commit.code !== 0) throw new NodeError("not_found", `no commit ${from} in ${main.path}`);
+                const pinnedBaseSha = commit.stdout.trim();
+                if (!/^[0-9a-f]{40,64}$/.test(pinnedBaseSha)) throw new NodeError("io", `git rev-parse returned an invalid commit id for ${from}`);
+                const branch = options.branch;
+                if (branch !== undefined) {
+                    if (branch.startsWith("-")) throw new NodeError("invalid", `${JSON.stringify(branch)} is not a valid branch name`);
+                    const format = await git(main.path, ["check-ref-format", "--branch", branch]);
+                    if (format.code !== 0 || format.stdout.replace(/\r?\n$/, "") !== branch) {
+                        throw new NodeError("invalid", `${JSON.stringify(branch)} is not a valid branch name`);
                     }
-                    const listed = await git(main.path, ["worktree", "list", "--porcelain"]);
-                    const realTarget = await realpath(target).catch(() => target);
-                    const registered = listed.code === 0 && listed.stdout.split("\n").some((line) => line === `worktree ${realTarget}`);
-                    if (!registered) throw new NodeError("conflict", `${target} is not a registered worktree of this repository; refusing to claim it`);
+                }
+                await this.withRepoLock(commonDir, async () => {
+                    // P1-8 (Astra 6.3): re-stat under the lock — a replacement human checkout at the
+                    // same path/HEAD appearing between the outer check and the lock must never be
+                    // claimed as the Cloud allocation.
+                    const exists = await lstat(target).then(() => true, () => false);
+                    if (exists) {
+                        if (!options.reuseExisting) throw new NodeError("exists", `${target} already exists`);
+                        const st = await lstat(target, { bigint: true });
+                        const identity = `${st.dev}:${st.ino}:${st.birthtimeNs}`;
+                        if (options.expectedDirIdentity && identity !== options.expectedDirIdentity) {
+                            throw new NodeError("conflict", `${target} directory identity changed; refusing to claim a replacement checkout`);
+                        }
+                        const listed = await git(main.path, ["worktree", "list", "--porcelain"]);
+                        const realTarget = await realpath(target).catch(() => target);
+                        const registered = listed.code === 0 && listed.stdout.split("\n").some((line) => line === `worktree ${realTarget}`);
+                        if (!registered) throw new NodeError("conflict", `${target} is not a registered worktree of this repository; refusing to claim it`);
+                        const head = await git(target, ["rev-parse", "HEAD"]);
+                        if (head.code !== 0 || head.stdout.trim() !== pinnedBaseSha) {
+                            throw new NodeError("conflict", `${target} exists with a different HEAD than pinned base ${pinnedBaseSha}`);
+                        }
+                        return;
+                    }
+                    if (branch !== undefined) {
+                        const branchExists = await git(main.path, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
+                        if (branchExists.code === 0) throw new NodeError("exists", `a branch named ${branch} already exists`);
+                    }
+                    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+                    const filterArgs = await configuredFilterArgs(main.path);
+                    const addArgs = branch !== undefined
+                        ? [...filterArgs, "worktree", "add", "-b", branch, target, pinnedBaseSha]
+                        : [...filterArgs, "worktree", "add", "--detach", target, pinnedBaseSha];
+                    const added = await git(main.path, addArgs, 120_000);
+                    if (added.code !== 0) throw new NodeError("io", `git worktree add failed: ${gitMessage(added)}`);
                     const head = await git(target, ["rev-parse", "HEAD"]);
                     if (head.code !== 0 || head.stdout.trim() !== pinnedBaseSha) {
-                        throw new NodeError("conflict", `${target} exists with a different HEAD than pinned base ${pinnedBaseSha}`);
+                        throw new NodeError("io", `created worktree HEAD does not match pinned base ${pinnedBaseSha}`);
                     }
-                    return;
-                }
-                if (branch !== undefined) {
-                    const branchExists = await git(main.path, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);
-                    if (branchExists.code === 0) throw new NodeError("exists", `a branch named ${branch} already exists`);
-                }
-                await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-                const filterArgs = await configuredFilterArgs(main.path);
-                const addArgs = branch !== undefined
-                    ? [...filterArgs, "worktree", "add", "-b", branch, target, pinnedBaseSha]
-                    : [...filterArgs, "worktree", "add", "--detach", target, pinnedBaseSha];
-                const added = await git(main.path, addArgs, 120_000);
-                if (added.code !== 0) throw new NodeError("io", `git worktree add failed: ${gitMessage(added)}`);
-                const head = await git(target, ["rev-parse", "HEAD"]);
-                if (head.code !== 0 || head.stdout.trim() !== pinnedBaseSha) {
-                    throw new NodeError("io", `created worktree HEAD does not match pinned base ${pinnedBaseSha}`);
-                }
-            });
-            const real = await realpath(target);
-            await this.scan();
-            const fresh = this.#listedNow(id);
-            const worktree: Worktree = fresh.worktrees.find((item) => item.path === real) ?? {
-                path: real,
-                ...(branch ? { branch } : {}),
-                head: pinnedBaseSha,
-                isMain: false,
-                prunable: false,
-                locked: false,
-                detached: branch === undefined,
-            };
-            return { checkout: fresh, worktree, main: main.path, commonDir, pinnedBaseSha, targetPath: real };
+                });
+                const real = await realpath(target);
+                await this.scan();
+                const fresh = this.#listedNow(id);
+                const worktree: Worktree = fresh.worktrees.find((item) => item.path === real) ?? {
+                    path: real,
+                    ...(branch ? { branch } : {}),
+                    head: pinnedBaseSha,
+                    isMain: false,
+                    prunable: false,
+                    locked: false,
+                    detached: branch === undefined,
+                };
+                return { checkout: fresh, worktree, main: main.path, commonDir, pinnedBaseSha, targetPath: real };
+            } finally {
+                releaseUse?.();
+            }
         });
     }
 
     /**
-     * `worktree.remove`'s git part: `git worktree remove <path>` (never `--force`; git's refusal is `conflict`), or `git
-     * worktree prune` for a prunable entry, then `git branch -d` with `deleteBranch`. `ready` runs first, inside the edit
-     * (the daemon's busy check).
+     * `worktree.remove`'s git part: acquires `Checkouts.#edit -> withRepoLock(realCommonDir)`, runs
+     * `ready` inside the repo lock, acquires an exclusive `DirectoryRemovalLease("remove")`, runs
+     * optional `verifyUnderRemoveLease`, executes `git worktree remove` (never `--force`; git's
+     * refusal is `conflict`) or `git worktree prune` for a prunable entry, runs optional `afterRemove`,
+     * and optionally runs `git branch -d` with `deleteBranch`.
      */
-    removeWorktree(id: string, path: string, options: { deleteBranch: boolean; ready: (checkout: Checkout, worktree: Worktree) => Promise<void> }): Promise<{ checkout: Checkout; branch?: BranchRemoval }> {
+    removeWorktree(
+        id: string,
+        path: string,
+        options: {
+            deleteBranch: boolean;
+            ready: (checkout: Checkout, worktree: Worktree) => Promise<void>;
+            verifyUnderRemoveLease?: (checkout: Checkout, worktree: Worktree) => Promise<void>;
+            afterRemove?: (checkout: Checkout, worktree: Worktree) => Promise<void> | void;
+        },
+    ): Promise<{ checkout: Checkout; branch?: BranchRemoval }> {
         return this.#edit(async () => {
             const checkout = await this.#listed(id);
             const real = await realpath(path).catch(() => path);
             const worktree = checkout.worktrees.find(item => item.path === real || item.path === path);
             if (!worktree) throw new NodeError("not_found", `${path} is no worktree of ${checkout.path}`);
             if (worktree.isMain) throw new NodeError("invalid", `${path} is the main worktree`);
-            await options.ready(checkout, worktree);
-            await this.withRepoLock(checkout.commonDir ?? checkout.path, async () => {
-                if (worktree.prunable) {
-                    const pruned = await git(checkout.path, ["worktree", "prune"]);
-                    if (pruned.code !== 0) throw new NodeError("io", `git worktree prune failed: ${gitMessage(pruned)}`);
-                } else {
-                    const removed = await git(checkout.path, ["worktree", "remove", worktree.path], 60_000);
-                    if (removed.code !== 0) throw new NodeError("conflict", gitMessage(removed));
+            const commonDir = await realpath(checkout.commonDir ?? checkout.path).catch(() => checkout.commonDir ?? checkout.path);
+            await this.withRepoLock(commonDir, async () => {
+                await options.ready(checkout, worktree);
+                const releaseRemove = this.#options.directoryLease
+                    ? this.#options.directoryLease.tryAcquireRemove(worktree.path)
+                    : undefined;
+                if (this.#options.directoryLease && !releaseRemove) {
+                    throw new NodeError("busy", `${worktree.path} is currently in use`);
+                }
+                try {
+                    await options.verifyUnderRemoveLease?.(checkout, worktree);
+                    if (worktree.prunable) {
+                        const pruned = await git(checkout.path, ["worktree", "prune"]);
+                        if (pruned.code !== 0) throw new NodeError("io", `git worktree prune failed: ${gitMessage(pruned)}`);
+                    } else {
+                        const removed = await git(checkout.path, ["worktree", "remove", "--", worktree.path], 60_000);
+                        if (removed.code !== 0) throw new NodeError("conflict", gitMessage(removed));
+                    }
+                    await options.afterRemove?.(checkout, worktree);
+                } finally {
+                    releaseRemove?.();
                 }
             });
             let branch: BranchRemoval | undefined;

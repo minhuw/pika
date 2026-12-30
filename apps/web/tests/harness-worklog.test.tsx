@@ -151,7 +151,7 @@ describe("DraftThreadView", () => {
 			return el;
 		}));
 		fireEvent.change(document.querySelector<HTMLInputElement>("[data-draft-branch-input]")!, { target: { value: "feat/harness-ui" } });
-		expect(document.querySelector("[data-draft-worktree-preview]")?.textContent).toContain("~/pika-feat-harness-ui");
+		expect(document.querySelector("[data-draft-worktree-preview]")?.textContent).toContain("~/pika/.git/pika/worktrees/user/feat-harness-ui");
 		fireEvent.keyDown(document.querySelector<HTMLInputElement>("[data-draft-branch-input]")!, { key: "Enter" });
 
 		fireEvent.change(textarea, { target: { value: "Implement composer dock" } });

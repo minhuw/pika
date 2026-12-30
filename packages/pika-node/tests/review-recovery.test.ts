@@ -48,7 +48,7 @@ for (const phase of ["add", "accept", "remove"]) {
 		expect(state.mode).toBe("review");
 		expect(state.proposals).toEqual([]);
 		expect(read(path)).toBe(phase === "add" ? "one\ntwo\nthree\n" : "new");
-		expect(readdirSync(join(f.dir, ".git/pika/review"))).toEqual([]);
+		expect(readdirSync(join(f.dir, ".git/pika/worktrees/review"))).toEqual([]);
 		expect(git(f.dir, "worktree", "list", "--porcelain").toString().match(/^worktree /gm)).toHaveLength(1);
 		expect(registry().copies).toEqual([]);
 		if (phase !== "accept") expect(interrupted?.phase).toBe(phase === "add" ? "creating" : "removing");

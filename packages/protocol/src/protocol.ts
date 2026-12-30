@@ -698,7 +698,9 @@ export type Stat = Infer<typeof statSchema>;
 export interface DirEntry { name: string; kind: "file" | "dir" | "symlink" | "other"; size: number; mtimeMs: number }
 
 /** Per-checkout settings (`checkout.update`), kept in `config.json` by checkout id. */
-const checkoutSettingsSchema = s.exact({ worktreeLocation: s.opt(absPath), worktreeBase: s.opt(label(255)), setupScript: s.opt(script) });
+const checkoutSettingsSchema = s.exact({ worktreeBase: s.opt(label(255)), setupScript: s.opt(script) });
+/** Tolerant inbound checkout settings reader preserving N-1 compatibility with `0.11.0` nodes that still emit legacy `worktreeLocation`. */
+const tolerantCheckoutSettingsSchema = s.obj({ worktreeBase: s.opt(label(255)), setupScript: s.opt(script) });
 export type CheckoutSettings = Infer<typeof checkoutSettingsSchema>;
 export const isCheckoutSettings: Check = checkoutSettingsSchema.check;
 
@@ -715,7 +717,7 @@ const checkoutSchema = s.obj(
 	{
 		id: checkoutIdSchema, kind: s.lit("git", "folder"), path: absPath, commonDir: s.opt(absPath), repository: s.opt(repositoryUrl),
 		project: text(1_024), name: text(1_024), named: s.opt(s.lit(true)), source: s.lit("configured", "discovered", "terminal"),
-		settings: checkoutSettingsSchema, worktrees: s.arr(worktreeSchema, LIMITS.maxWorktrees), truncated: s.opt(s.lit(true)),
+		settings: tolerantCheckoutSettingsSchema, worktrees: s.arr(worktreeSchema, LIMITS.maxWorktrees), truncated: s.opt(s.lit(true)),
 	},
 	{ refine: c => c.kind === "git" ? c.commonDir !== undefined : c.commonDir === undefined && c.repository === undefined && c.worktrees.length === 0 },
 );

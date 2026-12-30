@@ -25,7 +25,7 @@ child.execFile = (file, args, options, callback) => {
 const rename = fs.renameSync;
 fs.renameSync = (a, b) => {
 	rename(a, b);
-	if (phase === "accept" && b.endsWith("/base") && b.includes("/pika/review/")) die();
+	if (phase === "accept" && b.endsWith("/base") && (b.includes("/pika/worktrees/review/") || b.includes("/pika/review/"))) die();
 };
 const link = fs.promises.link;
 fs.promises.link = async (from, to) => {

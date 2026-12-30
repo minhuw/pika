@@ -1,9 +1,11 @@
-import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentInfo, FileReview } from "@pika/protocol/protocol";
 import { describe, expect, it, vi } from "vitest";
 import { isInternalOrchestrationWorktree, parseWorktrees } from "../src/checkouts.ts";
 import { reviewGuard } from "../src/review-guard.ts";
+import { legacyReviewWorktreeParent, reviewWorktreeParent, treeIdentity } from "../src/review-worktree.ts";
 import { createDaemonTestEnv, REAL_AGENT_WORKER, tempWorkspace } from "./support.ts";
 import { cleanups, decision, fixture, git, hash, init, read, snapshot } from "./review-setup.ts";
 
@@ -173,11 +175,123 @@ describe("Review of local Markdown", () => {
 		await expect(f.start()).rejects.toThrow(/512/);
 		writeFileSync(f.path, "safe");
 		await f.start();
-		mkdirSync(join(f.dir, ".git/pika"));
-		symlinkSync(other.dir, join(f.dir, ".git/pika/review"));
+		mkdirSync(join(f.dir, ".git/pika/worktrees"), { recursive: true });
+		symlinkSync(other.dir, join(f.dir, ".git/pika/worktrees/review"));
 		await expect(f.tool()).rejects.toThrow(/storage moved/);
 		expect(read(f.path)).toBe("safe");
 		expect((await f.list()).mode).toBe("review");
+	});
+
+	it("creates copies under .git/pika/worktrees/review while verifying and cleaning up legacy .git/pika/review receipts", async () => {
+		const f = fixture();
+		const root = realpathSync(f.dir);
+		const common = realpathSync(join(f.dir, ".git"));
+		const head = git(f.dir, "rev-parse", "--verify", "HEAD").toString().trim();
+		const original = read(f.path);
+
+		// Create a new copy and confirm it lives under <common>/pika/worktrees/review/<id>.
+		await f.start();
+		const fresh = await f.prepare();
+		expect(fresh.tree).toBe(join(reviewWorktreeParent(common), fresh.id, "tree"));
+		await expect(f.start(fresh.copyPath)).rejects.toThrow(/original checkout/);
+		await f.turn("end");
+		expect(existsSync(fresh.tree)).toBe(false);
+
+		// Seed a legacy <common>/pika/review/<id> copy and receipt directly on disk.
+		const legacyId = randomUUID();
+		const legacyFolder = join(legacyReviewWorktreeParent(common), legacyId);
+		const legacyTree = join(legacyFolder, "tree");
+		const legacyBase = join(legacyFolder, "base");
+		const legacyCopyPath = join(legacyTree, "Note.md");
+		mkdirSync(legacyFolder, { recursive: true, mode: 0o700 });
+		writeFileSync(legacyBase, original, { mode: 0o600 });
+		git(f.dir, "worktree", "add", "--detach", "--", legacyTree, head);
+		const legacyAdmin = realpathSync(git(legacyTree, "rev-parse", "--absolute-git-dir").toString().trim());
+		const legacyIdentity = await treeIdentity(legacyTree);
+		writeFileSync(legacyCopyPath, "one\nlegacy-change\nthree\n");
+
+		// Also seed an interrupted removal receipt at a second legacy <common>/pika/review/<id> path.
+		const interruptedId = randomUUID();
+		const interruptedFolder = join(legacyReviewWorktreeParent(common), interruptedId);
+		const interruptedTree = join(interruptedFolder, "tree");
+		const interruptedBase = join(interruptedFolder, "base");
+		const interruptedCopyPath = join(interruptedTree, "Note.md");
+		mkdirSync(interruptedFolder, { recursive: true, mode: 0o700 });
+		writeFileSync(interruptedBase, original, { mode: 0o600 });
+		git(f.dir, "worktree", "add", "--detach", "--", interruptedTree, head);
+		const interruptedAdmin = realpathSync(git(interruptedTree, "rev-parse", "--absolute-git-dir").toString().trim());
+		const interruptedIdentity = await treeIdentity(interruptedTree);
+		rmSync(interruptedTree, { recursive: true });
+
+		const now = Date.now();
+		writeFileSync(
+			join(f.home.home, "file-review.json"),
+			JSON.stringify({
+				version: 1,
+				review: [f.path],
+				copies: [
+					{
+						id: legacyId,
+						agentId: "agent",
+						sessionId: "session",
+						turnId: "turn",
+						path: f.path,
+						root,
+						common,
+						branch: "refs/heads/main",
+						tree: legacyTree,
+						basePath: legacyBase,
+						copyPath: legacyCopyPath,
+						head,
+						identity: legacyIdentity,
+						admin: legacyAdmin,
+						createdAt: now,
+						updatedAt: now,
+					},
+					{
+						id: interruptedId,
+						agentId: "interrupted",
+						sessionId: "session-2",
+						turnId: "turn-2",
+						path: f.path,
+						root,
+						common,
+						branch: "refs/heads/main",
+						tree: interruptedTree,
+						basePath: interruptedBase,
+						copyPath: interruptedCopyPath,
+						head,
+						identity: interruptedIdentity,
+						admin: interruptedAdmin,
+						phase: "removing",
+						createdAt: now,
+						updatedAt: now,
+					},
+				],
+			}),
+		);
+
+		await f.restart();
+		// Listing waits behind recovery on the same document queue.
+		const listed = await f.list();
+		// Interrupted legacy copy is cleaned up automatically on recovery.
+		expect(existsSync(interruptedFolder)).toBe(false);
+		expect(existsSync(interruptedAdmin)).toBe(false);
+
+		// Open legacy copy verifies cleanly and blocks checkout() inside the legacy tree.
+		expect(listed.proposals).toHaveLength(1);
+		expect(listed.proposals[0]).toMatchObject({ id: legacyId, tree: legacyTree, state: "open" });
+		expect(listed.proposals[0]?.issue).toBeUndefined();
+		await expect(f.start(legacyCopyPath)).rejects.toThrow(/original checkout/);
+		expect(await f.tool(legacyCopyPath)).toBeUndefined();
+
+		// Settling the legacy copy removes its worktree, base file, and legacy folder cleanly.
+		await f.set({ kind: "reject", ...decision(listed.proposals[0]!, original) });
+		expect((await f.list()).proposals).toEqual([]);
+		expect(existsSync(legacyTree)).toBe(false);
+		expect(existsSync(legacyFolder)).toBe(false);
+		expect(git(f.dir, "worktree", "list", "--porcelain").toString().match(/^worktree /gm)).toHaveLength(1);
+		expect(await f.tool(legacyCopyPath)).toMatch(/closed/);
 	});
 
 	it("checks both tools in the child hook and fails closed on IPC errors", async () => {

@@ -241,7 +241,7 @@ describe("inner messages", () => {
 	});
 
 	it("parses the rail's requests and notices: checkouts, worktrees, names", () => {
-		const settings = { worktreeLocation: "/w", worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" };
+		const settings = { worktreeBase: "origin/main", setupScript: "npm ci\nnpm run build" };
 		const upd = (o: Record<string, unknown> = {}) => ({ type: "checkout.update", id: "1", checkoutId: CID, ...o });
 		expect(parseClientMessage(upd({ settings }))).toMatchObject({ ok: true, message: { settings } });
 		expectParsed(parseClientMessage, [
@@ -259,7 +259,7 @@ describe("inner messages", () => {
 			{ type: "checkout.hide", id: "1", checkoutId: CID.toUpperCase() },
 			{ type: "checkout.hide", id: "1", checkoutId: CID.slice(1) },
 			...[
-				{ name: " " }, { name: "x".repeat(121) }, { settings: { worktreeLocation: "w" } },
+				{ name: " " }, { name: "x".repeat(121) }, { settings: { worktreeLocation: "/w" } },
 				{ settings: { setupScript: " \n " } }, { settings: { setupScript: "a\u001bb" } },
 				{ settings: { setupScript: "x".repeat(4_097) } },
 				// Settings are stored as given, so an unknown field is refused rather than dropped.
@@ -406,6 +406,8 @@ describe("checkouts", () => {
 
 	it("parses a checkouts snapshot with git and folder checkouts", () => {
 		expect(changed([git, folder])).toEqual({ ok: true, message: { type: "checkouts.changed", checkouts: [git, folder], truncated: false } });
+		// N-1 (0.11.0) nodes may still send legacy `worktreeLocation` in `checkouts.changed`; tolerate unknown fields cleanly.
+		expect(changed([{ ...git, settings: { worktreeLocation: "/legacy/trees", worktreeBase: "origin/main" } }]).ok).toBe(true);
 		expect(changed([])).toMatchObject({ ok: true });
 		expect(parseNodeMessage({ type: "checkouts.changed", checkouts: [] }).ok).toBe(false);
 		expect(changed([{ ...git, truncated: true }]).ok).toBe(true);
@@ -423,7 +425,7 @@ describe("checkouts", () => {
 			[{ ...git, project: "" }],
 			[{ ...git, source: "found" }],
 			[{ ...git, named: false }],
-			[{ ...git, settings: { worktreeLocation: "rel" } }],
+			[{ ...git, settings: { worktreeBase: "a\nb" } }],
 			[{ ...git, worktrees: [{ ...main, head: "abc" }] }],
 			[{ ...git, worktrees: [{ ...main, isMain: undefined }] }],
 			[{ ...git, worktrees: Array.from({ length: LIMITS.maxWorktrees + 1 }, () => linked) }],

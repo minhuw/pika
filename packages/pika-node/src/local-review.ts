@@ -28,9 +28,11 @@ import {
 	followBranch,
 	interruptedRemoval,
 	inventory,
+	legacyReviewWorktreeParent,
 	makeCopy,
 	readText,
 	removeCopy,
+	reviewWorktreeParent,
 	sameCheckout,
 	verifyCopy,
 	type Checkout,
@@ -535,12 +537,14 @@ export class LocalReview {
 
 	async #checkTool(agentId: string, sessionId: string, call: Extract<ReviewCall, { kind: "tool" }>, grant: { id?: string }, name?: string) {
 		const closed = "This Review copy is closed or no longer available. Start from the original.";
-		const reviewFolder = /\/pika\/review\/[a-f0-9-]{36}(?:\/|$)/i;
+		const reviewFolder = /\/pika\/(?:worktrees\/)?review\/[a-f0-9-]{36}(?:\/|$)/i;
 		const path = await this.#target(call.path);
 		if (reviewFolder.test(call.path) && !reviewFolder.test(path)) return closed;
 		if (this.#unreadable && markdown.test(path)) {
 			const repo = await checkout(path, this.#options).catch(() => undefined);
-			if (repo && existsSync(join(repo.common, "pika", "review"))) return registryWarning;
+			if (repo && (existsSync(reviewWorktreeParent(repo.common)) || existsSync(legacyReviewWorktreeParent(repo.common)))) {
+				return registryWarning;
+			}
 		}
 		const reviewed = await this.#findReviewed(path);
 		if (reviewed) {
