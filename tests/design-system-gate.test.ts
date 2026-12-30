@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -91,16 +92,18 @@ function measureWebApp(): Record<string, ScaleCounts> {
 }
 
 /**
- * The baseline to write: a listed file keeps the smaller of its old and new number for each rule, so writing never
- * accepts a rise; what reached zero is dropped. A file that is not listed yet comes in with its present numbers.
+ * The baseline to write: strictly non-increasing ratchet. Listed files keep the smaller of their old and new number
+ * for each rule (dropping any rule/file that reached zero). Unlisted files are NEVER blessed into the baseline —
+ * a brand-new file with off-scale sizes must be fixed in source, not absorbed into the JSON.
  */
 function nextBaseline(baseline: Record<string, ScaleCounts>, measured: Record<string, ScaleCounts>): Record<string, ScaleCounts> {
 	const next: Record<string, ScaleCounts> = {};
 	for (const [file, counts] of Object.entries(measured)) {
-		const listed = Object.hasOwn(baseline, file) ? baseline[file] : undefined;
+		if (!Object.hasOwn(baseline, file)) continue;
+		const listed = baseline[file]!;
 		const kept: ScaleCounts = {};
 		for (const [rule, count] of Object.entries(counts) as [ScaleRule, number][]) {
-			const allowed = listed ? Math.min(listed[rule] ?? 0, count) : count;
+			const allowed = Math.min(listed[rule] ?? 0, count);
 			if (allowed > 0) kept[rule] = allowed;
 		}
 		if (Object.keys(kept).length > 0) next[file] = kept;
@@ -229,6 +232,143 @@ const GLASS_EXCEPTIONS: Readonly<Record<string, string>> = {
 	"nodes/workspace/DevLatencyHud.tsx": "a tool for developers, which floats over any view",
 };
 
+/** Paired inline-code backticks (e.g. ``(`pika.sandbox`)``) inside JSX text or single/double-quoted UI strings. */
+const BACKTICK_INLINE_RE = /`[^`\s\r\n][^`\r\n]*`/;
+
+/**
+ * Frozen post-Wave-A ceilings for raw HTML controls and hand-rolled ARIA widgets outside `apps/web/src/components/ui/`.
+ * Wave B and all subsequent PRs may ONLY drive these numbers DOWN — never upward.
+ */
+const COMPONENT_BYPASS_CEILINGS = {
+	rawButton: 625,
+	rawInput: 32,
+	rawTextarea: 9,
+	customRoleTablist: 4,
+	customRoleDialog: 5,
+	customRoleSwitch: 0,
+} as const;
+
+type BypassCategory = keyof typeof COMPONENT_BYPASS_CEILINGS;
+
+interface AstAuditResult {
+	baseUiImportsOutsideUi: string[];
+	toastMountsOutsideUi: string[];
+	toastMountsInUi: string[];
+	rawSelectOutsideUi: string[];
+	backtickCopy: string[];
+	bypassCounts: Record<BypassCategory, number>;
+}
+
+function auditTsxSource(file: string, source: string): AstAuditResult {
+	const result: AstAuditResult = {
+		baseUiImportsOutsideUi: [],
+		toastMountsOutsideUi: [],
+		toastMountsInUi: [],
+		rawSelectOutsideUi: [],
+		backtickCopy: [],
+		bypassCounts: {
+			rawButton: 0,
+			rawInput: 0,
+			rawTextarea: 0,
+			customRoleTablist: 0,
+			customRoleDialog: 0,
+			customRoleSwitch: 0,
+		},
+	};
+	const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+	const inUi = file.startsWith("components/ui/");
+	const isDocOrDev = file.startsWith("docs/") || file.startsWith("dev/") || file.startsWith("documents/dev/");
+	const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+
+	function visit(node: ts.Node) {
+		if (!inUi && (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+			const spec = node.moduleSpecifier.text;
+			if (spec === "@base-ui/react" || spec.startsWith("@base-ui/react/")) {
+				result.baseUiImportsOutsideUi.push(`${file}:${lineOf(node)}: ${spec}`);
+			}
+		}
+		if (!inUi && ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+			const arg = node.arguments[0];
+			if (arg && ts.isStringLiteral(arg) && (arg.text === "@base-ui/react" || arg.text.startsWith("@base-ui/react/"))) {
+				result.baseUiImportsOutsideUi.push(`${file}:${lineOf(node)}: import(${JSON.stringify(arg.text)})`);
+			}
+		}
+
+		if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+			const tag = node.tagName.getText(sf);
+			if (tag === "ToastProvider" || tag === "AppToastProvider" || tag === "ToastPrimitive.Provider") {
+				(inUi ? result.toastMountsInUi : result.toastMountsOutsideUi).push(`${file}:${lineOf(node)}: <${tag}>`);
+			}
+			if (!inUi) {
+				if (tag === "select") result.rawSelectOutsideUi.push(`${file}:${lineOf(node)}: <select>`);
+				else if (tag === "button") result.bypassCounts.rawButton += 1;
+				else if (tag === "input") result.bypassCounts.rawInput += 1;
+				else if (tag === "textarea") result.bypassCounts.rawTextarea += 1;
+			}
+		}
+
+		if (!inUi && ts.isJsxAttribute(node) && node.name.getText(sf) === "role" && node.initializer) {
+			let val: string | undefined;
+			if (ts.isStringLiteral(node.initializer)) val = node.initializer.text;
+			else if (ts.isJsxExpression(node.initializer) && node.initializer.expression && ts.isStringLiteral(node.initializer.expression)) {
+				val = node.initializer.expression.text;
+			}
+			if (val === "tablist") result.bypassCounts.customRoleTablist += 1;
+			else if (val === "dialog") result.bypassCounts.customRoleDialog += 1;
+			else if (val === "switch") result.bypassCounts.customRoleSwitch += 1;
+		}
+
+		if (!isDocOrDev) {
+			if (ts.isJsxText(node) && BACKTICK_INLINE_RE.test(node.text)) {
+				result.backtickCopy.push(`${file}:${lineOf(node)}: JSX ${JSON.stringify(node.text.trim())}`);
+			} else if (ts.isStringLiteral(node) && BACKTICK_INLINE_RE.test(node.text) && !/^`+$/.test(node.text.trim())) {
+				result.backtickCopy.push(`${file}:${lineOf(node)}: ${JSON.stringify(node.text)}`);
+			}
+		}
+
+		ts.forEachChild(node, visit);
+	}
+
+	ts.forEachChild(sf, visit);
+	return result;
+}
+
+let cachedAstAudit: AstAuditResult | undefined;
+
+function auditWebAppAst(): AstAuditResult {
+	if (!cachedAstAudit) {
+		const merged: AstAuditResult = {
+			baseUiImportsOutsideUi: [],
+			toastMountsOutsideUi: [],
+			toastMountsInUi: [],
+			rawSelectOutsideUi: [],
+			backtickCopy: [],
+			bypassCounts: {
+				rawButton: 0,
+				rawInput: 0,
+				rawTextarea: 0,
+				customRoleTablist: 0,
+				customRoleDialog: 0,
+				customRoleSwitch: 0,
+			},
+		};
+		for (const { file, source } of webAppSources()) {
+			if (!/\.(?:tsx?)$/.test(file)) continue;
+			const part = auditTsxSource(file, source);
+			merged.baseUiImportsOutsideUi.push(...part.baseUiImportsOutsideUi);
+			merged.toastMountsOutsideUi.push(...part.toastMountsOutsideUi);
+			merged.toastMountsInUi.push(...part.toastMountsInUi);
+			merged.rawSelectOutsideUi.push(...part.rawSelectOutsideUi);
+			merged.backtickCopy.push(...part.backtickCopy);
+			for (const key of Object.keys(merged.bypassCounts) as BypassCategory[]) {
+				merged.bypassCounts[key] += part.bypassCounts[key];
+			}
+		}
+		cachedAstAudit = merged;
+	}
+	return cachedAstAudit;
+}
+
 describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { timeout: 30_000 }, () => {
 	it("enforces strict shadow-vs-border separation (zero `0 0 0 1px` rings in any shadow token)", () => {
 		const stylesCss = readFileSync(stylesCssPath, "utf8");
@@ -339,7 +479,77 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 		expect(findInWebApp(GLASS_RE, GLASS_EXCEPTIONS), "Use a plain ground, or `.surface-inspector` for the inspector").toEqual([]);
 	});
 
-	it("never accepts a rise in a listed file when the baseline is written", () => {
+	it("enforces zero direct @base-ui/react imports outside apps/web/src/components/ui/", () => {
+		const { baseUiImportsOutsideUi } = auditWebAppAst();
+		expect(
+			baseUiImportsOutsideUi,
+			`Wrap Base UI primitives inside apps/web/src/components/ui/ instead of importing @base-ui/react directly:\n${baseUiImportsOutsideUi.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("forbids retired legacy UI shims, ui-shadcn/, .ui-button CSS overrides, and --ws-* alias vars", () => {
+		for (const retiredPath of [
+			"apps/web/src/components/ui.tsx",
+			"apps/web/src/components/ui-shadcn",
+			"apps/web/src/documents/Switch.tsx",
+			"apps/web/src/nodes/workspace/settingsPrimitives.tsx",
+		]) {
+			expect(existsSync(path.join(repoRoot, retiredPath)), `${retiredPath} is retired and must not be recreated`).toBe(false);
+		}
+		const uiButtonHits = webAppSources()
+			.filter(({ file }) => file.endsWith(".css"))
+			.flatMap(({ file, lines }) =>
+				lines.flatMap((line, i) => (line.includes(".ui-button") ? [`${file}:${i + 1}: ${line.trim()}`] : [])),
+			);
+		expect(uiButtonHits, "`.ui-button` CSS overrides are retired; size buttons via `components/ui/button.tsx`").toEqual([]);
+
+		const workspaceCss = readFileSync(workspaceCssPath, "utf8");
+		expect(workspaceCss, "Do not reintroduce redundant `--ws-*` color alias variables in workspace.css").not.toMatch(/--ws-[a-z0-9-]+\s*:/);
+	});
+
+	it("enforces a single root ToastProvider mount across apps/web/src/", () => {
+		const { toastMountsOutsideUi, toastMountsInUi } = auditWebAppAst();
+		expect(
+			toastMountsOutsideUi.length,
+			`Mount at most ONE root <AppToastProvider> in App.tsx (found: ${toastMountsOutsideUi.join(", ")})`,
+		).toBeLessThanOrEqual(1);
+		expect(
+			toastMountsInUi.length,
+			`Define <ToastProvider> once inside components/ui/toast.tsx (found: ${toastMountsInUi.join(", ")})`,
+		).toBeLessThanOrEqual(1);
+	});
+
+	it("forbids raw <select> elements outside apps/web/src/components/ui/", () => {
+		const { rawSelectOutsideUi } = auditWebAppAst();
+		expect(
+			rawSelectOutsideUi,
+			`Use components/ui/select.tsx instead of raw <select> elements:\n${rawSelectOutsideUi.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("forbids literal Markdown backtick identifiers in user-facing UI copy outside docs/ and dev/", () => {
+		const { backtickCopy } = auditWebAppAst();
+		expect(
+			backtickCopy,
+			`Remove raw Markdown backticks from user-facing UI copy (use plain words or <code className="code-chip">):\n${backtickCopy.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("enforces strictly non-increasing per-category component bypass ratchets outside components/ui/", () => {
+		const { bypassCounts } = auditWebAppAst();
+		const regressions = (Object.keys(COMPONENT_BYPASS_CEILINGS) as BypassCategory[])
+			.filter((category) => bypassCounts[category] > COMPONENT_BYPASS_CEILINGS[category])
+			.map(
+				(category) =>
+					`  ${category}: ${bypassCounts[category]} (ceiling ${COMPONENT_BYPASS_CEILINGS[category]}) — use apps/web/src/components/ui/ instead`,
+			);
+		expect(
+			regressions,
+			`UI component bypass debt grew above its frozen Wave A ceiling (never raise ceilings; migrate to components/ui/):\n${regressions.join("\n")}`,
+		).toEqual([]);
+	});
+
+	it("never accepts a rise in a listed file or blesses an unlisted file when the baseline is written", () => {
 		expect(
 			nextBaseline(
 				{
@@ -353,9 +563,48 @@ describe("Pika Design System ratchet gate (`docs/specs/DESIGN_SYSTEM.md`)", { ti
 				},
 			),
 		).toEqual({
-			// text fell, icon rose and keeps its old number, height reached zero, radius is a new rule and stays forbidden.
+			// text fell, icon rose and keeps its old number, height reached zero, radius is a new rule and stays forbidden,
+			// and brand-new unlisted `new.tsx` is NEVER blessed into the baseline.
 			"mixed.tsx": { text: 3, icon: 2 },
-			"new.tsx": { text: 7, tracking: 1 },
+		});
+	});
+
+	it("validates AST anti-bypass matchers catch real violations without false positives", () => {
+		const bad = auditTsxSource(
+			"pages/Sample.tsx",
+			[
+				'import { Dialog } from "@base-ui/react/dialog";',
+				'export function Sample() {',
+				'  const note = "Configured in (`pika.sandbox`)";',
+				'  const tmpl = `Template ${note} stays valid`;',
+				'  const key = "Ctrl+Shift+`";',
+				'  const fence = "```";',
+				'  const sel = document.querySelector("[role=\\"dialog\\"]");',
+				'  return (',
+				'    <div role="dialog">',
+				'      <div role="tablist" />',
+				'      <div role="switch" />',
+				'      <p>Stored in `config.json`</p>',
+				'      <select><option>a</option></select>',
+				'      <button type="button">{tmpl}{key}{fence}{String(sel)}</button>',
+				'      <input /><textarea />',
+				'      <ToastProvider />',
+				'    </div>',
+				'  );',
+				'}',
+			].join("\n"),
+		);
+		expect(bad.baseUiImportsOutsideUi).toHaveLength(1);
+		expect(bad.toastMountsOutsideUi).toHaveLength(1);
+		expect(bad.rawSelectOutsideUi).toHaveLength(1);
+		expect(bad.backtickCopy).toHaveLength(2);
+		expect(bad.bypassCounts).toEqual({
+			rawButton: 1,
+			rawInput: 1,
+			rawTextarea: 1,
+			customRoleTablist: 1,
+			customRoleDialog: 1,
+			customRoleSwitch: 1,
 		});
 	});
 

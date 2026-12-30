@@ -19,8 +19,8 @@ Read [README.md](README.md), [COMPATIBILITY.md](COMPATIBILITY.md), and the targe
 - `packages/protocol/` — Zero-dependency `@pika/protocol` package (`src/protocol.ts`, `src/crypto.ts`) implementing the `docs/specs/NODE.md` wire contract, imported by `apps/web`, `packages/pika-node`, and `e2e/node_owner.ts`.
 - `packages/pika-node/` — Per-node daemon (`@pika/node`; `node-pty`, `libghostty-vt` via `@gkoreli/ghostty-vt-js` WASM, tests in `packages/pika-node/tests/`): unified `$PIKA_NODE_HOME/node.sqlite` (`node:sqlite`, zero external native DB deps), zero-native-dep `@pika/node/setup` (`packages/pika-node/src/setup.ts`) shared with Desktop, single multiplexed `/api/node/ws` link + Relay/board controller, daemon-owned ingest (`packages/pika-node/src/ingest.ts`), PTYs, headless snapshots, files, git checkouts, daemon-hosted Code Mode LSP (`lsp.*` + `$PIKA_NODE_HOME/tools/lsp/`), E2E encrypted channels, and managed `agent-host` worker lifecycle (`agent.*`). Never add its native dependencies to the root `package.json`.
 - `packages/agent-modules/` — 20 Pi agent modules (`@pika/agent-modules`), `packages/agent-modules/manifest.ts` (`AGENT_RUNTIME_MODULES` and static `createRuntimeExtensions` direct factories, with `packages/agent-modules/pika/index.ts` strictly last; `AGENT_OPTIONAL_MODULES`: opt-in runtime modules such as `herder`, `arena`, and `council` from `packages/agent-modules/orchestration/{herder,arena,council}.ts`, enabled via `$PIKA_NODE_HOME/config.json` `optionalModules` or `PIKA_OPTIONAL_MODULES`; `AGENT_SKILL_DIRS`: 5 prompt directories), and `packages/agent-modules/host-context.ts` (typed per-worker `AgentHostContext` and host-bridge contract).
-- `tests/` — Root Vitest cross-repo architecture gates: `tests/collection-manifest.test.ts` (manifest, README, and `apps/web/docs/sources.ts` consistency), `tests/agent-modules-headless.test.ts` (headless ratchet gate enforcing RFC-004 boundaries), and `tests/design-system-gate.test.ts` (shadow-vs-border separation, surface classes, and the ratchet on the closed scales).
-- `apps/web/` — Unified Dashboard + Workspace React 19 / React Compiler / Vite 8 / Tailwind v4 application (`@pika/web`) standardized on `src/components/ui-shadcn/` (Base UI) and unified semantic tokens in `src/styles.css`; builds `apps/web/dist` embedded into release `pika` binaries and copied into `apps/desktop/`.
+- `tests/` — Root Vitest cross-repo architecture gates: `tests/collection-manifest.test.ts` (manifest, README, and `apps/web/docs/sources.ts` consistency), `tests/agent-modules-headless.test.ts` (headless ratchet gate enforcing RFC-004 boundaries), and `tests/design-system-gate.test.ts` (shadow-vs-border separation, surface classes, closed-scale ratchet, and UI component anti-bypass gates).
+- `apps/web/` — Unified Dashboard + Workspace React 19 / React Compiler / Vite 8 / Tailwind v4 application (`@pika/web`) standardized on `src/components/ui/` (Base UI) and unified semantic tokens in `src/styles.css`; builds `apps/web/dist` embedded into release `pika` binaries and copied into `apps/desktop/`.
 - `apps/desktop/` — Hardened Electron desktop shell (`@pika/desktop`; `electron-vite`, async `app://pika` handler, opt-in loopback `PIKA_DESKTOP_DEV_URL` HMR when unpackaged, `@pika/node/setup` for zero-native-dep local node provisioning/supervision, `@electron/fuses` `afterPack` hook, Playwright E2E in `apps/desktop/tests/e2e/`, app icon `apps/desktop/build/icon.png`).
 - `e2e/` — Real-stack E2E suite (`@pika/e2e`; `e2e/driver.ts`, `e2e/node_owner.ts`, etc.) and HTTP perf benchmark (`e2e/perf/`).
 - `scripts/` — `scripts/e2e.sh` (real-stack server + Pi + Chrome + `pika-node` + `apps/desktop/` Playwright E2E) and `scripts/perf.sh` (1-year corpus HTTP latency benchmark).
@@ -56,13 +56,42 @@ Run from the repository root with Node `>=22.19.0`, `pnpm` `>=10`, and stable Ru
   - Amber waits for the owner or needs attention; blue is running, a link to a file or a place in the app, a search hit, focus, or selection; green is added or done; red is removed or failed.
   - The one sidebar holds the places of the app and the words that lead through a document, never its pictures or tools.
   - Comments and changes of agents share one column of cards, never a panel.
-  - Build on `apps/web/src/components/ui-shadcn/`; check with messy fixtures (`/__design`, a Playwright screenshot) and `pnpm run test:gates`.
+  - Build on `apps/web/src/components/ui/`; check with messy fixtures (`/__design`, a Playwright screenshot) and `pnpm run test:gates`.
 - TypeScript is strict (`noEmit`), linted with Biome (`biome.json`). Extension/app suites use Vitest; `apps/desktop/` E2E uses Playwright.
 - Keep `packages/agent-modules/pika/index.ts` strictly last in `packages/agent-modules/manifest.ts` so payload/trajectory capture runs last.
 - Keep `systemPromptOptions.sections` fixed after a session's first request so prompt prefix caches hold; send mid-session mode or language switches as hidden custom messages appended to the conversation.
 - Cross-module isolation: agent modules never import each other; share per-worker state and host bridges exclusively through `packages/agent-modules/host-context.ts` (`AgentHostContext`), pure helpers under `packages/agent-modules/shared/`, `pi-extensions.session-link` entries, and `herder:run` events.
 - `crates/pika-server/` debug builds and `cargo test` work without the web dist bundle; build `apps/web/` first (`pnpm run build:web`) for release builds and `apps/desktop/`.
 - Orchestration tests (`packages/agent-modules/orchestration/vitest.config.ts`, 30 s timeout) use `packages/agent-modules/orchestration/tests/support/git-fixture.ts` (cleaned up in `finally`) and injectable `WorkerRuntime` executors or Pi's faux provider — never live providers.
+
+## Web UI & Component Library Discipline
+
+`apps/web/src/components/ui/` is the **ONLY** UI primitive and composite library for Pika (built on `@base-ui/react` + CVA + Tailwind 4, with one shared `cn` helper in `apps/web/src/lib/utils.ts`).
+
+| Need | Canonical primitive (`apps/web/src/components/ui/`) |
+| --- | --- |
+| Buttons & icon buttons | `Button` (`default`/`primary`, borderless soft `secondary`, `outline`, `ghost`, `destructive`; sizes `xs` 24 px, `sm`/`default`/`md` 28 px) & `IconButton` (required `label`, optional `tooltip`) |
+| Inputs, textareas & fields | `Input` (sans-serif default; pass `mono` ONLY for code, keys, URLs, slugs, paths, branches, or IDs), `Textarea`, `Field` (`label`, `hint`, `error`) |
+| Segmented switches & toggles | `SegmentedControl` / `SegmentedControlItem` (Base UI `ToggleGroup`) & `Switch` |
+| Disclosures & collapsibles | `Disclosure` (`variant="inline"` or `"row"`, Base UI `Collapsible`) & `Collapsible` |
+| Settings sections & lists | `Section` (15 px `text-section` heading), `RowList` (`divide-y divide-line`), `Row` (`split` or `form`; never row-owned `border-b`) |
+| List rows with actions | `ActionRow` (title, `MetaLine`, single quiet primary action + `DropdownMenu` overflow `⋯`) |
+| Top pane bars | `PaneHeader` (canonical `h-11` 44 px bar) |
+| Status, badges & metadata | `StatusDot`, `StatusLabel`, `MetaLine`, `Badge` |
+| Notifications / toasts | Single root `AppToastProvider` (`App.tsx`) + `useToast()` / `toast` |
+| Drawers & dialogs | `Drawer`, `Dialog`, `AlertDialog`, `ConfirmDialog` |
+| Composers | `ComposerFrame` + `ComposerSubmitButton` (round 28 px Send/Stop) |
+| Unsaved-changes footer | `SaveBar` (non-occluding `shrink-0` flex footer) |
+| Notices & page chrome | `Callout`, `DismissibleNotice`, `EmptyState`, `ErrorState`, `Properties`, `Page`, `PageTitle`, `Skeleton`, `SkeletonLines` |
+
+**Hard bans (enforced by `tests/design-system-gate.test.ts`):**
+- **NO** direct `@base-ui/react` imports outside `apps/web/src/components/ui/`.
+- **NO** raw `<select>` elements outside `apps/web/src/components/ui/` (always use `Select`).
+- **NO** parallel `ui*.tsx`, `ui-shadcn/`, or private toast, switch, segmented-control, or settings-row wrappers.
+- **NO** `BUTTON` class maps, duplicate `cx` helpers, or `.ui-button` / `--ws-*` CSS overrides.
+- **NO** literal Markdown backtick identifiers (e.g. ``(`foo.bar`)``) inside user-facing UI copy strings or JSX text.
+- **NO** bumping `tests/design-system-gate.test.ts` ceilings or `tests/design-scale-baseline.json` upward — every ratchet is strictly non-increasing.
+- If a size, variant, or primitive is missing, add it to `apps/web/src/components/ui/` first rather than bypassing with raw HTML or one-off Tailwind hacks.
 
 ## Authoring RFCs
 
