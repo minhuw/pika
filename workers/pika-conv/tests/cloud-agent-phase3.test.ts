@@ -1584,7 +1584,8 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 	it("P1-2 (approvals): freezes expiresAt keyed by approval:<id> across cold-reload alarm recovery and fails closed with op_expired after 60s", async () => {
 		const uid = "alice";
 		const convId = "cc_p3_appr_frz";
-		const t0 = 1_770_200_000_000;
+		// Anchor fake clock in the future so workerd never auto-fires past-due DO alarms concurrently with explicit instance.alarm() calls.
+		const t0 = Date.now() + 3_600_000;
 		let clockMs = t0;
 
 		const stub = await initBotConv(uid, convId, {
@@ -1597,8 +1598,9 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 				agent_spawn: "ask",
 			},
 		});
-		await runInDurableObject(stub, (instance: ConversationDO) => {
+		await runInDurableObject(stub, async (instance: ConversationDO, state) => {
 			instance._configureForTest({ now: () => clockMs });
+			await state.storage.deleteAlarm();
 		});
 
 		await configureMockEdge({
@@ -1686,6 +1688,7 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 		});
 		expect(appr1Res.status).toBe(200);
 		expect(await appr1Res.json()).toMatchObject({ ok: true, state: "completed", externalReceipt: true });
+		await waitForStatus(uid, convId, "idle");
 
 		const reqsAfterFirst = (await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-agent"));
 		expect(reqsAfterFirst).toHaveLength(1);
@@ -1708,7 +1711,8 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 		});
 
 		// Simulate mid-RPC DO eviction before external receipt was recorded, then cold-reload alarm retry at t0 + 15_000
-		await runInDurableObject(stub, (instance: ConversationDO, state) => {
+		await runInDurableObject(stub, async (instance: ConversationDO, state) => {
+			await state.storage.deleteAlarm();
 			state.storage.sql.exec(
 				`UPDATE host_approvals
 				 SET state = 'executing', external_receipt = 0, exec_recovery = 0, last_result_json = NULL
@@ -1719,6 +1723,7 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 			instance._configureForTest({ resetOpenHandlesForTest: true, now: () => clockMs });
 		});
 		await runInDurableObject(stub, (instance: ConversationDO) => instance.alarm());
+		await waitForStatus(uid, convId, "idle");
 
 		const reqsAfterRetry = (await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-agent"));
 		expect(reqsAfterRetry).toHaveLength(2);
@@ -1733,6 +1738,7 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 			body: { type: "approval_approve", approvalId: spawnApprovalId, snapshot: await buildApprovalSnapshot(spawnApprovalId) },
 		});
 		expect(appr2Res.status).toBe(200);
+		await waitForStatus(uid, convId, "idle");
 		const reqsAfterSecond = (await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-agent"));
 		expect(reqsAfterSecond).toHaveLength(3);
 		const body2 = JSON.parse(reqsAfterSecond[2]!.body) as Record<string, unknown>;
@@ -1743,7 +1749,8 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 		});
 
 		// Simulate mid-RPC eviction before receipt, then cold-reload alarm wakes at t0 + 80_000 (past 60s frozen op deadline, still inside 24h approval TTL!)
-		await runInDurableObject(stub, (instance: ConversationDO, state) => {
+		await runInDurableObject(stub, async (instance: ConversationDO, state) => {
+			await state.storage.deleteAlarm();
 			state.storage.sql.exec(
 				`UPDATE host_approvals
 				 SET state = 'executing', external_receipt = 0, exec_recovery = 0, last_result_json = NULL
@@ -1754,6 +1761,7 @@ describe("RFC-015 Phase 3: Cloud↔Node Dispatch Envelopes, Handles, Structured 
 			instance._configureForTest({ resetOpenHandlesForTest: true, now: () => clockMs });
 		});
 		await runInDurableObject(stub, (instance: ConversationDO) => instance.alarm());
+		await waitForStatus(uid, convId, "idle");
 
 		// ZERO additional cloud-agent RPC sent; approval settles cleanly to `unknown` with `op_expired`!
 		const reqsAfterExpiredAlarm = (await getMockEdgeRequests()).filter((r) => r.url.endsWith("/__internal/cloud-agent"));
